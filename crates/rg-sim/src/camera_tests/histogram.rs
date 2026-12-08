@@ -75,6 +75,15 @@ impl Scene {
     // Enumerate the whole resolved IFD including tiles absent from the manifest.
     // Decode values with the TIFF whole-block decoder and evaluate scalar math.
     fn oracle(&self, camera: Camera3857, band_rows: u32) -> (Histogram, Vec<Key>) {
+        self.oracle_samples(camera, band_rows, |_| {})
+    }
+
+    fn oracle_samples(
+        &self,
+        camera: Camera3857,
+        band_rows: u32,
+        mut sample: impl FnMut(f32),
+    ) -> (Histogram, Vec<Key>) {
         let sources = self
             .sources
             .iter()
@@ -178,6 +187,7 @@ impl Scene {
                             if !value.is_finite() {
                                 strip.invalid_count += 1;
                             } else {
+                                sample(value);
                                 strip.valid_count += 1;
                                 strip.sum += f64::from(value);
                                 let bin = ((value - lo) * (n as f32 / (hi - lo))) as usize;
@@ -220,6 +230,89 @@ fn projected_curves_and_antimeridian_match_every_native_center() {
         for seed in [17, 3721] {
             let (mut engine, mut net) = scene.engine(seed, cfg);
             assert_hist(&scene.run(&mut engine, &mut net, cam, &[]), &oracle);
+        }
+    }
+}
+
+#[test]
+fn rotated_viewport_sketch_matches_sorted_pixels_across_seeds_and_resident_pans() {
+    let geo = CrsModel::from_epsg(4326).unwrap();
+    let raw: Vec<u8> = (0..96 * 96)
+        .flat_map(|i| {
+            let v = if i % 53 == 0 {
+                f32::NAN
+            } else {
+                (i % 311) as f32 * 0.375 - 62.75
+            };
+            v.to_le_bytes()
+        })
+        .collect();
+    for (code, lon, lat) in [(3413, 15., 78.), (3031, 112., -72.), (32610, -122.4, 37.7)] {
+        let crs = CrsModel::from_epsg(code).unwrap();
+        let (x, y) = geo.transform_point(&crs, lon, lat).unwrap();
+        let bytes = encode_geotiff_f32_with_options(
+            96,
+            96,
+            &raw,
+            [x - 480., y - 480., x + 480., y + 480.],
+            code,
+            false,
+            GeoTiffWriteOptions {
+                tile_size: Some(32),
+                ..Default::default()
+            },
+        )
+        .to_vec();
+        let mut cog = parse_cog(&bytes).unwrap();
+        let d = &mut std::sync::Arc::make_mut(&mut cog.ifds)[0];
+        d.pixel_to_crs = Affine2D::from_gdal([x - 48. * 14., 8., 6., y + 48. * 2., 6., -8.]);
+        d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+        let scene = Scene::single(cog, &bytes);
+        let (wx, wy) = geo.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+        let res = 6. / lat.to_radians().cos();
+        let start = view(wx, wy, 240, 240, res);
+        let pan = view(wx + 3. * res, wy, 151, 123, res);
+        let cfg = Config::default();
+        let (_, have) = scene.oracle(start, cfg.streaming_band_rows);
+        let mut samples = Vec::new();
+        let (hist, _) = scene.oracle_samples(pan, cfg.streaming_band_rows, |v| samples.push(v));
+        samples.sort_by(f32::total_cmp);
+        assert!(hist.valid_count > 100 && hist.invalid_count > 0);
+        let mut baseline = None;
+        for seed in [13, 5281, 73147] {
+            let (mut cold, mut net) = scene.engine(seed, cfg);
+            let stats = scene.run(&mut cold, &mut net, pan, &[]);
+            assert_hist(&stats, &hist);
+            let sketch = stats.sketch.unwrap();
+            assert_eq!(
+                (sketch.valid_count, sketch.invalid_count),
+                (hist.valid_count, hist.invalid_count)
+            );
+            assert_eq!(
+                (sketch.min_val, sketch.max_val),
+                (f64::from(samples[0]), f64::from(*samples.last().unwrap()))
+            );
+            for q in [0.02, 0.50, 0.98] {
+                let truth = samples[(q * (samples.len() - 1) as f64).floor() as usize];
+                let estimate = sketch.quantile(q).unwrap();
+                assert!(
+                    (estimate - truth).abs() <= 0.005 * truth.abs(),
+                    "EPSG:{code} p={q}: {estimate} vs {truth}"
+                );
+            }
+            if let Some(ref expected) = baseline {
+                assert_eq!(&sketch, expected);
+            }
+            let (mut warm, mut net) = scene.engine(seed + 1, cfg);
+            scene.run(&mut warm, &mut net, start, &[]);
+            let resident = scene.run(&mut warm, &mut net, pan, &have);
+            assert_eq!(
+                (resident.http_block_fetches, resident.native.strips),
+                (0, 0)
+            );
+            assert_hist(&resident, &hist);
+            assert_eq!(resident.sketch.as_ref(), Some(&sketch));
+            baseline = Some(sketch);
         }
     }
 }
@@ -360,6 +453,7 @@ fn evicted_blocks_use_full_tile_cache_and_refetch_partial_tiles_without_strips()
     let hit = scene.run(&mut e, &mut net, full, &have);
     assert_eq!((hit.native.tiles_scheduled, hit.http_block_fetches), (0, 0));
     assert_hist(&hit, &first);
+    assert_eq!(hit.sketch.as_ref().unwrap().valid_count, first.valid_count);
     // Move both horizontal edges strictly past the first and last row centers.
     let pan = Camera3857 {
         bounds: [
@@ -381,6 +475,50 @@ fn evicted_blocks_use_full_tile_cache_and_refetch_partial_tiles_without_strips()
     scene.bins = (5., 180., 39);
     let (changed, _) = scene.oracle(full, cfg.streaming_band_rows);
     assert_hist(&scene.run(&mut e, &mut net, full, &have), &changed);
+}
+
+#[test]
+fn cached_sketch_only_matches_dual_port_with_evicted_blocks() {
+    let scene = Scene::single(parse_cog(GRADIENT).unwrap(), GRADIENT);
+    let cam = view(1032., 1968., 100, 100, 1.);
+    let cfg = Config {
+        retain_warm: false,
+        ..Default::default()
+    };
+    let (_, have) = scene.oracle(cam, cfg.streaming_band_rows);
+    let (mut dual, mut net) = scene.engine(15, cfg);
+    let expected = scene.run(&mut dual, &mut net, cam, &[]).sketch.unwrap();
+    let (mut engine, mut net) = scene.engine(26, cfg);
+    for keys in [vec![], have] {
+        let resident = !keys.is_empty();
+        engine.submit_native_camera_with_sketch(
+            scene.inputs(),
+            cam,
+            scene.program.clone(),
+            keys,
+            None,
+        );
+        let stats = net
+            .drive(&mut engine, |e, action| {
+                if let Action::NativeStrip { token, .. } = action {
+                    e.release(token);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(stats.histogram.is_none());
+        assert_eq!(stats.sketch.as_ref(), Some(&expected));
+        if resident {
+            assert_eq!(
+                (
+                    stats.http_block_fetches,
+                    stats.native.strips,
+                    stats.native.tiles_scheduled
+                ),
+                (0, 0, 0)
+            );
+        }
+    }
 }
 
 #[test]
@@ -750,6 +888,15 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
         let (oracle, keys) = scene.oracle(cam, cfg.streaming_band_rows);
         assert_eq!(keys.iter().map(|k| k.0).collect::<BTreeSet<_>>(), levels);
         assert!(oracle.valid_count > 0);
+        // DDSketch buckets and moment groups are integers, so every arrival order
+        // must reproduce the first run's sketch exactly, including f64 moments.
+        let mut reference: Option<String> = None;
+        let mut same_sketch = |stats: &QueryStats| {
+            let sketch = stats.sketch.as_ref().expect("camera sketch");
+            assert_eq!(sketch.valid_count, oracle.valid_count);
+            let key = format!("{sketch:?}");
+            assert_eq!(reference.get_or_insert_with(|| key.clone()), &key);
+        };
         let transports = [
             None,
             Some(rg_exec::Transport::Http1 { connections: 6 }),
@@ -779,6 +926,7 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
                 submit(&mut e);
                 let cold = drive_manually(&mut e, &file, &mut Vec::new(), chunk);
                 assert_hist(&cold, &oracle);
+                same_sketch(&cold);
                 if levels.len() == 1 && transport == Some(rg_exec::Transport::Multiplexed) {
                     assert!(cold.http_block_fetches >= 3, "first paint split expected");
                 }
@@ -806,6 +954,7 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
                 submit(&mut e);
                 let retained = drive_manually(&mut e, &file, &mut inflight, chunk);
                 assert_hist(&retained, &oracle);
+                same_sketch(&retained);
                 assert!(retained.http_block_fetches + issued <= cold.http_block_fetches + 1);
                 assert!(retained.bytes_ingested_blocks < cold.bytes_ingested_blocks);
             }

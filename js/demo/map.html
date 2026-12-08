@@ -53,6 +53,12 @@
     .accent { color: var(--accent); }
     .amber { color: var(--amber); }
     .status { font-size: 0.73rem; color: var(--muted); line-height: 1.35; font-variant-numeric: tabular-nums; }
+    #histogramSpark { display:block; width:100%; height:38px; }
+    #histogramHud { padding:6px 9px; }
+    #histogramHud footer { display:flex; justify-content:space-between; align-items:center; gap:4px; margin-top:4px; }
+    #histogramStats { font-size:0.67rem; color:var(--muted); font-variant-numeric:tabular-nums; }
+    #autoStretch { width:auto; white-space:nowrap; padding:3px 6px; font-size:0.68rem; color:var(--accent); }
+    #autoStretch:disabled { opacity:0.45; cursor:default; }
     .zoom-ctrl {
       position: absolute; top: 14px; right: 14px; display: flex; flex-direction: column; gap: 6px;
     }
@@ -128,6 +134,12 @@
       <div class="row">
         <div><label for="vmin">vmin</label><input type="number" id="vmin" step="any" required></div>
         <div><label for="vmax">vmax</label><input type="number" id="vmax" step="any" required></div>
+      </div>
+
+      <div class="card" id="histogramHud">
+        <canvas id="histogramSpark" role="img" aria-label="Viewport histogram across the active stretch"></canvas>
+        <footer><span id="histogramStats"></span>
+          <button id="autoStretch" type="button" disabled>Auto P2–P98</button></footer>
       </div>
 
       <div class="check-row">
@@ -321,6 +333,35 @@
       $("vmax").setCustomValidity(valid ? "" : "vmax must be greater than vmin");
       return valid;
     }
+    let viewportSketch = null;
+    let histogramColors = [];
+    const formatStat = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 });
+    function drawHistogram() {
+      const canvas = $("histogramSpark");
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(canvas.clientWidth * dpr);
+      canvas.height = Math.round(canvas.clientHeight * dpr);
+      const ctx = canvas.getContext("2d");
+      const s = viewportSketch;
+      $("autoStretch").disabled = !s?.valid || !(s.p2 < s.p98);
+      $("histogramStats").textContent = s?.valid
+        ? `min ${formatStat.format(s.min)} · P50 ${formatStat.format(s.p50)} · max ${formatStat.format(s.max)}`
+        : (s ? "No valid pixels" : "Waiting for viewport");
+      if (!s?.valid) return;
+      const peak = Math.max(1, ...s.bins);
+      const step = canvas.width / s.bins.length;
+      s.bins.forEach((count, i) => {
+        if (!count) return;
+        const height = Math.max(dpr, canvas.height * count / peak);
+        ctx.fillStyle = histogramColors[i];
+        ctx.fillRect(i * step, canvas.height - height, Math.max(1, step - dpr), height);
+      });
+    }
+    $("autoStretch").onclick = () => {
+      if (!viewportSketch || $("autoStretch").disabled) return;
+      setStyle($("ramp").value, viewportSketch.p2, viewportSketch.p98);
+      styleChanged();
+    };
     function modeControls() {
       const gpu = mode === "native";
       $("native").setAttribute("aria-pressed", gpu);
@@ -330,6 +371,9 @@
         const value = priorMetrics[other][id];
         $(id).nextElementSibling.textContent = value ? (gpu ? "CPU  " : "GPU  ") + value : "";
       }
+      $("histogramHud").hidden = !gpu;
+      viewportSketch = null;
+      drawHistogram();
       $("mesh").disabled = !gpu;
       $("slow").disabled = !gpu;
       $("codec").textContent = gpu ? "EPSG:3857" : "Screen patches";
@@ -484,6 +528,8 @@
       drawTileGrid();
       $("mZoom").textContent = `z=${currentZoom().toFixed(2)} / …`;
       $("status").textContent = `Streaming EPSG:3857 viewport (${w}×${h})…`;
+      viewportSketch = null;
+      drawHistogram();
     }
 
     let lastCameraMotion = -Infinity;
@@ -642,7 +688,16 @@
       saveHash();
     });
     client.on("styled", (m) => {
-      $("status").textContent = `Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
+      const took = m.styleMs !== undefined ? ` in ${m.styleMs.toFixed(2)} ms` : "";
+      $("status").textContent = `Style updated${took} · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
+    });
+    // The client only forwards the latest render's sketch, at completion and
+    // after each zero-GET restyle re-bin.
+    client.on("sketch", (e) => {
+      if (mode !== "native") return;
+      viewportSketch = e.sketch;
+      histogramColors = e.rampColors;
+      drawHistogram();
     });
     client.on("labels", (next) => {
       labels = next;

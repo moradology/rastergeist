@@ -123,12 +123,38 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   assert(full.holes === 64 && full.coarse === 0, "Nodata must own exactly one source pixel");
   const pan = await run({ bounds: [1016.125, 1952, 1048.125, 1984] });
   assert(!pan.httpGets && !pan.proof.rows && !pan.fragsEmitted, "resident pan performed work");
+  const { sketch } = pan;
+  const count = bins => bins.reduce((sum, n) => sum + n, 0);
+  assert(sketch.valid === 1023 && sketch.invalid === 1 && sketch.min === 49 && sketch.max === 142,
+    "viewport sketch counts or extrema differ from source pixels");
+  assert(sketch.bins.length === 64 && count(sketch.bins) === sketch.valid &&
+    count(pan.histogram) === sketch.valid, "sketch and fixed bins must cover the same pixels");
+  assert(JSON.stringify(sketch) === JSON.stringify(resumed.sketch), "subpixel pan changed the sketch");
+  const values = [];
+  for (let y = 16; y < 48; y++) for (let x = 16; x < 48; x++) {
+    if (x !== 31 || y !== 31) values.push(1 + x + 2 * y);
+  }
+  values.sort((a,b) => a-b);
+  const mean = count(values) / values.length;
+  const stddev = Math.sqrt(count(values.map(v => (v-mean)**2)) / values.length);
+  assert(Math.abs(sketch.mean - mean) < 1e-12 && Math.abs(sketch.stddev - stddev) < 1e-12,
+    "WASM viewport moments differ from two-pass oracle");
+  for (const [q, p] of [[0.02, sketch.p2], [0.5, sketch.p50], [0.98, sketch.p98]]) {
+    const truth = values[Math.floor(q*(values.length-1))];
+    assert(Math.abs(p/truth - 1) < 0.004, "worker percentile differs from source pixels");
+  }
   const before = await pixels();
   checkFrame(before);
   const samePixels = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
-  for (const change of [{ rampKind: 1 }, { rampKind: 2 }, { rampKind: 3 }, { vmin: 80 }, { vmax: 105 }, { resample: 0 }]) {
+  let stretchMs;
+  for (const change of [{ vmin: sketch.p2, vmax: sketch.p98 }, { rampKind: 1 }, { rampKind: 2 }, { rampKind: 3 }, { vmin: 80 }, { vmax: 105 }, { resample: 0 }]) {
     const nextStyle = { ...style, ...change };
     const delta = await receive("nativeStyled", () => send("nativeStyle", { style: nextStyle }));
+    assert(delta.bins.length === 64 && count(delta.bins) === sketch.valid, "style rebin lost counts");
+    if (change.vmin === sketch.p2) {
+      assert(!samePixels(sketch.bins, delta.bins), "auto stretch did not rebin");
+      stretchMs = delta.styleMs;
+    }
     const next = await pixels();
     assert(
       !delta.uploads && !delta.rows && !delta.gets &&
@@ -182,6 +208,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     pixels: W * W,
     holes: full.holes,
     frontier,
+    stretchMs,
     panGets: pan.httpGets,
     panUploads: pan.fragsEmitted,
     expressionGets: expr.httpGets,
@@ -223,6 +250,17 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
         }
       }, base),
     );
+    await page.goto(base + "/map#scene=tilted&mode=native");
+    const auto = page.getByRole("button", { name: "Auto P2–P98" });
+    await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
+    const spark = page.locator("#histogramSpark");
+    const before = await spark.evaluate(canvas => canvas.toDataURL());
+    await auto.click();
+    await page.waitForFunction(() =>
+      document.getElementById("status").textContent.includes("0 SIMD rows · 0 strip uploads · 0 GETs")
+    );
+    const after = await spark.evaluate(canvas => canvas.toDataURL());
+    if (before === after) throw Error("Auto stretch did not repaint the HUD histogram");
   } finally {
     await browser.close();
   }

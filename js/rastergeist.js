@@ -206,7 +206,7 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "progress", "done", "fallback", "error", "labels", "styled", "view", "cancelled"];
+const EVENTS = ["ready", "progress", "done", "fallback", "error", "labels", "styled", "view", "cancelled", "sketch"];
 const WORKER_EVENT = {
   ready: "ready",
   progress: "progress",
@@ -295,12 +295,18 @@ export class RastergeistClient {
     this._queued = null;
     this.lastRenderOpts = null;
     this.lastStyle = {};
+    this._renderSeq = 0;
+    this._sketch = null;
   }
 
   get ready() { return this._ready; }
   get disposed() { return this._disposed; }
   get mode() { return this._mode; }
   get renderer() { return this._renderer; }
+  /** ID of the latest submitted render; echoed as `viewportId` on its `done`/`styled`/`sketch`. */
+  get renderId() { return this._renderSeq; }
+  /** Viewport sketch of the latest completed native render, re-binned on each restyle. */
+  get sketch() { return this._sketch; }
   /** True when the last render used the 3-band True-Color (RGB) path. */
   get rgb() { return isRgbOpts(this.lastRenderOpts); }
 
@@ -392,6 +398,37 @@ export class RastergeistClient {
     if (!event) return;
     if (event === "labels") this._emit("labels", m.labels, m);
     else this._emit(event, m);
+    this._trackSketch(m);
+  }
+
+  // Only the latest render's analytics are surfaced. Late results of a
+  // superseded render must not overwrite the HUD for the current viewport.
+  _trackSketch(m) {
+    if (m.viewportId !== this._renderSeq) return;
+    if (m.type === "done") {
+      this._sketch = m.sketch ? { ...m.sketch, bins: [...m.sketch.bins] } : null;
+    } else if (m.type === "nativeStyled" && this._sketch && m.bins) {
+      this._sketch = { ...this._sketch, bins: [...m.bins] };
+    } else {
+      return;
+    }
+    if (!this._sketch) return;
+    this._emit("sketch", {
+      viewportId: m.viewportId,
+      reason: m.type === "done" ? "done" : "styled",
+      sketch: this._sketch,
+      rampColors: m.rampColors ?? [],
+    });
+  }
+
+  /**
+   * Stretch the live style to the latest viewport's P2–P98. Returns the merged
+   * style, or null when no completed native sketch has a non-empty range.
+   */
+  autoStretch() {
+    const s = this._sketch;
+    if (!s?.valid || !(s.p2 < s.p98)) return null;
+    return this.setStyle({ vmin: s.p2, vmax: s.p98 });
   }
 
   _onWorkerError(e) {
@@ -477,6 +514,8 @@ export class RastergeistClient {
     delete saved.type;
     if (opts.type === "xyzTile" || opts.type === "run") saved.type = opts.type;
     this.lastRenderOpts = saved;
+    msg.viewportId = ++this._renderSeq;
+    this._sketch = null;
     if (!this._ready) {
       this._queued = msg;
       return false;

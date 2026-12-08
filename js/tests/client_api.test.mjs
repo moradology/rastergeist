@@ -624,3 +624,63 @@ describe("URL hash helpers", () => {
     assert.equal(parseHashState("#%E0%A4%A").scene, null);
   });
 });
+
+describe("viewport sketch", () => {
+  const sketch = (bins) => ({
+    valid: 10, invalid: 2, min: 1, max: 9, mean: 5, stddev: 2, p2: 1.5, p50: 5, p98: 8.5, bins,
+  });
+
+  test("sketch events follow the latest render and its restyles only", async () => {
+    const { client, worker } = await readyClient();
+    const events = [];
+    client.on("sketch", (e) => events.push(e));
+    client.render(BASE);
+    const first = worker.last("nativeTiles3857").viewportId;
+    client.render({ ...BASE, bounds: [1, 1, 101, 101] });
+    const second = worker.last("nativeTiles3857").viewportId;
+    assert.equal(client.renderId, second);
+    assert.ok(second > first);
+
+    // A late result from the superseded render is ignored.
+    worker.emit({ type: "done", viewportId: first, sketch: sketch([9]), rampColors: ["a"], stats: {} });
+    assert.equal(client.sketch, null);
+    assert.equal(events.length, 0);
+
+    worker.emit({ type: "done", viewportId: second, sketch: sketch([1, 2]), rampColors: ["x", "y"], stats: {} });
+    assert.deepEqual(client.sketch, sketch([1, 2]));
+    assert.deepEqual(events.at(-1), {
+      viewportId: second, reason: "done", sketch: sketch([1, 2]), rampColors: ["x", "y"],
+    });
+
+    // A restyle re-bins the same sketch. Moments and percentiles stay fixed.
+    worker.emit({ type: "nativeStyled", viewportId: second, bins: [3, 0], rampColors: ["p", "q"],
+      rows: 0, uploads: 0, gets: 0, styleMs: 0.01 });
+    assert.deepEqual(client.sketch, sketch([3, 0]));
+    assert.equal(events.at(-1).reason, "styled");
+    assert.deepEqual(events.at(-1).rampColors, ["p", "q"]);
+    worker.emit({ type: "nativeStyled", viewportId: first, bins: [7, 7], rows: 0, uploads: 0, gets: 0 });
+    assert.deepEqual(client.sketch.bins, [3, 0]);
+    assert.equal(events.length, 2);
+  });
+
+  test("autoStretch applies P2-P98 as a zero-GET native restyle", async () => {
+    const { client, worker } = await readyClient();
+    assert.equal(client.autoStretch(), null);
+    client.render(BASE);
+    const id = worker.last("nativeTiles3857").viewportId;
+    worker.emit({ type: "done", viewportId: id, sketch: sketch([1]), stats: {} });
+    const style = client.autoStretch();
+    assert.equal(style.vmin, 1.5);
+    assert.equal(style.vmax, 8.5);
+    const posted = worker.last("nativeStyle");
+    assert.equal(posted.style.vmin, 1.5);
+    assert.equal(posted.style.vmax, 8.5);
+    assert.equal(worker.count("nativeTiles3857"), 1);
+
+    // No visible values, or a degenerate range, cannot stretch.
+    client.render(BASE);
+    const next = worker.last("nativeTiles3857").viewportId;
+    worker.emit({ type: "done", viewportId: next, sketch: { ...sketch([0]), p98: 1.5 }, stats: {} });
+    assert.equal(client.autoStretch(), null);
+  });
+});

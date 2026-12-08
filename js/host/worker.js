@@ -64,6 +64,8 @@ const activeControllers = new Map();
 let native = null;
 let nativeMode = false;
 let lastQuery = null;
+let sketchReady = false;
+let rampColors = [];
 let contextLost = false;
 const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
@@ -414,6 +416,7 @@ function retireRun() {
     native.streaming = false;
   }
   currentRun = null;
+  sketchReady = false;
   activeRunId++;
   stepCredit=0;
   for (const wake of stepWaiters.splice(0)) wake();
@@ -455,11 +458,30 @@ function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, disc
       lut = new Uint8Array(memory.buffer, ptr, 1024);
       native.rampKind = rampKind;
     }
+    if (lut) {
+      // Sample 64 LUT entries for the HUD sparkline, one per 1/64 of the stretch.
+      rampColors = Array.from({ length: 64 }, (_, i) => {
+        const offset = 4 * (4 * i + 2);
+        return `rgb(${lut[offset]} ${lut[offset + 1]} ${lut[offset + 2]})`;
+      });
+    }
     native.style(vmin, vmax, resample === 1 && !isDiscrete, lut, isDiscrete);
     requestDraw();
   } finally {
     if (ptr) wasm.rg_free(ptr, 1024);
   }
+}
+
+function sketchBins({ vmin, vmax }) {
+  const n = wasm.rg_last_sketch_rebin(handle, vmin, vmax, histPtr, 64);
+  return Array.from(new Uint32Array(memory.buffer, histPtr, n));
+}
+
+function readSketch(style) {
+  if (!wasm.rg_last_sketch_summary(handle, histPtr)) return null;
+  const [valid, invalid, min, max, mean, stddev, p2, p50, p98] =
+    new Float64Array(memory.buffer, histPtr, 10);
+  return { valid, invalid, min, max, mean, stddev, p2, p50, p98, bins: sketchBins(style) };
 }
 
 async function submit(msg) {
@@ -539,8 +561,11 @@ self.onmessage = async (ev) => {
       Object.assign(lastQuery, msg.style);
       if (native && !contextLost) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
+        const start = performance.now();
         updateStyle(lastQuery);
-        self.postMessage({ type: "nativeStyled", rows: liveCounters().rows - before.rows,
+        const bins = sketchReady ? sketchBins(lastQuery) : null;
+        const styleMs = performance.now() - start;
+        self.postMessage({ type: "nativeStyled", bins, rampColors, styleMs, viewportId: lastQuery.viewportId, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets });
       }
     }
@@ -1066,8 +1091,10 @@ function runQuery(msg) {
         };
         const nbins = wasm.rg_last_histogram(handle, histPtr, 64);
         const histogram = Array.from(new Uint32Array(memory.buffer, histPtr, nbins));
+        const sketch = nativeMode ? readSketch(msg) : null;
+        sketchReady = !!sketch;
         self.postMessage({
-          type: "done",proof:liveCounters(),stripBytes,
+          type: "done", sketch, rampColors, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
           firstEmitMs,
           totalBytesIn,

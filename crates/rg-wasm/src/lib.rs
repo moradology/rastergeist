@@ -1384,6 +1384,59 @@ pub extern "C" fn rg_last_histogram(
     n
 }
 
+/// Last completed native viewport. An empty viewport has counts of zero and NaN statistics.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_sketch_summary(handle: *const EngineHandle, out_f64_10: *mut f64) -> u32 {
+    let Some(sketch) =
+        (unsafe { handle.as_ref() }).and_then(|h| h.last_stats.as_ref()?.sketch.as_ref())
+    else {
+        return 0;
+    };
+    if out_f64_10.is_null() {
+        return 0;
+    }
+    let observed = |v| if sketch.valid_count == 0 { f64::NAN } else { v };
+    let percentile = |q| sketch.quantile(q).map_or(f64::NAN, f64::from);
+    let values = [
+        sketch.valid_count as f64,
+        sketch.invalid_count as f64,
+        observed(sketch.min_val),
+        observed(sketch.max_val),
+        observed(sketch.mean),
+        sketch.stddev(),
+        percentile(0.02),
+        percentile(0.5),
+        percentile(0.98),
+        sketch.bucket_count() as f64,
+    ];
+    unsafe {
+        out_f64_10.cast::<[f64; 10]>().write_unaligned(values);
+    }
+    1
+}
+
+/// Copy a re-binned view of the completed sketch into caller-owned aligned u32 storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_sketch_rebin(
+    handle: *const EngineHandle,
+    vmin: f32,
+    vmax: f32,
+    out_ptr: *mut u32,
+    max_bins: u32,
+) -> u32 {
+    let Some(sketch) =
+        (unsafe { handle.as_ref() }).and_then(|h| h.last_stats.as_ref()?.sketch.as_ref())
+    else {
+        return 0;
+    };
+    if out_ptr.is_null() || !out_ptr.is_aligned() || max_bins as usize > isize::MAX as usize / 4 {
+        return 0;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, max_bins as usize) };
+    sketch.rebin(vmin, vmax, out);
+    max_bins
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_arena_used(handle: *const EngineHandle) -> usize {
     if handle.is_null() {
