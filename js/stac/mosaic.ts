@@ -8,6 +8,25 @@ export const EARTH_SEARCH_V1_ENDPOINT =
 
 const ORIGIN_SHIFT = 20037508.342789244;
 const MAX_MERCATOR_LAT = 85.0511287798066;
+const EARTH_RADIUS_KM = 6378.137;
+
+// Scene selection: samples over the viewport, and the smallest share of it worth one more scene.
+const VIEW_SAMPLES = 7000;
+const VIEW_MIN_GAIN = 0.0006;
+const GRID_CELL_SAMPLES = 1024;
+const GRID_CELL_MIN_GAIN = 0.02;
+const CLOUD_HALF_WEIGHT = 8;
+const AGE_HALF_WEIGHT_DAYS = 20;
+const EQUIVALENT_GAIN = 0.98;
+const VAGUE_NODATA_PERCENT = 20;
+
+// Gap-fill discovery: samples over the searched area and the empty share that justifies a query.
+const GAP_SAMPLES = 2304;
+const GAP_MIN_FRACTION = 0.004;
+const GAP_MAX_PAGE = 200;
+const GAP_ROUNDS = 2;
+/** Ground area one result item is expected to resolve (about 8 candidates per 100 km tile). */
+const GAP_KM2_PER_ITEM = 1250;
 
 /** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
 export const MAX_MOSAIC_SCENES = 256;
@@ -87,8 +106,18 @@ export interface StacMosaicFilter {
   dateRange?: StacDateRange;
   /** Priority criterion: `"cloud"` (lowest cloud cover on top) or `"newest"` (most recent on top). */
   sortBy?: "cloud" | "newest";
-  /** Keep only the highest-priority item per `properties["grid:code"]` (default: true). */
+  /**
+   * Drop redundant scenes (default: true): per `properties["grid:code"]`, keep the best item
+   * plus any that add footprint (complementary partial swaths). With `coverageBounds3857`,
+   * items that have a `geometry` are instead chosen across all grid cells to cover that area.
+   * `false` keeps every matching item.
+   */
   dedupeByGridCode?: boolean;
+  /**
+   * EPSG:3857 area to cover when dropping redundant scenes (`buildVisibleMosaic` sets it to
+   * the viewport). Scenes are chosen to cover it with as few as possible.
+   */
+  coverageBounds3857?: readonly [number, number, number, number];
   /** Maximum number of scenes to retain after filtering and deduplication. */
   maxScenes?: number;
   /** Asset keys that must exist on every kept item (e.g. `["red", "nir"]`). */
@@ -364,7 +393,16 @@ interface ItemMeta {
   timeStart: number | null;
   timeEnd: number | null;
   cloud: number | null;
+  /** Valid-data polygons in EPSG:3857 (each: exterior ring then holes), else the bbox. */
+  footprint: Footprint | undefined;
+  /** True when `footprint` comes from `geometry`; a bbox cannot prove a scene redundant. */
+  exact: boolean;
+  /** No usable `geometry` and much of the bbox is nodata, somewhere unknown. */
+  vague: boolean;
 }
+
+/** Polygons of flat `[x0, y0, x1, y1, ...]` rings. */
+type Footprint = Float64Array[][];
 
 type MetaLookup = (item: StacItem) => ItemMeta;
 
@@ -372,13 +410,319 @@ function computeItemMeta(item: StacItem): ItemMeta {
   const instant = parseTimestamp(item.properties?.datetime);
   const start = instant ?? parseTimestamp(item.properties?.start_datetime);
   const end = instant ?? parseTimestamp(item.properties?.end_datetime);
+  const bounds3857 = bboxTo3857(item.bbox);
+  const geometry = geometryFootprint(item.geometry);
+  const nodata = item.properties?.["s2:nodata_pixel_percentage"];
   return {
-    bounds3857: bboxTo3857(item.bbox),
+    bounds3857,
     timestamp: getItemTimestamp(item),
     timeStart: start ?? end,
     timeEnd: end ?? start,
     cloud: getCloudCover(item),
+    footprint: geometry ?? (bounds3857 ? [[rectRing(bounds3857)]] : undefined),
+    exact: geometry !== undefined,
+    vague: !geometry && typeof nodata === "number" && nodata > VAGUE_NODATA_PERCENT,
   };
+}
+
+function rectRing(b: readonly [number, number, number, number]): Float64Array {
+  return Float64Array.of(b[0], b[1], b[2], b[1], b[2], b[3], b[0], b[3]);
+}
+
+/**
+ * A GeoJSON `Polygon`/`MultiPolygon` as EPSG:3857 rings, or undefined when it is absent,
+ * malformed, or crosses the antimeridian unsplit.
+ */
+function geometryFootprint(geometry: unknown): Footprint | undefined {
+  const g = geometry as { type?: unknown; coordinates?: unknown } | null | undefined;
+  if (!g || !Array.isArray(g.coordinates)) return undefined;
+  const polygons: unknown[] =
+    g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+  const out: Footprint = [];
+  for (const polygon of polygons) {
+    if (!Array.isArray(polygon)) return undefined;
+    const rings: Float64Array[] = [];
+    for (const ring of polygon) {
+      if (!Array.isArray(ring) || ring.length < 3) return undefined;
+      const flat = new Float64Array(ring.length * 2);
+      let prevLon: number | undefined;
+      for (let i = 0; i < ring.length; i++) {
+        const lon = Number(ring[i]?.[0]);
+        const lat = Number(ring[i]?.[1]);
+        if (!Number.isFinite(lon) || !Number.isFinite(lat)) return undefined;
+        if (prevLon !== undefined && Math.abs(lon - prevLon) > 180) return undefined;
+        prevLon = lon;
+        const [x, y] = lonLatTo3857(lon, lat);
+        flat[2 * i] = x;
+        flat[2 * i + 1] = y;
+      }
+      rings.push(flat);
+    }
+    if (rings.length) out.push(rings);
+  }
+  return out.length ? out : undefined;
+}
+
+/** A regular grid of sample points (cell centers) over EPSG:3857 bounds. */
+interface SampleGrid {
+  bounds: readonly [number, number, number, number];
+  nx: number;
+  ny: number;
+}
+
+function sampleGrid(bounds: readonly [number, number, number, number], cells: number): SampleGrid {
+  const aspect = (bounds[2] - bounds[0]) / (bounds[3] - bounds[1]);
+  const side = Math.max(8, Math.min(512, Math.round(Math.sqrt(cells * aspect)) || 8));
+  return { bounds, nx: side, ny: Math.max(8, Math.min(512, Math.round(cells / side))) };
+}
+
+/** Last rasterization of each footprint, so filter changes over a still viewport reuse it. */
+const rasterCache = new WeakMap<Footprint, { grid: string; runs: number[] }>();
+
+function rasterizeCached(footprint: Footprint, grid: SampleGrid): number[] {
+  const key = `${grid.bounds.join()},${grid.nx},${grid.ny}`;
+  const hit = rasterCache.get(footprint);
+  if (hit?.grid === key) return hit.runs;
+  const runs = rasterize(footprint, grid);
+  rasterCache.set(footprint, { grid: key, runs });
+  return runs;
+}
+
+/**
+ * The grid cells whose centers lie inside `footprint` (even-odd per polygon, so holes are
+ * excluded), as flat `[start, end)` cell-index runs.
+ */
+function rasterize(footprint: Footprint, grid: SampleGrid): number[] {
+  const { bounds, nx, ny } = grid;
+  const dx = (bounds[2] - bounds[0]) / nx;
+  const dy = (bounds[3] - bounds[1]) / ny;
+  const runs: number[] = [];
+  for (const rings of footprint) {
+    // Walk each edge over just the rows it crosses, collecting every row's crossings.
+    const rows: number[][] = [];
+    for (const ring of rings) {
+      for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+        const xi = ring[i]!;
+        const yi = ring[i + 1]!;
+        const xj = ring[j]!;
+        const yj = ring[j + 1]!;
+        if (yi === yj) continue;
+        // Rows whose center lies in the half-open range [min, max) of the edge.
+        const from = Math.max(0, Math.ceil((Math.min(yi, yj) - bounds[1]) / dy - 0.5));
+        const to = Math.min(ny, Math.ceil((Math.max(yi, yj) - bounds[1]) / dy - 0.5));
+        const slope = (xj - xi) / (yj - yi);
+        for (let row = from; row < to; row++) {
+          (rows[row] ??= []).push(xi + slope * (bounds[1] + (row + 0.5) * dy - yi));
+        }
+      }
+    }
+    rows.forEach((xs, row) => {
+      if (xs.length === 2) {
+        if (xs[0]! > xs[1]!) xs.reverse();
+      } else xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const from = Math.max(0, Math.ceil((xs[k]! - bounds[0]) / dx - 0.5));
+        const to = Math.min(nx, Math.ceil((xs[k + 1]! - bounds[0]) / dx - 0.5));
+        if (from < to) runs.push(row * nx + from, row * nx + to);
+      }
+    });
+  }
+  return runs;
+}
+
+/** Upper bound on the cells `rasterize` can return: those inside the envelope `b`. */
+function cellsWithin(b: readonly [number, number, number, number], grid: SampleGrid): number {
+  const { bounds, nx, ny } = grid;
+  const dx = (bounds[2] - bounds[0]) / nx;
+  const dy = (bounds[3] - bounds[1]) / ny;
+  const w = Math.min(nx, Math.floor((b[2] - bounds[0]) / dx + 0.5)) - Math.max(0, Math.ceil((b[0] - bounds[0]) / dx - 0.5));
+  const h = Math.min(ny, Math.floor((b[3] - bounds[1]) / dy + 0.5)) - Math.max(0, Math.ceil((b[1] - bounds[1]) / dy - 0.5));
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+function countUncovered(runs: readonly number[], covered: Uint8Array): number {
+  let n = 0;
+  for (let r = 0; r < runs.length; r += 2) {
+    for (let c = runs[r]!; c < runs[r + 1]!; c++) n += 1 - covered[c]!;
+  }
+  return n;
+}
+
+function markCovered(runs: readonly number[], covered: Uint8Array): void {
+  for (let r = 0; r < runs.length; r += 2) covered.fill(1, runs[r]!, runs[r + 1]!);
+}
+
+/**
+ * How much a scene's newly covered area is worth, in (0, 1]: clearer scenes under `"cloud"`,
+ * more recent ones (relative to the newest candidate) under `"newest"`.
+ */
+function sceneWeight(meta: ItemMeta, sortBy: "cloud" | "newest", newestMs: number): number {
+  const cloud = meta.cloud ?? 50;
+  if (sortBy === "cloud") return 1 / (1 + cloud / CLOUD_HALF_WEIGHT);
+  const ageDays = meta.timestamp === null ? 365 : (newestMs - meta.timestamp) / 86400000;
+  return 1 / ((1 + ageDays / AGE_HALF_WEIGHT_DAYS) * (1 + cloud / 50));
+}
+
+/**
+ * Greedy weighted set cover of `bounds` by the footprints of `bestFirst` (priority order),
+ * followed by removal of picks that later picks made redundant. Returns the chosen items,
+ * still best-first.
+ */
+function coverSelect(
+  bestFirst: readonly StacItem[],
+  bounds: readonly [number, number, number, number],
+  sortBy: "cloud" | "newest",
+  metaOf: MetaLookup,
+  maxScenes: number,
+  cells: number,
+  minGainFraction: number,
+): StacItem[] {
+  const grid = sampleGrid(bounds, cells);
+  const total = grid.nx * grid.ny;
+  const minGain = Math.max(1, Math.round(total * minGainFraction));
+  let newestMs = 0;
+  for (const item of bestFirst) newestMs = Math.max(newestMs, metaOf(item).timestamp ?? 0);
+
+  interface Candidate {
+    rank: number;
+    footprint: Footprint;
+    /** Rasterized only once the candidate could actually be chosen. */
+    runs: number[] | undefined;
+    weight: number;
+    /** Upper bound on the cells it can still add (gains only shrink). */
+    gain: number;
+    taken: boolean;
+  }
+  const candidates: Candidate[] = [];
+  bestFirst.forEach((item, rank) => {
+    const meta = metaOf(item);
+    if (!meta.footprint) return;
+    // The bbox bounds the geometry; without one, any cell is possible.
+    const gain = meta.bounds3857 ? cellsWithin(meta.bounds3857, grid) : total;
+    if (gain < minGain) return;
+    const weight = sceneWeight(meta, sortBy, newestMs);
+    candidates.push({ rank, footprint: meta.footprint, runs: undefined, weight, gain, taken: false });
+  });
+
+  const covered = new Uint8Array(total);
+  const refresh = (c: Candidate): number =>
+    (c.gain = countUncovered((c.runs ??= rasterizeCached(c.footprint, grid)), covered));
+  // Max-heap on `gain * weight`, then priority.
+  const before = (a: Candidate, b: Candidate) =>
+    a.gain * a.weight - b.gain * b.weight || b.rank - a.rank;
+  const heap = [...candidates].sort((a, b) => before(b, a));
+  const siftDown = () => {
+    let i = 0;
+    for (;;) {
+      let top = i;
+      for (let child = 2 * i + 1; child <= 2 * i + 2 && child < heap.length; child++) {
+        if (before(heap[child]!, heap[top]!) > 0) top = child;
+      }
+      if (top === i) return;
+      [heap[i], heap[top]] = [heap[top]!, heap[i]!];
+      i = top;
+    }
+  };
+  const pop = () => {
+    const last = heap.pop()!;
+    if (!heap.length) return;
+    heap[0] = last;
+    siftDown();
+  };
+
+  const picks: Candidate[] = [];
+  while (picks.length < maxScenes && heap.length) {
+    let best = heap[0]!;
+    if (best.taken) {
+      pop();
+      continue;
+    }
+    const bound = best.gain;
+    if (refresh(best) !== bound || best.gain < minGain) {
+      if (best.gain < minGain) pop();
+      else siftDown();
+      continue;
+    }
+    // A higher-priority scene adding (almost) the same ground wins.
+    for (const c of candidates) {
+      if (c.rank >= best.rank) break;
+      if (c.taken || c.gain < best.gain * EQUIVALENT_GAIN) continue;
+      if (refresh(c) >= best.gain * EQUIVALENT_GAIN) {
+        best = c;
+        break;
+      }
+    }
+    best.taken = true;
+    markCovered(best.runs!, covered);
+    picks.push(best);
+  }
+
+  // Drop picks whose ground the others cover, lowest priority first.
+  picks.sort((a, b) => a.rank - b.rank);
+  const depth = new Uint16Array(total);
+  for (const { runs } of picks) {
+    for (let r = 0; r < runs!.length; r += 2) {
+      for (let c = runs![r]!; c < runs![r + 1]!; c++) depth[c]!++;
+    }
+  }
+  const kept: StacItem[] = [];
+  for (let i = picks.length - 1; i >= 0; i--) {
+    const { rank } = picks[i]!;
+    const runs = picks[i]!.runs!;
+    let unique = 0;
+    for (let r = 0; r < runs.length; r += 2) {
+      for (let c = runs[r]!; c < runs[r + 1]!; c++) if (depth[c] === 1) unique++;
+    }
+    if (unique >= minGain) {
+      kept.push(bestFirst[rank]!);
+      continue;
+    }
+    for (let r = 0; r < runs.length; r += 2) {
+      for (let c = runs[r]!; c < runs[r + 1]!; c++) depth[c]!--;
+    }
+  }
+  return kept.reverse();
+}
+
+/**
+ * Redundancy removal without a target area: within each `grid:code`, keep only scenes that
+ * add footprint. Items without a code are all kept; a group without any footprint keeps its
+ * best item. A mostly-nodata item of unknown shape never outranks a fuller one.
+ */
+function dedupeWithinGridCells(
+  bestFirst: readonly StacItem[],
+  sortBy: "cloud" | "newest",
+  metaOf: MetaLookup,
+): StacItem[] {
+  const groups = new Map<string, StacItem[]>();
+  const keep = new Set<StacItem>();
+  for (const item of bestFirst) {
+    const code = item.properties?.["grid:code"];
+    if (typeof code !== "string" || !code.trim()) {
+      keep.add(item);
+      continue;
+    }
+    const group = groups.get(code);
+    if (group) group.push(item);
+    else groups.set(code, [item]);
+  }
+  for (const group of groups.values()) {
+    group.sort((a, b) => Number(metaOf(a).vague) - Number(metaOf(b).vague));
+    let union: [number, number, number, number] | undefined;
+    for (const item of group) {
+      const b = metaOf(item).bounds3857;
+      if (!b) continue;
+      union = union
+        ? [Math.min(union[0], b[0]), Math.min(union[1], b[1]), Math.max(union[2], b[2]), Math.max(union[3], b[3])]
+        : b;
+    }
+    const chosen =
+      group.length > 1 && union
+        ? coverSelect(group, union, sortBy, metaOf, group.length, GRID_CELL_SAMPLES, GRID_CELL_MIN_GAIN)
+        : [];
+    for (const item of chosen.length ? chosen : [group[0]!]) keep.add(item);
+  }
+  return bestFirst.filter((item) => keep.has(item));
 }
 
 /**
@@ -543,6 +887,7 @@ function orderStacItems(
   items: readonly StacItem[],
   filter: StacMosaicFilter,
   metaOf: MetaLookup,
+  excluded?: ExcludedScene[],
 ): StacItem[] {
   const {
     maxCloudCover,
@@ -605,24 +950,46 @@ function orderStacItems(
     return a.id.localeCompare(b.id);
   });
 
+  const cap =
+    typeof maxScenes === "number" && Number.isFinite(maxScenes)
+      ? Math.max(0, Math.floor(maxScenes))
+      : Number.POSITIVE_INFINITY;
+  const area = filter.coverageBounds3857;
   let selected: StacItem[];
-  if (dedupeByGridCode) {
-    const seenGridCodes = new Set<string>();
-    selected = [];
-    for (const item of bestFirst) {
-      const code = item.properties?.["grid:code"];
-      if (typeof code === "string" && code.trim()) {
-        if (seenGridCodes.has(code)) continue;
-        seenGridCodes.add(code);
+  if (!dedupeByGridCode) {
+    selected = bestFirst.slice(0, cap);
+  } else if (area && area[2] > area[0] && area[3] > area[1]) {
+    // One formula env serves every scene, so only one band scaling can cover: the most common
+    // one (ties: the higher priority), so a lone odd scene cannot empty the mosaic.
+    const scaling = (item: StacItem) => {
+      let out = "";
+      for (const key of requiredAssets) {
+        const band = item.assets[key]?.["raster:bands"]?.[0];
+        out += `${band?.scale ?? 1},${band?.offset ?? 0};`;
       }
-      selected.push(item);
+      return out;
+    };
+    const keys = bestFirst.map(scaling);
+    const counts = new Map<string, number>();
+    for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+    let reference = "";
+    for (const [key, n] of counts) if (n > (counts.get(reference) ?? 0)) reference = key;
+    const usable: StacItem[] = [];
+    bestFirst.forEach((item, i) => {
+      if (keys[i] === reference) usable.push(item);
+      else excluded?.push({ id: item.id, reason: "band-scaling" });
+    });
+    const exact = usable.filter((item) => metaOf(item).exact);
+    const keep = new Set(coverSelect(exact, area, sortBy, metaOf, cap, VIEW_SAMPLES, VIEW_MIN_GAIN));
+    const taken = new Set(Array.from(keep, (item) => item.properties["grid:code"]));
+    const boxed = usable.filter((item) => !metaOf(item).exact);
+    for (const item of dedupeWithinGridCells(boxed, sortBy, metaOf)) {
+      const code = item.properties["grid:code"];
+      if (!code || !taken.has(code)) keep.add(item);
     }
+    selected = usable.filter((item) => keep.has(item)).slice(0, cap);
   } else {
-    selected = bestFirst;
-  }
-
-  if (typeof maxScenes === "number" && Number.isFinite(maxScenes)) {
-    selected = selected.slice(0, Math.max(0, Math.floor(maxScenes)));
+    selected = dedupeWithinGridCells(bestFirst, sortBy, metaOf).slice(0, cap);
   }
 
   // Convert best-first into painter's order (bottom -> top), the order `render({ mosaic })` expects.
@@ -662,6 +1029,7 @@ function buildMosaicWithMeta(
     throw new RangeError(`At most ${MAX_SCENE_INPUTS} assets per mosaic scene (got ${assetKeys.length})`);
   }
   const bandNames = opts.bandNames ?? {};
+  const excluded: ExcludedScene[] = [];
 
   const ordered = opts.filter
     ? orderStacItems(
@@ -673,10 +1041,10 @@ function buildMosaicWithMeta(
             : assetKeys,
         },
         metaOf,
+        excluded,
       )
     : [...items];
 
-  const excluded: ExcludedScene[] = [];
   type Candidate = Omit<MosaicSceneSpec, "painterOrder">;
   const candidates: Candidate[] = [];
   for (const item of ordered) {
@@ -827,10 +1195,21 @@ export interface LazyStacCatalogOptions {
    */
   maxRegions?: number;
   /**
-   * Per-request timeout in ms (default: 15000; `0` or `Infinity` disables). A timed-out search
-   * rejects every caller waiting on it with a `TimeoutError`.
+   * Deadline per discovery in ms (default: 15000; `0` or `Infinity` disables). If the first page
+   * has not arrived, every caller waiting on it rejects with a `TimeoutError`; later expiry
+   * keeps what was found.
    */
   timeoutMs?: number;
+  /**
+   * Most follow-up searches per discovery (default: 8; `0` disables). They run only when the
+   * first page was truncated and part of the searched area has no clear scene yet.
+   */
+  maxGapRequests?: number;
+  /**
+   * Cloud cover (%) a scene may have to count as filling a gap, and the cap of follow-up
+   * searches (default: 15; never looser than the search's own cap).
+   */
+  gapCloudCover?: number;
 }
 
 /**
@@ -855,7 +1234,10 @@ export interface EnsureCoverageOptions extends CoverageQuery {
    * sharing it has abandoned it; callers that passed no signal keep it alive.
    */
   signal?: AbortSignal;
-  /** Timeout for a search this call starts (default: the catalog's `timeoutMs`). */
+  /**
+   * Deadline for a discovery this call starts (default: the catalog's `timeoutMs`). Once the
+   * first page has arrived, expiry keeps what was found instead of rejecting.
+   */
   timeoutMs?: number;
 }
 
@@ -926,11 +1308,15 @@ interface InFlightSearch {
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
  *   also counts only while every item its search returned is still cached; evicting one drops it.
- * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
+ * - Gap-fill discovery: when the first page is truncated and parts of the padded region have no
+ *   scene with cloud cover <= `gapCloudCover`, up to `maxGapRequests` follow-up searches query
+ *   just those parts, in parallel. A failed or timed-out follow-up keeps the results found but
+ *   leaves the region uncovered, so it is retried.
+ * - One discovery per region: concurrent `ensureCoverage` calls whose viewport lies inside an
  *   in-flight search's padded bounds (exactly the same search parameters) share it.
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
- *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
+ *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted discoveries never enter the cache.
  * - Items are treated as immutable: their EPSG:3857 bbox, timestamp and cloud cover are derived
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
@@ -945,6 +1331,8 @@ export class LazyStacCatalog {
   private readonly maxItems: number;
   private readonly maxRegions: number;
   private readonly timeoutMs: number;
+  private readonly maxGapRequests: number;
+  private readonly gapCloudCover: number;
 
   /** Insertion order is recency order: the first entry is the least recently used. */
   private readonly itemsById = new Map<string, CachedItem>();
@@ -977,6 +1365,12 @@ export class LazyStacCatalog {
     this.maxRegions = positiveInteger(opts.maxRegions, 256);
     this.timeoutMs =
       typeof opts.timeoutMs === "number" && opts.timeoutMs >= 0 ? opts.timeoutMs : 15000;
+    this.maxGapRequests =
+      typeof opts.maxGapRequests === "number" && opts.maxGapRequests >= 0
+        ? Math.floor(opts.maxGapRequests)
+        : 8;
+    this.gapCloudCover =
+      typeof opts.gapCloudCover === "number" && Number.isFinite(opts.gapCloudCover) ? opts.gapCloudCover : 15;
   }
 
   get size(): number {
@@ -1166,7 +1560,8 @@ export class LazyStacCatalog {
     opts: BuildVisibleMosaicOptions = {},
   ): BuiltMosaic {
     const visible = this.visibleItems(viewportBounds3857, opts.query);
-    return buildMosaicWithMeta(visible, opts, this.metaOf);
+    const filter = opts.filter && { coverageBounds3857: viewportBounds3857, ...opts.filter };
+    return buildMosaicWithMeta(visible, filter ? { ...opts, filter } : opts, this.metaOf);
   }
 
   /** Resolve `query` against the catalog's collections, limit, datetime and base query. */
@@ -1225,39 +1620,178 @@ export class LazyStacCatalog {
         timeoutMs,
       );
     }
-    // Rejects as soon as the controller aborts, even if `fetchImpl` ignores the signal.
-    const aborted = new Promise<never>((_, reject) => {
-      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
-    });
-    const response = searchStac(this.endpoint, req, this.fetchImpl, { signal: controller.signal });
-    response.catch(() => undefined);
     const search: InFlightSearch = {
       params,
       bounds,
       controller,
       waiters: 0,
       settled: false,
-      promise: Promise.race([response, aborted])
-        .then((collection) => {
-          this.stacQueries++;
-          const returned = collection.features.length;
-          const matched = collection.numberMatched ?? collection.context?.matched;
-          const complete =
-            typeof matched === "number" && Number.isFinite(matched)
-              ? matched <= returned
-              : returned < (req.limit ?? Number.POSITIVE_INFINITY);
-          const added = this.cacheItems(collection.features, this.newRegion(bounds, params, complete));
-          return this.result(true, false, added);
-        })
-        .finally(() => {
-          search.settled = true;
-          clearTimeout(timer);
-          this.inFlight.delete(search);
-        }),
+      promise: this.discover(params, bounds, req, controller.signal).finally(() => {
+        search.settled = true;
+        clearTimeout(timer);
+        this.inFlight.delete(search);
+      }),
     };
     search.promise.catch(() => undefined);
     this.inFlight.add(search);
     return search;
+  }
+
+  /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
+  private async request(req: StacSearchRequest, signal: AbortSignal): Promise<StacFeatureCollection> {
+    if (signal.aborted) throw signal.reason;
+    let onAbort = () => {};
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const response = searchStac(this.endpoint, req, this.fetchImpl, { signal });
+    response.catch(() => undefined);
+    try {
+      const collection = await Promise.race([response, aborted]);
+      if (signal.aborted) throw signal.reason;
+      this.stacQueries++;
+      return collection;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * One discovery: the search itself, then targeted gap-fill searches if its page was
+   * truncated. Everything is cached at once. The area counts as covered only if no follow-up
+   * failed or timed out; an abort caches nothing.
+   */
+  private async discover(
+    params: SearchParams,
+    bounds: [number, number, number, number],
+    req: StacSearchRequest,
+    signal: AbortSignal,
+  ): Promise<EnsureCoverageResult> {
+    const first = await this.request(req, signal);
+    const complete = isComplete(first, req.limit);
+    const found = [...first.features];
+    let failed = false;
+    const reused: string[] = [];
+    if (!complete && this.maxGapRequests > 0) {
+      failed = await this.fillGaps(params, bounds, first.features, signal, found, reused);
+      if (signal.aborted && !isTimeoutError(signal.reason)) throw signal.reason;
+    }
+    // Cached scenes that made a follow-up unnecessary are part of the claim: evicting one
+    // invalidates the region, and one already evicted voids it.
+    const claim = !failed && reused.every((id) => this.itemsById.has(id));
+    const region = claim ? this.newRegion(bounds, params, complete) : undefined;
+    if (region) {
+      for (const id of reused) {
+        region.itemIds.add(id);
+        this.itemsById.get(id)!.regions.add(region);
+      }
+    }
+    return this.result(true, false, this.cacheItems(found, region));
+  }
+
+  /**
+   * Query the parts of `bounds` that no clear scene covers yet, in parallel, for scenes older
+   * than those already returned there. Appends to `found` and `reused`; true if any failed.
+   */
+  private async fillGaps(
+    params: SearchParams,
+    bounds: [number, number, number, number],
+    first: readonly StacItem[],
+    signal: AbortSignal,
+    found: StacItem[],
+    reused: string[],
+  ): Promise<boolean> {
+    // An area needing more scenes than one mosaic can hold is not worth filling in.
+    const sizes = first.flatMap((item) => {
+      const b = item ? bboxTo3857(item.bbox) : undefined;
+      return b ? [groundAreaKm2(b)] : [];
+    });
+    const typical = sizes.sort((a, b) => a - b)[sizes.length >> 1];
+    if (typical !== undefined && groundAreaKm2(bounds) > MAX_MOSAIC_SCENES * typical) return false;
+    const grid = sampleGrid(bounds, GAP_SAMPLES);
+    const covered = new Uint8Array(grid.nx * grid.ny);
+    // Collections without cloud cover (radar, elevation) are never filtered by it.
+    const optical = first.some((item) => getCloudCover(item) !== null);
+    const target = Math.min(params.cloud, this.gapCloudCover);
+    const interval = params.request.datetime ? parseDatetimeInterval(params.request.datetime) : null;
+    const cover = (meta: ItemMeta): number => {
+      if (!meta.footprint || meta.vague || (optical && (meta.cloud === null || meta.cloud > target))) return 0;
+      const runs = rasterize(meta.footprint, grid);
+      const gain = countUncovered(runs, covered);
+      if (gain) markCovered(runs, covered);
+      return gain;
+    };
+    for (const item of first) if (item) cover(computeItemMeta(item));
+    // Scenes this catalog already holds from the same kind of search.
+    for (const [id, entry] of this.itemsById) {
+      const meta = entry.meta;
+      if (!meta.bounds3857 || !bboxesIntersect(meta.bounds3857, bounds)) continue;
+      if (![...entry.regions].some((r) => r.params.familyKey === params.familyKey)) continue;
+      if (interval && (meta.timeStart === null || meta.timeEnd! < interval[0] || meta.timeStart > interval[1])) continue;
+      if (cover(meta)) reused.push(id);
+    }
+
+    const limit = params.request.limit ?? this.limit;
+    const pageSize = Math.max(limit, Math.min(2 * limit, GAP_MAX_PAGE));
+    const query =
+      optical && Number.isFinite(target)
+        ? { ...(params.request.query ?? {}), "eo:cloud_cover": { lte: target } }
+        : params.request.query;
+    const minGap = Math.max(2, Math.round(covered.length * GAP_MIN_FRACTION));
+    let budget = this.maxGapRequests;
+    let failed = false;
+    // Each area to refine: its empty cells and the oldest acquisition already seen there.
+    let areas = [{ cells: emptyCells(covered), before: oldestIfDescending(first) }];
+    for (let round = 0; round < GAP_ROUNDS && areas.length && budget > 0 && !signal.aborted; round++) {
+      const jobs: Array<{ cells: number[]; before: number | null }> = [];
+      for (const area of areas) {
+        // Going further back costs another round-trip, so it takes a bigger hole.
+        if (area.cells.length < (round ? 4 * minGap : minGap)) continue;
+        const wanted = Math.ceil(groundAreaKm2(cellBounds(area.cells, grid)) / (pageSize * GAP_KM2_PER_ITEM));
+        const parts = splitCells(area.cells, grid, Math.max(1, Math.min(wanted, budget - jobs.length)));
+        for (const cells of parts) if (jobs.length < budget) jobs.push({ cells, before: area.before });
+      }
+      budget -= jobs.length;
+      const results = await Promise.all(
+        jobs.map(async (job) => {
+          const datetime = olderThan(params.request.datetime, job.before);
+          try {
+            const page = await this.request(
+              {
+                ...params.request,
+                limit: pageSize,
+                ...(query ? { query } : {}),
+                ...(datetime ? { datetime } : {}),
+                bbox: bounds3857ToBbox4326(cellBounds(job.cells, grid)),
+              },
+              signal,
+            );
+            return { job, page };
+          } catch {
+            failed = true;
+            return null;
+          }
+        }),
+      );
+      areas = [];
+      for (const result of results) {
+        if (!result) continue;
+        const { job, page } = result;
+        for (const item of page.features) {
+          if (!item) continue;
+          found.push(item);
+          cover(computeItemMeta(item));
+        }
+        const left = job.cells.filter((c) => !covered[c]);
+        const before = oldestIfDescending(page.features);
+        // Dig further back only while there is more to get and it is helping.
+        if (!isComplete(page, pageSize) && left.length < job.cells.length && before !== null) {
+          areas.push({ cells: left, before });
+        }
+      }
+    }
+    return failed;
   }
 
   private wait(
@@ -1350,6 +1884,104 @@ export class LazyStacCatalog {
 function regionCovers(region: CoveredRegion, params: SearchParams): boolean {
   if (region.params.key === params.key) return true;
   return region.complete && region.params.familyKey === params.familyKey && region.params.cloud >= params.cloud;
+}
+
+/** True when a search returned every match rather than a page cut off by its `limit`. */
+function isComplete(page: StacFeatureCollection, limit: number | undefined): boolean {
+  const returned = page.features.length;
+  const matched = page.numberMatched ?? page.context?.matched;
+  return typeof matched === "number" && Number.isFinite(matched)
+    ? matched <= returned
+    : returned < (limit ?? Number.POSITIVE_INFINITY);
+}
+
+/** The oldest timestamp of a newest-first page, or null if the page is not ordered that way. */
+function oldestIfDescending(items: readonly StacItem[]): number | null {
+  let previous = Number.POSITIVE_INFINITY;
+  for (const item of items) {
+    const ts = item ? getItemTimestamp(item) : null;
+    if (ts === null || ts > previous) return null;
+    previous = ts;
+  }
+  return Number.isFinite(previous) ? previous : null;
+}
+
+/** `datetime` narrowed to end at `before`; unchanged when that cannot be expressed. */
+function olderThan(datetime: string | undefined, before: number | null): string | undefined {
+  if (before === null) return datetime;
+  const [start, end] = (datetime ? parseDatetimeInterval(datetime) : null) ?? [
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+  ];
+  if (before < start || before >= end) return datetime;
+  const from = Number.isFinite(start) ? new Date(start).toISOString() : "..";
+  return `${from}/${new Date(before).toISOString()}`;
+}
+
+function emptyCells(covered: Uint8Array): number[] {
+  const out: number[] = [];
+  for (let c = 0; c < covered.length; c++) if (!covered[c]) out.push(c);
+  return out;
+}
+
+/** EPSG:3857 envelope of whole grid cells. */
+function cellBounds(cells: readonly number[], grid: SampleGrid): [number, number, number, number] {
+  const { bounds, nx, ny } = grid;
+  let x0 = nx;
+  let y0 = ny;
+  let x1 = 0;
+  let y1 = 0;
+  for (const c of cells) {
+    const x = c % nx;
+    const y = (c - x) / nx;
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x + 1);
+    y1 = Math.max(y1, y + 1);
+  }
+  const dx = (bounds[2] - bounds[0]) / nx;
+  const dy = (bounds[3] - bounds[1]) / ny;
+  return [bounds[0] + x0 * dx, bounds[1] + y0 * dy, bounds[0] + x1 * dx, bounds[1] + y1 * dy];
+}
+
+function groundAreaKm2(b: readonly [number, number, number, number]): number {
+  const lat = epsg3857ToLonLat(0, (b[1] + b[3]) / 2)[1];
+  const km = (EARTH_RADIUS_KM / ORIGIN_SHIFT) * Math.PI * Math.cos((lat * Math.PI) / 180);
+  return (b[2] - b[0]) * km * (b[3] - b[1]) * km;
+}
+
+/** Split cells into at most `count` compact groups by repeatedly halving the widest one. */
+function splitCells(cells: number[], grid: SampleGrid, count: number): number[][] {
+  const groups = [cells];
+  while (groups.length < count) {
+    let pick = -1;
+    let span = 1;
+    let alongX = true;
+    let middle = 0;
+    groups.forEach((group, i) => {
+      const b = cellBounds(group, grid);
+      const w = ((b[2] - b[0]) / (grid.bounds[2] - grid.bounds[0])) * grid.nx;
+      const h = ((b[3] - b[1]) / (grid.bounds[3] - grid.bounds[1])) * grid.ny;
+      if (Math.max(w, h) <= span + 0.5) return;
+      pick = i;
+      span = Math.max(w, h);
+      alongX = w >= h;
+      middle = alongX
+        ? (((b[0] + b[2]) / 2 - grid.bounds[0]) / (grid.bounds[2] - grid.bounds[0])) * grid.nx
+        : (((b[1] + b[3]) / 2 - grid.bounds[1]) / (grid.bounds[3] - grid.bounds[1])) * grid.ny;
+    });
+    if (pick < 0) break;
+    const low: number[] = [];
+    const high: number[] = [];
+    for (const c of groups[pick]!) {
+      const x = c % grid.nx;
+      const position = (alongX ? x : (c - x) / grid.nx) + 0.5;
+      (position < middle ? low : high).push(c);
+    }
+    if (!low.length || !high.length) break;
+    groups.splice(pick, 1, low, high);
+  }
+  return groups;
 }
 
 function positiveInteger(value: number | undefined, fallback: number): number {

@@ -400,3 +400,103 @@ test("3D bboxes project; unusable bboxes omit bounds3857 but stay valid scenes",
   const noNir = makeItem({ id: "Z", includeNir: false });
   assert.deepEqual(buildRastergeistMosaic([noNir]).excluded, [{ id: "Z", reason: "missing-asset" }]);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Footprint-aware scene selection
+// ---------------------------------------------------------------------------------------------
+
+const ring = (w, s, e, n) => [[w, s], [e, s], [e, n], [w, n], [w, s]];
+const polygon = (...rings) => ({ type: "Polygon", coordinates: rings });
+const view = bboxTo3857([0, 0, 2, 1]);
+
+/** An item whose valid data is `geometry` (default: its whole bbox). */
+function swath(id, bbox, { geometry = polygon(ring(...bbox)), nodata, ...rest } = {}) {
+  const item = makeItem({ id, bbox, ...rest });
+  item.geometry = geometry;
+  if (nodata !== undefined) item.properties["s2:nodata_pixel_percentage"] = nodata;
+  return item;
+}
+
+function visibleIds(items, filter = {}) {
+  const catalog = new LazyStacCatalog({ fetchImpl: async () => assert.fail("no search expected") });
+  catalog.addItems(items);
+  return catalog.buildVisibleMosaic(view, { filter }).scenes.map((s) => s.id);
+}
+
+test("complementary diagonal swaths of one tile are both kept", () => {
+  const box = [0, 0, 2, 1];
+  const west = swath("west", box, { geometry: polygon([[0, 0], [2, 1], [0, 1], [0, 0]]), cloud: 1 });
+  const east = swath("east", box, { geometry: polygon([[0, 0], [2, 0], [2, 1], [0, 0]]), cloud: 8 });
+  const older = swath("east-older", box, { geometry: east.geometry, cloud: 9 });
+  assert.deepEqual(visibleIds([older, east, west]), ["east", "west"]);
+  // The same without a target area, within the grid cell.
+  assert.deepEqual(filterAndOrderStacItems([older, east, west]).map((i) => i.id), ["east", "west"]);
+  // Turning redundancy removal off keeps everything.
+  assert.equal(visibleIds([older, east, west], { dedupeByGridCode: false }).length, 3);
+});
+
+test("a cloud-free sliver does not displace a full clear scene", () => {
+  const box = [0, 0, 2, 1];
+  const sliver = swath("sliver", box, { geometry: polygon(ring(0, 0, 0.1, 1)), cloud: 0, nodata: 95 });
+  const full = swath("full", box, { cloud: 2 });
+  for (const sortBy of ["cloud", "newest"]) {
+    const ids = visibleIds([sliver, full], { sortBy });
+    assert.ok(ids.includes("full"));
+    assert.ok(ids.length === 1 || ids.at(-1) === "sliver");
+  }
+});
+
+test("scenes adding no ground are dropped across grid cells", () => {
+  const a = swath("a", [0, 0, 1.2, 1], { gridCode: "A", cloud: 1 });
+  const b = swath("b", [0.8, 0, 2, 1], { gridCode: "B", cloud: 2 });
+  const inside = swath("inside", [0.8, 0, 1.2, 1], { gridCode: "C", cloud: 3 });
+  assert.deepEqual(visibleIds([a, b, inside]), ["b", "a"]);
+  // A pick that later picks make redundant is removed again.
+  const middle = swath("middle", [0.2, 0, 1.8, 1], { gridCode: "M", cloud: 0 });
+  const left = swath("left", [0, 0, 1, 1], { gridCode: "L", cloud: 0 });
+  const right = swath("right", [1, 0, 2, 1], { gridCode: "R", cloud: 0 });
+  assert.deepEqual(visibleIds([middle, left, right]).sort(), ["left", "right"]);
+});
+
+test("holes and MultiPolygons are honoured", () => {
+  const box = [0, 0, 2, 1];
+  const holed = swath("holed", box, { geometry: polygon(ring(...box), ring(0.5, 0.25, 1.5, 0.75)), cloud: 0, gridCode: "H" });
+  const plug = swath("plug", [0.5, 0.25, 1.5, 0.75], { cloud: 9, gridCode: "P" });
+  assert.deepEqual(visibleIds([holed, plug]), ["plug", "holed"]);
+  const parts = swath("parts", box, {
+    gridCode: "X",
+    cloud: 0,
+    geometry: { type: "MultiPolygon", coordinates: [[ring(0, 0, 0.6, 1)], [ring(1.4, 0, 2, 1)]] },
+  });
+  const gap = swath("gap", [0.6, 0, 1.4, 1], { cloud: 9, gridCode: "G" });
+  assert.deepEqual(visibleIds([parts, gap]), ["gap", "parts"]);
+});
+
+test("maxScenes keeps the scenes that cover the most", () => {
+  const sliver = swath("sliver", [0, 0, 0.2, 1], { cloud: 0, gridCode: "S" });
+  const big = swath("big", [0.1, 0, 2, 1], { cloud: 5, gridCode: "B" });
+  assert.deepEqual(visibleIds([sliver, big], { maxScenes: 1 }), ["big"]);
+});
+
+test("without geometry, a mostly-nodata scene never outranks a full one", () => {
+  const sliver = swath("sliver", [0, 0, 2, 1], { cloud: 0, nodata: 95 });
+  const full = swath("full", [0, 0, 2, 1], { cloud: 10, nodata: 0 });
+  delete sliver.geometry;
+  delete full.geometry;
+  assert.deepEqual(visibleIds([sliver, full]), ["full"]);
+  // Non-Sentinel items (no nodata figure) and unusable geometry fall back to the bbox.
+  const other = swath("other", [0, 0, 2, 1], { geometry: { type: "Point", coordinates: [1, 1] } });
+  assert.deepEqual(visibleIds([other]), ["other"]);
+});
+
+test("a lone differently-scaled scene cannot empty the mosaic", () => {
+  const odd = swath("odd", [0, 0, 2, 1], { cloud: 0, gridCode: "O" });
+  for (const key of ["red", "nir"]) odd.assets[key]["raster:bands"][0].offset = 0;
+  const a = swath("a", [0, 0, 1, 1], { cloud: 3, gridCode: "A" });
+  const b = swath("b", [1, 0, 2, 1], { cloud: 4, gridCode: "B" });
+  const catalog = new LazyStacCatalog();
+  catalog.addItems([odd, a, b]);
+  const built = catalog.buildVisibleMosaic(view, { filter: {} });
+  assert.deepEqual(built.scenes.map((s) => s.id), ["b", "a"]);
+  assert.deepEqual(built.excluded, [{ id: "odd", reason: "band-scaling" }]);
+});

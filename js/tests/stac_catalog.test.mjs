@@ -523,3 +523,119 @@ test("mosaic.js and mosaic.d.ts are exactly what TypeScript emits for mosaic.ts"
     assert.equal(ts.transpileDeclaration(TS, { compilerOptions }).outputText, DTS);
   }
 });
+
+describe("gap-fill discovery", () => {
+  const half = (id, west, { cloud = 5, datetime = "2026-10-15T18:50:00Z" } = {}) =>
+    makeItem(id, west ? [-120.6, 38.7, -120.1, 39.4] : [-120.1, 38.7, -119.6, 39.4], { cloud, datetime });
+  /** A first page cut off by `limit: 1`, leaving the eastern half empty. */
+  const begin = async (opts = {}, callOpts = { maxCloudCover: 50 }) => {
+    const net = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, limit: 1, ...opts });
+    const pending = catalog.ensureCoverage(TAHOE, callOpts);
+    pending.catch(() => undefined);
+    await flush();
+    net.calls[0].respond([half("W", true)]);
+    await flush();
+    return { ...net, catalog, pending };
+  };
+
+  test("only the empty part is searched, for clear scenes older than those returned", async () => {
+    const { calls, catalog, pending } = await begin();
+    assert.equal(calls.length, 2);
+    const [first, fill] = calls.map((c) => c.body);
+    assert.ok(fill.bbox[0] > first.bbox[0] + 0.15 && fill.bbox[2] === first.bbox[2], "eastern part only");
+    assert.deepEqual(fill.query, { "eo:cloud_cover": { lte: 15 } });
+    assert.equal(fill.datetime, "../2026-10-15T18:50:00.000Z");
+    assert.equal(fill.limit, 2);
+    calls[1].respond([half("E", false)]);
+    const result = await pending;
+    assert.deepEqual([result.added, result.stacQueries], [2, 2]);
+    assert.equal((await catalog.ensureCoverage(inner(TAHOE), { maxCloudCover: 50 })).fetched, false);
+    assert.equal(calls.length, 2);
+  });
+
+  test("the gap cap never loosens the search's own cap; the caller's datetime is kept", async () => {
+    const { calls, pending } = await begin({}, { maxCloudCover: 8, datetime: "2026-01-01T00:00:00Z/.." });
+    assert.deepEqual(calls[1].body.query, { "eo:cloud_cover": { lte: 8 } });
+    assert.equal(calls[1].body.datetime, "2026-01-01T00:00:00.000Z/2026-10-15T18:50:00.000Z");
+    calls[1].respond([]);
+    await pending;
+  });
+
+  test("complete pages, covered areas and maxGapRequests: 0 need no follow-up", async () => {
+    for (const [opts, features] of [
+      [{ limit: 5 }, [half("W", true)]],
+      [{ limit: 2 }, [half("W", true), half("E", false)]],
+      [{ limit: 1, maxGapRequests: 0 }, [half("W", true)]],
+    ]) {
+      let posts = 0;
+      const catalog = new LazyStacCatalog({ ...opts, fetchImpl: async () => (posts++, ok(features)) });
+      await catalog.ensureCoverage(TAHOE);
+      assert.equal(posts, 1);
+    }
+  });
+
+  test("an area far beyond what one mosaic can hold is not gap-filled", async () => {
+    let posts = 0;
+    const catalog = new LazyStacCatalog({ limit: 1, fetchImpl: async () => (posts++, ok([half("W", true)])) });
+    await catalog.ensureCoverage(bboxTo3857([-150, 10, -60, 60]));
+    assert.equal(posts, 1);
+  });
+
+  test("collections without cloud cover are not filtered by it", async () => {
+    const bodies = [];
+    const item = half("W", true);
+    delete item.properties["eo:cloud_cover"];
+    const catalog = new LazyStacCatalog({
+      limit: 1,
+      fetchImpl: async (_u, init) => (bodies.push(JSON.parse(init.body)), ok(bodies.length === 1 ? [item] : [])),
+    });
+    await catalog.ensureCoverage(TAHOE);
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[1].query, undefined);
+  });
+
+  test("cached scenes from earlier searches count, and evicting one voids the claim", async () => {
+    let posts = 0;
+    const catalog = new LazyStacCatalog({ limit: 1, maxItems: 2, fetchImpl: async () => (posts++, ok([half("W", true)])) });
+    catalog.addItems([half("E", false)], inner(TAHOE));
+    await catalog.ensureCoverage(TAHOE);
+    assert.equal(posts, 1);
+    assert.equal(catalog.isCovered(TAHOE), true);
+    catalog.addItems([makeItem("x", [0, 0, 1, 1]), makeItem("y", [2, 0, 3, 1])]);
+    assert.equal(catalog.isCovered(TAHOE), false);
+  });
+
+  test("a failed follow-up keeps what was found but leaves the area uncovered", async () => {
+    const { calls, catalog, pending } = await begin();
+    calls[1].fail(new Error("HTTP 502"));
+    assert.equal((await pending).added, 1);
+    assert.equal(catalog.size, 1);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), false);
+  });
+
+  test("a deadline during follow-ups resolves with the partial result", async () => {
+    const { calls, catalog, pending } = await begin({ timeoutMs: 25 });
+    assert.equal((await pending).added, 1);
+    assert.equal(calls[1].signal.aborted, true);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), false);
+    assert.equal(catalog.pendingRequests, 0);
+  });
+
+  test("abandoning or aborting during follow-ups rejects, aborts them and caches nothing", async () => {
+    const controller = new AbortController();
+    const viaSignal = await begin({}, { maxCloudCover: 50, signal: controller.signal });
+    controller.abort();
+    const viaCatalog = await begin();
+    viaCatalog.catalog.abort();
+    for (const { calls, catalog, pending } of [viaSignal, viaCatalog]) {
+      await assert.rejects(pending, { name: "AbortError" });
+      assert.equal(calls[1].signal.aborted, true);
+      calls[1].respond([half("E", false)]);
+      await flush();
+      assert.equal(catalog.size, 0);
+      assert.equal(catalog.pendingRequests, 0);
+      assert.equal(calls.length, 2);
+    }
+  });
+});

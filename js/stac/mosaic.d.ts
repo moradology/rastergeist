@@ -76,8 +76,18 @@ export interface StacMosaicFilter {
     dateRange?: StacDateRange;
     /** Priority criterion: `"cloud"` (lowest cloud cover on top) or `"newest"` (most recent on top). */
     sortBy?: "cloud" | "newest";
-    /** Keep only the highest-priority item per `properties["grid:code"]` (default: true). */
+    /**
+     * Drop redundant scenes (default: true): per `properties["grid:code"]`, keep the best item
+     * plus any that add footprint (complementary partial swaths). With `coverageBounds3857`,
+     * items that have a `geometry` are instead chosen across all grid cells to cover that area.
+     * `false` keeps every matching item.
+     */
     dedupeByGridCode?: boolean;
+    /**
+     * EPSG:3857 area to cover when dropping redundant scenes (`buildVisibleMosaic` sets it to
+     * the viewport). Scenes are chosen to cover it with as few as possible.
+     */
+    coverageBounds3857?: readonly [number, number, number, number];
     /** Maximum number of scenes to retain after filtering and deduplication. */
     maxScenes?: number;
     /** Asset keys that must exist on every kept item (e.g. `["red", "nir"]`). */
@@ -247,10 +257,21 @@ export interface LazyStacCatalogOptions {
      */
     maxRegions?: number;
     /**
-     * Per-request timeout in ms (default: 15000; `0` or `Infinity` disables). A timed-out search
-     * rejects every caller waiting on it with a `TimeoutError`.
+     * Deadline per discovery in ms (default: 15000; `0` or `Infinity` disables). If the first page
+     * has not arrived, every caller waiting on it rejects with a `TimeoutError`; later expiry
+     * keeps what was found.
      */
     timeoutMs?: number;
+    /**
+     * Most follow-up searches per discovery (default: 8; `0` disables). They run only when the
+     * first page was truncated and part of the searched area has no clear scene yet.
+     */
+    maxGapRequests?: number;
+    /**
+     * Cloud cover (%) a scene may have to count as filling a gap, and the cap of follow-up
+     * searches (default: 15; never looser than the search's own cap).
+     */
+    gapCloudCover?: number;
 }
 /**
  * The search parameters (besides the bbox) that key coverage and in-flight sharing. Pass the
@@ -273,7 +294,10 @@ export interface EnsureCoverageOptions extends CoverageQuery {
      * sharing it has abandoned it; callers that passed no signal keep it alive.
      */
     signal?: AbortSignal;
-    /** Timeout for a search this call starts (default: the catalog's `timeoutMs`). */
+    /**
+     * Deadline for a discovery this call starts (default: the catalog's `timeoutMs`). Once the
+     * first page has arrived, expiry keeps what was found instead of rejecting.
+     */
     timeoutMs?: number;
 }
 export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
@@ -304,11 +328,15 @@ export interface EnsureCoverageResult {
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
  *   also counts only while every item its search returned is still cached; evicting one drops it.
- * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
+ * - Gap-fill discovery: when the first page is truncated and parts of the padded region have no
+ *   scene with cloud cover <= `gapCloudCover`, up to `maxGapRequests` follow-up searches query
+ *   just those parts, in parallel. A failed or timed-out follow-up keeps the results found but
+ *   leaves the region uncovered, so it is retried.
+ * - One discovery per region: concurrent `ensureCoverage` calls whose viewport lies inside an
  *   in-flight search's padded bounds (exactly the same search parameters) share it.
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
- *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
+ *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted discoveries never enter the cache.
  * - Items are treated as immutable: their EPSG:3857 bbox, timestamp and cloud cover are derived
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
@@ -323,6 +351,8 @@ export declare class LazyStacCatalog {
     private readonly maxItems;
     private readonly maxRegions;
     private readonly timeoutMs;
+    private readonly maxGapRequests;
+    private readonly gapCloudCover;
     /** Insertion order is recency order: the first entry is the least recently used. */
     private readonly itemsById;
     /** Least recently hit first. */
@@ -373,6 +403,19 @@ export declare class LazyStacCatalog {
     private searchParams;
     private result;
     private startSearch;
+    /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
+    private request;
+    /**
+     * One discovery: the search itself, then targeted gap-fill searches if its page was
+     * truncated. Everything is cached at once. The area counts as covered only if no follow-up
+     * failed or timed out; an abort caches nothing.
+     */
+    private discover;
+    /**
+     * Query the parts of `bounds` that no clear scene covers yet, in parallel, for scenes older
+     * than those already returned there. Appends to `found` and `reused`; true if any failed.
+     */
+    private fillGaps;
     private wait;
     /** One waiter abandoned `search`; abort the request once nobody is waiting for it. */
     private release;
