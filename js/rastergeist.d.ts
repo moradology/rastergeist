@@ -1,0 +1,522 @@
+// Type declarations for the Rastergeist embeddable ES module (`rastergeist.js`).
+
+// ----- Expression builder (re-exported from ./host/expr.js) -----
+
+export declare class ExprRef {
+  readonly id: number;
+  add(other: ExprRef | number): ExprRef;
+  sub(other: ExprRef | number): ExprRef;
+  mul(other: ExprRef | number): ExprRef;
+  div(other: ExprRef | number): ExprRef;
+  gt(other: ExprRef | number): ExprRef;
+  lt(other: ExprRef | number): ExprRef;
+  abs(): ExprRef;
+  sqrt(): ExprRef;
+  log10(): ExprRef;
+  clamp(lo: number, hi: number): ExprRef;
+  coalesce(other: ExprRef | number): ExprRef;
+}
+
+export declare class ExprBuilder {
+  nodes: unknown[][];
+  band(inputIdx: number, scale?: number, addOffset?: number): ExprRef;
+  const(val: number): ExprRef;
+  add(a: ExprRef | number, b: ExprRef | number): ExprRef;
+  sub(a: ExprRef | number, b: ExprRef | number): ExprRef;
+  mul(a: ExprRef | number, b: ExprRef | number): ExprRef;
+  div(a: ExprRef | number, b: ExprRef | number): ExprRef;
+  abs(x: ExprRef | number): ExprRef;
+  sqrt(x: ExprRef | number): ExprRef;
+  log10(x: ExprRef | number): ExprRef;
+  clamp(x: ExprRef | number, lo: number, hi: number): ExprRef;
+  gt(a: ExprRef | number, b: ExprRef | number): ExprRef;
+  lt(a: ExprRef | number, b: ExprRef | number): ExprRef;
+  where(cond: ExprRef | number, thenV: ExprRef | number, elseV: ExprRef | number): ExprRef;
+  coalesce(a: ExprRef | number, b: ExprRef | number): ExprRef;
+  isValid(x: ExprRef | number): ExprRef;
+  /** Encode all nodes into Rastergeist's compact little-endian binary IR. */
+  encode(): Uint8Array;
+}
+
+/** Band binding: a bare input index, or an index with linear scale/offset. */
+export type BandSpec = number | { idx: number; scale?: number; addOffset?: number };
+export type FormulaEnv = Record<string, BandSpec>;
+
+/** Compile e.g. `(nir - red) / (nir + red)` into binary IR. Throws on syntax/unknown-band errors. */
+export declare function compileFormula(src: string, env: FormulaEnv): Uint8Array;
+
+/** Adaptive wheel-zoom submit delay in ms (re-exported from ./host/wheel.js). */
+export declare function wheelSubmitDelay(gapMs: number): number;
+
+// ----- Constants & helpers -----
+
+export declare const ORIGIN_SHIFT: 20037508.342789244;
+export declare const WORLD_SPAN: number;
+
+export type RampName = "grayscale" | "ndvi" | "viridis" | "magma" | "nlcd" | "worldcover";
+export type RampKind = 0 | 1 | 2 | 3 | 4 | 5;
+export declare const RAMP: Readonly<{ grayscale: 0; ndvi: 1; viridis: 2; magma: 3; nlcd: 4; worldcover: 5 }>;
+
+export type ResampleName = "nearest" | "bilinear";
+export type ResampleKind = 0 | 1;
+export declare const RESAMPLE: Readonly<{ nearest: 0; bilinear: 1 }>;
+
+/** True for discrete categorical palettes (4 / "nlcd", 5 / "worldcover"). */
+export declare function isDiscreteRamp(ramp: RampKind | RampName | number | string): boolean;
+/** Accepts 0..5 or a case-insensitive `RAMP` name. Throws `RangeError` otherwise. */
+export declare function normalizeRamp(ramp: RampKind | RampName | number | string): RampKind;
+/** Accepts 0/1 or "nearest"/"bilinear". Throws `RangeError` otherwise. */
+export declare function normalizeResample(resample: ResampleKind | ResampleName | number | string): ResampleKind;
+
+/**
+ * Split a True-Color channel list such as `"r, g, b"` at its top-level commas (commas inside
+ * function-call parentheses are kept). Throws `SyntaxError` unless exactly 3 non-empty parts.
+ */
+export declare function splitChannelFormulas(expr: string): [string, string, string];
+
+/** [minX, minY, maxX, maxY] in EPSG:3857 meters. */
+export type Bounds3857 = [number, number, number, number];
+export interface Camera {
+  /** Center X (EPSG:3857 m). */
+  cx: number;
+  /** Center Y (EPSG:3857 m). */
+  cy: number;
+  /** Resolution in meters per CSS pixel. */
+  res: number;
+}
+
+export declare function lonLatTo3857(lon: number, lat: number): [number, number];
+export declare function mercator3857ToLonLat(x: number, y: number): [number, number];
+export declare function zoomToResolution(zoom: number): number;
+export declare function resolutionToZoom(res: number): number;
+export declare function viewportBounds(cx: number, cy: number, res: number, width: number, height: number): Bounds3857;
+/** Pan by screen pixels (dx right, dy down); returns a new camera. */
+export declare function panCamera(cam: Camera, dxPx: number, dyPx: number): Camera;
+/** Pointer-anchored zoom: `factor` multiplies `res` (clamped to [minRes, maxRes]). */
+export declare function zoomCameraAt(
+  cam: Camera, factor: number, px: number, py: number, width: number, height: number,
+  minRes?: number, maxRes?: number,
+): Camera;
+
+export interface FitCameraOptions {
+  /** Fraction of the view the footprint may fill. Default 0.9. */
+  fill?: number;
+  /** CSS pixels reserved on the left (e.g. a HUD); the footprint centers in the rest. Default 0. */
+  insetLeft?: number;
+  /** Default 2. */
+  minRes?: number;
+  /** Default 5000. */
+  maxRes?: number;
+}
+/** Camera framing EPSG:3857 `bounds` (e.g. a `probe()` footprint). Throws `RangeError` on empty bounds. */
+export declare function fitCamera(bounds: Bounds3857, width: number, height: number, opts?: FitCameraOptions): Camera;
+
+/** Max source URLs (bands) per layer. */
+export declare const MAX_SOURCES: 16;
+/**
+ * Parse comma-separated http(s) COG URLs (or an array), one per band. Relative URLs resolve
+ * against `base`. Throws `TypeError` with a user-facing message.
+ */
+export declare function parseSourceUrls(text: string | string[], base?: string | URL): string[];
+
+export type SlowMo = "off" | "net1" | "net02" | "paced" | "step";
+
+/** Validated hash state; invalid or absent fields are `null`. */
+export interface HashState {
+  scene: string | null;
+  mode: "native" | "patches";
+  mesh: boolean;
+  slow: SlowMo | null;
+  grid: boolean;
+  expr: string | null;
+  arena: number | null;
+  resample: ResampleKind | null;
+  ramp: RampKind | null;
+  /** `vmin`/`vmax` are both `null` unless both are finite and vmin < vmax. */
+  vmin: number | null;
+  vmax: number | null;
+  /** `null` unless finite and 2 <= res <= 5000. */
+  camera: Camera | null;
+  /** Custom COG source URLs (`cog=` comma-separated absolute http(s) URLs), or `null`. */
+  cog: string[] | null;
+}
+
+export interface HashStateInput {
+  scene?: string | null;
+  mode?: "native" | "patches" | null;
+  mesh?: boolean | number | null;
+  slow?: string | null;
+  grid?: boolean | number | null;
+  expr?: string | null;
+  arena?: number | string | null;
+  resample?: number | string | null;
+  ramp?: number | string | null;
+  vmin?: number | string | null;
+  vmax?: number | string | null;
+  camera?: Camera | [number, number, number] | null;
+  cog?: string[] | null;
+}
+
+export declare function parseHashState(hashString?: string): HashState;
+/** Returns `"#" + URLSearchParams`; `null`/`undefined` fields are omitted, booleans become 1/0. */
+export declare function formatHashState(state: HashStateInput): string;
+
+// ----- Client -----
+
+export type RenderMode = "native" | "patches";
+export type RenderType = "nativeTiles3857" | "viewport3857" | "xyzTile" | "run";
+
+export interface StyleOptions {
+  /** Alias of `rampKind`; accepts names. */
+  ramp?: RampKind | RampName | number | string;
+  rampKind?: RampKind | RampName | number | string;
+  vmin?: number;
+  vmax?: number;
+  resample?: ResampleKind | ResampleName;
+  /** Custom 256-entry RGBA LUT. Dropped whenever a new ramp is set without one. */
+  paletteBytes?: Uint8Array | null;
+  /** Discrete categorical sampling; forces `resample = 0`. Defaults to `isDiscreteRamp(ramp)`. Ignored for RGB. */
+  discrete?: boolean;
+  /**
+   * RGB only: display gamma (finite, > 0; default 1 = linear) applied after the `[vmin, vmax]`
+   * stretch. Changing `vmin`, `vmax` or `gamma` of an RGB render re-renders (the stretch is
+   * baked into RGBA8 strips); resampling changes stay zero-GET GPU updates.
+   */
+  gamma?: number;
+}
+
+/** Normalized style as sent to the worker. */
+export interface NormalizedStyle {
+  rampKind?: RampKind;
+  vmin?: number;
+  vmax?: number;
+  resample?: ResampleKind;
+  paletteBytes?: Uint8Array | null;
+  discrete?: boolean;
+  gamma?: number;
+}
+
+export interface SourceInput {
+  url: string;
+  band?: number;
+  revision?: string | number;
+}
+
+export interface RenderOptions extends StyleOptions {
+  /** Defaults to the client's current mode. */
+  mode?: RenderMode;
+  /** Explicit worker message type (overrides `mode`). */
+  type?: RenderType;
+  sources?: string[];
+  inputs?: SourceInput[];
+  /** Compiled with `compileFormula(formula, env)`; compile errors are thrown synchronously. */
+  formula?: string;
+  env?: FormulaEnv;
+  irBytes?: Uint8Array;
+  /**
+   * 3-band True-Color render. Either three channel formulas (red, green, blue), one
+   * comma-separated string (`"r, g, b"`, see `splitChannelFormulas`), or `true` to split
+   * `formula`. Each channel is compiled with `env` and stretched with `vmin`/`vmax`/`gamma`;
+   * `ramp`, `paletteBytes` and `discrete` do not apply. Not supported for `xyzTile`/`run`.
+   */
+  rgb?: boolean | string | [string, string, string];
+  /** Precompiled RGB channel IR (alternative to `rgb`). */
+  rgbIrBytes?: [Uint8Array, Uint8Array, Uint8Array];
+  bounds?: Bounds3857 | null;
+  width?: number;
+  height?: number;
+  /** Default 33554432 (32 MiB). */
+  arenaBytes?: number;
+  /** Default 16. */
+  bandRows?: number;
+  /** Native mesh overlay. Default true. */
+  mesh?: boolean;
+  /** Native mode only; default "off". */
+  slowMo?: SlowMo;
+  forceReplay?: boolean;
+  coldReload?: boolean;
+  gpuBytes?: number;
+  sourceRevision?: string | number;
+  ifd?: number;
+  x0?: number;
+  y0?: number;
+  z?: number;
+  tx?: number;
+  ty?: number;
+  tmsFlip?: number;
+  throttleMbps?: number;
+}
+
+export interface RastergeistClientOptions {
+  /** Default: `new URL("./host/worker.js", import.meta.url)`. */
+  workerUrl?: string | URL;
+  /** Custom worker construction (tests, bundlers). */
+  workerFactory?: (url: string | URL) => Worker;
+  /** Enables `readPixels()`. Default false. */
+  testHooks?: boolean;
+  /** Default `scheduleRender` delay. Default 80 ms. */
+  debounceMs?: number;
+}
+
+export interface InitOptions {
+  testHooks?: boolean;
+}
+
+export interface ProofCounters {
+  wasmCpuMs: number;
+  warpPx: number;
+  warpCalls: number;
+  visible: number;
+  resident: number;
+  gpuBytes: number;
+  verts: number;
+  cells: number;
+  error: number;
+  strips: number;
+  blockLen: number;
+  firstBytes: number;
+  drawMs: number;
+  rows: number;
+  [key: string]: number;
+}
+
+export interface ReadyMessage { type: "ready"; renderer: "webgl2" | "2d"; }
+export interface ProgressMessage {
+  type: "progress";
+  firstEmitMs: number | null;
+  elapsedMs: number;
+  arenaPeak: number;
+  fragsEmitted: number;
+  bytesIn: number;
+  proof?: ProofCounters;
+  [key: string]: unknown;
+}
+export interface RunStats {
+  resolvedIfd: number;
+  httpBlockFetches: number;
+  blocksFetched: number;
+  bytesBlocks: number;
+  unitsEmitted: number;
+  peakArenaBytes: number;
+  [key: string]: number;
+}
+/** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
+export interface ViewportSketch {
+  /** Finite visible pixels and masked, nodata or non-finite visible pixels. */
+  valid: number;
+  invalid: number;
+  /** Exact extrema and moments. NaN when `valid` is 0. */
+  min: number;
+  max: number;
+  mean: number;
+  stddev: number;
+  /** DDSketch percentiles (at most 0.39% relative error). */
+  p2: number;
+  p50: number;
+  p98: number;
+  /** 64 counts re-binned over the current `[vmin, vmax]` stretch. */
+  bins: number[];
+}
+export interface DoneMessage {
+  type: "done";
+  /** `RastergeistClient.renderId` of the render this completes. */
+  viewportId?: number;
+  /** Native renders only; null for patches or before WASM produced a sketch. */
+  sketch?: ViewportSketch | null;
+  /** 64 CSS colours sampled from the active ramp, one per sketch bin. */
+  rampColors?: string[];
+  stats: RunStats;
+  firstEmitMs: number | null;
+  elapsedMs: number;
+  httpGets: number;
+  stripBytes?: number;
+  proof?: ProofCounters;
+  [key: string]: unknown;
+}
+export interface FallbackMessage { type: "fallback"; reason: string; }
+/** Worker-reported errors, or `{ type: "error", message, error }` for Worker `onerror`. */
+export interface ErrorMessage { type: "error"; message: string; error?: unknown; }
+export interface TileLabel { key: string; x: number; y: number; rows: number; h: number; [key: string]: unknown; }
+export interface ManifestLabelsMessage { type: "manifestLabels"; labels: TileLabel[]; }
+export interface StyledMessage {
+  type: "nativeStyled";
+  rows: number;
+  uploads: number;
+  gets: number;
+  viewportId?: number;
+  /** The completed sketch re-binned over the new stretch, without SIMD rows or GETs. */
+  bins?: number[] | null;
+  rampColors?: string[];
+  styleMs?: number;
+}
+/** Latest render's sketch, emitted on completion and again after each restyle re-bin. */
+export interface SketchEvent {
+  viewportId: number;
+  reason: "done" | "styled";
+  sketch: ViewportSketch;
+  rampColors: string[];
+}
+export interface ViewMessage { type: "nativeView"; rowStreaming: boolean; proof?: ProofCounters; }
+export interface CancelledMessage { type: "cancelled"; }
+export interface PixelsMessage {
+  type: "pixels";
+  glError: number;
+  pixels: Uint8Array;
+  width: number;
+  height: number;
+  bounds: Bounds3857 | null;
+  counters: ProofCounters;
+  totals: Record<string, number>;
+  tiles: { key: string; rows: number }[];
+}
+
+export interface RastergeistEventMap {
+  ready: [ReadyMessage];
+  progress: [ProgressMessage];
+  done: [DoneMessage];
+  /** The client's `mode` is already `"patches"` when this fires. */
+  fallback: [FallbackMessage];
+  error: [ErrorMessage];
+  /** Payload is the label array itself; the raw worker message is the second argument. */
+  labels: [TileLabel[], ManifestLabelsMessage];
+  styled: [StyledMessage];
+  view: [ViewMessage];
+  cancelled: [CancelledMessage];
+  sketch: [SketchEvent];
+}
+export type RastergeistEvent = keyof RastergeistEventMap;
+
+/** Engine readout from the warm block cache (`rg_inspect_3857`). */
+export interface ExactReadout {
+  kind: "scalar" | "rgb";
+  /** Scalar: finite & valid. RGB: all three channels valid (the drawn texel is opaque). */
+  valid: boolean;
+  /** Scalar output decoded from the rendered R32UI word; NaN when invalid and for RGB. */
+  value: number;
+  /** Primary input's pixel column/row in `ifd`. */
+  srcX: number;
+  srcY: number;
+  /** Finest primary IFD whose covering rows are resident. */
+  ifd: number;
+  /** Primary input's raw sample (nodata sentinel on nodata pixels; NaN for sparse blocks). */
+  raw: number;
+  /** RGB only: channel expression outputs before the stretch (NaN per invalid channel). */
+  rgb: [number, number, number] | null;
+  /** RGB only: displayed RGBA8 texel after stretch + gamma (`[0,0,0,0]` when invalid). */
+  rgba: [number, number, number, number] | null;
+}
+/** The exact R32UI texel drawn by the native GPU path (scalar layers only). */
+export interface GpuReadout {
+  value: number;
+  valid: boolean;
+  ifd: number;
+  tx: number;
+  ty: number;
+  col: number;
+  row: number;
+}
+export interface InspectResult {
+  x: number;
+  y: number;
+  /** "gpu": the drawn native texel (scalar layers); "engine": `rg_inspect_3857` (patches mode, RGB, or no drawn tile). */
+  source: "gpu" | "engine";
+  kind: "scalar" | "rgb";
+  valid: boolean;
+  /** Scalar value (NaN for nodata and for RGB). */
+  value: number;
+  rgb: [number, number, number] | null;
+  rgba: [number, number, number, number] | null;
+  ifd: number;
+  srcX: number | null;
+  srcY: number | null;
+  raw: number | null;
+  tile: { tx: number; ty: number; col: number; row: number } | null;
+  gpu: GpuReadout | null;
+  exact: ExactReadout | null;
+}
+export interface ProbeOptions {
+  /** Default 20000; `0` disables. A timeout also cancels the worker's active query. */
+  timeoutMs?: number;
+  /** Base for relative URLs. */
+  base?: string | URL;
+  sourceRevision?: string | number;
+}
+export interface SourceFootprint {
+  /** EPSG:3857 [minX, minY, maxX, maxY]; x may extend past ±20037508 across the antimeridian. */
+  bounds: Bounds3857;
+  /** Full-resolution (IFD 0) size in pixels. */
+  width: number;
+  height: number;
+}
+export interface ProbeResult {
+  sources: string[];
+  /** Per source; `null` without a usable CRS / geotransform. */
+  footprints: (SourceFootprint | null)[];
+  /** Footprint of the first (primary) source, or `null`. */
+  bounds: Bounds3857 | null;
+  /** Header bytes fetched (0 when cached). */
+  bytesMeta: number;
+  httpGets: number;
+}
+
+export declare class RastergeistClient {
+  constructor(options?: RastergeistClientOptions);
+  readonly ready: boolean;
+  readonly disposed: boolean;
+  readonly mode: RenderMode;
+  readonly renderer: "webgl2" | "2d" | null;
+  /** True when the last render used the 3-band True-Color (RGB) path. */
+  readonly rgb: boolean;
+  /** Last options passed to `render` (without forceReplay/coldReload), with style merged in. */
+  lastRenderOpts: RenderOptions | null;
+  lastStyle: NormalizedStyle;
+  /** Incremented by each `render`; sent to the worker as `viewportId`. */
+  readonly renderId: number;
+  /** Latest completed native viewport sketch (null until one completes, reset by `render`). */
+  readonly sketch: ViewportSketch | null;
+
+  /** Transfers control of `canvas` to the worker; resolves on the worker's `ready`. */
+  init(canvas: HTMLCanvasElement | OffscreenCanvas, opts?: InitOptions): Promise<{ renderer: "webgl2" | "2d" }>;
+  on<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): () => void;
+  off<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): void;
+
+  /** Instant reprojection of already-resident content (no network). */
+  setCamera(bounds: Bounds3857, width: number, height: number, opts?: { reverseWheel?: boolean }): boolean;
+  /**
+   * Submit a render. Returns true when posted, false when disposed or queued until ready.
+   * Throws synchronously on formula compile errors or invalid options.
+   */
+  render(opts: RenderOptions): boolean;
+  /** Debounced `render`. A factory (returning options, or null to skip) is invoked when the timer fires. */
+  scheduleRender(optsOrFactory: RenderOptions | (() => RenderOptions | null | undefined), delayMs?: number): void;
+  /** Runs any pending debounced render now; returns false if none was pending. */
+  flushPendingRender(): boolean;
+  cancelPendingRender(): void;
+  /**
+   * Live restyle: zero-GET GPU update in native mode, re-render in patches mode, and a
+   * re-render when an RGB render's `vmin`/`vmax`/`gamma` change. Returns the merged style.
+   */
+  setStyle(style: StyleOptions): NormalizedStyle | null;
+  /** `setStyle` to the latest sketch's P2–P98. Null if there is no non-empty sketch. */
+  autoStretch(): NormalizedStyle | null;
+  setMeshOverlay(enabled: boolean): boolean;
+  /** Releases one network chunk in Slow-Mo `"step"` mode. */
+  step(): boolean;
+  /** Re-submits the last render cold (fresh arena, GPU tiles and HTTP cache). */
+  clearCache(opts?: RenderOptions): boolean;
+  cancel(): boolean;
+  /** Requires `testHooks`. */
+  readPixels(): Promise<PixelsMessage>;
+  /**
+   * Value at an EPSG:3857 point from already-resident data (never fetches or renders).
+   * Resolves `null` where nothing is loaded or before `ready`.
+   */
+  inspect(x: number, y: number): Promise<InspectResult | null>;
+  /**
+   * Header-only probe of `urls` (one per band): resolves EPSG:3857 footprints without fetching
+   * pixel blocks. Supersedes the active render. Rejects on HTTP/CORS/Range/TIFF errors or timeout.
+   */
+  probe(urls: string | string[], opts?: ProbeOptions): Promise<ProbeResult>;
+  /** Idempotent: terminates the worker, rejects pending promises, drops listeners. */
+  dispose(): void;
+}

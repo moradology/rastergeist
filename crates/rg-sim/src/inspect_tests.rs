@@ -473,14 +473,15 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
 
     let h = rg_engine_new(16 << 20, 16);
     let mut out = [f64::NAN; 6];
+    let mut ins = [f64::NAN; 10];
     assert_eq!(
         rg_source_bounds_3857(h, 7, out.as_mut_ptr()),
         0,
         "metadata not loaded yet"
     );
-    assert_eq!(rg_inspect_3857(h, 0.0, 0.0, out.as_mut_ptr()), 0);
+    assert_eq!(rg_inspect_3857(h, 0.0, 0.0, ins.as_mut_ptr()), 0);
     assert!(
-        out.iter().all(|v| v.is_nan()),
+        out.iter().chain(&ins).all(|v| v.is_nan()),
         "0 leaves the output untouched"
     );
     assert_eq!(rg_submit_probe(h, std::ptr::null(), 1), 0);
@@ -514,7 +515,7 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
     assert_eq!(out, expected.to_array());
     let (cx, cy) = ((out[0] + out[2]) * 0.5, (out[1] + out[3]) * 0.5);
     assert_eq!(
-        rg_inspect_3857(h, cx, cy, out.as_mut_ptr()),
+        rg_inspect_3857(h, cx, cy, ins.as_mut_ptr()),
         0,
         "no pixel blocks were fetched"
     );
@@ -524,4 +525,73 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
     );
     assert_eq!(rg_inspect_3857(h, cx, cy, std::ptr::null_mut()), 0);
     rg_engine_free(h);
+}
+
+#[test]
+fn inspect_point_3857_reports_rgb_channels_and_displayed_texel() {
+    // Three same-grid single-band COGs streamed as a native True-Color camera query.
+    let c = &CASES[2];
+    let bbox = case_bbox(c);
+    let biases = [0, 700, 1900];
+    let files: Vec<_> = biases
+        .iter()
+        .map(|&bias| cog_bytes(c.epsg, bbox, bias, false))
+        .collect();
+    let cog = parse_cog(&files[0]).unwrap();
+    let (mut engine, mut net, _) = probed(&files);
+    let b = engine.source_bounds_3857(SourceId(1)).unwrap();
+    let stretch = rg_kernel::RgbStretch::uniform(0.0, 4000.0, 2.0);
+    engine.submit_native_camera_rgb(
+        (1..=3).map(|s| InputBinding::auto(SourceId(s), 0)).collect(),
+        Camera3857 {
+            bounds: [b.min_x, b.min_y, b.max_x, b.max_y],
+            width: 512,
+            height: 512,
+        },
+        [0u8, 1, 2].map(|i| Program::compile(&Expr::band(i)).unwrap()),
+        stretch,
+        vec![],
+    );
+    net.drive(&mut engine, |e, action| {
+        match action {
+            Action::NativeView(_) => {}
+            Action::NativeStrip { token, format, .. } => {
+                assert_eq!(format, PixelFormat::Rgba8);
+                e.release(token);
+            }
+            a => panic!("{a:?}"),
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let enc = |v: u16| {
+        let t = (f32::from(v) / 4000.0).clamp(0.0, 1.0).powf(0.5);
+        (t * 255.0 + 0.5) as u8
+    };
+    let (mut valid, mut nodata) = (0, 0);
+    for (px, py) in [(0, 0), (53, 0), (300, 77), (17, 400), (511, 511)] {
+        let (x, y) = pixel_center_3857(&cog, 0, px, py);
+        let hit = engine.inspect_point_3857(x, y).expect("resident RGB tile");
+        assert_eq!((hit.src_x, hit.src_y, hit.ifd), (px, py, 0));
+        assert!(hit.value.is_nan(), "RGB has no scalar value");
+        let s = biases.map(|bias| sample(px, py, bias));
+        let rgb = hit.rgb.expect("RGB channels");
+        let arr = hit.to_array_ex();
+        if s.contains(&NODATA) {
+            nodata += 1;
+            assert!(!hit.valid);
+            assert_eq!(hit.rgba, Some([0, 0, 0, 0]));
+            assert_eq!(arr[9], 0.0);
+        } else {
+            valid += 1;
+            assert!(hit.valid);
+            assert_eq!(rgb, s.map(f64::from));
+            let px = [enc(s[0]), enc(s[1]), enc(s[2]), 255];
+            assert_eq!(hit.rgba, Some(px));
+            assert_eq!(arr[6..9], rgb);
+            assert_eq!(arr[9], f64::from(u32::from_le_bytes(px)));
+        }
+    }
+    assert!(valid >= 3 && nodata >= 1);
 }

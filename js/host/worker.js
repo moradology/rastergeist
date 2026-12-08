@@ -4,7 +4,9 @@
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
 import { NativeRenderer } from "./gl_native.js";
+import { networkSample, timingTracker } from "./fetch_timing.mjs";
 
+const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
 const MAX_INPUTS = 16;
 
@@ -18,7 +20,9 @@ let rectPtr = 0;
 let statsPtr = 0;
 let histPtr = 0;
 let srcIdsPtr = 0;
-let f64Ptr = 0; // 6 x f64 scratch for rg_inspect_3857 / rg_source_bounds_3857
+let f64Ptr = 0; // 10 x f64 scratch for rg_inspect_3857 / rg_source_bounds_3857
+// Transport-level cause of the latest failed range request (HTTP status, Range ignored,
+// network/CORS). More useful to users than the engine's generic "host fetch failed".
 let lastNetError = "";
 
 let nextSourceId = 1;
@@ -58,11 +62,14 @@ let curBounds = null;   // active camera [minX, minY, maxX, maxY]
 let ctx2d = null;
 
 let activeRunId = 0;
+let currentRun = null;
 const activeControllers = new Map();
 
 let native = null;
 let nativeMode = false;
 let lastQuery = null;
+let sketchReady = false;
+let rampColors = [];
 let contextLost = false;
 const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
@@ -378,7 +385,7 @@ function ensureWasm() {
       const sPtr = ex.rg_alloc(96);
       const hPtr = ex.rg_alloc(256);
       const idPtr = ex.rg_alloc(MAX_INPUTS * 8);
-      const dPtr = ex.rg_alloc(48);
+      const dPtr = ex.rg_alloc(80);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !dPtr || !eng) {
         throw new Error("WASM scratch allocation failed");
@@ -398,7 +405,7 @@ function ensureWasm() {
   return wasmPromise;
 }
 
-function abortActive() {
+function retireRun() {
   if (native?.streaming && native.visible.length) {
     const capacity = native.visible.length;
     const ptr = wasm.rg_alloc(4 * capacity);
@@ -415,79 +422,202 @@ function abortActive() {
     }
     native.streaming = false;
   }
+  currentRun = null;
+  sketchReady = false;
   activeRunId++;
   stepCredit=0;
   for (const wake of stepWaiters.splice(0)) wake();
-  for (const ctrl of activeControllers.values()) {
-    try { ctrl.abort(); } catch {}
-  }
+}
+
+function abortActive() {
+  retireRun();
+  for (const ctrl of activeControllers.values()) ctrl.abort();
   activeControllers.clear();
   if (wasm && handle) {
     wasm.rg_cancel_active(handle);
   }
 }
 
-function updateStyle({ vmin, vmax, resample, rampKind }) {
+function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   let ptr = 0;
   try {
-    if (rampKind !== native.rampKind) {
+    if (rgbIrBytes) {
+      native.style(vmin, vmax, resample === 1, null, false);
+      requestDraw();
+      return;
+    }
+    if (paletteBytes !== null && paletteBytes !== undefined) {
+      if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
+        throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
+      }
+    }
+    const hasCustom = paletteBytes instanceof Uint8Array;
+    const isDiscrete = discrete !== null && discrete !== undefined
+      ? Boolean(discrete)
+      : (hasCustom || rampKind === 4 || rampKind === 5);
+    let lut = null;
+    if (hasCustom) {
+      lut = paletteBytes;
+      native.rampKind = -1;
+    } else if (rampKind !== native.rampKind) {
       ptr = wasm.rg_alloc(1024);
       if (!ptr || wasm.rg_ramp_lut(rampKind, ptr) !== 1024) throw Error("Invalid native color ramp");
+      lut = new Uint8Array(memory.buffer, ptr, 1024);
+      native.rampKind = rampKind;
     }
-    native.style(vmin, vmax, resample === 1, ptr ? new Uint8Array(memory.buffer, ptr, 1024) : null);
-    native.rampKind = rampKind;
+    if (lut) {
+      // Sample 64 LUT entries for the HUD sparkline, one per 1/64 of the stretch.
+      rampColors = Array.from({ length: 64 }, (_, i) => {
+        const offset = 4 * (4 * i + 2);
+        return `rgb(${lut[offset]} ${lut[offset + 1]} ${lut[offset + 2]})`;
+      });
+    }
+    native.style(vmin, vmax, resample === 1 && !isDiscrete, lut, isDiscrete);
     requestDraw();
   } finally {
-    wasm.rg_free(ptr, 1024);
+    if (ptr) wasm.rg_free(ptr, 1024);
   }
+}
+
+function sketchBins({ vmin, vmax }) {
+  const n = wasm.rg_last_sketch_rebin(handle, vmin, vmax, histPtr, 64);
+  return Array.from(new Uint32Array(memory.buffer, histPtr, n));
+}
+
+function readSketch(style) {
+  if (!wasm.rg_last_sketch_summary(handle, histPtr)) return null;
+  const [valid, invalid, min, max, mean, stddev, p2, p50, p98] =
+    new Float64Array(memory.buffer, histPtr, 10);
+  return { valid, invalid, min, max, mean, stddev, p2, p50, p98, bins: sketchBins(style) };
 }
 
 function lastErrorText() {
   const ep = wasm.rg_last_error_ptr(handle), el = wasm.rg_last_error_len(handle);
-  return new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el));
+  return el > 0 ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el)) : "";
 }
 
-// Read [f64; 6] written by an rg_* call that returned 1. Views are created after the call
+// Prefer the transport-level cause over the engine's generic fetch failure.
+function withNetCause(message) {
+  return lastNetError && /host fetch failed|Range response rejected/.test(message) ? lastNetError : message;
+}
+
+// Read `n` f64 written by an rg_* call that succeeded. Views are created after the call
 // because the call may grow (and detach) WASM memory.
-function readF64x6(ok) {
-  return ok ? Array.from(new Float64Array(memory.buffer, f64Ptr, 6)) : null;
+function readF64(n) {
+  return Array.from(new Float64Array(memory.buffer, f64Ptr, n));
 }
 
-// Exact f64 source-pixel readout from the engine's warm block cache (never fetches).
+// Exact engine readout from the warm block cache (never fetches, never renders).
+// Scalar layers report `value`; True-Color layers report the `rgb` channel values before the
+// stretch plus the displayed `rgba` texel.
 function exactAt(x, y) {
   if (!wasm || !handle) return null;
-  const r = readF64x6(wasm.rg_inspect_3857(handle, x, y, f64Ptr));
-  return r && { valid: r[0] === 1, value: r[1], srcX: r[2], srcY: r[3], ifd: r[4], raw: r[5] };
+  const kind = wasm.rg_inspect_3857(handle, x, y, f64Ptr);
+  if (!kind) return null;
+  const r = readF64(10);
+  const rgb = kind === 2;
+  const packed = r[9];
+  return {
+    kind: rgb ? "rgb" : "scalar",
+    valid: r[0] === 1,
+    value: r[1],
+    srcX: r[2],
+    srcY: r[3],
+    ifd: r[4],
+    raw: r[5],
+    rgb: rgb ? [r[6], r[7], r[8]] : null,
+    rgba: rgb ? [packed & 255, (packed >>> 8) & 255, (packed >>> 16) & 255, (packed >>> 24) & 255] : null,
+  };
 }
 
-// Value @ cursor: the exact rendered f32 texel (native GPU mode) plus the f64 engine readout.
-// Pure reads: no draw is requested and no query is touched.
+// Value @ cursor: the exact drawn R32UI texel (native GPU mode, scalar layers) plus the engine
+// readout. Pure reads: no draw is requested and no query is touched.
 function inspectAt(x, y) {
   const gpu = nativeMode && native && !contextLost ? native.lookup(x, y) : null;
   return { gpu, exact: exactAt(x, y) };
 }
 
-// 2nd-98th percentile of valid values on a grid over `bounds` (camera ∩ layer footprint).
-function stretch(bounds) {
-  const [x0, y0, x1, y1] = bounds, n = 40, values = [];
-  for (let j = 0; j < n; j++) {
-    for (let i = 0; i < n; i++) {
-      const x = x0 + ((x1 - x0) * (i + 0.5)) / n, y = y0 + ((y1 - y0) * (j + 0.5)) / n;
-      const hit = exactAt(x, y) ?? (nativeMode && native && !contextLost ? native.lookup(x, y) : null);
-      if (hit?.valid && Number.isFinite(hit.value)) values.push(hit.value);
-    }
-  }
-  values.sort((a, b) => a - b);
-  const q = (p) => values[Math.round(p * (values.length - 1))];
-  return values.length ? { lo: q(0.02), hi: q(0.98), n: values.length } : { lo: NaN, hi: NaN, n: 0 };
-}
-
+// Header-only probe: parse each source's TIFF header (no pixel blocks) and report its
+// EPSG:3857 footprint. Like any submission this supersedes the active render.
 async function probe(msg) {
+  const fail = (message) => self.postMessage({ type: "probeError", seq: msg.seq, message });
   try {
-    await runQuery({ ...msg, type: "probe" });
+    if (!wasm) await ensureWasm();
+    if (contextLost) throw Error("WebGL context lost");
+    const sources = msg.sources;
+    if (!Array.isArray(sources) || !sources.length || sources.length > MAX_INPUTS) {
+      throw Error(`probe needs 1..${MAX_INPUTS} source URLs`);
+    }
+    retireRun();
+    const runId = activeRunId;
+    lastNetError = "";
+    const srcIds = sources.map((url) => getOrAssignSourceId(url, msg.sourceRevision));
+    sources.forEach((url, i) => configureTransport(url, srcIds[i]));
+    new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
+    const qid = wasm.rg_submit_probe(handle, srcIdsPtr, srcIds.length);
+    if (!qid) throw Error(lastErrorText() || "probe submission failed");
+    let httpGets = 0, bytesMeta = 0, done = false;
+    const finish = (post) => {
+      done = true;
+      if (currentRun === run) currentRun = null;
+      post();
+    };
+    const pump = () => {
+      if (runId !== activeRunId || done) return;
+      try {
+        while (true) {
+          const code = wasm.rg_poll(handle, 1_000_000n);
+          if (code === 0) break;
+          if (code === 1) {
+            wasm.rg_last_fetch_info(handle, fetchInfoPtr);
+            const dv = new DataView(memory.buffer, fetchInfoPtr, 32);
+            const fetchId = dv.getBigUint64(0, true);
+            const sourceId = Number(dv.getBigUint64(8, true));
+            httpGets++;
+            totals.httpGets++;
+            void startFetch(fetchId, sourceId, dv.getBigUint64(16, true), dv.getBigUint64(24, true), false, true);
+          } else if (code === 3) {
+            // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
+            const bounds = srcIds.map((id) => (wasm.rg_source_bounds_3857(handle, id, f64Ptr) ? readF64(6) : null));
+            finish(() => self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets }));
+            break;
+          } else if (code === 4) {
+            setTimeout(pump, 0);
+            break;
+          } else if (code === 5) {
+            wasm.rg_last_fetch_info(handle, fetchInfoPtr);
+            const fid = new DataView(memory.buffer, fetchInfoPtr, 8).getBigUint64(0, true);
+            activeControllers.get(fid)?.abort();
+            activeControllers.delete(fid);
+          } else {
+            const message = code < 0 ? withNetCause(lastErrorText() || "Engine returned failure state")
+              : `unexpected probe poll code ${code}`;
+            finish(() => {
+              abortActive();
+              fail(message);
+            });
+            break;
+          }
+        }
+      } catch (err) {
+        finish(() => {
+          abortActive();
+          fail(err.message);
+        });
+      }
+    };
+    const run = {
+      pump,
+      async waitForSlice() {},
+      measureNetwork: true,
+      onBytes(n) { bytesMeta += n; },
+      bytesPerMs: 0,
+      maxSlice: INGEST_SLAB_BYTES,
+    };
+    currentRun = run;
+    pump();
   } catch (err) {
-    abortActive();
-    self.postMessage({ type: "probeError", seq: msg.seq, message: err.message });
+    fail(err.message);
   }
 }
 
@@ -495,7 +625,9 @@ async function submit(msg) {
   lastQuery = msg;
   if (contextLost) return;
   try {
-    await runQuery(msg);
+    if (!wasm) await ensureWasm();
+    if (msg !== lastQuery || contextLost) return;
+    runQuery(msg);
   } catch (err) {
     abortActive();
     self.postMessage({ type: "error", message: err.message });
@@ -543,6 +675,12 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "camera") {
+    // Reversing while every request is still waiting for headers costs no body
+    // progress. Once any response starts, let the replacement match its blocks.
+    if (msg.reverseWheel && currentRun && activeControllers.size &&
+        [...activeControllers.values()].every(ctrl => !ctrl.receivedHeaders)) {
+      abortActive();
+    }
     panDrawPending = nativeMode;
     curBounds = msg.bounds;
     resize(msg.width ?? canvas.width, msg.height ?? canvas.height);
@@ -551,11 +689,20 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "nativeStyle") {
     if (lastQuery?.type === "nativeTiles3857") {
+      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes")) {
+        lastQuery.paletteBytes = null;
+      }
+      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete")) {
+        lastQuery.discrete = null;
+      }
       Object.assign(lastQuery, msg.style);
       if (native && !contextLost) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
+        const start = performance.now();
         updateStyle(lastQuery);
-        self.postMessage({ type: "nativeStyled", rows: liveCounters().rows - before.rows,
+        const bins = sketchReady ? sketchBins(lastQuery) : null;
+        const styleMs = performance.now() - start;
+        self.postMessage({ type: "nativeStyled", bins, rampColors, styleMs, viewportId: lastQuery.viewportId, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets });
       }
     }
@@ -568,11 +715,7 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "inspect") {
-    self.postMessage({ type: "inspect", seq: msg.seq, ...inspectAt(msg.x, msg.y) });
-    return;
-  }
-  if (msg.type === "stretch") {
-    self.postMessage({ type: "stretch", seq: msg.seq, final: msg.final, ...stretch(msg.bounds) });
+    self.postMessage({ type: "inspected", seq: msg.seq, x: msg.x, y: msg.y, ...inspectAt(msg.x, msg.y) });
     return;
   }
   if (msg.type === "probe") {
@@ -596,11 +739,13 @@ self.onmessage = async (ev) => {
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     self.postMessage({
       type: "pixels",
+      glError: gl.getError(),
       pixels,
       width: canvas.width,
       height: canvas.height,
       bounds: curBounds,
       counters: liveCounters(), totals,
+      activeControllers: activeControllers.size,
       tiles: native.visible.map((t) => ({ key: t.key, rows: t.readyRows })),
     }, [pixels.buffer]);
     return;
@@ -616,9 +761,9 @@ function parseContentRangeStart(header) {
   return m ? BigInt(m[1]) : null;
 }
 
-// Protocol-aware adaptive coalescing: HTTP/1.1 (e.g. direct S3) coalesces aggressively
-// to avoid 6-connection head-of-line stalls; HTTP/2+ multiplexed origins use tighter gaps.
-const originProto = new Map(); // origin -> "h1" | "h2"
+// Revisions and distinct source URLs can share a browser connection pool.
+const originIds = new Map();
+const originProto = new Map();
 function originOf(url) {
   try { return new URL(url, self.location.href).origin; } catch { return ""; }
 }
@@ -631,37 +776,51 @@ function guessProto(url) {
   } catch {}
   return "h2";
 }
-function observeProto(url) {
-  if (typeof performance?.getEntriesByName !== "function") return null;
-  const entries = performance.getEntriesByName(url, "resource");
-  const proto = entries?.length ? entries[entries.length - 1].nextHopProtocol : "";
+function observeProto(url, entry) {
+  const proto = entry?.nextHopProtocol;
   if (!proto) return null;
   const kind = proto === "h2" || proto === "h3" || proto.startsWith("h3-") ? "h2" : "h1";
   originProto.set(originOf(url), kind);
   return kind;
 }
-function applyCoalescing(url) {
-  if (!wasm?.rg_set_coalescing || !handle) return;
+// The browser exposes no protocol before a response. A previous same-URL entry
+// still identifies the origin's pool for a GET whose headers just arrived.
+function latestEntry(url) {
+  const entries = performance.getEntriesByName?.(url, "resource");
+  return entries?.length ? entries[entries.length - 1] : null;
+}
+// The origin's transport drives the engine's cost model and per-origin connection
+// limit. With a fetch ID, it also sets that physical GET's cancellation tail budget.
+function configureTransport(url, sourceId, fetchId) {
+  if (!wasm || !handle) return;
+  const origin = originOf(url);
+  if (!originIds.has(origin)) originIds.set(origin, originIds.size + 1);
   const kind = guessProto(url);
-  if (kind === "h1") {
-    // HTTP/1.1: 256 KiB gap, 4 MiB span, 6 concurrent fetches, 128 KiB header probe
-    wasm.rg_set_coalescing(handle, 262144n, 4194304n, 6, 131072n);
-  } else {
-    // HTTP/2 / HTTP/3: 64 KiB gap, 2 MiB span, 8 concurrent fetches, 64 KiB header probe
-    wasm.rg_set_coalescing(handle, 65536n, 2097152n, 8, 65536n);
-  }
+  wasm.rg_set_transport(handle, sourceId, originIds.get(origin), kind === "h1" ? 6 : 0);
+  if (fetchId !== undefined) wasm.rg_set_fetch_transport(handle, fetchId, kind === "h2");
 }
 
-async function runQuery(msg) {
-  abortActive();
+function runQuery(msg) {
+  const slowMo = msg.slowMo ?? "off";
+  const cold = Boolean(msg.coldReload);
+  const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
+  const replaceEngine = cold || (shouldReplay && ["net1", "net02", "step"].includes(slowMo));
+  if (replaceEngine) {
+    abortActive();
+  } else {
+    retireRun();
+    // Submit atomically so the engine can match even newly started shared GETs.
+    if (handle && wasm.rg_arena_used(handle) > msg.arenaBytes) wasm.rg_supersede_active(handle);
+  }
   const runId = activeRunId;
-  await ensureWasm();
-  if (runId !== activeRunId) return;
+  lastNetError = "";
 
   const {
     type,
     sources = msg.inputs?.map(i=>i.url),
     irBytes,
+    rgbIrBytes = null,
+    gamma = 1.0,
     ifd = 0,
     x0 = 0,
     y0 = 0,
@@ -675,32 +834,22 @@ async function runQuery(msg) {
     resample = 1,
     arenaBytes,
     bandRows = 16,
-    slowMo = "off",
     throttleMbps = slowMo === "net02" ? 0.2 : slowMo === "net1" ? 1 : 0,
     vmin,
     vmax,
     rampKind,
   } = msg;
 
-  // A probe loads TIFF headers only and leaves the current layer, renderer and replay state alone.
-  const isProbe = type === "probe";
-  const fail = (message) => self.postMessage(isProbe
-    ? { type: "probeError", seq: msg.seq, message }
-    : { type: "error", message });
   if (sources.length > MAX_INPUTS) {
-    fail(`Too many sources (${sources.length} > ${MAX_INPUTS})`);
-    return;
+    throw Error(`Too many sources (${sources.length} > ${MAX_INPUTS})`);
   }
-  lastNetError = "";
 
+  const isRgb = Array.isArray(rgbIrBytes) && rgbIrBytes.length === 3;
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
-  if (!isProbe) nativeMode = type === "nativeTiles3857";
-  const isNetSlow = ["net1", "net02", "step"].includes(slowMo);
-  const cold = !isProbe && Boolean(msg.coldReload);
-  const shouldReplay = !isProbe && (cold || msg.forceReplay || slowMo !== lastSlow);
+  nativeMode = type === "nativeTiles3857";
   if (shouldReplay && (cold || slowMo === "paced")) replay++;
-  if (cold || (shouldReplay && isNetSlow)) {
+  if (replaceEngine) {
     // Deliberately start the network demonstration cold, including displayed rows.
     const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
     if (!replacement) throw Error("Failed to recreate the streaming engine");
@@ -708,20 +857,30 @@ async function runQuery(msg) {
     handle = replacement;
     if (!cold) replay++;
   }
-  if (!isProbe) lastSlow = slowMo;
+  lastSlow = slowMo;
+  wasm.rg_set_draining_enabled(handle, slowMo === "off");
   const srcIds = sources.map((url, i) => getOrAssignSourceId(url, msg.inputs?.[i].revision ?? msg.sourceRevision));
   const bindings = srcIds.flatMap((id, i) => [id, msg.inputs?.[i].band ?? 0]);
-  if (isProbe) {
-    // Headers only: keep the current frame and GPU tiles on screen.
-  } else if (nativeMode) {
+  if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
     native ??= new NativeRenderer(gl, createTex);
     meshOverlay = msg.mesh ?? true;
     resize(width, height);
     curBounds = bounds;
-    native.layer(bindings.join(","), replay + "/" + irBytes.join(","));
+    const exprKey = isRgb
+      ? `${replay}/rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
+      : `${replay}/${irBytes.join(",")}`;
+    native.layer(bindings.join(","), exprKey, isRgb);
     if (cold || shouldReplay) requestDraw();
-    updateStyle({vmin, vmax, rampKind, resample});
+    updateStyle({
+      vmin,
+      vmax,
+      rampKind,
+      resample,
+      paletteBytes: msg.paletteBytes ?? null,
+      discrete: msg.discrete ?? null,
+      rgbIrBytes,
+    });
     native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
     wasm.rg_set_native_gpu_budget(handle, native.byteCap);
   } else {
@@ -737,102 +896,189 @@ async function runQuery(msg) {
     presentFrame(!isMap);
   }
 
-  if (!isProbe) wasm.rg_set_budget(handle, arenaBytes, bandRows);
-  if (sources.length) applyCoalescing(sources[0]);
+  wasm.rg_set_budget(handle, arenaBytes, bandRows);
+  sources.forEach((url, i) => configureTransport(url, srcIds[i]));
 
   new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
   const t0 = performance.now();
   wasmCpuMs = 0;
-  const irLen = irBytes?.byteLength ?? 0;
-  const irPtr = irLen ? wasm.rg_alloc(irLen) : 0;
-  if (irLen && !irPtr) {
-    fail("WASM IR allocation failed");
-    return;
-  }
-  if (irLen) new Uint8Array(memory.buffer, irPtr, irLen).set(irBytes);
 
   let qid = 0;
-  try {
-    if (isProbe) {
-      qid = wasm.rg_submit_probe(handle, srcIdsPtr, srcIds.length);
-    } else if (nativeMode) {
-      new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
-      const have = native.have();
-      const size = have.length * 4;
-      const ptr = wasm.rg_alloc(size);
-      try {
-        if (size && !ptr) throw Error("Failed to allocate native resident list");
-        if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
-        qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
-          irPtr, irBytes.byteLength, ptr, have.length / 3);
-      } finally {
-        wasm.rg_free(ptr, size);
+  if (isRgb) {
+    const irPtrs = [0, 0, 0];
+    try {
+      for (let c = 0; c < 3; c++) {
+        irPtrs[c] = wasm.rg_alloc(rgbIrBytes[c].byteLength);
+        if (!irPtrs[c]) {
+          throw Error("WASM RGB IR allocation failed");
+        }
+        new Uint8Array(memory.buffer, irPtrs[c], rgbIrBytes[c].byteLength).set(rgbIrBytes[c]);
       }
-    } else if (isMap) {
-      const bandsPtr = msg.inputs ? srcIdsPtr + 4 * srcIds.length : 0;
-      if (bandsPtr) new Uint32Array(memory.buffer, bandsPtr, srcIds.length).set(msg.inputs.map(i => i.band ?? 0));
-      qid = wasm.rg_submit_viewport_3857_with_bands(
-        handle,
-        srcIdsPtr,
-        srcIds.length,
-        bounds[0],
-        bounds[1],
-        bounds[2],
-        bounds[3],
-        width,
-        height,
-        resample,
-        vmin,
-        vmax,
-        rampKind,
-        irPtr,
-        irBytes.byteLength,
-        bandsPtr,
-      );
-    } else if (type === "xyzTile") {
-      qid = wasm.rg_submit_xyz_tile(
-        handle,
-        srcIdsPtr,
-        srcIds.length,
-        z,
-        tx,
-        ty,
-        tmsFlip,
-        width,
-        resample,
-        vmin,
-        vmax,
-        rampKind,
-        irPtr,
-        irBytes.byteLength,
-      );
-    } else {
-      qid = wasm.rg_submit_ir(
-        handle,
-        srcIdsPtr,
-        srcIds.length,
-        ifd,
-        x0,
-        y0,
-        x0 + width,
-        y0 + height,
-        vmin,
-        vmax,
-        rampKind,
-        irPtr,
-        irBytes.byteLength,
-      );
+      new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+      if (nativeMode) {
+        const have = native.have();
+        const size = have.length * 4;
+        const ptr = wasm.rg_alloc(size);
+        try {
+          if (size && !ptr) throw Error("Failed to allocate native resident list");
+          if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+          qid = wasm.rg_submit_native_3857_rgb(
+            handle,
+            srcIdsPtr,
+            srcIds.length,
+            ...bounds,
+            width,
+            height,
+            irPtrs[0],
+            rgbIrBytes[0].byteLength,
+            irPtrs[1],
+            rgbIrBytes[1].byteLength,
+            irPtrs[2],
+            rgbIrBytes[2].byteLength,
+            vmin,
+            vmax,
+            gamma,
+            ptr,
+            have.length / 3,
+          );
+        } finally {
+          wasm.rg_free(ptr, size);
+        }
+      } else {
+        qid = wasm.rg_submit_viewport_3857_rgb(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          bounds[0],
+          bounds[1],
+          bounds[2],
+          bounds[3],
+          width,
+          height,
+          resample,
+          irPtrs[0],
+          rgbIrBytes[0].byteLength,
+          irPtrs[1],
+          rgbIrBytes[1].byteLength,
+          irPtrs[2],
+          rgbIrBytes[2].byteLength,
+          vmin,
+          vmax,
+          gamma,
+        );
+      }
+    } finally {
+      for (let c = 0; c < 3; c++) {
+        if (irPtrs[c]) wasm.rg_free(irPtrs[c], rgbIrBytes[c].byteLength);
+      }
     }
-  } finally {
-    wasm.rg_free(irPtr, irLen);
+  } else {
+    const irPtr = wasm.rg_alloc(irBytes.byteLength);
+    if (!irPtr) {
+      throw Error("WASM IR allocation failed");
+    }
+    new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
+
+    let effectiveRampKind = rampKind;
+    if (!nativeMode && msg.paletteBytes !== null && msg.paletteBytes !== undefined) {
+      if (!(msg.paletteBytes instanceof Uint8Array) || msg.paletteBytes.byteLength !== 1024) {
+        throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
+      }
+      const pPtr = wasm.rg_alloc(1024);
+      try {
+        new Uint8Array(memory.buffer, pPtr, 1024).set(msg.paletteBytes);
+        if (wasm.rg_set_custom_palette(handle, pPtr, 1024) !== 1024) {
+          throw Error("Failed to upload custom palette");
+        }
+      } finally {
+        wasm.rg_free(pPtr, 1024);
+      }
+      effectiveRampKind = 6;
+    }
+    const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
+      ? 0 : resample;
+
+    try {
+      if (nativeMode) {
+        new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+        const have = native.have();
+        const size = have.length * 4;
+        const ptr = wasm.rg_alloc(size);
+        try {
+          if (size && !ptr) throw Error("Failed to allocate native resident list");
+          if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+          wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
+          qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
+            irPtr, irBytes.byteLength, ptr, have.length / 3);
+        } finally {
+          wasm.rg_free(ptr, size);
+        }
+      } else if (isMap) {
+        const bandsPtr = msg.inputs ? srcIdsPtr + 4 * srcIds.length : 0;
+        if (bandsPtr) new Uint32Array(memory.buffer, bandsPtr, srcIds.length).set(msg.inputs.map(i => i.band ?? 0));
+        qid = wasm.rg_submit_viewport_3857_with_bands(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          bounds[0],
+          bounds[1],
+          bounds[2],
+          bounds[3],
+          width,
+          height,
+          effectiveResample,
+          vmin,
+          vmax,
+          effectiveRampKind,
+          irPtr,
+          irBytes.byteLength,
+          bandsPtr,
+        );
+      } else if (type === "xyzTile") {
+        qid = wasm.rg_submit_xyz_tile(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          z,
+          tx,
+          ty,
+          tmsFlip,
+          width,
+          effectiveResample,
+          vmin,
+          vmax,
+          effectiveRampKind,
+          irPtr,
+          irBytes.byteLength,
+        );
+      } else {
+        qid = wasm.rg_submit_ir(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          ifd,
+          x0,
+          y0,
+          x0 + width,
+          y0 + height,
+          vmin,
+          vmax,
+          rampKind,
+          irPtr,
+          irBytes.byteLength,
+        );
+      }
+    } finally {
+      wasm.rg_free(irPtr, irBytes.byteLength);
+    }
   }
 
   if (qid === 0) {
     const ep = wasm.rg_last_error_ptr(handle);
     const el = wasm.rg_last_error_len(handle);
-    fail(new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el)));
-    return;
+    const message = new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el));
+    throw Error(message);
   }
 
   let firstEmitMs = null;
@@ -870,20 +1116,7 @@ async function runQuery(msg) {
         const len = dv.getBigUint64(24, true);
         httpGets++;
         totals.httpGets++;
-        startFetch(
-          runId,
-          fetchId,
-          sourceIdToUrl.get(sourceId),
-          offset,
-          len,
-          viewSeen ? throttleMbps : 0,
-          slowMo, waitForSlice,
-          pump,
-          () => done,
-          (n) => { totalBytesIn += n; },
-          () => viewSeen,
-          cold,
-        );
+        void startFetch(fetchId, sourceId, offset, len, cold, slowMo === "off" && !(throttleMbps > 0));
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
         const r = new Uint32Array(memory.buffer, rectPtr, 4);
@@ -928,7 +1161,16 @@ async function runQuery(msg) {
           const desc = new Uint32Array(memory.buffer, rectPtr, 10);
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = wasm.rg_last_emit_len(handle);
-          native.upload(desc, new Float32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          const format = desc[9];
+          const ptr = wasm.rg_last_emit_ptr(handle);
+          const pixels = format === 0
+            ? new Uint8Array(memory.buffer, ptr, len)
+            : new Uint32Array(memory.buffer, ptr, len / 4);
+          native.upload(desc, pixels);
+          if (testHooks) {
+            const error = gl.getError();
+            if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
+          }
           totals.stripUploads++;
           totals.rows += desc[6];
           stripBytes += len;
@@ -962,15 +1204,10 @@ async function runQuery(msg) {
           });
           break;
         }
-      } else if (code === 3 && isProbe) {
-        done = true;
-        // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
-        const footprints = srcIds.map((id) => readF64x6(wasm.rg_source_bounds_3857(handle, id, f64Ptr)));
-        self.postMessage({ type: "probed", seq: msg.seq, sources, bounds: footprints,
-          bytesMeta: totalBytesIn, httpGets });
-        break;
       } else if (code === 3) {
         done = true;
+        currentRun = null;
+        for (const wake of stepWaiters.splice(0)) wake();
         if (nativeMode) { native.commit(); requestDraw(); }
         else if (isMap && gl && backBounds) {
           // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
@@ -1000,8 +1237,10 @@ async function runQuery(msg) {
         };
         const nbins = wasm.rg_last_histogram(handle, histPtr, 64);
         const histogram = Array.from(new Uint32Array(memory.buffer, histPtr, nbins));
+        const sketch = nativeMode ? readSketch(msg) : null;
+        sketchReady = !!sketch;
         self.postMessage({
-          type: "done",proof:liveCounters(),stripBytes,
+          type: "done", sketch, rampColors, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
           firstEmitMs,
           totalBytesIn,
@@ -1025,21 +1264,12 @@ async function runQuery(msg) {
         }
       } else {
         done = true;
-        for (const ctrl of activeControllers.values()) {
-          try { ctrl.abort(); } catch {}
-        }
-        activeControllers.clear();
+        abortActive();
         const ep = wasm.rg_last_error_ptr(handle);
         const el = wasm.rg_last_error_len(handle);
-        let message = el > 0
+        const message = withNetCause(el > 0
           ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
-          : "Engine returned failure state";
-        // The transport-level cause (HTTP status, CORS/network) is more useful than the engine's generic one.
-        if (lastNetError && message.includes("host fetch failed")) message = lastNetError;
-        if (isProbe) {
-          fail(message);
-          break;
-        }
+          : "Engine returned failure state");
         if (code === -2 && nativeMode) {
           self.postMessage({ type: "fallback", reason: message });
           void submit({ ...msg, type: "viewport3857", slowMo: "off" });
@@ -1065,110 +1295,117 @@ async function runQuery(msg) {
         native.clear();
         requestDraw();
       }
-      fail(err.message);
+      self.postMessage({ type: "error", message: err.message });
     }
   };
 
 
+  const bytesPerMs = throttleMbps > 0 ? throttleMbps * 125 : 0;
+  currentRun = {
+    pump,
+    waitForSlice,
+    measureNetwork: slowMo === "off" && !(throttleMbps > 0),
+    onBytes(n) { totalBytesIn += n; },
+    get bytesPerMs() { return viewSeen ? bytesPerMs : 0; },
+    get maxSlice() {
+      if (slowMo === "step" && viewSeen) return 1024;
+      if (!this.bytesPerMs) return INGEST_SLAB_BYTES;
+      const minSlice = throttleMbps <= 0.25 ? 1024 : 4096;
+      return Math.min(INGEST_SLAB_BYTES, Math.max(minSlice, Math.floor(bytesPerMs * 16)));
+    },
+  };
   pump();
 }
 
-async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes, isViewSeen = () => true, noStore = false) {
+// Fetch IDs belong to the engine, while rendering and pacing belong to the current
+// query. Hard cancellation aborts every signal before an engine handle can be reused.
+// Only unpaced transfers measure the network. A later paced run can still own the body.
+async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork) {
+  const url = sourceIdToUrl.get(sourceId);
   const ctrl = new AbortController();
+  activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
-  const endInclusive = offset + len - 1n;
-
+  let ticket;
+  let measure = measureNetwork;
   try {
-    const resp = await fetch(url, {
-      headers: { Range: `bytes=${offset}-${endInclusive}` },
+    const href = new URL(url, self.location.href);
+    href.hash = "";
+    const started = performance.now();
+    const pending = fetch(href, {
+      headers: { Range: `bytes=${offset}-${offset + len - 1n}` },
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
-    if (runId !== activeRunId || isDone()) return;
-    if (observeProto(url)) applyCoalescing(url);
-
+    ticket = timings.track(href.href, started, performance.now());
+    const resp = await pending;
+    if (ctrl.signal.aborted) return;
+    const headersAt = performance.now();
+    ctrl.receivedHeaders = true;
+    observeProto(url, latestEntry(href.href));
+    configureTransport(url, sourceId, fetchId);
     const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
-    const rc = wasm.rg_response_begin(
-      handle,
-      fetchId,
-      resp.status,
-      crStart !== null ? 1 : 0,
-      crStart ?? 0n,
-    );
-    if (rc !== 0) {
+    if (wasm.rg_response_begin(handle, fetchId, resp.status, crStart !== null ? 1 : 0, crStart ?? 0n) !== 0) {
       lastNetError = resp.status === 200
         ? "HTTP 200: the server ignored the Range header"
-        : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : lastErrorText();
-      try { ctrl.abort(); } catch {}
-      if (!isDone()) {
-        wasm.rg_fetch_end(handle, fetchId, 0);
-        pump();
-      }
-      return;
+        : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : lastErrorText() || "Range response rejected";
+      throw Error("Range response rejected");
     }
 
+    currentRun?.pump(); // Headers can release sibling ranges while the first body streams.
     const reader = resp.body.getReader();
-    const bytesPerMs = throttleMbps > 0 ? (throttleMbps * 1_000_000) / 8 / 1000 : 0;
-    const throttleSlice = throttleMbps > 0 ? Math.max(throttleMbps<=0.25 ? 1024 : 4096, Math.floor(bytesPerMs * 16)) : INGEST_SLAB_BYTES;
-    const maxSlice = Math.min(slowMo === "step" && isViewSeen() ? 1024 : INGEST_SLAB_BYTES, throttleSlice);
-
-    while (true) {
+    while (!ctrl.signal.aborted) {
       const { value, done } = await reader.read();
-      if (runId !== activeRunId || isDone()) {
-        try { await reader.cancel(); } catch {}
-        return;
-      }
+      if (ctrl.signal.aborted) return;
       if (done) break;
 
       let pos = 0;
       while (pos < value.byteLength) {
-        await waitForSlice();
-        if (runId !== activeRunId || isDone()) {
-          try { await reader.cancel(); } catch {}
-          return;
+        const available = Math.min(INGEST_SLAB_BYTES, value.byteLength - pos);
+        const owned = wasm.rg_foreground_bytes(handle, fetchId, available);
+        const run = owned ? currentRun : null;
+        if (run && !run.measureNetwork) measure = false;
+        if (run) {
+          await run.waitForSlice();
+          if (ctrl.signal.aborted) return;
+          if (currentRun !== run) continue;
         }
-        const n = Math.min(maxSlice, value.byteLength - pos);
-        const sub = value.subarray(pos, pos + n);
-        new Uint8Array(memory.buffer, ingestPtr, n).set(sub);
+        const n = run ? Math.min(owned, run.maxSlice) : available;
+        new Uint8Array(memory.buffer, ingestPtr, n).set(value.subarray(pos, pos + n));
         const ingestStart = performance.now();
         const ok = wasm.rg_ingest_bytes(handle, fetchId, ingestPtr, n);
-        wasmCpuMs += performance.now()-ingestStart;
-        onBytes(n);
+        wasmCpuMs += performance.now() - ingestStart;
+        if (ok !== 0) throw Error("Range decode failed");
         pos += n;
-        if (ok !== 0) {
-          try { await reader.cancel(); } catch {}
-          try { ctrl.abort(); } catch {}
-          if (!isDone()) {
-            wasm.rg_fetch_end(handle, fetchId, 0);
-            pump();
-          }
-          return;
-        }
-        pump();
-        if (isDone()) {
-          try { await reader.cancel(); } catch {}
-          return;
-        }
-        if (bytesPerMs > 0) {
-          const delayMs = n / bytesPerMs;
-          if (delayMs >= 1) {
-            await new Promise((r) => setTimeout(r, delayMs));
-          }
+        run?.onBytes(n);
+        currentRun?.pump();
+        if (ctrl.signal.aborted) return;
+        const bytesPerMs = run?.bytesPerMs;
+        if (bytesPerMs && n / bytesPerMs >= 1) {
+          await new Promise(resolve => setTimeout(resolve, n / bytesPerMs));
         }
       }
     }
 
-    if (runId !== activeRunId || isDone()) return;
-    if (observeProto(url)) applyCoalescing(url);
+    if (ctrl.signal.aborted) return;
+    const entry = timings.entry(ticket);
+    if (observeProto(url, entry ?? latestEntry(href.href))) configureTransport(url, sourceId);
+    const sample = measure && networkSample(entry, href.origin === self.location.origin,
+      started, headersAt, performance.now(), noStore);
+    if (sample && sample.rtt > 0 && sample.end > sample.start) {
+      wasm.rg_observe_fetch(handle, fetchId, sample.rtt, BigInt(sample.start), BigInt(sample.end));
+    }
     wasm.rg_fetch_end(handle, fetchId, 1);
-    pump();
+    currentRun?.pump();
   } catch (err) {
-    if (runId !== activeRunId || isDone() || err.name === "AbortError") return;
+    if (ctrl.signal.aborted) return;
     // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
-    lastNetError = err.name === "TypeError" ? `network or CORS error: ${err.message}` : err.message;
+    if (err?.name === "TypeError") lastNetError = `network or CORS error: ${err.message}`;
+    ctrl.abort();
     wasm.rg_fetch_end(handle, fetchId, 0);
-    pump();
+    currentRun?.pump();
   } finally {
-    if (activeControllers.get(fetchId)===ctrl) activeControllers.delete(fetchId);
+    if (ticket) timings.release(ticket);
+    // A replacement engine may already have issued this numeric ID again.
+    if (activeControllers.get(fetchId) === ctrl) activeControllers.delete(fetchId);
   }
 }

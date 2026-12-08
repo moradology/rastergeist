@@ -13,6 +13,37 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 - **Zero `wasm-bindgen`, zero frameworks:** Thin raw `extern "C"` WASM boundary (`+simd128,+bulk-memory`, `wasm-opt -O3`) driven by a Web Worker with a single 64 KiB ingest slab and dual-texture zero-copy WebGL2 `texSubImage2D` compositing.
 - **Pure-Rust CRS reprojection & TMS/XYZ:** Built on `cogzilla-raster`, `cogzilla-proj` (`fill_adaptive_grid`), `cogzilla-tiff` (sans-IO sparse COG parser), and `cogzilla-codec`.
 
+## Quick Embed
+
+`js/rastergeist.js` is a zero-dependency ES module (types in `rastergeist.d.ts`). Serve it next to `host/` and `wasm/rg_wasm.wasm` (e.g. the `dist/` bundle):
+
+```html
+<canvas id="map" style="width:800px;height:600px"></canvas>
+<script type="module">
+  import { RastergeistClient, lonLatTo3857, viewportBounds } from "./rastergeist.js";
+
+  const canvas = document.getElementById("map");
+  const client = new RastergeistClient();
+  client.on("progress", (m) => console.log(`${m.fragsEmitted} strips, ${m.bytesIn} B`));
+  client.on("done", (m) => console.log(`${m.stats.httpBlockFetches} GETs in ${m.elapsedMs.toFixed(0)} ms`));
+  client.on("error", (m) => console.error(m.message));
+  await client.init(canvas);
+
+  const [cx, cy] = lonLatTo3857(13.22, 78.62);
+  client.render({
+    sources: ["https://example.com/dem.tif"],
+    formula: "clamp(elev, 0, 1200)", env: { elev: 0 },
+    bounds: viewportBounds(cx, cy, 95, 800, 600), width: 800, height: 600,
+    ramp: "viridis", vmin: 0, vmax: 1200,
+  });
+
+  // Live restyle: in native mode this is a zero-GET GPU update.
+  client.setStyle({ ramp: "magma", vmin: 100, vmax: 900 });
+</script>
+```
+
+Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCamera(...)`, and debounce refetches with `scheduleRender(() => opts)`.
+
 ## Workspace Layout
 
 - `crates/rg-core`: Core IDs, `Rect`, `WorkBudget`, 256-lane aligned `F32Reg` / `Mask` / 3-state `Summary`.
@@ -23,6 +54,7 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 - `crates/rg-exec`: Sans-IO `Engine`, fixed byte-budgeted arena, warm LRU cache, buffer pools, and deterministic `poll(budget)`.
 - `crates/rg-wasm`: Thin `cdylib` (`rg_submit_ir`, `rg_submit_native_3857`, `rg_submit_viewport_3857`, `rg_submit_xyz_tile`, header-only `rg_submit_probe` + `rg_source_bounds_3857`, `rg_inspect_3857`, raw C-ABI).
 - `crates/rg-sim`: Deterministic simulation harness (`SimNet`) testing chunking, reordering, coalescing, warm cache, cancellation, and reprojection.
+- `js/rastergeist.js`: Zero-dependency embeddable ES module (`RastergeistClient`, Web Mercator/camera/URL-hash helpers) with TypeScript declarations (`rastergeist.d.ts`).
 - `js/host`: Raw-WASM Web Worker (`worker.js`) + fluent expression builder & formula parser (`expr.js`).
 - `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).
 

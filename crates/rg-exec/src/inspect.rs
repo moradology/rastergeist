@@ -7,13 +7,13 @@ use std::f64::consts::FRAC_PI_4;
 use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, TileLocation};
-use rg_core::{BlockKey, PixelFormat, QueryId, SourceId};
+use rg_core::{BlockKey, F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
 use rg_expr::{Expr, Program};
 use rg_format::tile_block_index;
-use rg_kernel::{Frame, ResampleMode, RowView, decode_sample_f64};
-use rg_plan::{IfdChoice, InputBinding};
+use rg_kernel::{Frame, ResampleMode, RowView, decode_sample_f64, pack_rgb_rgba8};
+use rg_plan::{IfdChoice, InputBinding, source_point_to_pixel};
 
-use crate::{CachedBlock, Engine, OutputSpec, Target};
+use crate::{CachedBlock, Engine, OutputSpec, QueryProgram, Target};
 
 /// Spherical Web Mercator half-extent (`π · 6378137` m); `EPSG:3857` is periodic in `x` by twice this.
 pub const MERCATOR_CAP: f64 = 20_037_508.342_789_244;
@@ -60,9 +60,12 @@ impl SourceBounds3857 {
 /// Exact readout of the active expression at one `EPSG:3857` point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointInspection {
-    /// The expression produced a finite value with a valid mask (`false` for nodata).
+    /// The expression produced a finite value with a valid mask (`false` for nodata). For RGB
+    /// queries this is `true` only when all three channels are valid and finite, i.e. exactly
+    /// when the rendered RGBA8 texel is opaque.
     pub valid: bool,
-    /// Expression output (the same `f32` the renderer receives) widened to `f64`; `NaN` if invalid.
+    /// Scalar expression output decoded from the same `R32UI` word the renderer uploads, widened
+    /// to `f64`; `NaN` if invalid and always `NaN` for RGB queries (see `rgb`).
     pub value: f64,
     /// Column of the primary input's covering pixel in the selected IFD.
     pub src_x: u32,
@@ -73,11 +76,16 @@ pub struct PointInspection {
     /// Primary input's raw decoded sample at full `f64` precision. Equals the nodata sentinel when
     /// that pixel is nodata; `NaN` when its block is sparse.
     pub raw: f64,
+    /// RGB queries only: the three channel expression outputs before the display stretch
+    /// (`NaN` for an invalid channel).
+    pub rgb: Option<[f64; 3]>,
+    /// RGB queries only: the displayed RGBA8 texel after `[vmin, vmax]` + gamma stretch
+    /// (`[0, 0, 0, 0]` when any channel is invalid).
+    pub rgba: Option<[u8; 4]>,
 }
 
 impl PointInspection {
-    /// `[valid (1.0 | 0.0), value, src_x, src_y, ifd_idx, nodata_or_raw]`, the `rg_inspect_3857`
-    /// ABI layout.
+    /// `[valid (1.0 | 0.0), value, src_x, src_y, ifd_idx, nodata_or_raw]`.
     pub fn to_array(self) -> [f64; 6] {
         [
             if self.valid { 1.0 } else { 0.0 },
@@ -88,6 +96,18 @@ impl PointInspection {
             self.raw,
         ]
     }
+
+    /// The `rg_inspect_3857` ABI layout: [`Self::to_array`] followed by `r, g, b` channel values
+    /// and the displayed texel packed as `r | g << 8 | b << 16 | a << 24` (all four `NaN` for
+    /// scalar queries).
+    pub fn to_array_ex(self) -> [f64; 10] {
+        let [a0, a1, a2, a3, a4, a5] = self.to_array();
+        let [r, g, b] = self.rgb.unwrap_or([f64::NAN; 3]);
+        let packed = self
+            .rgba
+            .map_or(f64::NAN, |px| f64::from(u32::from_le_bytes(px)));
+        [a0, a1, a2, a3, a4, a5, r, g, b, packed]
+    }
 }
 
 /// Latitudes at or beyond `±MERCATOR_MAX_LAT` map exactly onto the square domain edge.
@@ -97,11 +117,6 @@ fn mercator_y(lat_deg: f64) -> f64 {
     }
     let phi = lat_deg.to_radians();
     (EARTH_RADIUS * (FRAC_PI_4 + phi * 0.5).tan().ln()).clamp(-MERCATOR_CAP, MERCATOR_CAP)
-}
-
-/// Move `x` by whole periods to the copy nearest `reference`.
-fn near(x: f64, reference: f64, period: f64) -> f64 {
-    x + ((reference - x) / period).round() * period
 }
 
 /// Project the IFD 0 pixel-edge perimeter (plus pole containment) into `EPSG:3857`.
@@ -218,15 +233,20 @@ struct Located {
     block: Option<(BlockKey, u32, u32, u16)>,
 }
 
+/// Locate `(sx, sy)` (in the input's own CRS) through the planner's canonical [`GeoGrid`]
+/// registration, so overview lookups hit exactly the texel the renderers sample.
+///
+/// [`GeoGrid`]: rg_plan::source_point_to_pixel
 fn locate(
     cog: &CogIndex,
+    crs: &CrsModel,
     binding: &InputBinding,
     ifd_idx: u16,
     sx: f64,
     sy: f64,
 ) -> Option<Located> {
     let ifd = cog.ifds.get(usize::from(ifd_idx))?;
-    let (u, v) = ifd.crs_to_pixel.forward(sx, sy);
+    let (u, v) = source_point_to_pixel(cog, ifd_idx, crs, sx, sy)?;
     if !(u >= 0.0 && v >= 0.0 && u < f64::from(ifd.width) && v < f64::from(ifd.height)) {
         return None;
     }
@@ -268,22 +288,34 @@ fn resident(blocks: &BTreeMap<BlockKey, CachedBlock>, loc: &Located) -> bool {
     })
 }
 
+/// One lane of an evaluated register: `Some(value)` when valid and finite.
+fn lane0(frame: &Frame, reg: usize) -> Option<f32> {
+    let valid = match frame.s[reg] {
+        Summary::NoneValid => false,
+        Summary::AllValid => true,
+        Summary::Mixed => frame.m[reg].0[0] != 0,
+    };
+    let v = frame.f[reg].0[0];
+    (valid && v.is_finite()).then_some(v)
+}
+
 /// Projects into each input's CRS once, then walks the primary's IFDs finest-first and evaluates
 /// the program at the first level whose covering rows are all decoded.
+#[allow(clippy::too_many_arguments)]
 fn inspect(
     sources: &BTreeMap<SourceId, CogIndex>,
     blocks: &BTreeMap<BlockKey, CachedBlock>,
     crs_cache: &mut BTreeMap<SourceId, Option<CrsModel>>,
     frame: &mut Frame,
     inputs: &[InputBinding],
-    program: &Program,
+    program: &QueryProgram,
     x: f64,
     y: f64,
 ) -> Option<PointInspection> {
-    if inputs.is_empty() || inputs.len() < usize::from(program.num_inputs) {
+    if inputs.is_empty() || inputs.len() < program.max_inputs() {
         return None;
     }
-    // Each input's point in its own CRS (`None` when outside that projection's domain).
+    // Each input's CRS model and point in that CRS (`None` outside the projection's domain).
     let mut points = Vec::with_capacity(inputs.len());
     for b in inputs {
         let cog = sources.get(&b.source)?;
@@ -294,43 +326,29 @@ fn inspect(
                     .then(|| CrsModel::from_geo_keys(&cog.geo_keys).ok())
                     .flatten()
             })
-            .as_ref();
+            .clone();
         let point = crs.and_then(|crs| {
-            let (mut sx, sy) = CrsModel::Epsg3857.transform_point(crs, x, y)?;
-            let period = if crs.is_geographic() {
-                360.0
-            } else if crs.is_web_mercator() {
-                WORLD
-            } else {
-                0.0
-            };
-            if period > 0.0 {
-                let d = cog.full_res();
-                let (cx, _) = d
-                    .pixel_to_crs
-                    .forward(f64::from(d.width) * 0.5, f64::from(d.height) * 0.5);
-                sx = near(sx, cx, period);
-            }
-            Some((sx, sy))
+            let p = CrsModel::Epsg3857.transform_point(&crs, x, y)?;
+            Some((crs, p))
         });
         points.push((cog, point));
     }
-    let (primary_cog, primary_point) = points[0];
-    let (psx, psy) = primary_point?;
+    let (primary_cog, primary_point) = &points[0];
+    let (primary_crs, (psx, psy)) = primary_point.as_ref()?;
 
     let levels: Vec<u16> = match inputs[0].ifd_choice {
         IfdChoice::Fixed(i) => vec![i],
         IfdChoice::Auto => (0..primary_cog.ifds.len() as u16).collect(),
     };
     'level: for k in levels {
-        let Some(primary) = locate(primary_cog, &inputs[0], k, psx, psy) else {
+        let Some(primary) = locate(primary_cog, primary_crs, &inputs[0], k, *psx, *psy) else {
             continue;
         };
         let pd = &primary_cog.ifds[usize::from(k)];
         let mut locs = Vec::with_capacity(inputs.len());
         locs.push(Some(primary));
         for (i, b) in inputs.iter().enumerate().skip(1) {
-            let (cog, point) = points[i];
+            let (cog, point) = &points[i];
             // Same-grid bands pair by dimensions, as the native planner does; otherwise by index.
             let idx = match b.ifd_choice {
                 IfdChoice::Fixed(f) => f,
@@ -340,7 +358,11 @@ fn inspect(
                     .position(|d| (d.width, d.height) == (pd.width, pd.height))
                     .map_or(k, |p| p as u16),
             };
-            locs.push(point.and_then(|(sx, sy)| locate(cog, b, idx, sx, sy)));
+            locs.push(
+                point
+                    .as_ref()
+                    .and_then(|(crs, (sx, sy))| locate(cog, crs, b, idx, *sx, *sy)),
+            );
         }
         if !locs.iter().flatten().all(|l| resident(blocks, l)) {
             continue 'level;
@@ -374,20 +396,44 @@ fn inspect(
                 nodata: spec.nodata,
             };
         }
-        let reg = frame.eval_chunk(program, &views, 0, 1);
-        // Pack exactly as native strips are packed so the readout matches the rendered texel.
-        let mut pair = [0u8; 8];
-        frame.pack_rg32f(reg, 1, &mut pair);
-        let valid = f32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]) == 1.0;
-        let value = f32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]);
-        return Some(PointInspection {
-            valid,
-            value: if valid { f64::from(value) } else { f64::NAN },
+        let mut hit = PointInspection {
+            valid: false,
+            value: f64::NAN,
             src_x: primary.px,
             src_y: primary.py,
             ifd: primary.ifd,
             raw,
-        });
+            rgb: None,
+            rgba: None,
+        };
+        match program {
+            QueryProgram::Scalar(prog) => {
+                let reg = frame.eval_chunk(prog, &views, 0, 1);
+                // Pack exactly as native strips are packed so the readout is the rendered texel.
+                let mut word = [0u8; 4];
+                frame.pack_r32ui(reg, 1, &mut word);
+                if let Some(v) = r32ui::decode(u32::from_le_bytes(word)) {
+                    hit.valid = true;
+                    hit.value = f64::from(v);
+                }
+            }
+            QueryProgram::Rgb { programs, stretch } => {
+                let mut regs = [(F32Reg::default(), Mask::default(), Summary::NoneValid); 3];
+                let mut channels = [f64::NAN; 3];
+                for (c, prog) in programs.iter().enumerate() {
+                    let reg = frame.eval_chunk(prog, &views, 0, 1);
+                    regs[c] = (frame.f[reg], frame.m[reg], frame.s[reg]);
+                    channels[c] = lane0(frame, reg).map_or(f64::NAN, f64::from);
+                }
+                let mut px = [0u8; 4];
+                let [(rf, rm, rs), (gf, gm, gs), (bf, bm, bs)] = &regs;
+                pack_rgb_rgba8(rf, rm, *rs, gf, gm, *gs, bf, bm, *bs, 1, stretch, &mut px);
+                hit.valid = channels.iter().all(|c| c.is_finite());
+                hit.rgb = Some(channels);
+                hit.rgba = Some(px);
+            }
+        }
+        return Some(hit);
     }
     None
 }
@@ -406,7 +452,7 @@ impl Engine {
         let program = Program::compile(&Expr::constant(0.0)).expect("constant program compiles");
         self.start_query(
             inputs,
-            program,
+            QueryProgram::Scalar(program),
             OutputSpec {
                 format: PixelFormat::F32,
                 ramp: None,
@@ -444,8 +490,11 @@ impl Engine {
         let (inputs, program) = match &self.inspect_ctx {
             Some((inputs, program)) => (inputs.as_slice(), program),
             None => {
-                fallback = [InputBinding::auto(*self.sources.keys().next()?, 0)];
-                (fallback.as_slice(), &self.identity_program)
+                fallback = (
+                    [InputBinding::auto(*self.sources.keys().next()?, 0)],
+                    QueryProgram::Scalar(self.identity_program.clone()),
+                );
+                (fallback.0.as_slice(), &fallback.1)
             }
         };
         inspect(

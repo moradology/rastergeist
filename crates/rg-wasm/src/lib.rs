@@ -8,20 +8,25 @@ use std::collections::BTreeMap;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, TileCoord, tile_bounds_3857};
 use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, WorkBudget};
-use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta, StripData};
+use rg_exec::{
+    Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta,
+    StripData, Transport,
+};
 use rg_expr::{Expr, Program};
-use rg_kernel::{ColorRamp, ResampleMode};
+use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
 use rg_plan::{InputBinding, ReprojTarget};
 
 /// Opaque handle to a Rastergeist `Engine` instance inside WASM linear memory.
 pub struct EngineHandle {
     engine: Engine,
     view: Vec<u8>,
+    native_histogram: Option<(f32, f32, usize)>,
     last_fetch: Option<[u64; 4]>,
     emits: BTreeMap<u64, EmitBuf>,
     latest_emit: Option<u64>,
     last_stats: Option<QueryStats>,
     last_error: String,
+    custom_palette: Option<ColorRamp>,
 }
 
 struct EmitBuf {
@@ -73,17 +78,21 @@ pub extern "C" fn rg_free(ptr: *mut u8, len: usize) {
 pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) -> *mut EngineHandle {
     let cfg = Config {
         arena_bytes,
+        // Multiplexed origins can use more streams than an HTTP/1.1 pool.
+        max_inflight_fetches: 8,
         streaming_band_rows: streaming_band_rows.max(1),
         ..Config::default()
     };
     Box::into_raw(Box::new(EngineHandle {
         engine: Engine::new(cfg),
         view: Vec::new(),
+        native_histogram: None,
         last_fetch: None,
         emits: BTreeMap::new(),
         latest_emit: None,
         last_stats: None,
         last_error: String::new(),
+        custom_palette: None,
     }))
 }
 
@@ -119,23 +128,121 @@ pub extern "C" fn rg_cancel_active(handle: *mut EngineHandle) {
     h.engine.cancel_active();
 }
 
+/// Detach query output and apply the engine-wide speculative drain limit.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_supersede_active(handle: *mut EngineHandle) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.supersede_active();
+    }
+}
+
 fn pick_ramp(ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
     match ramp_kind {
         1 => ColorRamp::ndvi(vmin, vmax),
         2 => ColorRamp::viridis(vmin, vmax),
         3 => ColorRamp::magma(vmin, vmax),
+        4 => ColorRamp::nlcd(),
+        5 => ColorRamp::worldcover(),
         _ => ColorRamp::grayscale(vmin, vmax),
     }
 }
 
-/// Write the 256 RGBA8 LUT entries for gray, NDVI, Viridis or Magma (kinds 0..=3).
+fn pick_ramp_for(h: &EngineHandle, ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
+    if ramp_kind == 6 {
+        if let Some(custom) = h.custom_palette {
+            return custom;
+        }
+    }
+    pick_ramp(ramp_kind, vmin, vmax)
+}
+
+/// Install a custom 256×4 RGBA8 discrete palette on `handle` (selected via `ramp_kind = 6`).
+/// Passing null or `len != 1024` clears the custom palette and returns `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_custom_palette(
+    handle: *mut EngineHandle,
+    ptr: *const u8,
+    len: usize,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if ptr.is_null() || len != 1024 {
+        h.custom_palette = None;
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, 1024) };
+    let mut lut = [[0u8; 4]; 256];
+    for (i, px) in bytes.chunks_exact(4).enumerate() {
+        lut[i] = [px[0], px[1], px[2], px[3]];
+    }
+    h.custom_palette = Some(ColorRamp {
+        min: 0.0,
+        max: 255.0,
+        discrete: true,
+        lut,
+    });
+    1024
+}
+
+/// Write the 256 RGBA8 LUT entries for continuous ramps (0=Gray, 1=NDVI, 2=Viridis, 3=Magma)
+/// or discrete categorical palettes (4=NLCD, 5=ESA WorldCover).
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
-    if kind > 3 || out_ptr.is_null() {
+    if kind > 5 || out_ptr.is_null() {
         return 0;
     }
     pick_ramp(kind, 0.0, 1.0).fill_lut(unsafe { &mut *out_ptr.cast::<[u8; 1024]>() });
     1024
+}
+
+fn transport(connections: u32) -> Transport {
+    match connections {
+        0 => Transport::Multiplexed,
+        n => Transport::Http1 {
+            connections: n as usize,
+        },
+    }
+}
+
+/// Associate a source with an origin and update the shared pool's transport.
+/// `connections = 0` selects multiplexed HTTP/2+. Positive values set the HTTP/1
+/// connection limit. The current manual or adaptive coalescing policy is preserved.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_transport(
+    handle: *mut EngineHandle,
+    source: u32,
+    origin: u32,
+    connections: u32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine
+            .set_transport(SourceId(source), origin, transport(connections));
+    }
+}
+
+/// Submit RTT and monotonic body timestamps (integer milliseconds) for a network response.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_observe_fetch(
+    handle: *mut EngineHandle,
+    fetch_id: u64,
+    rtt_ms: u32,
+    start_ms: u64,
+    end_ms: u64,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine
+            .observe_fetch(FetchId(fetch_id), rtt_ms, start_ms, end_ms);
+    }
+}
+
+/// Resume adaptive coalescing using the registered transports and learned timings.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_use_adaptive_coalescing(handle: *mut EngineHandle) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.use_adaptive_coalescing();
+    }
 }
 
 /// Tune range coalescing, concurrency, and header probe size for HTTP/1.1 vs HTTP/2+ transports.
@@ -157,6 +264,27 @@ pub extern "C" fn rg_set_coalescing(
         max_inflight as usize,
         header_probe_bytes,
     );
+}
+
+/// Select the tail budget for a physical GET once its transport is known.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_fetch_transport(handle: *mut EngineHandle, id: u64, multiplexed: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        let policy = if multiplexed {
+            DrainPolicy::MULTIPLEXED
+        } else {
+            DrainPolicy::default()
+        };
+        h.engine.set_fetch_drain_policy(FetchId(id), policy);
+    }
+}
+
+/// Enable or disable speculative background reads for the whole engine.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_draining_enabled(handle: *mut EngineHandle, enabled: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.set_draining_enabled(enabled);
+    }
 }
 
 /// Submit a single-band streaming query (`ramp_kind`: 0=Gray, 1=RdYlGn, 2=Viridis, 3=Magma).
@@ -305,6 +433,19 @@ pub extern "C" fn rg_set_native_gpu_budget(handle: *mut EngineHandle, bytes: u32
     }
 }
 
+/// Configure viewport analytics for subsequent native camera submissions.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_native_histogram(
+    handle: *mut EngineHandle,
+    min: f32,
+    max: f32,
+    num_bins: u32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.native_histogram = (num_bins > 0).then_some((min, max, num_bins as usize));
+    }
+}
+
 /// Submit native TIFF tiles for a Mercator camera. Bindings are (source,band)
 /// pairs. Resident keys are (primary IFD,tx,ty) triples scoped to this layer.
 #[unsafe(no_mangle)]
@@ -369,7 +510,7 @@ pub extern "C" fn rg_submit_native_3857(
         }
     }
     h.engine
-        .submit_native_camera(
+        .submit_native_camera_with_histogram(
             inputs,
             rg_plan::Camera3857 {
                 bounds: [min_x, min_y, max_x, max_y],
@@ -378,6 +519,239 @@ pub extern "C" fn rg_submit_native_3857(
             },
             prog,
             keys,
+            h.native_histogram,
+        )
+        .0
+}
+
+fn compile_rgb_programs(
+    h: &mut EngineHandle,
+    n: u32,
+    ir_r: *const u8,
+    ir_r_len: usize,
+    ir_g: *const u8,
+    ir_g_len: usize,
+    ir_b: *const u8,
+    ir_b_len: usize,
+) -> Option<[Program; 3]> {
+    if ir_r.is_null()
+        || ir_r_len == 0
+        || ir_g.is_null()
+        || ir_g_len == 0
+        || ir_b.is_null()
+        || ir_b_len == 0
+    {
+        h.last_error = "invalid RGB expression IR buffers".into();
+        return None;
+    }
+    let compile_one = |ptr: *const u8, len: usize| -> Result<Program, String> {
+        let p = Program::compile_ir(unsafe { std::slice::from_raw_parts(ptr, len) })
+            .map_err(|e| e.to_string())?;
+        if p.num_inputs as u32 > n {
+            return Err("IR reads an unbound input".into());
+        }
+        Ok(p)
+    };
+    let pr = match compile_one(ir_r, ir_r_len) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = e;
+            return None;
+        }
+    };
+    let pg = match compile_one(ir_g, ir_g_len) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = e;
+            return None;
+        }
+    };
+    let pb = match compile_one(ir_b, ir_b_len) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = e;
+            return None;
+        }
+    };
+    Some([pr, pg, pb])
+}
+
+/// Submit 3-channel True-Color RGB native TIFF tiles (`PixelFormat::Rgba8`) for a Mercator camera.
+/// Bindings are `(source, band)` pairs. Resident keys are `(primary IFD, tx, ty)` triples.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rg_submit_native_3857_rgb(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    ir_r: *const u8,
+    ir_r_len: usize,
+    ir_g: *const u8,
+    ir_g_len: usize,
+    ir_b: *const u8,
+    ir_b_len: usize,
+    vmin: f32,
+    vmax: f32,
+    gamma: f32,
+    have: *const u32,
+    n_have: u32,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if bindings.is_null()
+        || n == 0
+        || n > 256
+        || (n_have > 0 && have.is_null())
+        || n_have as usize > isize::MAX as usize / 12
+    {
+        h.last_error = "invalid native RGB bindings or resident list".into();
+        return 0;
+    }
+    let Some(progs) = compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len)
+    else {
+        return 0;
+    };
+    let mut inputs = Vec::with_capacity(n as usize);
+    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+        let Ok(band) = u16::try_from(pair[1]) else {
+            h.last_error = "invalid band".into();
+            return 0;
+        };
+        inputs.push(InputBinding::auto(SourceId(pair[0]), band));
+    }
+    let mut keys = Vec::new();
+    if n_have > 0 {
+        for key in unsafe { std::slice::from_raw_parts(have, n_have as usize * 3) }.chunks_exact(3)
+        {
+            let Ok(ifd) = u16::try_from(key[0]) else {
+                h.last_error = "invalid IFD".into();
+                return 0;
+            };
+            keys.push((ifd, key[1], key[2]));
+        }
+    }
+    let stretch = RgbStretch::uniform(vmin, vmax, gamma);
+    h.engine
+        .submit_native_camera_rgb(
+            inputs,
+            rg_plan::Camera3857 {
+                bounds: [min_x, min_y, max_x, max_y],
+                width,
+                height,
+            },
+            progs,
+            stretch,
+            keys,
+        )
+        .0
+}
+
+/// Submit a 3-channel True-Color RGB reprojected Web Mercator (`EPSG:3857`) viewport query.
+/// Bindings are `(source, band)` pairs.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rg_submit_viewport_3857_rgb(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    resample_mode: u32,
+    ir_r: *const u8,
+    ir_r_len: usize,
+    ir_g: *const u8,
+    ir_g_len: usize,
+    ir_b: *const u8,
+    ir_b_len: usize,
+    vmin: f32,
+    vmax: f32,
+    gamma: f32,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if bindings.is_null()
+        || n == 0
+        || n > 256
+        || width == 0
+        || height == 0
+        || !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || max_x <= min_x
+        || max_y <= min_y
+    {
+        h.last_error = "invalid RGB EPSG:3857 viewport bounds, dimensions, or bindings".into();
+        return 0;
+    }
+    let Some(progs) = compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len)
+    else {
+        return 0;
+    };
+    let mut inputs = Vec::with_capacity(n as usize);
+    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+        let Ok(band) = u16::try_from(pair[1]) else {
+            h.last_error = "invalid band".into();
+            return 0;
+        };
+        inputs.push(InputBinding::auto(SourceId(pair[0]), band));
+    }
+    let dst_crs = match CrsModel::from_epsg(3857) {
+        Ok(c) => c,
+        Err(e) => {
+            h.last_error = format!("EPSG:3857 init failed: {e}");
+            return 0;
+        }
+    };
+    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
+    if min_y >= ORIGIN_SHIFT || max_y <= -ORIGIN_SHIFT {
+        h.last_error = "viewport Y completely outside Web Mercator domain".to_string();
+        return 0;
+    }
+    let dst_affine = Affine2D::from_gdal([
+        min_x,
+        (max_x - min_x) / (width as f64),
+        0.0,
+        max_y,
+        0.0,
+        -(max_y - min_y) / (height as f64),
+    ]);
+    let (resample, halo) = if resample_mode == 1 {
+        (ResampleMode::Bilinear, 1)
+    } else {
+        (ResampleMode::Nearest, 0)
+    };
+    let target = ReprojTarget {
+        dst_crs,
+        dst_pixel_to_crs: dst_affine,
+        width,
+        height,
+        patch_size: 64,
+        resample_halo: halo,
+    };
+    let stretch = RgbStretch::uniform(vmin, vmax, gamma);
+    h.engine
+        .submit_rgb(
+            inputs,
+            Rect::new(0, 0, width, height),
+            Some(target),
+            resample,
+            progs,
+            stretch,
         )
         .0
 }
@@ -467,39 +841,43 @@ pub extern "C" fn rg_source_bounds_3857(
     1
 }
 
-/// Exact `value @ cursor`: evaluate the most recently submitted expression (or `b0` of the first
-/// loaded source) at Web Mercator `(x_3857, y_3857)` from the warm decoded block cache. Never
-/// fetches or renders. Writes `out_f64_6`:
+/// Exact `value @ cursor`: evaluate the most recently submitted expression (scalar or 3-band
+/// RGB; `b0` of the first loaded source when nothing was submitted) at Web Mercator
+/// `(x_3857, y_3857)` from the warm decoded block cache, locating pixels through the same
+/// pixel-edge grid the renderers use. Never fetches or renders. Writes `out_f64_10`:
 ///
 /// | index | value |
 /// |---|---|
-/// | 0 | `valid`: `1.0` if the expression is valid and finite here, `0.0` for nodata |
-/// | 1 | `value`: expression output (`f32` VM result widened to `f64`), `NaN` when invalid |
+/// | 0 | `valid`: `1.0` if the expression is valid and finite here (RGB: all three channels), `0.0` for nodata |
+/// | 1 | `value`: scalar output decoded from the rendered `R32UI` word, `NaN` when invalid or for RGB |
 /// | 2, 3 | `src_x, src_y`: integer column/row of the primary input's pixel in that IFD |
 /// | 4 | `ifd_idx`: finest primary IFD whose covering rows are all resident |
 /// | 5 | `nodata_or_raw`: primary input's raw sample in full `f64` (the nodata sentinel on nodata pixels, `NaN` for sparse blocks) |
+/// | 6..=8 | RGB only: `r, g, b` channel expression outputs before stretch (`NaN` per invalid channel; all `NaN` for scalar) |
+/// | 9 | RGB only: displayed RGBA8 texel as `r | g << 8 | b << 16 | a << 24` (`NaN` for scalar) |
 ///
-/// Returns `1` when the point is inside the primary footprint and its covering blocks are
-/// resident (including nodata pixels, distinguished by `valid == 0.0`). Returns `0`, leaving the
-/// output untouched, when outside the footprint, metadata is missing, or no block is cached.
+/// Returns `1` for a scalar hit and `2` for an RGB hit when the point is inside the primary
+/// footprint and its covering blocks are resident (including nodata pixels, distinguished by
+/// `valid == 0.0`). Returns `0`, leaving the output untouched, when outside the footprint,
+/// metadata is missing, or no block is cached.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_inspect_3857(
     handle: *mut EngineHandle,
     x_3857: f64,
     y_3857: f64,
-    out_f64_6: *mut f64,
+    out_f64_10: *mut f64,
 ) -> u32 {
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return 0;
     };
-    if out_f64_6.is_null() {
+    if out_f64_10.is_null() {
         return 0;
     }
     let Some(hit) = h.engine.inspect_point_3857(x_3857, y_3857) else {
         return 0;
     };
-    unsafe { out_f64_6.cast::<[f64; 6]>().write_unaligned(hit.to_array()) };
-    1
+    unsafe { out_f64_10.cast::<[f64; 10]>().write_unaligned(hit.to_array_ex()) };
+    if hit.rgb.is_some() { 2 } else { 1 }
 }
 
 /// Submit a continuous Web Mercator (`EPSG:3857`) reprojected viewport query with automatic
@@ -636,7 +1014,8 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         0.0,
         -(max_y - min_y) / (height as f64),
     ]);
-    let (resample, halo) = if resample_mode == 1 {
+    let ramp = pick_ramp_for(h, ramp_kind, vmin, vmax);
+    let (resample, halo) = if resample_mode == 1 && !ramp.discrete {
         (ResampleMode::Bilinear, 1)
     } else {
         (ResampleMode::Nearest, 0)
@@ -650,7 +1029,6 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         resample_halo: halo,
     };
 
-    let ramp = pick_ramp(ramp_kind, vmin, vmax);
     let qid = h.engine.submit(QuerySpec {
         inputs,
         window: Rect::new(0, 0, width, height),
@@ -798,6 +1176,12 @@ pub extern "C" fn rg_ingest_bytes(
             -1
         }
     }
+}
+
+/// Number of bytes at the current fetch cursor attributable to the active query.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_foreground_bytes(handle: *const EngineHandle, id: u64, len: usize) -> usize {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.engine.foreground_bytes(FetchId(id), len))
 }
 
 /// Signal fetch completion (`ok != 0`) or failure (`ok == 0`).
@@ -990,6 +1374,7 @@ pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut 
 }
 
 /// Write [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format].
+/// Native Mesh format 3 (R32UI) carries one aligned little-endian u32 per texel.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u32) -> u64 {
     if handle.is_null() || out.is_null() {
@@ -1088,6 +1473,59 @@ pub extern "C" fn rg_last_histogram(
         }
     }
     n
+}
+
+/// Last completed native viewport. An empty viewport has counts of zero and NaN statistics.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_sketch_summary(handle: *const EngineHandle, out_f64_10: *mut f64) -> u32 {
+    let Some(sketch) =
+        (unsafe { handle.as_ref() }).and_then(|h| h.last_stats.as_ref()?.sketch.as_ref())
+    else {
+        return 0;
+    };
+    if out_f64_10.is_null() {
+        return 0;
+    }
+    let observed = |v| if sketch.valid_count == 0 { f64::NAN } else { v };
+    let percentile = |q| sketch.quantile(q).map_or(f64::NAN, f64::from);
+    let values = [
+        sketch.valid_count as f64,
+        sketch.invalid_count as f64,
+        observed(sketch.min_val),
+        observed(sketch.max_val),
+        observed(sketch.mean),
+        sketch.stddev(),
+        percentile(0.02),
+        percentile(0.5),
+        percentile(0.98),
+        sketch.bucket_count() as f64,
+    ];
+    unsafe {
+        out_f64_10.cast::<[f64; 10]>().write_unaligned(values);
+    }
+    1
+}
+
+/// Copy a re-binned view of the completed sketch into caller-owned aligned u32 storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_sketch_rebin(
+    handle: *const EngineHandle,
+    vmin: f32,
+    vmax: f32,
+    out_ptr: *mut u32,
+    max_bins: u32,
+) -> u32 {
+    let Some(sketch) =
+        (unsafe { handle.as_ref() }).and_then(|h| h.last_stats.as_ref()?.sketch.as_ref())
+    else {
+        return 0;
+    };
+    if out_ptr.is_null() || !out_ptr.is_aligned() || max_bins as usize > isize::MAX as usize / 4 {
+        return 0;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, max_bins as usize) };
+    sketch.rebin(vmin, vmax, out);
+    max_bins
 }
 
 #[unsafe(no_mangle)]
