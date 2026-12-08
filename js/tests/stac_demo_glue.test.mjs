@@ -1,0 +1,456 @@
+// Runs the real inline glue script of js/demo/stac-mosaic.html in Node: a minimal fake DOM
+// built from the page's own markup, a fake animation-frame queue, a fake STAC `fetch`, and the
+// real RastergeistClient / LazyStacCatalog / StacViewportController over a fake worker.
+// Run: node --test js/tests/stac_demo_glue.test.mjs
+
+import { test, describe, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const HTML_URL = new URL("../demo/stac-mosaic.html", import.meta.url);
+const HTML = readFileSync(HTML_URL, "utf8");
+const real = (rel) => new URL(rel, import.meta.url).href;
+const flush = async (n = 4) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+
+// ---------------------------------------------------------------------------------------------
+// The page script, with its imports pointed at test doubles / the real modules
+// ---------------------------------------------------------------------------------------------
+
+const SCRIPT = (() => {
+  const m = /<script type="module">([\s\S]*?)<\/script>/.exec(HTML);
+  assert.ok(m, "stac-mosaic.html has an inline module script");
+  return m[1];
+})();
+
+const DIR = mkdtempSync(join(tmpdir(), "rg-stac-glue-"));
+process.on("exit", () => rmSync(DIR, { recursive: true, force: true }));
+// Real client with an injected worker: dedup, coalescing and cancel run for real.
+writeFileSync(join(DIR, "rastergeist-double.mjs"), `
+export * from ${JSON.stringify(real("../rastergeist.js"))};
+import { RastergeistClient as Real } from ${JSON.stringify(real("../rastergeist.js"))};
+export class RastergeistClient extends Real {
+  constructor(options = {}) {
+    super({ ...options, workerFactory: () => globalThis.__rgGlue.createWorker() });
+    globalThis.__rgGlue.client = this;
+  }
+}
+`);
+
+let runs = 0;
+function glueModuleUrl() {
+  const imports = {
+    "./rastergeist.js": pathToFileURL(join(DIR, "rastergeist-double.mjs")).href,
+    "./stac/mosaic.js": real("../stac/mosaic.js"),
+    "./stac/viewport-controller.js": real("../stac/viewport-controller.js"),
+  };
+  let src = SCRIPT;
+  for (const [spec, url] of Object.entries(imports)) {
+    assert.ok(src.includes(`from "${spec}"`), `page imports ${spec}`);
+    src = src.replaceAll(`from "${spec}"`, `from ${JSON.stringify(url)}`);
+  }
+  assert.ok(!/from\s+["']\.\//.test(src), "every relative import is mapped");
+  const file = join(DIR, `glue-${++runs}.mjs`);
+  writeFileSync(file, src);
+  return pathToFileURL(file).href;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Minimal DOM built from the page's own elements
+// ---------------------------------------------------------------------------------------------
+
+class ClassList {
+  constructor(initial = "") { this.set = new Set(initial.split(/\s+/).filter(Boolean)); }
+  add(c) { this.set.add(c); }
+  remove(c) { this.set.delete(c); }
+  contains(c) { return this.set.has(c); }
+  toggle(c, force) {
+    const on = force === undefined ? !this.set.has(c) : Boolean(force);
+    if (on) this.set.add(c); else this.set.delete(c);
+    return on;
+  }
+}
+
+function fakeContext() {
+  return {
+    font: "", fillStyle: "", texts: [], clears: 0,
+    clearRect() { this.clears++; this.texts = []; },
+    fillRect() {},
+    fillText(text) { this.texts.push(text); },
+    measureText(text) { return { width: String(text).length * 6.6 }; },
+  };
+}
+
+class FakeElement {
+  constructor(tag, attrs) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map(Object.entries(attrs));
+    this.id = attrs.id;
+    this.type = attrs.type ?? "";
+    this.value = attrs.value ?? "";
+    this.checked = "checked" in attrs;
+    this.disabled = "disabled" in attrs;
+    this.hidden = "hidden" in attrs;
+    this.title = attrs.title ?? "";
+    this.textContent = "";
+    this.innerHTML = "";
+    this.style = {};
+    this.classList = new ClassList(attrs.class);
+    this.listeners = new Map();
+    this.ctx = null;
+    this.width = 300;
+    this.height = 150;
+  }
+  get valueAsNumber() {
+    if (this.type !== "number" && this.type !== "range") return NaN;
+    return this.value.trim() === "" ? NaN : Number(this.value);
+  }
+  get childElementCount() { return (this.innerHTML.match(/<div class="(?:scene-item|empty-stack)"/g) ?? []).length; }
+  getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === "title") this.title = String(v); }
+  removeAttribute(k) { this.attrs.delete(k); if (k === "title") this.title = ""; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatch(type, init = {}) {
+    const ev = { type, target: this, currentTarget: this, preventDefault() {}, ...init };
+    this["on" + type]?.(ev);
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+  closest() { return null; }
+  setPointerCapture() {}
+  getContext(kind) { assert.equal(kind, "2d"); return (this.ctx ??= fakeContext()); }
+  transferControlToOffscreen() { return { offscreen: this.id }; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 1024, height: 768 }; }
+}
+
+/** One FakeElement per `id` in the page, with initial value/checked/selected from the markup. */
+function buildDom() {
+  const byId = new Map();
+  const tagRe = /<(\w+)\s([^>]*\bid="([^"]+)"[^>]*)>/g;
+  for (const [, tag, attrSrc] of HTML.matchAll(tagRe)) {
+    const attrs = {};
+    for (const m of attrSrc.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) attrs[m[1]] = m[2] ?? "";
+    const el = new FakeElement(tag, attrs);
+    if (tag === "select") {
+      const body = HTML.slice(HTML.indexOf(`id="${attrs.id}"`)).split("</select>")[0];
+      const options = [...body.matchAll(/<option value="([^"]*)"([^>]*)>/g)];
+      el.options = options.map((o) => o[1]);
+      el.value = (options.find((o) => /\bselected\b/.test(o[2])) ?? options[0])[1];
+    }
+    byId.set(attrs.id, el);
+  }
+  return byId;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fakes: worker, STAC fetch, animation frames
+// ---------------------------------------------------------------------------------------------
+
+class FakeWorker {
+  constructor() { this.posted = []; this.onmessage = null; this.onerror = null; }
+  postMessage(msg) {
+    this.posted.push(msg);
+    if (msg.type === "init") queueMicrotask(() => this.emit({ type: "ready", renderer: "webgl2" }));
+  }
+  terminate() { this.terminated = true; }
+  emit(data) { this.onmessage?.({ data }); }
+  of(type) { return this.posted.filter((m) => m.type === type); }
+  renders() { return this.of("nativeMosaic3857"); }
+}
+
+function item(id, bbox, cloud) {
+  const band = [{ scale: 0.0001, offset: -0.1, nodata: 0 }];
+  const type = "image/tiff; application=geotiff; profile=cloud-optimized";
+  return {
+    id, type: "Feature", bbox,
+    properties: { datetime: "2026-08-01T18:50:00Z", "eo:cloud_cover": cloud, "grid:code": `MGRS-${id}`, "proj:epsg": 32610 },
+    assets: {
+      red: { href: `https://e.test/${id}/B04.tif`, type, "raster:bands": band },
+      nir: { href: `https://e.test/${id}/B08.tif`, type, "raster:bands": band },
+    },
+  };
+}
+const TAHOE_BOX = [-122, 37.5, -118, 40.6];
+const ALPS_BOX = [4.5, 45.0, 8.0, 47.4];
+const TAHOE_ITEMS = [item("T5", TAHOE_BOX, 5), item("T20", TAHOE_BOX, 20), item("T40", TAHOE_BOX, 40)];
+const ALPS_ITEMS = [item("A3", ALPS_BOX, 3), item("A12", ALPS_BOX, 12)];
+
+function stacFetch() {
+  const calls = [];
+  const fetchImpl = (url, init) => new Promise((resolve, reject) => {
+    calls.push({
+      url, body: JSON.parse(init.body), signal: init.signal,
+      respond: (features) => resolve({ ok: true, status: 200, statusText: "OK", json: async () => ({ features }) }),
+      fail: reject,
+    });
+  });
+  return { calls, fetchImpl };
+}
+
+const GLOBALS = ["document", "window", "ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame", "fetch", "__rgGlue"];
+let saved = null;
+let page = null;
+
+/** Boot the real page script against fresh fakes. */
+async function mount() {
+  saved = Object.fromEntries(GLOBALS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  const dom = buildDom();
+  const frames = [];
+  const net = stacFetch();
+  const workers = [];
+  Object.assign(globalThis, {
+    document: {
+      hidden: false,
+      getElementById: (id) => dom.get(id) ?? null,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    window: { addEventListener() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (cb) => frames.push(cb),
+    cancelAnimationFrame: (id) => { frames[id - 1] = null; },
+    fetch: net.fetchImpl,
+    __rgGlue: { createWorker: () => { const w = new FakeWorker(); workers.push(w); return w; }, client: null },
+  });
+  await import(glueModuleUrl());
+  await flush();
+  const $ = (id) => dom.get(id);
+  page = {
+    $, dom, net, get worker() { return workers[0]; }, get client() { return globalThis.__rgGlue.client; },
+    /** Run every animation-frame callback queued so far (callbacks may queue the next frame). */
+    frame() {
+      const batch = frames.splice(0);
+      for (const cb of batch) cb?.(performance.now());
+    },
+    status: () => $("status").textContent,
+    overlayTexts: () => $("gridOverlay").ctx?.texts ?? [],
+    set(id, value, event = "input") { $(id).value = String(value); $(id).dispatch(event); },
+  };
+  return page;
+}
+
+/** Mount and let Tahoe discovery finish: one 2-scene render (cloud <= 25%). */
+async function boot() {
+  const p = await mount();
+  assert.equal(p.net.calls.length, 1, "initial refresh queries STAC once");
+  p.net.calls[0].respond(TAHOE_ITEMS);
+  await flush();
+  return p;
+}
+
+const sceneUrls = (msg) => msg.scenes.map((s) => s.inputs[0].url.split("/")[3]);
+
+afterEach(async () => {
+  if (page) {
+    for (const c of page.net.calls) c.respond([]); // settle every search so no timers linger
+    await flush();
+    page.client?.dispose();
+    page = null;
+  }
+  for (const [k, d] of Object.entries(saved ?? {})) {
+    if (d) Object.defineProperty(globalThis, k, d);
+    else delete globalThis[k];
+  }
+  saved = null;
+});
+
+// ---------------------------------------------------------------------------------------------
+
+describe("stac-mosaic.html glue (real page script)", () => {
+  test("markup: Max Scenes offers 2..64 with 8 selected; no CSS visibility hack", () => {
+    const dom = buildDom();
+    assert.deepEqual(dom.get("maxScenes").options, ["2", "3", "4", "5", "6", "8", "12", "16", "24", "32", "48", "64"]);
+    assert.equal(dom.get("maxScenes").value, "8");
+    assert.ok(!SCRIPT.includes("style.visibility"));
+  });
+
+  test("initial refresh renders once; stale done is ignored; done updates the HUD", async () => {
+    const p = await mount();
+    assert.equal(p.$("queryBtn").disabled, true);
+    assert.match(p.$("sceneList").innerHTML, /Searching Earth Search/);
+    assert.equal(p.worker.of("init").length, 1);
+    assert.equal(p.worker.renders().length, 0, "nothing renders before discovery");
+    assert.equal(p.worker.of("cancel").length, 0, "the pre-init blank posts nothing");
+    assert.equal(p.net.calls[0].body.query["eo:cloud_cover"].lte, 50);
+    p.net.calls[0].respond(TAHOE_ITEMS);
+    await flush();
+
+    const renders = p.worker.renders();
+    assert.equal(renders.length, 1, "the ready-time refresh joined the search; one render");
+    assert.deepEqual(sceneUrls(renders[0]), ["T20", "T5"]); // painter order: best on top
+    assert.equal(renders[0].mesh, true);
+    assert.equal(renders[0].viewportId, p.client.renderId);
+    assert.equal(p.$("queryBtn").disabled, false);
+    assert.match(p.status(), /^Streaming 2-scene mosaic \(EPSG:32610\)/);
+    assert.equal((p.$("sceneList").innerHTML.match(/scene-item/g) ?? []).length, 2);
+    assert.equal(p.$("sceneList").classList.contains("stale"), false);
+    assert.equal(p.$("mStac").textContent, "1 req · 0 hit · 1 shared", "the ready-time refresh joined the search");
+
+    const stats = { httpBlockFetches: 7, bytesBlocks: 4096, blocksFetched: 9, unitsEmitted: 3 };
+    p.worker.emit({ type: "done", viewportId: p.client.renderId - 1, stats, firstEmitMs: 1, elapsedMs: 2 });
+    assert.match(p.status(), /^Streaming/, "a superseded viewport's done is ignored");
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, firstEmitMs: 12, elapsedMs: 80 });
+    assert.equal(p.status(), "Done — 4.0 KiB (7 GETs / 9 blks)");
+    assert.equal(p.$("mTime").textContent, "12 / 80 ms");
+  });
+
+  test("slider changes coalesce to one render per frame, latest wins", async () => {
+    const p = await boot();
+    for (const v of [10, 30, 8]) p.set("maxCloud", v);
+    assert.equal(p.$("maxCloudVal").textContent, "8%");
+    assert.equal(p.worker.renders().length, 1, "nothing posts before the frame");
+    p.frame();
+    await flush();
+    assert.equal(p.worker.renders().length, 2);
+    assert.deepEqual(sceneUrls(p.worker.renders()[1]), ["T5"]);
+    assert.equal(p.net.calls.length, 1, "the slider filters the cache without re-querying");
+    // Back to the original value: a real change again, but repeating it is deduplicated.
+    p.set("maxCloud", 25);
+    p.frame();
+    p.set("maxCloud", 25);
+    p.frame();
+    await flush();
+    assert.equal(p.worker.renders().length, 3);
+  });
+
+  test("a zero-scene result blanks the frame via cancel({ clear: true }) and clears labels", async () => {
+    const p = await boot();
+    p.worker.emit({ type: "manifestLabels", labels: [{ key: "T5/0/0", x: p.client.lastRenderOpts.bounds[0] + 2000, y: p.client.lastRenderOpts.bounds[3] - 2000, rows: 4, h: 8 }] });
+    p.frame();
+    assert.equal(p.overlayTexts().length, 1);
+
+    p.set("maxCloud", 0);
+    p.frame();
+    await flush();
+    assert.deepEqual(p.worker.of("cancel"), [{ type: "cancel", clear: true }]);
+    assert.equal(p.worker.renders().length, 1);
+    assert.match(p.status(), /^0 visible scenes match/);
+    assert.match(p.$("sceneList").innerHTML, /No matching Sentinel-2 scenes/);
+    p.frame();
+    assert.deepEqual(p.overlayTexts(), [], "label overlay cleared");
+    assert.equal(p.$("mGets").textContent, "—");
+    assert.equal(p.$("mapCanvas").style.visibility, undefined);
+
+    // The worker's reply and late events of the blanked render change nothing.
+    p.worker.emit({ type: "manifestLabels", labels: [] });
+    p.worker.emit({ type: "cancelled", cleared: true });
+    p.worker.emit({ type: "progress", fragsEmitted: 3, bytesIn: 10, httpGets: 1, firstEmitMs: 1, elapsedMs: 2 });
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats: { httpBlockFetches: 1, bytesBlocks: 1, blocksFetched: 1 }, firstEmitMs: 1, elapsedMs: 2 });
+    p.frame();
+    assert.match(p.status(), /^0 visible scenes match/);
+    // A style edit on a blank frame posts nothing.
+    p.set("vmax", 0.9);
+    assert.equal(p.worker.of("nativeStyle").length, 0);
+
+    // Matching scenes again: the same mosaic re-posts (the blank dropped the dedup key).
+    p.set("maxCloud", 25);
+    p.frame();
+    await flush();
+    assert.equal(p.worker.renders().length, 2);
+    assert.match(p.status(), /^Streaming 2-scene mosaic/);
+    assert.equal(p.worker.of("cancel").length, 1);
+  });
+
+  test("invalid vmin/vmax post no style and show an invalid cue", async () => {
+    const p = await boot();
+    const vmin = p.$("vmin"), vmax = p.$("vmax");
+    p.set("vmin", "");
+    assert.equal(p.worker.of("nativeStyle").length, 0);
+    assert.equal(vmin.getAttribute("aria-invalid"), "true");
+    assert.ok(vmin.classList.contains("invalid"));
+    assert.match(vmin.title, /Enter a number for vmin/);
+    assert.equal(vmax.getAttribute("aria-invalid"), null, "only the empty field is flagged");
+
+    p.set("vmin", 2); // > vmax
+    assert.equal(p.worker.of("nativeStyle").length, 0);
+    assert.equal(vmin.getAttribute("aria-invalid"), "true");
+    assert.equal(vmax.getAttribute("aria-invalid"), "true");
+    assert.match(vmax.title, /vmax must be greater than vmin/);
+
+    // A ramp change is real even while the stretch is invalid: it keeps the last valid stretch.
+    p.set("ramp", 2, "change");
+    assert.deepEqual(p.worker.of("nativeStyle").map((m) => [m.style.rampKind, m.style.vmin, m.style.vmax]), [[2, -0.25, 0.75]]);
+
+    p.set("vmin", 0.1);
+    assert.equal(p.worker.of("nativeStyle").length, 2);
+    assert.equal(p.worker.of("nativeStyle")[1].style.vmin, 0.1);
+    assert.equal(vmin.getAttribute("aria-invalid"), null);
+    assert.equal(vmin.title, "");
+    assert.ok(!vmax.classList.contains("invalid"));
+    p.set("vmin", 0.1); // unchanged: no restyle
+    assert.equal(p.worker.of("nativeStyle").length, 2);
+  });
+
+  test("query button ends enabled after an A/B/A preset race; late answers are ignored", async () => {
+    const p = await boot();
+    const jump = (key) => p.set("jumpPreset", key, "change");
+    jump("alps");
+    assert.equal(p.$("queryBtn").disabled, true);
+    assert.match(p.$("sceneList").innerHTML, /Searching Earth Search/, "the Tahoe list is not shown for the Alps");
+    assert.deepEqual(p.worker.of("cancel"), [{ type: "cancel", clear: true }], "the off-screen render is blanked");
+    jump("fuji");
+    jump("alps");
+    await flush();
+    assert.equal(p.net.calls.length, 4);
+    assert.equal(p.net.calls[1].signal.aborted, true, "first Alps search abandoned");
+    assert.equal(p.net.calls[2].signal.aborted, true, "Fuji search abandoned");
+    assert.equal(p.$("queryBtn").disabled, true);
+
+    p.net.calls[3].respond(ALPS_ITEMS);
+    await flush();
+    assert.equal(p.$("queryBtn").disabled, false);
+    const last = p.worker.renders().at(-1);
+    assert.deepEqual(sceneUrls(last), ["A12", "A3"]);
+    assert.match(p.status(), /^Streaming 2-scene mosaic/);
+    assert.match(p.$("sceneList").innerHTML, /A3/);
+    assert.equal(p.$("sceneList").classList.contains("stale"), false);
+
+    // The abandoned searches answer late: nothing renders, the button stays enabled.
+    p.net.calls[1].respond(ALPS_ITEMS);
+    p.net.calls[2].respond([]);
+    await flush();
+    assert.equal(p.worker.renders().at(-1), last);
+    assert.equal(p.$("queryBtn").disabled, false);
+  });
+
+  test("a search that finds nothing new still settles the status and the stale list", async () => {
+    const p = await boot();
+    p.$("queryBtn").dispatch("click");
+    assert.equal(p.$("queryBtn").disabled, true);
+    assert.match(p.status(), /Showing 2 cached scene\(s\) · querying STAC/);
+    assert.ok(p.$("sceneList").classList.contains("stale"), "list marked stale while searching");
+    assert.match(p.$("stackSummary").textContent, /updating…/);
+    p.net.calls[1].respond(TAHOE_ITEMS);
+    await flush();
+    assert.equal(p.worker.renders().length, 1, "identical result: render deduplicated");
+    assert.match(p.status(), /STAC search done: no new scenes for this view/);
+    assert.doesNotMatch(p.status(), /querying/);
+    assert.equal(p.$("sceneList").classList.contains("stale"), false);
+    assert.doesNotMatch(p.$("stackSummary").textContent, /updating/);
+    assert.equal(p.$("queryBtn").disabled, false);
+  });
+
+  test("mesh toggle keeps the render key; dense tile labels are decluttered", async () => {
+    const p = await boot();
+    p.$("showMesh").checked = false;
+    p.$("showMesh").dispatch("change");
+    assert.deepEqual(p.worker.of("mesh"), [{ type: "mesh", enabled: false }]);
+    p.$("exprInput").dispatch("keydown", { key: "Enter" });
+    assert.equal(p.worker.renders().length, 1, "same view with the live mesh state is deduplicated");
+
+    p.$("showMesh").checked = true;
+    p.$("showMesh").dispatch("change");
+    const [x0, , , y1] = p.client.lastRenderOpts.bounds;
+    const labels = [];
+    for (let i = 0; i < 2000; i++) labels.push({ key: `t${i}`, x: x0 + (i % 50) * 2000, y: y1 - Math.floor(i / 50) * 1000, rows: 1, h: 8 });
+    p.worker.emit({ type: "manifestLabels", labels });
+    p.frame();
+    const texts = p.overlayTexts();
+    assert.ok(texts.length > 5 && texts.length <= 81, `${texts.length} labels drawn`);
+    assert.match(texts.at(-1), /more tile labels hidden/);
+  });
+});

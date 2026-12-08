@@ -14,6 +14,11 @@
 //   the newer refresh survives (see `LazyStacCatalog` abort semantics).
 // * Query button: disabled exactly while at least one search is in flight (a counter, not a
 //   per-refresh flag), so no settle order can leave it stuck disabled.
+// * Honest coverage: `isCovered`/`ensureCoverage` get the same search parameters
+//   (`stacQuery()`), so a viewport searched with a stricter filter is never treated as covered.
+// * Discovery is always reported: `onDiscovery` fires "searching" when the latest refresh starts
+//   a search and "settled" (with `error` on failure) when it ends, and the post-search render is
+//   flagged `searched: true`, so a UI can update even when that render is deduplicated.
 
 /** True when `style.vmin`/`style.vmax` are finite and ordered. */
 export function isValidStyle(style) {
@@ -61,6 +66,31 @@ export function createFrameBatcher(fn, schedule = defaultSchedule) {
   };
 }
 
+/**
+ * Greedy label decluttering for map overlays. Keeps boxes in the given (priority) order,
+ * skipping any entirely outside the `width`×`height` view or overlapping an already kept box
+ * (grown by `pad` px), and keeps at most `maxLabels`. Boxes are `{ x, y, w, h }` (top-left
+ * corner, CSS px); extra fields pass through. `hidden` counts on-screen boxes left out.
+ */
+export function declutterLabels(boxes, { width = Infinity, height = Infinity, pad = 2, maxLabels = 64 } = {}) {
+  const kept = [];
+  let onScreen = 0;
+  for (const b of boxes) {
+    if (!(b.x + b.w >= 0 && b.y + b.h >= 0 && b.x <= width && b.y <= height)) continue;
+    onScreen++;
+    if (kept.length >= maxLabels) continue;
+    let free = true;
+    for (const k of kept) {
+      if (b.x < k.x + k.w + pad && k.x < b.x + b.w + pad && b.y < k.y + k.h + pad && k.y < b.y + b.h + pad) {
+        free = false;
+        break;
+      }
+    }
+    if (free) kept.push(b);
+  }
+  return { kept, hidden: onScreen - kept.length };
+}
+
 function defaultSchedule(cb) {
   if (typeof globalThis.requestAnimationFrame === "function") globalThis.requestAnimationFrame(cb);
   else setTimeout(cb, 16);
@@ -75,10 +105,14 @@ export class StacViewportController {
    *   buildVisibleMosaic(b, o?): { scenes: unknown[] } }} deps.catalog  e.g. a `LazyStacCatalog`.
    * @param {() => [number, number, number, number]} deps.getBounds  current EPSG:3857 viewport.
    * @param {() => object} deps.getFilter  current `StacMosaicFilter` (read at build time).
-   * @param {(mosaic: object, info: { phase: "preview" | "final", seq: number }) => void} deps.render
+   * @param {(mosaic: object, info: { phase: "preview" | "final", seq: number, searched: boolean }) => void} deps.render
+   *   `searched` is true for the render that follows a settled STAC search.
    * @param {() => boolean} [deps.autoFetch]  whether uncovered viewports query STAC.
    * @param {{ disabled: boolean } | null} [deps.queryButton]
    * @param {(text: string) => void} [deps.setStatus]
+   * @param {(event: { state: "searching", seq: number, cached: number }
+   *   | { state: "settled", seq: number, error?: unknown }) => void} [deps.onDiscovery]
+   *   latest-refresh search lifecycle (superseded refreshes report nothing).
    * @param {string[]} [deps.assets]  default `["red", "nir"]`.
    * @param {number} [deps.stacCloudFloor]  minimum cloud cap pushed to STAC (default 50) so the
    *   local cloud slider filters the cache without re-querying.
@@ -91,6 +125,7 @@ export class StacViewportController {
     this.autoFetch = deps.autoFetch ?? (() => true);
     this.queryButton = deps.queryButton ?? null;
     this.setStatus = deps.setStatus ?? (() => {});
+    this.onDiscovery = deps.onDiscovery ?? (() => {});
     this.assets = deps.assets ?? ["red", "nir"];
     this.stacCloudFloor = deps.stacCloudFloor ?? 50;
     this._seq = 0;
@@ -102,6 +137,17 @@ export class StacViewportController {
   get fetching() { return this._inflight; }
   /** Sequence number of the latest refresh. */
   get seq() { return this._seq; }
+  /** True while the latest refresh is waiting on a STAC search. */
+  get searching() { return this._wait !== null; }
+
+  /**
+   * Search parameters for the current filter: the cloud cap pushed to STAC is at least
+   * `stacCloudFloor`, so the local cloud slider filters the cache without re-querying.
+   */
+  stacQuery() {
+    const cloud = Number(this.getFilter()?.maxCloudCover);
+    return { maxCloudCover: Math.max(this.stacCloudFloor, Number.isFinite(cloud) ? cloud : 0) };
+  }
 
   /** Mosaic of cached scenes for `bounds` (default: current viewport) with the current filter. */
   build(bounds = this.getBounds()) {
@@ -118,17 +164,18 @@ export class StacViewportController {
     const previous = this._wait;
     this._wait = null;
     const bounds = this.getBounds();
-    const covered = this.catalog.isCovered(bounds);
+    const query = this.stacQuery();
+    const covered = this.catalog.isCovered(bounds, query);
     const shouldFetch = forceStac || (allowAutoFetch && this.autoFetch() && !covered);
 
     const preview = this.build(bounds);
     if (!shouldFetch || preview.scenes.length) {
-      this.renderMosaic(preview, { phase: shouldFetch ? "preview" : "final", seq });
+      this.renderMosaic(preview, { phase: shouldFetch ? "preview" : "final", seq, searched: false });
     }
     if (!shouldFetch) {
       previous?.abort();
       // Covered: records a cache hit without any network request.
-      if (covered) await this.catalog.ensureCoverage(bounds).catch(() => undefined);
+      if (covered) await this.catalog.ensureCoverage(bounds, query).catch(() => undefined);
       return { fetched: false };
     }
 
@@ -136,28 +183,30 @@ export class StacViewportController {
     this._wait = wait;
     this._inflight++;
     this._syncButton();
+    this.onDiscovery({ state: "searching", seq, cached: preview.scenes.length });
     this.setStatus(preview.scenes.length
       ? `Showing ${preview.scenes.length} cached scene(s) · querying STAC for this viewport…`
       : "Querying STAC for this viewport…");
-    const cloud = Number(this.getFilter()?.maxCloudCover);
-    const pending = this.catalog.ensureCoverage(bounds, {
-      force: forceStac,
-      maxCloudCover: Math.max(this.stacCloudFloor, Number.isFinite(cloud) ? cloud : 0),
-      signal: wait.signal,
-    });
+    const pending = this.catalog.ensureCoverage(bounds, { ...query, force: forceStac, signal: wait.signal });
     // Abandon the superseded wait only now, after this refresh had the chance to join its search.
     previous?.abort();
     try {
       const result = await pending;
       if (seq !== this._seq) return { fetched: result.fetched, superseded: true };
+      if (this._wait === wait) this._wait = null;
       // Re-read viewport and filter: they may have changed while the search was in flight.
-      this.renderMosaic(this.build(), { phase: "final", seq });
+      this.renderMosaic(this.build(), { phase: "final", seq, searched: true });
+      this.onDiscovery({ state: "settled", seq });
       return { fetched: result.fetched };
     } catch (error) {
-      if (seq === this._seq && !isAbort(error)) {
-        this.setStatus(error?.name === "TimeoutError"
-          ? "STAC search timed out — showing cached scenes; pan or press Query to retry."
-          : "STAC error: " + (error?.message ?? String(error)));
+      if (seq === this._seq) {
+        if (this._wait === wait) this._wait = null;
+        if (!isAbort(error)) {
+          this.setStatus(error?.name === "TimeoutError"
+            ? "STAC search timed out — showing cached scenes; pan or press Query to retry."
+            : "STAC error: " + (error?.message ?? String(error)));
+        }
+        this.onDiscovery({ state: "settled", seq, error });
       }
       return { fetched: false, superseded: seq !== this._seq, error };
     } finally {

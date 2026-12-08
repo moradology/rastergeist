@@ -12,6 +12,16 @@
       "import": "./rastergeist.js",
       "default": "./rastergeist.js"
     },
+    "./stac": {
+      "types": "./stac/mosaic.d.ts",
+      "import": "./stac/mosaic.js",
+      "default": "./stac/mosaic.js"
+    },
+    "./stac/viewport-controller": {
+      "types": "./stac/viewport-controller.d.ts",
+      "import": "./stac/viewport-controller.js",
+      "default": "./stac/viewport-controller.js"
+    },
     "./expr": "./host/expr.js",
     "./worker": "./host/worker.js",
     "./package.json": "./package.json"
@@ -24,7 +34,11 @@
     "host/gl_native.js",
     "host/scheduler.js",
     "host/fetch_timing.mjs",
-    "host/wheel.js"
+    "host/wheel.js",
+    "stac/mosaic.js",
+    "stac/mosaic.d.ts",
+    "stac/viewport-controller.js",
+    "stac/viewport-controller.d.ts"
   ],
   "sideEffects": false,
   "dependencies": {}

@@ -787,7 +787,29 @@ export class NativeRenderer {
     return grid;
   }
 
+  /** Install a manifest synchronously (see `manifestSteps`). */
   manifest(bytes, fitFramebuffer) {
+    for (const _ of this.manifestSteps(bytes, fitFramebuffer));
+  }
+
+  /**
+   * Incremental manifest installation: a generator that yields after the
+   * budget/eviction prelude and after each tile's geometry and texture are
+   * created, so a host can spread 16-64-scene manifests over frame slices.
+   * Until it completes, `installing` is true and `draw()` must not be called:
+   * evicted tiles may still be referenced by the previous draw list. The
+   * WebGL drawing buffer is preserved, so the last frame stays on screen.
+   */
+  *manifestSteps(bytes, fitFramebuffer) {
+    this.installing = true;
+    try {
+      yield* this.#installManifest(bytes, fitFramebuffer);
+    } finally {
+      this.installing = false;
+    }
+  }
+
+  *#installManifest(bytes, fitFramebuffer) {
     this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -873,7 +895,9 @@ export class NativeRenderer {
     this.visible = [];
     this.viewSerial++;
     this.settled = false;
+    yield;
     for (let i = 0; i < count; i++) {
+      if (i) yield;
       const p = first + i * stride, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
       const prefix = prefixOf(p), w = word(p + 16), h = word(p + 20), key = this.tileKey(prefix, ifd, tx, ty);
       const nv = word(p + 44), ni = word(p + 52), cells = word(p + 76);

@@ -42,6 +42,11 @@ test("FrameSlice charges work, yields on a real macrotask and resets per turn", 
   assert.equal(slice.exhausted, false);
   assert.equal(slice.maxTurnMs, 9);
   assert.equal(slice.yields, 2);
+  // A known task entry (message handler, rAF callback) starts a fresh turn at once.
+  slice.charge(7);
+  assert.equal(slice.exhausted, true);
+  slice.newTurn();
+  assert.equal(slice.exhausted, false);
 });
 
 test("macrotask runs after pending microtasks and is not starved by them", async () => {
@@ -306,4 +311,45 @@ test("healthy backpressure longer than the idle timeout does not trip it", async
   assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
   assert.equal(h.count("done"), 1);
   assert.ok(h.count("paceWatchdog") >= 1);
+});
+
+test("streaming and panning reallocate the drawing buffer a bounded number of times", async (t) => {
+  const h = await worker(t);
+  h.g.uploadCost = 0.5;
+  await h.send({ ...query });
+  for (let i = 0; i < 500 && !h.count("done"); i++) { await flush(); h.frame(); }
+  for (let i = 0; i < 40; i++) {
+    await h.send({ type: "camera", bounds: bounds.map((v, j) => v + (j % 2 ? 0 : i * 0.05)) });
+    h.frame();
+  }
+  assert.equal(h.count("done"), 1);
+  await h.send({ type: "readPixels" });
+  const { counters } = h.events.at(-1);
+  // 1x1 placeholder -> full drawable once; tile uploads moving the free
+  // budget by a few bytes must not reallocate it again.
+  assert.ok(counters.resizes <= 2, `resizes ${counters.resizes}`);
+});
+
+test("a stale-generation frame callback neither clears the new frame request nor releases its gate", async (t) => {
+  const h = await worker(t);
+  await h.send({ ...query, slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000 });
+  await flush();
+  const stale = [...h.frames.values()];
+  assert.ok(stale.length, "the first run requested a frame");
+  // Hide and show: a new generation resubmits and requests its own frame.
+  await h.send({ type: "visibility", hidden: true });
+  await h.send({ type: "visibility", hidden: false });
+  await flush();
+  assert.equal(h.frames.size, 1, "the new generation has exactly one frame pending");
+  for (const fn of stale) fn(h.g.now);
+  // The new generation's request is still recorded, so another draw request
+  // does not schedule a duplicate frame.
+  await h.send({ type: "camera", bounds });
+  assert.equal(h.frames.size, 1);
+  assert.equal(h.count("renderError"), 0);
+  h.frame();
+  assert.equal(h.frames.size, 0, "one frame ran; the clock is idle, not parked");
+  await h.send({ type: "camera", bounds });
+  assert.equal(h.frames.size, 1, "and the next request schedules again");
+  assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
 });

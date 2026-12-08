@@ -125,7 +125,10 @@
       background: rgba(127, 29, 29, 0.35); border: 1px solid #7f1d1d; border-radius: 7px; padding: 6px 9px;
     }
     .alert.info { color: #fde68a; background: rgba(120, 53, 15, 0.35); border-color: #78350f; }
-    input.invalid { border-color: #f87171; }
+    input.invalid, input[aria-invalid="true"] {
+      border-color: #f87171; outline: 2px solid rgba(248, 113, 113, 0.55); outline-offset: 0;
+    }
+    .scene-list.stale { opacity: 0.45; transition: opacity 120ms; }
     .zoom-ctrl {
       position: absolute; top: 14px; right: 14px;
       display: flex; flex-direction: column; gap: 6px;
@@ -181,10 +184,16 @@
           <label for="maxScenes">Max Scenes</label>
           <select id="maxScenes">
             <option value="2">2 scenes</option>
+            <option value="3">3 scenes</option>
             <option value="4">4 scenes</option>
+            <option value="5">5 scenes</option>
+            <option value="6">6 scenes</option>
             <option value="8" selected>8 scenes</option>
+            <option value="12">12 scenes</option>
             <option value="16">16 scenes</option>
+            <option value="24">24 scenes</option>
             <option value="32">32 scenes</option>
+            <option value="48">48 scenes</option>
             <option value="64">64 scenes</option>
           </select>
         </div>
@@ -253,7 +262,7 @@
         <span>Live Scene Stack (Top → Bottom)</span>
         <span id="stackSummary">0 scenes</span>
       </div>
-      <div class="scene-list" id="sceneList">
+      <div class="scene-list" id="sceneList" aria-live="polite">
         <div class="empty-stack">Waiting for Earth Search STAC query…</div>
       </div>
 
@@ -276,11 +285,17 @@
     // * Pointer/wheel input only mutates the camera; camera messages and overlay redraws run once
     //   per animation frame, and the view size comes from a ResizeObserver (no layout reads in
     //   input handlers).
+    // * Nothing stale is shown: an empty or not-yet-discovered viewport blanks the frame with
+    //   `client.cancel({ clear: true })`; HUD events of a superseded or blanked render are
+    //   ignored; the scene list is marked stale while a search runs; the status always reflects
+    //   the settled search, even when its render was deduplicated.
     import {
       RastergeistClient, lonLatTo3857, viewportBounds, panCamera, zoomCameraAt,
     } from "./rastergeist.js";
     import { EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog } from "./stac/mosaic.js";
-    import { StacViewportController, createFrameBatcher, createStyleKeeper } from "./stac/viewport-controller.js";
+    import {
+      StacViewportController, createFrameBatcher, createStyleKeeper, declutterLabels,
+    } from "./stac/viewport-controller.js";
 
     const PRESETS = {
       tahoe: { name: "Lake Tahoe (120°W UTM 10N/11N)", lon: -120.0, lat: 39.09, res: 240 },
@@ -291,6 +306,7 @@
       patagonia: { name: "Patagonia", lon: -73.0, lat: -50.94, res: 260 },
     };
     const DEFAULT_EXPR = "(nir - red) / (nir + red)";
+    const MAX_TILE_LABELS = 80; // overlay label cap; overlapping labels are skipped first
 
     const $ = (id) => document.getElementById(id);
     const wrap = $("mapWrap");
@@ -314,8 +330,12 @@
     const client = new RastergeistClient();
     let labels = [];
     let currentMosaic = null;
+    // True after `client.cancel({ clear: true })` until the next render is posted: the worker
+    // draws only the background, so late HUD events of the blanked render are ignored.
     let frameCleared = false;
-    let awaitingReveal = false;
+    // Latest progress message (painted once per frame) and the latest completed render's summary.
+    let lastProgress = null;
+    let lastDone = null;
 
     function fmtBytes(b) {
       if (b >= 1048576) return (b / 1048576).toFixed(2) + " MiB";
@@ -367,10 +387,24 @@
       resample: 1,
     });
     const styleKeeper = createStyleKeeper(readStyle());
+    /** Resolved style (the last valid stretch while vmin/vmax are invalid); flags bad inputs. */
     function currentStyle() {
-      const { style, valid } = styleKeeper.resolve(readStyle());
-      $("vmin").classList.toggle("invalid", !valid);
-      $("vmax").classList.toggle("invalid", !valid);
+      const raw = readStyle();
+      const { style, valid } = styleKeeper.resolve(raw);
+      const unordered = Number.isFinite(raw.vmin) && Number.isFinite(raw.vmax);
+      for (const id of ["vmin", "vmax"]) {
+        const el = $(id);
+        const bad = !valid && (unordered || !Number.isFinite(raw[id]));
+        el.classList.toggle("invalid", bad);
+        if (bad) {
+          el.setAttribute("aria-invalid", "true");
+          el.title = (unordered ? "vmax must be greater than vmin" : `Enter a number for ${id}`) +
+            " — the map keeps the last valid stretch";
+        } else {
+          el.removeAttribute("aria-invalid");
+          el.removeAttribute("title");
+        }
+      }
       return style;
     }
 
@@ -395,20 +429,50 @@
       if (!$("showMesh").checked || !labels.length) return;
       const [left, , , top] = getBounds();
       gctx.font = "11px ui-monospace, monospace";
-      for (const t of labels) {
-        const x = (t.x - left) / cam.res;
-        const y = (top - t.y) / cam.res;
-        const label = t.key + " · rows " + t.rows + "/" + t.h;
+      const charW = gctx.measureText("0").width; // monospace: one measurement sizes every label
+      const boxes = labels.map((t) => {
+        const text = t.key + " · rows " + t.rows + "/" + t.h;
+        return { x: (t.x - left) / cam.res, y: (top - t.y) / cam.res - 12, w: text.length * charW + 6, h: 16, text };
+      });
+      // High tile counts: skip labels that would overlap one already placed, and cap the count.
+      const { kept, hidden } = declutterLabels(boxes, { width: w, height: h, pad: 4, maxLabels: MAX_TILE_LABELS });
+      for (const b of kept) {
         gctx.fillStyle = "rgba(7,10,16,.82)";
-        gctx.fillRect(x, y - 12, gctx.measureText(label).width + 6, 16);
+        gctx.fillRect(b.x, b.y, b.w, b.h);
         gctx.fillStyle = "#edf6ff";
-        gctx.fillText(label, x + 3, y);
+        gctx.fillText(b.text, b.x + 3, b.y + 12);
+      }
+      if (hidden > 0) {
+        const note = `${hidden} more tile label${hidden === 1 ? "" : "s"} hidden`;
+        const nw = note.length * charW + 10;
+        gctx.fillStyle = "rgba(7,10,16,.82)";
+        gctx.fillRect(w - nw - 10, h - 28, nw, 18);
+        gctx.fillStyle = "#94a3b8";
+        gctx.fillText(note, w - nw - 5, h - 15);
       }
     }
     const overlayFrame = createFrameBatcher(drawOverlay);
 
+    const showStacCounters = () => {
+      $("mStac").textContent =
+        `${catalog.stacQueries} req · ${catalog.cacheHits} hit · ${catalog.sharedRequests} shared`;
+    };
+    function setStackStale(stale) {
+      $("sceneList").classList.toggle("stale", stale);
+      $("sceneList").setAttribute("aria-busy", stale ? "true" : "false");
+    }
+    /** Nothing is cached for the new viewport yet: the old list would describe another place. */
+    function showSearchingStack() {
+      stackKey = "";
+      setStackStale(false);
+      $("crsBadge").textContent = "Earth Search v1";
+      $("stackSummary").textContent = `searching… · ${catalog.size} cached`;
+      $("sceneList").innerHTML = `<div class="empty-stack">Searching Earth Search for scenes in this viewport…</div>`;
+    }
+
     let stackKey = "";
-    function renderSceneStack(mosaic) {
+    /** `stale`: these are cached scenes shown while a STAC search for the viewport is running. */
+    function renderSceneStack(mosaic, stale = false, emptyText = null) {
       const list = $("sceneList");
       const epsgs = mosaic.epsgCodes;
       $("crsBadge").textContent = epsgs.length
@@ -416,16 +480,18 @@
         : "Earth Search v1";
       const skipped = mosaic.excluded.filter((e) => e.reason === "band-scaling").length;
       $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached` +
-        (skipped ? ` · ${skipped} skipped (different raster:bands scaling)` : "");
-      $("mStac").textContent =
-        `${catalog.stacQueries} req · ${catalog.cacheHits} hit · ${catalog.sharedRequests} shared`;
+        (skipped ? ` · ${skipped} skipped (different raster:bands scaling)` : "") +
+        (stale ? " · updating…" : "");
+      showStacCounters();
+      setStackStale(stale);
 
       // Rebuild the list only when the scene stack itself changed (slider drags often don't).
-      const key = mosaic.scenes.map((sc) => sc.id).join("|");
+      const key = mosaic.scenes.length ? mosaic.scenes.map((sc) => sc.id).join("|") : "empty:" + (emptyText ?? "");
       if (key === stackKey && list.childElementCount) return;
       stackKey = key;
       if (!mosaic.scenes.length) {
-        list.innerHTML = `<div class="empty-stack">No matching Sentinel-2 scenes in this viewport. Try raising Max Cloud Cover or clicking Query STAC.</div>`;
+        list.innerHTML = `<div class="empty-stack">${esc(emptyText ??
+          "No matching Sentinel-2 scenes in this viewport. Try raising Max Cloud Cover or clicking Query STAC.")}</div>`;
         return;
       }
 
@@ -458,14 +524,16 @@
       list.innerHTML = html.join("");
     }
 
-    // ---- Frame: clear when nothing matches, reveal once a new render draws ----
+    // ---- Frame: blank it when nothing matches; the next posted render un-blanks it ----
     function clearFrame() {
       if (!frameCleared) {
         frameCleared = true;
-        client.cancel(); // stops streaming; also drops the client's dedup key
-        mapCanvas.style.visibility = "hidden";
+        // The worker aborts the query and draws only the background (with no tile labels) until
+        // the next render; resident tiles stay warm. Also drops the client's dedup key.
+        client.cancel({ clear: true });
       }
-      awaitingReveal = false;
+      lastProgress = null;
+      lastDone = null;
       labels = [];
       overlayFrame.request();
       showStats(null);
@@ -473,17 +541,16 @@
       $("mTime").textContent = "—";
       $("mTiles").textContent = "—";
     }
-    function revealFrame() {
-      if (!awaitingReveal) return;
-      awaitingReveal = false;
-      frameCleared = false;
-      mapCanvas.style.visibility = "";
-    }
+    /** HUD events of a blanked or superseded render must not overwrite the current state. */
+    const isStale = (m) => frameCleared || (m?.viewportId !== undefined && m.viewportId !== client.renderId);
 
-    /** Scene stack UI + render options for `mosaic`, or null when there is nothing to render. */
-    function prepare(mosaic) {
+    /**
+     * Scene stack UI + render options for `mosaic`, or null when there is nothing to render.
+     * `stale`: a STAC search for this viewport is still running.
+     */
+    function prepare(mosaic, stale = false) {
       currentMosaic = mosaic;
-      renderSceneStack(mosaic);
+      renderSceneStack(mosaic, stale);
       if (!mosaic.mosaic.length) {
         clearFrame();
         setStatus("0 visible scenes match the current filter — adjust the cloud slider or pan.");
@@ -509,23 +576,33 @@
       };
     }
 
-    function onRenderResult(result, mosaic) {
+    const crsOf = (mosaic) => mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
+    function onRenderResult(result, mosaic, info = null) {
+      const n = mosaic?.scenes.length ?? 0;
       if (result.status === "submitted" || result.status === "queued") {
-        if (frameCleared) awaitingReveal = true;
+        frameCleared = false; // the worker un-blanks on the new render
+        lastProgress = null;
+        lastDone = null;
         showStats(null);
-        const crs = mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
         setStatus(result.status === "queued"
-          ? `Queued ${mosaic?.scenes.length ?? 0}-scene mosaic until the worker is ready…`
-          : `Streaming ${mosaic?.scenes.length ?? 0}-scene mosaic (${crs})…`);
+          ? `Queued ${n}-scene mosaic until the worker is ready…`
+          : `Streaming ${n}-scene mosaic (${crsOf(mosaic)})…`);
       } else if (result.status === "error") {
         setStatus("Formula error: " + (result.error?.message ?? String(result.error)));
+      } else if (result.status === "deduped" && info?.searched) {
+        // The settled search changed nothing: that exact request is already streaming or complete.
+        // Replace the "querying STAC…" text so the status never describes a finished search.
+        const shown = lastDone?.renderId === client.renderId
+          ? lastDone.text
+          : `Streaming ${n}-scene mosaic (${crsOf(mosaic)})…`;
+        setStatus(`${shown} · STAC search done: no new scenes for this view`);
       }
-      // "deduped": that exact request is already streaming or complete — keep its HUD as is.
+      // Any other "deduped": that exact request is already streaming or complete; keep its HUD.
     }
 
     /** Immediate, deduplicated render (STAC refresh results, Enter in the expression box). */
-    function submitMosaic(mosaic) {
-      const opts = prepare(mosaic);
+    function submitMosaic(mosaic, info = null) {
+      const opts = prepare(mosaic, info ? info.phase === "preview" : controller.searching);
       if (!opts) return;
       let result;
       try {
@@ -534,25 +611,45 @@
         setStatus("Formula error: " + err.message);
         return;
       }
-      onRenderResult(result, mosaic);
+      onRenderResult(result, mosaic, info);
     }
 
     /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
     function scheduleLocalRender() {
       if (catalog.size === 0) return;
       let built = null;
-      void client.scheduleRender(() => prepare(built = controller.build()), { frame: true })
+      void client.scheduleRender(() => prepare(built = controller.build(), controller.searching), { frame: true })
         .then((result) => onRenderResult(result, built));
+    }
+
+    function onDiscovery(e) {
+      if (e.state === "searching") {
+        // Nothing cached here: the previous viewport's scenes and frame would describe another
+        // place, so blank both until the search settles (resident tiles stay warm).
+        if (!e.cached) {
+          clearFrame();
+          showSearchingStack();
+        }
+        return;
+      }
+      showStacCounters();
+      if (e.error) {
+        // Failed or abandoned search: show what the cache has for this viewport, unmarked.
+        renderSceneStack(controller.build(), false, "No cached scenes for this viewport — press Query STAC to retry.");
+      } else {
+        setStackStale(false);
+      }
     }
 
     const controller = new StacViewportController({
       catalog,
       getBounds,
       getFilter: currentFilter,
-      render: (mosaic) => submitMosaic(mosaic),
+      render: (mosaic, info) => submitMosaic(mosaic, info),
       autoFetch: () => $("autoFetchOnPan").checked,
       queryButton: $("queryBtn"),
       setStatus,
+      onDiscovery,
       assets: ["red", "nir"],
       stacCloudFloor: 50, // query >= 50% so the cloud slider filters the cache with no re-query
     });
@@ -657,8 +754,12 @@
     };
 
     function styleChanged() {
-      const style = currentStyle(); // falls back to the last valid stretch while typing
+      const style = currentStyle(); // flags invalid inputs; falls back to the last valid stretch
       if (!style || !client.lastRenderOpts || frameCleared) return;
+      // An invalid vmin/vmax resolves to the stretch already applied: post nothing for it.
+      const live = client.lastStyle;
+      if (style.rampKind === live.rampKind && style.vmin === live.vmin && style.vmax === live.vmax &&
+          style.resample === live.resample) return;
       client.setStyle(style); // zero-GET GPU restyle; the sketch is re-binned, not recounted
     }
     $("ramp").onchange = styleChanged;
@@ -695,7 +796,6 @@
     };
 
     // Progress arrives at up to ~20 Hz; the HUD shows the latest once per frame.
-    let lastProgress = null;
     const progressFrame = createFrameBatcher(() => {
       const m = lastProgress;
       if (!m) return;
@@ -703,43 +803,49 @@
       const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
       $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
       $("mGets").textContent = `${m.httpGets} GETs`;
-      setStatus(`Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})`);
+      setStatus(`Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})` +
+        (controller.searching ? " · querying STAC for this viewport…" : ""));
     });
 
     client.on("labels", (next) => {
-      if (frameCleared && !awaitingReveal) return; // a cleared frame shows no tile labels
-      labels = next;
+      labels = frameCleared ? [] : next; // a blanked frame shows no tile labels
       overlayFrame.request();
     });
     client.on("view", (m) => {
-      revealFrame();
-      showTiles(m.proof);
+      if (!isStale(m)) showTiles(m.proof);
     });
-    client.on("sketch", (e) => showStats(e.sketch));
+    client.on("sketch", (e) => { if (!isStale(e)) showStats(e.sketch); });
     client.on("ready", () => {
       clearAlert("init");
       pushCamera();
       void controller.refresh();
     });
     client.on("progress", (m) => {
-      revealFrame();
+      if (isStale(m)) return;
       lastProgress = m;
       progressFrame.request();
     });
     client.on("done", (m) => {
-      revealFrame();
+      if (isStale(m)) return; // a superseded viewport's completion must not overwrite the HUD
       lastProgress = null;
       clearAlert("render");
       showTiles(m.proof);
       const s = m.stats;
-      const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted > 0;
+      const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
+      const scenes = currentMosaic?.scenes.length ?? 0;
       $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
       $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
-      setStatus(isWarm
-        ? `Done — WARM CACHE HIT (0 HTTP GETs, ${currentMosaic?.scenes.length ?? 0} scenes)`
-        : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`);
+      // Warm: decoded from the block cache (units emitted) or every tile already GPU-resident.
+      const text = !isWarm
+        ? `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`
+        : s.unitsEmitted > 0
+          ? `Done — WARM CACHE HIT (0 HTTP GETs, ${scenes} scenes)`
+          : `Done — all tiles GPU-resident (0 HTTP GETs, ${scenes} scenes)`;
+      lastDone = { renderId: client.renderId, text };
+      setStatus(controller.searching ? `${text} · querying STAC for this viewport…` : text);
     });
     client.on("styled", (m) => {
+      if (isStale(m)) return;
       setStatus(`Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`);
     });
     client.on("context", (m) => {

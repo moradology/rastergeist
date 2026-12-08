@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 import { LazyStacCatalog, lonLatTo3857 } from "../stac/mosaic.js";
 import {
-  StacViewportController, createFrameBatcher, createStyleKeeper, isValidStyle,
+  StacViewportController, createFrameBatcher, createStyleKeeper, declutterLabels, isValidStyle,
 } from "../stac/viewport-controller.js";
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -49,7 +49,9 @@ function harness({ catalog, fetchImpl } = {}) {
   const state = { view: VIEW_A, filter: { maxCloudCover: 25, maxScenes: 8, requiredAssets: ["red", "nir"] }, autoFetch: true };
   const queryButton = { disabled: false };
   const renders = [];
+  const infos = [];
   const statuses = [];
+  const discovery = [];
   const controller = new StacViewportController({
     catalog: cat,
     getBounds: () => state.view,
@@ -57,9 +59,13 @@ function harness({ catalog, fetchImpl } = {}) {
     autoFetch: () => state.autoFetch,
     queryButton,
     setStatus: (s) => statuses.push(s),
-    render: (mosaic, info) => renders.push({ ...info, ids: mosaic.scenes.map((s) => s.id) }),
+    onDiscovery: (e) => discovery.push(e),
+    render: (mosaic, info) => {
+      infos.push(info);
+      renders.push({ phase: info.phase, seq: info.seq, ids: mosaic.scenes.map((s) => s.id) });
+    },
   });
-  return { controller, catalog: cat, calls: net?.calls, state, queryButton, renders, statuses };
+  return { controller, catalog: cat, calls: net?.calls, state, queryButton, renders, infos, statuses, discovery };
 }
 
 describe("query button never sticks disabled", () => {
@@ -226,7 +232,91 @@ describe("preview first, latest values after await", () => {
   });
 });
 
+describe("filter-keyed coverage and discovery reporting", () => {
+  test("isCovered and ensureCoverage get the same STAC parameters", async () => {
+    const h = harness();
+    const seen = [];
+    const isCovered = h.catalog.isCovered.bind(h.catalog);
+    h.catalog.isCovered = (b, q) => { seen.push(q); return isCovered(b, q); };
+    const p = h.controller.refresh();
+    await flush();
+    assert.deepEqual(seen, [{ maxCloudCover: 50 }]);
+    assert.deepEqual(h.controller.stacQuery(), { maxCloudCover: 50 });
+    assert.equal(h.calls[0].body.query["eo:cloud_cover"].lte, 50);
+    h.calls[0].respond([ITEM_A]);
+    await p;
+    // Covered for those parameters: panning inside makes no request.
+    await h.controller.refresh();
+    assert.equal(h.calls.length, 1);
+    // A cloud cap above the floor is a looser search: the 50% coverage must not be trusted.
+    h.state.filter.maxCloudCover = 80;
+    assert.deepEqual(h.controller.stacQuery(), { maxCloudCover: 80 });
+    const wide = h.controller.refresh();
+    await flush();
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[1].body.query["eo:cloud_cover"].lte, 80);
+    h.calls[1].respond([ITEM_A]);
+    await wide;
+    // ...and once it settled (complete), tightening back below it is free.
+    h.state.filter.maxCloudCover = 10;
+    await h.controller.refresh();
+    assert.equal(h.calls.length, 2);
+  });
+
+  test("searching/settled events and the searched flag, also for unchanged results", async () => {
+    const h = harness();
+    h.catalog.addItems([ITEM_A]); // cached, not covered
+    const p = h.controller.refresh();
+    assert.equal(h.controller.searching, true);
+    assert.deepEqual(h.discovery, [{ state: "searching", seq: 1, cached: 1 }]);
+    assert.deepEqual(h.infos, [{ phase: "preview", seq: 1, searched: false }]);
+    await flush();
+    h.calls[0].respond([ITEM_A]); // nothing new: the final render will be identical
+    await p;
+    assert.equal(h.controller.searching, false);
+    assert.deepEqual(h.infos.at(-1), { phase: "final", seq: 1, searched: true });
+    assert.deepEqual(h.discovery.at(-1), { state: "settled", seq: 1 });
+
+    // Errors settle too; superseded refreshes report nothing.
+    h.state.view = view3857(10, 40, 10.4, 40.3);
+    const p1 = h.controller.refresh();
+    h.state.view = view3857(20, 40, 20.4, 40.3);
+    const p2 = h.controller.refresh();
+    await flush();
+    h.calls.at(-1).fail(new Error("HTTP 500"));
+    await Promise.all([p1, p2]);
+    const tail = h.discovery.slice(2);
+    assert.deepEqual(tail.map((e) => [e.state, e.seq]), [["searching", 2], ["searching", 3], ["settled", 3]]);
+    assert.match(tail.at(-1).error.message, /500/);
+    assert.equal(h.controller.searching, false);
+    // A covered refresh renders final without a search.
+    h.state.view = VIEW_A;
+    await h.controller.refresh();
+    assert.deepEqual(h.infos.at(-1), { phase: "final", seq: 4, searched: false });
+  });
+});
+
 describe("demo helpers", () => {
+  test("declutterLabels keeps non-overlapping on-screen labels up to the cap", () => {
+    const box = (x, y, id) => ({ x, y, w: 50, h: 16, id });
+    const boxes = [box(0, 0, "a"), box(10, 5, "overlaps a"), box(60, 0, "b"), box(-500, 0, "off-screen"),
+      box(0, 30, "c"), box(120, 0, "d")];
+    let r = declutterLabels(boxes, { width: 400, height: 300, pad: 2 });
+    assert.deepEqual(r.kept.map((b) => b.id), ["a", "b", "c", "d"]);
+    assert.equal(r.hidden, 1);
+    r = declutterLabels(boxes, { width: 400, height: 300, maxLabels: 2 });
+    assert.deepEqual(r.kept.map((b) => b.id), ["a", "b"]);
+    assert.equal(r.hidden, 3);
+    // A pad wider than the gap rejects near neighbours.
+    assert.deepEqual(declutterLabels([box(0, 0, "a"), box(55, 0, "b")], { pad: 10 }).kept.map((b) => b.id), ["a"]);
+    // A dense 40x40 grid of overlapping labels stays bounded.
+    const dense = [];
+    for (let i = 0; i < 1600; i++) dense.push(box((i % 40) * 12, Math.floor(i / 40) * 6, i));
+    r = declutterLabels(dense, { width: 500, height: 260, maxLabels: 80 });
+    assert.ok(r.kept.length <= 80 && r.kept.length > 10);
+    assert.equal(r.kept.length + r.hidden, dense.filter((b) => b.y <= 260).length);
+  });
+
   test("style keeper keeps the last valid stretch while vmin/vmax are invalid", () => {
     const keeper = createStyleKeeper({ rampKind: 1, vmin: -0.25, vmax: 0.75, resample: 1 });
     assert.equal(isValidStyle({ vmin: NaN, vmax: 1 }), false);

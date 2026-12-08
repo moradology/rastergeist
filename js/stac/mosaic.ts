@@ -360,17 +360,45 @@ function getCloudCover(item: StacItem): number | null {
 interface ItemMeta {
   bounds3857: [number, number, number, number] | undefined;
   timestamp: number | null;
+  /** Acquisition interval (`datetime`, else `start_datetime`..`end_datetime`), or null. */
+  timeStart: number | null;
+  timeEnd: number | null;
   cloud: number | null;
 }
 
 type MetaLookup = (item: StacItem) => ItemMeta;
 
 function computeItemMeta(item: StacItem): ItemMeta {
+  const instant = parseTimestamp(item.properties?.datetime);
+  const start = instant ?? parseTimestamp(item.properties?.start_datetime);
+  const end = instant ?? parseTimestamp(item.properties?.end_datetime);
   return {
     bounds3857: bboxTo3857(item.bbox),
     timestamp: getItemTimestamp(item),
+    timeStart: start ?? end,
+    timeEnd: end ?? start,
     cloud: getCloudCover(item),
   };
+}
+
+/**
+ * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
+ * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
+ */
+function parseDatetimeInterval(value: string): [number, number] | null {
+  const parts = value.trim().split("/");
+  if (parts.length > 2) return null;
+  const ends = parts.map((part, i) => {
+    const s = part.trim();
+    if (parts.length === 2 && (s === "" || s === "..")) {
+      return i === 0 ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
+    }
+    return Date.parse(s);
+  });
+  const start = ends[0]!;
+  const end = ends[ends.length - 1]!;
+  if (Number.isNaN(start) || Number.isNaN(end) || start > end) return null;
+  return [start, end];
 }
 
 /** A lookup that memoizes `computeItemMeta` for the lifetime of one call. */
@@ -418,16 +446,54 @@ export function isTimeoutError(err: unknown): boolean {
 export interface SearchStacOptions {
   /** Forwarded to `fetch`; aborting it rejects with the signal's reason. */
   signal?: AbortSignal;
+  /**
+   * Abort the request (headers and body) after this many ms and reject with a `TimeoutError`
+   * (see `isTimeoutError`). `0`, `Infinity` or absent: no timeout.
+   */
+  timeoutMs?: number;
 }
 
 /**
- * Query any STAC API `/search` endpoint via HTTP POST.
+ * Query any STAC API `/search` endpoint via HTTP POST. With `timeoutMs` (or an aborted
+ * `signal`), the returned promise rejects promptly even if `fetchImpl` ignores its signal.
  */
 export async function searchStac(
   endpoint: string,
   req: StacSearchRequest,
   fetchImpl: typeof fetch = fetch,
   opts: SearchStacOptions = {},
+): Promise<StacFeatureCollection> {
+  const timeoutMs = opts.timeoutMs;
+  if (typeof timeoutMs !== "number" || !(timeoutMs > 0) || !Number.isFinite(timeoutMs)) {
+    return postSearch(endpoint, req, fetchImpl, opts.signal);
+  }
+  const outer = opts.signal;
+  if (outer?.aborted) throw abortReason(outer);
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(abortReason(outer!));
+  outer?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(
+    () => controller.abort(namedError("TimeoutError", `STAC search timed out after ${timeoutMs} ms`)),
+    timeoutMs,
+  );
+  const aborted = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+  });
+  const response = postSearch(endpoint, req, fetchImpl, controller.signal);
+  response.catch(() => undefined);
+  try {
+    return await Promise.race([response, aborted]);
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", onAbort);
+  }
+}
+
+async function postSearch(
+  endpoint: string,
+  req: StacSearchRequest,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal | undefined,
 ): Promise<StacFeatureCollection> {
   const resp = await fetchImpl(endpoint, {
     method: "POST",
@@ -436,7 +502,7 @@ export async function searchStac(
       Accept: "application/geo+json, application/json",
     },
     body: JSON.stringify(req),
-    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(signal ? { signal } : {}),
   });
   if (!resp.ok) {
     let detail = "";
@@ -767,15 +833,22 @@ export interface LazyStacCatalogOptions {
   timeoutMs?: number;
 }
 
-export interface EnsureCoverageOptions {
-  /** Force a fresh STAC API request even if the viewport is already covered. */
-  force?: boolean;
+/**
+ * The search parameters (besides the bbox) that key coverage and in-flight sharing. Pass the
+ * same values to `isCovered`, `ensureCoverage` and `visibleItems`.
+ */
+export interface CoverageQuery {
   /** Optional cloud cover upper bound pushed down to the STAC API query. */
   maxCloudCover?: number;
-  /** Optional STAC datetime filter string. */
+  /** Optional STAC datetime filter string (default: the catalog's `datetime`). */
   datetime?: string;
   /** Override per-request feature limit. */
   limit?: number;
+}
+
+export interface EnsureCoverageOptions extends CoverageQuery {
+  /** Force a fresh STAC API request even if the viewport is already covered. */
+  force?: boolean;
   /**
    * Abandons this call: it rejects at once with the signal's reason (an `AbortError` unless the
    * signal carries another error). The underlying search is aborted only once every caller
@@ -784,6 +857,11 @@ export interface EnsureCoverageOptions {
   signal?: AbortSignal;
   /** Timeout for a search this call starts (default: the catalog's `timeoutMs`). */
   timeoutMs?: number;
+}
+
+export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
+  /** Restrict the cached items to those matching these search parameters (see `visibleItems`). */
+  query?: CoverageQuery;
 }
 
 export interface EnsureCoverageResult {
@@ -796,10 +874,24 @@ export interface EnsureCoverageResult {
   cacheHits: number;
 }
 
+/** Resolved search parameters of a `CoverageQuery` against the catalog's defaults. */
+interface SearchParams {
+  /** Exact request parameters other than the bbox: in-flight sharing and exact coverage. */
+  key: string;
+  /** `key` without the pushed-down cloud cap and the limit. */
+  familyKey: string;
+  /** Pushed-down `eo:cloud_cover` upper bound; `Infinity` when none is pushed down. */
+  cloud: number;
+  request: Omit<StacSearchRequest, "bbox">;
+}
+
 interface CoveredRegion {
   bounds: [number, number, number, number];
   /** Ids the region's search returned; evicting any of them invalidates the region. */
   itemIds: Set<string>;
+  params: SearchParams;
+  /** The search returned every match (not truncated by its `limit`). */
+  complete: boolean;
 }
 
 interface CachedItem {
@@ -809,8 +901,8 @@ interface CachedItem {
 }
 
 interface InFlightSearch {
-  /** Request parameters other than the bbox; only identical searches are shared. */
-  key: string;
+  /** Request parameters other than the bbox; only identical searches (`params.key`) are shared. */
+  params: SearchParams;
   /** Padded EPSG:3857 bounds the search covers. */
   bounds: [number, number, number, number];
   controller: AbortController;
@@ -828,10 +920,14 @@ interface InFlightSearch {
  * Invariants:
  * - Bounded memory: at most `maxItems` items (true LRU, touched on insert and visibility) and
  *   `maxRegions` covered regions.
- * - Coverage never lies: a region counts as covered only while every item its search returned
- *   is still cached; evicting one drops the region.
+ * - Coverage never lies: coverage is keyed by the search parameters (`CoverageQuery`: cloud
+ *   cap, datetime, limit, plus the catalog's collections and query). A region covers a request
+ *   only if it was searched with exactly the same parameters, or if its search was complete (not
+ *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
+ *   loose, so its results are a superset. A stricter search never covers a looser one. A region
+ *   also counts only while every item its search returned is still cached; evicting one drops it.
  * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
- *   in-flight search's padded bounds (same cloud/datetime/limit parameters) share it.
+ *   in-flight search's padded bounds (exactly the same search parameters) share it.
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
  *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
@@ -920,11 +1016,25 @@ export class LazyStacCatalog {
     }
   }
 
-  isCovered(viewportBounds3857: readonly [number, number, number, number]): boolean {
+  /**
+   * True when a remembered region contains the viewport and was searched with parameters that
+   * cover `query` (see the class invariants). Pass the same `query` as to `ensureCoverage`.
+   */
+  isCovered(
+    viewportBounds3857: readonly [number, number, number, number],
+    query: CoverageQuery = {},
+  ): boolean {
+    return this.coveredBy(viewportBounds3857, this.searchParams(query));
+  }
+
+  private coveredBy(
+    viewportBounds3857: readonly [number, number, number, number],
+    params: SearchParams,
+  ): boolean {
     const regions = this.fetchedRegions;
     for (let i = regions.length - 1; i >= 0; i--) {
       const region = regions[i]!;
-      if (bboxContains(region.bounds, viewportBounds3857)) {
+      if (bboxContains(region.bounds, viewportBounds3857) && regionCovers(region, params)) {
         if (i !== regions.length - 1) {
           regions.splice(i, 1);
           regions.push(region);
@@ -935,16 +1045,31 @@ export class LazyStacCatalog {
     return false;
   }
 
+  /**
+   * Insert `items` into the cache. With `coveredBounds3857`, the caller asserts they are every
+   * item matching `query` (default: the catalog's base search) inside those bounds, so the
+   * region then counts as covered for `query` and any stricter cloud cap.
+   */
   addItems(
     items: readonly StacItem[],
     coveredBounds3857?: readonly [number, number, number, number],
+    query: CoverageQuery = {},
   ): number {
     const region: CoveredRegion | undefined = coveredBounds3857
-      ? {
-          bounds: [coveredBounds3857[0], coveredBounds3857[1], coveredBounds3857[2], coveredBounds3857[3]],
-          itemIds: new Set<string>(),
-        }
+      ? this.newRegion(coveredBounds3857, this.searchParams(query), true)
       : undefined;
+    return this.cacheItems(items, region);
+  }
+
+  private newRegion(
+    bounds: readonly [number, number, number, number],
+    params: SearchParams,
+    complete: boolean,
+  ): CoveredRegion {
+    return { bounds: [bounds[0], bounds[1], bounds[2], bounds[3]], itemIds: new Set<string>(), params, complete };
+  }
+
+  private cacheItems(items: readonly StacItem[], region: CoveredRegion | undefined): number {
     let added = 0;
     for (const item of items) {
       if (!item || typeof item.id !== "string" || !item.id) continue;
@@ -972,7 +1097,8 @@ export class LazyStacCatalog {
     opts: EnsureCoverageOptions = {},
   ): Promise<EnsureCoverageResult> {
     if (opts.signal?.aborted) throw abortReason(opts.signal);
-    if (!opts.force && this.isCovered(viewportBounds3857)) {
+    const params = this.searchParams(opts);
+    if (!opts.force && this.coveredBy(viewportBounds3857, params)) {
       this.cacheHits++;
       return this.result(false, false, 0);
     }
@@ -988,40 +1114,44 @@ export class LazyStacCatalog {
       Math.min(ORIGIN_SHIFT, viewportBounds3857[3] + padY),
     ];
 
-    const query: Record<string, Record<string, unknown>> | undefined =
-      this.baseQuery || typeof opts.maxCloudCover === "number"
-        ? {
-            ...(this.baseQuery ?? {}),
-            ...(typeof opts.maxCloudCover === "number" && Number.isFinite(opts.maxCloudCover)
-              ? { "eo:cloud_cover": { lte: opts.maxCloudCover } }
-              : {}),
-          }
-        : undefined;
-
-    const req: StacSearchRequest = {
-      collections: this.collections,
-      bbox: bounds3857ToBbox4326(paddedBounds),
-      limit: opts.limit ?? this.limit,
-      ...(opts.datetime ?? this.baseDatetime ? { datetime: opts.datetime ?? this.baseDatetime } : {}),
-      ...(query ? { query } : {}),
-    };
-
-    const key = JSON.stringify([req.collections, req.limit, req.datetime ?? null, req.query ?? null]);
     for (const search of this.inFlight) {
-      if (search.key === key && bboxContains(search.bounds, viewportBounds3857)) {
+      if (search.params.key === params.key && bboxContains(search.bounds, viewportBounds3857)) {
         this.sharedRequests++;
         return this.wait(search, opts.signal, true);
       }
     }
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
-    return this.wait(this.startSearch(key, paddedBounds, req, timeoutMs), opts.signal, false);
+    return this.wait(this.startSearch(params, paddedBounds, timeoutMs), opts.signal, false);
   }
 
-  visibleItems(viewportBounds3857: readonly [number, number, number, number]): StacItem[] {
+  /**
+   * Cached items whose bbox intersects the viewport and that match `query` as the STAC API would
+   * filter them: `maxCloudCover` drops items above the cap or without `eo:cloud_cover`, and
+   * `datetime` (an instant or `start/end` interval, open ends `..`) drops items whose acquisition
+   * time lies outside it. Absent fields do not filter. Returned items are LRU-touched.
+   */
+  visibleItems(
+    viewportBounds3857: readonly [number, number, number, number],
+    query: CoverageQuery = {},
+  ): StacItem[] {
+    const cap =
+      typeof query.maxCloudCover === "number" && Number.isFinite(query.maxCloudCover)
+        ? query.maxCloudCover
+        : undefined;
+    const interval = query.datetime !== undefined ? parseDatetimeInterval(query.datetime) : null;
     const hits: CachedItem[] = [];
     for (const entry of this.itemsById.values()) {
       const b = entry.meta.bounds3857;
-      if (b !== undefined && bboxesIntersect(b, viewportBounds3857)) hits.push(entry);
+      if (b === undefined || !bboxesIntersect(b, viewportBounds3857)) continue;
+      const meta = entry.meta;
+      if (cap !== undefined && (meta.cloud === null || meta.cloud > cap)) continue;
+      if (
+        interval &&
+        (meta.timeStart === null || meta.timeEnd === null || meta.timeEnd < interval[0] || meta.timeStart > interval[1])
+      ) {
+        continue;
+      }
+      hits.push(entry);
     }
     // LRU touch after the scan: re-inserting during iteration would revisit entries.
     for (const entry of hits) {
@@ -1033,10 +1163,41 @@ export class LazyStacCatalog {
 
   buildVisibleMosaic(
     viewportBounds3857: readonly [number, number, number, number],
-    opts: BuildMosaicOptions = {},
+    opts: BuildVisibleMosaicOptions = {},
   ): BuiltMosaic {
-    const visible = this.visibleItems(viewportBounds3857);
+    const visible = this.visibleItems(viewportBounds3857, opts.query);
     return buildMosaicWithMeta(visible, opts, this.metaOf);
+  }
+
+  /** Resolve `query` against the catalog's collections, limit, datetime and base query. */
+  private searchParams(query: CoverageQuery): SearchParams {
+    const cap =
+      typeof query.maxCloudCover === "number" && Number.isFinite(query.maxCloudCover)
+        ? query.maxCloudCover
+        : undefined;
+    // A pushed-down cap replaces any base `eo:cloud_cover` constraint.
+    let rest = this.baseQuery;
+    if (cap !== undefined && rest && "eo:cloud_cover" in rest) {
+      const others: Record<string, Record<string, unknown>> = {};
+      for (const [field, constraint] of Object.entries(rest)) {
+        if (field !== "eo:cloud_cover") others[field] = constraint;
+      }
+      rest = others;
+    }
+    const stacQuery = cap !== undefined ? { ...(rest ?? {}), "eo:cloud_cover": { lte: cap } } : rest;
+    const datetime = query.datetime ?? this.baseDatetime;
+    const limit = query.limit ?? this.limit;
+    return {
+      key: JSON.stringify([this.collections, limit, datetime ?? null, stacQuery ?? null]),
+      familyKey: JSON.stringify([this.collections, datetime ?? null, rest ?? null]),
+      cloud: cap ?? Number.POSITIVE_INFINITY,
+      request: {
+        collections: this.collections,
+        limit,
+        ...(datetime ? { datetime } : {}),
+        ...(stacQuery ? { query: stacQuery } : {}),
+      },
+    };
   }
 
   private result(fetched: boolean, shared: boolean, added: number): EnsureCoverageResult {
@@ -1051,11 +1212,11 @@ export class LazyStacCatalog {
   }
 
   private startSearch(
-    key: string,
+    params: SearchParams,
     bounds: [number, number, number, number],
-    req: StacSearchRequest,
     timeoutMs: number,
   ): InFlightSearch {
+    const req: StacSearchRequest = { ...params.request, bbox: bounds3857ToBbox4326(bounds) };
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
@@ -1071,7 +1232,7 @@ export class LazyStacCatalog {
     const response = searchStac(this.endpoint, req, this.fetchImpl, { signal: controller.signal });
     response.catch(() => undefined);
     const search: InFlightSearch = {
-      key,
+      params,
       bounds,
       controller,
       waiters: 0,
@@ -1079,7 +1240,13 @@ export class LazyStacCatalog {
       promise: Promise.race([response, aborted])
         .then((collection) => {
           this.stacQueries++;
-          const added = this.addItems(collection.features, bounds);
+          const returned = collection.features.length;
+          const matched = collection.numberMatched ?? collection.context?.matched;
+          const complete =
+            typeof matched === "number" && Number.isFinite(matched)
+              ? matched <= returned
+              : returned < (req.limit ?? Number.POSITIVE_INFINITY);
+          const added = this.cacheItems(collection.features, this.newRegion(bounds, params, complete));
           return this.result(true, false, added);
         })
         .finally(() => {
@@ -1138,7 +1305,7 @@ export class LazyStacCatalog {
   private addRegion(region: CoveredRegion): void {
     const kept: CoveredRegion[] = [];
     for (const r of this.fetchedRegions) {
-      if (!bboxContains(region.bounds, r.bounds)) {
+      if (!bboxContains(region.bounds, r.bounds) || !regionCovers(region, r.params)) {
         kept.push(r);
         continue;
       }
@@ -1174,6 +1341,15 @@ export class LazyStacCatalog {
     this.fetchedRegions = this.fetchedRegions.filter((region) => !invalid.has(region));
     for (const region of invalid) this.detachRegion(region);
   }
+}
+
+/**
+ * True when `region`'s search answers a search with `params`: identical parameters, or a
+ * complete (untruncated) search of the same family whose cloud cap is at least as loose.
+ */
+function regionCovers(region: CoveredRegion, params: SearchParams): boolean {
+  if (region.params.key === params.key) return true;
+  return region.complete && region.params.familyKey === params.familyKey && region.params.cloud >= params.cloud;
 }
 
 function positiveInteger(value: number | undefined, fallback: number): number {

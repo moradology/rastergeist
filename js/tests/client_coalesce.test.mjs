@@ -147,7 +147,7 @@ describe("requestRender dedup", () => {
     client.requestRender(BASE);
     const steps = [
       () => client.cancel(),
-      () => client.setMeshOverlay(false),
+      () => client.cancel({ clear: true }),
       () => client.invalidateRender(),
       () => worker.emit({ type: "error", message: "HTTP 500" }),
       () => worker.emit({ type: "fallback", reason: "x" }),
@@ -176,6 +176,42 @@ describe("requestRender dedup", () => {
     assert.equal(again(), "submitted");
     worker.emit({ type: "cancelled" });
     assert.equal(again(), "deduped");
+  });
+
+  test("setMeshOverlay updates the key in place instead of dropping it", async () => {
+    const { client, worker } = await readyClient();
+    assert.equal(client.requestRender(MOSAIC).status, "submitted");
+    client.setMeshOverlay(false);
+    assert.deepEqual(worker.last("mesh"), { type: "mesh", enabled: false });
+    // The worker applied mesh=false live: re-requesting the same view with mesh=false is free...
+    assert.equal(client.requestRender({ ...MOSAIC, mesh: false }).status, "deduped");
+    assert.equal(client.requestRender(client.lastRenderOpts).status, "deduped");
+    // ...while the stale mesh=true request is a real change and posts with the right flag.
+    assert.equal(client.requestRender(MOSAIC).status, "submitted");
+    assert.equal(worker.last("nativeMosaic3857").mesh, true);
+    // Toggling back and forth leaves the key matching the live state.
+    client.setMeshOverlay(false);
+    client.setMeshOverlay(true);
+    assert.equal(client.requestRender(MOSAIC).status, "deduped");
+    // Mesh and style updates compose: both are reflected in the in-place key.
+    client.setMeshOverlay(false);
+    client.setStyle({ vmax: 0.9 });
+    assert.equal(client.requestRender({ ...MOSAIC, mesh: false, vmax: 0.9 }).status, "deduped");
+    // An explicit render() always posts and carries the live mesh value.
+    assert.equal(client.render(client.lastRenderOpts), true);
+    assert.equal(worker.last("nativeMosaic3857").mesh, false);
+    assert.equal(worker.renders(), 3);
+  });
+
+  test("setMeshOverlay before ready updates the queued render", async () => {
+    const { client, worker } = makeClient();
+    const p = client.init({});
+    assert.equal(client.requestRender(BASE).status, "queued");
+    client.setMeshOverlay(false);
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    assert.equal(worker.last("nativeTiles3857").mesh, false);
+    assert.equal(client.requestRender({ ...BASE, mesh: false }).status, "deduped");
   });
 
   test("before ready: queued once, identical requests dedup against the queued one", async () => {

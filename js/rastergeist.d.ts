@@ -366,6 +366,8 @@ export interface ReadyMessage extends GpuProfile {
 }
 export interface ProgressMessage {
   type: "progress";
+  /** The render (`RenderResult.renderId`) this progress belongs to. */
+  viewportId?: number;
   firstEmitMs: number | null;
   elapsedMs: number;
   arenaPeak: number;
@@ -446,8 +448,25 @@ export interface SketchEvent {
   sketch: ViewportSketch;
   rampColors: string[];
 }
-export interface ViewMessage { type: "nativeView"; rowStreaming: boolean; proof?: ProofCounters; }
-export interface CancelledMessage { type: "cancelled"; }
+export interface ViewMessage {
+  type: "nativeView";
+  /** The render (`RenderResult.renderId`) whose geometry was installed. */
+  viewportId?: number;
+  rowStreaming: boolean;
+  proof?: ProofCounters;
+}
+export interface CancelledMessage {
+  type: "cancelled";
+  /** True when it answers `cancel({ clear: true })`: the display shows only the background. */
+  cleared?: boolean;
+}
+export interface CancelOptions {
+  /**
+   * Also blank the display until the next render: the worker draws only the background and
+   * posts empty `labels`, but keeps resident tiles so re-rendering the same area stays warm.
+   */
+  clear?: boolean;
+}
 export interface PixelsMessage {
   type: "pixels";
   glError: number;
@@ -618,12 +637,20 @@ export declare class RastergeistClient {
   setStyle(style: StyleOptions): NormalizedStyle | null;
   /** `setStyle` to the latest sketch's P2–P98. Null if there is no non-empty sketch. */
   autoStretch(): NormalizedStyle | null;
+  /**
+   * Toggle the tile-mesh overlay live (no re-render). Updates `lastRenderOpts.mesh` and the dedup
+   * key in place, so re-requesting the same view with the same `mesh` stays "deduped".
+   */
   setMeshOverlay(enabled: boolean): boolean;
   /** Releases one network chunk in Slow-Mo `"step"` mode. */
   step(): boolean;
   /** Re-submits the last render cold (fresh arena, GPU tiles and HTTP cache). */
   clearCache(opts?: RenderOptions): boolean;
-  cancel(): boolean;
+  /**
+   * Aborts the worker's active query; drops a pending/queued render and the dedup key. With
+   * `{ clear: true }` the display is also blanked (see `CancelOptions`). Returns true when posted.
+   */
+  cancel(opts?: CancelOptions): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
   /**

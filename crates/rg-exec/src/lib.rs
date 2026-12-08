@@ -375,14 +375,23 @@ impl QueryProgram {
     }
 }
 
-/// Two-phase planning for analytics queries. Phase one plans the visible
+/// Staged planning for analytics queries. Phase one plans the visible
 /// geometry and publishes its manifest, so the host can start drawing and
 /// fetching coverage; phase two, on the next poll, derives exact viewport
 /// analytics masks from that same geometry and schedules execution. First
 /// paint therefore never waits on mask construction, and analytics stay exact
 /// because the masks are built from the identical published layout.
+///
+/// Mosaic planning is additionally incremental: each poll performs at most
+/// one scene fit ([`rg_plan::MosaicFit`]) or a couple of tiles of masks
+/// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
+/// single poll grows with the number of overlapping scenes.
+/// A fitted mosaic layout and, with analytics, its finished masks.
+type MosaicReady = (rg_plan::MosaicLayout, Option<Vec<ClipMask>>);
+
 enum StagedView {
-    Mosaic(rg_plan::MosaicLayout),
+    MosaicFit(rg_plan::MosaicFit),
+    MosaicMasks(rg_plan::MosaicMasks),
     Camera(rg_plan::NativeView),
 }
 
@@ -1406,9 +1415,12 @@ impl Engine {
         }
     }
 
-    fn prepare_plan(&mut self) {
-        let Some(q) = self.query.as_mut() else { return };
+    /// One planning step. Returns its work units (native pixels touched), so a
+    /// poll budget bounds staged planning the way it bounds decoding.
+    fn prepare_plan(&mut self) -> u64 {
+        let Some(q) = self.query.as_mut() else { return 0 };
         let mut manifest = None;
+        let mut step_cost = 0u64;
         let adaptive = !self.fixed_coalescing
             && q.inputs
                 .iter()
@@ -1432,34 +1444,73 @@ impl Engine {
                         ..
                     }])
                 );
-                let staged = match q.staged.take() {
-                    Some(StagedView::Mosaic(layout)) => Ok(Some(layout)),
-                    _ => rg_plan::MosaicLayout::build(
-                        &self.sources,
-                        scenes,
-                        *camera,
-                        self.native_gpu_bytes,
-                        identity,
-                        have,
-                    )
-                    .map(|layout| {
-                        self.native_stats.observe_view(&layout.view);
-                        manifest = Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
-                        if *analytics {
-                            q.staged = Some(StagedView::Mosaic(layout));
-                            None
-                        } else {
-                            Some(layout)
+                // One bounded step per call: one scene fit, then (with analytics)
+                // a couple of tiles of masks, then the schedule. An unfinished
+                // step parks its state in `q.staged` and the poll yields.
+                let ready: Result<Option<MosaicReady>, PlanError> = 'step: {
+                    match q.staged.take() {
+                        Some(StagedView::MosaicMasks(mut job)) => {
+                            let advanced = job.advance(&self.sources, scenes);
+                            step_cost = job.last_step_cost();
+                            match advanced {
+                                Err(e) => Err(e),
+                                Ok(false) => {
+                                    q.staged = Some(StagedView::MosaicMasks(job));
+                                    Ok(None)
+                                }
+                                Ok(true) => {
+                                    let (layout, masks) = job.finish();
+                                    Ok(Some((layout, Some(masks))))
+                                }
+                            }
                         }
-                    }),
+                        staged => {
+                            let mut fit = match staged {
+                                Some(StagedView::MosaicFit(fit)) => fit,
+                                _ => match rg_plan::MosaicFit::new(
+                                    scenes,
+                                    *camera,
+                                    self.native_gpu_bytes,
+                                    identity,
+                                ) {
+                                    Ok(fit) => fit,
+                                    Err(e) => break 'step Err(e),
+                                },
+                            };
+                            let advanced = fit.advance(&self.sources, scenes, have);
+                            step_cost = fit.last_step_cost();
+                            match advanced {
+                                Err(e) => Err(e),
+                                Ok(false) => {
+                                    q.staged = Some(StagedView::MosaicFit(fit));
+                                    Ok(None)
+                                }
+                                Ok(true) => {
+                                    let layout = fit.finish();
+                                    self.native_stats.observe_view(&layout.view);
+                                    manifest =
+                                        Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
+                                    if *analytics {
+                                        // Publish the geometry now; masks follow in later polls.
+                                        rg_plan::MosaicMasks::new(layout, *camera, &self.sources, scenes)
+                                            .map(|job| {
+                                                q.staged = Some(StagedView::MosaicMasks(job));
+                                                None
+                                            })
+                                    } else {
+                                        Ok(Some((layout, None)))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 };
-                staged.and_then(|layout| {
-                    let Some(mut layout) = layout else {
+                ready.and_then(|ready| {
+                    let Some((layout, masks)) = ready else {
                         return Ok(None);
                     };
                     let program = q.program.scalar().expect("mosaics are scalar-only");
-                    if *analytics {
-                        let masks = layout.clip_masks(*camera, &self.sources, scenes)?;
+                    if let Some(masks) = masks {
                         // Clipping adds its checked projections to the view's count.
                         self.native_stats.proj_points = layout.view.proj_points;
                         let tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
@@ -1684,11 +1735,11 @@ impl Engine {
                     q.stats.resolved_ifd = ifd;
                     q.pending_view = Some(blob);
                 }
-                return;
+                return step_cost;
             }
             Err(e) => {
                 q.failed = Some(e.into());
-                return;
+                return step_cost;
             }
         };
         self.native_stats.tiles_scheduled = plan
@@ -1744,9 +1795,31 @@ impl Engine {
                 q.pending_view = blob;
             }
         }
+        step_cost
+    }
+
+    /// `poll(WorkBudget(0))`: queued actions, a built manifest and already
+    /// planned ranges only. Returns `Yield` while CPU work (metadata parsing,
+    /// planning steps, admission, decoding) is deferred to a budgeted poll.
+    fn dispatch_only(&mut self) -> Action {
+        if let Some(blob) = self.query.as_mut().and_then(|q| q.pending_view.take()) {
+            return Action::NativeView(blob);
+        }
+        if self.query.as_ref().is_some_and(|q| q.plan.is_some()) {
+            self.isolate_first_paint();
+            if let Some(act) = self.dispatch_range() {
+                self.pending_actions.push_back(act);
+            }
+            if let Some(act) = self.pending_actions.pop_front() {
+                return act;
+            }
+        }
+        Action::Yield
     }
 
     /// Advance the sans-IO state machine by up to `budget` deterministic work units.
+    /// Planning is incremental: while a query's plan is staged, each poll
+    /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
         if let Some(q) = self.query.as_mut() {
             if let Some(err) = q.failed.take() {
@@ -1760,6 +1833,12 @@ impl Engine {
         }
         if self.query.is_none() {
             return Action::Idle;
+        }
+        // A zero budget is a dispatch-only poll for a host whose frame slice is
+        // spent: hand out a manifest that is already built or the next range
+        // that admission already planned, but never parse, plan, admit or decode.
+        if budget.0 == 0 {
+            return self.dispatch_only();
         }
 
         // Phase 1: Sans-IO sparse metadata discovery.
@@ -1842,15 +1921,17 @@ impl Engine {
             return Action::Idle;
         }
 
-        // Phase 2: Build static bipartite Plan (aligned or reprojected). An
-        // analytics query publishes its geometry first and finishes planning on
-        // the next poll, so a pending manifest is always returned before that.
-        if self
+        // Phase 2: Build static bipartite Plan (aligned or reprojected). Staged
+        // (mosaic / analytics) planning advances one bounded step at a time,
+        // each charged to the budget in native pixels like decoding. A newly
+        // published manifest is returned before any further planning.
+        let mut remaining = budget.0;
+        while self
             .query
             .as_ref()
             .is_some_and(|q| q.plan.is_none() && q.pending_view.is_none())
         {
-            self.prepare_plan();
+            let cost = self.prepare_plan();
             if let Some(q) = self.query.as_mut()
                 && let Some(err) = q.failed.take()
             {
@@ -1860,13 +1941,21 @@ impl Engine {
             }
             if self.query.as_ref().is_some_and(|q| q.plan.is_some()) {
                 self.reconcile_ranges();
+                break;
+            }
+            remaining = remaining.saturating_sub(cost.max(1));
+            if remaining == 0 {
+                break;
             }
         }
         if let Some(blob) = self.query.as_mut().and_then(|q| q.pending_view.take()) {
             return Action::NativeView(blob);
         }
+        // The budget ran out mid-plan; the host polls again for the next step.
+        if self.query.as_ref().is_some_and(|q| q.plan.is_none()) {
+            return Action::Yield;
+        }
 
-        let mut remaining = budget.0;
         loop {
             // Phase 3: Atomic consumer-side admission + streaming range coalescing.
             if let Err(err) = self.admit_units() {

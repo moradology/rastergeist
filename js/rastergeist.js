@@ -6,15 +6,19 @@
 // Render submission invariants (see `RastergeistClient`):
 // * Dedup key: every render is reduced to its exact worker message minus the volatile fields
 //   (`viewportId`, `forceReplay`, `coldReload`), serialized with sorted keys (typed arrays by
-//   content; `null` and absent are equal). Style fields are keyed separately so a native
-//   `setStyle()` updates the key in place instead of invalidating it.
+//   content; `null` and absent are equal). Style fields and `mesh` are keyed separately so a
+//   native `setStyle()` or `setMeshOverlay()` (both applied live by the worker) updates the key
+//   in place instead of invalidating it.
 // * `requestRender()` and `scheduleRender()` post nothing (status "deduped") when that key equals
 //   the last submitted render, whether still streaming or complete, so repeated identical
 //   submissions never restart the worker's query or reset partially streamed tiles. `force`,
 //   `forceReplay` and `coldReload` bypass it; legacy `render()` always posts (and records the
 //   key). The key is dropped whenever the worker's query may no longer match it:
-//   `cancel()`, `probe()`, `setMeshOverlay()`, a reverse-wheel `setCamera()`, and worker
-//   `cancelled`/`error`/`fallback`/failed-context messages.
+//   `cancel()`, `probe()`, a reverse-wheel `setCamera()`, and worker `error`/`fallback`/
+//   failed-context messages.
+// * `cancel({ clear: true })` also blanks the display: the worker aborts the query, draws only
+//   the background and posts empty labels until the next render, but keeps resident tiles, so
+//   re-rendering the same area is still warm.
 // * Camera moves (`setCamera`) are separate "camera" messages: they never submit or dedup.
 // * Coalescing: `scheduleRender()` is trailing-edge and latest-wins. Calls made while one is
 //   pending restart its timer (or wait for the next animation frame with `{ frame: true }`),
@@ -330,7 +334,8 @@ const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteByte
 const STYLE_MSG_KEYS = ["rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
 // Message fields that never affect what is drawn, so they are excluded from the dedup key.
 const VOLATILE_MSG_KEYS = ["viewportId", "forceReplay", "coldReload"];
-const BASE_SKIP = new Set([...STYLE_MSG_KEYS, ...VOLATILE_MSG_KEYS]);
+// `mesh` is keyed on its own: `setMeshOverlay()` toggles it live without re-rendering.
+const BASE_SKIP = new Set([...STYLE_MSG_KEYS, ...VOLATILE_MSG_KEYS, "mesh"]);
 
 /** Exact, order-independent serialization of a render message value (cheap: no hashing). */
 function keyOf(v) {
@@ -369,10 +374,14 @@ function pickStyle(msg) {
   return out;
 }
 
-/** Dedup key of a worker render message: `{ base, style, styleObj }`. */
+/** Dedup key of a worker render message: `{ base, style, styleObj, mesh }`. */
 function renderKey(msg) {
   const styleObj = pickStyle(msg);
-  return { base: objectKey(msg, BASE_SKIP), styleObj, style: objectKey(styleObj, null) };
+  return { base: objectKey(msg, BASE_SKIP), styleObj, style: objectKey(styleObj, null), mesh: Boolean(msg.mesh) };
+}
+
+function sameKey(a, b) {
+  return a.base === b.base && a.style === b.style && a.mesh === b.mesh;
 }
 
 /** Next-animation-frame scheduler (falls back to a ~60 Hz timer); returns a canceller. */
@@ -500,6 +509,8 @@ export class RastergeistClient {
     this.lastStyle = {};
     this._renderSeq = 0;
     this._sketch = null;
+    // Render id blanked by `cancel({ clear: true })`: its late analytics are ignored.
+    this._clearedId = 0;
     this._requestSeq = 0;
     this._inspectWaiters = new Map();
     this._probeWaiters = new Map();
@@ -650,7 +661,7 @@ export class RastergeistClient {
   // Only the latest render's analytics are surfaced. Late results of a
   // superseded render must not overwrite the HUD for the current viewport.
   _trackSketch(m) {
-    if (m.viewportId !== this._renderSeq) return;
+    if (m.viewportId !== this._renderSeq || m.viewportId === this._clearedId) return;
     if (m.type === "done") {
       this._sketch = m.sketch ? { ...m.sketch, bins: [...m.sketch.bins] } : null;
     } else if (m.type === "nativeStyled" && this._sketch && m.bins) {
@@ -808,7 +819,7 @@ export class RastergeistClient {
     this.lastRenderOpts = saved;
     const force = forceSubmit || !this._dedupe || Boolean(opts.force || opts.forceReplay || opts.coldReload);
     const last = this._lastKey;
-    if (!force && last && last.base === key.base && last.style === key.style) {
+    if (!force && last && sameKey(last, key)) {
       return { status: "deduped", renderId: this._renderSeq };
     }
     this._lastKey = key;
@@ -904,7 +915,7 @@ export class RastergeistClient {
     const styleObj = { ...last.styleObj, ...posted };
     if (hasOwn(posted, "rampKind") && !hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = null;
     if (hasOwn(posted, "rampKind") && !hasOwn(posted, "discrete")) styleObj.discrete = null;
-    this._lastKey = { base: last.base, styleObj, style: objectKey(styleObj, null) };
+    this._lastKey = { ...last, styleObj, style: objectKey(styleObj, null) };
   }
 
   setStyle(style = {}) {
@@ -935,10 +946,17 @@ export class RastergeistClient {
     return merged;
   }
 
+  /**
+   * Toggle the tile-mesh overlay live (no re-render). The worker applies it to the active query,
+   * so the dedup key is updated in place: re-requesting the same view with the same `mesh` posts
+   * nothing, while a request with the other `mesh` value still posts.
+   */
   setMeshOverlay(enabled) {
-    if (this.lastRenderOpts) this.lastRenderOpts.mesh = Boolean(enabled);
-    this._lastKey = null;
-    return this._post({ type: "mesh", enabled: Boolean(enabled) });
+    const mesh = Boolean(enabled);
+    if (this.lastRenderOpts) this.lastRenderOpts.mesh = mesh;
+    if (this._queued) this._queued.mesh = mesh;
+    if (this._lastKey) this._lastKey = { ...this._lastKey, mesh };
+    return this._post({ type: "mesh", enabled: mesh });
   }
 
   step() {
@@ -952,11 +970,21 @@ export class RastergeistClient {
     return false;
   }
 
-  cancel() {
+  /**
+   * Abort the worker's active query and drop any pending/queued render and the dedup key. With
+   * `{ clear: true }` the worker also blanks the display (background only, empty labels) until
+   * the next render, keeping resident tiles warm; its `cancelled` reply carries `cleared: true`.
+   */
+  cancel(opts = {}) {
     this.cancelPendingRender();
     this._queued = null;
     this._lastKey = null;
-    return this._post({ type: "cancel" });
+    const clear = Boolean(opts?.clear);
+    if (clear) {
+      this._sketch = null;
+      this._clearedId = this._renderSeq;
+    }
+    return this._post(clear ? { type: "cancel", clear: true } : { type: "cancel" });
   }
 
   /**

@@ -38,6 +38,34 @@ function manifest(pan, size, cells) {
   return bytes;
 }
 
+test("incremental manifest installation yields per tile and matches the synchronous install", () => {
+  const install = (stepwise) => {
+    const g = gpu(), gl = g.gl;
+    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+    const bytes = manifest(3, 1024, 8);
+    let yields = 0;
+    if (stepwise) {
+      const job = r.manifestSteps(bytes);
+      for (let step = job.next(); !step.done; step = job.next()) {
+        yields++;
+        assert.equal(r.installing, true, "draws are suspended mid-install");
+      }
+    } else {
+      r.manifest(bytes);
+    }
+    assert.equal(r.installing, false);
+    const frame = r.draw([-10, -10, 10, 10], 20, 20, true);
+    const state = { yields, visible: r.visible.map((t) => t?.key ?? null), gpu: r.gpuBytes, labels: frame.labels.length };
+    r.dispose();
+    assert.equal(g.live.size, 0);
+    return state;
+  };
+  const stepwise = install(true), whole = install(false);
+  // One yield after the budget/eviction prelude, then one between each of the four tiles.
+  assert.equal(stepwise.yields, 4);
+  assert.deepEqual({ ...stepwise, yields: 0 }, { ...whole, yields: 0 });
+});
+
 test("32 MiB ceiling includes transient allocations, shared geometry and LUT during pan/zoom", () => {
   for (const budget of [16 << 20, 24 << 20, cap]) {
     const g = gpu(), gl = g.gl;

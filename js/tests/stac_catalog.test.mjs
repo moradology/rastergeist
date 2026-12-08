@@ -169,6 +169,190 @@ describe("abort and timeout", () => {
   });
 });
 
+describe("searchStac timeoutMs", () => {
+  const hang = () => { const seen = []; return { seen, fetchImpl: (_u, init) => { seen.push(init.signal); return new Promise(() => {}); } }; };
+
+  test("rejects with a TimeoutError even if fetch ignores its signal, and aborts that signal", async () => {
+    const { seen, fetchImpl } = hang();
+    const t0 = Date.now();
+    await assert.rejects(searchStac("https://e.test/search", {}, fetchImpl, { timeoutMs: 15 }),
+      (e) => isTimeoutError(e) && !isAbortError(e) && /timed out after 15 ms/.test(e.message));
+    assert.ok(Date.now() - t0 < 1000);
+    assert.equal(seen[0].aborted, true);
+  });
+
+  test("the timeout also bounds a slow body", async () => {
+    const fetchImpl = async () => ({ ok: true, status: 200, statusText: "OK", json: () => new Promise(() => {}) });
+    await assert.rejects(searchStac("https://e.test/search", {}, fetchImpl, { timeoutMs: 10 }), isTimeoutError);
+  });
+
+  test("a caller signal still aborts a timed search, with its own reason", async () => {
+    const { seen, fetchImpl } = hang();
+    const ac = new AbortController();
+    const p = searchStac("https://e.test/search", {}, fetchImpl, { signal: ac.signal, timeoutMs: 60000 });
+    const reason = new Error("user left");
+    ac.abort(reason);
+    await assert.rejects(p, (e) => e === reason);
+    assert.equal(seen[0].aborted, true);
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(searchStac("https://e.test/search", {}, fetchImpl, { signal: pre.signal, timeoutMs: 50 }), isAbortError);
+    assert.equal(seen.length, 1, "an already-aborted signal never fetches");
+  });
+
+  test("a fast response resolves and clears the timer; 0/Infinity disable the timeout", async () => {
+    const fetchImpl = async () => ok([makeItem("A")]);
+    const fc = await searchStac("https://e.test/search", {}, fetchImpl, { timeoutMs: 60000 });
+    assert.deepEqual(fc.features.map((f) => f.id), ["A"]);
+    for (const timeoutMs of [0, Infinity]) {
+      let seen = "unset";
+      await searchStac("https://e.test/search", {}, async (_u, init) => { seen = init.signal; return ok([]); }, { timeoutMs });
+      assert.equal(seen, undefined);
+    }
+  });
+});
+
+describe("coverage is keyed by search parameters", () => {
+  const cloudOf = (call) => call.body.query?.["eo:cloud_cover"]?.lte;
+
+  test("a stricter cloud cap never covers a looser one; a complete looser search covers stricter", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, padFraction: 0.3 });
+    const strict = catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 });
+    await flush();
+    calls[0].respond([makeItem("A", undefined, { cloud: 40 })]);
+    assert.equal((await strict).fetched, true);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), true);
+    assert.equal(catalog.isCovered(inner(TAHOE), { maxCloudCover: 50 }), true);
+    // Widening 50 -> 80 (or dropping the cap) must re-query: the 50% search could not see those items.
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 80 }), false);
+    assert.equal(catalog.isCovered(TAHOE), false);
+    const wide = catalog.ensureCoverage(TAHOE, { maxCloudCover: 80 });
+    await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(cloudOf(calls[1]), 80);
+    calls[1].respond([makeItem("A", undefined, { cloud: 40 }), makeItem("B", undefined, { cloud: 70 })]);
+    const r = await wide;
+    assert.deepEqual([r.fetched, r.added], [true, 1]);
+    // The complete 80% search is a superset of any stricter search over the same area.
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 30 }), true);
+    assert.equal((await catalog.ensureCoverage(inner(TAHOE), { maxCloudCover: 65 })).fetched, false);
+    assert.equal(calls.length, 2);
+    // ...but still not of an uncapped search.
+    assert.equal(catalog.isCovered(TAHOE), false);
+    // The stricter 50% region was merged into the looser one that answers for it.
+    assert.equal(catalog.regionCount, 1);
+  });
+
+  test("a truncated looser search only covers its exact parameters", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, limit: 2 });
+    const p = catalog.ensureCoverage(TAHOE, { maxCloudCover: 80 });
+    await flush();
+    calls[0].respond([makeItem("A"), makeItem("B")]); // returned == limit: maybe truncated
+    await p;
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 80 }), true);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 30 }), false);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 80, limit: 3 }), false);
+    // A stricter request re-queries rather than trusting the possibly truncated page.
+    const strict = catalog.ensureCoverage(TAHOE, { maxCloudCover: 30 });
+    await flush();
+    assert.equal(calls.length, 2);
+    calls[1].respond([makeItem("A")]);
+    assert.equal((await strict).fetched, true);
+  });
+
+  test("numberMatched marks a full page complete or a short page truncated", async () => {
+    for (const [features, numberMatched, complete] of [[2, 2, true], [1, 5, false]]) {
+      const fetchImpl = async () => ({
+        ok: true, status: 200, statusText: "OK",
+        json: async () => ({ features: Array.from({ length: features }, (_, i) => makeItem("I" + i)), numberMatched }),
+      });
+      const catalog = new LazyStacCatalog({ fetchImpl, limit: 2 });
+      await catalog.ensureCoverage(TAHOE, { maxCloudCover: 80 });
+      assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 30 }), complete, `${features}/${numberMatched}`);
+      assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 80 }), true);
+    }
+  });
+
+  test("datetime and limit are part of the key; in-flight sharing needs identical parameters", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, datetime: "2026-01-01/2026-12-31" });
+    const a = catalog.ensureCoverage(TAHOE);
+    const b = catalog.ensureCoverage(TAHOE, { datetime: "2025-01-01/2025-12-31" });
+    const c = catalog.ensureCoverage(TAHOE, { maxCloudCover: 20 }); // stricter: cannot join the uncapped search
+    await flush();
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].body.datetime, "2026-01-01/2026-12-31");
+    assert.equal(calls[1].body.datetime, "2025-01-01/2025-12-31");
+    for (const call of calls) call.respond([]);
+    await Promise.all([a, b, c]);
+    assert.equal(catalog.isCovered(TAHOE, { datetime: "2025-01-01/2025-12-31" }), true);
+    assert.equal(catalog.isCovered(TAHOE, { datetime: "2024-01-01/2024-12-31" }), false);
+    // The complete uncapped search (default datetime) covers any cloud cap and any limit.
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 5, limit: 1 }), true);
+  });
+
+  test("a base query cloud constraint is replaced, never silently assumed", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const base = { "eo:cloud_cover": { lt: 20 }, platform: { eq: "sentinel-2a" } };
+    const catalog = new LazyStacCatalog({ fetchImpl, query: base });
+    const a = catalog.ensureCoverage(TAHOE);
+    await flush();
+    assert.deepEqual(calls[0].body.query, base);
+    calls[0].respond([]);
+    await a;
+    assert.equal(catalog.isCovered(TAHOE), true);
+    // A pushed-down cap replaces the base cloud constraint, so it is a different search.
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 10 }), false);
+    const b = catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 });
+    await flush();
+    assert.deepEqual(calls[1].body.query, { platform: { eq: "sentinel-2a" }, "eo:cloud_cover": { lte: 50 } });
+    calls[1].respond([]);
+    await b;
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 10 }), true);
+  });
+
+  test("addItems coverage is keyed by its query; a stricter region never absorbs a looser one", () => {
+    const catalog = new LazyStacCatalog({ fetchImpl: async () => ok([]) });
+    catalog.addItems([makeItem("A")], TAHOE, { maxCloudCover: 80 });
+    catalog.addItems([makeItem("B")], [TAHOE[0] - 1e5, TAHOE[1] - 1e5, TAHOE[2] + 1e5, TAHOE[3] + 1e5], { maxCloudCover: 30 });
+    assert.equal(catalog.regionCount, 2);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 80 }), true);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), true);
+    assert.equal(catalog.isCovered(shift(TAHOE, 50000), { maxCloudCover: 50 }), false);
+    assert.equal(catalog.isCovered(shift(TAHOE, 50000), { maxCloudCover: 30 }), true);
+    // An uncapped, complete region over everything absorbs both.
+    catalog.addItems([], [TAHOE[0] - 2e5, TAHOE[1] - 2e5, TAHOE[2] + 2e5, TAHOE[3] + 2e5]);
+    assert.equal(catalog.regionCount, 1);
+    assert.equal(catalog.isCovered(TAHOE), true);
+  });
+
+  test("visibleItems and buildVisibleMosaic filter by the requested parameters", () => {
+    const catalog = new LazyStacCatalog({ fetchImpl: async () => ok([]) });
+    const items = [
+      makeItem("clear", undefined, { cloud: 10, datetime: "2026-03-01T00:00:00Z" }),
+      makeItem("cloudy", undefined, { cloud: 60, datetime: "2026-07-01T00:00:00Z" }),
+      makeItem("unknown", undefined, { cloud: 5, datetime: "2025-07-01T00:00:00Z" }),
+    ];
+    delete items[2].properties["eo:cloud_cover"];
+    const ranged = makeItem("ranged", undefined, { cloud: 1 });
+    ranged.properties.datetime = null;
+    Object.assign(ranged.properties, { start_datetime: "2026-05-30T00:00:00Z", end_datetime: "2026-06-02T00:00:00Z" });
+    catalog.addItems([...items, ranged], TAHOE);
+    const ids = (q) => catalog.visibleItems(TAHOE, q).map((i) => i.id).sort();
+    assert.deepEqual(ids(), ["clear", "cloudy", "ranged", "unknown"]);
+    assert.deepEqual(ids({ maxCloudCover: 50 }), ["clear", "ranged"]);
+    assert.deepEqual(ids({ datetime: "2026-01-01T00:00:00Z/2026-06-30T23:59:59Z" }), ["clear", "ranged"]);
+    assert.deepEqual(ids({ datetime: "2026-06-01T00:00:00Z/.." }), ["cloudy", "ranged"]);
+    assert.deepEqual(ids({ datetime: "../2025-12-31T00:00:00Z" }), ["unknown"]);
+    assert.deepEqual(ids({ datetime: "2026-03-01T00:00:00Z" }), ["clear"]);
+    assert.deepEqual(ids({ datetime: "not a date" }), ["clear", "cloudy", "ranged", "unknown"]);
+    const built = catalog.buildVisibleMosaic(TAHOE, { query: { maxCloudCover: 50 }, filter: { dedupeByGridCode: false } });
+    assert.deepEqual(built.scenes.map((s) => s.id).sort(), ["clear", "ranged"]);
+  });
+});
+
 describe("bounded LRU cache and honest coverage", () => {
   const regionOf = (dx) => shift(TAHOE, dx);
 

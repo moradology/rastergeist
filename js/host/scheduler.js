@@ -57,6 +57,16 @@ export class FrameSlice {
     return this.spentMs >= this.budgetMs;
   }
 
+  /**
+   * Mark a known turn boundary: the caller is the entry of a fresh macrotask
+   * (a message handler or an animation-frame callback), so earlier turns'
+   * work no longer counts. Without this, a turn ends only when the posted
+   * boundary message is delivered, which may come after other tasks.
+   */
+  newTurn() {
+    this.spentMs = 0;
+  }
+
   /** Add `ms` of synchronous work to the current turn. */
   charge(ms) {
     if (!(ms > 0)) return;

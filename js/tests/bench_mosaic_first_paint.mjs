@@ -4,7 +4,8 @@
 // 512x512 tiles at 10 m, a 1024x1024 EPSG:3857 camera and 32-bin analytics.
 // `audit4` / `audit2` follow the audit (single-tile scenes in UTM 10N/11N: four
 // heavily overlapping, two with a narrow cross-zone overlap); `heavy4` / `narrow2`
-// are stress variants with Sentinel-2-sized scenes and 25 / 14 visible tiles.
+// are stress variants with Sentinel-2-sized scenes and 25 / 14 visible tiles;
+// `scenes16` / `scenes32` overlap 16 / 32 two-by-two-tile scenes on one view.
 //
 //   cargo build --release --target wasm32-unknown-unknown -p rg-wasm
 //   node js/tests/bench_mosaic_first_paint.mjs [--wasm path] [--runs N] [--json]
@@ -14,9 +15,12 @@
 // zero, which isolates engine CPU work before pixel fetching/decoding/uploading.
 //
 // Reported per scenario (milliseconds, wall clock around single rg_poll calls):
-//   view   the rg_poll that returns NativeView (first paint can begin)
-//   plan   the next rg_poll, which builds exact analytics masks and the schedule
-//   total  submit -> NativeView, including metadata parse polls
+//   view     the rg_poll that returns NativeView (first paint can begin)
+//   planMax  the slowest single rg_poll from submit until planning completes:
+//            metadata, incremental scene fits, NativeView, incremental masks
+//            and the schedule. This is the gate: every poll < 10 ms.
+//   total    submit -> NativeView;  planMs: submit -> plan ready
+//   runMax   the slowest poll of the whole run, including 1M-pixel decode polls
 // Analytics accuracy: the run continues to Done and its 32-bin histogram and sketch
 // valid count must equal GOLDEN, which was captured from the pre-optimization
 // engine (06ffc56, brute-force per-pixel occlusion). Pass `--reference <wasm>` to
@@ -36,6 +40,8 @@ export const GOLDEN = {
   audit2: { valid: 504034, histogram: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 301, 10159, 24142, 38887, 54698, 56561, 51209, 46514, 42511, 38887, 35856, 33062, 30684, 26950, 13478, 135, 0, 0] },
   heavy4: { valid: 1047616, histogram: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 841, 20719, 50440, 81049, 113755, 117275, 106181, 96785, 88433, 80823, 74524, 68633, 63738, 56021, 28139, 260, 0, 0] },
   narrow2: { valid: 1047591, histogram: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 639, 21227, 50228, 80927, 113270, 117168, 106355, 97078, 88494, 80887, 74548, 68791, 63829, 55960, 27905, 285, 0, 0] },
+  scenes16: { valid: 1438716, histogram: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1014, 29060, 68915, 110745, 155973, 161597, 146131, 132679, 121179, 111068, 102617, 94592, 87473, 77058, 38270, 345, 0, 0] },
+  scenes32: { valid: 1438710, histogram: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1161, 28625, 68978, 111060, 156313, 160962, 146042, 132964, 121539, 111178, 102438, 94392, 87354, 76941, 38391, 372, 0, 0] },
 };
 
 export const SCENARIOS = {
@@ -87,6 +93,22 @@ export const SCENARIOS = {
     ],
   },
 };
+
+// High scene counts: `n` 1024x1024 (2x2-tile) scenes alternating UTM 10N/11N,
+// each covering the view center with a deterministic pseudo-random offset, so
+// every lower scene is partly occluded by many uppers.
+function overlapping(n) {
+  let seed = 0x9e3779b9 ^ n;
+  const rnd = () => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 2 ** 32);
+  const scenes = Array.from({ length: n }, (_, i) => ({
+    zone: i % 2 ? 11 : 10,
+    east: Math.round(-9_000 + 7_500 * rnd()),
+    north: Math.round(-9_000 + 7_500 * rnd()),
+  }));
+  return { center: [-120.0, 37.0], size: 1024, span: 12_000, scenes };
+}
+SCENARIOS.scenes16 = overlapping(16);
+SCENARIOS.scenes32 = overlapping(32);
 
 // Transverse Mercator (Snyder 8-9..8-10, WGS84). Placement only: scene edges are
 // specified relative to the camera center to a few metres, far below what matters.
@@ -234,7 +256,6 @@ export function runOnce(wasm, name, { complete = true } = {}) {
   const scratch = wasm.rg_alloc(4096);
   const bindings = cogs.flatMap((c) => [c.id, 0, c.id, 1]);
   const counts = cogs.map(() => 2);
-  const env = [];
   const put = (Type, values) => {
     const ptr = wasm.rg_alloc(Math.max(1, values.length * Type.BYTES_PER_ELEMENT));
     new Type(mem(), ptr, values.length).set(values);
@@ -247,24 +268,32 @@ export function runOnce(wasm, name, { complete = true } = {}) {
     put(Uint8Array, NDVI), NDVI.length, 0, 0,
   );
   if (!qid) throw Error("submit failed");
-  const result = { view: NaN, plan: NaN, total: NaN, polls: 0 };
-  let sawView = false, afterView = false, done = false;
+  // view: the poll returning NativeView. total: submit -> NativeView.
+  // planMax: slowest single poll from submit until planning completes (the
+  // first non-Yield action after NativeView). runMax: slowest poll overall.
+  const result = { view: NaN, total: NaN, planMs: NaN, planMax: 0, planPolls: 0, runMax: 0, polls: 0 };
+  let sawView = false, planning = true, done = false;
   const ingest = wasm.rg_alloc(1 << 20);
   for (let guard = 0; guard < 1_000_000 && !done; guard++) {
     const s = performance.now();
     const code = wasm.rg_poll(handle, 1_000_000n);
     const ms = performance.now() - s;
     result.polls++;
-    if (afterView) {
-      result.plan = ms;
-      afterView = false;
-      if (!complete) break;
+    result.runMax = Math.max(result.runMax, ms);
+    if (planning) {
+      result.planMax = Math.max(result.planMax, ms);
+      result.planPolls++;
+      if (sawView && code !== 4) {
+        planning = false;
+        result.planMs = performance.now() - t0;
+        if (!complete) break;
+      }
     }
     switch (code) {
       case 6:
         result.view = ms;
         result.total = performance.now() - t0;
-        sawView = afterView = true;
+        sawView = true;
         break;
       case 1: {
         wasm.rg_last_fetch_info(handle, scratch);
@@ -289,7 +318,7 @@ export function runOnce(wasm, name, { complete = true } = {}) {
         throw Error(`rg_poll failed (${code}): ${msg}`);
       }
     }
-    if (code === 0 && sawView && !afterView && !done) throw Error("engine idle before Done");
+    if (code === 0 && sawView && !planning && !done) throw Error("engine idle before Done");
   }
   if (complete) {
     if (!done) throw Error("query did not complete");
@@ -323,8 +352,11 @@ export async function bench({ wasmPath, runs = 7, reference } = {}) {
     const samples = Array.from({ length: runs }, () => runOnce(wasm, name, { complete: false }));
     report[name] = {
       view: stats(samples.map((s) => s.view)),
-      plan: stats(samples.map((s) => s.plan)),
       total: stats(samples.map((s) => s.total)),
+      planMax: stats(samples.map((s) => s.planMax)),
+      planMs: stats(samples.map((s) => s.planMs)),
+      planPolls: samples[0].planPolls,
+      runMax: full.runMax,
       histogram: full.histogram,
       valid: full.valid,
       accurate: golden ? full.valid === golden.valid && full.histogram.every((c, i) => c === golden.histogram[i]) : null,
@@ -345,9 +377,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   } else {
     const f = (s) => `${s.min.toFixed(2)} / ${s.median.toFixed(2)} / ${s.max.toFixed(2)}`;
     console.log(`wasm: ${wasmPath}`);
-    console.log("scenario  NativeView poll ms (min/med/max)   next poll (masks+schedule) ms   submit->NativeView ms   valid px   analytics");
+    console.log("All times ms as min / median / max over runs. planMax = slowest single rg_poll until planning completes.");
+    console.log("scenario   NativeView poll        planMax (every poll)   submit->NativeView     submit->plan ready     polls  runMax  valid px   analytics");
     for (const [name, r] of Object.entries(report)) {
-      console.log(`${name.padEnd(9)} ${f(r.view).padEnd(34)} ${f(r.plan).padEnd(31)} ${f(r.total).padEnd(23)} ${String(r.valid).padEnd(10)} ${r.accurate === null ? "no golden" : r.accurate ? "exact" : "MISMATCH"}`);
+      console.log(`${name.padEnd(10)} ${f(r.view).padEnd(22)} ${f(r.planMax).padEnd(22)} ${f(r.total).padEnd(22)} ${f(r.planMs).padEnd(22)} ${String(r.planPolls).padEnd(6)} ${r.runMax.toFixed(1).padEnd(7)} ${String(r.valid).padEnd(10)} ${r.accurate === null ? "no golden" : r.accurate ? "exact" : "MISMATCH"}`);
     }
     if (process.argv.includes("--print-golden")) {
       console.log(JSON.stringify(Object.fromEntries(Object.entries(report).map(([k, r]) => [k, { histogram: r.histogram, valid: r.valid }]))));

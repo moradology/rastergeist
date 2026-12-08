@@ -199,9 +199,15 @@ export declare function isTimeoutError(err: unknown): boolean;
 export interface SearchStacOptions {
     /** Forwarded to `fetch`; aborting it rejects with the signal's reason. */
     signal?: AbortSignal;
+    /**
+     * Abort the request (headers and body) after this many ms and reject with a `TimeoutError`
+     * (see `isTimeoutError`). `0`, `Infinity` or absent: no timeout.
+     */
+    timeoutMs?: number;
 }
 /**
- * Query any STAC API `/search` endpoint via HTTP POST.
+ * Query any STAC API `/search` endpoint via HTTP POST. With `timeoutMs` (or an aborted
+ * `signal`), the returned promise rejects promptly even if `fetchImpl` ignores its signal.
  */
 export declare function searchStac(endpoint: string, req: StacSearchRequest, fetchImpl?: typeof fetch, opts?: SearchStacOptions): Promise<StacFeatureCollection>;
 /**
@@ -246,15 +252,21 @@ export interface LazyStacCatalogOptions {
      */
     timeoutMs?: number;
 }
-export interface EnsureCoverageOptions {
-    /** Force a fresh STAC API request even if the viewport is already covered. */
-    force?: boolean;
+/**
+ * The search parameters (besides the bbox) that key coverage and in-flight sharing. Pass the
+ * same values to `isCovered`, `ensureCoverage` and `visibleItems`.
+ */
+export interface CoverageQuery {
     /** Optional cloud cover upper bound pushed down to the STAC API query. */
     maxCloudCover?: number;
-    /** Optional STAC datetime filter string. */
+    /** Optional STAC datetime filter string (default: the catalog's `datetime`). */
     datetime?: string;
     /** Override per-request feature limit. */
     limit?: number;
+}
+export interface EnsureCoverageOptions extends CoverageQuery {
+    /** Force a fresh STAC API request even if the viewport is already covered. */
+    force?: boolean;
     /**
      * Abandons this call: it rejects at once with the signal's reason (an `AbortError` unless the
      * signal carries another error). The underlying search is aborted only once every caller
@@ -263,6 +275,10 @@ export interface EnsureCoverageOptions {
     signal?: AbortSignal;
     /** Timeout for a search this call starts (default: the catalog's `timeoutMs`). */
     timeoutMs?: number;
+}
+export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
+    /** Restrict the cached items to those matching these search parameters (see `visibleItems`). */
+    query?: CoverageQuery;
 }
 export interface EnsureCoverageResult {
     fetched: boolean;
@@ -282,10 +298,14 @@ export interface EnsureCoverageResult {
  * Invariants:
  * - Bounded memory: at most `maxItems` items (true LRU, touched on insert and visibility) and
  *   `maxRegions` covered regions.
- * - Coverage never lies: a region counts as covered only while every item its search returned
- *   is still cached; evicting one drops the region.
+ * - Coverage never lies: coverage is keyed by the search parameters (`CoverageQuery`: cloud
+ *   cap, datetime, limit, plus the catalog's collections and query). A region covers a request
+ *   only if it was searched with exactly the same parameters, or if its search was complete (not
+ *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
+ *   loose, so its results are a superset. A stricter search never covers a looser one. A region
+ *   also counts only while every item its search returned is still cached; evicting one drops it.
  * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
- *   in-flight search's padded bounds (same cloud/datetime/limit parameters) share it.
+ *   in-flight search's padded bounds (exactly the same search parameters) share it.
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
  *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
@@ -326,11 +346,31 @@ export declare class LazyStacCatalog {
     clear(): void;
     /** Aborts every in-flight search; all of their waiters reject with an `AbortError`. */
     abort(): void;
-    isCovered(viewportBounds3857: readonly [number, number, number, number]): boolean;
-    addItems(items: readonly StacItem[], coveredBounds3857?: readonly [number, number, number, number]): number;
+    /**
+     * True when a remembered region contains the viewport and was searched with parameters that
+     * cover `query` (see the class invariants). Pass the same `query` as to `ensureCoverage`.
+     */
+    isCovered(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): boolean;
+    private coveredBy;
+    /**
+     * Insert `items` into the cache. With `coveredBounds3857`, the caller asserts they are every
+     * item matching `query` (default: the catalog's base search) inside those bounds, so the
+     * region then counts as covered for `query` and any stricter cloud cap.
+     */
+    addItems(items: readonly StacItem[], coveredBounds3857?: readonly [number, number, number, number], query?: CoverageQuery): number;
+    private newRegion;
+    private cacheItems;
     ensureCoverage(viewportBounds3857: readonly [number, number, number, number], opts?: EnsureCoverageOptions): Promise<EnsureCoverageResult>;
-    visibleItems(viewportBounds3857: readonly [number, number, number, number]): StacItem[];
-    buildVisibleMosaic(viewportBounds3857: readonly [number, number, number, number], opts?: BuildMosaicOptions): BuiltMosaic;
+    /**
+     * Cached items whose bbox intersects the viewport and that match `query` as the STAC API would
+     * filter them: `maxCloudCover` drops items above the cap or without `eo:cloud_cover`, and
+     * `datetime` (an instant or `start/end` interval, open ends `..`) drops items whose acquisition
+     * time lies outside it. Absent fields do not filter. Returned items are LRU-touched.
+     */
+    visibleItems(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): StacItem[];
+    buildVisibleMosaic(viewportBounds3857: readonly [number, number, number, number], opts?: BuildVisibleMosaicOptions): BuiltMosaic;
+    /** Resolve `query` against the catalog's collections, limit, datetime and base query. */
+    private searchParams;
     private result;
     private startSearch;
     private wait;

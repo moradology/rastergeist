@@ -4,40 +4,66 @@ Rastergeist mosaics stay interactive from 2 to 64+ overlapping scenes because
 responsiveness is enforced at every layer, not patched in a demo. The engine
 bounds its planning work, the worker host bounds every synchronous stretch, the
 client bounds how often work is submitted, and the catalog bounds network and
-memory. A new demo or integration that uses `RastergeistClient` (and, for STAC,
-`LazyStacCatalog` + `StacViewportController`) gets all four by default.
+memory.
+
+What an integration inherits, and what it opts into:
+
+- **Automatic** for any use of `RastergeistClient`: the engine's bounded
+  polls, the worker's frame slices, upload backpressure, network deadlines and
+  quality governor. These run inside the worker, so no integration code is
+  needed.
+- **Opt-in by API choice:** submission dedup and coalescing apply to
+  `requestRender` and `scheduleRender`. `render()` keeps its old
+  always-post behaviour for compatibility.
+- **Opt-in by component:** STAC coverage, request sharing and race-free UI
+  state come from `LazyStacCatalog` and `StacViewportController`, exported as
+  `rastergeist/stac` and `rastergeist/stac/viewport-controller`.
 
 | Layer | Module | Guarantee |
 | --- | --- | --- |
-| Planning | `rg-plan` `camera/occlusion.rs`, `rg-exec` two-phase planning | First paint never waits on analytics masks; mask work scales with footprint edge length, not overlap area |
+| Planning | `rg-plan` `MosaicFit`, `MosaicMasks`, `camera/occlusion.rs`; `rg-exec` staged planning | Every poll is bounded, even at 32+ scenes; first paint never waits on analytics masks; mask work scales with footprint edge length, not overlap area |
 | Worker | `js/host/scheduler.js`, `js/host/worker.js` | No engine + GL stretch exceeds one frame slice; backpressure always has a release path; network waits are bounded |
 | Client | `js/rastergeist.js` | Identical requests are not resubmitted; bursts coalesce to one trailing submission |
 | Catalog / demo | `js/stac/mosaic.ts`, `js/stac/viewport-controller.js` | One search per region; abortable, time-limited, memory-bounded; UI state is race-free |
 
-## 1. Engine: fast first paint and bounded overlap clipping
+## 1. Engine: bounded polls, fast first paint and bounded overlap clipping
 
-### Invariant
+### Invariants
 
-The `rg_poll` that returns `NativeView` does geometry work only. Viewport
-analytics (histogram and sketch) still converge to the exact per-pixel-center
-result.
+- **No poll grows with scene count.** Planning a mosaic is a sequence of
+  bounded steps, and each `rg_poll` performs as many as its budget allows.
+- **First paint is geometry only.** `NativeView` is published as soon as the
+  layout is fitted, before any analytics mask is built.
+- **Analytics stay exact.** Masks are built from the identical published
+  layout and equal the per-pixel-center reference bit for bit.
 
-### Two-phase planning (`rg-exec`, `StagedView`)
+### Incremental, budgeted planning (`rg-plan` `MosaicFit` / `MosaicMasks`, `rg-exec` `StagedView`)
 
-An analytics query (`Target::Mosaic` or `Target::Camera` with a histogram) is
-planned in two polls:
+| Stage | One step | Cost charged to the poll budget |
+| --- | --- | --- |
+| `MosaicFit` (geometry) | one scene view build, or one GPU-budget/scale repair, or one lower-layer re-evaluation after an opaque footprint changed | native pixels of the planned tiles |
+| `NativeView` | pack and publish the manifest; the poll returns it | — |
+| `MosaicMasks` (analytics) | camera clip + occlusion for 2 tiles | native pixels of those tiles |
+| schedule | admission plan and arena simulation | — |
 
-1. **Geometry.** Build the layout (`MosaicLayout::build` or
-   `plan_native_view_with_residency`), record native stats and publish the
-   manifest as `NativeView`. The layout is stashed in `ActiveQuery::staged`.
-2. **Analytics and schedule.** On the next poll, build the clip masks from that
-   same stashed layout, select histogram layers and schedule the execution plan.
-   Execution then continues in that poll as usual.
+A poll's `WorkBudget` is measured in output pixels for decoding, and planning
+steps are charged in the same unit. `WorkBudget::UNLIMITED` therefore plans a
+query in one poll exactly as before, while the worker's 1M-pixel budget runs
+about one scene fit per poll. When the budget runs out mid-plan, the poll
+returns `Yield`. Driving `MosaicFit` to completion is how `MosaicLayout::build`
+itself is implemented, and `MosaicLayout::clip_masks` drives `MosaicMasks`, so
+the incremental and one-shot paths cannot diverge. A Rust test checks that
+budgets of 1, 700 and unlimited produce the same manifest and analytics.
 
-The host can upload meshes and draw underlays immediately. The masks come from
-the identical published geometry, so splitting the work changes latency but
-never results. In-flight retained ranges are reconciled only once the plan
-exists. `poll` always returns a pending manifest before starting phase 2.
+`poll(WorkBudget(0))` is a **dispatch-only** poll for a host whose frame
+slice is spent. It returns an already built manifest, queued `Fetch`/`Cancel`
+actions or the next already planned range, and otherwise `Yield`. It never
+parses metadata, runs a planning step, admits units or decodes (tested by
+`zero_budget_poll_dispatches_without_planning_and_staged_planning_is_incremental`).
+
+Occluder and lower-tile footprints are padded by the mesh's measured
+refinement error times the camera resolution (plus f32 rounding), so a
+projected edge that bows outward between mesh vertices is never pruned.
 
 ### Bounded occlusion (`crates/rg-plan/src/camera/occlusion.rs`)
 
@@ -84,28 +110,30 @@ An inside-test perturbed by 0.6 px makes them fail.
 
 ### Numbers
 
-Run `js/tests/bench_mosaic_first_paint.mjs` with Node 24 and the release WASM.
-The setup is two-band NDVI, 512×512 tiles at 10 m, a 1024×1024 camera and
-32-bin analytics. Each cell gives the median, with min–max in brackets.
+Run `node js/tests/bench_mosaic_first_paint.mjs` with Node 24 and the release
+WASM. The setup is two-band NDVI, 512×512 tiles at 10 m, a 1024×1024 camera
+and 32-bin analytics. "Slowest poll" is the slowest single `rg_poll` from
+submit until planning completes (metadata, scene fits, `NativeView`, masks,
+schedule). Medians over 7 runs on a macOS development machine (load average
+about 4). The slowest single poll of a whole run, including 1M-pixel decode
+polls, was at most 7.4 ms.
 
-| Scenario | Before: NativeView poll | After: NativeView poll | After: next poll (masks + schedule) | Analytics |
-| --- | --- | --- | --- | --- |
-| `audit4`: 4 overlapping single-tile scenes, UTM 10N/11N | 675 ms (641–1413) | 1.74 ms (1.58–2.76) | 2.94 ms | identical |
-| `audit2`: 2 scenes, narrow cross-zone overlap | 199 ms (183–228) | 0.80 ms (0.69–1.02) | 0.69 ms | identical |
-| `heavy4`: 4 Sentinel-2-sized scenes, 25 visible tiles | 2340 ms (2232–2980) | 8.23 ms (6.91–11.34) | 6.06 ms | identical |
-| `narrow2`: 2 Sentinel-2-sized scenes, 14 visible tiles | 357 ms (339–378) | 4.80 ms (4.67–6.03) | 2.68 ms | identical |
-
-These numbers are from a macOS development machine under background load
-(load average about 15): 15 runs after the change, 7 before. An earlier run at
-lower load gave similar medians (`audit4` 2.2 ms, `audit2` 0.84 ms). For the
-same scenarios, the audit measured 336 ms and 117 ms before the change on its
-own machine.
+| Scenario | Before: the one planning poll | After: slowest poll | After: polls | After: submit → NativeView | Analytics |
+| --- | --- | --- | --- | --- | --- |
+| `audit4`: 4 overlapping single-tile scenes, UTM 10N/11N | 675 ms | 1.81 ms | 7 | 3.14 ms (NativeView poll 0.02 ms) | identical |
+| `audit2`: 2 scenes, narrow cross-zone overlap | 199 ms | 0.54 ms | 4 | 1.53 ms (NativeView poll 0.54 ms) | identical |
+| `heavy4`: 4 Sentinel-2-sized scenes, 25 visible tiles | 2340 ms | 1.82 ms | 15 | 7.29 ms | identical |
+| `narrow2`: 2 Sentinel-2-sized scenes, 14 visible tiles | 357 ms | 1.62 ms | 9 | 4.14 ms | identical |
+| `scenes16`: 16 overlapping 2×2-tile scenes | 10 370 ms | 1.23 ms | 49 | 20.1 ms | identical |
+| `scenes32`: 32 overlapping 2×2-tile scenes | 14 062 ms | 1.35 ms | 97 | 40.3 ms | identical |
 
 "Identical" means the full run's 32-bin histogram and sketch valid count equal
-the values the pre-change engine produced (`GOLDEN` in the bench; recompute
-them live with `--reference <old.wasm>`). In the stress scenarios, most of the
-remaining NativeView time is mesh layout. That work was already there with
-analytics off.
+what the pre-change engine (06ffc56, brute-force per-pixel occlusion)
+produced (`GOLDEN` in the bench; recompute them live with
+`--reference <old.wasm>`). The audit measured 336 ms and 117 ms before the
+change for its own `audit4`/`audit2` setups. `js/tests/mosaic_first_paint.test.mjs`
+gates every planning poll at < 10 ms and the `NativeView` poll at the audit's
+10 ms / 5 ms, for all six scenarios.
 
 ## 2. Worker: frame-slice scheduler and deadlock-free backpressure
 
@@ -123,13 +151,23 @@ The default budget is 6 ms. All of this work is charged to it:
 A turn ends at the next real macrotask (`MessageChannel`, which is not clamped
 like nested `setTimeout`).
 
-Once the slice is spent:
+A message handler and an animation-frame callback are always fresh tasks, so
+they also start a fresh slice (`newTurn()`).
 
-- `pumpOnce` keeps polling with a **zero CPU budget**. The engine still hands
-  out queued `Fetch`/`Cancel` actions, so requests are never delayed, but it
-  defers decoding. Pumping resumes on the next macrotask.
+While the slice has room, an engine `Yield` (another planning step or more
+decoding ready) is polled again immediately. Once the slice is spent:
+
+- `pumpOnce` polls with a **zero CPU budget** (dispatch-only, see above), so
+  requests are never delayed, and resumes on the next macrotask.
 - Readers park in `waitForSlice` before ingesting more bytes. This applies to
   foreground and retained background bytes alike.
+- **Manifest installation is incremental too.**
+  `NativeRenderer.manifestSteps()` is a generator that yields after the
+  budget/eviction prelude and after each tile's geometry and texture. The
+  worker advances it within the slice and continues on the next turn. Until it
+  completes, no strip is uploaded and frames skip drawing; the drawing buffer
+  is preserved, so the last frame stays on screen. Dispatch-only polls keep the
+  network busy meanwhile. `manifest()` is the synchronous wrapper.
 
 Between turns the thread runs `camera` messages and `requestAnimationFrame`. A
 turn can overrun the budget by at most one unit of work.
@@ -140,7 +178,8 @@ When a frame's upload budget is spent, the gate closes and readers park.
 
 - **Frame.** The rAF callback opens the gate in a `finally` block, so a throwing
   `native.draw()` or an early return still releases it. `framePending` is cleared
-  before anything can return.
+  before drawing. A callback from a retired generation returns first and
+  touches neither the new generation's `framePending` nor its gate.
 - **Watchdog** (default 100 ms). A throttled or occluded worker rAF can slow
   ingestion but never park it.
 - **Retirement.** A superseded run opens its gate.
@@ -180,64 +219,114 @@ Telemetry is reported in `proof` as `sliceYields`, `maxTurnMs`, `resizes` and
 `wasmCpuMs`. With `testHooks`, the worker also posts `sliceYield` and
 `paceWatchdog` events.
 
-## 3. Client: deduplication and coalescing (`RastergeistClient`)
+## 3. Client: deduplication, coalescing and clearing (`RastergeistClient`)
 
 | Call | Behaviour |
 | --- | --- |
 | `render(opts)` | Always posts; it is the backwards-compatible path. It also records the dedup key. |
-| `requestRender(opts)` | Posts only if the canonical request changed. Returns `{ status: "submitted" \| "deduped" \| "queued" \| … }`. `force: true` bypasses dedup. |
+| `requestRender(opts)` | Posts only if the canonical request changed. Returns `{ status: "submitted" \| "deduped" \| "queued" \| … , renderId }`. `force: true` bypasses dedup. |
 | `scheduleRender(optsOrFactory, { delayMs, frame, force })` | Trailing-edge, latest-wins. A burst shares one promise that never rejects. `frame: true` fires on the next animation frame. |
+| `cancel({ clear: true })` | Aborts the query and blanks the display and labels, keeping resident tiles warm, so showing the same area again needs no refetch. Plain `cancel()` is unchanged. |
 | `invalidateRender()` | Forgets the key after external changes. |
 
 The dedup key is the exact worker message without `viewportId`,
 `forceReplay` and `coldReload`, serialized with sorted keys. Typed arrays are
-compared by content. Style is keyed separately, so a native `setStyle()`
-updates the key in place.
+compared by content. Style and the mesh overlay are applied live by the
+worker, so `setStyle()` and `setMeshOverlay()` update the key in place instead
+of dropping it. `cancel()`, `probe()`, worker errors and fallbacks drop it.
 
 Camera moves (`setCamera`) are separate messages and never submit. A repeated
 identical request therefore never restarts the worker query or resets
-partially streamed tiles.
+partially streamed tiles. `progress`, `nativeView` and `done` messages carry
+the `viewportId` (`RenderResult.renderId`) of their render, so a UI can ignore
+superseded ones.
 
 ## 4. STAC: production catalog and race-free controller
 
-### `LazyStacCatalog` (`js/stac/mosaic.ts`, compiled to `mosaic.js`/`mosaic.d.ts`)
+### `LazyStacCatalog` (`rastergeist/stac`: `js/stac/mosaic.ts`, compiled to `mosaic.js`/`mosaic.d.ts`)
 
+- **Coverage is keyed by the search parameters** (collections, datetime, base
+  query, cloud cap, limit). A covered region satisfies a request if it was
+  searched with exactly the same parameters, or if its search was complete
+  (`numberMatched <= returned`, or fewer than `limit` returned) with the same
+  collections, datetime and base query and a cloud cap at least as loose. A
+  stricter search never covers a looser one: widening `maxCloudCover` from 50
+  to 80 queries again, while narrowing 80 to 50 is served from the cache.
+  `isCovered(bounds, query)` and `visibleItems(bounds, query)` take the same
+  query, and `visibleItems` filters cached items as the API would.
 - **One POST per region.** Concurrent `ensureCoverage` calls inside an
-  in-flight padded region share its promise.
+  in-flight padded region with identical parameters share its promise.
 - **Abort and timeout.** Callers can pass a `signal`, and `timeoutMs` defaults
-  to 15000. A shared request is aborted only when every waiter has abandoned
-  it. Errors are distinguishable with `isAbortError()` and `isTimeoutError()`.
+  to 15000; the standalone `searchStac(..., { signal, timeoutMs })` has both
+  too. A shared request is aborted only when every waiter has abandoned it.
+  Errors are distinguishable with `isAbortError()` and `isTimeoutError()`.
 - **Bounded memory.** The item cache is a true LRU with `maxItems` (default
   2000). Evicting an item invalidates every covered region whose search
   returned it, so coverage is never claimed falsely. `maxRegions` (default 256)
-  bounds the region list, and contained regions merge.
+  bounds the region list, and contained regions merge only when the outer one
+  covers the inner one's parameters.
 - **Precomputed metadata.** The EPSG:3857 bbox and the numeric timestamp are
   computed once on insert. `visibleItems()` and sorting do no `Math.log`,
   `Math.tan` or `Date.parse`.
 
-### `StacViewportController` (`js/stac/viewport-controller.js`)
+### `StacViewportController` (`rastergeist/stac/viewport-controller`, typed in `viewport-controller.d.ts`)
 
 - **Preview first.** It renders the cached scenes before awaiting `/search`,
-  then re-renders. Client dedup makes the second render free when nothing
-  changed.
+  then renders again with `searched: true`. Client dedup makes the second
+  render free when nothing changed, and the UI still updates its status.
 - **Latest wins.** Only the newest refresh renders. It reads the viewport and
   filters *after* its `await`, so slider moves made during a search are kept.
+  `onDiscovery` reports `searching` / `settled`, so a UI can mark its scene
+  list stale during a search.
 - **Query button.** An in-flight counter keeps it disabled while any search is
   pending, so no settle order can leave it stuck.
 - **Helpers.** `createStyleKeeper` keeps the last valid `vmin`/`vmax` while an
-  input is transiently empty. `createFrameBatcher` coalesces pointer and wheel
-  bursts to one update per animation frame.
+  input is transiently empty or invalid; the demo then posts no style and
+  marks the input `aria-invalid`. `createFrameBatcher` coalesces pointer and
+  wheel bursts to one update per animation frame. `declutterLabels` caps and
+  de-overlaps tile labels at high tile counts.
 
 ## Adopting it in a new demo
 
+```js
+import { RastergeistClient } from "rastergeist";
+import { LazyStacCatalog } from "rastergeist/stac";
+import { StacViewportController, createFrameBatcher } from "rastergeist/stac/viewport-controller";
+
+const client = new RastergeistClient();
+await client.init(canvas);
+const catalog = new LazyStacCatalog({ timeoutMs: 15_000, maxItems: 2000 });
+const formula = "(nir - red) / (nir + red)";
+const controller = new StacViewportController({
+  catalog,
+  getBounds: () => camera.bounds3857(),
+  getFilter: () => ({ maxCloudCover: Number(cloud.value), maxScenes: 32 }),
+  render: ({ mosaic, scenes, formulaEnv }) => {
+    if (!scenes.length) return client.cancel({ clear: true }); // nothing matches
+    client.requestRender({ mosaic, formula, env: formulaEnv, bounds: camera.bounds3857(),
+      width: view.width, height: view.height, vmin: -1, vmax: 1 });
+  },
+  queryButton,
+  setStatus: (text) => { status.textContent = text; },
+});
+// Camera moves never submit; batch them per frame and refresh coverage after.
+const moveCamera = createFrameBatcher(() => client.setCamera(camera.bounds3857(), view.width, view.height));
+canvas.addEventListener("pointermove", (e) => { pan(e); moveCamera.request(); });
+cloud.addEventListener("input", () => void controller.refresh()); // coalesced by dedup
+for (const kind of ["context", "error", "renderError"]) client.on(kind, showAlert);
+```
+
+Checklist:
+
 1. Drive the worker through `RastergeistClient`, never `new Worker`.
-2. Submit from UI controls with `scheduleRender(..., { frame: true })` or
-   `requestRender`. Keep `render()` for explicit refreshes.
-3. Move the camera with `setCamera` on every pointer or wheel event, batched with
-   `createFrameBatcher`. Cache view size with a `ResizeObserver`.
-4. Surface the `context`, `error` and `renderError` events in the UI.
-5. For STAC, use `LazyStacCatalog` with `StacViewportController`. Pass presets
-   through `setCamera` immediately, then `refresh()`.
+2. Submit from UI controls with `requestRender` or `scheduleRender(..., { frame: true })`.
+   Keep `render()` for explicit refreshes.
+3. Move the camera with `setCamera` on pointer and wheel events, batched with
+   `createFrameBatcher`. Cache the view size with a `ResizeObserver`.
+4. Surface the `context`, `error` and `renderError` events. Clear an empty
+   result with `cancel({ clear: true })`.
+5. For STAC, use `LazyStacCatalog` with `StacViewportController`. Move the
+   camera for presets with `setCamera` immediately, then `refresh()`.
 
 ## Verifying
 
@@ -246,4 +335,5 @@ cargo test --workspace --locked
 cargo build --release --target wasm32-unknown-unknown -p rg-wasm
 ./scripts/build-pages.sh && node --test js/tests/*.test.mjs
 node js/tests/bench_mosaic_first_paint.mjs            # add --reference old.wasm to compare
+RG_TYPESCRIPT=<path to a typescript package> node --test js/tests/stac_catalog.test.mjs   # exact tsc parity
 ```

@@ -13,22 +13,29 @@ const candidates = ["../../dist/wasm/rg_wasm.wasm", "../../target/wasm32-unknown
   .map((p) => fileURLToPath(new URL(p, import.meta.url)));
 const wasmPath = candidates.find(existsSync);
 const median = (v) => v.toSorted((a, b) => a - b)[v.length >> 1];
-// Audit gates from the brief; stress scenarios (4-5 ms layout alone) get a loose ceiling.
-const BUDGET_MS = { audit4: 10, audit2: 5, heavy4: 30, narrow2: 20 };
+// Every single rg_poll during planning (metadata, scene fits, NativeView,
+// masks, schedule) must stay under the brief's 10 ms frame gate, up to 32
+// overlapping scenes; the NativeView poll itself must meet the audit gates.
+const POLL_BUDGET_MS = 10;
+const VIEW_POLL_MS = { audit4: 10, audit2: 5 };
 
-test("mosaic NativeView is published within budget and analytics stay exact", { skip: !wasmPath && "release WASM not built" }, async (t) => {
+test("every mosaic planning poll fits a frame, up to 32 scenes, and analytics stay exact", { skip: !wasmPath && "release WASM not built" }, async (t) => {
   const wasm = await loadEngine(wasmPath);
   for (const name of Object.keys(SCENARIOS)) {
     await t.test(name, () => {
       const full = runOnce(wasm, name);
       assert.equal(full.valid, GOLDEN[name].valid, "sketch valid count");
       assert.deepEqual(full.histogram, GOLDEN[name].histogram, "32-bin histogram");
-      // The manifest poll is geometry only; the following poll builds the masks.
-      assert.ok(Number.isFinite(full.plan));
-      const views = Array.from({ length: 7 }, () => runOnce(wasm, name, { complete: false }).view);
-      const ms = median(views);
-      t.diagnostic(`${name}: NativeView poll median ${ms.toFixed(2)} ms (min ${Math.min(...views).toFixed(2)})`);
-      assert.ok(ms < BUDGET_MS[name], `${name} NativeView poll ${ms.toFixed(2)} ms >= ${BUDGET_MS[name]} ms`);
+      const runs = Array.from({ length: 5 }, () => runOnce(wasm, name, { complete: false }));
+      const worst = median(runs.map((r) => r.planMax));
+      const paint = median(runs.map((r) => r.total));
+      const view = median(runs.map((r) => r.view));
+      t.diagnostic(`${name}: slowest planning poll ${worst.toFixed(2)} ms over ${runs[0].planPolls} polls; ` +
+        `submit->NativeView ${paint.toFixed(2)} ms`);
+      assert.ok(worst < POLL_BUDGET_MS, `${name}: a planning poll took ${worst.toFixed(2)} ms`);
+      if (VIEW_POLL_MS[name]) {
+        assert.ok(view < VIEW_POLL_MS[name], `${name}: NativeView poll ${view.toFixed(2)} ms`);
+      }
     });
   }
 });

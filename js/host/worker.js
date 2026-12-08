@@ -155,6 +155,10 @@ const slice = new FrameSlice({ budgetMs: DEFAULT_SLICE_MS });
 // Network deadlines; a query may override them with `fetchTimeouts`.
 let fetchTimeouts = { headerMs: DEFAULT_HEADER_TIMEOUT_MS, idleMs: DEFAULT_IDLE_TIMEOUT_MS };
 let resizes = 0;
+// Incremental NativeRenderer manifest installation of the current run, if unfinished.
+let manifestJob = null;
+// Set by `cancel({ clear: true })`: frames draw only the background until the next render.
+let frameCleared = false;
 
 function fitScale(w, h, pixels) {
   const max = Number(capabilities.maxTextureSize) || Infinity;
@@ -265,11 +269,17 @@ function requestDraw() {
   framePending = true;
   const epoch = generation, requested = performance.now();
   frameId = requestAnimationFrame(() => {
-    // Clear first: an early return or a throwing draw must not leave the
-    // frame clock parked, or every later requestDraw() becomes a no-op.
+    // A stale-generation callback belongs to a retired frame clock:
+    // resetFrames() already cleared `framePending`, and the new generation may
+    // have requested its own frame since. Touch neither that flag nor the
+    // new run's PaceGate.
+    if (epoch !== generation) return;
+    slice.newTurn();
+    // Clear before drawing: an early return or a throwing draw must not leave
+    // the frame clock parked, or every later requestDraw() becomes a no-op.
     framePending = false;
     try {
-      if (epoch !== generation || contextState !== "active" || hidden) return;
+      if (contextState !== "active" || hidden) return;
       drawFrame(epoch, requested);
     } catch (error) {
       // Report and keep the frame loop and ingestion alive; the next frame retries.
@@ -285,10 +295,26 @@ function requestDraw() {
 function drawFrame(epoch, requested) {
   const uploadWork = uploadMs;
   uploadMs = frameUploads = 0;
+  if (frameCleared) {
+    if (gl) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(0.043, 0.059, 0.090, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    } else if (ctx2d) {
+      ctx2d.fillStyle = "#0b0f17";
+      ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    return;
+  }
   if (!nativeMode || !native || !curBounds) {
     if (gl && (frontBounds || backBounds)) presentFrame(false);
     return;
   }
+  // Mid-install the previous draw list may reference evicted tiles. The
+  // drawing buffer is preserved, so the last frame stays on screen; the
+  // installer requests a frame when it completes.
+  if (native.installing) return;
   pollGpuTime();
   sizeNative();
   if (qualityChanged) {
@@ -640,7 +666,21 @@ function ensureWasm() {
   return wasmPromise;
 }
 
+// Finish an interrupted manifest installation so the renderer's tile set and
+// draw list stay consistent for the next query (rare: a retire mid-install).
+function finishManifestJob() {
+  const job = manifestJob;
+  manifestJob = null;
+  if (!job) return;
+  try {
+    for (const _ of job);
+  } catch {
+    native?.clear();
+  }
+}
+
 function retireRun() {
+  finishManifestJob();
   if (native?.streaming && native.visible.length) {
     const capacity = native.visible.length;
     const ptr = wasm.rg_alloc(4 * capacity);
@@ -934,6 +974,8 @@ function reportReady(type) {
 }
 
 self.onmessage = async (ev) => {
+  // Every message handler starts a fresh event-loop turn.
+  slice.newTurn();
   const msg = ev.data;
   if (msg.type === "init") {
     canvas = msg.canvas;
@@ -993,7 +1035,15 @@ self.onmessage = async (ev) => {
   if (msg.type === "cancel") {
     lastQuery = null;
     abortActive();
-    self.postMessage({ type: "cancelled" });
+    if (msg.clear) {
+      // Blank the display and labels but keep resident tiles: the next
+      // render of the same area is still warm (no refetch, no reupload).
+      frameCleared = true;
+      labelsDue = 0;
+      self.postMessage({ type: "manifestLabels", labels: [] });
+      requestDraw();
+    }
+    self.postMessage({ type: "cancelled", cleared: Boolean(msg.clear) });
     return;
   }
   if (msg.type === "camera") {
@@ -1072,7 +1122,8 @@ self.onmessage = async (ev) => {
     return;
   }
   if (testHooks && msg.type === "readPixels" && nativeMode && native && !hidden && contextState === "active") {
-    native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
+    if (frameCleared) drawFrame(generation, performance.now());
+    else native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     self.postMessage({
@@ -1162,6 +1213,7 @@ function runQuery(msg) {
   }
   const runId = activeRunId, epoch = generation;
   lastNetError = "";
+  frameCleared = false;
   // Per-query scheduler knobs (all optional): frame-slice budget, pace-gate
   // watchdog and network deadlines. Defaults live in scheduler.js.
   slice.budgetMs = msg.sliceMs > 0 ? msg.sliceMs : DEFAULT_SLICE_MS;
@@ -1530,9 +1582,46 @@ function runQuery(msg) {
     }
   };
 
+  // Advance the incremental manifest installation within the slice. Manifest
+  // geometry is GL buffer work: charged to the slice and to this frame's
+  // upload budget, like strips. Returns true once installed.
+  function installManifest() {
+    while (manifestJob) {
+      const start = performance.now();
+      let step;
+      try {
+        step = manifestJob.next();
+      } catch (error) {
+        manifestJob = null; // a failed generator is closed; the pump reports the error
+        throw error;
+      } finally {
+        const ms = performance.now() - start;
+        uploadMs += ms;
+        slice.charge(ms);
+      }
+      if (step.done) {
+        manifestJob = null;
+        labelsDue = 0;
+        requestDraw();
+        self.postMessage({ type: "nativeView", viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
+        return true;
+      }
+      if (slice.exhausted) {
+        queuePump();
+        return false;
+      }
+    }
+    return true;
+  }
+
   const pumpOnce = () => {
     if (gate.closed) return;
     if (epoch !== generation || runId !== activeRunId || done) return;
+    // No poll may run (and no strip may upload) until the manifest is installed.
+    if (manifestJob && !installManifest()) {
+      dispatchOnly();
+      return;
+    }
     if (nativeMode && uploadBudgetSpent(slowMo === "paced")) {
       gateUploads();
       return;
@@ -1559,16 +1648,7 @@ function runQuery(msg) {
         }
         break;
       } else if (code === 1) {
-        wasm.rg_last_fetch_info(handle, fetchInfoPtr);
-        const dv = new DataView(memory.buffer, fetchInfoPtr, 32);
-        const fetchId = dv.getBigUint64(0, true);
-        const sourceId = Number(dv.getBigUint64(8, true));
-        const offset = dv.getBigUint64(16, true);
-        const len = dv.getBigUint64(24, true);
-        httpGets++;
-        totals.httpGets++;
-        fetchedUrls.add(sourceIdToUrl.get(sourceId));
-        void startFetch(fetchId, sourceId, offset, len, cold, slowMo === "off" && !(throttleMbps > 0));
+        issueFetch();
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
         const r = new Uint32Array(memory.buffer, rectPtr, 4);
@@ -1591,6 +1671,7 @@ function runQuery(msg) {
           self.postMessage({
             proof:liveCounters(),
             type: "progress",
+            viewportId: msg.viewportId,
             elapsedMs: now - t0,
             firstEmitMs,
             bytesIn: totalBytesIn,
@@ -1603,23 +1684,18 @@ function runQuery(msg) {
       } else if (code === 6) {
         viewSeen = true;
         const ptr = wasm.rg_native_view_ptr(handle), len = wasm.rg_native_view_len(handle);
-        // Manifest geometry is GL buffer work: charge it to this frame's
-        // upload budget and to the slice, like strip uploads.
-        const manifestStart = performance.now();
-        try {
-          native.manifest(new Uint8Array(memory.buffer, ptr, len), deficit => {
-            const before = bufferBytes;
-            sizeNative(before - deficit);
-            return before - bufferBytes;
-          });
-        } finally {
-          const manifestMs = performance.now() - manifestStart;
-          uploadMs += manifestMs;
-          slice.charge(manifestMs);
+        // Own the bytes: installation may span turns while readers ingest
+        // (which can grow and detach WASM memory).
+        const bytes = new Uint8Array(memory.buffer, ptr, len).slice();
+        manifestJob = native.manifestSteps(bytes, deficit => {
+          const before = bufferBytes;
+          sizeNative(before - deficit);
+          return before - bufferBytes;
+        });
+        if (!installManifest()) {
+          dispatchOnly();
+          break;
         }
-        labelsDue = 0;
-        requestDraw();
-        self.postMessage({ type: "nativeView", rowStreaming: native.rowStreaming, proof: liveCounters() });
       } else if (code === 7) {
         const token = wasm.rg_last_native_strip(handle, rectPtr);
         try {
@@ -1657,6 +1733,7 @@ function runQuery(msg) {
           lastProgressPost = now;
           self.postMessage({
             type: "progress",
+            viewportId: msg.viewportId,
             firstEmitMs,
             elapsedMs: now - t0,
             bytesIn: totalBytesIn,
@@ -1719,32 +1796,17 @@ function runQuery(msg) {
         });
         break;
       } else if (code === 4) {
+        // More CPU work (a planning step or decoding) is ready. Keep going
+        // while this turn's slice has room; otherwise resume next turn.
+        if (!slice.exhausted) continue;
         if (dirty) presentFrame(!isMap);
         dirty = false;
         queuePump();
         break;
       } else if (code === 5) {
-        wasm.rg_last_fetch_info(handle, fetchInfoPtr);
-        const fid = new DataView(memory.buffer, fetchInfoPtr, 8).getBigUint64(0, true);
-        const ctrl = activeControllers.get(fid);
-        if (ctrl) {
-          ctrl.abort();
-          activeControllers.delete(fid);
-        }
+        cancelFetch();
       } else {
-        done = true;
-        abortActive();
-        const ep = wasm.rg_last_error_ptr(handle);
-        const el = wasm.rg_last_error_len(handle);
-        const message = withNetCause(el > 0
-          ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
-          : "Engine returned failure state");
-        if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
-          fallback(msg, message);
-          break;
-        }
-        if (viewSeen) { native.clear(); requestDraw(); }
-        self.postMessage({ type: "error", message });
+        failRun(code);
         break;
       }
     }
@@ -1752,6 +1814,59 @@ function runQuery(msg) {
       presentFrame(!isMap);
     }
   };
+
+  function issueFetch() {
+    wasm.rg_last_fetch_info(handle, fetchInfoPtr);
+    const dv = new DataView(memory.buffer, fetchInfoPtr, 32);
+    const fetchId = dv.getBigUint64(0, true);
+    const sourceId = Number(dv.getBigUint64(8, true));
+    const offset = dv.getBigUint64(16, true);
+    const len = dv.getBigUint64(24, true);
+    httpGets++;
+    totals.httpGets++;
+    fetchedUrls.add(sourceIdToUrl.get(sourceId));
+    void startFetch(fetchId, sourceId, offset, len, cold, slowMo === "off" && !(throttleMbps > 0));
+  }
+
+  function cancelFetch() {
+    wasm.rg_last_fetch_info(handle, fetchInfoPtr);
+    const fid = new DataView(memory.buffer, fetchInfoPtr, 8).getBigUint64(0, true);
+    const ctrl = activeControllers.get(fid);
+    if (ctrl) {
+      ctrl.abort();
+      activeControllers.delete(fid);
+    }
+  }
+
+  function failRun(code) {
+    done = true;
+    abortActive();
+    const ep = wasm.rg_last_error_ptr(handle);
+    const el = wasm.rg_last_error_len(handle);
+    const message = withNetCause(el > 0
+      ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
+      : "Engine returned failure state");
+    if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
+      fallback(msg, message);
+      return;
+    }
+    if (viewSeen) { native.clear(); requestDraw(); }
+    self.postMessage({ type: "error", message });
+  }
+
+  // While a manifest installs across turns, keep the network busy: zero-budget
+  // polls only hand out Fetch/Cancel (and failures), never strips or decoding.
+  function dispatchOnly() {
+    while (runId === activeRunId && !done) {
+      const start = performance.now();
+      const code = wasm.rg_poll(handle, 0n);
+      slice.charge(performance.now() - start);
+      if (code === 1) issueFetch();
+      else if (code === 5) cancelFetch();
+      else if (code < 0) failRun(code);
+      else break;
+    }
+  }
 
   const pump = () => {
     try {

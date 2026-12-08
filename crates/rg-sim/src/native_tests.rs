@@ -532,6 +532,111 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
     assert_eq!((hit.scene, hit.valid), (0, true), "lower through upper nodata");
 }
 
+/// Four shifted 32x32 one-metre scenes registered up front (no metadata I/O).
+fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_plan::MosaicScene>, rg_plan::Camera3857) {
+    let mut scenes = Vec::new();
+    for id in 0..4u32 {
+        let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);
+        let mut cog = parse_cog(&bytes).unwrap();
+        let ifds = std::sync::Arc::make_mut(&mut cog.ifds);
+        for d in ifds.iter_mut() {
+            d.pixel_to_crs.c += f64::from(id) * 5.;
+            d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+        }
+        engine.register_source_index(SourceId(id), cog);
+        net.add_source(SourceId(id), bytes, "v1");
+        scenes.push(rg_plan::MosaicScene {
+            inputs: vec![binding(id, 0)],
+            bounds: None,
+        });
+    }
+    let camera = rg_plan::Camera3857 {
+        bounds: [0., 0., 48., 32.],
+        width: 48,
+        height: 32,
+    };
+    (scenes, camera)
+}
+
+#[test]
+fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_incremental() {
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let mut net = SimNet::new(11, 64, 512);
+    let mut engine = Engine::new(Config::default());
+    let (scenes, camera) = staged_mosaic(&mut engine, &mut net);
+    engine.submit_native_mosaic_with_sketch(scenes.clone(), camera, program.clone(), Default::default(), true, None);
+    // A spent host slice: no scene is fitted, no manifest is built.
+    for _ in 0..3 {
+        assert!(matches!(engine.poll(WorkBudget(0)), Action::Yield));
+    }
+    assert_eq!(engine.native_stats().tiles_visible, 0);
+    // A one-unit budget performs one bounded planning step per poll: one
+    // scene fit each (four scenes), then the fit's final check.
+    let mut yields = 0;
+    let view = loop {
+        match engine.poll(WorkBudget(1)) {
+            Action::Yield => yields += 1,
+            Action::NativeView(blob) => break blob,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(yields >= 4, "{yields} planning steps");
+    assert!(engine.native_stats().tiles_visible > 0);
+    // Masks and the schedule are still pending: a zero budget does not build them.
+    for _ in 0..3 {
+        assert!(matches!(engine.poll(WorkBudget(0)), Action::Yield));
+    }
+    assert_eq!(engine.native_stats().tiles_scheduled, 0);
+    let sliced = net.drive(&mut engine, |engine, action| {
+        if let Action::NativeStrip { token, .. } = action {
+            engine.release(token);
+        }
+        Ok(())
+    });
+    // The same query planned in one poll publishes the same manifest and analytics.
+    let mut once_net = SimNet::new(11, 64, 512);
+    let mut once = Engine::new(Config::default());
+    let (scenes, camera) = staged_mosaic(&mut once, &mut once_net);
+    once.submit_native_mosaic_with_sketch(scenes, camera, program, Default::default(), true, None);
+    let Action::NativeView(reference) = once.poll(WorkBudget::UNLIMITED) else {
+        panic!("an unlimited poll plans in one step");
+    };
+    assert_eq!(view, reference);
+    let whole = once_net
+        .drive(&mut once, |engine, action| {
+            if let Action::NativeStrip { token, .. } = action {
+                engine.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let sliced = sliced.unwrap();
+    assert_eq!(sliced.sketch.as_ref().unwrap().valid_count, whole.sketch.as_ref().unwrap().valid_count);
+    assert!(whole.sketch.unwrap().valid_count > 0);
+}
+
+#[test]
+fn small_poll_budgets_reach_identical_mosaic_analytics() {
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let mut counts = Vec::new();
+    for budget in [WorkBudget(1), WorkBudget(700), WorkBudget::UNLIMITED] {
+        let mut net = SimNet::new(29, 17, 300).with_poll_budget(budget);
+        let mut engine = Engine::new(Config::default());
+        let (scenes, camera) = staged_mosaic(&mut engine, &mut net);
+        engine.submit_native_mosaic_with_sketch(scenes, camera, program.clone(), Default::default(), true, None);
+        let stats = net
+            .drive(&mut engine, |engine, action| {
+                if let Action::NativeStrip { token, .. } = action {
+                    engine.release(token);
+                }
+                Ok(())
+            })
+            .unwrap();
+        counts.push(stats.sketch.unwrap().valid_count);
+    }
+    assert!(counts.iter().all(|&c| c == counts[0] && c > 0), "{counts:?}");
+}
+
 #[test]
 fn repeated_painter_uses_one_physical_gpu_allocation_and_one_stream() {
     use rg_plan::{Camera3857, MosaicPlan, MosaicScene};

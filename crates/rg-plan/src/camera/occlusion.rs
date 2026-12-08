@@ -50,18 +50,16 @@ pub(crate) struct Occluder {
 }
 
 impl Occluder {
-    pub(crate) fn new(cog: &CogIndex, tiles: &[TileMesh]) -> Result<Option<Self>, PlanError> {
+    pub(crate) fn new(
+        cog: &CogIndex,
+        tiles: &[TileMesh],
+        camera: Camera3857,
+    ) -> Result<Option<Self>, PlanError> {
         let mut bbox = EMPTY;
         for m in tiles {
-            for i in [0, 2] {
-                extend(
-                    &mut bbox,
-                    [
-                        m.origin[0] + f64::from(m.bounds[i]),
-                        m.origin[1] + f64::from(m.bounds[i + 1]),
-                    ],
-                );
-            }
+            let b = footprint_bounds(m, camera);
+            extend(&mut bbox, [b[0], b[1]]);
+            extend(&mut bbox, [b[2], b[3]]);
         }
         if bbox[0] > bbox[2] {
             return Ok(None);
@@ -421,8 +419,20 @@ fn subtract(keep: &[Range<u32>], cut: &[(u32, u32, u32)], out: &mut Vec<Range<u3
     }
 }
 
-fn setup<'p>(mesh: &TileMesh, occluders: &[&'p Occluder]) -> Vec<&'p Occluder> {
-    let bbox: Bounds = std::array::from_fn(|i| mesh.origin[i % 2] + f64::from(mesh.bounds[i]));
+/// Conservative Mercator box of a tile's true footprint. The mesh bounds
+/// enclose its vertices; between vertices the projected raster edge can bow
+/// out by up to the mesh's measured refinement error (screen pixels), and the
+/// f32 vertex offsets round by a few ulps of the box size.
+pub(crate) fn footprint_bounds(mesh: &TileMesh, camera: Camera3857) -> Bounds {
+    let [rx, ry] = camera.resolution();
+    let b: Bounds = std::array::from_fn(|i| mesh.origin[i % 2] + f64::from(mesh.bounds[i]));
+    let round = 4. * f64::from(f32::EPSILON) * (b[2] - b[0]).abs().max((b[3] - b[1]).abs());
+    let (px, py) = (mesh.error * rx + round, mesh.error * ry + round);
+    [b[0] - px, b[1] - py, b[2] + px, b[3] + py]
+}
+
+fn setup<'p>(mesh: &TileMesh, camera: Camera3857, occluders: &[&'p Occluder]) -> Vec<&'p Occluder> {
+    let bbox = footprint_bounds(mesh, camera);
     occluders
         .iter()
         .copied()
@@ -438,11 +448,12 @@ pub(crate) fn exclude_occluded(
     mesh: &TileMesh,
     cog: &CogIndex,
     ifd: u16,
+    camera: Camera3857,
     occluders: &[&Occluder],
 ) -> Result<ClipMask, PlanError> {
     let r = mesh.tile.valid_rect;
     let (w, h) = (r.width(), r.height());
-    let hit = setup(mesh, occluders);
+    let hit = setup(mesh, camera, occluders);
     let Some(extent) = mask_extent(&mask, w, h).filter(|_| !hit.is_empty()) else {
         return Ok(mask);
     };
@@ -499,10 +510,11 @@ pub(crate) fn exclude_occluded_reference(
     mesh: &TileMesh,
     cog: &CogIndex,
     ifd: u16,
+    camera: Camera3857,
     occluders: &[&Occluder],
 ) -> Result<ClipMask, PlanError> {
     let r = mesh.tile.valid_rect;
-    let hit = setup(mesh, occluders);
+    let hit = setup(mesh, camera, occluders);
     if hit.is_empty() || matches!(mask, ClipMask::Empty) {
         return Ok(mask);
     }
