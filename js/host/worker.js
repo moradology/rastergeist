@@ -56,6 +56,7 @@ let curBounds = null;   // active camera [minX, minY, maxX, maxY]
 let ctx2d = null;
 
 let activeRunId = 0;
+let currentRun = null;
 const activeControllers = new Map();
 
 let native = null;
@@ -393,7 +394,7 @@ function ensureWasm() {
   return wasmPromise;
 }
 
-function abortActive() {
+function retireRun() {
   if (native?.streaming && native.visible.length) {
     const capacity = native.visible.length;
     const ptr = wasm.rg_alloc(4 * capacity);
@@ -410,30 +411,47 @@ function abortActive() {
     }
     native.streaming = false;
   }
+  currentRun = null;
   activeRunId++;
   stepCredit=0;
   for (const wake of stepWaiters.splice(0)) wake();
-  for (const ctrl of activeControllers.values()) {
-    try { ctrl.abort(); } catch {}
-  }
+}
+
+function abortActive() {
+  retireRun();
+  for (const ctrl of activeControllers.values()) ctrl.abort();
   activeControllers.clear();
   if (wasm && handle) {
     wasm.rg_cancel_active(handle);
   }
 }
 
-function updateStyle({ vmin, vmax, resample, rampKind }) {
+function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null }) {
   let ptr = 0;
   try {
-    if (rampKind !== native.rampKind) {
+    if (paletteBytes !== null && paletteBytes !== undefined) {
+      if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
+        throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
+      }
+    }
+    const hasCustom = paletteBytes instanceof Uint8Array;
+    const isDiscrete = discrete !== null && discrete !== undefined
+      ? Boolean(discrete)
+      : (hasCustom || rampKind === 4 || rampKind === 5);
+    let lut = null;
+    if (hasCustom) {
+      lut = paletteBytes;
+      native.rampKind = -1;
+    } else if (rampKind !== native.rampKind) {
       ptr = wasm.rg_alloc(1024);
       if (!ptr || wasm.rg_ramp_lut(rampKind, ptr) !== 1024) throw Error("Invalid native color ramp");
+      lut = new Uint8Array(memory.buffer, ptr, 1024);
+      native.rampKind = rampKind;
     }
-    native.style(vmin, vmax, resample === 1, ptr ? new Uint8Array(memory.buffer, ptr, 1024) : null);
-    native.rampKind = rampKind;
+    native.style(vmin, vmax, resample === 1 && !isDiscrete, lut, isDiscrete);
     requestDraw();
   } finally {
-    wasm.rg_free(ptr, 1024);
+    if (ptr) wasm.rg_free(ptr, 1024);
   }
 }
 
@@ -441,7 +459,9 @@ async function submit(msg) {
   lastQuery = msg;
   if (contextLost) return;
   try {
-    await runQuery(msg);
+    if (!wasm) await ensureWasm();
+    if (msg !== lastQuery || contextLost) return;
+    runQuery(msg);
   } catch (err) {
     abortActive();
     self.postMessage({ type: "error", message: err.message });
@@ -489,6 +509,12 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "camera") {
+    // Reversing while every request is still waiting for headers costs no body
+    // progress. Once any response starts, let the replacement match its blocks.
+    if (msg.reverseWheel && currentRun && activeControllers.size &&
+        [...activeControllers.values()].every(ctrl => !ctrl.receivedHeaders)) {
+      abortActive();
+    }
     panDrawPending = nativeMode;
     curBounds = msg.bounds;
     resize(msg.width ?? canvas.width, msg.height ?? canvas.height);
@@ -497,6 +523,12 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "nativeStyle") {
     if (lastQuery?.type === "nativeTiles3857") {
+      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes")) {
+        lastQuery.paletteBytes = null;
+      }
+      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete")) {
+        lastQuery.discrete = null;
+      }
       Object.assign(lastQuery, msg.style);
       if (native && !contextLost) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
@@ -530,11 +562,13 @@ self.onmessage = async (ev) => {
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     self.postMessage({
       type: "pixels",
+      glError: gl.getError(),
       pixels,
       width: canvas.width,
       height: canvas.height,
       bounds: curBounds,
       counters: liveCounters(), totals,
+      activeControllers: activeControllers.size,
       tiles: native.visible.map((t) => ({ key: t.key, rows: t.readyRows })),
     }, [pixels.buffer]);
     return;
@@ -574,9 +608,10 @@ function observeProto(url) {
   originProto.set(originOf(url), kind);
   return kind;
 }
-function applyCoalescing(url) {
+function applyCoalescing(url, fetchId) {
   if (!wasm?.rg_set_coalescing || !handle) return;
   const kind = guessProto(url);
+  if (fetchId !== undefined) wasm.rg_set_fetch_transport(handle, fetchId, kind === "h2");
   if (kind === "h1") {
     // HTTP/1.1: 256 KiB gap, 4 MiB span, 6 concurrent fetches, 128 KiB header probe
     wasm.rg_set_coalescing(handle, 262144n, 4194304n, 6, 131072n);
@@ -586,11 +621,19 @@ function applyCoalescing(url) {
   }
 }
 
-async function runQuery(msg) {
-  abortActive();
+function runQuery(msg) {
+  const slowMo = msg.slowMo ?? "off";
+  const cold = Boolean(msg.coldReload);
+  const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
+  const replaceEngine = cold || (shouldReplay && ["net1", "net02", "step"].includes(slowMo));
+  if (replaceEngine) {
+    abortActive();
+  } else {
+    retireRun();
+    // Submit atomically so the engine can match even newly started shared GETs.
+    if (handle && wasm.rg_arena_used(handle) > msg.arenaBytes) wasm.rg_supersede_active(handle);
+  }
   const runId = activeRunId;
-  await ensureWasm();
-  if (runId !== activeRunId) return;
 
   const {
     type,
@@ -609,7 +652,6 @@ async function runQuery(msg) {
     resample = 1,
     arenaBytes,
     bandRows = 16,
-    slowMo = "off",
     throttleMbps = slowMo === "net02" ? 0.2 : slowMo === "net1" ? 1 : 0,
     vmin,
     vmax,
@@ -617,18 +659,14 @@ async function runQuery(msg) {
   } = msg;
 
   if (sources.length > MAX_INPUTS) {
-    self.postMessage({ type: "error", message: `Too many sources (${sources.length} > ${MAX_INPUTS})` });
-    return;
+    throw Error(`Too many sources (${sources.length} > ${MAX_INPUTS})`);
   }
 
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
   nativeMode = type === "nativeTiles3857";
-  const isNetSlow = ["net1", "net02", "step"].includes(slowMo);
-  const cold = Boolean(msg.coldReload);
-  const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
   if (shouldReplay && (cold || slowMo === "paced")) replay++;
-  if (cold || (shouldReplay && isNetSlow)) {
+  if (replaceEngine) {
     // Deliberately start the network demonstration cold, including displayed rows.
     const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
     if (!replacement) throw Error("Failed to recreate the streaming engine");
@@ -637,6 +675,7 @@ async function runQuery(msg) {
     if (!cold) replay++;
   }
   lastSlow = slowMo;
+  wasm.rg_set_draining_enabled(handle, slowMo === "off");
   const srcIds = sources.map((url, i) => getOrAssignSourceId(url, msg.inputs?.[i].revision ?? msg.sourceRevision));
   const bindings = srcIds.flatMap((id, i) => [id, msg.inputs?.[i].band ?? 0]);
   if (nativeMode) {
@@ -647,7 +686,14 @@ async function runQuery(msg) {
     curBounds = bounds;
     native.layer(bindings.join(","), replay + "/" + irBytes.join(","));
     if (cold || shouldReplay) requestDraw();
-    updateStyle({vmin, vmax, rampKind, resample});
+    updateStyle({
+      vmin,
+      vmax,
+      rampKind,
+      resample,
+      paletteBytes: msg.paletteBytes ?? null,
+      discrete: msg.discrete ?? null,
+    });
     native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
     wasm.rg_set_native_gpu_budget(handle, native.byteCap);
   } else {
@@ -672,10 +718,28 @@ async function runQuery(msg) {
   wasmCpuMs = 0;
   const irPtr = wasm.rg_alloc(irBytes.byteLength);
   if (!irPtr) {
-    self.postMessage({ type: "error", message: "WASM IR allocation failed" });
-    return;
+    throw Error("WASM IR allocation failed");
   }
   new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
+
+  let effectiveRampKind = rampKind;
+  if (!nativeMode && msg.paletteBytes !== null && msg.paletteBytes !== undefined) {
+    if (!(msg.paletteBytes instanceof Uint8Array) || msg.paletteBytes.byteLength !== 1024) {
+      throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
+    }
+    const pPtr = wasm.rg_alloc(1024);
+    try {
+      new Uint8Array(memory.buffer, pPtr, 1024).set(msg.paletteBytes);
+      if (wasm.rg_set_custom_palette(handle, pPtr, 1024) !== 1024) {
+        throw Error("Failed to upload custom palette");
+      }
+    } finally {
+      wasm.rg_free(pPtr, 1024);
+    }
+    effectiveRampKind = 6;
+  }
+  const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
+    ? 0 : resample;
 
   let qid = 0;
   try {
@@ -705,10 +769,10 @@ async function runQuery(msg) {
         bounds[3],
         width,
         height,
-        resample,
+        effectiveResample,
         vmin,
         vmax,
-        rampKind,
+        effectiveRampKind,
         irPtr,
         irBytes.byteLength,
         bandsPtr,
@@ -723,10 +787,10 @@ async function runQuery(msg) {
         ty,
         tmsFlip,
         width,
-        resample,
+        effectiveResample,
         vmin,
         vmax,
-        rampKind,
+        effectiveRampKind,
         irPtr,
         irBytes.byteLength,
       );
@@ -755,8 +819,7 @@ async function runQuery(msg) {
     const ep = wasm.rg_last_error_ptr(handle);
     const el = wasm.rg_last_error_len(handle);
     const message = new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el));
-    self.postMessage({ type: "error", message });
-    return;
+    throw Error(message);
   }
 
   let firstEmitMs = null;
@@ -794,20 +857,7 @@ async function runQuery(msg) {
         const len = dv.getBigUint64(24, true);
         httpGets++;
         totals.httpGets++;
-        startFetch(
-          runId,
-          fetchId,
-          sourceIdToUrl.get(sourceId),
-          offset,
-          len,
-          viewSeen ? throttleMbps : 0,
-          slowMo, waitForSlice,
-          pump,
-          () => done,
-          (n) => { totalBytesIn += n; },
-          () => viewSeen,
-          cold,
-        );
+        void startFetch(fetchId, sourceIdToUrl.get(sourceId), offset, len, cold);
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
         const r = new Uint32Array(memory.buffer, rectPtr, 4);
@@ -852,7 +902,11 @@ async function runQuery(msg) {
           const desc = new Uint32Array(memory.buffer, rectPtr, 10);
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = wasm.rg_last_emit_len(handle);
-          native.upload(desc, new Float32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          native.upload(desc, new Uint32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          if (testHooks) {
+            const error = gl.getError();
+            if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
+          }
           totals.stripUploads++;
           totals.rows += desc[6];
           stripBytes += len;
@@ -888,6 +942,8 @@ async function runQuery(msg) {
         }
       } else if (code === 3) {
         done = true;
+        currentRun = null;
+        for (const wake of stepWaiters.splice(0)) wake();
         if (nativeMode) { native.commit(); requestDraw(); }
         else if (isMap && gl && backBounds) {
           // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
@@ -942,10 +998,7 @@ async function runQuery(msg) {
         }
       } else {
         done = true;
-        for (const ctrl of activeControllers.values()) {
-          try { ctrl.abort(); } catch {}
-        }
-        activeControllers.clear();
+        abortActive();
         const ep = wasm.rg_last_error_ptr(handle);
         const el = wasm.rg_last_error_len(handle);
         const message = el > 0
@@ -981,100 +1034,87 @@ async function runQuery(msg) {
   };
 
 
+  const bytesPerMs = throttleMbps > 0 ? throttleMbps * 125 : 0;
+  currentRun = {
+    pump,
+    waitForSlice,
+    onBytes(n) { totalBytesIn += n; },
+    get bytesPerMs() { return viewSeen ? bytesPerMs : 0; },
+    get maxSlice() {
+      if (slowMo === "step" && viewSeen) return 1024;
+      if (!this.bytesPerMs) return INGEST_SLAB_BYTES;
+      const minSlice = throttleMbps <= 0.25 ? 1024 : 4096;
+      return Math.min(INGEST_SLAB_BYTES, Math.max(minSlice, Math.floor(bytesPerMs * 16)));
+    },
+  };
   pump();
 }
 
-async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes, isViewSeen = () => true, noStore = false) {
+// Fetch IDs belong to the engine, while rendering and pacing belong to the current
+// query. Hard cancellation aborts every signal before an engine handle can be reused.
+async function startFetch(fetchId, url, offset, len, noStore) {
   const ctrl = new AbortController();
+  activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
-  const endInclusive = offset + len - 1n;
-
   try {
     const resp = await fetch(url, {
-      headers: { Range: `bytes=${offset}-${endInclusive}` },
+      headers: { Range: `bytes=${offset}-${offset + len - 1n}` },
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
-    if (runId !== activeRunId || isDone()) return;
-    if (observeProto(url)) applyCoalescing(url);
-
+    if (ctrl.signal.aborted) return;
+    ctrl.receivedHeaders = true;
+    observeProto(url);
+    applyCoalescing(url, fetchId);
     const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
-    const rc = wasm.rg_response_begin(
-      handle,
-      fetchId,
-      resp.status,
-      crStart !== null ? 1 : 0,
-      crStart ?? 0n,
-    );
-    if (rc !== 0) {
-      try { ctrl.abort(); } catch {}
-      if (!isDone()) {
-        wasm.rg_fetch_end(handle, fetchId, 0);
-        pump();
-      }
-      return;
+    if (wasm.rg_response_begin(handle, fetchId, resp.status, crStart !== null ? 1 : 0, crStart ?? 0n) !== 0) {
+      throw Error("Range response rejected");
     }
 
     const reader = resp.body.getReader();
-    const bytesPerMs = throttleMbps > 0 ? (throttleMbps * 1_000_000) / 8 / 1000 : 0;
-    const throttleSlice = throttleMbps > 0 ? Math.max(throttleMbps<=0.25 ? 1024 : 4096, Math.floor(bytesPerMs * 16)) : INGEST_SLAB_BYTES;
-    const maxSlice = Math.min(slowMo === "step" && isViewSeen() ? 1024 : INGEST_SLAB_BYTES, throttleSlice);
-
-    while (true) {
+    while (!ctrl.signal.aborted) {
       const { value, done } = await reader.read();
-      if (runId !== activeRunId || isDone()) {
-        try { await reader.cancel(); } catch {}
-        return;
-      }
+      if (ctrl.signal.aborted) return;
       if (done) break;
 
       let pos = 0;
       while (pos < value.byteLength) {
-        await waitForSlice();
-        if (runId !== activeRunId || isDone()) {
-          try { await reader.cancel(); } catch {}
-          return;
+        const available = Math.min(INGEST_SLAB_BYTES, value.byteLength - pos);
+        const owned = wasm.rg_foreground_bytes(handle, fetchId, available);
+        const run = owned ? currentRun : null;
+        if (run) {
+          await run.waitForSlice();
+          if (ctrl.signal.aborted) return;
+          if (currentRun !== run) continue;
         }
-        const n = Math.min(maxSlice, value.byteLength - pos);
-        const sub = value.subarray(pos, pos + n);
-        new Uint8Array(memory.buffer, ingestPtr, n).set(sub);
+        const n = run ? Math.min(owned, run.maxSlice) : available;
+        new Uint8Array(memory.buffer, ingestPtr, n).set(value.subarray(pos, pos + n));
         const ingestStart = performance.now();
         const ok = wasm.rg_ingest_bytes(handle, fetchId, ingestPtr, n);
-        wasmCpuMs += performance.now()-ingestStart;
-        onBytes(n);
+        wasmCpuMs += performance.now() - ingestStart;
+        if (ok !== 0) throw Error("Range decode failed");
         pos += n;
-        if (ok !== 0) {
-          try { await reader.cancel(); } catch {}
-          try { ctrl.abort(); } catch {}
-          if (!isDone()) {
-            wasm.rg_fetch_end(handle, fetchId, 0);
-            pump();
-          }
-          return;
-        }
-        pump();
-        if (isDone()) {
-          try { await reader.cancel(); } catch {}
-          return;
-        }
-        if (bytesPerMs > 0) {
-          const delayMs = n / bytesPerMs;
-          if (delayMs >= 1) {
-            await new Promise((r) => setTimeout(r, delayMs));
-          }
+        run?.onBytes(n);
+        currentRun?.pump();
+        if (ctrl.signal.aborted) return;
+        const bytesPerMs = run?.bytesPerMs;
+        if (bytesPerMs && n / bytesPerMs >= 1) {
+          await new Promise(resolve => setTimeout(resolve, n / bytesPerMs));
         }
       }
     }
 
-    if (runId !== activeRunId || isDone()) return;
+    if (ctrl.signal.aborted) return;
     if (observeProto(url)) applyCoalescing(url);
     wasm.rg_fetch_end(handle, fetchId, 1);
-    pump();
-  } catch (err) {
-    if (runId !== activeRunId || isDone() || err.name === "AbortError") return;
+    currentRun?.pump();
+  } catch {
+    if (ctrl.signal.aborted) return;
+    ctrl.abort();
     wasm.rg_fetch_end(handle, fetchId, 0);
-    pump();
+    currentRun?.pump();
   } finally {
-    if (activeControllers.get(fetchId)===ctrl) activeControllers.delete(fetchId);
+    // A replacement engine may already have issued this numeric ID again.
+    if (activeControllers.get(fetchId) === ctrl) activeControllers.delete(fetchId);
   }
 }

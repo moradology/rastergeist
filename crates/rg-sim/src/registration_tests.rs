@@ -22,6 +22,27 @@ use rg_plan::{
     plan_native_view, resolve_common_grid,
 };
 
+/// Decode a little-endian R32UI output word as a `(value, validity)` pair.
+fn texel(word: &[u8]) -> (f32, f32) {
+    match rg_core::r32ui::decode(u32::from_le_bytes(word.try_into().unwrap())) {
+        Some(value) => (value, 1.),
+        None => (0., 0.),
+    }
+}
+
+/// `[x, y, u, v]`: the df64 world position the shader reconstructs
+/// (`origin + off_hi + off_lo`) and the tile-local pixel-edge coordinates.
+fn world(m: &rg_plan::TileMesh, i: u16) -> [f64; 4] {
+    let v = m.vertices[usize::from(i)];
+    let [dx, dy] = v.offset();
+    [
+        m.origin[0] + dx,
+        m.origin[1] + dy,
+        f64::from(v.px[0]),
+        f64::from(v.px[1]),
+    ]
+}
+
 /// Patch `GTRasterTypeGeoKey` (1025) in a Classic little-endian GeoTIFF's IFD0.
 fn patch_raster_type_geokey(file: &mut Vec<u8>, raster_type: u16) {
     assert_eq!(&file[0..2], b"II", "expected little-endian TIFF");
@@ -179,6 +200,11 @@ fn synthetic_arcticdem_10020_index(raster_type: u16) -> CogIndex {
     cog
 }
 
+/// Spacing of adjacent f64 values at this world-coordinate magnitude, in meters.
+fn world_ulp(meters: f64) -> f64 {
+    meters.abs().next_up() - meters.abs()
+}
+
 /// Measure the max outer-edge CRS error (in meters and IFD0 pixels) between Native Mesh tiles
 /// of coarse underlay vs fine level on an odd pyramid.
 fn measure_native_mesh_outer_edge_error(
@@ -214,35 +240,49 @@ fn measure_native_mesh_outer_edge_error(
         let start =
             u32::from_le_bytes(packed[record + 40..record + 44].try_into().unwrap()) as usize;
         let data = &packed[vertex_base + 24 * start..][..24 * m.vertices.len()];
+        let origin: [f64; 2] = std::array::from_fn(|axis| {
+            f64::from_le_bytes(
+                packed[record + 24 + 8 * axis..record + 32 + 8 * axis]
+                    .try_into()
+                    .unwrap(),
+            )
+        });
         if m.level == MeshLevel::Underlay {
             underlay_ifd = Some(m.tile.primary_ifd);
         }
         let ifd = &cog.ifds[usize::from(m.tile.primary_ifd)];
         let r = m.tile.valid_rect;
         for vertex in data.chunks_exact(24) {
-            let v: [f64; 6] = std::array::from_fn(|i| {
-                f64::from(f32::from_le_bytes(
-                    vertex[i * 4..i * 4 + 4].try_into().unwrap(),
-                ))
+            // MeshVertex wire layout: offset hi.xy, offset lo.xy, pixel.xy.
+            let w: [f32; 6] = std::array::from_fn(|i| {
+                f32::from_le_bytes(vertex[i * 4..i * 4 + 4].try_into().unwrap())
             });
-            let u_global = f64::from(r.x0) + v[2];
-            let v_global = f64::from(r.y0) + v[3];
+            let (hi, lo) = ([w[0], w[1]], [w[2], w[3]]);
+            let u_global = f64::from(r.x0) + f64::from(w[4]);
+            let v_global = f64::from(r.y0) + f64::from(w[5]);
             let fraction = [
                 (u_global / f64::from(ifd.width)).to_bits(),
                 (v_global / f64::from(ifd.height)).to_bits(),
             ];
-            let world_bits = [0, 1, 4, 5].map(|axis| (v[axis] as f32).to_bits());
+            // Reconstruct the packed world coordinates in f64.
+            let [wx, wy]: [f64; 2] = std::array::from_fn(|axis| {
+                origin[axis] + (f64::from(hi[axis]) + f64::from(lo[axis]))
+            });
             if m.level == MeshLevel::Underlay {
-                coarse.insert(fraction, world_bits);
+                coarse.insert(fraction, [wx, wy]);
             } else if let Some(other) = coarse.get(&fraction) {
-                assert_eq!(
-                    world_bits, *other,
-                    "shared vertex at ({u_global}, {v_global})"
-                );
+                // Each tile rounds its own offset residual to f32. Budget one
+                // world-coordinate ULP per reconstruction on these fixtures.
+                for (axis, fine) in [wx, wy].into_iter().enumerate() {
+                    let error = (fine - other[axis]).abs();
+                    let limit = 2. * world_ulp(other[axis]);
+                    assert!(
+                        error <= limit,
+                        "shared vertex at ({u_global}, {v_global}) axis {axis}: {error:e} m exceeds {limit:e} m"
+                    );
+                }
                 shared += 1;
             }
-            let wx = v[0] + v[4];
-            let wy = v[1] + v[5];
             let expected = if u_global == 0. && v_global == 0. {
                 expected_tl
             } else if u_global == f64::from(ifd.width) && v_global == f64::from(ifd.height) {
@@ -251,16 +291,16 @@ fn measure_native_mesh_outer_edge_error(
                 continue;
             };
             max_err_m = max_err_m.max((wx - expected.0).hypot(wy - expected.1));
-            // With the camera centered on the canonical corner the shader should
-            // place that corner at the origin even under extreme zoom. Exercise
-            // the high/low vertex attributes AND the high/low camera uniforms.
+            // Replay TwoSum with the camera at the independently projected corner.
+            // The polar mesh uses a direct Mercator formula, so even before packing
+            // its coordinate can differ from transform_point by a few f64 ULPs.
             for (axis, world) in [expected.0, expected.1].into_iter().enumerate() {
-                let high = world as f32;
-                let low = (world - f64::from(high)) as f32;
-                assert_eq!((v[axis] as f32).to_bits(), high.to_bits());
-                assert_eq!((v[axis + 4] as f32).to_bits(), low.to_bits());
-                let relative = (v[axis] as f32 - high) + (v[axis + 4] as f32 - low);
-                assert_eq!(relative.to_bits(), 0);
+                let relative = shader::df64_relative(origin[axis] - world, hi[axis], lo[axis]);
+                let limit = 4. * world_ulp(world);
+                assert!(
+                    f64::from(relative).abs() <= limit,
+                    "centered corner at ({u_global}, {v_global}) axis {axis}: {relative:e} m exceeds ±{limit:e} m"
+                );
             }
             checked += 1;
         }
@@ -343,14 +383,14 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
                 resample: ResampleMode::Nearest,
                 program: Program::compile(&Expr::band(0)).unwrap(),
                 output: OutputSpec {
-                    format: PixelFormat::Rg32f,
+                    format: PixelFormat::R32ui,
                     ramp: None,
                     histogram: None,
                 },
             },
         )
         .unwrap();
-    let valid_near = f32::from_le_bytes(out_near[4..8].try_into().unwrap());
+    let valid_near = texel(&out_near[0..4]).1;
     assert_eq!(
         valid_near, 1.0,
         "Screen Patches Nearest dropped in-bounds right-edge pixel at u=1004.99999995!"
@@ -377,15 +417,15 @@ fn odd_pyramid_1005_native_and_screen_exact_crs_alignment() {
                 resample: ResampleMode::Bilinear,
                 program: Program::compile(&Expr::band(0)).unwrap(),
                 output: OutputSpec {
-                    format: PixelFormat::Rg32f,
+                    format: PixelFormat::R32ui,
                     ramp: None,
                     histogram: None,
                 },
             },
         )
         .unwrap();
-    let valid_oob = f32::from_le_bytes(out_bilin[4..8].try_into().unwrap());
-    let valid_in = f32::from_le_bytes(out_bilin[12..16].try_into().unwrap());
+    let valid_oob = texel(&out_bilin[0..4]).1;
+    let valid_in = texel(&out_bilin[4..8]).1;
     assert_eq!(
         valid_oob, 0.0,
         "Screen Patches Bilinear painted outside raster footprint at u=-0.25!"
@@ -589,7 +629,7 @@ fn odd_overview_2505_edge_tile_457_native_and_screen_execution() {
         }],
         inputs: vec![InputBinding::auto(SourceId(0), 0)],
         program: Program::compile(&Expr::band(0)).unwrap(),
-        output_format: PixelFormat::Rg32f,
+        output_format: PixelFormat::R32ui,
         have: vec![],
         band_rows: 64,
     };
@@ -614,11 +654,10 @@ fn odd_overview_2505_edge_tile_457_native_and_screen_execution() {
         })
         .unwrap();
     assert_eq!(stats.native.rows, 457);
-    assert_eq!(out.len(), 457 * 457 * 8);
+    assert_eq!(out.len(), 457 * 457 * 4);
     // Verify bottom-right-most valid pixel (2504, 2504) matches exact formula.
-    let last_px_off = (456 * 457 + 456) * 8;
-    let val = f32::from_le_bytes(out[last_px_off..last_px_off + 4].try_into().unwrap());
-    let mask = f32::from_le_bytes(out[last_px_off + 4..last_px_off + 8].try_into().unwrap());
+    let last_px_off = (456 * 457 + 456) * 4;
+    let (val, mask) = texel(&out[last_px_off..last_px_off + 4]);
     let expected = 900.0 + 2504.0 * 0.01 + 2504.0 * 0.001;
     assert_eq!(mask, 1.0);
     assert!((val - expected).abs() < 1e-3, "corner pixel mismatch: got {val}, expected {expected}");
@@ -807,7 +846,7 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
                         resample: mode,
                         program: Program::compile(&Expr::band(0)).unwrap(),
                         output: OutputSpec {
-                            format: PixelFormat::Rg32f,
+                            format: PixelFormat::R32ui,
                             ramp: None,
                             histogram: None,
                         },
@@ -825,9 +864,10 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
                 &out,
             );
             if readback_file.is_some() {
+                // (value, validity) pairs decoded from the R32UI Screen Patch words.
                 let reference: Vec<_> = out
                     .chunks_exact(4)
-                    .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                    .flat_map(|v| <[f32; 2]>::from(texel(v)))
                     .collect();
                 cases.push(format!("{{name:'{registration} {mode:?}',width:{width},height:{height},bounds:{bounds:?},manifest:{manifest:?},texels:{texture:?},nodata:{nodata:?},rasterWidth:{w},tileSize:{tile_size},bilinear:{bilinear},reference:{reference:?}}}",
                     registration=if point {"Point"} else {"Area"},  tile_size=ifd.tile_width, bilinear=mode==ResampleMode::Bilinear));
@@ -893,7 +933,8 @@ fn unordered_overviews_and_nominal_odd_ifd_bounds() {
     .unwrap();
     for (u, v) in [(0., 0.), (0., 19.), (24., 0.), (24., 19.)] {
         let expected = base.forward(u * 95. / 24., v * 75. / 19.);
-        assert!(view.tiles.iter().any(|m| m.vertices.iter().any(|p| {
+        assert!(view.tiles.iter().any(|m| (0..m.vertices.len() as u16).any(|i| {
+            let p = world(m, i);
             (
                 p[2] + f64::from(m.tile.valid_rect.x0),
                 p[3] + f64::from(m.tile.valid_rect.y0),
@@ -952,14 +993,14 @@ fn overview_footprint_owns_both_lower_edges_and_excludes_upper_edges() {
                         resample: mode,
                         program: Program::compile(&Expr::band(0)).unwrap(),
                         output: OutputSpec {
-                            format: PixelFormat::Rg32f,
+                            format: PixelFormat::R32ui,
                             ramp: None,
                             histogram: None,
                         },
                     },
                 )
                 .unwrap();
-            let mask = f32::from_le_bytes(out[4..].try_into().unwrap());
+            let mask = texel(&out[..4]).1;
             assert_eq!(mask, if valid { 1. } else { 0. }, "{mode:?} at ({u},{v})");
         }
     }
@@ -1020,8 +1061,8 @@ fn arctic_mesh_perimeter_interpolates_ifd0_edges() {
                 let size = f64::from(cog.ifds[usize::from(mesh.tile.primary_ifd)].width);
                 for tri in mesh.indices.chunks_exact(3) {
                     for side in 0..3 {
-                        let a = mesh.vertices[usize::from(tri[side])];
-                        let b = mesh.vertices[usize::from(tri[(side + 1) % 3])];
+                        let a = world(&mesh, tri[side]);
+                        let b = world(&mesh, tri[(side + 1) % 3]);
                         let pos = |p: [f64; 4]| {
                             [
                                 f64::from(mesh.tile.valid_rect.x0) + p[2],

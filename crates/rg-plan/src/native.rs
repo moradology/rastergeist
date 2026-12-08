@@ -86,7 +86,10 @@ pub(super) fn resolve_cached_grid(
                 mismatch("no matching IFD with requested band, dimensions, affine and tile shape")
             })?;
         bindings.push(InputBinding::fixed(input.source, idx as u16, input.band));
-        row_streaming &= matches!(ifd.compression, Compression::None | Compression::Deflate);
+        row_streaming &= matches!(
+            ifd.compression,
+            Compression::None | Compression::Deflate | Compression::Lzw | Compression::Zstd
+        );
     }
     Ok(NativeLevel {
         bindings,

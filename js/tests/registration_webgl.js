@@ -16,16 +16,17 @@ function checkRegistration({ name, width, height, bounds, manifest, texels, noda
     return texture;
   });
   renderer.manifest(Uint8Array.from(manifest));
+  // R32UI strip ABI: finite f32 bits XOR 0x7f800000, 0 = nodata.
+  const bits = new Uint32Array(1), value = new Float32Array(bits.buffer);
   for (const [id, tile] of renderer.visible.entries()) {
-    const rg = new Float32Array(tile.w * tile.h * 2);
+    const words = new Uint32Array(tile.w * tile.h);
     for (let y = 0; y < tile.h; y++) {
       for (let x = 0; x < tile.w; x++) {
-        const i = 2 * (y * tile.w + x);
-        rg[i] = texels[(tile.ty * tileSize + y) * rasterWidth + tile.tx * tileSize + x];
-        rg[i + 1] = Number(rg[i] !== nodata);
+        value[0] = texels[(tile.ty * tileSize + y) * rasterWidth + tile.tx * tileSize + x];
+        words[y * tile.w + x] = Number.isFinite(value[0]) && value[0] !== Math.fround(nodata) ? (bits[0] ^ 0x7f800000) >>> 0 : 0;
       }
     }
-    renderer.upload([0, id, tile.ifd, tile.tx, tile.ty, 0, tile.h, tile.w, tile.h, 2], rg);
+    renderer.upload([0, id, tile.ifd, tile.tx, tile.ty, 0, tile.h, tile.w, tile.h, 3], words);
   }
   const lut = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : i >> 2);
   renderer.style(0, 1024, bilinear, lut);

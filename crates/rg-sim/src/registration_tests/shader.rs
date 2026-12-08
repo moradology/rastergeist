@@ -12,6 +12,20 @@ fn sub(a: Pair, b: Pair) -> Pair {
     [a[0] - b[0], a[1] - b[1]]
 }
 
+/// One axis of gl_native.js `relativePosition()`: the host splits the f64
+/// camera-relative tile origin into hi/lo uniforms, then the vertex shader runs
+/// a guarded Knuth TwoSum on the high words and adds both residuals. Rust f32
+/// arithmetic rounds every operation, as the shader's XOR guard enforces.
+pub(super) fn df64_relative(origin: f64, off_hi: f32, off_lo: f32) -> f32 {
+    let hi = origin as f32;
+    let lo = (origin - f64::from(hi)) as f32;
+    let sum = hi + off_hi;
+    let b = sum - hi;
+    let a = sum - b;
+    let error = (hi - a) + (off_hi - b);
+    sum + (error + (lo + off_lo))
+}
+
 pub(super) fn compare(
     bytes: &[u8],
     camera: Camera3857,
@@ -30,11 +44,15 @@ pub(super) fn compare(
     let center = [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
     let scale = [(2. / (x1 - x0)) as f32, (2. / (y1 - y0)) as f32];
     let extent = [camera.width as f32, camera.height as f32];
-    let mut frame = vec![[0., 0.]; reference.len() / 8];
+    let mut frame = vec![[0., 0.]; reference.len() / 4];
     let (mut masked, mut partial, mut gutter) = (0, 0, 0);
     for tile in 0..word(0) {
         let record = 24 + tile * 80;
         let size = [word(record + 16) as i32, word(record + 20) as i32];
+        let tile_origin: [f64; 2] = std::array::from_fn(|axis| {
+            let at = record + 24 + 8 * axis;
+            f64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+        });
         let origin = [
             word(record + 8) as i32 * tile_size as i32,
             word(record + 12) as i32 * tile_size as i32,
@@ -43,14 +61,17 @@ pub(super) fn compare(
             let i = u16::from_le_bytes(bytes[index_offset..index_offset + 2].try_into().unwrap())
                 as usize;
             let p = vertices + 24 * (word(record + 40) + i);
+            // MeshVertex: offset hi.xy, offset lo.xy, pixel.xy.
             let screen = std::array::from_fn(|axis| {
-                let hi = center[axis] as f32;
-                let lo = (center[axis] - f64::from(hi)) as f32;
-                let relative = (f(p + axis * 4) - hi) + (f(p + 16 + axis * 4) - lo);
+                let relative = df64_relative(
+                    tile_origin[axis] - center[axis],
+                    f(p + axis * 4),
+                    f(p + 8 + axis * 4),
+                );
                 let clip = relative * scale[axis];
                 (1. + if axis == 0 { clip } else { -clip }) * 0.5 * extent[axis]
             });
-            (screen, [f(p + 8), f(p + 12)])
+            (screen, [f(p + 16), f(p + 20)])
         };
         let fetch = |p: [i32; 2]| {
             // NativeRenderer fills the one-texel gutter from complete adjacent tiles.
@@ -132,14 +153,10 @@ pub(super) fn compare(
         0.002
     };
     let mut worst = 0f32;
-    for (i, (&[value, mask], pixel)) in frame.iter().zip(reference.chunks_exact(8)).enumerate() {
-        let expected = f32::from_le_bytes(pixel[..4].try_into().unwrap());
+    for (i, (&[value, mask], pixel)) in frame.iter().zip(reference.chunks_exact(4)).enumerate() {
+        let (expected, expected_mask) = texel(pixel);
         worst = worst.max((value - expected).abs());
-        assert_eq!(
-            mask,
-            f32::from_le_bytes(pixel[4..].try_into().unwrap()),
-            "{mode:?} mask at {i}"
-        );
+        assert_eq!(mask, expected_mask, "{mode:?} mask at {i}");
         assert!(
             (value - expected).abs() <= tolerance,
             "{mode:?} pixel {i}: native {value}, screen {expected}"

@@ -20,7 +20,7 @@ fn query(
         }),
         program: Program::compile(&expr).unwrap(),
         output: OutputSpec {
-            format: PixelFormat::Rg32f,
+            format: PixelFormat::R32ui,
             ramp: None,
             histogram: None,
         },
@@ -69,12 +69,12 @@ fn single_input_rows_execute_on_a_polynomial_gcp_tiff() {
             ),
         )
         .unwrap();
-    for (i, pixel) in out.chunks_exact(8).enumerate() {
+    for (i, pixel) in out.chunks_exact(4).enumerate() {
         let x = i % 64;
         let expected =
             (if x < 32 { 100. } else { 900. }) + x as f32 * 0.01 + (i / 64) as f32 * 0.001;
-        assert_eq!(&pixel[..4], &expected.to_le_bytes());
-        assert_eq!(&pixel[4..], &1f32.to_le_bytes());
+        assert_eq!(texel(pixel).0.to_bits(), expected.to_bits());
+        assert_eq!(texel(pixel).1, 1.);
     }
 }
 
@@ -121,7 +121,7 @@ fn curved_screen_patch_nearest_matches_f64_owners() {
         .unwrap();
     let mut interior_edges = 0;
     let mut outside = 0;
-    for (i, pixel) in out.chunks_exact(8).enumerate() {
+    for (i, pixel) in out.chunks_exact(4).enumerate() {
         let (x, y) = dst.forward(
             (i % width as usize) as f64 + 0.5,
             (i / width as usize) as f64 + 0.5,
@@ -132,13 +132,10 @@ fn curved_screen_patch_nearest_matches_f64_owners() {
             (bbox[3] - y) * f64::from(h) / (bbox[3] - bbox[1]),
         );
         let valid = (0.0..f64::from(w)).contains(&u) && (0.0..f64::from(h)).contains(&v);
-        assert_eq!(
-            &pixel[4..],
-            &(if valid { 1f32 } else { 0f32 }).to_le_bytes()
-        );
+        assert_eq!(texel(pixel).1, if valid { 1f32 } else { 0f32 });
         if valid {
             assert_eq!(
-                f32::from_le_bytes(pixel[..4].try_into().unwrap()),
+                texel(pixel).0,
                 (v as u32 * w + u as u32) as f32,
                 "at ({u}, {v})"
             );
@@ -203,14 +200,14 @@ fn stale_overview_affines_match_native_strips_at_every_ifd() {
                 });
             }
         }
-        let mut native = vec![0xFF; (w * h * 8) as usize];
+        let mut native = vec![0xFF; (w * h * 4) as usize];
         engine.submit_native(NativeQuerySpec {
             inputs: inputs.clone(),
             tiles,
             have: vec![],
             band_rows: 7,
             program: Program::compile(&expr).unwrap(),
-            output_format: PixelFormat::Rg32f,
+            output_format: PixelFormat::R32ui,
         });
         net.drive(&mut engine, |e, action| {
             let Action::NativeStrip {
@@ -225,9 +222,9 @@ fn stale_overview_affines_match_native_strips_at_every_ifd() {
             else {
                 panic!("expected strip")
             };
-            for (i, row) in data.chunks_exact(tile_w as usize * 8).enumerate() {
+            for (i, row) in data.chunks_exact(tile_w as usize * 4).enumerate() {
                 let start = (((ty * d.tile_height + row_start + i as u32) * w + tx * d.tile_width)
-                    * 8) as usize;
+                    * 4) as usize;
                 native[start..start + row.len()].copy_from_slice(row);
             }
             e.release(token);
@@ -246,11 +243,11 @@ fn stale_overview_affines_match_native_strips_at_every_ifd() {
             .run_query(&mut engine, query(inputs, w, h, Some(affine), expr))
             .unwrap();
         for (i, (a, b)) in native
-            .chunks_exact(8)
-            .zip(screen.chunks_exact(8))
+            .chunks_exact(4)
+            .zip(screen.chunks_exact(4))
             .enumerate()
         {
-            assert_eq!(&a[4..], &1f32.to_le_bytes());
+            assert_eq!(texel(a).1, 1.);
             assert_eq!(a, b, "IFD {idx}, pixel {i}");
         }
     }
@@ -338,8 +335,7 @@ fn zoomed_out_global_geographic_pyramid_covers_both_polar_edges() {
                 let (x, y) = geo.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
                 let covers = meshes().any(|t| {
                     t.indices.chunks_exact(3).any(|tri| {
-                        let [a, b, c] =
-                            [tri[0], tri[1], tri[2]].map(|i| t.vertices[usize::from(i)]);
+                        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| world(t, i));
                         let sides = [(a, b), (b, c), (c, a)]
                             .map(|(a, b)| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]));
                         sides.iter().all(|v| *v >= 0.) || sides.iter().all(|v| *v <= 0.)
