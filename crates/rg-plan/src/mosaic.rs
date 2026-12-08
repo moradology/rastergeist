@@ -465,6 +465,10 @@ fn fit_views(
     }
 }
 
+/// Removes centers owned by upper footprints from one lower tile's mask.
+type ExcludeOccluded =
+    fn(ClipMask, &TileMesh, &CogIndex, u16, &[&camera::Occluder]) -> Result<ClipMask, PlanError>;
+
 /// Viewport geometry for every visible scene, in painter order.
 pub struct MosaicLayout {
     pub view: NativeView,
@@ -480,11 +484,25 @@ impl MosaicLayout {
     /// centers inside the full-resolution raster footprint of any upper
     /// visible scene. A location is therefore counted at most once, by the
     /// topmost footprint containing it, independent of pixel values.
+    ///
+    /// Occlusion is resolved hierarchically (see `camera::occlusion`): work is
+    /// proportional to the length of upper footprint edges inside the view,
+    /// not to the overlapped area, and the result is exact per pixel center.
     pub fn clip_masks(
         &mut self,
         camera: Camera3857,
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
+    ) -> Result<Vec<ClipMask>, PlanError> {
+        self.clip_masks_with(camera, sources, scenes, camera::exclude_occluded)
+    }
+
+    fn clip_masks_with(
+        &mut self,
+        camera: Camera3857,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        exclude: ExcludeOccluded,
     ) -> Result<Vec<ClipMask>, PlanError> {
         let mut parts: Vec<(usize, Vec<TileMesh>)> = Vec::new();
         for (mesh, &id) in std::mem::take(&mut self.view.tiles).into_iter().zip(&self.scene_ids) {
@@ -517,7 +535,7 @@ impl MosaicLayout {
                         .into_iter()
                         .zip(&view.tiles)
                         .map(|(mask, mesh)| {
-                            camera::exclude_occluded(mask, mesh, cog(*id), view.resolved_ifd, &uppers)
+                            exclude(mask, mesh, cog(*id), view.resolved_ifd, &uppers)
                         })
                         .collect::<Result<Vec<_>, _>>()
                 });
@@ -692,5 +710,174 @@ impl MosaicPlan {
             scene_ids: layout.scene_ids,
             coarse_units,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use std::ops::Range;
+
+    const RES: f64 = 10.;
+
+    /// Pixel-is-area two-band raster whose north-west corner is `corner`.
+    fn scene(epsg: u16, corner: [f64; 2], size: u32, tile: u32, res: [f64; 2]) -> CogIndex {
+        let ifd = IfdMetaBuilder::new(size, size)
+            .tile_size(tile, tile)
+            .bands(2)
+            .sample_type(cogzilla_raster::SampleType::Uint16)
+            .pixel_to_crs(Affine2D {
+                a: res[0],
+                b: 0.,
+                c: corner[0],
+                d: 0.,
+                e: -res[1],
+                f: corner[1],
+            })
+            .build();
+        CogIndexBuilder::from_ifd(ifd).epsg(epsg).build()
+    }
+
+    fn project(epsg: u16, lon: f64, lat: f64) -> [f64; 2] {
+        let crs = if epsg == 4326 {
+            CrsModel::Geographic
+        } else {
+            CrsModel::from_epsg(epsg).unwrap()
+        };
+        let (x, y) = CrsModel::Geographic.transform_point(&crs, lon, lat).unwrap();
+        [x, y]
+    }
+
+    fn rows(mask: &ClipMask, w: u32, h: u32) -> Vec<Vec<Range<u32>>> {
+        (0..h as usize)
+            .map(|y| match mask {
+                ClipMask::Empty => vec![],
+                ClipMask::Full => std::slice::from_ref(&(0..w)).to_vec(),
+                ClipMask::Rows(r) => r.row(y).to_vec(),
+            })
+            .collect()
+    }
+
+    /// Plan a mosaic and compare its masks with the per-center reference.
+    /// Returns the number of lower centers removed by occlusion.
+    fn differential(cogs: Vec<CogIndex>, center: [f64; 2], half: f64, px: u32) -> u64 {
+        let sources: BTreeMap<_, _> = cogs
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (SourceId(i as u32), c))
+            .collect();
+        let scenes: Vec<_> = sources
+            .keys()
+            .map(|&source| MosaicScene {
+                inputs: (0..2).map(|band| InputBinding::auto(source, band)).collect(),
+                bounds: None,
+            })
+            .collect();
+        let camera = Camera3857 {
+            bounds: [center[0] - half, center[1] - half, center[0] + half, center[1] + half],
+            width: px,
+            height: px,
+        };
+        let layout = || {
+            MosaicLayout::build(&sources, &scenes, camera, 1 << 32, false, &Default::default())
+                .unwrap()
+        };
+        let mut fast = layout();
+        let mut reference = layout();
+        let a = fast.clip_masks(camera, &sources, &scenes).unwrap();
+        let b = reference
+            .clip_masks_with(camera, &sources, &scenes, camera::exclude_occluded_reference)
+            .unwrap();
+        assert_eq!(a.len(), b.len());
+        let mut unoccluded = layout();
+        let c = unoccluded
+            .clip_masks_with(camera, &sources, &scenes, |m, _, _, _, _| Ok(m))
+            .unwrap();
+        let mut removed = 0;
+        let mut counted = 0;
+        let mut partial = 0;
+        for (i, mesh) in fast.view.tiles.iter().enumerate() {
+            let r = mesh.tile.valid_rect;
+            let (w, h) = (r.width(), r.height());
+            assert_eq!(rows(&a[i], w, h), rows(&b[i], w, h), "tile {i}");
+            let area = |m: &ClipMask| -> u64 {
+                rows(m, w, h).iter().flatten().map(|s| u64::from(s.end - s.start)).sum()
+            };
+            removed += area(&c[i]) - area(&a[i]);
+            counted += area(&a[i]);
+            // Footprint edges cross this tile: some but not all centers removed.
+            partial += usize::from(area(&a[i]) > 0 && area(&a[i]) < area(&c[i]));
+        }
+        assert!(counted > 0 && partial > 0, "no footprint edge crosses a tile");
+        removed
+    }
+
+    #[test]
+    fn bounded_occlusion_matches_reference_across_utm_zones() {
+        // Four scenes straddling 120°W: two in UTM 10N, two in 11N, with upper
+        // footprint edges and corners inside the view.
+        let (lon, lat) = (-120., 37.);
+        let at = |zone: u16, de: f64, dn: f64, size: u32| {
+            let [e, n] = project(32600 + zone, lon, lat);
+            let corner = [
+                ((e + de) / RES).round() * RES,
+                ((n + dn) / RES).round() * RES + f64::from(size) * RES,
+            ];
+            scene(32600 + zone, corner, size, 64, [RES, RES])
+        };
+        let center = project(3857, lon, lat);
+        let half = 1_600.;
+        let heavy = vec![
+            at(10, -2_000., -2_300., 512),
+            at(11, -3_400., -1_500., 512),
+            at(10, -4_500., -900., 512),
+            at(11, -700., -4_400., 512),
+        ];
+        assert!(differential(heavy, center, half, 256) > 0);
+        // A narrow slanted overlap where only the strip between the zones counts twice.
+        let narrow = vec![at(10, -5_120. + 150., -2_560., 512), at(11, -150., -2_560., 512)];
+        assert!(differential(narrow, center, half, 256) > 0);
+    }
+
+    #[test]
+    fn bounded_occlusion_matches_reference_for_mixed_crs_and_odd_grids() {
+        let (lon, lat) = (-120., 37.);
+        let center = project(3857, lon, lat);
+        // Geographic and Mercator uppers over a UTM lower; non-square pixels,
+        // ragged last tiles and tiles smaller than a leaf.
+        let [e, n] = project(32610, lon, lat);
+        let lower = scene(32610, [e - 3_000., n + 3_000.], 600, 48, [RES, RES]);
+        let g = project(4326, lon - 0.01, lat + 0.013);
+        let geo = scene(4326, g, 333, 100, [6e-5, 4.5e-5]);
+        let m = project(3857, lon - 0.005, lat - 0.004);
+        let merc = scene(3857, [m[0] - 2_000., m[1] + 1_000.], 270, 30, [11.7, 13.1]);
+        assert!(differential(vec![lower, geo, merc], center, 2_500., 300) > 0);
+    }
+
+    #[test]
+    fn bounded_occlusion_matches_reference_across_the_antimeridian() {
+        // UTM zones 60N and 1N meet at 180°; the camera is unwrapped east of it.
+        let (lon, lat) = (179.99, 64.);
+        let center = project(3857, lon, lat);
+        let at = |zone: u16, lon: f64, de: f64, dn: f64| {
+            let [e, n] = project(32600 + zone, lon, lat);
+            scene(32600 + zone, [e + de, n + dn], 400, 64, [RES, RES])
+        };
+        let cogs = vec![at(60, lon, -2_000., 1_500.), at(1, -179.99, -1_500., 1_000.)];
+        let mut moved = center;
+        moved[0] += 300.;
+        assert!(differential(cogs, moved, 3_000., 256) > 0);
+    }
+
+    #[test]
+    fn bounded_occlusion_matches_reference_in_polar_stereographic() {
+        let center = project(3857, 15., 78.);
+        let p = project(3413, 15., 78.);
+        let lower = scene(3413, [p[0] - 3_000., p[1] + 3_000.], 600, 64, [RES, RES]);
+        let upper = scene(3413, [p[0] - 1_234.5, p[1] + 777.7], 300, 64, [RES, RES]);
+        let u = project(32633, 15.02, 78.01);
+        let utm = scene(32633, [u[0] - 1_000., u[1] + 900.], 250, 64, [RES, RES]);
+        assert!(differential(vec![lower, upper, utm], center, 4_000., 300) > 0);
     }
 }

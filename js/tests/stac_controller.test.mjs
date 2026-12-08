@@ -1,0 +1,256 @@
+// StacViewportController ordering rules (preview-first, latest-wins, race-free query button)
+// plus the demo's style keeper and frame batcher. Run: node --test js/tests/stac_controller.test.mjs
+
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+
+import { LazyStacCatalog, lonLatTo3857 } from "../stac/mosaic.js";
+import {
+  StacViewportController, createFrameBatcher, createStyleKeeper, isValidStyle,
+} from "../stac/viewport-controller.js";
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+function makeItem(id, bbox, cloud = 5) {
+  const band = [{ scale: 0.0001, offset: -0.1, nodata: 0 }];
+  const type = "image/tiff; application=geotiff; profile=cloud-optimized";
+  return {
+    id, type: "Feature", bbox,
+    properties: { datetime: "2026-10-15T18:50:00Z", "eo:cloud_cover": cloud, "grid:code": `G-${id}`, "proj:epsg": 32610 },
+    assets: {
+      red: { href: `https://e.test/${id}/B04.tif`, type, "raster:bands": band },
+      nir: { href: `https://e.test/${id}/B08.tif`, type, "raster:bands": band },
+    },
+  };
+}
+const view3857 = (w, s, e, n) => [...lonLatTo3857(w, s), ...lonLatTo3857(e, n)];
+const VIEW_A = view3857(-120.3, 38.9, -119.9, 39.2); // Tahoe: uncovered at first
+const VIEW_B = view3857(6.0, 46.0, 6.5, 46.4); // Alps: pre-covered
+const ITEM_A = makeItem("A", [-120.6, 38.7, -119.7, 39.4]);
+const ITEM_B = makeItem("B", [5.8, 45.9, 6.8, 46.6]);
+
+function deferredFetch() {
+  const calls = [];
+  const fetchImpl = (_url, init) => new Promise((resolve, reject) => {
+    calls.push({
+      body: JSON.parse(init.body),
+      signal: init.signal,
+      respond: (features) => resolve({ ok: true, status: 200, statusText: "OK", json: async () => ({ features }) }),
+      fail: reject,
+    });
+  });
+  return { calls, fetchImpl };
+}
+
+/** Controller over a real LazyStacCatalog with a manual fetch, a mutable view and filter. */
+function harness({ catalog, fetchImpl } = {}) {
+  const net = fetchImpl ? null : deferredFetch();
+  const cat = catalog ?? new LazyStacCatalog({ fetchImpl: fetchImpl ?? net.fetchImpl, padFraction: 0.3 });
+  const state = { view: VIEW_A, filter: { maxCloudCover: 25, maxScenes: 8, requiredAssets: ["red", "nir"] }, autoFetch: true };
+  const queryButton = { disabled: false };
+  const renders = [];
+  const statuses = [];
+  const controller = new StacViewportController({
+    catalog: cat,
+    getBounds: () => state.view,
+    getFilter: () => ({ ...state.filter }),
+    autoFetch: () => state.autoFetch,
+    queryButton,
+    setStatus: (s) => statuses.push(s),
+    render: (mosaic, info) => renders.push({ ...info, ids: mosaic.scenes.map((s) => s.id) }),
+  });
+  return { controller, catalog: cat, calls: net?.calls, state, queryButton, renders, statuses };
+}
+
+describe("query button never sticks disabled", () => {
+  test("delayed A -> covered B renders -> A settles: button re-enabled, A never renders", async () => {
+    const h = harness();
+    h.catalog.addItems([ITEM_B], view3857(5.5, 45.5, 7.0, 46.9));
+    const pA = h.controller.refresh();
+    await flush();
+    assert.equal(h.queryButton.disabled, true);
+    assert.equal(h.calls.length, 1);
+
+    h.state.view = VIEW_B;
+    const pB = h.controller.refresh();
+    assert.deepEqual(h.renders.at(-1), { phase: "final", seq: 2, ids: ["B"] });
+    const [rA, rB] = await Promise.all([pA, pB]);
+    assert.equal(rA.superseded, true);
+    assert.equal(rB.fetched, false);
+    assert.equal(h.queryButton.disabled, false);
+    // A's search was abandoned by its only waiter, so it was aborted.
+    assert.equal(h.calls[0].signal.aborted, true);
+
+    h.calls[0].respond([ITEM_A]); // the response arrives anyway
+    await flush();
+    assert.equal(h.queryButton.disabled, false);
+    assert.equal(h.renders.length, 1);
+    assert.equal(h.catalog.size, 1); // aborted responses never enter the cache
+  });
+
+  test("same race with a catalog that ignores abort signals", async () => {
+    const pending = [];
+    const catalog = {
+      covered: new Set(),
+      isCovered(b) { return this.covered.has(b); },
+      ensureCoverage(b, o = {}) {
+        if (!o.force && this.isCovered(b)) return Promise.resolve({ fetched: false });
+        return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+      },
+      buildVisibleMosaic(b) { return { scenes: b === VIEW_B ? [{ id: "B" }] : [] }; },
+    };
+    catalog.covered.add(VIEW_B);
+    for (const settle of ["resolve", "reject"]) {
+      const h = harness({ catalog });
+      h.state.view = VIEW_A;
+      const pA = h.controller.refresh();
+      assert.equal(h.queryButton.disabled, true);
+      h.state.view = VIEW_B;
+      await h.controller.refresh();
+      assert.deepEqual(h.renders.map((r) => r.ids), [["B"]]);
+      assert.equal(h.queryButton.disabled, true); // A's search is genuinely still in flight
+      if (settle === "resolve") pending.shift().resolve({ fetched: true });
+      else pending.shift().reject(new Error("HTTP 502"));
+      const rA = await pA;
+      assert.equal(rA.superseded, true);
+      assert.equal(h.queryButton.disabled, false, settle);
+      assert.deepEqual(h.renders.map((r) => r.ids), [["B"]], "a superseded refresh never renders");
+      assert.ok(!h.statuses.some((s) => s.includes("HTTP 502")), "superseded errors stay silent");
+    }
+  });
+
+  test("A settles before B, overlapping searches, and errors on the latest refresh", async () => {
+    const h = harness();
+    const pA = h.controller.refresh();
+    await flush();
+    h.calls[0].respond([ITEM_A]);
+    await pA;
+    assert.equal(h.queryButton.disabled, false);
+    assert.deepEqual(h.renders.at(-1), { phase: "final", seq: 1, ids: ["A"] });
+
+    // Two uncovered refreshes in flight: disabled until both settle; only the latest renders.
+    h.state.view = view3857(10, 40, 10.4, 40.3);
+    const p1 = h.controller.refresh();
+    h.state.view = view3857(20, 40, 20.4, 40.3);
+    const p2 = h.controller.refresh();
+    await flush();
+    assert.equal(h.queryButton.disabled, true);
+    h.calls[2].respond([makeItem("C", [19.9, 39.9, 20.5, 40.4])]);
+    await Promise.all([p1, p2]);
+    assert.equal(h.queryButton.disabled, false);
+    assert.deepEqual(h.renders.at(-1).ids, ["C"]);
+
+    // An error on the latest refresh is reported and still re-enables the button.
+    h.state.view = view3857(30, 40, 30.4, 40.3);
+    const p3 = h.controller.refresh({ forceStac: true });
+    await flush();
+    h.calls.at(-1).fail(new Error("HTTP 503"));
+    const r3 = await p3;
+    assert.match(r3.error.message, /503/);
+    assert.match(h.statuses.at(-1), /STAC error: HTTP 503/);
+    assert.equal(h.queryButton.disabled, false);
+  });
+
+  test("a timeout reports distinctly and re-enables the button", async () => {
+    const net = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, timeoutMs: 10 });
+    const h = harness({ catalog, fetchImpl: net.fetchImpl });
+    const r = await h.controller.refresh();
+    assert.equal(r.error.name, "TimeoutError");
+    assert.match(h.statuses.at(-1), /timed out/);
+    assert.equal(h.queryButton.disabled, false);
+  });
+});
+
+describe("preview first, latest values after await", () => {
+  test("cached scenes render before /search; the result re-renders with mid-flight filter edits", async () => {
+    const h = harness();
+    // Cached but not covered (e.g. from a neighbouring query): previewed immediately.
+    const cloudy = makeItem("cloudy", [-120.5, 38.8, -119.8, 39.3], 40);
+    h.catalog.addItems([ITEM_A, cloudy]);
+    h.state.filter.maxCloudCover = 50;
+    const p = h.controller.refresh();
+    assert.deepEqual(h.renders, [{ phase: "preview", seq: 1, ids: ["cloudy", "A"] }]);
+    assert.match(h.statuses.at(-1), /2 cached scene/);
+    await flush();
+    // The user drags the cloud slider while the search is in flight.
+    h.state.filter.maxCloudCover = 10;
+    h.calls[0].respond([ITEM_A, cloudy, makeItem("new", [-120.4, 38.8, -119.9, 39.3], 2)]);
+    await p;
+    assert.deepEqual(h.renders.at(-1), { phase: "final", seq: 1, ids: ["A", "new"] });
+    // The pushed-down cloud cap honours the floor so the slider can filter the cache locally.
+    assert.equal(h.calls[0].body.query["eo:cloud_cover"].lte, 50);
+  });
+
+  test("an empty, uncovered viewport is not rendered empty while its search runs", async () => {
+    const h = harness();
+    const p = h.controller.refresh();
+    assert.equal(h.renders.length, 0);
+    await flush();
+    h.calls[0].respond([]);
+    await p;
+    assert.deepEqual(h.renders, [{ phase: "final", seq: 1, ids: [] }]);
+  });
+
+  test("a refresh inside an in-flight search joins it instead of aborting it", async () => {
+    const h = harness();
+    const pA = h.controller.refresh();
+    await flush();
+    const [x0, y0, x1, y1] = VIEW_A;
+    h.state.view = [x0 + 2000, y0 + 2000, x1 + 2000, y1 + 2000]; // small pan, inside the padding
+    const pB = h.controller.refresh();
+    await flush();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].signal.aborted, false);
+    h.calls[0].respond([ITEM_A]);
+    const [rA, rB] = await Promise.all([pA, pB]);
+    assert.equal(rA.superseded, true);
+    assert.equal(rB.fetched, true);
+    assert.deepEqual(h.renders.at(-1), { phase: "final", seq: 2, ids: ["A"] });
+    assert.equal(h.queryButton.disabled, false);
+  });
+
+  test("auto-fetch off renders cache only; abort() abandons the current wait", async () => {
+    const h = harness();
+    h.state.autoFetch = false;
+    await h.controller.refresh();
+    assert.equal(h.calls.length, 0);
+    assert.deepEqual(h.renders, [{ phase: "final", seq: 1, ids: [] }]);
+    const p = h.controller.refresh({ forceStac: true });
+    await flush();
+    h.controller.abort();
+    const r = await p;
+    assert.equal(r.error.name, "AbortError");
+    assert.equal(h.queryButton.disabled, false);
+    assert.equal(h.calls[0].signal.aborted, true);
+  });
+});
+
+describe("demo helpers", () => {
+  test("style keeper keeps the last valid stretch while vmin/vmax are invalid", () => {
+    const keeper = createStyleKeeper({ rampKind: 1, vmin: -0.25, vmax: 0.75, resample: 1 });
+    assert.equal(isValidStyle({ vmin: NaN, vmax: 1 }), false);
+    let r = keeper.resolve({ rampKind: 2, vmin: NaN, vmax: 0.75, resample: 1 });
+    assert.equal(r.valid, false);
+    assert.deepEqual(r.style, { rampKind: 2, vmin: -0.25, vmax: 0.75, resample: 1 });
+    r = keeper.resolve({ rampKind: 2, vmin: 1, vmax: 0.5, resample: 1 });
+    assert.deepEqual([r.style.vmin, r.style.vmax], [-0.25, 0.75]);
+    r = keeper.resolve({ rampKind: 3, vmin: 0, vmax: 0.5, resample: 1 });
+    assert.equal(r.valid, true);
+    assert.deepEqual(keeper.last, { rampKind: 3, vmin: 0, vmax: 0.5, resample: 1 });
+    assert.equal(createStyleKeeper({ vmin: 1, vmax: 0 }).resolve({ vmin: NaN, vmax: 0 }).style, null);
+  });
+
+  test("frame batcher runs once per frame however many requests arrive", () => {
+    const frames = [];
+    let runs = 0;
+    const batch = createFrameBatcher(() => runs++, (cb) => frames.push(cb));
+    for (let i = 0; i < 50; i++) batch.request();
+    assert.equal(frames.length, 1);
+    assert.equal(batch.queued, true);
+    frames.shift()();
+    assert.equal(runs, 1);
+    batch.request();
+    assert.equal(frames.length, 1);
+  });
+});

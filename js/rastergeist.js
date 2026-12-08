@@ -2,6 +2,25 @@
 //
 // Wraps the raw-WASM Web Worker (`host/worker.js`) behind a small event-driven client
 // (`RastergeistClient`) and exports pure Web Mercator / camera / URL-hash helpers.
+//
+// Render submission invariants (see `RastergeistClient`):
+// * Dedup key: every render is reduced to its exact worker message minus the volatile fields
+//   (`viewportId`, `forceReplay`, `coldReload`), serialized with sorted keys (typed arrays by
+//   content; `null` and absent are equal). Style fields are keyed separately so a native
+//   `setStyle()` updates the key in place instead of invalidating it.
+// * `requestRender()` and `scheduleRender()` post nothing (status "deduped") when that key equals
+//   the last submitted render, whether still streaming or complete, so repeated identical
+//   submissions never restart the worker's query or reset partially streamed tiles. `force`,
+//   `forceReplay` and `coldReload` bypass it; legacy `render()` always posts (and records the
+//   key). The key is dropped whenever the worker's query may no longer match it:
+//   `cancel()`, `probe()`, `setMeshOverlay()`, a reverse-wheel `setCamera()`, and worker
+//   `cancelled`/`error`/`fallback`/failed-context messages.
+// * Camera moves (`setCamera`) are separate "camera" messages: they never submit or dedup.
+// * Coalescing: `scheduleRender()` is trailing-edge and latest-wins. Calls made while one is
+//   pending restart its timer (or wait for the next animation frame with `{ frame: true }`),
+//   replace its options, and share one promise that resolves with the eventual `RenderResult`.
+//   It never rejects: a superseding `render()` resolves it with that render's result;
+//   `cancelPendingRender()`/`cancel()`/`probe()`/`dispose()` resolve it as "cancelled".
 
 import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
 import { wheelSubmitDelay } from "./host/wheel.js";
@@ -253,7 +272,7 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "labels", "styled", "view", "cancelled", "sketch"];
+const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch"];
 const WORKER_EVENT = {
   ready: "ready",
   restored: "restored",
@@ -263,6 +282,8 @@ const WORKER_EVENT = {
   done: "done",
   fallback: "fallback",
   error: "error",
+  // A frame draw threw; the query and frame loop keep running (non-fatal).
+  renderError: "renderError",
   manifestLabels: "labels",
   nativeStyled: "styled",
   nativeView: "view",
@@ -300,9 +321,69 @@ export function normalizeMosaic(mosaic) {
     return out;
   });
 }
+// Worker scheduler knobs (`sliceMs`, `paceWatchdogMs`, `fetchTimeouts`) pass through too; see
+// docs/responsiveness.md.
 const PASSTHROUGH = ["inputs", "paletteBytes", "dpr", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
-  "tmsFlip", "throttleMbps"];
+  "tmsFlip", "throttleMbps", "sliceMs", "paceWatchdogMs", "fetchTimeouts"];
 const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
+// Style fields of a worker render message (keyed separately from the rest for dedup).
+const STYLE_MSG_KEYS = ["rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
+// Message fields that never affect what is drawn, so they are excluded from the dedup key.
+const VOLATILE_MSG_KEYS = ["viewportId", "forceReplay", "coldReload"];
+const BASE_SKIP = new Set([...STYLE_MSG_KEYS, ...VOLATILE_MSG_KEYS]);
+
+/** Exact, order-independent serialization of a render message value (cheap: no hashing). */
+function keyOf(v) {
+  if (v === null || v === undefined) return "n";
+  switch (typeof v) {
+    case "number": return Object.is(v, -0) ? "0" : String(v);
+    case "string": return JSON.stringify(v);
+    case "boolean": return v ? "t" : "f";
+    case "object": break;
+    default: return typeof v + ":" + String(v);
+  }
+  if (ArrayBuffer.isView(v)) {
+    const bytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    let s = "<" + v.constructor.name + ":";
+    for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return s + ">";
+  }
+  if (Array.isArray(v)) {
+    let s = "[";
+    for (let i = 0; i < v.length; i++) s += (i ? "," : "") + keyOf(v[i]);
+    return s + "]";
+  }
+  return objectKey(v, null);
+}
+
+function objectKey(obj, skip) {
+  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined && obj[k] !== null && !skip?.has(k)).sort();
+  let s = "{";
+  for (let i = 0; i < keys.length; i++) s += (i ? "," : "") + JSON.stringify(keys[i]) + ":" + keyOf(obj[keys[i]]);
+  return s + "}";
+}
+
+function pickStyle(msg) {
+  const out = {};
+  for (const k of STYLE_MSG_KEYS) if (msg[k] !== undefined) out[k] = msg[k];
+  return out;
+}
+
+/** Dedup key of a worker render message: `{ base, style, styleObj }`. */
+function renderKey(msg) {
+  const styleObj = pickStyle(msg);
+  return { base: objectKey(msg, BASE_SKIP), styleObj, style: objectKey(styleObj, null) };
+}
+
+/** Next-animation-frame scheduler (falls back to a ~60 Hz timer); returns a canceller. */
+function onNextFrame(fn) {
+  if (typeof globalThis.requestAnimationFrame === "function") {
+    const id = globalThis.requestAnimationFrame(fn);
+    return () => globalThis.cancelAnimationFrame?.(id);
+  }
+  const id = setTimeout(fn, 16);
+  return () => clearTimeout(id);
+}
 // RGB stretch parameters are baked into the RGBA8 strips on the CPU, so changing them re-renders.
 const RGB_STRETCH_KEYS = ["vmin", "vmax", "gamma"];
 
@@ -400,14 +481,18 @@ export class RastergeistClient {
     this._workerFactory = options.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._testHooks = Boolean(options.testHooks);
     this._debounceMs = options.debounceMs ?? 80;
+    this._dedupe = options.dedupe !== false;
     this._worker = null;
     this._ready = false;
     this._disposed = false;
     this._mode = "native";
     this._renderer = null;
+    this._contextState = null;
     this._listeners = new Map();
-    this._timer = null;
-    this._timerTask = null;
+    // Pending coalesced render: { task, cancelTimer, promise, resolve }.
+    this._pending = null;
+    // Dedup key of the last submitted render (see the module header), or null.
+    this._lastKey = null;
     this._initWaiter = null;
     this._pixelWaiters = [];
     this._queued = null;
@@ -430,6 +515,10 @@ export class RastergeistClient {
   get sketch() { return this._sketch; }
   /** True when the last render used the 3-band True-Color (RGB) path. */
   get rgb() { return isRgbOpts(this.lastRenderOpts); }
+  /** Latest worker WebGL context state ("active", "lost", "restoring", "failed"), or null before any report. */
+  get contextState() { return this._contextState; }
+  /** True while a `scheduleRender()` is waiting to fire. */
+  get renderPending() { return this._pending !== null; }
 
   init(canvas, opts = {}) {
     if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
@@ -534,6 +623,14 @@ export class RastergeistClient {
       return;
     }
     if (m.type === "fallback") this._mode = "patches";
+    if (m.type === "context") {
+      this._contextState = m.state ?? null;
+      // A failed context dropped the query; lost/restoring keep it (the worker resubmits it).
+      if (m.state === "failed") this._lastKey = null;
+    }
+    // (`cancelled` only answers the client's own `cancel()`, which already dropped the key; a
+    // late reply must not drop the key of a render submitted after it.)
+    if (m.type === "error" || m.type === "fallback") this._lastKey = null;
     if (m.type === "error") {
       const err = new Error(m.message);
       if (this._initWaiter) {
@@ -582,6 +679,7 @@ export class RastergeistClient {
 
   _onWorkerError(e) {
     if (this._disposed) return;
+    this._lastKey = null;
     const message = e?.message ?? String(e);
     const err = new Error("Worker error: " + message);
     if (this._initWaiter) {
@@ -598,6 +696,8 @@ export class RastergeistClient {
     const msg = { type: "camera", bounds, width, height };
     if (opts?.dpr) msg.dpr = opts.dpr;
     if (opts && hasOwn(opts, "reverseWheel")) msg.reverseWheel = Boolean(opts.reverseWheel);
+    // A reversing wheel may abort the in-flight query; an identical re-render must then post.
+    if (msg.reverseWheel) this._lastKey = null;
     return this._post(msg);
   }
 
@@ -662,54 +762,149 @@ export class RastergeistClient {
     return { msg, mode, style };
   }
 
+  /**
+   * Submit a render now, unconditionally (no dedup; use `requestRender` for that). Returns true
+   * when posted; false when disposed or queued until `ready`. It still records the dedup key.
+   */
   render(opts = {}) {
-    this.cancelPendingRender();
-    if (this._disposed) return false;
+    return this._submitNow(opts, true).status === "submitted";
+  }
+
+  /**
+   * Deduplicating `render()`: posts only when the canonical request differs from the last
+   * submitted render (or `opts.force`), and returns a `RenderResult` (`{ status, renderId }`).
+   * Any pending `scheduleRender()` is superseded and resolves with this same result. Throws
+   * synchronously on formula/option errors (a superseded schedule then resolves "error").
+   */
+  requestRender(opts = {}) {
+    return this._submitNow(opts, false);
+  }
+
+  _submitNow(opts, force) {
+    const pending = this._takePending();
+    let result;
+    try {
+      result = this._submit(opts, force);
+    } catch (error) {
+      pending?.resolve({ status: "error", renderId: this._renderSeq, error });
+      throw error;
+    }
+    pending?.resolve(result);
+    return result;
+  }
+
+  _submit(opts, forceSubmit = false) {
+    if (this._disposed) return { status: "disposed", renderId: this._renderSeq };
     const { msg, mode, style } = this._buildRenderMessage(opts); // throws synchronously on formula errors
+    const key = renderKey(msg);
     this._mode = mode;
     this.lastStyle = style;
     const saved = { ...opts, mode };
     delete saved.forceReplay;
     delete saved.coldReload;
+    delete saved.force;
     delete saved.type;
     if (opts.type === "xyzTile" || opts.type === "run") saved.type = opts.type;
     this.lastRenderOpts = saved;
+    const force = forceSubmit || !this._dedupe || Boolean(opts.force || opts.forceReplay || opts.coldReload);
+    const last = this._lastKey;
+    if (!force && last && last.base === key.base && last.style === key.style) {
+      return { status: "deduped", renderId: this._renderSeq };
+    }
+    this._lastKey = key;
     msg.viewportId = ++this._renderSeq;
     this._sketch = null;
     if (!this._ready) {
       this._queued = msg;
-      return false;
+      return { status: "queued", renderId: msg.viewportId };
     }
-    return this._post(msg);
+    // A render posted from a `ready` listener supersedes the queued pre-ready one.
+    this._queued = null;
+    return { status: this._post(msg) ? "submitted" : "disposed", renderId: msg.viewportId };
   }
 
-  scheduleRender(optsOrFactory, delayMs = this._debounceMs) {
-    if (this._disposed) return;
-    this.cancelPendingRender();
-    this._timerTask = () => {
+  /**
+   * Trailing-edge, latest-wins coalesced render. `delayOrOptions` is a delay in ms (default
+   * `debounceMs`) or `{ delayMs, frame, force }`; `frame: true` fires on the next animation
+   * frame. Every call made while one is pending restarts the wait, replaces the options and
+   * returns the same promise, resolved with the eventual `RenderResult` (never rejected).
+   */
+  scheduleRender(optsOrFactory, delayOrOptions) {
+    if (this._disposed) return Promise.resolve({ status: "disposed", renderId: this._renderSeq });
+    const o = typeof delayOrOptions === "object" && delayOrOptions !== null ? delayOrOptions : { delayMs: delayOrOptions };
+    const delayMs = o.delayMs ?? this._debounceMs;
+    let pending = this._pending;
+    if (pending) {
+      pending.cancelTimer();
+    } else {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      pending = this._pending = { task: null, force: false, cancelTimer: () => {}, promise, resolve };
+    }
+    // An explicit force anywhere in the batch survives later unforced calls.
+    pending.force ||= Boolean(o.force);
+    pending.task = () => {
       const opts = typeof optsOrFactory === "function" ? optsOrFactory() : optsOrFactory;
-      if (opts) this.render(opts);
+      if (!opts) return { status: "skipped", renderId: this._renderSeq };
+      return this._submit(opts, pending.force);
     };
-    this._timer = setTimeout(() => {
-      const task = this._timerTask;
-      this._timer = null;
-      this._timerTask = null;
-      task?.();
-    }, delayMs);
+    const fire = () => { if (this._pending === pending) this._runPending(); };
+    if (o.frame) {
+      pending.cancelTimer = onNextFrame(fire);
+    } else {
+      const id = setTimeout(fire, delayMs);
+      pending.cancelTimer = () => clearTimeout(id);
+    }
+    return pending.promise;
   }
 
-  flushPendingRender() {
-    if (!this._timer) return false;
-    const task = this._timerTask;
-    this.cancelPendingRender();
-    task?.();
+  _takePending() {
+    const p = this._pending;
+    if (!p) return null;
+    this._pending = null;
+    p.cancelTimer();
+    return p;
+  }
+
+  _runPending() {
+    const p = this._takePending();
+    if (!p) return false;
+    let result;
+    try {
+      result = p.task();
+    } catch (error) {
+      result = { status: "error", renderId: this._renderSeq, error };
+    }
+    p.resolve(result);
     return true;
   }
 
+  /** Runs any pending scheduled render now; returns false if none was pending. */
+  flushPendingRender() {
+    return this._runPending();
+  }
+
+  /** Drops any pending scheduled render; its promise resolves `{ status: "cancelled" }`. */
   cancelPendingRender() {
-    if (this._timer) clearTimeout(this._timer);
-    this._timer = null;
-    this._timerTask = null;
+    this._takePending()?.resolve({ status: "cancelled", renderId: this._renderSeq });
+  }
+
+  /**
+   * Forget the dedup key so the next `render()` posts even if identical. Call it after anything
+   * outside this client changed what the worker shows.
+   */
+  invalidateRender() {
+    this._lastKey = null;
+  }
+
+  /** Mirror a posted `nativeStyle` into the dedup key exactly as the worker merges it. */
+  _restyleKey(posted) {
+    const last = this._lastKey;
+    if (!last) return;
+    const styleObj = { ...last.styleObj, ...posted };
+    if (hasOwn(posted, "rampKind") && !hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = null;
+    if (hasOwn(posted, "rampKind") && !hasOwn(posted, "discrete")) styleObj.discrete = null;
+    this._lastKey = { base: last.base, styleObj, style: objectKey(styleObj, null) };
   }
 
   setStyle(style = {}) {
@@ -729,7 +924,11 @@ export class RastergeistClient {
     // vmin/vmax/gamma needs a re-render; resampling alone stays a zero-GET GPU update.
     const restretch = rgb && RGB_STRETCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== prev[k]);
     if (this._mode === "native" && !restretch) {
-      if (this._ready) this._post({ type: "nativeStyle", style: rgb ? { ...merged, discrete: false } : { ...merged } });
+      if (this._ready) {
+        const posted = rgb ? { ...merged, discrete: false } : { ...merged };
+        this._post({ type: "nativeStyle", style: posted });
+        this._restyleKey(posted);
+      }
     } else if (this.lastRenderOpts) {
       this.render(this.lastRenderOpts);
     }
@@ -738,6 +937,7 @@ export class RastergeistClient {
 
   setMeshOverlay(enabled) {
     if (this.lastRenderOpts) this.lastRenderOpts.mesh = Boolean(enabled);
+    this._lastKey = null;
     return this._post({ type: "mesh", enabled: Boolean(enabled) });
   }
 
@@ -755,6 +955,7 @@ export class RastergeistClient {
   cancel() {
     this.cancelPendingRender();
     this._queued = null;
+    this._lastKey = null;
     return this._post({ type: "cancel" });
   }
 
@@ -792,6 +993,7 @@ export class RastergeistClient {
       return Promise.reject(e);
     }
     this.cancelPendingRender();
+    this._lastKey = null; // the probe supersedes the worker's active query
     const seq = ++this._requestSeq;
     const timeoutMs = opts.timeoutMs ?? 20000;
     return new Promise((resolve, reject) => {
@@ -820,8 +1022,9 @@ export class RastergeistClient {
     this._disposed = true;
     if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
     this._ready = false;
-    this.cancelPendingRender();
+    this._takePending()?.resolve({ status: "disposed", renderId: this._renderSeq });
     this._queued = null;
+    this._lastKey = null;
     const err = new Error("RastergeistClient disposed");
     if (this._initWaiter) {
       const w = this._initWaiter;

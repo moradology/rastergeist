@@ -128,10 +128,55 @@ function getCloudCover(item) {
     const value = item.properties?.["eo:cloud_cover"];
     return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
+function computeItemMeta(item) {
+    return {
+        bounds3857: bboxTo3857(item.bbox),
+        timestamp: getItemTimestamp(item),
+        cloud: getCloudCover(item),
+    };
+}
+/** A lookup that memoizes `computeItemMeta` for the lifetime of one call. */
+function perCallMeta() {
+    const cache = new Map();
+    return (item) => {
+        let meta = cache.get(item);
+        if (!meta) {
+            meta = computeItemMeta(item);
+            cache.set(item, meta);
+        }
+        return meta;
+    };
+}
+/**
+ * An `Error` whose `name` is `"AbortError"` or `"TimeoutError"` (a `DOMException` where the
+ * runtime provides one), matching what `fetch` rejects with for aborted signals.
+ */
+function namedError(name, message) {
+    if (typeof DOMException === "function")
+        return new DOMException(message, name);
+    const err = new Error(message);
+    err.name = name;
+    return err;
+}
+/** The rejection value for an aborted caller `signal`: its `reason` when that is an error. */
+function abortReason(signal) {
+    const reason = signal.reason;
+    return reason instanceof Error || (typeof DOMException === "function" && reason instanceof DOMException)
+        ? reason
+        : namedError("AbortError", "STAC search aborted");
+}
+/** True for rejections caused by an abort signal (`AbortError`), not a timeout or HTTP error. */
+export function isAbortError(err) {
+    return typeof err === "object" && err !== null && err.name === "AbortError";
+}
+/** True for rejections caused by `timeoutMs` elapsing (`TimeoutError`). */
+export function isTimeoutError(err) {
+    return typeof err === "object" && err !== null && err.name === "TimeoutError";
+}
 /**
  * Query any STAC API `/search` endpoint via HTTP POST.
  */
-export async function searchStac(endpoint, req, fetchImpl = fetch) {
+export async function searchStac(endpoint, req, fetchImpl = fetch, opts = {}) {
     const resp = await fetchImpl(endpoint, {
         method: "POST",
         headers: {
@@ -139,6 +184,7 @@ export async function searchStac(endpoint, req, fetchImpl = fetch) {
             Accept: "application/geo+json, application/json",
         },
         body: JSON.stringify(req),
+        ...(opts.signal ? { signal: opts.signal } : {}),
     });
     if (!resp.ok) {
         let detail = "";
@@ -167,6 +213,9 @@ export async function searchStac(endpoint, req, fetchImpl = fetch) {
  * (`result[0]` = lowest priority / bottom, `result[n - 1]` = highest priority / top).
  */
 export function filterAndOrderStacItems(items, filter = {}) {
+    return orderStacItems(items, filter, perCallMeta());
+}
+function orderStacItems(items, filter, metaOf) {
     const { maxCloudCover, dateRange, sortBy = "cloud", dedupeByGridCode = true, maxScenes, requiredAssets = [], requireCogHttps = true, } = filter;
     const startMs = parseTimestamp(dateRange?.start);
     const endMs = parseTimestamp(dateRange?.end);
@@ -174,12 +223,12 @@ export function filterAndOrderStacItems(items, filter = {}) {
         if (!item || !item.assets || !item.properties)
             return false;
         if (typeof maxCloudCover === "number" && Number.isFinite(maxCloudCover)) {
-            const cloud = getCloudCover(item);
+            const cloud = metaOf(item).cloud;
             if (cloud === null || cloud > maxCloudCover)
                 return false;
         }
         if (startMs !== null || endMs !== null) {
-            const ts = getItemTimestamp(item);
+            const ts = metaOf(item).timestamp;
             if (ts === null)
                 return false;
             if (startMs !== null && ts < startMs)
@@ -204,10 +253,12 @@ export function filterAndOrderStacItems(items, filter = {}) {
     // Sort best-first (highest priority at index 0) so deduplication and maxScenes
     // keep the highest-priority candidates deterministically.
     const bestFirst = [...filtered].sort((a, b) => {
-        const cloudA = getCloudCover(a) ?? Number.POSITIVE_INFINITY;
-        const cloudB = getCloudCover(b) ?? Number.POSITIVE_INFINITY;
-        const tsA = getItemTimestamp(a) ?? Number.NEGATIVE_INFINITY;
-        const tsB = getItemTimestamp(b) ?? Number.NEGATIVE_INFINITY;
+        const metaA = metaOf(a);
+        const metaB = metaOf(b);
+        const cloudA = metaA.cloud ?? Number.POSITIVE_INFINITY;
+        const cloudB = metaB.cloud ?? Number.POSITIVE_INFINITY;
+        const tsA = metaA.timestamp ?? Number.NEGATIVE_INFINITY;
+        const tsB = metaB.timestamp ?? Number.NEGATIVE_INFINITY;
         if (sortBy === "newest") {
             if (tsA !== tsB)
                 return tsB - tsA;
@@ -261,18 +312,21 @@ function computeAddOffset(scale, offset) {
  * `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
  */
 export function buildRastergeistMosaic(items, opts = {}) {
+    return buildMosaicWithMeta(items, opts, perCallMeta());
+}
+function buildMosaicWithMeta(items, opts, metaOf) {
     const assetKeys = opts.assets && opts.assets.length > 0 ? [...opts.assets] : ["red", "nir"];
     if (assetKeys.length > MAX_SCENE_INPUTS) {
         throw new RangeError(`At most ${MAX_SCENE_INPUTS} assets per mosaic scene (got ${assetKeys.length})`);
     }
     const bandNames = opts.bandNames ?? {};
     const ordered = opts.filter
-        ? filterAndOrderStacItems(items, {
+        ? orderStacItems(items, {
             ...opts.filter,
             requiredAssets: opts.filter.requiredAssets
                 ? Array.from(new Set([...opts.filter.requiredAssets, ...assetKeys]))
                 : assetKeys,
-        })
+        }, metaOf)
         : [...items];
     const excluded = [];
     const candidates = [];
@@ -304,13 +358,17 @@ export function buildRastergeistMosaic(items, opts = {}) {
             excluded.push({ id: item.id, reason: "missing-asset" });
             continue;
         }
-        const bounds3857 = bboxTo3857(item.bbox);
+        const meta = metaOf(item);
+        // Copied: cached catalog metadata must never be aliased into caller-visible results.
+        const bounds3857 = meta.bounds3857
+            ? [...meta.bounds3857]
+            : undefined;
         candidates.push({
             inputs,
             ...(bounds3857 ? { bounds3857 } : {}),
             id: item.id,
             epsg: extractEpsg(item),
-            cloudCover: getCloudCover(item),
+            cloudCover: meta.cloud,
             datetime: item.properties?.datetime ?? null,
             gridCode: item.properties?.["grid:code"] ?? null,
             rasterBands,
@@ -395,6 +453,19 @@ export function buildRastergeistMosaic(items, opts = {}) {
  * pan/zoom coverage. Tracks queried EPSG:3857 regions so panning within already-covered
  * bounds makes 0 STAC API calls, and strictly pre-filters items by bbox intersection
  * before building `render({ mosaic })` payloads so the engine never probes off-screen COGs.
+ *
+ * Invariants:
+ * - Bounded memory: at most `maxItems` items (true LRU, touched on insert and visibility) and
+ *   `maxRegions` covered regions.
+ * - Coverage never lies: a region counts as covered only while every item its search returned
+ *   is still cached; evicting one drops the region.
+ * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
+ *   in-flight search's padded bounds (same cloud/datetime/limit parameters) share it.
+ * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
+ *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
+ *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
+ * - Items are treated as immutable: their EPSG:3857 bbox, timestamp and cloud cover are derived
+ *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export class LazyStacCatalog {
     endpoint;
@@ -404,10 +475,24 @@ export class LazyStacCatalog {
     baseDatetime;
     padFraction;
     fetchImpl;
+    maxItems;
+    maxRegions;
+    timeoutMs;
+    /** Insertion order is recency order: the first entry is the least recently used. */
     itemsById = new Map();
+    /** Least recently hit first. */
     fetchedRegions = [];
+    inFlight = new Set();
+    metaOf = (item) => {
+        const entry = this.itemsById.get(item.id);
+        return entry && entry.item === item ? entry.meta : computeItemMeta(item);
+    };
     stacQueries = 0;
     cacheHits = 0;
+    /** `ensureCoverage` calls that joined an in-flight search instead of issuing a POST. */
+    sharedRequests = 0;
+    /** Items evicted by the `maxItems` bound. */
+    evictedItems = 0;
     constructor(opts = {}) {
         this.endpoint = opts.endpoint ?? EARTH_SEARCH_V1_ENDPOINT;
         this.collections = opts.collections ?? ["sentinel-2-l2a"];
@@ -419,51 +504,94 @@ export class LazyStacCatalog {
                 ? opts.padFraction
                 : 0.25;
         this.fetchImpl = opts.fetchImpl ?? fetch;
+        this.maxItems = positiveInteger(opts.maxItems, 2000);
+        this.maxRegions = positiveInteger(opts.maxRegions, 256);
+        this.timeoutMs =
+            typeof opts.timeoutMs === "number" && opts.timeoutMs >= 0 ? opts.timeoutMs : 15000;
     }
     get size() {
         return this.itemsById.size;
     }
-    allItems() {
-        return Array.from(this.itemsById.values());
+    /** Number of remembered covered regions. */
+    get regionCount() {
+        return this.fetchedRegions.length;
     }
+    /** Number of STAC searches currently in flight. */
+    get pendingRequests() {
+        return this.inFlight.size;
+    }
+    allItems() {
+        return Array.from(this.itemsById.values(), (entry) => entry.item);
+    }
+    /** Aborts every in-flight search (waiters reject with an `AbortError`) and empties the cache. */
     clear() {
+        this.abort();
         this.itemsById.clear();
-        this.fetchedRegions.length = 0;
+        this.fetchedRegions = [];
         this.stacQueries = 0;
         this.cacheHits = 0;
+        this.sharedRequests = 0;
+        this.evictedItems = 0;
+    }
+    /** Aborts every in-flight search; all of their waiters reject with an `AbortError`. */
+    abort() {
+        for (const search of [...this.inFlight]) {
+            this.inFlight.delete(search);
+            search.controller.abort(namedError("AbortError", "STAC search aborted"));
+        }
     }
     isCovered(viewportBounds3857) {
-        return this.fetchedRegions.some((region) => bboxContains(region, viewportBounds3857));
+        const regions = this.fetchedRegions;
+        for (let i = regions.length - 1; i >= 0; i--) {
+            const region = regions[i];
+            if (bboxContains(region.bounds, viewportBounds3857)) {
+                if (i !== regions.length - 1) {
+                    regions.splice(i, 1);
+                    regions.push(region);
+                }
+                return true;
+            }
+        }
+        return false;
     }
     addItems(items, coveredBounds3857) {
+        const region = coveredBounds3857
+            ? {
+                bounds: [coveredBounds3857[0], coveredBounds3857[1], coveredBounds3857[2], coveredBounds3857[3]],
+                itemIds: new Set(),
+            }
+            : undefined;
         let added = 0;
         for (const item of items) {
             if (!item || typeof item.id !== "string" || !item.id)
                 continue;
-            if (!this.itemsById.has(item.id))
+            const prev = this.itemsById.get(item.id);
+            if (prev)
+                this.itemsById.delete(item.id);
+            else
                 added++;
-            this.itemsById.set(item.id, item);
+            const entry = {
+                item,
+                meta: prev && prev.item === item ? prev.meta : computeItemMeta(item),
+                regions: prev ? prev.regions : new Set(),
+            };
+            this.itemsById.set(item.id, entry);
+            if (region) {
+                region.itemIds.add(item.id);
+                entry.regions.add(region);
+            }
         }
-        if (coveredBounds3857) {
-            this.fetchedRegions.push([
-                coveredBounds3857[0],
-                coveredBounds3857[1],
-                coveredBounds3857[2],
-                coveredBounds3857[3],
-            ]);
-        }
+        if (region)
+            this.addRegion(region);
+        this.evictItems();
         return added;
     }
     async ensureCoverage(viewportBounds3857, opts = {}) {
+        if (opts.signal?.aborted)
+            throw abortReason(opts.signal);
         if (!opts.force && this.isCovered(viewportBounds3857)) {
             this.cacheHits++;
-            return {
-                fetched: false,
-                added: 0,
-                totalCached: this.itemsById.size,
-                stacQueries: this.stacQueries,
-                cacheHits: this.cacheHits,
-            };
+            return this.result(false, false, 0);
         }
         const spanX = viewportBounds3857[2] - viewportBounds3857[0];
         const spanY = viewportBounds3857[3] - viewportBounds3857[1];
@@ -490,22 +618,161 @@ export class LazyStacCatalog {
             ...(opts.datetime ?? this.baseDatetime ? { datetime: opts.datetime ?? this.baseDatetime } : {}),
             ...(query ? { query } : {}),
         };
-        const collection = await searchStac(this.endpoint, req, this.fetchImpl);
-        this.stacQueries++;
-        const added = this.addItems(collection.features, paddedBounds);
+        const key = JSON.stringify([req.collections, req.limit, req.datetime ?? null, req.query ?? null]);
+        for (const search of this.inFlight) {
+            if (search.key === key && bboxContains(search.bounds, viewportBounds3857)) {
+                this.sharedRequests++;
+                return this.wait(search, opts.signal, true);
+            }
+        }
+        const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
+        return this.wait(this.startSearch(key, paddedBounds, req, timeoutMs), opts.signal, false);
+    }
+    visibleItems(viewportBounds3857) {
+        const hits = [];
+        for (const entry of this.itemsById.values()) {
+            const b = entry.meta.bounds3857;
+            if (b !== undefined && bboxesIntersect(b, viewportBounds3857))
+                hits.push(entry);
+        }
+        // LRU touch after the scan: re-inserting during iteration would revisit entries.
+        for (const entry of hits) {
+            this.itemsById.delete(entry.item.id);
+            this.itemsById.set(entry.item.id, entry);
+        }
+        return hits.map((entry) => entry.item);
+    }
+    buildVisibleMosaic(viewportBounds3857, opts = {}) {
+        const visible = this.visibleItems(viewportBounds3857);
+        return buildMosaicWithMeta(visible, opts, this.metaOf);
+    }
+    result(fetched, shared, added) {
         return {
-            fetched: true,
+            fetched,
+            shared,
             added,
             totalCached: this.itemsById.size,
             stacQueries: this.stacQueries,
             cacheHits: this.cacheHits,
         };
     }
-    visibleItems(viewportBounds3857) {
-        return selectVisibleItems(this.allItems(), viewportBounds3857);
+    startSearch(key, bounds, req, timeoutMs) {
+        const controller = new AbortController();
+        let timer;
+        if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+            timer = setTimeout(() => controller.abort(namedError("TimeoutError", `STAC search timed out after ${timeoutMs} ms`)), timeoutMs);
+        }
+        // Rejects as soon as the controller aborts, even if `fetchImpl` ignores the signal.
+        const aborted = new Promise((_, reject) => {
+            controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+        });
+        const response = searchStac(this.endpoint, req, this.fetchImpl, { signal: controller.signal });
+        response.catch(() => undefined);
+        const search = {
+            key,
+            bounds,
+            controller,
+            waiters: 0,
+            settled: false,
+            promise: Promise.race([response, aborted])
+                .then((collection) => {
+                this.stacQueries++;
+                const added = this.addItems(collection.features, bounds);
+                return this.result(true, false, added);
+            })
+                .finally(() => {
+                search.settled = true;
+                clearTimeout(timer);
+                this.inFlight.delete(search);
+            }),
+        };
+        search.promise.catch(() => undefined);
+        this.inFlight.add(search);
+        return search;
     }
-    buildVisibleMosaic(viewportBounds3857, opts = {}) {
-        const visible = this.visibleItems(viewportBounds3857);
-        return buildRastergeistMosaic(visible, opts);
+    wait(search, signal, shared) {
+        search.waiters++;
+        const shape = (r) => (shared ? { ...r, shared: true } : r);
+        if (!signal)
+            return search.promise.then(shape);
+        return new Promise((resolve, reject) => {
+            let done = false;
+            const onAbort = () => {
+                if (done)
+                    return;
+                done = true;
+                reject(abortReason(signal));
+                this.release(search);
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            search.promise.then((r) => {
+                if (done)
+                    return;
+                done = true;
+                signal.removeEventListener("abort", onAbort);
+                resolve(shape(r));
+            }, (err) => {
+                if (done)
+                    return;
+                done = true;
+                signal.removeEventListener("abort", onAbort);
+                reject(err);
+            });
+        });
     }
+    /** One waiter abandoned `search`; abort the request once nobody is waiting for it. */
+    release(search) {
+        search.waiters--;
+        if (search.waiters > 0 || search.settled)
+            return;
+        this.inFlight.delete(search);
+        search.controller.abort(namedError("AbortError", "STAC search abandoned by every caller"));
+    }
+    addRegion(region) {
+        const kept = [];
+        for (const r of this.fetchedRegions) {
+            if (!bboxContains(region.bounds, r.bounds)) {
+                kept.push(r);
+                continue;
+            }
+            // Subsumed: its claims move to the containing region, so evictions still invalidate it.
+            for (const id of r.itemIds) {
+                region.itemIds.add(id);
+                const entry = this.itemsById.get(id);
+                if (entry) {
+                    entry.regions.delete(r);
+                    entry.regions.add(region);
+                }
+            }
+        }
+        kept.push(region);
+        while (kept.length > this.maxRegions)
+            this.detachRegion(kept.shift());
+        this.fetchedRegions = kept;
+    }
+    detachRegion(region) {
+        for (const id of region.itemIds)
+            this.itemsById.get(id)?.regions.delete(region);
+    }
+    evictItems() {
+        if (this.itemsById.size <= this.maxItems)
+            return;
+        const invalid = new Set();
+        for (const [id, entry] of this.itemsById) {
+            if (this.itemsById.size <= this.maxItems)
+                break;
+            this.itemsById.delete(id);
+            this.evictedItems++;
+            for (const region of entry.regions)
+                invalid.add(region);
+        }
+        if (!invalid.size)
+            return;
+        this.fetchedRegions = this.fetchedRegions.filter((region) => !invalid.has(region));
+        for (const region of invalid)
+            this.detachRegion(region);
+    }
+}
+function positiveInteger(value, fallback) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
 }

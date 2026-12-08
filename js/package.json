@@ -22,6 +22,8 @@
     "host/worker.js",
     "host/expr.js",
     "host/gl_native.js",
+    "host/scheduler.js",
+    "host/fetch_timing.mjs",
     "host/wheel.js"
   ],
   "sideEffects": false,

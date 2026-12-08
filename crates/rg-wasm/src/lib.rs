@@ -1360,6 +1360,25 @@ pub extern "C" fn rg_fetch_end(handle: *mut EngineHandle, fetch_id: u64, ok: u32
     h.engine.fetch_end(FetchId(fetch_id), res);
 }
 
+/// Fail an in-flight fetch with a host-supplied UTF-8 reason (for example a
+/// header or idle-body timeout), so the query's error names the actual cause
+/// instead of the generic `host fetch failed`. Invalid UTF-8 is replaced.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_fetch_fail(handle: *mut EngineHandle, fetch_id: u64, msg: *const u8, len: usize) {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return;
+    };
+    let reason = unsafe { ffi_bytes(msg, len, 1) }
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let reason = if reason.is_empty() {
+        "host fetch failed".to_string()
+    } else {
+        reason
+    };
+    h.engine.fetch_end(FetchId(fetch_id), Err(reason));
+}
+
 /// Release an emitted fragment buffer after rendering completes, recycling its backing Vec
 /// back into the engine's fragment buffer pool.
 #[unsafe(no_mangle)]

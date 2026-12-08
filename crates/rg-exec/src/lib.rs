@@ -375,6 +375,17 @@ impl QueryProgram {
     }
 }
 
+/// Two-phase planning for analytics queries. Phase one plans the visible
+/// geometry and publishes its manifest, so the host can start drawing and
+/// fetching coverage; phase two, on the next poll, derives exact viewport
+/// analytics masks from that same geometry and schedules execution. First
+/// paint therefore never waits on mask construction, and analytics stay exact
+/// because the masks are built from the identical published layout.
+enum StagedView {
+    Mosaic(rg_plan::MosaicLayout),
+    Camera(rg_plan::NativeView),
+}
+
 struct ActiveQuery {
     id: QueryId,
     inputs: Vec<InputBinding>,
@@ -389,6 +400,9 @@ struct ActiveQuery {
     largest_admitted_output: usize,
     plan: Option<Plan>,
     pending_view: Option<Vec<u8>>,
+    /// Geometry already published as `NativeView` whose analytics masks and
+    /// schedule are built on the following poll (two-phase planning).
+    staged: Option<StagedView>,
     next_admit_idx: usize,
     resident_candidates: BTreeSet<usize>,
     prioritize_levels: bool,
@@ -1003,6 +1017,7 @@ impl Engine {
             largest_admitted_output: 0,
             plan: None,
             pending_view: None,
+            staged: None,
             next_admit_idx: 0,
             resident_candidates: BTreeSet::new(),
             prioritize_levels: false,
@@ -1023,7 +1038,15 @@ impl Engine {
             {
                 self.prepare_plan();
             }
-            self.reconcile_ranges();
+            // A staged (geometry-only) query adopts in-flight ranges once its
+            // plan exists, on the poll after its manifest.
+            if self
+                .query
+                .as_ref()
+                .is_none_or(|q| q.plan.is_some() || q.staged.is_none())
+            {
+                self.reconcile_ranges();
+            }
         }
         id
     }
@@ -1392,7 +1415,8 @@ impl Engine {
                 .any(|i| self.network.origin(i.source).is_some());
         q.prioritize_levels = matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. })
             || adaptive && matches!(q.target, Target::Native { .. });
-        let plan_res = match &mut q.target {
+        // Phase one stops after publishing geometry (`Ok(None)`).
+        let plan_res: Result<Option<Plan>, PlanError> = match &mut q.target {
             Target::Mosaic {
                 analytics,
                 camera,
@@ -1408,18 +1432,36 @@ impl Engine {
                         ..
                     }])
                 );
-                rg_plan::MosaicLayout::build(
-                    &self.sources,
-                    scenes,
-                    *camera,
-                    self.native_gpu_bytes,
-                    identity,
-                    have,
-                )
-                .and_then(|mut layout| {
+                let staged = match q.staged.take() {
+                    Some(StagedView::Mosaic(layout)) => Ok(Some(layout)),
+                    _ => rg_plan::MosaicLayout::build(
+                        &self.sources,
+                        scenes,
+                        *camera,
+                        self.native_gpu_bytes,
+                        identity,
+                        have,
+                    )
+                    .map(|layout| {
+                        self.native_stats.observe_view(&layout.view);
+                        manifest = Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
+                        if *analytics {
+                            q.staged = Some(StagedView::Mosaic(layout));
+                            None
+                        } else {
+                            Some(layout)
+                        }
+                    }),
+                };
+                staged.and_then(|layout| {
+                    let Some(mut layout) = layout else {
+                        return Ok(None);
+                    };
                     let program = q.program.scalar().expect("mosaics are scalar-only");
                     if *analytics {
                         let masks = layout.clip_masks(*camera, &self.sources, scenes)?;
+                        // Clipping adds its checked projections to the view's count.
+                        self.native_stats.proj_points = layout.view.proj_points;
                         let tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
                         let mut layers = BTreeMap::new();
                         for (mask, &id) in masks.iter().zip(&layout.scene_ids) {
@@ -1441,7 +1483,6 @@ impl Engine {
                             &mut self.histogram_cache,
                         ));
                     }
-                    self.native_stats.observe_view(&layout.view);
                     let resident = |id: usize, t: &NativeTileSpec| {
                         have.get(&scenes[id].inputs)
                             .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
@@ -1465,82 +1506,99 @@ impl Engine {
                         },
                     )?;
                     q.underlay_units = coarse_units;
-                    manifest = Some((0, layout.view.pack_scenes(&layout.scene_ids)));
-                    Ok(plan)
+                    manifest.get_or_insert((0, None));
+                    Ok(Some(plan))
                 })
             }
             Target::Camera {
                 camera,
                 have,
                 analytics,
-            } => rg_plan::plan_native_view_with_residency(
-                &self.sources,
-                &q.inputs,
-                *camera,
-                self.native_gpu_bytes,
-                have,
-            )
-            .and_then(|mut view| {
-                self.native_stats.tiles_visible = view.tiles.len() as u64;
-                self.native_stats.mesh_verts =
-                    view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
-                self.native_stats.mesh_tris = view
-                    .tiles
-                    .iter()
-                    .map(|t| (t.indices.len() / 3) as u64)
-                    .sum();
-                self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
-                let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                if let (true, Some(program)) = (*analytics, q.program.scalar()) {
-                    // Underlay tiles get empty masks, so coarse units never count.
-                    let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
-                    let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
-                        self.histogram_cache.select(
-                            &q.inputs,
-                            program,
-                            q.output.histogram,
-                            self.cfg.streaming_band_rows,
-                        )
-                    });
-                    q.native_hist = Some(NativeHistogram::new(
-                        masks,
-                        &tiles,
-                        &mut self.histogram_cache,
-                        layer,
-                    ));
-                }
-                self.native_stats.proj_points = view.proj_points;
-                let resident: BTreeSet<_> = have.iter().copied().collect();
-                let plan = Plan::build_selected_native_rows(
-                    &self.sources,
-                    &q.inputs,
-                    &tiles,
-                    self.cfg.streaming_band_rows,
-                    q.output.format,
-                    self.cfg.arena_bytes,
-                    |t| {
-                        if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
-                            NativeTileMode::Display
-                        } else if q.native_hist.as_ref().is_some_and(|h| {
-                            !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
-                        }) {
-                            NativeTileMode::HistogramOnly
+            } => {
+                let staged = match q.staged.take() {
+                    Some(StagedView::Camera(view)) => Ok(Some(view)),
+                    _ => rg_plan::plan_native_view_with_residency(
+                        &self.sources,
+                        &q.inputs,
+                        *camera,
+                        self.native_gpu_bytes,
+                        have,
+                    )
+                    .map(|view| {
+                        self.native_stats.tiles_visible = view.tiles.len() as u64;
+                        self.native_stats.mesh_verts =
+                            view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
+                        self.native_stats.mesh_tris = view
+                            .tiles
+                            .iter()
+                            .map(|t| (t.indices.len() / 3) as u64)
+                            .sum();
+                        self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
+                        manifest = Some((view.resolved_ifd, Some(view.pack())));
+                        if *analytics && q.program.scalar().is_some() {
+                            q.staged = Some(StagedView::Camera(view));
+                            None
                         } else {
-                            NativeTileMode::Skip
+                            Some(view)
                         }
-                    },
-                )?;
-                q.underlay_units = plan
-                    .units
-                    .iter()
-                    .take_while(|u| {
-                        u.native_tile
-                            .is_some_and(|t| t.primary_ifd != view.resolved_ifd)
-                    })
-                    .count();
-                manifest = Some((view.resolved_ifd, view.pack()));
-                Ok(plan)
-            }),
+                    }),
+                };
+                staged.and_then(|view| {
+                    let Some(mut view) = view else {
+                        return Ok(None);
+                    };
+                    let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
+                    if let (true, Some(program)) = (*analytics, q.program.scalar()) {
+                        // Underlay tiles get empty masks, so coarse units never count.
+                        let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
+                        let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
+                            self.histogram_cache.select(
+                                &q.inputs,
+                                program,
+                                q.output.histogram,
+                                self.cfg.streaming_band_rows,
+                            )
+                        });
+                        q.native_hist = Some(NativeHistogram::new(
+                            masks,
+                            &tiles,
+                            &mut self.histogram_cache,
+                            layer,
+                        ));
+                    }
+                    self.native_stats.proj_points = view.proj_points;
+                    let resident: BTreeSet<_> = have.iter().copied().collect();
+                    let plan = Plan::build_selected_native_rows(
+                        &self.sources,
+                        &q.inputs,
+                        &tiles,
+                        self.cfg.streaming_band_rows,
+                        q.output.format,
+                        self.cfg.arena_bytes,
+                        |t| {
+                            if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
+                                NativeTileMode::Display
+                            } else if q.native_hist.as_ref().is_some_and(|h| {
+                                !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
+                            }) {
+                                NativeTileMode::HistogramOnly
+                            } else {
+                                NativeTileMode::Skip
+                            }
+                        },
+                    )?;
+                    q.underlay_units = plan
+                        .units
+                        .iter()
+                        .take_while(|u| {
+                            u.native_tile
+                                .is_some_and(|t| t.primary_ifd != view.resolved_ifd)
+                        })
+                        .count();
+                    manifest.get_or_insert((view.resolved_ifd, None));
+                    Ok(Some(plan))
+                })
+            }
             Target::Native {
                 tiles,
                 have,
@@ -1584,7 +1642,7 @@ impl Engine {
                             .count();
                     }
                 }
-                plan
+                plan.map(Some)
             }
             Target::Window {
                 reproj: Some(target),
@@ -1595,8 +1653,9 @@ impl Engine {
                 target,
                 q.output.format,
                 self.cfg.arena_bytes,
-            ),
-            Target::Probe => Ok(Plan::empty()),
+            )
+            .map(Some),
+            Target::Probe => Ok(Some(Plan::empty())),
             Target::Window {
                 window,
                 reproj: None,
@@ -1607,14 +1666,26 @@ impl Engine {
                 self.cfg.streaming_band_rows,
                 q.output.format,
                 self.cfg.arena_bytes,
-            ),
+            )
+            .map(Some),
         };
         let plan_res = plan_res.and_then(|plan| {
-            let sim = plan.simulate_min(self.cfg.arena_bytes)?;
-            Ok((plan, sim))
+            plan.map(|plan| {
+                let sim = plan.simulate_min(self.cfg.arena_bytes)?;
+                Ok((plan, sim))
+            })
+            .transpose()
         });
         let (plan, sim) = match plan_res {
-            Ok(planned) => planned,
+            Ok(Some(planned)) => planned,
+            Ok(None) => {
+                // Phase one: publish the geometry now, plan on the next poll.
+                if let Some((ifd, Some(blob))) = manifest {
+                    q.stats.resolved_ifd = ifd;
+                    q.pending_view = Some(blob);
+                }
+                return;
+            }
             Err(e) => {
                 q.failed = Some(e.into());
                 return;
@@ -1669,7 +1740,9 @@ impl Engine {
         q.plan = Some(plan);
         if let Some((ifd, blob)) = manifest {
             q.stats.resolved_ifd = ifd;
-            q.pending_view = Some(blob);
+            if blob.is_some() {
+                q.pending_view = blob;
+            }
         }
     }
 
@@ -1769,8 +1842,14 @@ impl Engine {
             return Action::Idle;
         }
 
-        // Phase 2: Build static bipartite Plan (aligned or reprojected).
-        if self.query.as_ref().is_some_and(|q| q.plan.is_none()) {
+        // Phase 2: Build static bipartite Plan (aligned or reprojected). An
+        // analytics query publishes its geometry first and finishes planning on
+        // the next poll, so a pending manifest is always returned before that.
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|q| q.plan.is_none() && q.pending_view.is_none())
+        {
             self.prepare_plan();
             if let Some(q) = self.query.as_mut()
                 && let Some(err) = q.failed.take()
@@ -1779,7 +1858,9 @@ impl Engine {
                 self.teardown_active_query();
                 return Action::Failed { query, err };
             }
-            self.reconcile_ranges();
+            if self.query.as_ref().is_some_and(|q| q.plan.is_some()) {
+                self.reconcile_ranges();
+            }
         }
         if let Some(blob) = self.query.as_mut().and_then(|q| q.pending_view.take()) {
             return Action::NativeView(blob);

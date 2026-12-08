@@ -55,7 +55,7 @@ Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCame
 - `crates/rg-wasm`: Thin `cdylib` (`rg_submit_ir`, `rg_submit_native_3857`, `rg_submit_viewport_3857`, `rg_submit_xyz_tile`, header-only `rg_submit_probe` + `rg_source_bounds_3857`, `rg_inspect_3857`, raw C-ABI).
 - `crates/rg-sim`: Deterministic simulation harness (`SimNet`) testing chunking, reordering, coalescing, warm cache, cancellation, and reprojection.
 - `js/rastergeist.js`: Zero-dependency embeddable ES module (`RastergeistClient`, Web Mercator/camera/URL-hash helpers) with TypeScript declarations (`rastergeist.d.ts`).
-- `js/host`: Raw-WASM Web Worker (`worker.js`) + fluent expression builder & formula parser (`expr.js`).
+- `js/host`: Raw-WASM Web Worker (`worker.js`), its frame-slice scheduler / pace gate / fetch deadlines (`scheduler.js`), and the fluent expression builder & formula parser (`expr.js`).
 - `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).
 
 ## Native mosaics
@@ -65,6 +65,8 @@ Send the worker a `nativeMosaic3857` query with the same camera, expression and 
 Texture residency follows ordered source IDs, bands and expression bytes across pans and scene reordering. The worker uses the v2 mosaic manifest with an eight-word header and 84-byte tile records. The first two words are the magic `0x52474d32` and version `2`. Each record stores the level at byte 72 (fine `0`, underlay `1`) and painter index at byte 80. Single-scene callers and the original mosaic WASM export retain their original layouts.
 
 Run `cargo run --release -p rg-sim --example mosaic_bench` to compare sequential and mosaic execution on the same HTTP/1.1 link. The WebGL2 readback instructions are in [native_mosaic.mjs](js/tests/native_mosaic.mjs).
+
+Mosaics with viewport analytics stay responsive at high scene counts. The first poll publishes only geometry (`NativeView`). Exact occlusion masks are built on the next poll, and their cost grows with footprint edge length rather than overlap area. The worker bounds every synchronous stretch to one frame slice, upload backpressure always has a release path, and network waits have deadlines. The client deduplicates and coalesces render submissions. [docs/responsiveness.md](docs/responsiveness.md) describes these invariants and how a new integration inherits them. `node js/tests/bench_mosaic_first_paint.mjs` measures first paint against the audit scenarios.
 
 ## Local Development
 

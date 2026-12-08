@@ -120,6 +120,12 @@
       font-size: 0.72rem; color: var(--muted); line-height: 1.35;
       font-variant-numeric: tabular-nums;
     }
+    .alert {
+      font-size: 0.72rem; line-height: 1.35; color: #fecaca;
+      background: rgba(127, 29, 29, 0.35); border: 1px solid #7f1d1d; border-radius: 7px; padding: 6px 9px;
+    }
+    .alert.info { color: #fde68a; background: rgba(120, 53, 15, 0.35); border-color: #78350f; }
+    input.invalid { border-color: #f87171; }
     .zoom-ctrl {
       position: absolute; top: 14px; right: 14px;
       display: flex; flex-direction: column; gap: 6px;
@@ -175,10 +181,11 @@
           <label for="maxScenes">Max Scenes</label>
           <select id="maxScenes">
             <option value="2">2 scenes</option>
-            <option value="3">3 scenes</option>
-            <option value="4" selected>4 scenes</option>
-            <option value="5">5 scenes</option>
-            <option value="6">6 scenes</option>
+            <option value="4">4 scenes</option>
+            <option value="8" selected>8 scenes</option>
+            <option value="16">16 scenes</option>
+            <option value="32">32 scenes</option>
+            <option value="64">64 scenes</option>
           </select>
         </div>
       </div>
@@ -250,7 +257,8 @@
         <div class="empty-stack">Waiting for Earth Search STAC query…</div>
       </div>
 
-      <div class="status" id="status">Initializing WebGL2 Worker &amp; rg_wasm.wasm…</div>
+      <div class="alert" id="alert" role="alert" hidden></div>
+      <div class="status" id="status" aria-live="polite">Initializing WebGL2 Worker &amp; rg_wasm.wasm…</div>
     </div>
 
     <div class="zoom-ctrl">
@@ -260,10 +268,19 @@
   </div>
 
   <script type="module">
+    // Responsiveness rules for this demo:
+    // * Cached scenes render before any STAC /search is awaited; the search result re-renders
+    //   (`StacViewportController`), and identical submissions are deduplicated by the client.
+    // * Sliders/selects coalesce through `client.scheduleRender(..., { frame: true })`: at most
+    //   one mosaic build + render per animation frame, latest wins, unchanged requests post nothing.
+    // * Pointer/wheel input only mutates the camera; camera messages and overlay redraws run once
+    //   per animation frame, and the view size comes from a ResizeObserver (no layout reads in
+    //   input handlers).
     import {
       RastergeistClient, lonLatTo3857, viewportBounds, panCamera, zoomCameraAt,
     } from "./rastergeist.js";
     import { EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog } from "./stac/mosaic.js";
+    import { StacViewportController, createFrameBatcher, createStyleKeeper } from "./stac/viewport-controller.js";
 
     const PRESETS = {
       tahoe: { name: "Lake Tahoe (120°W UTM 10N/11N)", lon: -120.0, lat: 39.09, res: 240 },
@@ -273,6 +290,7 @@
       everest: { name: "Himalayas / Everest", lon: 86.92, lat: 27.99, res: 240 },
       patagonia: { name: "Patagonia", lon: -73.0, lat: -50.94, res: 260 },
     };
+    const DEFAULT_EXPR = "(nir - red) / (nir + red)";
 
     const $ = (id) => document.getElementById(id);
     const wrap = $("mapWrap");
@@ -287,41 +305,73 @@
     const catalog = new LazyStacCatalog({
       endpoint: EARTH_SEARCH_V1_ENDPOINT,
       collections: ["sentinel-2-l2a"],
-      limit: 50,
+      limit: 100,
       padFraction: 0.3,
+      maxItems: 2000,
+      timeoutMs: 15000,
     });
 
     const client = new RastergeistClient();
     let labels = [];
-    let submitTimer = null;
-    let stacSeq = 0;
     let currentMosaic = null;
+    let frameCleared = false;
+    let awaitingReveal = false;
 
     function fmtBytes(b) {
       if (b >= 1048576) return (b / 1048576).toFixed(2) + " MiB";
       if (b >= 1024) return (b / 1024).toFixed(1) + " KiB";
       return b + " B";
     }
+    const esc = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    const setStatus = (text) => { $("status").textContent = text; };
 
-    function getViewSize() {
-      return [Math.max(1, Math.floor(wrap.clientWidth)), Math.max(1, Math.floor(wrap.clientHeight))];
+    // Persistent HUD alerts (context loss, init/render failures) that 20 Hz progress text
+    // cannot overwrite. `kind` lets a later event clear only its own alert.
+    let alertKind = null;
+    function showAlert(kind, text, info = false) {
+      alertKind = kind;
+      const el = $("alert");
+      el.textContent = text;
+      el.classList.toggle("info", info);
+      el.hidden = false;
+    }
+    function clearAlert(kind) {
+      if (alertKind !== kind) return;
+      alertKind = null;
+      $("alert").hidden = true;
     }
 
-    function getBounds() {
-      const [w, h] = getViewSize();
-      return viewportBounds(cam.cx, cam.cy, cam.res, w, h);
+    // ---- View size: cached by ResizeObserver, never read in input handlers ----
+    let viewW = 1, viewH = 1, viewLeft = 0, viewTop = 0;
+    function measure() {
+      const r = wrap.getBoundingClientRect();
+      const w = Math.max(1, Math.floor(r.width)), h = Math.max(1, Math.floor(r.height));
+      const changed = w !== viewW || h !== viewH;
+      viewW = w; viewH = h; viewLeft = r.left; viewTop = r.top;
+      return changed;
     }
+    measure();
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(() => { if (measure()) onViewChanged(140); }).observe(wrap);
+    } else {
+      window.addEventListener("resize", () => { if (measure()) onViewChanged(140); });
+    }
+    const getViewSize = () => [viewW, viewH];
+    const getBounds = () => viewportBounds(cam.cx, cam.cy, cam.res, viewW, viewH);
 
+    // ---- Style: transiently empty/invalid vmin/vmax keep the last valid stretch ----
+    const readStyle = () => ({
+      rampKind: Number($("ramp").value),
+      vmin: $("vmin").valueAsNumber,
+      vmax: $("vmax").valueAsNumber,
+      resample: 1,
+    });
+    const styleKeeper = createStyleKeeper(readStyle());
     function currentStyle() {
-      return {
-        rampKind: Number($("ramp").value),
-        vmin: $("vmin").valueAsNumber,
-        vmax: $("vmax").valueAsNumber,
-        resample: 1,
-      };
-    }
-    function validStyle(style = currentStyle()) {
-      return Number.isFinite(style.vmin) && Number.isFinite(style.vmax) && style.vmin < style.vmax;
+      const { style, valid } = styleKeeper.resolve(readStyle());
+      $("vmin").classList.toggle("invalid", !valid);
+      $("vmax").classList.toggle("invalid", !valid);
+      return style;
     }
 
     function currentFilter() {
@@ -355,7 +405,9 @@
         gctx.fillText(label, x + 3, y);
       }
     }
+    const overlayFrame = createFrameBatcher(drawOverlay);
 
+    let stackKey = "";
     function renderSceneStack(mosaic) {
       const list = $("sceneList");
       const epsgs = mosaic.epsgCodes;
@@ -365,8 +417,13 @@
       const skipped = mosaic.excluded.filter((e) => e.reason === "band-scaling").length;
       $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached` +
         (skipped ? ` · ${skipped} skipped (different raster:bands scaling)` : "");
-      $("mStac").textContent = `${catalog.stacQueries} req · ${catalog.cacheHits} hit`;
+      $("mStac").textContent =
+        `${catalog.stacQueries} req · ${catalog.cacheHits} hit · ${catalog.sharedRequests} shared`;
 
+      // Rebuild the list only when the scene stack itself changed (slider drags often don't).
+      const key = mosaic.scenes.map((sc) => sc.id).join("|");
+      if (key === stackKey && list.childElementCount) return;
+      stackKey = key;
       if (!mosaic.scenes.length) {
         list.innerHTML = `<div class="empty-stack">No matching Sentinel-2 scenes in this viewport. Try raising Max Cloud Cover or clicking Query STAC.</div>`;
         return;
@@ -378,220 +435,238 @@
 
       // Display top-most scene first (highest painterOrder at top of visual stack).
       const topFirst = [...mosaic.scenes].reverse();
-      list.innerHTML = "";
+      const html = [];
       for (let i = 0; i < topFirst.length; i++) {
         const sc = topFirst[i];
-        const card = document.createElement("div");
-        card.className = "scene-item";
         const epsgLabel = sc.epsg ? `EPSG:${sc.epsg}` : "EPSG:?";
         const epsgCls = sc.epsg ? (epsgClassMap.get(sc.epsg) ?? "utm-a") : "utm-a";
         const cloudStr = sc.cloudCover !== null ? `${sc.cloudCover.toFixed(1)}% cloud` : "cloud n/a";
         const dateStr = sc.datetime ? sc.datetime.slice(0, 10) : "date n/a";
         const gridStr = sc.gridCode ? ` · ${sc.gridCode}` : "";
         const rankLabel = i === 0 ? `TOP · #${sc.painterOrder}` : `P${sc.painterOrder}`;
-
-        card.innerHTML = `
+        html.push(`<div class="scene-item">
           <div class="scene-top">
-            <span class="scene-id" title="${sc.id}">${sc.id}</span>
+            <span class="scene-id" title="${esc(sc.id)}">${esc(sc.id)}</span>
             <span class="badge ${epsgCls}">${epsgLabel}</span>
           </div>
           <div class="scene-meta">
-            <span>${cloudStr} · ${dateStr}${gridStr}</span>
+            <span>${esc(cloudStr + " · " + dateStr + gridStr)}</span>
             <span class="painter-pill">${rankLabel}</span>
           </div>
-        `;
-        list.appendChild(card);
+        </div>`);
       }
+      list.innerHTML = html.join("");
     }
 
-    function streamMosaic(mosaic) {
-      if (!client.ready) return;
+    // ---- Frame: clear when nothing matches, reveal once a new render draws ----
+    function clearFrame() {
+      if (!frameCleared) {
+        frameCleared = true;
+        client.cancel(); // stops streaming; also drops the client's dedup key
+        mapCanvas.style.visibility = "hidden";
+      }
+      awaitingReveal = false;
+      labels = [];
+      overlayFrame.request();
+      showStats(null);
+      $("mGets").textContent = "—";
+      $("mTime").textContent = "—";
+      $("mTiles").textContent = "—";
+    }
+    function revealFrame() {
+      if (!awaitingReveal) return;
+      awaitingReveal = false;
+      frameCleared = false;
+      mapCanvas.style.visibility = "";
+    }
+
+    /** Scene stack UI + render options for `mosaic`, or null when there is nothing to render. */
+    function prepare(mosaic) {
       currentMosaic = mosaic;
       renderSceneStack(mosaic);
       if (!mosaic.mosaic.length) {
-        client.cancel();
-        showStats(null);
-        $("status").textContent = "0 visible scenes match current filter — adjust cloud slider or pan.";
-        return;
+        clearFrame();
+        setStatus("0 visible scenes match the current filter — adjust the cloud slider or pan.");
+        return null;
       }
-      if (!validStyle()) {
-        $("status").textContent = "vmax must be greater than vmin";
-        return;
+      const style = currentStyle();
+      if (!style) {
+        setStatus("vmax must be greater than vmin");
+        return null;
       }
-      const formula = $("exprInput").value.trim() || "(nir - red) / (nir + red)";
       const [w, h] = getViewSize();
-      try {
+      return {
         // `mosaic` is the builder's normalizeMosaic-shaped payload (painter order, bottom first).
-        client.render({
-          mosaic: mosaic.mosaic,
-          formula,
-          env: mosaic.formulaEnv,
-          bounds: getBounds(),
-          width: w,
-          height: h,
-          mesh: $("showMesh").checked,
-          arenaBytes: 32 << 20,
-          ...currentStyle(),
-        });
+        mosaic: mosaic.mosaic,
+        formula: $("exprInput").value.trim() || DEFAULT_EXPR,
+        env: mosaic.formulaEnv,
+        bounds: getBounds(),
+        width: w,
+        height: h,
+        mesh: $("showMesh").checked,
+        arenaBytes: 32 << 20,
+        ...style,
+      };
+    }
+
+    function onRenderResult(result, mosaic) {
+      if (result.status === "submitted" || result.status === "queued") {
+        if (frameCleared) awaitingReveal = true;
+        showStats(null);
+        const crs = mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
+        setStatus(result.status === "queued"
+          ? `Queued ${mosaic?.scenes.length ?? 0}-scene mosaic until the worker is ready…`
+          : `Streaming ${mosaic?.scenes.length ?? 0}-scene mosaic (${crs})…`);
+      } else if (result.status === "error") {
+        setStatus("Formula error: " + (result.error?.message ?? String(result.error)));
+      }
+      // "deduped": that exact request is already streaming or complete — keep its HUD as is.
+    }
+
+    /** Immediate, deduplicated render (STAC refresh results, Enter in the expression box). */
+    function submitMosaic(mosaic) {
+      const opts = prepare(mosaic);
+      if (!opts) return;
+      let result;
+      try {
+        result = client.requestRender(opts);
       } catch (err) {
-        $("status").textContent = "Formula error: " + err.message;
+        setStatus("Formula error: " + err.message);
         return;
       }
-      showStats(null);
-      drawOverlay();
-      $("status").textContent =
-        `Streaming ${mosaic.scenes.length}-scene mosaic (${mosaic.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS"})…`;
+      onRenderResult(result, mosaic);
     }
 
-    async function refreshViewport({ forceStac = false, allowAutoFetch = true } = {}) {
-      const seq = ++stacSeq;
-      const bounds = getBounds();
-      const filter = currentFilter();
-      const shouldFetch = forceStac || (allowAutoFetch && $("autoFetchOnPan").checked && !catalog.isCovered(bounds));
-
-      if (shouldFetch) {
-        $("queryBtn").disabled = true;
-        $("status").textContent = "Querying Element84 Earth Search v1 for viewport…";
-        try {
-          // Query with a generous cloud cap (>=50%) so sliding the local cloud slider
-          // works instantaneously from the in-memory cache without re-querying STAC!
-          await catalog.ensureCoverage(bounds, {
-            force: forceStac,
-            maxCloudCover: Math.max(50, filter.maxCloudCover),
-          });
-        } catch (err) {
-          if (seq === stacSeq) {
-            $("status").textContent = "STAC error: " + err.message;
-          }
-          return;
-        } finally {
-          if (seq === stacSeq) $("queryBtn").disabled = false;
-        }
-      } else if (catalog.isCovered(bounds)) {
-        await catalog.ensureCoverage(bounds); // records cache hit with 0 network calls
-      }
-
-      if (seq !== stacSeq) return;
-      const mosaic = catalog.buildVisibleMosaic(bounds, {
-        assets: ["red", "nir"],
-        filter,
-      });
-      streamMosaic(mosaic);
+    /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
+    function scheduleLocalRender() {
+      if (catalog.size === 0) return;
+      let built = null;
+      void client.scheduleRender(() => prepare(built = controller.build()), { frame: true })
+        .then((result) => onRenderResult(result, built));
     }
 
-    function scheduleViewportUpdate(delayMs = 120) {
-      drawOverlay();
-      const [width, height] = getViewSize();
-      client.setCamera(getBounds(), width, height);
-      if (submitTimer) clearTimeout(submitTimer);
-      submitTimer = setTimeout(() => {
-        submitTimer = null;
-        void refreshViewport({ forceStac: false, allowAutoFetch: true });
+    const controller = new StacViewportController({
+      catalog,
+      getBounds,
+      getFilter: currentFilter,
+      render: (mosaic) => submitMosaic(mosaic),
+      autoFetch: () => $("autoFetchOnPan").checked,
+      queryButton: $("queryBtn"),
+      setStatus,
+      assets: ["red", "nir"],
+      stacCloudFloor: 50, // query >= 50% so the cloud slider filters the cache with no re-query
+    });
+
+    // ---- Camera: input mutates `cam`; one camera message + overlay draw per frame ----
+    let refreshTimer = null;
+    let refreshDelay = 140;
+    function scheduleRefresh(delayMs) {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void controller.refresh();
       }, delayMs);
+    }
+    function pushCamera() {
+      drawOverlay();
+      const [w, h] = getViewSize();
+      client.setCamera(getBounds(), w, h);
+    }
+    const cameraFrame = createFrameBatcher(() => {
+      pushCamera();
+      scheduleRefresh(refreshDelay);
+    });
+    function onViewChanged(delayMs) {
+      refreshDelay = delayMs;
+      cameraFrame.request();
     }
 
     function jumpToPreset(key) {
       const p = PRESETS[key] ?? PRESETS.tahoe;
-      const [x, y] = lonLatTo3857(p.lon, p.lat);
-      cam.cx = x;
-      cam.cy = y;
+      [cam.cx, cam.cy] = lonLatTo3857(p.lon, p.lat);
       cam.res = p.res;
       labels = [];
-      drawOverlay();
-      void refreshViewport({ forceStac: false, allowAutoFetch: true });
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+      pushCamera(); // instant reprojection of anything resident, before STAC answers
+      void controller.refresh();
     }
 
-    // Drag-to-pan
+    // Drag-to-pan (primary button only; capture loss ends the drag)
     let activePointerId = null;
     let lastX = 0;
     let lastY = 0;
     wrap.addEventListener("pointerdown", (e) => {
-      if (activePointerId !== null) return;
+      if (activePointerId !== null || e.button !== 0) return;
       if (e.target.closest(".hud") || e.target.closest(".zoom-ctrl")) return;
       activePointerId = e.pointerId;
       lastX = e.clientX;
       lastY = e.clientY;
       wrap.classList.add("dragging");
-      wrap.setPointerCapture(e.pointerId);
+      try {
+        wrap.setPointerCapture(e.pointerId);
+      } catch {
+        // The pointer was already released; pointerup/pointercancel still end the drag.
+      }
     });
     wrap.addEventListener("pointermove", (e) => {
       if (e.pointerId !== activePointerId) return;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
+      if (dx === 0 && dy === 0) return;
       lastX = e.clientX;
       lastY = e.clientY;
       Object.assign(cam, panCamera(cam, dx, dy));
-      scheduleViewportUpdate(140);
+      onViewChanged(140);
     });
     const endDrag = (e) => {
       if (e.pointerId !== activePointerId) return;
       activePointerId = null;
       wrap.classList.remove("dragging");
-      if (submitTimer) { clearTimeout(submitTimer); submitTimer = null; }
-      void refreshViewport({ forceStac: false, allowAutoFetch: true });
+      onViewChanged(0); // refresh right after the final camera frame
     };
     wrap.addEventListener("pointerup", endDrag);
     wrap.addEventListener("pointercancel", endDrag);
+    wrap.addEventListener("lostpointercapture", endDrag);
 
     // Pointer-anchored wheel zoom
     wrap.addEventListener("wheel", (e) => {
       if (e.target.closest(".hud")) return;
       e.preventDefault();
-      const [w, h] = getViewSize();
-      const rect = wrap.getBoundingClientRect();
-      const px = e.clientX - rect.left;
-      const py = e.clientY - rect.top;
-      Object.assign(cam, zoomCameraAt(cam, Math.pow(1.0018, e.deltaY), px, py, w, h, 5.0, 2500.0));
-      scheduleViewportUpdate(140);
+      const px = e.clientX - viewLeft;
+      const py = e.clientY - viewTop;
+      Object.assign(cam, zoomCameraAt(cam, Math.pow(1.0018, e.deltaY), px, py, viewW, viewH, 5.0, 2500.0));
+      onViewChanged(140);
     }, { passive: false });
 
-    $("zoomIn").onclick = () => { cam.res = Math.max(5.0, cam.res / 1.6); scheduleViewportUpdate(80); };
-    $("zoomOut").onclick = () => { cam.res = Math.min(2500.0, cam.res * 1.6); scheduleViewportUpdate(80); };
+    $("zoomIn").onclick = () => { cam.res = Math.max(5.0, cam.res / 1.6); onViewChanged(80); };
+    $("zoomOut").onclick = () => { cam.res = Math.min(2500.0, cam.res * 1.6); onViewChanged(80); };
 
     $("jumpPreset").onchange = (e) => jumpToPreset(e.target.value);
     $("resetBtn").onclick = () => jumpToPreset($("jumpPreset").value);
-    $("queryBtn").onclick = () => void refreshViewport({ forceStac: true, allowAutoFetch: true });
+    $("queryBtn").onclick = () => void controller.refresh({ forceStac: true });
 
     $("maxCloud").oninput = () => {
       $("maxCloudVal").textContent = `${$("maxCloud").value}%`;
-      if (catalog.size > 0) {
-        const mosaic = catalog.buildVisibleMosaic(getBounds(), {
-          assets: ["red", "nir"],
-          filter: currentFilter(),
-        });
-        streamMosaic(mosaic);
-      }
+      scheduleLocalRender();
     };
-    for (const id of ["sortBy", "maxScenes", "dedupeGrid"]) {
-      $(id).onchange = () => {
-        if (catalog.size > 0) {
-          const mosaic = catalog.buildVisibleMosaic(getBounds(), {
-            assets: ["red", "nir"],
-            filter: currentFilter(),
-          });
-          streamMosaic(mosaic);
-        }
-      };
-    }
+    for (const id of ["sortBy", "maxScenes", "dedupeGrid"]) $(id).onchange = scheduleLocalRender;
 
     $("showMesh").onchange = () => {
-      drawOverlay();
+      overlayFrame.request();
       client.setMeshOverlay($("showMesh").checked);
     };
 
     function styleChanged() {
-      const style = currentStyle();
-      if (!validStyle(style) || !client.lastRenderOpts) return;
+      const style = currentStyle(); // falls back to the last valid stretch while typing
+      if (!style || !client.lastRenderOpts || frameCleared) return;
       client.setStyle(style); // zero-GET GPU restyle; the sketch is re-binned, not recounted
     }
     $("ramp").onchange = styleChanged;
     $("vmin").oninput = styleChanged;
     $("vmax").oninput = styleChanged;
     $("exprInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && currentMosaic) streamMosaic(currentMosaic);
+      if (e.key === "Enter" && catalog.size > 0) submitMosaic(controller.build());
     });
-
-    window.addEventListener("resize", () => scheduleViewportUpdate(140));
 
     // Footprint precedence: each visible location is counted once, from the topmost scene whose
     // footprint covers it. These are not the displayed pixels: where that scene is nodata the
@@ -613,43 +688,87 @@
       if (!style) return;
       $("vmin").value = Number(style.vmin.toPrecision(4));
       $("vmax").value = Number(style.vmax.toPrecision(4));
+      currentStyle(); // record the new stretch as the last valid one
     };
     const showTiles = (p) => {
       if (p) $("mTiles").textContent = `${p.visible} / ${p.resident} (${fmtBytes(p.gpuBytes)})`;
     };
 
-    client.on("labels", (next) => {
-      labels = next;
-      drawOverlay();
-    });
-    client.on("view", (m) => showTiles(m.proof));
-    client.on("sketch", (e) => showStats(e.sketch));
-    client.on("ready", () => void refreshViewport({ forceStac: false, allowAutoFetch: true }));
-    client.on("progress", (m) => {
+    // Progress arrives at up to ~20 Hz; the HUD shows the latest once per frame.
+    let lastProgress = null;
+    const progressFrame = createFrameBatcher(() => {
+      const m = lastProgress;
+      if (!m) return;
       showTiles(m.proof);
       const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
       $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
       $("mGets").textContent = `${m.httpGets} GETs`;
-      $("status").textContent = `Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})`;
+      setStatus(`Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})`);
+    });
+
+    client.on("labels", (next) => {
+      if (frameCleared && !awaitingReveal) return; // a cleared frame shows no tile labels
+      labels = next;
+      overlayFrame.request();
+    });
+    client.on("view", (m) => {
+      revealFrame();
+      showTiles(m.proof);
+    });
+    client.on("sketch", (e) => showStats(e.sketch));
+    client.on("ready", () => {
+      clearAlert("init");
+      pushCamera();
+      void controller.refresh();
+    });
+    client.on("progress", (m) => {
+      revealFrame();
+      lastProgress = m;
+      progressFrame.request();
     });
     client.on("done", (m) => {
+      revealFrame();
+      lastProgress = null;
+      clearAlert("render");
       showTiles(m.proof);
       const s = m.stats;
       const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted > 0;
       $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
       $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
-      $("status").textContent = isWarm
+      setStatus(isWarm
         ? `Done — WARM CACHE HIT (0 HTTP GETs, ${currentMosaic?.scenes.length ?? 0} scenes)`
-        : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`;
+        : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`);
     });
     client.on("styled", (m) => {
-      $("status").textContent = `Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
+      setStatus(`Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`);
     });
+    client.on("context", (m) => {
+      if (m.state === "lost") {
+        showAlert("context", "WebGL context lost — waiting for the browser to restore it; the view will re-stream.", true);
+      } else if (m.state === "restoring") {
+        showAlert("context", "Restoring WebGL context…", true);
+      } else if (m.state === "failed") {
+        showAlert("context", "WebGL context could not be restored" + (m.reason ? `: ${m.reason}` : "") +
+          ". Reload the page to recover.");
+      } else if (m.state === "active") {
+        clearAlert("context");
+      }
+    });
+    client.on("restored", () => setStatus("WebGL context restored — re-streaming the current mosaic…"));
     client.on("error", (m) => {
-      $("status").textContent = (m.error !== undefined ? "Worker error: " : "Error: ") + m.message;
+      showAlert("render", (m.error !== undefined ? "Worker error: " : "Error: ") + m.message);
     });
-    client.init(mapCanvas).catch(() => {
-      // Reported through the "error" listener above.
+    client.on("renderError", (m) => {
+      showAlert("render", "Frame draw failed (streaming continues, next frame retries): " + m.message);
+    });
+
+    // STAC discovery starts now, in parallel with worker/WASM start-up; a render submitted
+    // before `ready` is queued by the client and posted on `ready`.
+    void controller.refresh();
+    client.init(mapCanvas).catch((err) => {
+      showAlert("init", "Initialization failed: " + (err?.message ?? String(err)) +
+        " — this demo needs WebGL2 and OffscreenCanvas support.");
+      setStatus("Renderer unavailable.");
     });
   </script>
 </body>
