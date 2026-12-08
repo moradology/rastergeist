@@ -90,11 +90,14 @@ impl WorkBudget {
 
 /// Output fragment pixel format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum PixelFormat {
     /// Packed RGBA8 (4 bytes/pixel), invalid pixels have alpha = 0.
     Rgba8,
     /// Raw little-endian f32 scalar values (4 bytes/pixel).
     F32,
+    /// Little-endian (finite value, validity) float pair.
+    Rg32f,
 }
 
 impl PixelFormat {
@@ -102,6 +105,7 @@ impl PixelFormat {
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Rgba8 | Self::F32 => 4,
+            Self::Rg32f => 8,
         }
     }
 }

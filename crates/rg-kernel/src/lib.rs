@@ -167,6 +167,8 @@ impl SourceWindow {
 /// Zero-copy view of a single decoded source row for one band, or a pre-resampled f32+mask row.
 #[derive(Clone, Copy)]
 pub enum RowView<'a> {
+    /// A sparse physical block still occupies its expression input slot.
+    Invalid,
     Raw {
         bytes: &'a [u8],
         sample_type: SampleType,
@@ -189,7 +191,17 @@ pub struct ColorRamp {
     pub lut: [[u8; 4]; 256],
 }
 
+/// Clamp and truncate a ramp coordinate, as used by the display packer.
+#[inline]
+pub fn lut_index(v: f32, min: f32, inv_span: f32) -> usize {
+    ((v - min) * inv_span).clamp(0.0, 255.0) as usize
+}
+
 impl ColorRamp {
+    pub fn fill_lut(&self, out: &mut [u8; 1024]) {
+        out.copy_from_slice(self.lut.as_flattened());
+    }
+
     pub fn grayscale(min: f32, max: f32) -> Self {
         let mut lut = [[0u8; 4]; 256];
         for (i, entry) in lut.iter_mut().enumerate() {
@@ -653,14 +665,7 @@ impl Frame {
                 out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
-            let t = (v - ramp.min) * inv_span;
-            let idx = if t <= 0.0 {
-                0usize
-            } else if t >= 255.0 {
-                255usize
-            } else {
-                t as usize
-            };
+            let idx = lut_index(v, ramp.min, inv_span);
             out[off..off + 4].copy_from_slice(&ramp.lut[idx]);
         }
     }
@@ -701,6 +706,29 @@ impl Frame {
                 t as usize
             };
             hist.bins[bin] += 1;
+        }
+    }
+
+    /// Write little-endian (value, validity) float pairs into four-byte-aligned storage.
+    /// Invalid pairs are positive zeros.
+    pub fn pack_rg32f(&self, reg: usize, len: usize, out: &mut [u8]) {
+        assert!(
+            out.as_ptr().cast::<f32>().is_aligned(),
+            "unaligned RG32F output"
+        );
+        for (i, pair) in out[..len * 8].chunks_exact_mut(8).enumerate() {
+            let v = self.f[reg].0[i];
+            let valid = match self.s[reg] {
+                Summary::AllValid => true,
+                Summary::NoneValid => false,
+                Summary::Mixed => self.m[reg].0[i] != 0,
+            };
+            if valid && v.is_finite() {
+                pair[..4].copy_from_slice(&v.to_le_bytes());
+                pair[4..].copy_from_slice(&1f32.to_le_bytes());
+            } else {
+                pair.fill(0);
+            }
         }
     }
 
@@ -754,6 +782,11 @@ fn load_band_chunk(
     let mut any_valid = false;
 
     match view {
+        RowView::Invalid => {
+            out_f[..len].fill(0.0);
+            out_m[..len].fill(0);
+            return Summary::NoneValid;
+        }
         RowView::ResampledF32 { values, valid } => {
             for i in 0..len {
                 let idx = x0 + i;
@@ -1169,5 +1202,89 @@ fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    #[test]
+    fn exported_lut_and_index_match_display_bytes() {
+        let mut frame = Frame::new();
+        let mut values: Vec<_> = (-512..=1536).map(|i| i as f32 / 4.).collect();
+        values.extend([
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::MIN,
+            f32::MAX,
+            -1.,
+            254.,
+        ]);
+        for ramp in [
+            ColorRamp::grayscale(-1., 254.),
+            ColorRamp::ndvi(-1., 254.),
+            ColorRamp::viridis(-1., 254.),
+            ColorRamp::magma(-1., 254.),
+        ] {
+            let mut lut = [0; 1024];
+            ramp.fill_lut(&mut lut);
+            for chunk in values.chunks(LANES) {
+                let mut packed = [0; LANES * 4];
+                frame.f[0].0[..chunk.len()].copy_from_slice(chunk);
+                frame.pack_rgba8(0, chunk.len(), &ramp, &mut packed);
+                for (i, &v) in chunk.iter().enumerate() {
+                    let idx = lut_index(v, ramp.min, 255. / (ramp.max - ramp.min));
+                    assert_eq!(idx, ((v + 1.) as usize).min(255));
+                    let expected = if v.is_nan() {
+                        &[0; 4]
+                    } else {
+                        &lut[idx * 4..idx * 4 + 4]
+                    };
+                    assert_eq!(&packed[i * 4..i * 4 + 4], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rg32f_canonical_pairs_for_arbitrary_float_bits_and_masks() {
+        #[repr(align(4))]
+        struct Buffer([u8; 8 * LANES]);
+        let mut out = Buffer([255; 8 * LANES]);
+        assert_eq!(out.0.as_ptr().align_offset(4), 0);
+        let mut frame = Frame::new();
+        let mut bits = 42u32;
+        for summary in [Summary::Mixed, Summary::AllValid, Summary::NoneValid] {
+            frame.s[0] = summary;
+            for _ in 0..64 {
+                for i in 0..LANES {
+                    bits = bits.wrapping_mul(1664525).wrapping_add(1013904223);
+                    frame.f[0].0[i] = f32::from_bits(bits);
+                    frame.m[0].0[i] = if i % 3 == 1 { 0 } else { 255 };
+                }
+                frame.f[0].0[..5].copy_from_slice(&[
+                    f32::NAN,
+                    -0.,
+                    0.,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ]);
+                frame.pack_rg32f(0, LANES, &mut out.0);
+                for (i, pair) in out.0.chunks_exact(8).enumerate() {
+                    let v = frame.f[0].0[i];
+                    if v.is_finite()
+                        && (summary == Summary::AllValid
+                            || summary == Summary::Mixed && frame.m[0].0[i] != 0)
+                    {
+                        assert_eq!(&pair[..4], &v.to_le_bytes());
+                        assert_eq!(&pair[4..], &1f32.to_le_bytes());
+                    } else {
+                        assert_eq!(pair, [0; 8]);
+                    }
+                }
+            }
+        }
     }
 }

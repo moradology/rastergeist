@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, TileCoord, tile_bounds_3857};
 use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, WorkBudget};
-use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta};
+use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta, StripData};
 use rg_expr::{Expr, Program};
 use rg_kernel::{ColorRamp, ResampleMode};
 use rg_plan::{InputBinding, ReprojTarget};
@@ -29,7 +29,22 @@ struct EmitBuf {
     w: u32,
     h: u32,
     token: u64,
-    data: Vec<u8>,
+    data: EmitData,
+    native_descriptor: Option<[u32; 10]>,
+}
+
+enum EmitData {
+    Fragment(Vec<u8>),
+    Strip(StripData),
+}
+
+impl EmitData {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Fragment(data) => data,
+            Self::Strip(data) => data,
+        }
+    }
 }
 
 /// Allocate `len` bytes in WASM linear memory for JS chunk ingest (`HEAPU8.set(chunk, ptr)`).
@@ -109,6 +124,16 @@ fn pick_ramp(ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
         3 => ColorRamp::magma(vmin, vmax),
         _ => ColorRamp::grayscale(vmin, vmax),
     }
+}
+
+/// Write the 256 RGBA8 LUT entries for gray, NDVI, Viridis or Magma (kinds 0..=3).
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
+    if kind > 3 || out_ptr.is_null() {
+        return 0;
+    }
+    pick_ramp(kind, 0.0, 1.0).fill_lut(unsafe { &mut *out_ptr.cast::<[u8; 1024]>() });
+    1024
 }
 
 /// Submit a single-band streaming query (`ramp_kind`: 0=Gray, 1=RdYlGn, 2=Viridis, 3=Magma).
@@ -529,15 +554,15 @@ pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
     if h.latest_emit == Some(token) {
         h.latest_emit = None;
     }
-    if let Some(emit) = h.emits.remove(&token) {
-        h.engine.release_with_buf(FragToken(token), emit.data);
+    if let Some(EmitData::Fragment(data)) = h.emits.remove(&token).map(|e| e.data) {
+        h.engine.release_with_buf(FragToken(token), data);
     } else {
         h.engine.release(FragToken(token));
     }
 }
 
 /// Poll the engine by up to `work_budget` deterministic units.
-/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `-1 = Failed`.
+/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `7 = NativeStrip`, `-1 = Failed`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     if handle.is_null() {
@@ -566,11 +591,52 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
                     w: rect.width(),
                     h: rect.height(),
                     token: token.0,
-                    data,
+                    data: EmitData::Fragment(data),
+                    native_descriptor: None,
                 },
             );
             h.latest_emit = Some(token.0);
             2
+        }
+        Action::NativeStrip {
+            query,
+            tile_id,
+            ifd,
+            tx,
+            ty,
+            row_start,
+            row_count,
+            tile_w,
+            tile_h,
+            format,
+            data,
+            token,
+        } => {
+            h.emits.insert(
+                token.0,
+                EmitBuf {
+                    x: 0,
+                    y: row_start,
+                    w: tile_w,
+                    h: row_count,
+                    token: token.0,
+                    data: EmitData::Strip(data),
+                    native_descriptor: Some([
+                        query.0,
+                        tile_id,
+                        ifd as u32,
+                        tx,
+                        ty,
+                        row_start,
+                        row_count,
+                        tile_w,
+                        tile_h,
+                        format as u32,
+                    ]),
+                },
+            );
+            h.latest_emit = Some(token.0);
+            7
         }
         Action::Done { stats, .. } => {
             h.last_stats = Some(stats);
@@ -615,7 +681,7 @@ pub extern "C" fn rg_last_emit_ptr(handle: *const EngineHandle) -> *const u8 {
     let h = unsafe { &*handle };
     h.latest_emit
         .and_then(|t| h.emits.get(&t))
-        .map_or(core::ptr::null(), |e| e.data.as_ptr())
+        .map_or(core::ptr::null(), |e| e.data.bytes().as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -626,7 +692,7 @@ pub extern "C" fn rg_last_emit_len(handle: *const EngineHandle) -> usize {
     let h = unsafe { &*handle };
     h.latest_emit
         .and_then(|t| h.emits.get(&t))
-        .map_or(0, |e| e.data.len())
+        .map_or(0, |e| e.data.bytes().len())
 }
 
 #[unsafe(no_mangle)]
@@ -645,6 +711,52 @@ pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut 
         *out_xywh.add(3) = e.h;
     }
     e.token
+}
+
+/// Write [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format].
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u32) -> u64 {
+    if handle.is_null() || out.is_null() {
+        return 0;
+    }
+    let h = unsafe { &*handle };
+    let Some(e) = h.latest_emit.and_then(|t| h.emits.get(&t)) else {
+        return 0;
+    };
+    let Some(words) = e.native_descriptor else {
+        return 0;
+    };
+    unsafe {
+        out.cast::<[u32; 10]>().write_unaligned(words);
+    }
+    e.token
+}
+
+/// Write the twelve live counters in NativeStats declaration order.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_native_stats(handle: *const EngineHandle, out_u64_12: *mut u64) -> u32 {
+    if handle.is_null() || out_u64_12.is_null() {
+        return 0;
+    }
+    let s = unsafe { &*handle }.engine.native_stats();
+    let values = [
+        s.warp_calls,
+        s.warp_px,
+        s.proj_points,
+        s.tiles_visible,
+        s.tiles_scheduled,
+        s.strips,
+        s.rows,
+        s.mesh_verts,
+        s.mesh_tris,
+        s.max_err_micro_px,
+        s.first_strip_bytes_seen,
+        s.first_strip_block_len,
+    ];
+    unsafe {
+        out_u64_12.cast::<[u64; 12]>().write_unaligned(values);
+    }
+    1
 }
 
 /// Read completion stats into `out_u64_8`:

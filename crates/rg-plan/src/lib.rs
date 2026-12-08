@@ -8,9 +8,12 @@ use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, TileLocation};
-use rg_core::{BlockKey, Rect, SourceId, UnitId};
+use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
+
+mod native;
+pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
 
 #[derive(Debug, Error)]
 pub enum PlanError {
@@ -24,6 +27,16 @@ pub enum PlanError {
     MissingSourceCrs(SourceId),
     #[error("CRS error: {0}")]
     Proj(#[from] cogzilla_proj::ProjError),
+    #[error("native grid mismatch for source {source_id:?} at primary IFD {primary_ifd}: {reason}")]
+    GridMismatch {
+        source_id: SourceId,
+        primary_ifd: u16,
+        reason: &'static str,
+    },
+    #[error("source {0:?} IFD {1} has no band {2}")]
+    InvalidBand(SourceId, u16, u16),
+    #[error("invalid native tile: {0}")]
+    InvalidNativeTile(&'static str),
     #[error("query window is empty")]
     EmptyWindow,
     #[error("minimum unit footprint ({needed} bytes) exceeds arena budget ({budget} bytes)")]
@@ -127,8 +140,16 @@ pub struct PlannedUnit {
     pub output_rect: Rect,
     /// Exact block-row dependencies.
     pub deps: Vec<BlockDep>,
+    pub native_tile: Option<NativeTileSpec>,
     /// Present for reprojected/warped units; `None` for aligned zero-copy streaming units.
     pub warps: Option<Vec<UnitInputWarp>>,
+}
+
+impl PlannedUnit {
+    /// Chunky inputs can bind distinct VM slots to the same physical block.
+    pub fn block_keys(&self) -> BTreeSet<BlockKey> {
+        self.deps.iter().map(|dep| dep.block).collect()
+    }
 }
 
 /// Metadata and exact liveness schedule for one physical source block.
@@ -334,6 +355,30 @@ pub struct Plan {
     pub reproj_meta: Option<ReprojPlanMeta>,
 }
 
+/// Compute footprints before narrowing to wasm32 pointer-sized arithmetic.
+fn decoded_bytes(spec: BlockSpec) -> u128 {
+    u128::from(spec.width)
+        * u128::from(spec.height)
+        * u128::from(spec.samples_per_pixel)
+        * spec.bytes_per_sample() as u128
+}
+
+fn check_footprint(
+    block_bytes: u128,
+    rect: Rect,
+    format: PixelFormat,
+    budget: usize,
+) -> Result<(), PlanError> {
+    let needed = block_bytes + u128::from(rect.area()) * format.bytes_per_pixel() as u128;
+    if needed > budget as u128 {
+        return Err(PlanError::BudgetInfeasible {
+            needed: usize::try_from(needed).unwrap_or(usize::MAX),
+            budget,
+        });
+    }
+    Ok(())
+}
+
 impl Plan {
     /// Build a static bipartite plan for aligned-grid inputs over `window`.
     pub fn build(
@@ -341,6 +386,24 @@ impl Plan {
         inputs: &[InputBinding],
         window: Rect,
         streaming_band_rows: u32,
+        arena_budget: usize,
+    ) -> Result<Self, PlanError> {
+        Self::build_with_format(
+            sources,
+            inputs,
+            window,
+            streaming_band_rows,
+            PixelFormat::Rgba8,
+            arena_budget,
+        )
+    }
+
+    pub fn build_with_format(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        inputs: &[InputBinding],
+        window: Rect,
+        streaming_band_rows: u32,
+        format: PixelFormat,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
         if inputs.is_empty() {
@@ -377,118 +440,153 @@ impl Plan {
         let ty0 = clamped.y0 / th;
         let ty1 = clamped.y1.div_ceil(th);
 
-        let mut units: Vec<PlannedUnit> = Vec::new();
-        let mut blocks: BTreeMap<BlockKey, PlannedBlock> = BTreeMap::new();
-        let mut block_to_units: BTreeMap<BlockKey, Vec<UnitId>> = BTreeMap::new();
-
+        let mut plan = Self::row_plan(clamped);
         for ty in ty0..ty1 {
             for tx in tx0..tx1 {
                 let tile_rect = Rect::new(
                     tx * tw,
                     ty * th,
-                    ((tx + 1) * tw).min(primary_ifd.width),
-                    ((ty + 1) * th).min(primary_ifd.height),
+                    (tx * tw).saturating_add(tw).min(primary_ifd.width),
+                    (ty * th).saturating_add(th).min(primary_ifd.height),
                 );
                 let Some(vis) = tile_rect.intersect(clamped) else {
                     continue;
                 };
 
-                let mut y = vis.y0;
-                while y < vis.y1 {
-                    let y_end = (y + band_h).min(vis.y1);
-                    let unit_id = UnitId(units.len() as u32);
-                    let order_idx = units.len();
-                    let out_rect = Rect::new(
-                        vis.x0 - clamped.x0,
-                        y - clamped.y0,
-                        vis.x1 - clamped.x0,
-                        y_end - clamped.y0,
-                    );
-
-                    let mut deps = Vec::with_capacity(inputs.len());
-                    let mut min_unit_bytes = 0usize;
-                    let mut seen_in_unit = BTreeSet::new();
-
-                    for (inp_idx, binding) in inputs.iter().enumerate() {
-                        let cog = sources
-                            .get(&binding.source)
-                            .ok_or(PlanError::MissingSource(binding.source))?;
-                        let ifd = cog
-                            .ifds
-                            .get(binding.ifd as usize)
-                            .ok_or(PlanError::InvalidIfd(binding.source, binding.ifd))?;
-                        let Some((block_idx, loc)) = tile_block_index(ifd, tx, ty, binding.band) else {
-                            continue;
-                        };
-                        let TileLocation::Data { offset, len } = loc else {
-                            continue;
-                        };
-
-                        let key = BlockKey {
-                            source: binding.source,
-                            ifd: binding.ifd,
-                            block_idx,
-                        };
-                        let spec = BlockSpec::from_ifd(ifd, block_idx, cog.nodata.map(|v| v as f64));
-                        let pb = blocks.entry(key).or_insert_with(|| PlannedBlock {
-                            key,
-                            offset,
-                            compressed_len: len,
-                            spec,
-                            total_uses: 0,
-                            use_positions: Vec::new(),
-                        });
-                        pb.total_uses += 1;
-                        pb.use_positions.push(order_idx);
-                        block_to_units.entry(key).or_default().push(unit_id);
-
-                        if seen_in_unit.insert(key) {
-                            min_unit_bytes += spec.total_decoded_bytes();
-                        }
-
-                        let band_offset = match ifd.planar_config {
-                            PlanarConfig::Chunky => binding.band,
-                            PlanarConfig::Planar => 0,
-                        };
-                        deps.push(BlockDep {
-                            input_idx: inp_idx as u8,
-                            block: key,
-                            tile_x_off: vis.x0 - tx * tw,
-                            row_start: y - ty * th,
-                            row_end: y_end - ty * th,
-                            band_offset,
-                            block_origin_x: tx * tw,
-                            block_origin_y: ty * th,
-                        });
-                    }
-
-                    let frag_bytes = (out_rect.area() as usize) * 4;
-                    if min_unit_bytes + frag_bytes > arena_budget {
-                        return Err(PlanError::BudgetInfeasible {
-                            needed: min_unit_bytes + frag_bytes,
-                            budget: arena_budget,
-                        });
-                    }
-
-                    units.push(PlannedUnit {
-                        id: unit_id,
-                        order_idx,
-                        output_rect: out_rect,
-                        deps,
-                        warps: None,
-                    });
-                    y = y_end;
-                }
+                plan.append_tile_rows(
+                    sources,
+                    inputs,
+                    tx,
+                    ty,
+                    vis,
+                    (clamped.x0, clamped.y0),
+                    band_h,
+                    format,
+                    arena_budget,
+                    None,
+                )?;
             }
         }
+        Ok(plan)
+    }
 
-        Ok(Self {
-            window: clamped,
-            units,
-            blocks,
-            block_to_units,
+    fn row_plan(window: Rect) -> Self {
+        Self {
+            window,
+            units: Vec::new(),
+            blocks: BTreeMap::new(),
+            block_to_units: BTreeMap::new(),
             reproj_meta: None,
-        })
+        }
+    }
+
+    fn append_tile_rows(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        inputs: &[InputBinding],
+        tx: u32,
+        ty: u32,
+        vis: Rect,
+        origin: (u32, u32),
+        band_h: u32,
+        format: PixelFormat,
+        arena_budget: usize,
+        native_tile: Option<NativeTileSpec>,
+    ) -> Result<(), PlanError> {
+        let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
+        let (tw, th) = (primary.tile_width, primary.tile_height);
+        let mut y = vis.y0;
+        while y < vis.y1 {
+            let y_end = y.saturating_add(band_h).min(vis.y1);
+            let unit_id = UnitId(self.units.len() as u32);
+            let order_idx = self.units.len();
+            let out_rect = Rect::new(
+                vis.x0 - origin.0,
+                y - origin.1,
+                vis.x1 - origin.0,
+                y_end - origin.1,
+            );
+
+            let mut deps = Vec::with_capacity(inputs.len());
+            let mut min_unit_bytes = 0u128;
+            let mut seen_in_unit = BTreeSet::new();
+
+            for (inp_idx, binding) in inputs.iter().enumerate() {
+                let cog = sources
+                    .get(&binding.source)
+                    .ok_or(PlanError::MissingSource(binding.source))?;
+                let ifd = cog
+                    .ifds
+                    .get(binding.ifd as usize)
+                    .ok_or(PlanError::InvalidIfd(binding.source, binding.ifd))?;
+                if binding.band >= ifd.samples_per_pixel {
+                    return Err(PlanError::InvalidBand(
+                        binding.source,
+                        binding.ifd,
+                        binding.band,
+                    ));
+                }
+                let Some((block_idx, loc)) = tile_block_index(ifd, tx, ty, binding.band) else {
+                    continue;
+                };
+                let TileLocation::Data { offset, len } = loc else {
+                    continue;
+                };
+
+                let key = BlockKey {
+                    source: binding.source,
+                    ifd: binding.ifd,
+                    block_idx,
+                };
+                let spec = BlockSpec::from_ifd(
+                    ifd,
+                    block_idx,
+                    cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
+                );
+                let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
+                    key,
+                    offset,
+                    compressed_len: len,
+                    spec,
+                    total_uses: 0,
+                    use_positions: Vec::new(),
+                });
+                if seen_in_unit.insert(key) {
+                    pb.total_uses += 1;
+                    pb.use_positions.push(order_idx);
+                    self.block_to_units.entry(key).or_default().push(unit_id);
+                    min_unit_bytes += decoded_bytes(spec);
+                }
+
+                let band_offset = match ifd.planar_config {
+                    PlanarConfig::Chunky => binding.band,
+                    PlanarConfig::Planar => 0,
+                };
+                deps.push(BlockDep {
+                    input_idx: inp_idx as u8,
+                    block: key,
+                    tile_x_off: vis.x0 - tx * tw,
+                    row_start: y - ty * th,
+                    row_end: y_end - ty * th,
+                    band_offset,
+                    block_origin_x: tx * tw,
+                    block_origin_y: ty * th,
+                });
+            }
+
+            check_footprint(min_unit_bytes, out_rect, format, arena_budget)?;
+
+            self.units.push(PlannedUnit {
+                id: unit_id,
+                order_idx,
+                output_rect: out_rect,
+                deps,
+                warps: None,
+                native_tile,
+            });
+            y = y_end;
+        }
+        Ok(())
     }
 
     /// Build a static bipartite plan with full CRS reprojection using `cogzilla-proj::fill_adaptive_grid`.
@@ -501,6 +599,22 @@ impl Plan {
         sources: &BTreeMap<SourceId, CogIndex>,
         inputs: &[InputBinding],
         target: &ReprojTarget,
+        arena_budget: usize,
+    ) -> Result<Self, PlanError> {
+        Self::build_reprojected_with_format(
+            sources,
+            inputs,
+            target,
+            PixelFormat::Rgba8,
+            arena_budget,
+        )
+    }
+
+    pub fn build_reprojected_with_format(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        inputs: &[InputBinding],
+        target: &ReprojTarget,
+        format: PixelFormat,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
         if inputs.is_empty() {
@@ -550,6 +664,7 @@ impl Plan {
                     &resolved_ifds,
                     target,
                     patch,
+                    format,
                     arena_budget,
                 ) {
                     Ok(plan) => return Ok(plan),
@@ -589,6 +704,7 @@ impl Plan {
         resolved_ifds: &[u16],
         target: &ReprojTarget,
         patch: u32,
+        format: PixelFormat,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
         let halo = target.resample_halo as i32;
@@ -619,7 +735,7 @@ impl Plan {
 
                 let mut deps: Vec<BlockDep> = Vec::new();
                 let mut warps: Vec<UnitInputWarp> = Vec::with_capacity(inputs.len());
-                let mut min_unit_bytes = 0usize;
+                let mut min_unit_bytes = 0u128;
                 let mut seen_in_unit = BTreeSet::new();
 
                 for (inp_idx, binding) in inputs.iter().enumerate() {
@@ -720,12 +836,11 @@ impl Plan {
                                     total_uses: 0,
                                     use_positions: Vec::new(),
                                 });
-                                pb.total_uses += 1;
-                                pb.use_positions.push(order_idx);
-                                block_to_units.entry(key).or_default().push(unit_id);
-
                                 if seen_in_unit.insert(key) {
-                                    min_unit_bytes += spec.total_decoded_bytes();
+                                    pb.total_uses += 1;
+                                    pb.use_positions.push(order_idx);
+                                    block_to_units.entry(key).or_default().push(unit_id);
+                                    min_unit_bytes += decoded_bytes(spec);
                                 }
 
                                 let block_y0 = ty * th;
@@ -754,19 +869,14 @@ impl Plan {
                     });
                 }
 
-                let frag_bytes = (out_rect.area() as usize) * 4;
-                if min_unit_bytes + frag_bytes > arena_budget {
-                    return Err(PlanError::BudgetInfeasible {
-                        needed: min_unit_bytes + frag_bytes,
-                        budget: arena_budget,
-                    });
-                }
+                check_footprint(min_unit_bytes, out_rect, format, arena_budget)?;
 
                 units.push(PlannedUnit {
                     id: unit_id,
                     order_idx,
                     output_rect: out_rect,
                     deps,
+                    native_tile: None,
                     warps: Some(warps),
                 });
             }
@@ -796,13 +906,13 @@ impl Plan {
         let mut fetched_once: BTreeSet<BlockKey> = BTreeSet::new();
 
         for unit in &self.units {
-            let needed: BTreeSet<BlockKey> = unit.deps.iter().map(|d| d.block).collect();
+            let needed = unit.block_keys();
             for &key in &needed {
                 if resident.contains_key(&key) {
                     continue;
                 }
                 let size = self.blocks[&key].spec.total_decoded_bytes();
-                while resident_bytes + size > budget_bytes {
+                while size > budget_bytes.saturating_sub(resident_bytes) {
                     let victim = resident
                         .keys()
                         .filter(|k| !needed.contains(k))

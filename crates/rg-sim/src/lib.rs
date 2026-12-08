@@ -84,8 +84,34 @@ impl SimNet {
         let out_h = win.height() as usize;
         let mut canvas = vec![0u8; out_w * out_h * bpp];
 
-        let _qid = engine.submit(query);
+        engine.submit(query);
+        let stats = self.drive(engine, |engine, action| {
+            let Action::Emit {
+                rect, data, token, ..
+            } = action
+            else {
+                return Err("window query emitted a native strip".into());
+            };
+            // Blit emitted fragment into the output canvas.
+            let fw = rect.width() as usize;
+            let fh = rect.height() as usize;
+            for row in 0..fh {
+                let src_off = row * fw * bpp;
+                let dst_off = (((rect.y0 as usize) + row) * out_w + (rect.x0 as usize)) * bpp;
+                canvas[dst_off..dst_off + fw * bpp]
+                    .copy_from_slice(&data[src_off..src_off + fw * bpp]);
+            }
+            engine.release(token);
+            Ok(())
+        })?;
+        Ok((canvas, stats))
+    }
 
+    fn drive(
+        &mut self,
+        engine: &mut Engine,
+        mut on_output: impl FnMut(&mut Engine, Action) -> Result<(), String>,
+    ) -> Result<QueryStats, String> {
         loop {
             // Drain all immediately ready actions from the engine before pumping more network bytes.
             loop {
@@ -112,22 +138,11 @@ impl SimNet {
                     Action::Cancel { id } => {
                         self.inflight.remove(&id);
                     }
-                    Action::Emit {
-                        rect, data, token, ..
-                    } => {
-                        // Blit emitted fragment into the output canvas.
-                        let fw = rect.width() as usize;
-                        let fh = rect.height() as usize;
-                        for row in 0..fh {
-                            let src_off = row * fw * bpp;
-                            let dst_off = (((rect.y0 as usize) + row) * out_w + (rect.x0 as usize)) * bpp;
-                            canvas[dst_off..dst_off + fw * bpp]
-                                .copy_from_slice(&data[src_off..src_off + fw * bpp]);
-                        }
-                        engine.release(token);
+                    action @ (Action::Emit { .. } | Action::NativeStrip { .. }) => {
+                        on_output(engine, action)?
                     }
                     Action::Done { stats, .. } => {
-                        return Ok((canvas, stats));
+                        return Ok(stats);
                     }
                     Action::Failed { err, .. } => {
                         return Err(format!("query failed: {err}"));
@@ -437,6 +452,7 @@ mod tests {
                 stats.peak_arena_bytes,
                 cfg.arena_bytes
             );
+            assert!(stats.native.warp_calls > 0 && stats.native.warp_px > 0);
             let hist = stats.histogram.expect("histogram");
             assert!(hist.valid_count > 0, "expected valid reprojected pixels");
             assert_eq!(hist.valid_count + hist.invalid_count, (out_w * out_h) as u64);
@@ -808,3 +824,6 @@ mod tests {
         assert_eq!(out_b_warm, out_b_cold, "warm panned render must match cold render bit-for-bit");
     }
 }
+
+#[cfg(test)]
+mod native_tests;

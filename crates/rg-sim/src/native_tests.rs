@@ -1,0 +1,734 @@
+//! Native output is compared with cogzilla-tiff's whole-block decoder and scalar expressions.
+use super::*;
+use cogzilla_raster::{Affine2D, BandIndex, SampleValue};
+use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
+use rg_core::{PixelFormat, Rect};
+use rg_exec::{Config, ExecError, NativeQuerySpec, NativeTileSpec};
+use rg_expr::{Expr, Program};
+use rg_format::TiffCompression as Compression;
+use rg_plan::{InputBinding, PlanError, resolve_common_grid};
+
+fn fixture(
+    size: u32,
+    tile: u32,
+    bands: u16,
+    layout: GeoTiffLayout,
+    bias: u16,
+    codec: Compression,
+) -> Vec<u8> {
+    let spec = GeoTiffSpec {
+        width: size,
+        height: size,
+        sample: GeoTiffSample::U16,
+        bands,
+        layout,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &vec![0; bands as usize - 1],
+        sample_format_tag: true,
+        nodata: Some("65535"),
+        bbox: [0., 0., size as f64, size as f64],
+        epsg: 3857,
+    };
+    let options = GeoTiffWriteOptions {
+        compression: codec,
+        tile_size: Some(tile),
+        ..Default::default()
+    };
+    let pixels = size * size;
+    write_geotiff_with_options(&spec, options, |buf| {
+        for i in 0..pixels * u32::from(bands) {
+            let (px, band) = match layout {
+                GeoTiffLayout::Chunky => (i / u32::from(bands), i % u32::from(bands)),
+                GeoTiffLayout::Planar => (i % pixels, i / pixels),
+            };
+            let n = px + 37 * band + u32::from(bias);
+            let value = if n % 31 == 0 {
+                u16::MAX
+            } else {
+                (n.wrapping_mul(n + 1) % 31001) as u16
+            };
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+    })
+    .to_vec()
+}
+
+fn single(size: u32, tile: u32, bias: u16, codec: Compression) -> Vec<u8> {
+    fixture(size, tile, 1, GeoTiffLayout::Chunky, bias, codec)
+}
+
+// Modify a scalar SHORT/LONG tag in the generated little-endian Classic TIFF's first IFD.
+fn set_tag(file: &mut [u8], tag: u16, value: u32) {
+    let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(file[ifd..ifd + 2].try_into().unwrap()) as usize;
+    let entry = file[ifd + 2..][..count * 12]
+        .chunks_exact_mut(12)
+        .find(|e| e[..2] == tag.to_le_bytes())
+        .unwrap();
+    assert_eq!(entry[4..8], 1u32.to_le_bytes());
+    entry[8..12].copy_from_slice(&value.to_le_bytes());
+}
+
+fn binding(source: u32, band: u16) -> InputBinding {
+    InputBinding::auto(SourceId(source), band)
+}
+
+fn query(
+    cog: &CogIndex,
+    coords: &[(u32, u32)],
+    inputs: Vec<InputBinding>,
+    expr: Expr,
+) -> NativeQuerySpec {
+    let ifd = cog.full_res();
+    let tiles = coords
+        .iter()
+        .enumerate()
+        .map(|(i, &(tx, ty))| {
+            let x = tx * ifd.tile_width;
+            let y = ty * ifd.tile_height;
+            NativeTileSpec {
+                tile_id: 10 + i as u32,
+                primary_ifd: 0,
+                tx,
+                ty,
+                valid_rect: Rect::new(
+                    x,
+                    y,
+                    (x + ifd.tile_width).min(ifd.width),
+                    (y + ifd.tile_height).min(ifd.height),
+                ),
+            }
+        })
+        .collect();
+    NativeQuerySpec {
+        tiles,
+        inputs,
+        program: Program::compile(&expr).unwrap(),
+        output_format: PixelFormat::Rg32f,
+        have: Vec::new(),
+        band_rows: 16,
+    }
+}
+
+fn compare(
+    files: &[Vec<u8>],
+    spec: &NativeQuerySpec,
+    seed: u64,
+    scalar: impl Fn(&[Option<f32>]) -> Option<f32>,
+) -> QueryStats {
+    let indices: Vec<_> = files.iter().map(|file| parse_cog(file).unwrap()).collect();
+    let mut net = SimNet::new(seed, 37, 2003);
+    for (i, file) in files.iter().enumerate() {
+        net.add_source(SourceId(i as u32), file.clone(), "v1");
+    }
+    let mut engine = Engine::new(Config::default());
+    let qid = engine.submit_native(spec.clone());
+    let mut results: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let stats = net
+        .drive(&mut engine, |engine, action| {
+            let Action::NativeStrip {
+                query,
+                tile_id,
+                ifd,
+                tx,
+                ty,
+                row_start,
+                row_count,
+                tile_w,
+                tile_h,
+                format,
+                data,
+                token,
+            } = action
+            else {
+                panic!("{action:?}")
+            };
+            let tile = spec.tiles.iter().find(|t| t.tile_id == tile_id).unwrap();
+            assert_eq!(query, qid);
+            assert_eq!((ifd, tx, ty), (tile.primary_ifd, tile.tx, tile.ty));
+            assert_eq!(
+                (tile_w, tile_h),
+                (tile.valid_rect.width(), tile.valid_rect.height())
+            );
+            assert_eq!(row_count, spec.band_rows.min(tile_h - row_start));
+            assert_eq!(format, PixelFormat::Rg32f);
+            assert_eq!(data.as_ptr().align_offset(4), 0);
+            let out = results.entry(tile_id).or_default();
+            assert_eq!(out.len(), (row_start * tile_w * 8) as usize);
+            assert_eq!(data.len(), (row_count * tile_w * 8) as usize);
+            out.extend_from_slice(&data);
+            engine.release(token);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(stats.native.warp_calls, 0);
+    assert_eq!(stats.native.warp_px, 0);
+    for tile in &spec.tiles {
+        let decoded: Vec<_> = spec
+            .inputs
+            .iter()
+            .map(|b| {
+                let src = b.source.0 as usize;
+                indices[src]
+                    .block(0, (tile.tx, tile.ty), BandIndex::new(b.band + 1).unwrap())
+                    .unwrap()
+                    .map(|block| block.decode_from_slice(&files[src]).unwrap())
+            })
+            .collect();
+        let out = &results[&tile.tile_id];
+        assert_eq!(out.len(), tile.valid_rect.area() as usize * 8);
+        let physical_width = indices[0].full_res().tile_width;
+        let width = tile.valid_rect.width();
+        let mut samples = vec![None; decoded.len()];
+        for (i, pair) in out.chunks_exact(8).enumerate() {
+            let x = i as u32 % width;
+            let y = i as u32 / width;
+            for (sample, band) in samples.iter_mut().zip(&decoded) {
+                *sample = band.as_ref().and_then(|d| {
+                    let s = d.sample((y * physical_width + x) as usize).unwrap();
+                    let SampleValue::U16(v) = s.value else {
+                        panic!("invalid fixture type")
+                    };
+                    s.valid.then_some(f32::from(v))
+                });
+            }
+            let expected = scalar(&samples).filter(|v| v.is_finite());
+            assert_eq!(
+                &pair[..4],
+                &expected.unwrap_or(0.).to_le_bytes(),
+                "tile {} ({x},{y})",
+                tile.tile_id
+            );
+            assert_eq!(
+                &pair[4..],
+                &(if expected.is_some() { 1f32 } else { 0. }).to_le_bytes()
+            );
+        }
+    }
+    stats
+}
+
+#[test]
+fn separate_deflate_cogs_match_whole_block_ndvi_on_padded_corner() {
+    let files = [
+        single(804, 512, 1, Compression::Deflate),
+        single(804, 512, 9, Compression::Deflate),
+    ];
+    let spec = query(
+        &parse_cog(&files[0]).unwrap(),
+        &[(1, 1), (1, 0)],
+        vec![binding(0, 0), binding(1, 0)],
+        Expr::norm_diff(Expr::band(1), Expr::band(0)),
+    );
+    assert_eq!(spec.tiles[0].valid_rect, Rect::new(512, 512, 804, 804));
+    for seed in [17, 7919] {
+        let stats = compare(&files, &spec, seed, |s| {
+            Some((s[1]? - s[0]?) / (s[1]? + s[0]?))
+        });
+        assert_eq!(stats.native.rows, 292 + 512);
+        assert_eq!(stats.native.strips, 19 + 32);
+        assert!(stats.native.first_strip_bytes_seen < stats.native.first_strip_block_len);
+    }
+}
+
+#[test]
+fn chunky_and_planar_share_only_physical_dependencies() {
+    for layout in [GeoTiffLayout::Chunky, GeoTiffLayout::Planar] {
+        let files = [fixture(96, 64, 3, layout, 43, Compression::Deflate)];
+        let spec = query(
+            &parse_cog(&files[0]).unwrap(),
+            &[(0, 0), (1, 1)],
+            vec![binding(0, 2), binding(0, 0)],
+            Expr::sub(Expr::band(0), Expr::band(1)),
+        );
+        for seed in [19, 673] {
+            let stats = compare(&files, &spec, seed, |s| Some(s[0]? - s[1]?));
+            assert_eq!(
+                stats.blocks_fetched,
+                if layout == GeoTiffLayout::Chunky {
+                    2
+                } else {
+                    4
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn sparse_first_slot_in_where_and_coalesce() {
+    let mut sparse = single(64, 64, 7, Compression::None);
+    set_tag(&mut sparse, 325, 0); // TileByteCounts
+    let files = [sparse, single(64, 64, 3, Compression::Deflate)];
+    let a = Expr::band(0);
+    let b = Expr::band(1);
+    let expr = Expr::where_gt(
+        b.clone(),
+        Expr::constant(5000.),
+        Expr::coalesce(a.clone(), b),
+        a,
+    );
+    let spec = query(
+        &parse_cog(&files[0]).unwrap(),
+        &[(0, 0)],
+        vec![binding(0, 0), binding(1, 0)],
+        expr,
+    );
+    let stats = compare(&files, &spec, 415, |s| {
+        if s[1]? > 5000. { s[0].or(s[1]) } else { s[0] }
+    });
+    assert_eq!(stats.blocks_fetched, 1);
+
+    let spec = query(
+        &parse_cog(&files[0]).unwrap(),
+        &[(0, 0)],
+        vec![binding(0, 0)],
+        Expr::coalesce(Expr::band(0), Expr::constant(42.)),
+    );
+    let stats = compare(&files[..1], &spec, 2, |_| Some(42.));
+    assert_eq!(stats.blocks_fetched, 0);
+}
+
+fn register(files: &[Vec<u8>], cfg: Config) -> Engine {
+    let mut engine = Engine::new(cfg);
+    for (i, file) in files.iter().enumerate() {
+        engine.register_source_index(SourceId(i as u32), parse_cog(file).unwrap());
+    }
+    engine
+}
+
+fn fetch(engine: &mut Engine) -> (FetchId, SourceId, std::ops::Range<usize>) {
+    let action = engine.poll(WorkBudget::UNLIMITED);
+    let Action::Fetch {
+        id,
+        source,
+        offset,
+        len,
+    } = action
+    else {
+        panic!("expected GET: {action:?}")
+    };
+    (id, source, offset as usize..(offset + len) as usize)
+}
+
+#[test]
+fn deflate_first_strip_counts_its_own_block_including_delayed_second_input() {
+    let files = [
+        single(128, 128, 9, Compression::Deflate),
+        single(128, 128, 17, Compression::Deflate),
+    ];
+    for n in 1..=2 {
+        let mut engine = register(&files[..n], Config::default());
+        let inputs = (0..n).map(|i| binding(i as u32, 0)).collect();
+        let spec = query(
+            &parse_cog(&files[0]).unwrap(),
+            &[(0, 0)],
+            inputs,
+            if n == 2 {
+                Expr::norm_diff(Expr::band(1), Expr::band(0))
+            } else {
+                Expr::band(0)
+            },
+        );
+        engine.submit_native(spec);
+        if n == 2 {
+            let (id, source, range) = fetch(&mut engine);
+            assert_eq!(source, SourceId(0));
+            engine.ingest_bytes(id, &files[0][range]).unwrap();
+            engine.fetch_end(id, Ok(()));
+        }
+        let (id, source, range) = fetch(&mut engine);
+        assert_eq!(source.0 as usize, n - 1);
+        assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+        let mut seen = 0;
+        for chunk in files[n - 1][range.clone()].chunks(79) {
+            engine.ingest_bytes(id, chunk).unwrap();
+            seen += chunk.len();
+            if let Action::NativeStrip {
+                row_start, token, ..
+            } = engine.poll(WorkBudget::UNLIMITED)
+            {
+                assert_eq!(row_start, 0);
+                assert_eq!(engine.native_stats().first_strip_bytes_seen, seen as u64);
+                assert_eq!(
+                    engine.native_stats().first_strip_block_len,
+                    range.len() as u64
+                );
+                engine.release(token);
+                break;
+            }
+        }
+        assert_eq!(engine.native_stats().strips, 1);
+        assert!(seen < range.len());
+    }
+}
+
+// A TIFF LZW stream of literal codes. CLEAR every 200 bytes keeps codes nine bits wide.
+fn lzw_fixture() -> Vec<u8> {
+    let mut file = single(32, 32, 8, Compression::None);
+    let cog = parse_cog(&file).unwrap();
+    let offset = cog.full_res().tile_offsets[0] as usize;
+    let len = cog.full_res().tile_byte_counts[0] as usize;
+    let mut codes = Vec::new();
+    for chunk in file[offset..offset + len].chunks(200) {
+        codes.push(256u16);
+        codes.extend(chunk.iter().map(|&b| u16::from(b)));
+    }
+    codes.push(257);
+    let mut compressed = vec![0; (codes.len() * 9).div_ceil(8)];
+    for (i, code) in codes.into_iter().enumerate() {
+        for bit in 0..9 {
+            let pos = i * 9 + bit;
+            compressed[pos / 8] |= (((code >> (8 - bit)) & 1) as u8) << (7 - pos % 8);
+        }
+    }
+    let start = file.len() as u32;
+    set_tag(&mut file, 259, 5); // Compression=LZW
+    set_tag(&mut file, 324, start);
+    set_tag(&mut file, 325, compressed.len() as u32);
+    file.extend(compressed);
+    file
+}
+
+#[test]
+fn lzw_waits_for_final_byte_then_matches_whole_block() {
+    let files = [lzw_fixture()];
+    let cog = parse_cog(&files[0]).unwrap();
+    let spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
+    let level =
+        resolve_common_grid(&BTreeMap::from([(SourceId(0), cog)]), &spec.inputs, 0).unwrap();
+    assert!(!level.row_streaming);
+    let mut engine = register(&files, Config::default());
+    engine.submit_native(spec.clone());
+    let (id, _, r) = fetch(&mut engine);
+    engine
+        .ingest_bytes(id, &files[0][r.start..r.end - 1])
+        .unwrap();
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    assert_eq!(engine.native_stats().strips, 0);
+    engine
+        .ingest_bytes(id, &files[0][r.end - 1..r.end])
+        .unwrap();
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::NativeStrip { row_start: 0, .. }
+    ));
+    let stats = compare(&files, &spec, 559, |s| s[0]);
+    assert_eq!(stats.native.first_strip_bytes_seen, r.len() as u64);
+    assert_eq!(stats.native.first_strip_block_len, r.len() as u64);
+}
+
+#[test]
+fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
+    let file = single(128, 64, 9, Compression::Deflate);
+    let primary = parse_cog(&file).unwrap();
+    let inputs = vec![binding(0, 0), binding(1, 0)];
+    let spec = query(&primary, &[(0, 0)], inputs.clone(), Expr::band(1));
+    let grid = |other| BTreeMap::from([(SourceId(0), primary.clone()), (SourceId(1), other)]);
+    for mismatch in [
+        "half pixel",
+        "scale drift",
+        "rotation",
+        "dimensions",
+        "tile shape",
+        "registration",
+        "crs",
+        "band",
+    ] {
+        let mut other = primary.clone();
+        let ifd = &mut std::sync::Arc::make_mut(&mut other.ifds)[0];
+        let mut gt = ifd.pixel_to_crs.to_gdal();
+        let mut q = spec.clone();
+        match mismatch {
+            "half pixel" => gt[0] += 0.5 * gt[1],
+            "scale drift" => gt[1] *= 1. + 2e-8,
+            "rotation" => gt[2] += 1e-5,
+            "dimensions" => ifd.height -= 1,
+            "tile shape" => ifd.tile_width /= 2,
+            "registration" => other.geo_keys.raster_type = Some(2),
+            "crs" => other.geo_keys.projected_cs_type = Some(32610),
+            "band" => q.inputs[1].band = 1,
+            _ => unreachable!(),
+        }
+        ifd.pixel_to_crs = Affine2D::from_gdal(gt);
+        ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
+        let mut engine = Engine::new(Config::default());
+        for (id, index) in grid(other) {
+            engine.register_source_index(id, index);
+        }
+        engine.submit_native(q);
+        assert!(
+            matches!(
+                engine.poll(WorkBudget::UNLIMITED),
+                Action::Failed {
+                    err: ExecError::Plan(PlanError::GridMismatch { .. }),
+                    ..
+                }
+            ),
+            "{mismatch}"
+        );
+    }
+
+    let mut other = primary.clone();
+    let mut wrong = other.full_res().clone();
+    wrong.width /= 2;
+    let mut matched = other.full_res().clone();
+    let mut gt = matched.pixel_to_crs.to_gdal();
+    gt[0] += 0.5e-6 * gt[1];
+    matched.pixel_to_crs = Affine2D::from_gdal(gt);
+    matched.crs_to_pixel = matched.pixel_to_crs.invert().unwrap();
+    other.ifds = vec![wrong, matched].into();
+    let sources = grid(other);
+    let level = resolve_common_grid(&sources, &inputs, 0).unwrap();
+    assert_eq!(
+        level.bindings.iter().map(|b| b.ifd).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(level.row_streaming);
+    let plan = rg_plan::Plan::build_native_rows(
+        &sources,
+        &inputs,
+        &spec.tiles,
+        &[],
+        16,
+        PixelFormat::Rg32f,
+        1 << 20,
+    )
+    .unwrap();
+    assert_eq!(plan.units[0].deps[1].block.ifd, 1);
+    let fixed = [inputs[0], InputBinding::fixed(SourceId(1), 0, 0)];
+    assert!(matches!(
+        resolve_common_grid(&sources, &fixed, 0),
+        Err(PlanError::GridMismatch { .. })
+    ));
+}
+
+#[test]
+fn resident_tiles_skip_fetch_eval_and_output() {
+    let files = [single(128, 64, 13, Compression::None)];
+    let mut spec = query(
+        &parse_cog(&files[0]).unwrap(),
+        &[(0, 0), (1, 0)],
+        vec![binding(0, 0)],
+        Expr::band(0),
+    );
+    spec.have = vec![(0, 1, 0), (0, 0, 0)];
+    let mut engine = Engine::new(Config::default());
+    engine.submit_native(spec.clone());
+    let Action::Done { stats, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!("expected no work")
+    };
+    assert_eq!(
+        (stats.native.tiles_visible, stats.native.tiles_scheduled),
+        (2, 0)
+    );
+    assert_eq!(
+        (stats.units_emitted, stats.native.rows, stats.native.strips),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        (
+            stats.blocks_fetched,
+            stats.http_block_fetches,
+            stats.bytes_ingested_blocks
+        ),
+        (0, 0, 0)
+    );
+    engine.register_source_index(SourceId(0), parse_cog(&files[0]).unwrap());
+    spec.have.pop();
+    engine.submit_native(spec);
+    let (_, _, range) = fetch(&mut engine);
+    assert_eq!(range.len(), 64 * 64 * 2);
+    assert_eq!(engine.native_stats().tiles_scheduled, 1);
+}
+
+#[test]
+fn held_tokens_backpressure_cancel_and_restart_at_exact_budget() {
+    const BLOCK: usize = 64 * 64 * 2;
+    const STRIP: usize = 64 * 16 * 8;
+    let files = [single(64, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
+    let budget = BLOCK + 2 * STRIP;
+    let mut engine = register(
+        &files,
+        Config {
+            arena_bytes: budget,
+            ..Config::default()
+        },
+    );
+    let first = engine.submit_native(spec.clone());
+    let (id, _, r) = fetch(&mut engine);
+    engine
+        .ingest_bytes(id, &files[0][r.start..r.start + BLOCK * 3 / 4])
+        .unwrap();
+    let mut held = Vec::new();
+    for start in [0, 16] {
+        let Action::NativeStrip {
+            query,
+            row_start,
+            data,
+            token,
+            ..
+        } = engine.poll(WorkBudget::UNLIMITED)
+        else {
+            panic!("expected provisional strip")
+        };
+        assert_eq!((query, row_start), (first, start));
+        held.push((token, data));
+    }
+    assert_eq!(engine.arena_used(), budget);
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    assert_eq!(engine.native_stats().strips, 2);
+    engine.cancel_active();
+    assert_eq!(engine.arena_used(), STRIP * 2);
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id: old } if old == id));
+    let next = engine.submit_native(spec.clone());
+    engine
+        .ingest_bytes(id, &files[0][r.end - 1..r.end])
+        .unwrap();
+    engine.fetch_end(id, Err("late failure".into()));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    let (tok, data) = held.pop().unwrap();
+    drop(data);
+    engine.release(tok);
+    let (retry, _, range) = fetch(&mut engine);
+    assert_ne!(id, retry);
+    engine.ingest_bytes(retry, &files[0][range]).unwrap();
+    engine.fetch_end(retry, Ok(()));
+    for start in [0, 16, 32, 48] {
+        let Action::NativeStrip {
+            query,
+            row_start,
+            token,
+            ..
+        } = engine.poll(WorkBudget::UNLIMITED)
+        else {
+            panic!("restart stalled at {start}")
+        };
+        assert_eq!((query, row_start), (next, start));
+        if start < 48 {
+            assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+        }
+        assert_eq!(engine.arena_used(), budget);
+        engine.release(token);
+    }
+    let Action::Done { stats, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!("not done")
+    };
+    assert_eq!(stats.peak_arena_bytes, budget);
+    assert_eq!(engine.arena_peak(), budget);
+    engine.release(held.pop().unwrap().0);
+
+    let mut too_small = register(
+        &files,
+        Config {
+            arena_bytes: BLOCK + STRIP - 1,
+            ..Config::default()
+        },
+    );
+    too_small.submit_native(spec);
+    assert!(
+        matches!(too_small.poll(WorkBudget::UNLIMITED), Action::Failed {
+        err: ExecError::Plan(PlanError::BudgetInfeasible { needed, .. }), .. } if needed == BLOCK+STRIP)
+    );
+}
+
+#[test]
+fn provisional_edge_rows_wait_for_physical_completion_and_retry_after_failure() {
+    let files = [single(66, 64, 2, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let spec = query(&cog, &[(1, 1)], vec![binding(0, 0)], Expr::band(0));
+    let mut engine = register(
+        &files,
+        Config {
+            retain_warm: false,
+            ..Config::default()
+        },
+    );
+    engine.submit_native(spec.clone());
+    let (id, _, r) = fetch(&mut engine);
+    engine
+        .ingest_bytes(id, &files[0][r.start..r.start + 64 * 2 * 2])
+        .unwrap();
+    let Action::NativeStrip {
+        row_count: 2,
+        tile_w: 2,
+        tile_h: 2,
+        token,
+        ..
+    } = engine.poll(WorkBudget::UNLIMITED)
+    else {
+        panic!("expected complete valid area")
+    };
+    engine.release(token);
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    engine.fetch_end(id, Ok(())); // truncated successful response
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Failed {
+            err: ExecError::RangeContract(..),
+            ..
+        }
+    ));
+    assert_eq!(engine.arena_used(), 0);
+    engine.submit_native(spec);
+    let (id, _, r) = fetch(&mut engine);
+    engine.ingest_bytes(id, &files[0][r]).unwrap();
+    engine.fetch_end(id, Ok(()));
+    let Action::NativeStrip {
+        row_start: 0,
+        token,
+        ..
+    } = engine.poll(WorkBudget::UNLIMITED)
+    else {
+        panic!("missing retry")
+    };
+    engine.release(token);
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Done { .. }
+    ));
+    assert_eq!(engine.arena_used(), 0);
+}
+
+#[test]
+fn tiles_progress_independently_while_each_row_sequence_is_contiguous() {
+    let files = [single(128, 64, 12, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let spec = query(&cog, &[(0, 0), (1, 0)], vec![binding(0, 0)], Expr::band(0));
+    let mut engine = register(
+        &files,
+        Config {
+            arena_bytes: 2 * 64 * 64 * 2 + 64 * 16 * 8,
+            coalesce_max_span_bytes: 1,
+            ..Config::default()
+        },
+    );
+    engine.submit_native(spec);
+    let mut requests = [fetch(&mut engine), fetch(&mut engine)];
+    requests.sort_by_key(|(_, _, r)| r.start);
+    for (request, expected_tx) in requests.into_iter().zip([0, 1]).rev() {
+        let (id, _, r) = request;
+        assert_eq!(r.start as u64, cog.full_res().tile_offsets[expected_tx]);
+        engine.ingest_bytes(id, &files[0][r]).unwrap();
+        engine.fetch_end(id, Ok(()));
+        for start in [0, 16, 32, 48] {
+            let Action::NativeStrip {
+                tx,
+                row_start,
+                token,
+                ..
+            } = engine.poll(WorkBudget::UNLIMITED)
+            else {
+                panic!("unrelated tile blocked ready rows")
+            };
+            assert_eq!((tx as usize, row_start), (expected_tx, start));
+            engine.release(token);
+        }
+    }
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Done { .. }
+    ));
+}
