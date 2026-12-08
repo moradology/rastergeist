@@ -589,15 +589,16 @@ async function runQuery(msg) {
   const isMap = type === "viewport3857";
   nativeMode = type === "nativeTiles3857";
   const isNetSlow = ["net1", "net02", "step"].includes(slowMo);
-  const shouldReplay = msg.forceReplay || slowMo !== lastSlow;
-  if (shouldReplay && slowMo === "paced") replay++;
-  if (shouldReplay && isNetSlow) {
+  const cold = Boolean(msg.coldReload);
+  const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
+  if (shouldReplay && (cold || slowMo === "paced")) replay++;
+  if (cold || (shouldReplay && isNetSlow)) {
     // Deliberately start the network demonstration cold, including displayed rows.
     const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
     if (!replacement) throw Error("Failed to recreate the streaming engine");
     wasm.rg_engine_free(handle);
     handle = replacement;
-    replay++;
+    if (!cold) replay++;
   }
   lastSlow = slowMo;
   const srcIds = sources.map((url, i) => getOrAssignSourceId(url, msg.inputs?.[i].revision ?? msg.sourceRevision));
@@ -616,6 +617,10 @@ async function runQuery(msg) {
     native?.dispose();
     native = null;
     ensureTextures(width, outH, isMap);
+    if (cold) {
+      frontBounds = null;
+      if (frontTex) clearTex(frontTex);
+    }
     backBounds = isMap ? bounds : null;
     curBounds = backBounds;
     presentFrame(!isMap);
@@ -763,6 +768,7 @@ async function runQuery(msg) {
           () => done,
           (n) => { totalBytesIn += n; },
           () => viewSeen,
+          cold,
         );
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
@@ -940,7 +946,7 @@ async function runQuery(msg) {
   pump();
 }
 
-async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes, isViewSeen = () => true) {
+async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes, isViewSeen = () => true, noStore = false) {
   const ctrl = new AbortController();
   activeControllers.set(fetchId, ctrl);
   const endInclusive = offset + len - 1n;
@@ -948,6 +954,7 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
   try {
     const resp = await fetch(url, {
       headers: { Range: `bytes=${offset}-${endInclusive}` },
+      cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
     if (runId !== activeRunId || isDone()) return;

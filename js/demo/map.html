@@ -147,6 +147,7 @@
       <div class="btns">
         <button id="applyBtn" class="primary">Apply Expr</button>
         <button id="resetBtn" class="secondary">Reset View</button>
+        <button id="clearCacheBtn" class="secondary" title="Wipe WASM arena, GPU tile cache, and HTTP cache, then reload">Clear Cache</button>
       </div>
 
       <div class="metrics">
@@ -418,7 +419,7 @@
       $("stepBtn").hidden = !(on && v === "step");
     }
 
-    function submitViewport(forceReplay = false) {
+    function submitViewport(forceReplay = false, coldReload = false) {
       if (!workerReady || !validStyle()) return;
       saveHash();
       syncSlowUi();
@@ -440,6 +441,7 @@
         type: mode==="native" ? "nativeTiles3857" : "viewport3857",
         mesh:$("mesh").checked,slowMo:mode==="native" ? $("slow").value : "off",
         forceReplay: Boolean(forceReplay),
+        coldReload: Boolean(coldReload),
         sources: activeScene.sources,
         irBytes,
         bounds,
@@ -523,6 +525,7 @@
     };
     $("scene").onchange = (e) => selectScene(e.target.value, true);
     $("applyBtn").onclick = () => submitViewport(false);
+    $("clearCacheBtn").onclick = () => submitViewport(true, true);
     $("replayBtn").onclick = () => submitViewport(true);
     $("stepBtn").onclick = () => worker.postMessage({ type: "netStep" });
     function styleChanged() {
