@@ -68,6 +68,12 @@ export declare function normalizeRamp(ramp: RampKind | RampName | number | strin
 /** Accepts 0/1 or "nearest"/"bilinear". Throws `RangeError` otherwise. */
 export declare function normalizeResample(resample: ResampleKind | ResampleName | number | string): ResampleKind;
 
+/**
+ * Split a True-Color channel list such as `"r, g, b"` at its top-level commas (commas inside
+ * function-call parentheses are kept). Throws `SyntaxError` unless exactly 3 non-empty parts.
+ */
+export declare function splitChannelFormulas(expr: string): [string, string, string];
+
 /** [minX, minY, maxX, maxY] in EPSG:3857 meters. */
 export type Bounds3857 = [number, number, number, number];
 export interface Camera {
@@ -145,8 +151,14 @@ export interface StyleOptions {
   resample?: ResampleKind | ResampleName;
   /** Custom 256-entry RGBA LUT. Dropped whenever a new ramp is set without one. */
   paletteBytes?: Uint8Array | null;
-  /** Discrete categorical sampling; forces `resample = 0`. Defaults to `isDiscreteRamp(ramp)`. */
+  /** Discrete categorical sampling; forces `resample = 0`. Defaults to `isDiscreteRamp(ramp)`. Ignored for RGB. */
   discrete?: boolean;
+  /**
+   * RGB only: display gamma (finite, > 0; default 1 = linear) applied after the `[vmin, vmax]`
+   * stretch. Changing `vmin`, `vmax` or `gamma` of an RGB render re-renders (the stretch is
+   * baked into RGBA8 strips); resampling changes stay zero-GET GPU updates.
+   */
+  gamma?: number;
 }
 
 /** Normalized style as sent to the worker. */
@@ -157,6 +169,7 @@ export interface NormalizedStyle {
   resample?: ResampleKind;
   paletteBytes?: Uint8Array | null;
   discrete?: boolean;
+  gamma?: number;
 }
 
 export interface SourceInput {
@@ -176,6 +189,15 @@ export interface RenderOptions extends StyleOptions {
   formula?: string;
   env?: FormulaEnv;
   irBytes?: Uint8Array;
+  /**
+   * 3-band True-Color render. Either three channel formulas (red, green, blue), one
+   * comma-separated string (`"r, g, b"`, see `splitChannelFormulas`), or `true` to split
+   * `formula`. Each channel is compiled with `env` and stretched with `vmin`/`vmax`/`gamma`;
+   * `ramp`, `paletteBytes` and `discrete` do not apply. Not supported for `xyzTile`/`run`.
+   */
+  rgb?: boolean | string | [string, string, string];
+  /** Precompiled RGB channel IR (alternative to `rgb`). */
+  rgbIrBytes?: [Uint8Array, Uint8Array, Uint8Array];
   bounds?: Bounds3857 | null;
   width?: number;
   height?: number;
@@ -346,6 +368,8 @@ export declare class RastergeistClient {
   readonly disposed: boolean;
   readonly mode: RenderMode;
   readonly renderer: "webgl2" | "2d" | null;
+  /** True when the last render used the 3-band True-Color (RGB) path. */
+  readonly rgb: boolean;
   /** Last options passed to `render` (without forceReplay/coldReload), with style merged in. */
   lastRenderOpts: RenderOptions | null;
   lastStyle: NormalizedStyle;
@@ -371,7 +395,10 @@ export declare class RastergeistClient {
   /** Runs any pending debounced render now; returns false if none was pending. */
   flushPendingRender(): boolean;
   cancelPendingRender(): void;
-  /** Live restyle: zero-GET GPU update in native mode, re-render in patches mode. Returns the merged style. */
+  /**
+   * Live restyle: zero-GET GPU update in native mode, re-render in patches mode, and a
+   * re-render when an RGB render's `vmin`/`vmax`/`gamma` change. Returns the merged style.
+   */
   setStyle(style: StyleOptions): NormalizedStyle | null;
   /** `setStyle` to the latest sketch's P2–P98. Null if there is no non-empty sketch. */
   autoStretch(): NormalizedStyle | null;

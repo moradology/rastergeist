@@ -34,6 +34,7 @@ fn decoder(reuse: bool) -> StreamBlockDecoder {
         compression: Compression::Zstd,
         predictor: Predictor::None,
         byte_order: ByteOrder::Little,
+        photometric: 1,
         nodata: None,
     })
     .unwrap();

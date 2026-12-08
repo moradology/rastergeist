@@ -12,7 +12,8 @@ use rg_core::{
 use rg_expr::Program;
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
-    ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RowView, SourceWindow, decode_sample_f64,
+    ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
+    decode_sample_f64, pack_rgb_rgba8,
 };
 use rg_plan::{
     ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode, Plan,
@@ -27,7 +28,7 @@ mod native;
 use native::{HistogramCache, NativeHistogram, TileAnalytics};
 mod network;
 mod retention;
-pub use native::{NativeQuerySpec, NativeStats, StripData};
+pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::RangeUse;
 pub use rg_plan::{Camera3857, NativeTileSpec, NetworkCost, Transport};
@@ -327,10 +328,39 @@ enum Target {
     },
 }
 
+enum QueryProgram {
+    Scalar(Program),
+    Rgb {
+        programs: [Program; 3],
+        stretch: RgbStretch,
+    },
+}
+
+impl QueryProgram {
+    /// Histograms are scalar-only; RGB queries never configure one.
+    fn scalar(&self) -> Option<&Program> {
+        match self {
+            Self::Scalar(p) => Some(p),
+            Self::Rgb { .. } => None,
+        }
+    }
+
+    fn max_inputs(&self) -> usize {
+        match self {
+            Self::Scalar(p) => p.num_inputs as usize,
+            Self::Rgb { programs, .. } => programs
+                .iter()
+                .map(|p| p.num_inputs as usize)
+                .max()
+                .unwrap_or(0),
+        }
+    }
+}
+
 struct ActiveQuery {
     id: QueryId,
     inputs: Vec<InputBinding>,
-    program: Program,
+    program: QueryProgram,
     output: OutputSpec,
     target: Target,
     resample: ResampleMode,
@@ -627,7 +657,7 @@ impl Engine {
         }
         self.start_query(
             spec.inputs,
-            spec.program,
+            QueryProgram::Scalar(spec.program),
             spec.output,
             spec.resample,
             Target::Window {
@@ -637,12 +667,56 @@ impl Engine {
         )
     }
 
+    /// Submit a 3-channel True-Color RGB query (`PixelFormat::Rgba8`), aligned or reprojected.
+    pub fn submit_rgb(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        window: Rect,
+        reproj: Option<ReprojTarget>,
+        resample: ResampleMode,
+        programs: [Program; 3],
+        stretch: RgbStretch,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Rgb { programs, stretch },
+            OutputSpec {
+                format: PixelFormat::Rgba8,
+                ramp: None,
+                histogram: None,
+            },
+            resample,
+            Target::Window { window, reproj },
+        )
+    }
+
     pub fn submit_native(&mut self, spec: NativeQuerySpec) -> QueryId {
         self.start_query(
             spec.inputs,
-            spec.program,
+            QueryProgram::Scalar(spec.program),
             OutputSpec {
                 format: spec.output_format,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Native {
+                tiles: spec.tiles,
+                have: spec.have,
+                band_rows: spec.band_rows,
+            },
+        )
+    }
+
+    pub fn submit_native_rgb(&mut self, spec: NativeRgbQuerySpec) -> QueryId {
+        self.start_query(
+            spec.inputs,
+            QueryProgram::Rgb {
+                programs: spec.programs,
+                stretch: spec.stretch,
+            },
+            OutputSpec {
+                format: PixelFormat::Rgba8,
                 ramp: None,
                 histogram: None,
             },
@@ -664,7 +738,7 @@ impl Engine {
     ) -> QueryId {
         self.start_query(
             inputs,
-            program,
+            QueryProgram::Scalar(program),
             OutputSpec {
                 format: PixelFormat::R32ui,
                 ramp: None,
@@ -707,7 +781,7 @@ impl Engine {
     ) -> QueryId {
         self.start_query(
             inputs,
-            program,
+            QueryProgram::Scalar(program),
             OutputSpec {
                 format: PixelFormat::R32ui,
                 ramp: None,
@@ -718,6 +792,32 @@ impl Engine {
                 camera,
                 have,
                 analytics: true,
+            },
+        )
+    }
+
+    /// Submit a 3-channel True-Color RGB camera query emitting `PixelFormat::Rgba8` native strips.
+    pub fn submit_native_camera_rgb(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        programs: [Program; 3],
+        stretch: RgbStretch,
+        have: Vec<(u16, u32, u32)>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Rgb { programs, stretch },
+            OutputSpec {
+                format: PixelFormat::Rgba8,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Camera {
+                camera,
+                have,
+                analytics: false,
             },
         )
     }
@@ -752,7 +852,7 @@ impl Engine {
     fn start_query(
         &mut self,
         inputs: Vec<InputBinding>,
-        program: Program,
+        program: QueryProgram,
         output: OutputSpec,
         resample: ResampleMode,
         target: Target,
@@ -784,7 +884,7 @@ impl Engine {
         stats.peak_arena_bytes = self.arena_used;
 
         self.native_stats = NativeStats::default();
-        let failed = (inputs.len() < program.num_inputs as usize || inputs.len() > 256)
+        let failed = (inputs.len() < program.max_inputs() || inputs.len() > 256)
             .then_some(ExecError::InvalidInputs);
         self.query = Some(ActiveQuery {
             id,
@@ -1208,13 +1308,13 @@ impl Engine {
                     .sum();
                 self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
                 let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                if *analytics {
+                if let (true, Some(program)) = (*analytics, q.program.scalar()) {
                     // Underlay tiles get empty masks, so coarse units never count.
                     let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
                     let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
                         self.histogram_cache.select(
                             &q.inputs,
-                            &q.program,
+                            program,
                             q.output.histogram,
                             self.cfg.streaming_band_rows,
                         )
@@ -1715,7 +1815,13 @@ impl Engine {
             for (block, pb_spec, remaining_from_here) in missing {
                 let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
-                let decoder = StreamBlockDecoder::with_buffer(pb_spec, buf)?;
+                let jpeg_tables = self
+                    .sources
+                    .get(&block.key.source)
+                    .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
+                    .and_then(|ifd| ifd.jpeg_tables.as_deref());
+                let decoder =
+                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?;
                 self.tick += 1;
                 self.blocks.insert(
                     block.key,
@@ -2190,15 +2296,14 @@ impl Engine {
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
 
             // Histogram units always run the VM so every counted lane is the value the
-            // VM would display. The fused path serves display-only R32UI strips.
+            // VM would display. The fused path serves display-only scalar R32UI strips.
             let r32ui_only = q.output.format == PixelFormat::R32ui
                 && unit_hist.is_none()
                 && unit_sketch.is_none()
                 && !histogram_only;
-            let fused = if r32ui_only {
-                rg_kernel::R32uiPlan::compile(&q.program)
-            } else {
-                None
+            let fused = match &q.program {
+                QueryProgram::Scalar(prog) if r32ui_only => rg_kernel::R32uiPlan::compile(prog),
+                _ => None,
             };
             // A sketch exists exactly for camera units with a non-empty clip mask.
             let camera_hist = unit_sketch.is_some();
@@ -2209,14 +2314,36 @@ impl Engine {
                 }
                 for (chunk, dst) in row.chunks_mut(LANES * bpp).enumerate() {
                     let len = dst.len() / bpp;
-                    let reg = self.frame.eval_chunk(&q.program, views, x0 + chunk * LANES, len);
-                    if let Some(hist) = &mut unit_hist {
-                        self.frame.accumulate_histogram(reg, len, hist);
-                    }
-                    match q.output.format {
-                        PixelFormat::Rgba8 => self.frame.pack_rgba8(reg, len, ramp.as_ref().unwrap(), dst),
-                        PixelFormat::R32ui => self.frame.pack_r32ui(reg, len, dst),
-                        PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
+                    let cx0 = x0 + chunk * LANES;
+                    match &q.program {
+                        QueryProgram::Scalar(prog) => {
+                            let reg = self.frame.eval_chunk(prog, views, cx0, len);
+                            if let Some(hist) = &mut unit_hist {
+                                self.frame.accumulate_histogram(reg, len, hist);
+                            }
+                            match q.output.format {
+                                PixelFormat::Rgba8 => {
+                                    self.frame.pack_rgba8(reg, len, ramp.as_ref().unwrap(), dst)
+                                }
+                                PixelFormat::R32ui => self.frame.pack_r32ui(reg, len, dst),
+                                PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
+                            }
+                        }
+                        QueryProgram::Rgb { programs, stretch } => {
+                            let reg_r = self.frame.eval_chunk(&programs[0], views, cx0, len);
+                            let (r_f, r_m, r_s) =
+                                (self.frame.f[reg_r], self.frame.m[reg_r], self.frame.s[reg_r]);
+                            let reg_g = self.frame.eval_chunk(&programs[1], views, cx0, len);
+                            let (g_f, g_m, g_s) =
+                                (self.frame.f[reg_g], self.frame.m[reg_g], self.frame.s[reg_g]);
+                            let reg_b = self.frame.eval_chunk(&programs[2], views, cx0, len);
+                            let (b_f, b_m, b_s) =
+                                (self.frame.f[reg_b], self.frame.m[reg_b], self.frame.s[reg_b]);
+                            pack_rgb_rgba8(
+                                &r_f, &r_m, r_s, &g_f, &g_m, g_s, &b_f, &b_m, b_s, len, stretch,
+                                dst,
+                            );
+                        }
                     }
                 }
             };
@@ -2375,7 +2502,8 @@ impl Engine {
                             continue;
                         }
                         let len = end - x;
-                        let reg = self.frame.eval_chunk(&q.program, &row_views, tile_x + x, len);
+                        let program = q.program.scalar().expect("camera histograms are scalar-only");
+                        let reg = self.frame.eval_chunk(program, &row_views, tile_x + x, len);
                         let ranges = spans
                             .iter()
                             .take_while(|s| (s.start as usize) < end)
