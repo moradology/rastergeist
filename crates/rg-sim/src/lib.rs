@@ -530,9 +530,9 @@ mod tests {
             synth_f32_cog(1024, 1024, [-122.5, 37.5, -122.0, 38.0], 4326, 650.0)
         });
 
-        // 8 MiB holds all 8 blocks (4 MiB decoded) warm across queries!
+        // 12 MiB holds all blocks warm for both u16 (4 MiB) and synthetic f32 (8 MiB) fixtures!
         let cfg = Config {
-            arena_bytes: 8 * 1024 * 1024,
+            arena_bytes: 12 * 1024 * 1024,
             max_inflight_fetches: 4,
             streaming_band_rows: 32,
             header_probe_bytes: 16 * 1024,
