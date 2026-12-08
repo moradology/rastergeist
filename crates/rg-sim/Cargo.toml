@@ -16,6 +16,9 @@ cogzilla-tiff.workspace = true
 cogzilla-raster.workspace = true
 cogzilla-proj.workspace = true
 
+[dev-dependencies]
+rg-wasm.workspace = true
+
 [[example]]
 name = "mosaic_bench"
 test = true

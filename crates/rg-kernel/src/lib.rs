@@ -1,8 +1,14 @@
-//! 256-lane SIMD128 bytecode VM, 3-state validity algebra, and typed output ports.
-//!
-//! All hot arithmetic loops are fixed-length `[f32; LANES]` loops without relaxed-SIMD
-//! so LLVM auto-vectorizes cleanly to `wasm32 +simd128` and native SIMD while remaining
-//! bit-identical across platforms.
+//! The 256-lane bytecode VM evaluates expressions with three-state validity.
+//! Band transforms, weighted two-band sums, and ratios with a difference
+//! numerator can stream directly to R32UI words using four-lane vectors. Both paths
+//! share ordered clamp and finite-value packing, with SIMD128 on Wasm, NEON
+//! on ARM64, and portable lanes elsewhere.
+
+mod quad;
+pub use quad::R32uiPlan;
+
+mod sketch;
+pub use sketch::DdSketch;
 
 use cogzilla_codec::ByteOrder;
 use rg_core::{F32Reg, LANES, Mask, SampleType, Summary};
@@ -41,6 +47,225 @@ impl Histogram {
         self.valid_count += other.valid_count;
         self.invalid_count += other.invalid_count;
         self.sum += other.sum;
+    }
+}
+
+// The scatter into separate counters prevents some LLVM versions from
+// vectorizing the preceding four bin calculations on wasm32.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn histogram_bins4(v: [f32; 4], min: f32, scale: f32, last: usize) -> [usize; 4] {
+    use core::arch::wasm32::*;
+    let values = f32x4(v[0], v[1], v[2], v[3]);
+    let scaled = f32x4_mul(f32x4_sub(values, f32x4_splat(min)), f32x4_splat(scale));
+    let bins = u32x4_min(u32x4_trunc_sat_f32x4(scaled), u32x4_splat(last as u32));
+    [
+        u32x4_extract_lane::<0>(bins) as usize,
+        u32x4_extract_lane::<1>(bins) as usize,
+        u32x4_extract_lane::<2>(bins) as usize,
+        u32x4_extract_lane::<3>(bins) as usize,
+    ]
+}
+
+/// Keep independent counters across all chunks of a strip. Folding only at the
+/// strip boundary avoids a read-after-write dependency for constant-valued runs.
+pub struct HistogramStrip<'a> {
+    hist: Option<&'a mut Histogram>,
+    sketch: Option<&'a mut DdSketch>,
+    local: [[u64; 128]; 4],
+    inv_span: f32,
+    last: usize,
+}
+
+impl<'a> HistogramStrip<'a> {
+    pub fn new(hist: &'a mut Histogram) -> Self {
+        Self::build(Some(hist), None)
+    }
+
+    pub fn with_sketch(sketch: &'a mut DdSketch, hist: Option<&'a mut Histogram>) -> Self {
+        Self::build(hist, Some(sketch))
+    }
+
+    fn build(hist: Option<&'a mut Histogram>, sketch: Option<&'a mut DdSketch>) -> Self {
+        let (min, max, n) = hist
+            .as_ref()
+            .map_or((0., 0., 1), |h| (h.min, h.max, h.bins.len()));
+        let inv_span = if max > min {
+            n as f32 / (max - min)
+        } else {
+            0.
+        };
+        Self {
+            hist,
+            sketch,
+            local: [[0; 128]; 4],
+            inv_span,
+            last: n - 1,
+        }
+    }
+
+    pub fn accumulate(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
+        self.range::<true>(frame, reg, start, end);
+    }
+
+    /// Legacy output histograms include unmasked infinities.
+    pub fn accumulate_non_camera(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
+        self.range::<false>(frame, reg, start, end);
+    }
+
+    /// Emit the entire display chunk as R32UI words and accumulate its sorted,
+    /// disjoint visible spans. Packing uses the same SIMD store as
+    /// [`Frame::pack_r32ui`], so display bytes match a histogram-free query exactly.
+    pub fn pack_r32ui(
+        &mut self,
+        frame: &Frame,
+        reg: usize,
+        len: usize,
+        spans: impl Iterator<Item = std::ops::Range<usize>>,
+        out: &mut [u8],
+    ) {
+        frame.pack_r32ui(reg, len, out);
+        for span in spans {
+            self.accumulate(frame, reg, span.start, span.end);
+        }
+    }
+
+    fn range<const FINITE_ONLY: bool>(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
+        let vals = &frame.f[reg].0[start..end];
+        match frame.s[reg] {
+            Summary::NoneValid => {
+                if let Some(hist) = &mut self.hist {
+                    hist.invalid_count += vals.len() as u64;
+                }
+                if let Some(sketch) = &mut self.sketch {
+                    sketch.invalid_count += vals.len() as u64;
+                }
+            }
+            Summary::AllValid => {
+                let largest = vals.iter().fold(0, |m, v| m.max(v.to_bits() & 0x7fff_ffff));
+                if largest < f32::INFINITY.to_bits() {
+                    self.values::<false, true, FINITE_ONLY>(vals, &[]);
+                } else {
+                    self.values::<false, false, FINITE_ONLY>(vals, &[]);
+                }
+            }
+            Summary::Mixed => {
+                self.values::<true, false, FINITE_ONLY>(vals, &frame.m[reg].0[start..end])
+            }
+        }
+    }
+
+    #[inline]
+    fn values<const MASKED: bool, const FINITE: bool, const FINITE_ONLY: bool>(
+        &mut self,
+        vals: &[f32],
+        mask: &[u8],
+    ) {
+        if self.hist.is_none() {
+            let sketch = self.sketch.as_deref_mut().expect("sketch-only strip");
+            for (i, &v) in vals.iter().enumerate() {
+                let ok = (FINITE || v.is_finite()) && (!MASKED || mask[i] != 0);
+                if ok {
+                    sketch.add_finite(v);
+                } else {
+                    sketch.invalid_count += 1;
+                }
+            }
+            return;
+        }
+        if self.last < 128 {
+            self.count::<MASKED, FINITE, true, FINITE_ONLY>(vals, mask);
+        } else {
+            self.count::<MASKED, FINITE, false, FINITE_ONLY>(vals, mask);
+        }
+    }
+
+    #[inline]
+    fn count<const MASKED: bool, const FINITE: bool, const LOCAL: bool, const FINITE_ONLY: bool>(
+        &mut self,
+        vals: &[f32],
+        mask: &[u8],
+    ) {
+        let hist = self.hist.as_deref_mut().expect("fixed-bin strip");
+        let (min, scale, last) = (hist.min, self.inv_span, self.last);
+        let index = |v: f32| {
+            let t = (v - min) * scale;
+            if LOCAL {
+                ((t as u32).min(last as u32)) as usize
+            } else {
+                (t as usize).min(last)
+            }
+        };
+        let valid_value = |v: f32| FINITE || if FINITE_ONLY { v.is_finite() } else { !v.is_nan() };
+        let mut sum = hist.sum;
+        let mut valid = 0;
+        let (quads, tail) = vals.as_chunks::<4>();
+        for (i, &v) in quads.iter().enumerate() {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let bins = histogram_bins4(v, min, scale, last);
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let bins = v.map(index);
+            let ok: [bool; 4] = std::array::from_fn(|k| {
+                valid_value(v[k]) && (!MASKED || mask[4 * i + k] != 0)
+            });
+            for k in 0..4 {
+                // Adding -0 leaves every finite f64 unchanged, even a -0
+                // accumulator. Invalid lanes thus need no data-dependent branch.
+                if ok[k]
+                    && let Some(sketch) = &mut self.sketch
+                {
+                    sketch.record::<FINITE_ONLY>(v[k]);
+                }
+                let addend = if ok[k] { v[k] } else { -0.0 };
+                sum += f64::from(addend);
+                let increment = u64::from(ok[k]);
+                if LOCAL {
+                    self.local[k][bins[k] & 127] += increment;
+                } else {
+                    hist.bins[bins[k]] += increment;
+                }
+                valid += increment;
+            }
+        }
+        for (k, &v) in tail.iter().enumerate() {
+            let i = 4 * quads.len() + k;
+            let ok = valid_value(v) && (!MASKED || mask[i] != 0);
+            if ok {
+                if let Some(sketch) = &mut self.sketch {
+                    sketch.record::<FINITE_ONLY>(v);
+                }
+                sum += f64::from(v);
+                let bin = index(v);
+                if LOCAL {
+                    self.local[k][bin & 127] += 1;
+                } else {
+                    hist.bins[bin] += 1;
+                }
+                valid += 1;
+            }
+        }
+        hist.sum = sum;
+        hist.valid_count += valid;
+        let invalid = vals.len() as u64 - valid;
+        hist.invalid_count += invalid;
+        if let Some(sketch) = &mut self.sketch {
+            sketch.invalid_count += invalid;
+        }
+    }
+}
+
+impl Drop for HistogramStrip<'_> {
+    fn drop(&mut self) {
+        if let Some(sketch) = &mut self.sketch {
+            sketch.finish_moments();
+        }
+        if self.last < 128
+            && let Some(hist) = &mut self.hist
+        {
+            for (i, dst) in hist.bins.iter_mut().enumerate() {
+                *dst += self.local.iter().map(|lane| lane[i]).sum::<u64>();
+            }
+        }
     }
 }
 
@@ -119,16 +344,20 @@ impl SourceWindow {
             }
             ResampleMode::Bilinear => {
                 for i in 0..u_row.len() {
-                    let u = u_row[i];
-                    let v = v_row[i];
-                    if !u.is_finite() || !v.is_finite() {
+                    let x = u_row[i] - x0;
+                    let y = v_row[i] - y0;
+                    // The mesh owns this fragment only inside its half-open pixel-edge
+                    // footprint. Its own texel also owns the validity mask.
+                    if !(0.0..self.width as f32).contains(&x)
+                        || !(0.0..self.height as f32).contains(&y)
+                        || self.valid[y as usize * self.width + x as usize] == 0
+                    {
                         out_f[i] = 0.0;
-                        out_m[i] = 0x00;
+                        out_m[i] = 0;
                         continue;
                     }
-                    // Pixel-center convention: center of pixel (ix, iy) is (ix + 0.5, iy + 0.5).
-                    let fx = (u - x0) - 0.5;
-                    let fy = (v - y0) - 0.5;
+                    let fx = x - 0.5;
+                    let fy = y - 0.5;
                     let ix = fx.floor() as i32;
                     let iy = fy.floor() as i32;
                     let dx = fx - (ix as f32);
@@ -183,18 +412,53 @@ pub enum RowView<'a> {
     },
 }
 
-/// 256-entry RGBA8 color ramp LUT (1 KiB — stays hot in L1d).
+/// Linear + optional gamma stretch for 3-band True-Color RGB (`Rgba8` output).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RgbStretch {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// Display gamma (> 0.0). `1.0` is linear; e.g. `2.0` applies `t^(1/2.0)` to brighten midtones.
+    pub gamma: f32,
+}
+
+impl RgbStretch {
+    pub const fn uniform(min: f32, max: f32, gamma: f32) -> Self {
+        Self {
+            min: [min; 3],
+            max: [max; 3],
+            gamma,
+        }
+    }
+}
+
+/// 256-entry RGBA8 color ramp / discrete palette LUT (1 KiB — stays hot in L1d).
 #[derive(Debug, Clone, Copy)]
 pub struct ColorRamp {
     pub min: f32,
     pub max: f32,
+    pub discrete: bool,
     pub lut: [[u8; 4]; 256],
 }
 
-/// Clamp and truncate a ramp coordinate, as used by the display packer.
+/// Clamp and truncate a continuous ramp coordinate, as used by the display packer.
 #[inline]
 pub fn lut_index(v: f32, min: f32, inv_span: f32) -> usize {
     ((v - min) * inv_span).clamp(0.0, 255.0) as usize
+}
+
+/// Map a categorical class value to an exact integer palette index `0..=255`.
+/// Non-finite or out-of-range values return `None` (never clamped to valid classes).
+#[inline]
+pub fn discrete_index(v: f32) -> Option<usize> {
+    if !v.is_finite() {
+        return None;
+    }
+    let r = (v + 0.5).floor();
+    if (0.0..=255.0).contains(&r) {
+        Some(r as usize)
+    } else {
+        None
+    }
 }
 
 impl ColorRamp {
@@ -208,7 +472,12 @@ impl ColorRamp {
             let v = i as u8;
             *entry = [v, v, v, 255];
         }
-        Self { min, max, lut }
+        Self {
+            min,
+            max,
+            discrete: false,
+            lut,
+        }
     }
 
     /// Classic red-yellow-green NDVI ramp over `[min, max]`.
@@ -225,7 +494,12 @@ impl ColorRamp {
             };
             *entry = [r as u8, g as u8, b as u8, 255];
         }
-        Self { min, max, lut }
+        Self {
+            min,
+            max,
+            discrete: false,
+            lut,
+        }
     }
 
     /// Perceptually uniform Viridis colormap over `[min, max]`.
@@ -252,6 +526,64 @@ impl ColorRamp {
         Self::from_stops(min, max, &STOPS)
     }
 
+    /// Build a discrete categorical palette from `(class_id, [r, g, b, a])` pairs.
+    /// Unmapped class IDs remain transparent `[0, 0, 0, 0]`.
+    pub fn palette(entries: &[(u8, [u8; 4])]) -> Self {
+        let mut lut = [[0u8; 4]; 256];
+        for &(id, rgba) in entries {
+            lut[id as usize] = rgba;
+        }
+        Self {
+            min: 0.0,
+            max: 255.0,
+            discrete: true,
+            lut,
+        }
+    }
+
+    /// Official USGS NLCD Land Cover discrete palette (all 20 CONUS + Alaska classes).
+    pub fn nlcd() -> Self {
+        Self::palette(&[
+            (11, [70, 107, 159, 255]),  // Open Water
+            (12, [209, 222, 248, 255]), // Perennial Ice/Snow
+            (21, [222, 197, 197, 255]), // Developed, Open Space
+            (22, [217, 146, 130, 255]), // Developed, Low Intensity
+            (23, [235, 0, 0, 255]),     // Developed, Medium Intensity
+            (24, [171, 0, 0, 255]),     // Developed, High Intensity
+            (31, [179, 172, 159, 255]), // Barren Land
+            (41, [104, 171, 95, 255]),  // Deciduous Forest
+            (42, [28, 95, 44, 255]),    // Evergreen Forest
+            (43, [181, 197, 143, 255]), // Mixed Forest
+            (51, [175, 150, 60, 255]),  // Dwarf Scrub (Alaska)
+            (52, [204, 184, 121, 255]), // Shrub/Scrub
+            (71, [223, 223, 194, 255]), // Grassland/Herbaceous
+            (72, [209, 209, 130, 255]), // Sedge/Herbaceous (Alaska)
+            (73, [163, 204, 81, 255]),  // Lichens (Alaska)
+            (74, [130, 186, 158, 255]), // Moss (Alaska)
+            (81, [220, 217, 57, 255]),  // Pasture/Hay
+            (82, [171, 108, 40, 255]),  // Cultivated Crops
+            (90, [184, 217, 235, 255]), // Woody Wetlands
+            (95, [108, 159, 184, 255]), // Emergent Herbaceous Wetlands
+        ])
+    }
+
+    /// Official ESA WorldCover discrete palette (11 classes).
+    pub fn worldcover() -> Self {
+        Self::palette(&[
+            (10, [0, 100, 0, 255]),      // Tree cover
+            (20, [255, 187, 34, 255]),   // Shrubland
+            (30, [255, 255, 76, 255]),   // Grassland
+            (40, [240, 150, 255, 255]),  // Cropland
+            (50, [250, 0, 0, 255]),      // Built-up
+            (60, [180, 180, 180, 255]),  // Bare / sparse vegetation
+            (70, [240, 240, 240, 255]),  // Snow and ice
+            (80, [0, 100, 200, 255]),    // Permanent water bodies
+            (90, [0, 150, 160, 255]),    // Herbaceous wetland
+            (95, [0, 207, 117, 255]),    // Mangroves
+            (100, [250, 230, 160, 255]), // Moss and lichen
+        ])
+    }
+
     fn from_stops(min: f32, max: f32, stops: &[[f32; 3]]) -> Self {
         let mut lut = [[0u8; 4]; 256];
         let segs = (stops.len() - 1) as f32;
@@ -268,7 +600,12 @@ impl ColorRamp {
                 255,
             ];
         }
-        Self { min, max, lut }
+        Self {
+            min,
+            max,
+            discrete: false,
+            lut,
+        }
     }
 }
 
@@ -371,57 +708,7 @@ impl Frame {
                 }
                 Insn::Div { dst, a, b } => {
                     let (d, a, b) = (dst as usize, a as usize, b as usize);
-                    let (sa, sb) = (self.s[a], self.s[b]);
-                    let sum = sa.and(sb);
-                    if sum == Summary::NoneValid {
-                        self.s[d] = Summary::NoneValid;
-                        continue;
-                    }
-                    // Snapshot numerator/denominator into stack locals so LLVM sees non-aliasing
-                    // arrays and emits WASM f32x4.div + f32x4.ne cleanly.
-                    let fa = self.f[a].0;
-                    let fb = self.f[b].0;
-                    let mut zero_mask = [0u8; LANES];
-                    for i in 0..LANES {
-                        let denom = fb[i];
-                        let is_nz = denom != 0.0;
-                        self.f[d].0[i] = if is_nz { fa[i] / denom } else { 0.0 };
-                        zero_mask[i] = (is_nz as u8).wrapping_neg();
-                    }
-                    // Reduce only active prefix [..len] so stale 0.0 tail lanes don't defeat AllValid!
-                    let mut any_zero = 0u8;
-                    for &m in &zero_mask[..len] {
-                        any_zero |= !m;
-                    }
-                    if sum == Summary::AllValid && any_zero == 0 {
-                        self.s[d] = Summary::AllValid;
-                    } else {
-                        match (sa, sb) {
-                            (Summary::AllValid, Summary::AllValid) => {
-                                self.m[d].0 = zero_mask;
-                            }
-                            (Summary::AllValid, Summary::Mixed) => {
-                                let mb = self.m[b].0;
-                                for i in 0..LANES {
-                                    self.m[d].0[i] = mb[i] & zero_mask[i];
-                                }
-                            }
-                            (Summary::Mixed, Summary::AllValid) => {
-                                let ma = self.m[a].0;
-                                for i in 0..LANES {
-                                    self.m[d].0[i] = ma[i] & zero_mask[i];
-                                }
-                            }
-                            _ => {
-                                let ma = self.m[a].0;
-                                let mb = self.m[b].0;
-                                for i in 0..LANES {
-                                    self.m[d].0[i] = ma[i] & mb[i] & zero_mask[i];
-                                }
-                            }
-                        }
-                        self.s[d] = Summary::from_mask(&self.m[d], len);
-                    }
+                    quad::frame_div(self, d, a, b, len);
                 }
                 Insn::Abs { dst, a } => {
                     let (d, a) = (dst as usize, a as usize);
@@ -495,16 +782,7 @@ impl Frame {
                     if d != a && self.s[d] == Summary::Mixed {
                         self.m[d] = self.m[a];
                     }
-                    for i in 0..LANES {
-                        let v = self.f[a].0[i];
-                        self.f[d].0[i] = if v < lo {
-                            lo
-                        } else if v > hi {
-                            hi
-                        } else {
-                            v
-                        };
-                    }
+                    quad::frame_clamp(self, d, a, lo, hi);
                 }
                 Insn::CmpGt { dst, a, b } => {
                     let (d, a, b) = (dst as usize, a as usize, b as usize);
@@ -661,71 +939,56 @@ impl Frame {
                 continue;
             }
             let v = vals[i];
-            if v.is_nan() {
-                out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
-                continue;
+            if ramp.discrete {
+                match discrete_index(v) {
+                    Some(idx) => out[off..off + 4].copy_from_slice(&ramp.lut[idx]),
+                    None => out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]),
+                }
+            } else {
+                if v.is_nan() {
+                    out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
+                let idx = lut_index(v, ramp.min, inv_span);
+                out[off..off + 4].copy_from_slice(&ramp.lut[idx]);
             }
-            let idx = lut_index(v, ramp.min, inv_span);
-            out[off..off + 4].copy_from_slice(&ramp.lut[idx]);
         }
     }
 
     /// Accumulate `len` pixels from `reg` into a per-unit `Histogram` partial.
     pub fn accumulate_histogram(&self, reg: usize, len: usize, hist: &mut Histogram) {
-        let summary = self.s[reg];
-        if summary == Summary::NoneValid {
-            hist.invalid_count += len as u64;
-            return;
-        }
-        let nbins = hist.bins.len();
-        let inv_span = if hist.max > hist.min {
-            (nbins as f32) / (hist.max - hist.min)
-        } else {
-            0.0
-        };
-        let vals = &self.f[reg].0;
-        let mask = &self.m[reg].0;
-        for i in 0..len {
-            if summary == Summary::Mixed && mask[i] == 0 {
-                hist.invalid_count += 1;
-                continue;
-            }
-            let v = vals[i];
-            if v.is_nan() {
-                hist.invalid_count += 1;
-                continue;
-            }
-            hist.valid_count += 1;
-            hist.sum += v as f64;
-            let t = (v - hist.min) * inv_span;
-            let bin = if t <= 0.0 {
-                0usize
-            } else if (t as usize) >= nbins {
-                nbins - 1
-            } else {
-                t as usize
-            };
-            hist.bins[bin] += 1;
-        }
+        HistogramStrip::new(hist).accumulate_non_camera(self, reg, 0, len);
     }
 
-    /// Write little-endian (value, validity) pairs. Native StripData provides f32 alignment
-    /// for GPU uploads. Window fragments may use arbitrary byte storage.
-    pub fn pack_rg32f(&self, reg: usize, len: usize, out: &mut [u8]) {
-        for (i, pair) in out[..len * 8].chunks_exact_mut(8).enumerate() {
-            let v = self.f[reg].0[i];
-            let valid = match self.s[reg] {
-                Summary::AllValid => true,
-                Summary::NoneValid => false,
-                Summary::Mixed => self.m[reg].0[i] != 0,
-            };
-            if valid && v.is_finite() {
-                pair[..4].copy_from_slice(&v.to_le_bytes());
-                pair[4..].copy_from_slice(&1f32.to_le_bytes());
-            } else {
-                pair.fill(0);
-            }
-        }
+    /// Accumulate finite camera lanes into a sketch and optional exact fixed bins.
+    pub fn accumulate_sketch(
+        &self,
+        reg: usize,
+        len: usize,
+        sketch: &mut DdSketch,
+        hist: Option<&mut Histogram>,
+    ) {
+        HistogramStrip::with_sketch(sketch, hist).accumulate(self, reg, 0, len);
+    }
+
+    /// Accumulate finite camera samples in the half-open lane interval.
+    #[inline]
+    pub fn accumulate_histogram_range(
+        &self,
+        reg: usize,
+        start: usize,
+        end: usize,
+        hist: &mut Histogram,
+    ) {
+        let mut strip = HistogramStrip::new(hist);
+        strip.accumulate(self, reg, start, end);
+    }
+
+    /// Pack one little-endian R32UI texel per lane, including unaligned fragments.
+    /// Only +infinity could XOR to zero, and all nonfinite lanes are invalid.
+    /// Shares the four-lane SIMD store with the fused [`R32uiPlan`] rows.
+    pub fn pack_r32ui(&self, reg: usize, len: usize, out: &mut [u8]) {
+        quad::pack_frame(self, reg, len, out);
     }
 
     /// Write `len` raw little-endian f32 values from `reg` into `out` (invalid pixels written as `f32::NAN`).
@@ -742,6 +1005,82 @@ impl Frame {
             };
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
+    }
+}
+
+/// Pack 3 evaluated channels (`R, G, B`) into `len` RGBA8 pixels using `stretch`.
+/// Any pixel where any channel is invalid or non-finite emits `[0, 0, 0, 0]`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_rgb_rgba8(
+    r_f: &F32Reg,
+    r_m: &Mask,
+    r_s: Summary,
+    g_f: &F32Reg,
+    g_m: &Mask,
+    g_s: Summary,
+    b_f: &F32Reg,
+    b_m: &Mask,
+    b_s: Summary,
+    len: usize,
+    stretch: &RgbStretch,
+    out: &mut [u8],
+) {
+    debug_assert!(out.len() >= len * 4);
+    let combined = r_s.and(g_s).and(b_s);
+    if combined == Summary::NoneValid {
+        out[..len * 4].fill(0);
+        return;
+    }
+    let inv_span = [
+        if stretch.max[0] > stretch.min[0] {
+            1.0 / (stretch.max[0] - stretch.min[0])
+        } else {
+            0.0
+        },
+        if stretch.max[1] > stretch.min[1] {
+            1.0 / (stretch.max[1] - stretch.min[1])
+        } else {
+            0.0
+        },
+        if stretch.max[2] > stretch.min[2] {
+            1.0 / (stretch.max[2] - stretch.min[2])
+        } else {
+            0.0
+        },
+    ];
+    let use_gamma =
+        stretch.gamma.is_finite() && stretch.gamma > 0.0 && (stretch.gamma - 1.0).abs() > 1e-6;
+    let inv_gamma = if use_gamma { 1.0 / stretch.gamma } else { 1.0 };
+
+    for i in 0..len {
+        let off = i * 4;
+        if combined == Summary::Mixed
+            && ((r_s == Summary::Mixed && r_m.0[i] == 0)
+                || (g_s == Summary::Mixed && g_m.0[i] == 0)
+                || (b_s == Summary::Mixed && b_m.0[i] == 0))
+        {
+            out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let rv = r_f.0[i];
+        let gv = g_f.0[i];
+        let bv = b_f.0[i];
+        if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
+            out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let mut tr = ((rv - stretch.min[0]) * inv_span[0]).clamp(0.0, 1.0);
+        let mut tg = ((gv - stretch.min[1]) * inv_span[1]).clamp(0.0, 1.0);
+        let mut tb = ((bv - stretch.min[2]) * inv_span[2]).clamp(0.0, 1.0);
+        if use_gamma {
+            tr = tr.powf(inv_gamma);
+            tg = tg.powf(inv_gamma);
+            tb = tb.powf(inv_gamma);
+        }
+        out[off] = (tr * 255.0 + 0.5) as u8;
+        out[off + 1] = (tg * 255.0 + 0.5) as u8;
+        out[off + 2] = (tb * 255.0 + 0.5) as u8;
+        out[off + 3] = 255;
     }
 }
 
@@ -765,6 +1104,13 @@ fn combine_and_mask(
     }
 }
 
+// A rounded f64 sentinel can accidentally match a different, valid f32 sample.
+#[inline]
+fn exact_f32(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    (f64::from(narrowed) == value).then_some(narrowed)
+}
+
 fn load_band_chunk(
     view: RowView<'_>,
     x0: usize,
@@ -773,6 +1119,23 @@ fn load_band_chunk(
     add_offset: f32,
     out_f: &mut [f32; LANES],
     out_m: &mut [u8; LANES],
+) -> Summary {
+    // Choose the transform once per chunk. The identity specialization contains no
+    // floating-point arithmetic, so a valid -0.0 survives the load unchanged.
+    if scale == 1.0 && add_offset == 0.0 {
+        load_band_values(view, x0, len, out_f, out_m, |v| v)
+    } else {
+        load_band_values(view, x0, len, out_f, out_m, |v| (v + add_offset) * scale)
+    }
+}
+
+fn load_band_values(
+    view: RowView<'_>,
+    x0: usize,
+    len: usize,
+    out_f: &mut [f32; LANES],
+    out_m: &mut [u8; LANES],
+    transform: impl Fn(f32) -> f32,
 ) -> Summary {
     let mut any_invalid = false;
     let mut any_valid = false;
@@ -791,7 +1154,7 @@ fn load_band_chunk(
                     out_m[i] = 0x00;
                     any_invalid = true;
                 } else {
-                    out_f[i] = (values[idx] + add_offset) * scale;
+                    out_f[i] = transform(values[idx]);
                     out_m[i] = 0xFF;
                     any_valid = true;
                 }
@@ -826,14 +1189,14 @@ fn load_band_chunk(
                                 let raw = u16::from_le_bytes([pair[0], pair[1]]);
                                 let ok = (raw != nd_u16) as u8;
                                 *dst_m = ok.wrapping_neg();
-                                *dst_f = if ok != 0 { ((raw as f32) + add_offset) * scale } else { 0.0 };
+                                *dst_f = if ok != 0 { transform(raw as f32) } else { 0.0 };
                                 valid_cnt += ok as usize;
                             }
                             return summary_from_counts(valid_cnt, len);
                         } else {
                             for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut()) {
                                 let raw = u16::from_le_bytes([pair[0], pair[1]]);
-                                *dst_f = ((raw as f32) + add_offset) * scale;
+                                *dst_f = transform(raw as f32);
                             }
                             return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
                         }
@@ -841,8 +1204,8 @@ fn load_band_chunk(
                     SampleType::Float32 => {
                         let base = x0 * 4;
                         let slice = &bytes[base..base + len * 4];
-                        match nodata {
-                            Some(nd) if nd.is_nan() => {
+                        match (nodata.is_some_and(f64::is_nan), nodata.and_then(exact_f32)) {
+                            (true, _) => {
                                 let mut valid_cnt = 0usize;
                                 for ((quad, dst_f), dst_m) in slice
                                     .chunks_exact(4)
@@ -852,13 +1215,12 @@ fn load_band_chunk(
                                     let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (!raw.is_nan()) as u8;
                                     *dst_m = ok.wrapping_neg();
-                                    *dst_f = if ok != 0 { (raw + add_offset) * scale } else { 0.0 };
+                                    *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
                                     valid_cnt += ok as usize;
                                 }
                                 return summary_from_counts(valid_cnt, len);
                             }
-                            Some(nd) if f64::from(nd as f32) == nd => {
-                                let nd_f32 = nd as f32;
+                            (false, Some(nd_f32)) => {
                                 let mut valid_cnt = 0usize;
                                 for ((quad, dst_f), dst_m) in slice
                                     .chunks_exact(4)
@@ -868,7 +1230,7 @@ fn load_band_chunk(
                                     let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (raw != nd_f32) as u8;
                                     *dst_m = ok.wrapping_neg();
-                                    *dst_f = if ok != 0 { (raw + add_offset) * scale } else { 0.0 };
+                                    *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
                                     valid_cnt += ok as usize;
                                 }
                                 return summary_from_counts(valid_cnt, len);
@@ -877,7 +1239,7 @@ fn load_band_chunk(
                                 // Unrepresentable f64 sentinel can never equal any f32 sample.
                                 for (quad, dst_f) in slice.chunks_exact(4).zip(out_f[..len].iter_mut()) {
                                     let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
-                                    *dst_f = (raw + add_offset) * scale;
+                                    *dst_f = transform(raw);
                                 }
                                 return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
                             }
@@ -897,68 +1259,21 @@ fn load_band_chunk(
                             {
                                 let ok = (raw != nd_u8) as u8;
                                 *dst_m = ok.wrapping_neg();
-                                *dst_f = if ok != 0 { ((raw as f32) + add_offset) * scale } else { 0.0 };
+                                *dst_f = if ok != 0 { transform(raw as f32) } else { 0.0 };
                                 valid_cnt += ok as usize;
                             }
                             return summary_from_counts(valid_cnt, len);
                         } else {
                             for (&raw, dst_f) in slice.iter().zip(out_f[..len].iter_mut()) {
-                                *dst_f = ((raw as f32) + add_offset) * scale;
+                                *dst_f = transform(raw as f32);
                             }
                             return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
                         }
                     }
-                    _ => {
-                        let bps = sample_type.bytes_per_sample();
-                        for i in 0..len {
-                            let byte_off = (x0 + i) * bps;
-                            let raw_f64 = read_sample_f64(
-                                &bytes[byte_off..byte_off + bps],
-                                sample_type,
-                                byte_order,
-                            );
-                            let is_nd = match nodata {
-                                Some(nd) if nd.is_nan() => raw_f64.is_nan(),
-                                Some(nd) => raw_f64 == nd,
-                                None => false,
-                            };
-                            if is_nd {
-                                out_f[i] = 0.0;
-                                out_m[i] = 0x00;
-                                any_invalid = true;
-                            } else {
-                                out_f[i] = ((raw_f64 as f32) + add_offset) * scale;
-                                out_m[i] = 0xFF;
-                                any_valid = true;
-                            }
-                        }
-                    }
-                }
-            } else {
-                let spp = samples_per_pixel as usize;
-                let boff = band_offset as usize;
-                let bps = sample_type.bytes_per_sample();
-                for i in 0..len {
-                    let sample_idx = (x0 + i) * spp + boff;
-                    let byte_off = sample_idx * bps;
-                    let raw_f64 =
-                        read_sample_f64(&bytes[byte_off..byte_off + bps], sample_type, byte_order);
-                    let is_nd = match nodata {
-                        Some(nd) if nd.is_nan() => raw_f64.is_nan(),
-                        Some(nd) => raw_f64 == nd,
-                        None => false,
-                    };
-                    if is_nd {
-                        out_f[i] = 0.0;
-                        out_m[i] = 0x00;
-                        any_invalid = true;
-                    } else {
-                        out_f[i] = ((raw_f64 as f32) + add_offset) * scale;
-                        out_m[i] = 0xFF;
-                        any_valid = true;
-                    }
+                    _ => {}
                 }
             }
+            return load_strided(view, x0, len, &transform, out_f, out_m);
         }
     }
 
@@ -969,6 +1284,39 @@ fn load_band_chunk(
     } else {
         Summary::Mixed
     }
+}
+
+#[cold]
+fn load_strided(
+    view: RowView<'_>,
+    x0: usize,
+    len: usize,
+    transform: &impl Fn(f32) -> f32,
+    values: &mut [f32; LANES],
+    mask: &mut [u8; LANES],
+) -> Summary {
+    let RowView::Raw {
+        bytes,
+        sample_type,
+        byte_order,
+        samples_per_pixel,
+        band_offset,
+        nodata,
+    } = view
+    else {
+        unreachable!()
+    };
+    let bps = sample_type.bytes_per_sample();
+    let mut valid = 0;
+    for i in 0..len {
+        let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
+        let raw = read_sample_f64(&bytes[start..start + bps], sample_type, byte_order);
+        let missing = nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan());
+        mask[i] = u8::from(!missing).wrapping_neg();
+        values[i] = if missing { 0. } else { transform(raw as f32) };
+        valid += usize::from(!missing);
+    }
+    summary_from_counts(valid, len)
 }
 
 #[inline]
@@ -1162,6 +1510,74 @@ mod tests {
             assert_eq!(sum, Summary::AllValid, "f32 nodata={nd} must not invent match");
         }
     }
+
+    #[test]
+    fn discrete_palette_exact_lookup_no_clamping_or_blending() {
+        let nlcd = ColorRamp::nlcd();
+        assert!(nlcd.discrete);
+        assert_eq!(nlcd.lut[11], [70, 107, 159, 255]); // Open Water
+        assert_eq!(nlcd.lut[42], [28, 95, 44, 255]); // Evergreen Forest
+        assert_eq!(nlcd.lut[51], [175, 150, 60, 255]); // Alaska Dwarf Scrub
+        assert_eq!(nlcd.lut[74], [130, 186, 158, 255]); // Alaska Moss
+        assert_eq!(nlcd.lut[13], [0, 0, 0, 0]); // Unmapped class stays transparent
+
+        // Also test opaque, distinct endpoint classes (0 and 255) so clamping -1 -> 0 or 256 -> 255 fails loudly!
+        let endpoints = ColorRamp::palette(&[
+            (0, [1, 2, 3, 255]),
+            (11, [70, 107, 159, 255]),
+            (255, [250, 240, 230, 255]),
+        ]);
+        let mut ep_frame = Frame::new();
+        let ep_vals = [0.0f32, -0.49, -0.51, -1.0, 255.0, 255.49, 255.5, 256.0];
+        ep_frame.f[0].0[..ep_vals.len()].copy_from_slice(&ep_vals);
+        ep_frame.s[0] = Summary::AllValid;
+        let mut ep_out = vec![0xAAu8; ep_vals.len() * 4];
+        ep_frame.pack_rgba8(0, ep_vals.len(), &endpoints, &mut ep_out);
+        assert_eq!(&ep_out[0..4], &[1, 2, 3, 255]);       // 0.0 -> class 0
+        assert_eq!(&ep_out[4..8], &[1, 2, 3, 255]);       // -0.49 -> rounds to 0
+        assert_eq!(&ep_out[8..12], &[0, 0, 0, 0]);        // -0.51 -> -1 -> invalid (NOT clamped to 0!)
+        assert_eq!(&ep_out[12..16], &[0, 0, 0, 0]);       // -1.0 -> invalid
+        assert_eq!(&ep_out[16..20], &[250, 240, 230, 255]); // 255.0 -> class 255
+        assert_eq!(&ep_out[20..24], &[250, 240, 230, 255]); // 255.49 -> rounds to 255
+        assert_eq!(&ep_out[24..28], &[0, 0, 0, 0]);       // 255.5 -> 256 -> invalid (NOT clamped to 255!)
+        assert_eq!(&ep_out[28..32], &[0, 0, 0, 0]);       // 256.0 -> invalid
+
+        let wc = ColorRamp::worldcover();
+        assert!(wc.discrete);
+        assert_eq!(wc.lut[10], [0, 100, 0, 255]);
+        assert_eq!(wc.lut[80], [0, 100, 200, 255]);
+        assert_eq!(wc.lut[15], [0, 0, 0, 0]);
+
+        let mut frame = Frame::new();
+        let vals = [
+            11.0f32,     // Open Water
+            42.0,        // Evergreen Forest
+            13.0,        // Unmapped -> [0,0,0,0]
+            -1.0,        // Negative -> must NOT clamp to 0
+            256.0,       // >255 -> must NOT clamp to 255
+            f32::NAN,    // NaN -> [0,0,0,0]
+            f32::INFINITY,
+            10.6,        // rounds to 11
+            -0.4,        // rounds to 0 (unmapped)
+            -0.6,        // rounds to -1 -> out of range
+        ];
+        frame.f[0].0[..vals.len()].copy_from_slice(&vals);
+        frame.s[0] = Summary::AllValid;
+
+        let mut out = vec![0xAAu8; vals.len() * 4];
+        frame.pack_rgba8(0, vals.len(), &nlcd, &mut out);
+
+        assert_eq!(&out[0..4], &[70, 107, 159, 255]);
+        assert_eq!(&out[4..8], &[28, 95, 44, 255]);
+        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&out[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&out[16..20], &[0, 0, 0, 0]);
+        assert_eq!(&out[20..24], &[0, 0, 0, 0]);
+        assert_eq!(&out[24..28], &[0, 0, 0, 0]);
+        assert_eq!(&out[28..32], &[70, 107, 159, 255]);
+        assert_eq!(&out[32..36], &[0, 0, 0, 0]);
+        assert_eq!(&out[36..40], &[0, 0, 0, 0]);
+    }
 }
 
 #[inline]
@@ -1204,6 +1620,7 @@ fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+    use rg_core::r32ui;
 
     #[test]
     fn exported_lut_and_index_match_display_bytes() {
@@ -1245,10 +1662,62 @@ mod pack_tests {
     }
 
     #[test]
-    fn rg32f_canonical_pairs_for_arbitrary_float_bits_and_masks() {
+    fn non_camera_histogram_counts_unmasked_infinities() {
+        let mut frame = Frame::new();
+        frame.f[0].0[..5].copy_from_slice(&[f32::NEG_INFINITY, f32::NAN, 0., 1., f32::INFINITY]);
+        frame.m[0].0[..5].copy_from_slice(&[255, 255, 0, 255, 255]);
+        frame.s[0] = Summary::Mixed;
+        let mut hist = Histogram::new(0., 1., 2);
+        frame.accumulate_histogram(0, 5, &mut hist);
+        assert_eq!((hist.valid_count, hist.invalid_count), (3, 2));
+        assert_eq!(hist.bins, [1, 2]);
+        assert!(hist.sum.is_nan());
+    }
+
+    #[test]
+    fn histogram_subranges_match_r32ui_display_for_all_summaries_and_bin_paths() {
+        let mut frame = Frame::new();
+        let values = [
+            f32::NAN, 1e25, 1., f32::INFINITY, -1e25, 1., -0.,
+            f32::NEG_INFINITY, f32::MIN, f32::MAX, -0.5, 1.0,
+        ];
+        for i in 0..LANES {
+            frame.f[0].0[i] = values[i % values.len()];
+            frame.m[0].0[i] = if i % 5 == 1 { 0 } else { 255 };
+        }
+        for summary in [Summary::AllValid, Summary::Mixed, Summary::NoneValid] {
+            frame.s[0] = summary;
+            let mut packed = [0; 4 * LANES];
+            frame.pack_r32ui(0, LANES, &mut packed);
+            for n in [1, 64, 73, 129] {
+                let mut actual = Histogram::new(-1., 1., n);
+                actual.sum = -0.0;
+                let mut expected = actual.clone();
+                for (start, end) in [(3, 4), (4, 139), (141, 254)] {
+                    frame.accumulate_histogram_range(0, start, end, &mut actual);
+                    for word in packed[start*4..end*4].chunks_exact(4) {
+                        let word = u32::from_le_bytes(word.try_into().unwrap());
+                        if let Some(v) = r32ui::decode(word) {
+                            expected.sum += f64::from(v);
+                            expected.valid_count += 1;
+                            let bin = ((v + 1.) * (n as f32 / 2.)) as usize;
+                            expected.bins[bin.min(n-1)] += 1;
+                        } else {
+                            expected.invalid_count += 1;
+                        }
+                    }
+                    assert_eq!(actual.sum.to_bits(), expected.sum.to_bits());
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r32ui_round_trips_finite_bits_and_reserves_zero_for_invalid_lanes() {
         #[repr(align(4))]
-        struct Buffer([u8; 8 * LANES]);
-        let mut out = Buffer([255; 8 * LANES]);
+        struct Buffer([u8; 4 * LANES]);
+        let mut out = Buffer([255; 4 * LANES]);
         assert_eq!(out.0.as_ptr().align_offset(4), 0);
         let mut frame = Frame::new();
         let mut bits = 42u32;
@@ -1260,30 +1729,47 @@ mod pack_tests {
                     frame.f[0].0[i] = f32::from_bits(bits);
                     frame.m[0].0[i] = if i % 3 == 1 { 0 } else { 255 };
                 }
-                frame.f[0].0[..5].copy_from_slice(&[
+                let cases = [
                     f32::NAN,
                     -0.,
                     0.,
                     f32::INFINITY,
                     f32::NEG_INFINITY,
-                ]);
-                frame.pack_rg32f(0, LANES, &mut out.0);
-                let mut fragment = Buffer([0; 8 * LANES]);
-                frame.pack_rg32f(0, 1, &mut fragment.0[1..9]);
-                assert_eq!(&fragment.0[1..9], &out.0[..8]);
-                for (i, pair) in out.0.chunks_exact(8).enumerate() {
+                    f32::from_bits(0xff80_0001), // negative signaling NaN
+                    4000.,
+                    1234.125,
+                    -1.,
+                    1.,
+                    -0.1765,
+                    f32::from_bits(1),
+                    f32::from_bits(0x807f_ffff),
+                    f32::MIN_POSITIVE,
+                    f32::MAX,
+                    f32::MIN,
+                ];
+                frame.f[0].0[..cases.len()].copy_from_slice(&cases);
+                frame.pack_r32ui(0, LANES, &mut out.0);
+                let mut fragment = Buffer([0xa5; 4 * LANES]);
+                let end = 1 + 4 * cases.len();
+                frame.pack_r32ui(0, cases.len(), &mut fragment.0[1..end]);
+                assert_eq!(&fragment.0[1..end], &out.0[..end - 1]);
+                assert_eq!((fragment.0[0], fragment.0[end]), (0xa5, 0xa5));
+                for (i, bytes) in out.0.chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes(bytes.try_into().unwrap());
                     let v = frame.f[0].0[i];
                     if v.is_finite()
                         && (summary == Summary::AllValid
                             || summary == Summary::Mixed && frame.m[0].0[i] != 0)
                     {
-                        assert_eq!(&pair[..4], &v.to_le_bytes());
-                        assert_eq!(&pair[4..], &1f32.to_le_bytes());
+                        assert_eq!(r32ui::decode(word).map(f32::to_bits), Some(v.to_bits()));
                     } else {
-                        assert_eq!(pair, [0; 8]);
+                        assert_eq!(word, r32ui::NODATA);
                     }
                 }
             }
         }
     }
 }
+
+#[cfg(test)]
+mod r32ui_tests;

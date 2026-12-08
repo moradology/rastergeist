@@ -11,9 +11,11 @@ export function checkRaster(gl, NativeRenderer) {
     return t;
   };
   const renderer = new NativeRenderer(gl, tex);
-  renderer.mosaic = true;
+  // R32UI words: finite binary32 bits XOR 0x7f800000, 0 = nodata.
+  const encode = (v) => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
   // Scene 0 is offscreen. Scene 1 must paint its fine nodata over its overview.
-  renderer.layer("mosaic", "b0", ["offscreen", "bottom", "upper"]);
+  renderer.layer("mosaic", "b0");
+  renderer.setScenes(["offscreen", "bottom", "upper"]);
   const lut = new Uint8Array(256 * 4);
   for (let i = 0; i < 256; i++) lut.set([i, i, i, 255], 4 * i);
   renderer.style(0, 255, false, lut);
@@ -39,7 +41,8 @@ export function checkRaster(gl, NativeRenderer) {
     const vertexBase = header + records.length * stride;
     const nv = records.reduce((n, r) => n + r.vertices.length / 4, 0);
     const ni = records.reduce((n, r) => n + r.indices.length, 0);
-    const indexBase = vertexBase + 16 * nv;
+    // 24 B df64 vertices: [off_hi.xy, off_lo.xy, px.uv].
+    const indexBase = vertexBase + 24 * nv;
     const bytes = new Uint8Array(indexBase + ni * 2);
     const view = new DataView(bytes.buffer);
     const word = (offset, value) => view.setUint32(offset, value, true);
@@ -56,8 +59,13 @@ export function checkRaster(gl, NativeRenderer) {
       const ys = vertices.filter((_, i) => i % 4 === 1);
       [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
         .forEach((x, i) => view.setFloat32(p + 56 + i * 4, x, true));
-      [ifd, 1, scene].forEach((x, i) => word(p + 72 + i * 4, x));
-      new Float32Array(bytes.buffer, vertexBase + 16 * vp, vertices.length).set(vertices);
+      // High bit: an irregular mesh with its own indices.
+      [ifd, 0x80000001, scene].forEach((x, i) => word(p + 72 + i * 4, x));
+      const out = new Float32Array(bytes.buffer, vertexBase + 24 * vp, 1.5 * vertices.length);
+      for (let v = 0; v < vertices.length / 4; v++) {
+        const [x, y, u, t] = vertices.slice(4 * v, 4 * v + 4), hx = Math.fround(x), hy = Math.fround(y);
+        out.set([hx, hy, x - hx, y - hy, u, t], 6 * v);
+      }
       new Uint16Array(bytes.buffer, indexBase + 2 * ip, indices.length).set(indices);
       vp += vertices.length / 4;
       ip += indices.length;
@@ -66,14 +74,14 @@ export function checkRaster(gl, NativeRenderer) {
   }
   manifest(records);
   records.forEach(({ scene, ifd, w }, id) => {
-    const values = new Float32Array(w * 8 * 2);
+    const values = new Uint32Array(w * 8);
     for (let y = 0; y < 8; y++) {
       for (let x = 0; x < w; x++) {
         const valid = ifd || (scene === 1 ? x !== 0 : y !== 2);
-        values.set([ifd ? 42 : scene === 1 ? 95 : 160 + y, +!!valid], (y * w + x) * 2);
+        values[y * w + x] = valid ? encode(ifd ? 42 : scene === 1 ? 95 : 160 + y) : 0;
       }
     }
-    renderer.upload([0, id, ifd, 0, 0, 0, 8, w, 8, 2], values);
+    renderer.upload([0, id, ifd, 0, 0, 0, 8, w, 8, 3], values);
   });
   renderer.commit();
   renderer.draw([0, 0, 8, 8], 8, 8, false);
@@ -96,7 +104,7 @@ export function checkRaster(gl, NativeRenderer) {
   // The uniform origin of each tile used to round its common edge in opposite
   // directions. Exercise both sides of the half-open decision on a subpixel pan.
   renderer.clear();
-  renderer.layer("mosaic", "b0", ["base", "twins"]);
+  renderer.setScenes(["base", "twins"]);
   const tiles = [[0, 0, 512], [1, 0, 256], [1, 1, 256]].map(([scene, tx, w]) => ({
     scene, tx, w, ifd: 0, h: 1, origin: [(tx + .5) * w, .5],
     vertices: [-w/2, .5, 0, 0, w/2, .5, w, 0, -w/2, -.5, 0, 1, w/2, -.5, w, 1],
@@ -104,9 +112,8 @@ export function checkRaster(gl, NativeRenderer) {
   }));
   manifest(tiles);
   tiles.forEach(({ scene, tx, w }, id) => {
-    const values = new Float32Array(w * 2);
-    for (let x = 0; x < w; x++) values.set([scene ? 160 + tx : 95, 1], 2 * x);
-    renderer.upload([0, id, 0, tx, 0, 0, 1, w, 1, 2], values);
+    const values = new Uint32Array(w).fill(encode(scene ? 160 + tx : 95));
+    renderer.upload([0, id, 0, tx, 0, 0, 1, w, 1, 3], values);
   });
   renderer.commit();
   for (const delta of [-.00003, 0, .00003]) {
@@ -128,7 +135,7 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
     const { NativeRenderer } = await import(base + "/host/gl_native.js");
     canvas.width = 1024;
     canvas.height = 8;
-    const gl = canvas.getContext("webgl2", { stencil: true, antialias: false });
+    const gl = canvas.getContext("webgl2", { antialias: false });
     return window.checkRaster(gl, NativeRenderer);
   }, [checkRaster]);
 }

@@ -1,6 +1,8 @@
-use rg_core::PixelFormat;
+use rg_core::{PixelFormat, SourceId};
 use rg_expr::Program;
-use rg_plan::{InputBinding, NativeTileSpec};
+use rg_kernel::{DdSketch, Histogram, RgbStretch};
+use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Explicit tile request. Resident keys are scoped to the caller's expression and sources.
 #[derive(Clone, Debug)]
@@ -9,6 +11,17 @@ pub struct NativeQuerySpec {
     pub inputs: Vec<InputBinding>,
     pub program: Program,
     pub output_format: PixelFormat,
+    pub have: Vec<(u16, u32, u32)>,
+    pub band_rows: u32,
+}
+
+/// Explicit 3-channel True-Color RGB native tile request (`PixelFormat::Rgba8`).
+#[derive(Clone, Debug)]
+pub struct NativeRgbQuerySpec {
+    pub tiles: Vec<NativeTileSpec>,
+    pub inputs: Vec<InputBinding>,
+    pub programs: [Program; 3],
+    pub stretch: RgbStretch,
     pub have: Vec<(u16, u32, u32)>,
     pub band_rows: u32,
 }
@@ -32,7 +45,7 @@ pub struct NativeStats {
     pub first_strip_block_len: u64,
 }
 
-/// Word storage guarantees a four-byte-aligned pointer for zero-copy texture uploads.
+/// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.
 #[derive(Debug)]
 pub struct StripData(Box<[u32]>);
 
@@ -57,6 +70,287 @@ impl std::ops::Deref for StripData {
     }
 }
 
+/// Canonical reduction order (IFD, tile row, tile column).
+type TileKey = (u16, u32, u32);
+/// Mosaics reduce scene by scene in painter order. A single layer is group 0.
+type GroupKey = (usize, TileKey);
+
+fn tile_key(t: NativeTileSpec) -> TileKey {
+    (t.primary_ifd, t.ty, t.tx)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct TileAnalytics {
+    pub histogram: Option<Histogram>,
+    pub sketch: DdSketch,
+}
+
+impl TileAnalytics {
+    fn merge(&mut self, other: &Self) {
+        if let (Some(dst), Some(src)) = (&mut self.histogram, &other.histogram) {
+            dst.merge(src);
+        }
+        self.sketch.merge(&other.sketch);
+    }
+}
+
+// Source IDs scope immutable source revisions, as for the decoded block cache.
+// Include strip height because it sets the grouping of floating-point additions.
+struct HistogramLayer {
+    inputs: Vec<InputBinding>,
+    program: Program,
+    bins: Option<(u32, u32, usize)>,
+    band_rows: u32,
+}
+
+type CacheKey = (u64, TileKey);
+const HISTOGRAM_CACHE_BYTES: usize = 4 << 20;
+
+#[derive(Default)]
+pub(super) struct HistogramCache {
+    // A layer ID is the clock tick at which its query signature was first seen.
+    layers: BTreeMap<u64, HistogramLayer>,
+    tiles: BTreeMap<CacheKey, (Arc<TileAnalytics>, u64)>,
+    lru: BTreeMap<u64, CacheKey>,
+    clock: u64,
+    bytes: usize,
+}
+
+impl HistogramLayer {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + 96
+            + self.inputs.capacity() * size_of::<InputBinding>()
+            + self.program.insns.capacity() * size_of::<rg_expr::Insn>()
+    }
+}
+
+impl HistogramCache {
+    pub(super) fn select(
+        &mut self,
+        inputs: &[InputBinding],
+        program: &Program,
+        bins: Option<(f32, f32, usize)>,
+        band_rows: u32,
+    ) -> u64 {
+        let bins = bins.map(|(min, max, n)| (min.to_bits(), max.to_bits(), n));
+        if let Some((&id, _)) = self.layers.iter().find(|(_, l)| {
+            l.bins == bins
+                && l.band_rows == band_rows
+                && l.inputs == inputs
+                && l.program.same_bytecode(program)
+        }) {
+            return id;
+        }
+        // Drop signatures left empty by a cancelled or wholly clipped query.
+        self.layers.retain(|id, layer| {
+            let keep = self
+                .tiles
+                .range((*id, (0, 0, 0))..)
+                .next()
+                .is_some_and(|(k, _)| k.0 == *id);
+            if !keep {
+                self.bytes -= layer.bytes();
+            }
+            keep
+        });
+        self.clock += 1;
+        let id = self.clock;
+        let layer = HistogramLayer {
+            inputs: inputs.to_vec(),
+            program: program.clone(),
+            bins,
+            band_rows,
+        };
+        if layer.bytes() < HISTOGRAM_CACHE_BYTES {
+            self.bytes += layer.bytes();
+            self.layers.insert(id, layer);
+            self.trim();
+        }
+        id
+    }
+
+    fn cost(h: &TileAnalytics) -> usize {
+        // Include both tree entries and reference-counted allocation overhead.
+        size_of::<TileAnalytics>()
+            + 192
+            + h.sketch.heap_bytes()
+            + h.histogram
+                .as_ref()
+                .map_or(0, |hist| hist.bins.capacity() * size_of::<u64>())
+    }
+
+    fn lookup(&mut self, key: CacheKey) -> Option<Arc<TileAnalytics>> {
+        let (hist, age) = self.tiles.get_mut(&key)?;
+        self.lru.remove(age);
+        self.clock += 1;
+        *age = self.clock;
+        self.lru.insert(*age, key);
+        Some(Arc::clone(hist))
+    }
+
+    fn insert(&mut self, key: CacheKey, hist: Arc<TileAnalytics>) {
+        if !self.layers.contains_key(&key.0) || Self::cost(&hist) > HISTOGRAM_CACHE_BYTES {
+            return;
+        }
+        self.clock += 1;
+        self.bytes += Self::cost(&hist);
+        if let Some((old, age)) = self.tiles.insert(key, (hist, self.clock)) {
+            self.bytes -= Self::cost(&old);
+            self.lru.remove(&age);
+        }
+        self.lru.insert(self.clock, key);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.bytes > HISTOGRAM_CACHE_BYTES {
+            let (_, key) = self.lru.pop_first().unwrap();
+            let (old, _) = self.tiles.remove(&key).unwrap();
+            self.bytes -= Self::cost(&old);
+            if self
+                .tiles
+                .range((key.0, (0, 0, 0))..)
+                .next()
+                .is_none_or(|(k, _)| k.0 != key.0)
+            {
+                self.bytes -= self.layers.remove(&key.0).unwrap().bytes();
+            }
+        }
+    }
+
+    pub(super) fn invalidate(&mut self, source: SourceId) {
+        self.layers.retain(|id, layer| {
+            if !layer.inputs.iter().any(|i| i.source == source) {
+                return true;
+            }
+            self.tiles.retain(|(l, _), (h, age)| {
+                if l != id {
+                    return true;
+                }
+                self.bytes -= Self::cost(h);
+                self.lru.remove(age);
+                false
+            });
+            self.bytes -= layer.bytes();
+            false
+        });
+    }
+}
+
+#[derive(Default)]
+struct TileReduction {
+    hist: Option<Arc<TileAnalytics>>,
+    next_y: u32,
+    pending: BTreeMap<u32, (u32, TileAnalytics)>,
+    cache_full: bool,
+}
+
+impl TileReduction {
+    fn append(&mut self, end: u32, strip: TileAnalytics) {
+        if let Some(total) = &mut self.hist {
+            Arc::make_mut(total).merge(&strip);
+        } else {
+            self.hist = Some(Arc::new(strip));
+        }
+        self.next_y = end;
+    }
+}
+
+pub(super) struct NativeHistogram {
+    pub masks: Vec<ClipMask>,
+    sums: BTreeMap<GroupKey, TileReduction>,
+    /// Group (mosaic painter index) of each manifest tile ID.
+    groups: Vec<usize>,
+    /// Cache layer of each group.
+    layers: BTreeMap<usize, u64>,
+}
+
+impl NativeHistogram {
+    pub(super) fn new(
+        masks: Vec<ClipMask>,
+        tiles: &[NativeTileSpec],
+        cache: &mut HistogramCache,
+        layer: Option<u64>,
+    ) -> Self {
+        let groups = vec![0; masks.len()];
+        let layers = layer.map(|id| (0, id)).into_iter().collect();
+        Self::grouped(masks, tiles, groups, layers, cache)
+    }
+
+    /// `groups[tile_id]` selects the cache layer for each tile's reduction.
+    pub(super) fn grouped(
+        mut masks: Vec<ClipMask>,
+        tiles: &[NativeTileSpec],
+        groups: Vec<usize>,
+        layers: BTreeMap<usize, u64>,
+        cache: &mut HistogramCache,
+    ) -> Self {
+        let mut sums = BTreeMap::new();
+        for &tile in tiles {
+            let group = groups[tile.tile_id as usize];
+            let key = tile_key(tile);
+            let mask = &mut masks[tile.tile_id as usize];
+            if matches!(mask, ClipMask::Full)
+                && let Some(hit) = layers.get(&group).and_then(|&id| cache.lookup((id, key)))
+            {
+                sums.insert(
+                    (group, key),
+                    TileReduction {
+                        hist: Some(hit),
+                        ..Default::default()
+                    },
+                );
+                *mask = ClipMask::Empty;
+            }
+        }
+        Self {
+            masks,
+            sums,
+            groups,
+            layers,
+        }
+    }
+
+    pub(super) fn add_strip(
+        &mut self,
+        tile: NativeTileSpec,
+        y0: u32,
+        y1: u32,
+        partial: TileAnalytics,
+    ) {
+        let group = self.groups[tile.tile_id as usize];
+        let sum = self
+            .sums
+            .entry((group, tile_key(tile)))
+            .or_insert_with(|| TileReduction {
+                cache_full: matches!(self.masks[tile.tile_id as usize], ClipMask::Full),
+                ..Default::default()
+            });
+        if y0 != sum.next_y {
+            sum.pending.insert(y0, (y1, partial));
+            return;
+        }
+        sum.append(y1, partial);
+        while let Some((end, strip)) = sum.pending.remove(&sum.next_y) {
+            sum.append(end, strip);
+        }
+    }
+
+    pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut TileAnalytics) {
+        for ((group, key), tile) in self.sums {
+            debug_assert!(tile.pending.is_empty());
+            let hist = tile.hist.expect("tile has a complete row sequence");
+            merged.merge(&hist);
+            if tile.cache_full
+                && let Some(&id) = self.layers.get(&group)
+            {
+                cache.insert((id, key), hist);
+            }
+        }
+    }
+}
+
 impl NativeStats {
     pub(super) fn observe_view(&mut self, view: &rg_plan::NativeView) {
         self.tiles_visible = view.tiles.len() as u64;
@@ -71,15 +365,11 @@ impl NativeStats {
     }
 }
 
-use super::{Action, FetchId, FetchKind, SourceId};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-/// The cursor breaks ties among waiting scenes with equally many active GETs.
-/// The engine's range table is authoritative across metadata, tile admission
-/// waves and transport reconfiguration.
+/// Max-min fair HTTP slots across mosaic scenes. A GET belongs to the first
+/// painter scene binding its source; the engine's range table is
+/// authoritative for live requests, and a cursor breaks ties round-robin.
 pub(super) struct SceneSlots {
     source_scene: BTreeMap<SourceId, usize>,
-    tile_scenes: Vec<usize>,
     next_scene: usize,
 }
 
@@ -94,161 +384,129 @@ impl SceneSlots {
         }
         Self {
             source_scene,
-            tile_scenes: Vec::new(),
             next_scene: 0,
         }
     }
 
-    pub fn begin_tiles(&mut self, tile_scenes: Vec<usize>) {
-        self.tile_scenes = tile_scenes;
-        self.next_scene = 0;
+    pub fn owner(&self, source: SourceId) -> usize {
+        self.source_scene.get(&source).copied().unwrap_or(usize::MAX)
     }
 
-    // A source can appear in multiple scenes with different bands or IFDs.
-    // Attribute a merged range once, to the first tile in execution order
-    // which needs any of its blocks.
-    pub fn scene_for_span(&self, plan: &rg_plan::Plan, span: &rg_plan::CoalescedRange) -> usize {
-        let first = span
-            .blocks
-            .iter()
-            .map(|b| plan.blocks[&b.key].use_positions[0])
-            .min()
-            .unwrap();
-        let tile = plan.units[first].native_tile.unwrap();
-        self.tile_scenes[tile.tile_id as usize]
-    }
-
-    fn owner(&self, range: &FetchKind) -> usize {
-        match range {
-            FetchKind::CoalescedBlocks {
-                scene: Some(scene), ..
-            } => *scene,
-            FetchKind::Metadata { source, .. } | FetchKind::CoalescedBlocks { source, .. } => {
-                self.source_scene.get(source).copied().unwrap_or(usize::MAX)
-            }
-        }
-    }
-
-    pub fn dispatch(
+    /// Pick among dispatchable candidates `(position, scene)`: the scene with
+    /// the fewest live requests, then the next scene after the cursor. Order
+    /// within a scene is preserved.
+    pub fn choose(
         &mut self,
-        pending: &mut VecDeque<Action>,
-        ranges: &BTreeMap<FetchId, FetchKind>,
-        cap: usize,
-    ) -> Option<Action> {
-        if !matches!(pending.front()?, Action::Fetch { .. }) {
-            return pending.pop_front();
+        candidates: impl Iterator<Item = (usize, usize)>,
+        live: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
+        let mut active = BTreeMap::<usize, usize>::new();
+        for scene in live {
+            *active.entry(scene).or_default() += 1;
         }
-
-        // Join queued actions to the authoritative range table by ID. Anything
-        // still in the table and absent from the queue is with the host, even
-        // if its source wasn't selected for this scene roster.
         let mut waiting = BTreeMap::new();
-        let mut queued_ids = BTreeSet::new();
-        let mut pos = 0;
-        pending.retain(|action| {
-            if let Action::Fetch { id, .. } = action {
-                let Some(range) = ranges.get(id) else {
-                    return false;
-                };
-                if !queued_ids.insert(*id) {
-                    return false;
-                }
-                waiting.entry(self.owner(range)).or_insert((0usize, pos));
-            }
-            pos += 1;
-            true
-        });
-        if !matches!(pending.front()?, Action::Fetch { .. }) {
-            return pending.pop_front();
+        for (pos, scene) in candidates {
+            waiting.entry(scene).or_insert(pos);
         }
-        if ranges.len() - queued_ids.len() >= cap {
-            return None;
-        }
-        for (id, range) in ranges {
-            if queued_ids.contains(id) {
-                continue;
-            }
-            if let Some((active, _)) = waiting.get_mut(&self.owner(range)) {
-                *active += 1;
-            }
-        }
-
-        // Max-min fair allocation: give the next free slot to the waiting scene
-        // with the fewest live requests. Once its queue drains, any unused
-        // share immediately goes to the remaining scenes.
-        let (&scene, &(_, pos)) = waiting
-            .iter()
-            .min_by_key(|&(&scene, &(active, _))| (active, scene < self.next_scene, scene))?;
+        let (&scene, &pos) = waiting.iter().min_by_key(|&(&scene, _)| {
+            (
+                active.get(&scene).copied().unwrap_or(0),
+                scene < self.next_scene,
+                scene,
+            )
+        })?;
         self.next_scene = scene.wrapping_add(1);
-        pending.remove(pos)
+        Some(pos)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rg_plan::MosaicScene;
+    use rg_core::Rect;
+    use rg_expr::Expr;
 
     #[test]
-    fn fresh_cursor_counts_live_ranges_and_groups_bands_per_scene() {
-        let scenes = [[1, 2], [3, 3]].map(|ids| MosaicScene {
+    fn fair_slots_prefer_the_least_served_scene_then_rotate() {
+        let scenes = [[1, 2], [3, 3]].map(|ids| rg_plan::MosaicScene {
             inputs: ids.map(|id| InputBinding::auto(SourceId(id), 0)).to_vec(),
             bounds: None,
         });
-        // Two requests for the first scene have already reached the host.
-        // Ranges three and four have been admitted but are still queued.
-        let mut ranges = BTreeMap::new();
-        let mut pending = VecDeque::new();
-        for (id, source) in [(1, 1), (2, 2), (3, 2), (4, 3)] {
-            let (id, source) = (FetchId(id), SourceId(source));
-            ranges.insert(
-                id,
-                FetchKind::Metadata {
-                    source,
-                    offset: 0,
-                    buf: vec![],
+        let mut slots = SceneSlots::new(scenes.iter());
+        assert_eq!((slots.owner(SourceId(2)), slots.owner(SourceId(3))), (0, 1));
+        // Scene 0 has two live GETs and scene 1 none: scene 1 wins.
+        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [0, 0].into_iter()), Some(4));
+        // Equal service: the cursor moves past scene 1, so scene 0 is next.
+        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(0));
+        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(4));
+        assert_eq!(slots.choose([].into_iter(), [].into_iter()), None);
+    }
+
+    #[test]
+    fn strips_merge_in_row_order_even_if_the_last_arrives_first() {
+        let t = NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 1, 4),
+        };
+        let mut cache = HistogramCache::default();
+        let mut native = NativeHistogram::new(vec![ClipMask::Full], &[t], &mut cache, None);
+        for (y, v) in [(3, 1.), (2, -1e25), (0, 1e25), (1, 1.)] {
+            let mut h = Histogram::new(0., 1., 1);
+            h.sum = v;
+            native.add_strip(
+                t,
+                y,
+                y + 1,
+                TileAnalytics {
+                    histogram: Some(h),
+                    ..Default::default()
                 },
             );
-            if id.0 >= 3 {
-                pending.push_back(Action::Fetch {
-                    id,
-                    source,
-                    offset: 0,
-                    len: 1,
-                });
-            }
         }
-        // A late callback/cancel can leave an action for an obsolete ID.
-        pending.push_front(Action::Fetch {
-            id: FetchId(99),
-            source: SourceId(99),
-            offset: 0,
-            len: 1,
+        let mut h = TileAnalytics {
+            histogram: Some(Histogram::new(0., 1., 1)),
+            ..Default::default()
+        };
+        native.finish(&mut cache, &mut h);
+        assert_eq!(h.histogram.unwrap().sum.to_bits(), 1f64.to_bits());
+    }
+
+    #[test]
+    fn budget_evicts_least_recent_hit_and_replacement_preserves_other_sources() {
+        let mut cache = HistogramCache::default();
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        let n = 180_000; // two fit, three exceed 4 MiB
+        let layer = |cache: &mut HistogramCache, id| {
+            cache.select(
+                &[InputBinding::auto(SourceId(id), 0)],
+                &program,
+                Some((0., 1., n)),
+                16,
+            )
+        };
+        let a = layer(&mut cache, 1);
+        let h = Arc::new(TileAnalytics {
+            histogram: Some(Histogram::new(0., 1., n)),
+            ..Default::default()
         });
-        // Simulate a live orphan which doesn't belong to this roster. It
-        // consumes a global slot until its completion regardless of ownership.
-        ranges.insert(
-            FetchId(5),
-            FetchKind::Metadata {
-                source: SourceId(55),
-                offset: 0,
-                buf: vec![],
-            },
-        );
-        let mut slots = SceneSlots::new(scenes.iter());
-        assert!(slots.dispatch(&mut pending, &ranges, 3).is_none());
-        assert_eq!(pending.len(), 2);
-        ranges.remove(&FetchId(5));
-        assert!(slots.dispatch(&mut pending, &ranges, 2).is_none());
-        assert!(matches!(
-            slots.dispatch(&mut pending, &ranges, 3),
-            Some(Action::Fetch { id: FetchId(4), .. })
-        ));
-        assert!(slots.dispatch(&mut pending, &ranges, 3).is_none());
-        ranges.remove(&FetchId(4));
-        assert!(matches!(
-            slots.dispatch(&mut pending, &ranges, 3),
-            Some(Action::Fetch { id: FetchId(3), .. })
-        ));
+        let k1 = (a, (0, 0, 0));
+        let k2 = (a, (0, 0, 1));
+        cache.insert(k1, h.clone());
+        cache.insert(k2, h.clone());
+        assert!(cache.lookup(k1).is_some());
+        let b = layer(&mut cache, 2);
+        let k3 = (b, (0, 0, 0));
+        cache.insert(k3, h);
+        assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
+        assert!(cache.lookup(k2).is_none());
+        assert!(cache.lookup(k1).is_some());
+        cache.invalidate(SourceId(1));
+        assert!(cache.lookup(k1).is_none());
+        assert!(cache.lookup(k3).is_some());
+        cache.invalidate(SourceId(2));
+        assert_eq!(cache.bytes, 0);
     }
 }

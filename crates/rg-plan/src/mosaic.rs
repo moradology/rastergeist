@@ -92,12 +92,12 @@ impl Coverage {
             let vertices: Vec<_> = m
                 .vertices
                 .iter()
-                .map(|&[x, y, u, v]| {
+                .map(|&v| {
                     let uv = [
-                        (f64::from(r.x0) + f64::from(u)).to_bits(),
-                        (f64::from(r.y0) + f64::from(v)).to_bits(),
+                        (f64::from(r.x0) + f64::from(v.px[0])).to_bits(),
+                        (f64::from(r.y0) + f64::from(v.px[1])).to_bits(),
                     ];
-                    (uv, [m.origin[0] + f64::from(x), m.origin[1] + f64::from(y)])
+                    (uv, m.position(v))
                 })
                 .collect();
             for tri in m.indices.chunks_exact(3) {
@@ -143,10 +143,7 @@ impl Coverage {
             m.level == MeshLevel::Fine && touches(mesh_bounds(m), [p[0], p[1], p[0], p[1]])
         }) {
             for tri in m.indices.chunks_exact(3) {
-                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {
-                    let v = m.vertices[usize::from(i)];
-                    [m.origin[0] + f64::from(v[0]), m.origin[1] + f64::from(v[1])]
-                });
+                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| m.position(m.vertices[usize::from(i)]));
                 let sides = [(a, b), (b, c), (c, a)].map(|(a, b)| {
                     let l = (b[0] - a[0]) * (p[1] - a[1]);
                     let r = (b[1] - a[1]) * (p[0] - a[0]);
@@ -183,16 +180,34 @@ struct SceneView {
 }
 
 impl SceneView {
-    fn occludes(&self, tile: &TileMesh) -> bool {
+    /// An opaque upper scene hides a lower tile its fine coverage certifies,
+    /// or a lower tile on the same pixel-edge grid that it also plans (at
+    /// either level: an opaque scene paints its whole planned footprint). Equal
+    /// footprints may still be tessellated differently (paired underlay
+    /// perimeters), so compare registration rather than packed vertices.
+    fn occludes(&self, tile: &TileMesh, same_grid: bool) -> bool {
         self.coverage.as_ref().is_some_and(|c| {
             c.covers(&self.view, mesh_bounds(tile))
-                || self.view.tiles.iter().any(|upper| {
-                    upper.origin == tile.origin
-                        && upper.vertices == tile.vertices
-                        && upper.indices == tile.indices
-                })
+                || (same_grid
+                    && self.view.tiles.iter().any(|upper| {
+                        (upper.tile.primary_ifd, upper.tile.tx, upper.tile.ty)
+                            == (tile.tile.primary_ifd, tile.tile.tx, tile.tile.ty)
+                    }))
         })
     }
+}
+
+/// Same CRS, full-resolution grid and tiling: every IFD and tile coincides.
+fn same_grid(a: &CogIndex, b: &CogIndex) -> bool {
+    a.epsg().is_some()
+        && a.epsg() == b.epsg()
+        && a.geo_keys.raster_type == b.geo_keys.raster_type
+        && a.ifds.len() == b.ifds.len()
+        && a.ifds.iter().zip(b.ifds.iter()).all(|(x, y)| {
+            (x.width, x.height, x.tile_width, x.tile_height)
+                == (y.width, y.height, y.tile_width, y.tile_height)
+                && x.pixel_to_crs == y.pixel_to_crs
+        })
 }
 
 /// Project a retained tile's bilinear sampling strip (or diagonal corner).
@@ -210,15 +225,15 @@ fn gutter_footprint(mesh: &TileMesh, dx: i32, dy: i32) -> Option<Bounds> {
     let mut bounds: Option<Bounds> = None;
     for tri in mesh.indices.chunks_exact(3) {
         let v = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[usize::from(i)]);
-        if v.iter().all(|p| f64::from(p[2]) < u0)
-            || v.iter().all(|p| f64::from(p[2]) > u1)
-            || v.iter().all(|p| f64::from(p[3]) < v0)
-            || v.iter().all(|p| f64::from(p[3]) > v1)
+        if v.iter().all(|p| f64::from(p.px[0]) < u0)
+            || v.iter().all(|p| f64::from(p.px[0]) > u1)
+            || v.iter().all(|p| f64::from(p.px[1]) < v0)
+            || v.iter().all(|p| f64::from(p.px[1]) > v1)
         {
             continue;
         }
-        for [x, y, ..] in v {
-            let (x, y) = (mesh.origin[0] + f64::from(x), mesh.origin[1] + f64::from(y));
+        for p in v {
+            let [x, y] = mesh.position(p);
             let b = bounds.get_or_insert([x, y, x, y]);
             *b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
         }
@@ -226,17 +241,24 @@ fn gutter_footprint(mesh: &TileMesh, dx: i32, dy: i32) -> Option<Bounds> {
     bounds
 }
 
-struct UpperViews<'a>(&'a [SceneView]);
+struct UpperViews<'a> {
+    upper: &'a [SceneView],
+    /// Whether each upper scene shares the lower scene's grid.
+    same: Vec<bool>,
+}
 
 impl camera::MeshOcclusion for UpperViews<'_> {
     fn hidden(&self, tile: &TileMesh) -> bool {
-        self.0.iter().any(|s| s.occludes(tile))
+        self.upper
+            .iter()
+            .zip(&self.same)
+            .any(|(s, &same)| s.occludes(tile, same))
     }
 
     fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool {
         gutter_footprint(tile, dx, dy).is_some_and(|b| {
             !self
-                .0
+                .upper
                 .iter()
                 .any(|s| s.coverage.as_ref().is_some_and(|c| c.covers(&s.view, b)))
         })
@@ -295,6 +317,7 @@ fn fit_views(
     camera: Camera3857,
     gpu: u64,
     identity_band: bool,
+    have: &MosaicResidency,
 ) -> Result<Vec<SceneView>, PlanError> {
     // Equal bindings evaluate to identical values and validity everywhere. In
     // A/B/A the last A owns every valid A pixel; its holes also occur in the
@@ -308,20 +331,31 @@ fn fit_views(
     let mut visible_ids: Vec<_> = last_occurrence.into_values().collect();
     visible_ids.sort_unstable();
     let build =
-        |id: usize, min_rank, max_rank, upper: &[SceneView]| -> Result<SceneView, PlanError> {
+        |id: usize, min_rank: usize, max_rank: usize, upper: &[SceneView]| -> Result<SceneView, PlanError> {
             let scene = &scenes[id];
-            let occluders = UpperViews(upper);
+            let primary = |id: usize| &sources[&scenes[id].inputs[0].source];
+            let occluders = UpperViews {
+                upper,
+                same: upper
+                    .iter()
+                    .map(|s| same_grid(primary(s.id), primary(id)))
+                    .collect(),
+            };
             let culling = upper
                 .iter()
                 .any(|s| s.coverage.is_some())
                 .then_some(&occluders as &dyn camera::MeshOcclusion);
+            // A resident overview of this scene can stand in for its underlay.
+            let resident: Vec<_> = have
+                .get(&scene.inputs)
+                .map_or_else(Vec::new, |keys| keys.iter().copied().collect());
             let (view, rank, scales) = camera::plan_native_view_from_rank(
                 sources,
                 &scene.inputs,
                 camera,
                 gpu,
-                min_rank,
-                max_rank,
+                &resident,
+                min_rank..max_rank.saturating_add(1),
                 culling,
             )?;
             let can_cover = id != visible_ids[0]
@@ -431,7 +465,199 @@ fn fit_views(
     }
 }
 
+/// Viewport geometry for every visible scene, in painter order.
+pub struct MosaicLayout {
+    pub view: NativeView,
+    /// Painter index of each manifest tile.
+    pub scene_ids: Vec<usize>,
+    /// Resolved fine IFD of each visible scene.
+    pub resolved: BTreeMap<usize, u16>,
+}
+
+impl MosaicLayout {
+    /// Viewport analytics masks indexed by manifest tile ID. Each scene counts
+    /// its own visible fine pixel centers, as for a single layer, except
+    /// centers inside the full-resolution raster footprint of any upper
+    /// visible scene. A location is therefore counted at most once, by the
+    /// topmost footprint containing it, independent of pixel values.
+    pub fn clip_masks(
+        &mut self,
+        camera: Camera3857,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+    ) -> Result<Vec<ClipMask>, PlanError> {
+        let mut parts: Vec<(usize, Vec<TileMesh>)> = Vec::new();
+        for (mesh, &id) in std::mem::take(&mut self.view.tiles).into_iter().zip(&self.scene_ids) {
+            if parts.last().is_none_or(|(last, _)| *last != id) {
+                parts.push((id, Vec::new()));
+            }
+            parts.last_mut().unwrap().1.push(mesh);
+        }
+        let cog = |id: usize| &sources[&scenes[id].inputs[0].source];
+        let occluders = parts
+            .iter()
+            .map(|(id, tiles)| camera::Occluder::new(cog(*id), tiles))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut masks = Vec::with_capacity(self.scene_ids.len());
+        let mut result = Ok(());
+        for (g, (id, tiles)) in parts.iter_mut().enumerate() {
+            let uppers: Vec<_> = occluders[g + 1..].iter().flatten().collect();
+            let mut view = NativeView {
+                tiles: std::mem::take(tiles),
+                mesh_cells: 0,
+                max_err_micro_px: 0,
+                row_streaming: true,
+                resolved_ifd: self.resolved[id],
+                proj_points: 0,
+            };
+            let scene = view
+                .clip_masks(camera, cog(*id))
+                .and_then(|scene| {
+                    scene
+                        .into_iter()
+                        .zip(&view.tiles)
+                        .map(|(mask, mesh)| {
+                            camera::exclude_occluded(mask, mesh, cog(*id), view.resolved_ifd, &uppers)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                });
+            self.view.proj_points += view.proj_points;
+            *tiles = view.tiles;
+            match scene {
+                Ok(scene) => masks.extend(scene),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.view.tiles = parts.into_iter().flat_map(|(_, tiles)| tiles).collect();
+        result.map(|()| masks)
+    }
+
+    pub fn build(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        camera: Camera3857,
+        gpu: u64,
+        identity_band: bool,
+        have: &MosaicResidency,
+    ) -> Result<Self, PlanError> {
+        let views = fit_views(sources, scenes, camera, gpu, identity_band, have)?;
+        let mut view = NativeView {
+            tiles: vec![],
+            mesh_cells: 0,
+            max_err_micro_px: 0,
+            row_streaming: true,
+            resolved_ifd: 0,
+            proj_points: 0,
+        };
+        let mut scene_ids = Vec::new();
+        let mut resolved = BTreeMap::new();
+        for SceneView { id, view: v, .. } in views {
+            view.proj_points += v.proj_points;
+            view.max_err_micro_px = view.max_err_micro_px.max(v.max_err_micro_px);
+            view.row_streaming &= v.row_streaming;
+            view.mesh_cells = view.mesh_cells.max(v.mesh_cells);
+            resolved.insert(id, v.resolved_ifd);
+            for mut mesh in v.tiles {
+                mesh.tile.tile_id = view.tiles.len() as u32;
+                scene_ids.push(id);
+                view.tiles.push(mesh);
+            }
+        }
+        Ok(Self {
+            view,
+            scene_ids,
+            resolved,
+        })
+    }
+
+    /// Admission order: every scene's coarse stage first, then fine tiles,
+    /// round-robin across scenes within each stage. Returns the plan and the
+    /// number of coarse units.
+    pub fn schedule(
+        &self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        arena: usize,
+        rows: u32,
+        format: PixelFormat,
+        select: impl Fn(usize, &NativeTileSpec) -> NativeTileMode,
+    ) -> Result<(Plan, usize), PlanError> {
+        let mut queues: Vec<(usize, [VecDeque<NativeTileSpec>; 2])> = Vec::new();
+        let underlays: BTreeSet<usize> = self
+            .view
+            .tiles
+            .iter()
+            .zip(&self.scene_ids)
+            .filter(|(m, _)| m.level == MeshLevel::Underlay)
+            .map(|(_, &id)| id)
+            .collect();
+        for (mesh, &id) in self.view.tiles.iter().zip(&self.scene_ids) {
+            if queues.last().is_none_or(|(last, _)| *last != id) {
+                queues.push((id, Default::default()));
+            }
+            let stage = usize::from(underlays.contains(&id) && mesh.level == MeshLevel::Fine);
+            queues.last_mut().unwrap().1[stage].push_back(mesh.tile);
+        }
+        let mut grids = BTreeMap::new();
+        let mut levels = BTreeMap::new();
+        let mut plan = Plan::row_plan(Rect::new(0, 0, 0, 0));
+        let mut coarse_units = 0;
+        for stage in 0..2 {
+            loop {
+                let mut progress = false;
+                for (id, stages) in &mut queues {
+                    let Some(t) = stages[stage].pop_front() else {
+                        continue;
+                    };
+                    progress = true;
+                    let mode = select(*id, &t);
+                    if mode == NativeTileMode::Skip {
+                        continue;
+                    }
+                    let inputs = &scenes[*id].inputs;
+                    let level = match levels.entry((*id, t.primary_ifd)) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let cache = match grids.entry(*id) {
+                                std::collections::btree_map::Entry::Occupied(g) => g.into_mut(),
+                                std::collections::btree_map::Entry::Vacant(g) => {
+                                    g.insert(source_grids(sources, inputs)?)
+                                }
+                            };
+                            e.insert(native::resolve_cached_grid(cache, inputs, t.primary_ifd)?)
+                        }
+                    };
+                    let r = t.valid_rect;
+                    plan.append_tile_rows(
+                        sources,
+                        &level.bindings,
+                        t.tx,
+                        t.ty,
+                        r,
+                        (r.x0, r.y0),
+                        rows.max(1),
+                        (mode == NativeTileMode::Display).then_some(format),
+                        arena,
+                        Some(t),
+                    )?;
+                }
+                if !progress {
+                    break;
+                }
+            }
+            if stage == 0 {
+                coarse_units = plan.units.len();
+            }
+        }
+        Ok((plan, coarse_units))
+    }
+}
+
 impl MosaicPlan {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
@@ -442,78 +668,28 @@ impl MosaicPlan {
         identity_band: bool,
         have: &MosaicResidency,
     ) -> Result<Self, PlanError> {
-        let views = fit_views(sources, scenes, camera, gpu, identity_band)?;
-        let mut view = NativeView {
-            tiles: vec![],
-            mesh_cells: 0,
-            max_err_micro_px: 0,
-            row_streaming: true,
-            resolved_ifd: 0,
-            proj_points: 0,
-        };
-        let mut scene_ids = Vec::new();
-        let mut queues = Vec::new();
-        for SceneView { id, view: v, .. } in views {
-            view.proj_points += v.proj_points;
-            view.max_err_micro_px = view.max_err_micro_px.max(v.max_err_micro_px);
-            view.row_streaming &= v.row_streaming;
-            view.mesh_cells = view.mesh_cells.max(v.mesh_cells);
-            let mut stages = [VecDeque::new(), VecDeque::new()];
-            let has_underlay = v.tiles.iter().any(|t| t.level == MeshLevel::Underlay);
-            let resident = have.get(&scenes[id].inputs);
-            for mut mesh in v.tiles {
-                mesh.tile.tile_id = view.tiles.len() as u32;
-                let t = mesh.tile;
-                if !resident.is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty))) {
-                    stages[usize::from(has_underlay && mesh.level == MeshLevel::Fine)].push_back(t);
+        let layout = MosaicLayout::build(sources, scenes, camera, gpu, identity_band, have)?;
+        let (plan, coarse_units) = layout.schedule(
+            sources,
+            scenes,
+            arena,
+            rows,
+            PixelFormat::R32ui,
+            |id, t| {
+                if have
+                    .get(&scenes[id].inputs)
+                    .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
+                {
+                    NativeTileMode::Skip
+                } else {
+                    NativeTileMode::Display
                 }
-                scene_ids.push(id);
-                view.tiles.push(mesh);
-            }
-            queues.push((id, stages));
-        }
-        let mut plan = Plan::row_plan(Rect::new(0, 0, 0, 0));
-        let mut coarse_units = 0;
-        let mut levels = BTreeMap::new();
-        for stage in 0..2 {
-            loop {
-                let mut progress = false;
-                for (id, stages) in &mut queues {
-                    if let Some(t) = stages[stage].pop_front() {
-                        let level = match levels.entry((*id, t.primary_ifd)) {
-                            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(e) => e.insert(
-                                resolve_common_grid(sources, &scenes[*id].inputs, t.primary_ifd)?,
-                            ),
-                        };
-                        let r = t.valid_rect;
-                        plan.append_tile_rows(
-                            sources,
-                            &level.bindings,
-                            t.tx,
-                            t.ty,
-                            r,
-                            (r.x0, r.y0),
-                            rows.max(1),
-                            PixelFormat::Rg32f,
-                            arena,
-                            Some(t),
-                        )?;
-                        progress = true;
-                    }
-                }
-                if !progress {
-                    break;
-                }
-            }
-            if stage == 0 {
-                coarse_units = plan.units.len();
-            }
-        }
+            },
+        )?;
         Ok(Self {
             plan,
-            view,
-            scene_ids,
+            view: layout.view,
+            scene_ids: layout.scene_ids,
             coarse_units,
         })
     }

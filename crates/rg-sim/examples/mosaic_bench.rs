@@ -646,7 +646,8 @@ fn run(
                     };
                     let count = word(header - 24) as usize;
                     let vertex_start = header + record * count;
-                    let index_start = vertex_start + 16 * word(header - 4) as usize;
+                    // MeshVertex: offset hi.xy, offset lo.xy, pixel.xy.
+                    let index_start = vertex_start + 24 * word(header - 4) as usize;
                     for i in 0..count {
                         let p = header + record * i;
                         let role = word(p + 72);
@@ -660,7 +661,7 @@ fn run(
                             word(p + 20),
                         );
                         if role == 0 {
-                            let vertex = vertex_start + 16 * word(p + 40) as usize;
+                            let vertex = vertex_start + 24 * word(p + 40) as usize;
                             let index = index_start + 2 * word(p + 48) as usize;
                             let float = |offset| f64::from(f32::from_bits(word(offset)));
                             let double = |offset| {
@@ -673,7 +674,9 @@ fn run(
                                 bounds: std::array::from_fn(|i| float(p + 56 + i * 4)),
                                 vertices: (0..word(p + 44) as usize)
                                     .map(|j| {
-                                        std::array::from_fn(|i| float(vertex + 16 * j + 4 * i))
+                                        let at = |i: usize| float(vertex + 24 * j + 4 * i);
+                                        // The df64 offset the vertex shader reconstructs.
+                                        [at(0) + at(2), at(1) + at(3), at(4), at(5)]
                                     })
                                     .collect(),
                                 indices: blob[index..index + word(p + 52) as usize * 2]
@@ -688,8 +691,8 @@ fn run(
                             metrics.useful +=
                                 u64::from(m.tile_byte_counts[(ty * m.tiles_across + tx) as usize]);
                         }
-                        metrics.gpu += u64::from(w + 2) * u64::from(h + 2) * 8
-                            + u64::from(word(p + 44)) * 16
+                        metrics.gpu += u64::from(w + 2) * u64::from(h + 2) * 4
+                            + u64::from(word(p + 44)) * 24
                             + u64::from(word(p + 52)) * 2;
                         metrics.scenes.insert(sid);
                         tiles.insert(
@@ -723,9 +726,14 @@ fn run(
                     let (_, buf) = pixels
                         .entry((t.scene, ifd, tx, ty))
                         .or_insert_with(|| (t.w, vec![0.; (t.w * t.h * 2) as usize]));
+                    // R32UI words decode to the (value, validity) pairs the oracle reads.
                     let start = (row_start * t.w * 2) as usize;
-                    let floats = bytemuck_cast_f32(&data);
-                    buf[start..start + floats.len()].copy_from_slice(floats);
+                    for (i, word) in data.chunks_exact(4).enumerate() {
+                        let value =
+                            rg_core::r32ui::decode(u32::from_le_bytes(word.try_into().unwrap()));
+                        buf[start + 2 * i] = value.unwrap_or(0.);
+                        buf[start + 2 * i + 1] = f32::from(u8::from(value.is_some()));
+                    }
                     t.rows += row_count;
                     metrics.strips += 1;
                     engine.release(token);
@@ -766,12 +774,6 @@ fn run(
     (metrics.seam, metrics.mesh_error_texels) =
         seam(fixtures, camera, pixels, mosaic, &metrics.sharp_meshes);
     metrics
-}
-
-fn bytemuck_cast_f32(bytes: &[u8]) -> &[f32] {
-    assert_eq!(bytes.len() % 4, 0);
-    assert_eq!(bytes.as_ptr().align_offset(4), 0);
-    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), bytes.len() / 4) }
 }
 
 fn main() {
@@ -860,13 +862,8 @@ mod tests {
                     .unwrap();
                 m.vertices
                     .iter()
-                    .filter(|v| v[2] == u)
-                    .map(|v| {
-                        (
-                            v[3].to_bits(),
-                            [m.origin[0] + f64::from(v[0]), m.origin[1] + f64::from(v[1])],
-                        )
-                    })
+                    .filter(|v| v.px[0] == u)
+                    .map(|&v| (v.px[1].to_bits(), m.position(v)))
                     .collect::<BTreeMap<_, _>>()
             };
             let left = bank(2, 256.);
@@ -1133,11 +1130,7 @@ mod tests {
             }
             for tri in mesh.indices.chunks_exact(3) {
                 let v = [tri[0], tri[1], tri[2]].map(|idx| {
-                    let v = mesh.vertices[usize::from(idx)];
-                    [
-                        mesh.origin[0] + f64::from(v[0]),
-                        mesh.origin[1] + f64::from(v[1]),
-                    ]
+                    mesh.position(mesh.vertices[usize::from(idx)])
                 });
                 let range = |d: usize| {
                     let lo = v.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min);

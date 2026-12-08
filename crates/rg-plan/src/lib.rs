@@ -12,15 +12,22 @@ use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 
+mod coalescing;
+pub use coalescing::{NetworkCost, Transport, optimize_block_ranges};
+
 mod camera;
 pub use camera::{
-    Camera3857, DEFAULT_GPU_BYTES, MeshLevel, NativeView, TileMesh, plan_native_view,
-    plan_native_view_with_budget,
+    Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, MeshLevel, MeshVertex, NativeView, TileMesh,
+    plan_native_view, plan_native_view_with_budget, plan_native_view_with_residency,
 };
+mod grid;
+pub use grid::source_point_to_pixel;
 mod mosaic;
-pub use mosaic::{MosaicPlan, MosaicResidency, MosaicScene};
+pub use mosaic::{MosaicLayout, MosaicPlan, MosaicResidency, MosaicScene};
+mod warp;
+use grid::{GeoGrid, SourceGrids, source_grids};
 mod native;
-pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
+pub use native::{NativeLevel, NativeTileMode, NativeTileSpec, resolve_common_grid};
 
 #[derive(Debug, Error)]
 pub enum PlanError {
@@ -140,6 +147,7 @@ pub struct ReprojPlanMeta {
     pub dst_crs: CrsModel,
     pub dst_pixel_to_crs: Affine2D,
     pub src_crs_models: Vec<CrsModel>,
+    src_grids: Vec<GeoGrid>,
     pub resolved_ifds: Vec<u16>,
 }
 
@@ -154,11 +162,20 @@ pub struct PlannedUnit {
     /// Exact block-row dependencies.
     pub deps: Vec<BlockDep>,
     pub native_tile: Option<NativeTileSpec>,
+    pub histogram_only: bool,
     /// Present for reprojected/warped units; `None` for aligned zero-copy streaming units.
     pub warps: Option<Vec<UnitInputWarp>>,
 }
 
 impl PlannedUnit {
+    pub fn output_bytes(&self, format: PixelFormat) -> usize {
+        if self.histogram_only {
+            0
+        } else {
+            self.output_rect.area() as usize * format.bytes_per_pixel()
+        }
+    }
+
     /// Chunky inputs can bind distinct VM slots to the same physical block.
     pub fn block_keys(&self) -> BTreeSet<BlockKey> {
         self.deps.iter().map(|dep| dep.block).collect()
@@ -206,7 +223,8 @@ pub struct CoalescedRange {
 }
 
 /// Coalesce nearby byte ranges per source (mirrored from `cogzilla-io::coalesce_ranges`
-/// without async/`wasm-bindgen` dependencies).
+/// without async/`wasm-bindgen` dependencies). A compressed block is indivisible, so a
+/// block larger than the cap can serve contained blocks without extending the range.
 pub fn coalesce_block_ranges(
     mut reqs: Vec<CoalescedBlock>,
     gap_threshold: u64,
@@ -215,7 +233,8 @@ pub fn coalesce_block_ranges(
     if reqs.is_empty() {
         return Vec::new();
     }
-    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset));
+    // Process the outer block first even when a shorter alias has the smaller key.
+    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset, std::cmp::Reverse(r.len), r.key));
 
     let mut spans: Vec<CoalescedRange> = Vec::with_capacity(reqs.len());
     for r in reqs {
@@ -224,10 +243,9 @@ pub fn coalesce_block_ranges(
             if last.source == r.key.source {
                 let new_end = last.end.max(r_end);
                 let contained = r.offset >= last.start && r_end <= last.end;
-                if contained
-                    || (r.offset <= last.end.saturating_add(gap_threshold)
-                        && new_end.saturating_sub(last.start) <= max_span_bytes)
-                {
+                let extends_within_cap = r.offset <= last.end.saturating_add(gap_threshold)
+                    && new_end.saturating_sub(last.start) <= max_span_bytes;
+                if contained || extends_within_cap {
                     last.end = new_end;
                     last.blocks.push(r);
                     continue;
@@ -246,26 +264,18 @@ pub fn coalesce_block_ranges(
 
 /// Select the coarsest overview IFD in `cog` whose pixel scale is still `<= target_scale * 1.15`.
 pub fn select_overview(cog: &CogIndex, target_scale: f64) -> u16 {
-    let mut best = 0u16;
-    for (idx, ifd) in cog.ifds.iter().enumerate() {
-        let gt = ifd.pixel_to_crs.to_gdal();
-        let px_w = (gt[1] * gt[1] + gt[4] * gt[4]).sqrt();
-        let px_h = (gt[2] * gt[2] + gt[5] * gt[5]).sqrt();
-        let scale = px_w.max(px_h);
-        if scale > 0.0 && scale <= target_scale * 1.15 {
-            best = idx as u16;
-        }
-    }
-    best
-}
-
-// |det J| / sigma_max remains stable for anisotropic pixel grids.
-fn smallest_singular_value([a, c]: [f64; 2], [b, d]: [f64; 2]) -> f64 {
-    let largest = ((a + d).hypot(c - b) + (a - d).hypot(c + b)) * 0.5;
-    if largest == 0.0 {
-        return 0.0;
-    }
-    (a * d - b * c).abs() / largest
+    let grids = SourceGrids::new(cog);
+    cog.ifds
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, _)| {
+            let grid = grids.get(idx as u16).ok()?;
+            let a = grid.pixel_to_crs;
+            let scale = a.a.hypot(a.d).max(a.b.hypot(a.e));
+            (scale > 0. && scale <= target_scale * 1.15).then_some((scale, idx as u16))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(0, |(_, idx)| idx)
 }
 
 /// Select the coarsest compatible overview IFD in `cog` for a reprojected `target` using the
@@ -276,87 +286,84 @@ pub fn select_overview_for_target(
     src_crs: &CrsModel,
     target: &ReprojTarget,
 ) -> u16 {
-    if cog.ifds.len() <= 1 {
+    select_cached_overview(&SourceGrids::new(cog), src_crs, target)
+}
+
+fn select_cached_overview(grids: &SourceGrids, src_crs: &CrsModel, target: &ReprojTarget) -> u16 {
+    if grids.cog.ifds.len() <= 1 {
         return 0;
     }
-    let ifd0 = &cog.ifds[0];
-    let w0 = ifd0.width as f64;
-    let h0 = ifd0.height as f64;
-    let dst_w = target.width as f64;
-    let dst_h = target.height as f64;
-
-    let project_ifd0 = |dx: f64, dy: f64| -> Option<(f64, f64)> {
-        let (cx, cy) = target.dst_pixel_to_crs.forward(dx, dy);
-        let (sx, sy) = target.dst_crs.transform_point(src_crs, cx, cy)?;
-        let (u, v) = ifd0.crs_to_pixel.forward(sx, sy);
-        if u.is_finite() && v.is_finite() {
-            Some((u, v))
-        } else {
-            None
-        }
-    };
-
-    let sample_sigma_min = |dx: f64, dy: f64| -> Option<f64> {
-        let (Some(xm), Some(xp), Some(ym), Some(yp)) = (
-            project_ifd0(dx - 0.5, dy),
-            project_ifd0(dx + 0.5, dy),
-            project_ifd0(dx, dy - 0.5),
-            project_ifd0(dx, dy + 0.5),
-        ) else {
-            return None;
-        };
-        let sigma_min = smallest_singular_value([xp.0 - xm.0, xp.1 - xm.1], [yp.0 - ym.0, yp.1 - ym.1]);
-        sigma_min.is_finite().then_some(sigma_min)
-    };
-
-    // Sample a 5x5 grid over the target viewport; measure exact smallest singular value σ_min at covered points.
-    let mut best_ratio = f64::INFINITY;
-    for iy in 0..5 {
-        let fy = (iy as f64 + 0.5) / 5.0;
-        let dy = fy * dst_h;
-        for ix in 0..5 {
-            let fx = (ix as f64 + 0.5) / 5.0;
-            let dx = fx * dst_w;
-            let Some((cu, cv)) = project_ifd0(dx, dy) else {
-                continue;
-            };
-            if cu < 0.0 || cv < 0.0 || cu >= w0 || cv >= h0 {
-                continue;
-            }
-            if let Some(sigma) = sample_sigma_min(dx, dy) {
-                best_ratio = best_ratio.min(sigma);
-            }
-        }
-    }
-
-    // Fallback when a small/edge source falls between the 5x5 probes: project IFD0's center into dst pixels.
-    if !best_ratio.is_finite() {
-        if let Some(crs_to_dst_px) = target.dst_pixel_to_crs.invert() {
-            let (sx, sy) = ifd0.pixel_to_crs.forward(w0 * 0.5, h0 * 0.5);
-            if let Some((cx, cy)) = src_crs.transform_point(&target.dst_crs, sx, sy) {
-                let (dx, dy) = crs_to_dst_px.forward(cx, cy);
-                if let Some(sigma) = sample_sigma_min(dx, dy) {
-                    best_ratio = sigma;
-                }
-            }
-        }
-    }
-
-    if !best_ratio.is_finite() || best_ratio <= 0.0 {
+    let Ok(grid) = grids.get(0) else {
         return 0;
-    }
+    };
+    let Some(inverse) = target.dst_pixel_to_crs.invert() else {
+        return 0;
+    };
+    let view = TargetProjection {
+        center_x: target
+            .dst_pixel_to_crs
+            .forward(
+                f64::from(target.width) * 0.5,
+                f64::from(target.height) * 0.5,
+            )
+            .0,
+        grid,
+        src_crs,
+        target,
+        inverse,
+    };
+    let ratio = camera::target_scale(
+        &view,
+        [0., 0., f64::from(target.width), f64::from(target.height)],
+    );
+    overview_levels(grids)
+        .into_iter()
+        .rfind(|&(dec, _)| dec <= ratio * 1.15)
+        .map_or(0, |(_, idx)| idx)
+}
 
-    let mut chosen = 0u16;
-    for (idx, ifd) in cog.ifds.iter().enumerate() {
-        if ifd.samples_per_pixel != ifd0.samples_per_pixel || ifd.width == 0 || ifd.height == 0 {
-            continue;
-        }
-        let decimation = (w0 / (ifd.width as f64)).max(h0 / (ifd.height as f64));
-        if decimation <= best_ratio * 1.15 {
-            chosen = idx as u16;
-        }
+struct TargetProjection<'a> {
+    grid: &'a GeoGrid,
+    center_x: f64,
+    src_crs: &'a CrsModel,
+    target: &'a ReprojTarget,
+    inverse: Affine2D,
+}
+
+impl camera::ViewProjection for TargetProjection<'_> {
+    fn grid(&self) -> &GeoGrid {
+        self.grid
     }
-    chosen
+    fn forward(&self, p: [f64; 2]) -> Option<[f64; 2]> {
+        let (x, y) = self.grid.project_edge(p[0], p[1]);
+        let (x, y) = self.src_crs.transform_point(&self.target.dst_crs, x, y)?;
+        let x = grid::nearest_world_x(&self.target.dst_crs, x, self.center_x);
+        Some(self.inverse.forward(x, y).into())
+    }
+    fn inverse(&self, p: [f64; 2]) -> Option<[f64; 2]> {
+        let (x, y) = self.target.dst_pixel_to_crs.forward(p[0], p[1]);
+        let (x, y) = self.target.dst_crs.transform_point(self.src_crs, x, y)?;
+        Some(self.grid.unproject_in_crs(self.src_crs, x, y).into())
+    }
+}
+
+fn overview_levels(grids: &SourceGrids) -> Vec<(f64, u16)> {
+    let cog = grids.cog;
+    let mut levels: Vec<_> = cog
+        .ifds
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.samples_per_pixel == cog.ifds[0].samples_per_pixel)
+        .filter_map(|(idx, _)| {
+            grids
+                .get(idx as u16)
+                .ok()
+                .map(|grid| (grid.decimation(), idx as u16))
+        })
+        .collect();
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    levels.dedup_by(|a, b| a.0 == b.0);
+    levels
 }
 
 /// Static bipartite execution plan (`blocks <-> units`) with exact liveness.
@@ -382,10 +389,11 @@ fn decoded_bytes(spec: BlockSpec) -> u128 {
 fn check_footprint(
     block_bytes: u128,
     rect: Rect,
-    format: PixelFormat,
+    format: Option<PixelFormat>,
     budget: usize,
 ) -> Result<(), PlanError> {
-    let needed = block_bytes + u128::from(rect.area()) * format.bytes_per_pixel() as u128;
+    let needed = block_bytes
+        + u128::from(rect.area()) * format.map_or(0, PixelFormat::bytes_per_pixel) as u128;
     if needed > budget as u128 {
         return Err(PlanError::BudgetInfeasible {
             needed: usize::try_from(needed).unwrap_or(usize::MAX),
@@ -437,6 +445,39 @@ impl Plan {
             .get(primary.ifd as usize)
             .ok_or(PlanError::InvalidIfd(primary.source, primary.ifd))?;
 
+        for binding in inputs {
+            let cog = sources
+                .get(&binding.source)
+                .ok_or(PlanError::MissingSource(binding.source))?;
+            let ifd = cog
+                .ifds
+                .get(usize::from(binding.ifd))
+                .ok_or(PlanError::InvalidIfd(binding.source, binding.ifd))?;
+            if binding.band >= ifd.samples_per_pixel {
+                return Err(PlanError::InvalidBand(
+                    binding.source,
+                    binding.ifd,
+                    binding.band,
+                ));
+            }
+        }
+        if inputs.len() > 1 {
+            let grids = source_grids(sources, inputs)?;
+            let primary_grid = grids[&primary.source].require(primary.source, primary.ifd)?;
+            for binding in &inputs[1..] {
+                let cog = grids[&binding.source].cog;
+                let grid = grids[&binding.source].require(binding.source, binding.ifd)?;
+                let same_crs = (cog.geo_keys == primary_cog.geo_keys)
+                    || native::equivalent_crs(primary_cog, cog);
+                if !same_crs || !primary_grid.same_pixel_edge_grid(grid) {
+                    return Err(PlanError::GridMismatch {
+                        source_id: binding.source,
+                        primary_ifd: primary.ifd,
+                        reason: "row input does not share the primary pixel-edge grid",
+                    });
+                }
+            }
+        }
         let clamped = Rect::new(
             window.x0.min(primary_ifd.width),
             window.y0.min(primary_ifd.height),
@@ -477,13 +518,18 @@ impl Plan {
                     vis,
                     (clamped.x0, clamped.y0),
                     band_h,
-                    format,
+                    Some(format),
                     arena_budget,
                     None,
                 )?;
             }
         }
         Ok(plan)
+    }
+
+    /// A plan with no units or blocks (metadata-only probes complete as soon as headers load).
+    pub fn empty() -> Self {
+        Self::row_plan(Rect::new(0, 0, 0, 0))
     }
 
     fn row_plan(window: Rect) -> Self {
@@ -505,7 +551,7 @@ impl Plan {
         vis: Rect,
         origin: (u32, u32),
         band_h: u32,
-        format: PixelFormat,
+        format: Option<PixelFormat>,
         arena_budget: usize,
         native_tile: Option<NativeTileSpec>,
     ) -> Result<(), PlanError> {
@@ -599,6 +645,7 @@ impl Plan {
                 deps,
                 warps: None,
                 native_tile,
+                histogram_only: format.is_none(),
             });
             y = y_end;
         }
@@ -640,20 +687,30 @@ impl Plan {
             return Err(PlanError::EmptyWindow);
         }
 
+        let grids = source_grids(sources, inputs)?;
         let mut src_crs_models: Vec<CrsModel> = Vec::with_capacity(inputs.len());
         let mut resolved_ifds: Vec<u16> = Vec::with_capacity(inputs.len());
         for inp in inputs {
             let cog = sources
                 .get(&inp.source)
                 .ok_or(PlanError::MissingSource(inp.source))?;
-            let epsg = cog.epsg().ok_or(PlanError::MissingSourceCrs(inp.source))?;
-            let crs = CrsModel::from_epsg(epsg)?;
+            let crs = CrsModel::from_geo_keys(&cog.geo_keys).map_err(|err| {
+                if cog.epsg().is_none() {
+                    PlanError::MissingSourceCrs(inp.source)
+                } else {
+                    PlanError::Proj(err)
+                }
+            })?;
             let ifd_idx = match inp.ifd_choice {
                 IfdChoice::Fixed(i) => i,
-                IfdChoice::Auto => select_overview_for_target(cog, &crs, target),
+                IfdChoice::Auto => select_cached_overview(&grids[&inp.source], &crs, target),
             };
-            if (ifd_idx as usize) >= cog.ifds.len() {
-                return Err(PlanError::InvalidIfd(inp.source, ifd_idx));
+            let ifd = cog
+                .ifds
+                .get(usize::from(ifd_idx))
+                .ok_or(PlanError::InvalidIfd(inp.source, ifd_idx))?;
+            if inp.band >= ifd.samples_per_pixel {
+                return Err(PlanError::InvalidBand(inp.source, ifd_idx, inp.band));
             }
             src_crs_models.push(crs);
             resolved_ifds.push(ifd_idx);
@@ -676,6 +733,7 @@ impl Plan {
                 match Self::try_build_reprojected_with_patch(
                     sources,
                     inputs,
+                    &grids,
                     &src_crs_models,
                     &resolved_ifds,
                     target,
@@ -696,13 +754,13 @@ impl Plan {
                 if inp.ifd_choice != IfdChoice::Auto {
                     continue;
                 }
-                let cog = &sources[&inp.source];
-                let spp0 = cog.ifds[0].samples_per_pixel;
-                let cur = resolved_ifds[i] as usize;
-                if let Some(next_idx) = ((cur + 1)..cog.ifds.len())
-                    .find(|&k| cog.ifds[k].samples_per_pixel == spp0 && cog.ifds[k].width > 0)
+                let grids = &grids[&inp.source];
+                let cur = grids.require(inp.source, resolved_ifds[i])?.decimation();
+                if let Some((_, next_idx)) = overview_levels(grids)
+                    .into_iter()
+                    .find(|&(dec, _)| dec > cur)
                 {
-                    resolved_ifds[i] = next_idx as u16;
+                    resolved_ifds[i] = next_idx;
                     stepped = true;
                 }
             }
@@ -716,6 +774,7 @@ impl Plan {
     fn try_build_reprojected_with_patch(
         sources: &BTreeMap<SourceId, CogIndex>,
         inputs: &[InputBinding],
+        grids: &BTreeMap<SourceId, SourceGrids>,
         src_crs_models: &[CrsModel],
         resolved_ifds: &[u16],
         target: &ReprojTarget,
@@ -723,7 +782,18 @@ impl Plan {
         format: PixelFormat,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
-        let halo = target.resample_halo as i32;
+        let halo = target.resample_halo;
+        let meta = ReprojPlanMeta {
+            dst_crs: target.dst_crs.clone(),
+            dst_pixel_to_crs: target.dst_pixel_to_crs,
+            src_crs_models: src_crs_models.to_vec(),
+            src_grids: inputs
+                .iter()
+                .zip(resolved_ifds)
+                .map(|(inp, &idx)| grids[&inp.source].require(inp.source, idx).cloned())
+                .collect::<Result<_, _>>()?,
+            resolved_ifds: resolved_ifds.to_vec(),
+        };
         let mut units: Vec<PlannedUnit> = Vec::new();
         let mut blocks: BTreeMap<BlockKey, PlannedBlock> = BTreeMap::new();
         let mut block_to_units: BTreeMap<BlockKey, Vec<UnitId>> = BTreeMap::new();
@@ -758,50 +828,19 @@ impl Plan {
                     let ifd_idx = resolved_ifds[inp_idx];
                     let cog = &sources[&binding.source];
                     let ifd = &cog.ifds[ifd_idx as usize];
-                    let src_crs = &src_crs_models[inp_idx];
-
-                    let u = &mut u_scratch[..uw * uh];
-                    let v = &mut v_scratch[..uw * uh];
-                    u.fill(f32::NAN);
-                    v.fill(f32::NAN);
-
-                    let grid_cfg = AdaptiveGridConfig {
-                        grid_w: uw,
-                        grid_h: uh,
-                        halo: 0,
-                        out_w: uw,
-                        out_h: uh,
-                        src_w: ifd.width as f32,
-                        src_h: ifd.height as f32,
-                        check_subcell: false,
-                        jump_guard: true,
-                    };
-
-                    let bounds = fill_adaptive_grid(
-                        &grid_cfg,
-                        |lx, ly| {
-                            let dx = (x0 as f64) + (lx as f64) + 0.5;
-                            let dy = (y0 as f64) + (ly as f64) + 0.5;
-                            let (cx, cy) = target.dst_pixel_to_crs.forward(dx, dy);
-                            let Some((sx_crs, sy_crs)) =
-                                target.dst_crs.transform_point(src_crs, cx, cy)
-                            else {
-                                return (f32::NAN, f32::NAN);
-                            };
-                            let (su, sv) = ifd.crs_to_pixel.forward(sx_crs, sy_crs);
-                            (su as f32, sv as f32)
-                        },
-                        |_, _, _, _| false,
-                        u,
-                        v,
+                    let (bounds, _) = meta.fill_patch(
+                        inp_idx,
+                        out_rect,
+                        [0, 0],
+                        &mut u_scratch[..uw * uh],
+                        &mut v_scratch[..uw * uh],
                     );
-
                     let band_offset = match ifd.planar_config {
                         PlanarConfig::Chunky => binding.band,
                         PlanarConfig::Planar => 0,
                     };
 
-                    if !bounds.any_in {
+                    if bounds.is_empty() {
                         warps.push(UnitInputWarp {
                             input_idx: inp_idx as u8,
                             ifd: ifd_idx,
@@ -811,14 +850,12 @@ impl Plan {
                         continue;
                     }
 
-                    let sx0 = ((bounds.min_u.floor() as i32) - halo).max(0) as u32;
-                    let sy0 = ((bounds.min_v.floor() as i32) - halo).max(0) as u32;
-                    let sx1 = ((bounds.max_u.ceil() as i32) + halo + 1)
-                        .clamp(0, ifd.width as i32) as u32;
-                    let sy1 = ((bounds.max_v.ceil() as i32) + halo + 1)
-                        .clamp(0, ifd.height as i32) as u32;
-
-                    let src_rect = Rect::new(sx0, sy0, sx1, sy1);
+                    let src_rect = Rect::new(
+                        bounds.x0.saturating_sub(halo),
+                        bounds.y0.saturating_sub(halo),
+                        bounds.x1.saturating_add(halo).min(ifd.width),
+                        bounds.y1.saturating_add(halo).min(ifd.height),
+                    );
                     if !src_rect.is_empty() {
                         let tw = ifd.tile_width.max(1);
                         let th = ifd.tile_height.max(1);
@@ -842,8 +879,11 @@ impl Plan {
                                     ifd: ifd_idx,
                                     block_idx,
                                 };
-                                let spec =
-                                    BlockSpec::from_ifd(ifd, block_idx, cog.nodata.map(|v| v as f64));
+                                let spec = BlockSpec::from_ifd(
+                                    ifd,
+                                    block_idx,
+                                    cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
+                                );
                                 let pb = blocks.entry(key).or_insert_with(|| PlannedBlock {
                                     key,
                                     offset,
@@ -861,7 +901,8 @@ impl Plan {
 
                                 let block_y0 = ty * th;
                                 let row_start = src_rect.y0.saturating_sub(block_y0);
-                                let row_end = (src_rect.y1.saturating_sub(block_y0)).min(spec.height);
+                                let row_end =
+                                    (src_rect.y1.saturating_sub(block_y0)).min(spec.height);
 
                                 deps.push(BlockDep {
                                     input_idx: inp_idx as u8,
@@ -885,7 +926,7 @@ impl Plan {
                     });
                 }
 
-                check_footprint(min_unit_bytes, out_rect, format, arena_budget)?;
+                check_footprint(min_unit_bytes, out_rect, Some(format), arena_budget)?;
 
                 units.push(PlannedUnit {
                     id: unit_id,
@@ -893,6 +934,7 @@ impl Plan {
                     output_rect: out_rect,
                     deps,
                     native_tile: None,
+                    histogram_only: false,
                     warps: Some(warps),
                 });
             }
@@ -903,18 +945,17 @@ impl Plan {
             units,
             blocks,
             block_to_units,
-            reproj_meta: Some(ReprojPlanMeta {
-                dst_crs: target.dst_crs.clone(),
-                dst_pixel_to_crs: target.dst_pixel_to_crs,
-                src_crs_models: src_crs_models.to_vec(),
-                resolved_ifds: resolved_ifds.to_vec(),
-            }),
+            reproj_meta: Some(meta),
         })
     }
 
     /// Offline Belady's MIN simulation over `π`: predicts exact peak decoded bytes and refetches
     /// before issuing a single network request.
-    pub fn simulate_min(&self, budget_bytes: usize) -> MinSimReport {
+    pub fn simulate_min(&self, budget_bytes: usize) -> Result<MinSimReport, PlanError> {
+        let overflow = || PlanError::BudgetInfeasible {
+            needed: usize::MAX,
+            budget: budget_bytes,
+        };
         let mut resident: BTreeMap<BlockKey, usize> = BTreeMap::new();
         let mut resident_bytes = 0usize;
         let mut peak_decoded_bytes = 0usize;
@@ -927,7 +968,10 @@ impl Plan {
                 if resident.contains_key(&key) {
                     continue;
                 }
-                let size = self.blocks[&key].spec.total_decoded_bytes();
+                let size = self.blocks[&key]
+                    .spec
+                    .total_decoded_bytes()
+                    .map_err(|_| overflow())?;
                 while size > budget_bytes.saturating_sub(resident_bytes) {
                     let victim = resident
                         .keys()
@@ -942,7 +986,7 @@ impl Plan {
                     }
                 }
                 resident.insert(key, size);
-                resident_bytes += size;
+                resident_bytes = resident_bytes.checked_add(size).ok_or_else(overflow)?;
                 peak_decoded_bytes = peak_decoded_bytes.max(resident_bytes);
                 if !fetched_once.insert(key) {
                     fetches += 1;
@@ -957,18 +1001,14 @@ impl Plan {
             }
         }
 
-        let total_compressed_bytes = self
-            .blocks
-            .values()
-            .map(|b| b.compressed_len as u64)
-            .sum();
+        let total_compressed_bytes = self.blocks.values().map(|b| b.compressed_len as u64).sum();
 
-        MinSimReport {
+        Ok(MinSimReport {
             unique_blocks: self.blocks.len(),
             total_compressed_bytes,
             peak_decoded_bytes,
             predicted_refetches: fetches,
-        }
+        })
     }
 
     /// Next `order_idx > after` that uses `key`, or `usize::MAX` if no future use exists.
