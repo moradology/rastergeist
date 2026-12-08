@@ -184,7 +184,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   };
 }
 
-if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
+export async function runBrowser(verify) {
   const { chromium } = await import("playwright");
   const base = process.argv[2] ?? "http://127.0.0.1:8787";
   const browser = await chromium.launch({
@@ -197,7 +197,7 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
   try {
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");
-    await page.addScriptTag({ content: "window.verifyNative = " + verifyNative.toString() });
+    await page.addScriptTag({ content: "window.verifyNative = " + verify.toString() });
     console.log(
       await page.evaluate(async (base) => {
         const { compileFormula } = await import(base + "/host/expr.js");
@@ -220,4 +220,8 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
   } finally {
     await browser.close();
   }
+}
+
+if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
+  await runBrowser(verifyNative);
 }

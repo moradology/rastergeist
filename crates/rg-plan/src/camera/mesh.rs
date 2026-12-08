@@ -15,7 +15,7 @@ pub struct TileMesh {
 
 impl TileMesh {
     // Conservative for regular grids whose index buffer is shared in WebGL.
-    pub(super) fn gpu_bytes(&self) -> u64 {
+    pub fn gpu_bytes(&self) -> u64 {
         let r = self.tile.valid_rect;
         (u64::from(r.width()) + 2) * (u64::from(r.height()) + 2) * 8
             + self.vertices.len() as u64 * 16

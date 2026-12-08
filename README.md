@@ -26,6 +26,12 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 - `js/host`: Raw-WASM Web Worker (`worker.js`) + fluent expression builder & formula parser (`expr.js`).
 - `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).
 
+## Native mosaics
+
+Send the worker a `nativeMosaic3857` query with the same camera, expression and style fields as `nativeTiles3857`. Supply `scenes` in bottom-to-top painter order. Each record takes a `url`, a zero-based `band` (default 0), an optional source `revision`, and an optional `bounds3857` envelope in `[west, south, east, north]` order. The expression reads each scene through slot zero. A conservative catalog envelope lets the scheduler reject an offscreen scene before any HTTP request. Without an envelope, the planner uses the TIFF metadata.
+
+Run `cargo run --release -p rg-sim --example mosaic_bench` to compare sequential and mosaic execution on the same HTTP/1.1 link. The WebGL2 readback instructions are in [native_mosaic.mjs](js/tests/native_mosaic.mjs).
+
 ## Local Development
 
 ```bash

@@ -21,7 +21,7 @@ use thiserror::Error;
 
 mod native;
 pub use native::{NativeQuerySpec, NativeStats, StripData};
-pub use rg_plan::{Camera3857, NativeTileSpec};
+pub use rg_plan::{Camera3857, MosaicScene, NativeTileSpec};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -260,6 +260,10 @@ enum FetchKind {
 }
 
 enum Target {
+    Mosaic {
+        camera: Camera3857,
+        scenes: Vec<MosaicScene>,
+    },
     Camera {
         camera: Camera3857,
         have: Vec<(u16, u32, u32)>,
@@ -281,6 +285,7 @@ struct ActiveQuery {
     program: Program,
     output: OutputSpec,
     target: Target,
+    mosaic_slots: Option<native::SceneSlots>,
     resample: ResampleMode,
     /// Keep room for one runnable output while admitting physical blocks. Reset when this
     /// group drains. Tokens held by the caller are charged separately in arena_used.
@@ -466,6 +471,31 @@ impl Engine {
         )
     }
 
+    /// Scene order is painter order. Each scene binds its own band to expression slot zero.
+    pub fn submit_native_mosaic(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+    ) -> QueryId {
+        let inputs = scenes
+            .iter()
+            .filter(|s| s.intersects(camera).unwrap_or(true))
+            .map(|s| s.input)
+            .collect();
+        self.start_query(
+            inputs,
+            program,
+            OutputSpec {
+                format: PixelFormat::Rg32f,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Mosaic { camera, scenes },
+        )
+    }
+
     /// Fully evaluated tiles whose physical inputs have finished, even if the camera
     /// query is cancelled before other tiles finish. Only completed blocks can be evicted.
     pub fn completed_native_tiles(&self) -> impl Iterator<Item = u32> + '_ {
@@ -510,7 +540,7 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } | Target::Camera { .. } => true,
+            Target::Window { .. } | Target::Camera { .. } | Target::Mosaic { .. } => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
@@ -530,8 +560,18 @@ impl Engine {
         stats.peak_arena_bytes = self.arena_used;
 
         self.native_stats = NativeStats::default();
-        let failed = (inputs.len() < program.num_inputs as usize || inputs.len() > 256)
-            .then_some(ExecError::InvalidInputs);
+        let mosaic_slots = matches!(target, Target::Mosaic { .. }).then(|| {
+            native::SceneSlots::new(
+                inputs.iter().map(|i| i.source),
+                self.cfg.max_inflight_fetches,
+            )
+        });
+        let invalid = if mosaic_slots.is_some() {
+            program.num_inputs > 1
+        } else {
+            inputs.len() < program.num_inputs as usize || inputs.len() > 256
+        };
+        let failed = invalid.then_some(ExecError::InvalidInputs);
         self.query = Some(ActiveQuery {
             id,
             inputs,
@@ -539,6 +579,7 @@ impl Engine {
             output,
             resample,
             target,
+            mosaic_slots,
             largest_admitted_output: 0,
             plan: None,
             next_admit_idx: 0,
@@ -779,6 +820,9 @@ impl Engine {
 
     /// Signal completion (or failure) of an in-flight fetch.
     pub fn fetch_end(&mut self, id: FetchId, result: Result<(), String>) {
+        if let Some(slots) = self.query.as_mut().and_then(|q| q.mosaic_slots.as_mut()) {
+            slots.finish(id);
+        }
         let Some(kind) = self.fetches.remove(&id) else {
             return;
         };
@@ -792,7 +836,15 @@ impl Engine {
             FetchKind::Metadata { source, offset, buf } => {
                 if let Some(parser) = self.meta_parsers.get_mut(&source) {
                     parser.push_chunk(offset, buf);
-                    self.pending_meta_sources.insert(source);
+                    // A sparse parser can request multiple ranges in one batch.
+                    // Wait for its siblings before asking it for more ranges.
+                    if !self
+                        .fetches
+                        .values()
+                        .any(|f| matches!(f, FetchKind::Metadata { source: s, .. } if *s == source))
+                    {
+                        self.pending_meta_sources.insert(source);
+                    }
                 }
             }
             FetchKind::CoalescedBlocks {
@@ -912,6 +964,13 @@ impl Engine {
         }
     }
 
+    fn next_action(&mut self) -> Option<Action> {
+        match self.query.as_mut().and_then(|q| q.mosaic_slots.as_mut()) {
+            Some(slots) => slots.dispatch(&mut self.pending_actions),
+            None => self.pending_actions.pop_front(),
+        }
+    }
+
     /// Advance the sans-IO state machine by up to `budget` deterministic work units.
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
         if let Some(q) = self.query.as_mut() {
@@ -921,7 +980,7 @@ impl Engine {
                 return Action::Failed { query: qid, err };
             }
         }
-        if let Some(act) = self.pending_actions.pop_front() {
+        if let Some(act) = self.next_action() {
             return act;
         }
         if self.query.is_none() {
@@ -968,7 +1027,7 @@ impl Engine {
                                 len,
                             });
                         }
-                        if let Some(act) = self.pending_actions.pop_front() {
+                        if let Some(act) = self.next_action() {
                             return act;
                         }
                     }
@@ -998,6 +1057,39 @@ impl Engine {
             let q = self.query.as_mut().unwrap();
             let mut manifest = None;
             let plan_res = match &q.target {
+                Target::Mosaic { camera, scenes } => {
+                    let identity = matches!(
+                        q.program.insns.as_slice(),
+                        [rg_expr::Insn::LoadBand {
+                            scale: 1.,
+                            add_offset: 0.,
+                            ..
+                        }]
+                    );
+                    rg_plan::MosaicPlan::build(
+                        &self.sources,
+                        scenes,
+                        *camera,
+                        self.native_gpu_bytes,
+                        self.cfg.arena_bytes,
+                        self.cfg.streaming_band_rows,
+                        identity,
+                    )
+                    .map(|m| {
+                        let needed: BTreeSet<_> = m.plan.blocks.keys().map(|k| k.source).collect();
+                        q.mosaic_slots = Some(native::SceneSlots::new(
+                            q.inputs
+                                .iter()
+                                .map(|i| i.source)
+                                .filter(|s| needed.contains(s)),
+                            self.cfg.max_inflight_fetches,
+                        ));
+                        q.underlay_units = m.coarse_units;
+                        self.native_stats.observe_view(&m.view);
+                        manifest = Some((0, m.view.pack_scenes(&m.scene_ids)));
+                        m.plan
+                    })
+                }
                 Target::Camera { camera, have } => rg_plan::plan_native_view_with_budget(
                     &self.sources,
                     &q.inputs,
@@ -1005,16 +1097,7 @@ impl Engine {
                     self.native_gpu_bytes,
                 )
                 .and_then(|view| {
-                    self.native_stats.tiles_visible = view.tiles.len() as u64;
-                    self.native_stats.mesh_verts =
-                        view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
-                    self.native_stats.mesh_tris = view
-                        .tiles
-                        .iter()
-                        .map(|t| (t.indices.len() / 3) as u64)
-                        .sum();
-                    self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
-                    self.native_stats.proj_points = view.proj_points;
+                    self.native_stats.observe_view(&view);
                     let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
                     let plan = Plan::build_native_rows(
                         &self.sources,
@@ -1117,7 +1200,7 @@ impl Engine {
             self.teardown_active_query();
             return Action::Failed { query, err };
         }
-        if let Some(act) = self.pending_actions.pop_front() {
+        if let Some(act) = self.next_action() {
             return act;
         }
 
@@ -1180,13 +1263,18 @@ impl Engine {
 
     fn admit_units(&mut self) -> Result<(), ExecError> {
         let mut to_fetch: Vec<CoalescedBlock> = Vec::new();
-        let max_new_fetches = self
-            .cfg
-            .max_inflight_fetches
-            .saturating_sub(self.fetches.len());
-
-        // Admit units atomically while arena has room, collecting newly needed blocks for coalescing.
-        let max_blocks_this_wave = max_new_fetches * 8;
+        let mosaic = self
+            .query
+            .as_ref()
+            .is_some_and(|q| q.mosaic_slots.is_some());
+        let cap = if mosaic {
+            self.cfg.max_inflight_fetches.clamp(1, 6)
+        } else {
+            self.cfg.max_inflight_fetches
+        };
+        // Bounded lookahead for physical range coalescing. SceneSlots separately
+        // limits actual requests, since a wave can produce discontiguous spans.
+        let max_blocks_this_wave = cap.saturating_sub(self.fetches.len()) * 8;
         loop {
             let (unit_id, order_idx, missing_blocks, frag_bytes, all_deps) = {
                 let Some(q) = self.query.as_ref() else {
@@ -1317,7 +1405,7 @@ impl Engine {
             if let Some(q) = self
                 .query
                 .as_ref()
-                .filter(|q| matches!(q.target, Target::Camera { .. }))
+                .filter(|q| matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. }))
             {
                 let blocks = &q.plan.as_ref().unwrap().blocks;
                 spans.sort_by_key(|s| {
@@ -1451,7 +1539,7 @@ impl Engine {
                     .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
             });
             if all_ready {
-                if matches!(q.target, Target::Camera { .. }) {
+                if matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. }) {
                     // Several tiles may become ready in one coalesced ingest. Their unit IDs
                     // follow the manifest's center-out order, independent of TIFF byte offsets.
                     let pos = q.ready_queue.partition_point(|queued| *queued < uid);
@@ -1672,7 +1760,14 @@ impl Engine {
                     }
                 }
             } else {
-                let mut row_views = vec![RowView::Invalid; q.inputs.len()];
+                let mut row_views = vec![
+                    RowView::Invalid;
+                    if q.mosaic_slots.is_some() {
+                        1
+                    } else {
+                        q.inputs.len()
+                    }
+                ];
                 for local_y in 0..h {
                     for dep in &unit.deps {
                         let cb = &self.blocks[&dep.block];

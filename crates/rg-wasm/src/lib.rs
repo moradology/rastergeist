@@ -382,6 +382,87 @@ pub extern "C" fn rg_submit_native_3857(
         .0
 }
 
+/// Mosaic scene pairs are [source, band] in painter order. Each optional bounds
+/// record is four f64 Mercator coordinates (all NaNs means unknown). Resident
+/// records are [scene index, IFD, tile X, tile Y]. Every scene binds slot zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_native_mosaic_3857(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n: u32,
+    envelopes: *const f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    ir: *const u8,
+    ir_len: usize,
+    have: *const u32,
+    n_have: u32,
+) -> u32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    let result = (|| -> Result<_, String> {
+        if bindings.is_null()
+            || n == 0
+            || n > 256
+            || ir.is_null()
+            || ir_len == 0
+            || (n_have != 0 && have.is_null())
+            || n_have as usize > isize::MAX as usize / 16
+        {
+            return Err("invalid mosaic bindings, expression or resident list".into());
+        }
+        let program = Program::compile_ir(unsafe { std::slice::from_raw_parts(ir, ir_len) })
+            .map_err(|e| e.to_string())?;
+        let camera = rg_plan::Camera3857 {
+            bounds: [min_x, min_y, max_x, max_y],
+            width,
+            height,
+        };
+        let mut scenes = vec![];
+        for (i, pair) in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }
+            .chunks_exact(2)
+            .enumerate()
+        {
+            let band = u16::try_from(pair[1]).map_err(|_| "invalid mosaic band")?;
+            let bounds = if envelopes.is_null() {
+                None
+            } else {
+                let b = unsafe { envelopes.add(i * 4).cast::<[f64; 4]>().read() };
+                (!b.iter().all(|v| v.is_nan())).then_some(b)
+            };
+            scenes.push(rg_plan::MosaicScene {
+                input: InputBinding::auto(SourceId(pair[0]), band),
+                bounds,
+                have: Default::default(),
+            });
+        }
+        if n_have != 0 {
+            for key in
+                unsafe { std::slice::from_raw_parts(have, n_have as usize * 4) }.chunks_exact(4)
+            {
+                let scene = scenes
+                    .get_mut(key[0] as usize)
+                    .ok_or("invalid resident scene")?;
+                scene.have.insert((
+                    u16::try_from(key[1]).map_err(|_| "invalid resident IFD")?,
+                    key[2],
+                    key[3],
+                ));
+            }
+        }
+        Ok(h.engine.submit_native_mosaic(scenes, camera, program).0)
+    })();
+    result.unwrap_or_else(|e| {
+        h.last_error = e;
+        0
+    })
+}
+
 /// Query-local tile IDs safe to retain when interrupting a partial generation.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_native_completed_tiles(

@@ -19,6 +19,18 @@ pub struct Camera3857 {
 }
 
 impl Camera3857 {
+    /// Test a conservative Mercator envelope against all periodic camera copies.
+    pub fn intersects(self, b: [f64; 4]) -> Result<bool, PlanError> {
+        if !b.iter().all(|x| x.is_finite()) || b[2] < b[0] || b[3] < b[1] {
+            return Err(PlanError::InvalidCamera);
+        }
+        Ok(self.pieces()?.iter().any(|p| {
+            b[1] <= p[3]
+                && b[3] >= p[1]
+                && ((p[0] - b[2]) / WORLD).ceil() <= ((p[2] - b[0]) / WORLD).floor()
+        }))
+    }
+
     fn resolution(self) -> Point {
         [
             (self.bounds[2] - self.bounds[0]) / f64::from(self.width),
@@ -440,6 +452,12 @@ impl NativeView {
     /// Little endian. Six u32 header words (last = total vertex count), 80-byte
     /// records, vec4 f32 vertices, tile-local u16 indices. Bounds are origin-relative.
     pub fn pack(&self) -> Vec<u8> {
+        self.pack_scenes(&[])
+    }
+
+    /// In mosaic manifests the high bits of the level word identify the scene.
+    pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
+        assert!(scenes.is_empty() || scenes.len() == self.tiles.len());
         let mut out = vec![];
         let mut vert_start = 0;
         let mut idx_start = 0;
@@ -479,7 +497,8 @@ impl NativeView {
             for v in m.bounds {
                 out.extend(v.to_le_bytes());
             }
-            out.extend((m.level as u32).to_le_bytes());
+            let scene = scenes.get(t.tile_id as usize).copied().unwrap_or(0) as u32;
+            out.extend(((scene << 1) | m.level as u32).to_le_bytes());
             out.extend(m.cells.to_le_bytes());
             vert_start += m.vertices.len() as u32;
             idx_start += m.indices.len() as u32;

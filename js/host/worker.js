@@ -7,6 +7,7 @@ import { NativeRenderer } from "./gl_native.js";
 
 const INGEST_SLAB_BYTES = 65536;
 const MAX_INPUTS = 16;
+const MAX_SCENES = 256;
 
 let wasm = null;
 let memory = null;
@@ -137,7 +138,7 @@ function initWebGL2(offscreen) {
     alpha: false,
     antialias: false,
     depth: false,
-    stencil: false,
+    stencil: true,
     preserveDrawingBuffer: true,
   });
   if (!ctx) return null;
@@ -374,7 +375,7 @@ function ensureWasm() {
       const rPtr = ex.rg_alloc(40);
       const sPtr = ex.rg_alloc(96);
       const hPtr = ex.rg_alloc(256);
-      const idPtr = ex.rg_alloc(MAX_INPUTS * 8);
+      const idPtr = ex.rg_alloc(MAX_SCENES * 8);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !eng) {
         throw new Error("WASM scratch allocation failed");
@@ -496,7 +497,7 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "nativeStyle") {
-    if (lastQuery?.type === "nativeTiles3857") {
+    if (["nativeTiles3857", "nativeMosaic3857"].includes(lastQuery?.type)) {
       Object.assign(lastQuery, msg.style);
       if (native && !contextLost) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
@@ -539,7 +540,7 @@ self.onmessage = async (ev) => {
     }, [pixels.buffer]);
     return;
   }
-  if (["run", "viewport3857", "xyzTile", "nativeTiles3857"].includes(msg.type)) {
+  if (["run", "viewport3857", "xyzTile", "nativeTiles3857", "nativeMosaic3857"].includes(msg.type)) {
     await submit(msg);
   }
 };
@@ -594,7 +595,8 @@ async function runQuery(msg) {
 
   const {
     type,
-    sources = msg.inputs?.map(i=>i.url),
+    inputs = msg.scenes ?? msg.inputs,
+    sources = inputs?.map(i => i.url),
     irBytes,
     ifd = 0,
     x0 = 0,
@@ -616,14 +618,16 @@ async function runQuery(msg) {
     rampKind,
   } = msg;
 
-  if (sources.length > MAX_INPUTS) {
-    self.postMessage({ type: "error", message: `Too many sources (${sources.length} > ${MAX_INPUTS})` });
+  const mosaic = type === "nativeMosaic3857";
+  const limit = mosaic ? MAX_SCENES : MAX_INPUTS;
+  if (sources.length > limit) {
+    self.postMessage({ type: "error", message: `Too many sources (${sources.length} > ${limit})` });
     return;
   }
 
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
-  nativeMode = type === "nativeTiles3857";
+  nativeMode = mosaic || type === "nativeTiles3857";
   const isNetSlow = ["net1", "net02", "step"].includes(slowMo);
   const cold = Boolean(msg.coldReload);
   const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
@@ -637,15 +641,16 @@ async function runQuery(msg) {
     if (!cold) replay++;
   }
   lastSlow = slowMo;
-  const srcIds = sources.map((url, i) => getOrAssignSourceId(url, msg.inputs?.[i].revision ?? msg.sourceRevision));
-  const bindings = srcIds.flatMap((id, i) => [id, msg.inputs?.[i].band ?? 0]);
+  const srcIds = sources.map((url, i) => getOrAssignSourceId(url, inputs?.[i]?.revision ?? msg.sourceRevision));
+  const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i]?.band ?? 0]);
   if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
     native ??= new NativeRenderer(gl, createTex);
-    meshOverlay = msg.mesh ?? true;
+    meshOverlay = msg.mesh ?? !mosaic;
     resize(width, height);
     curBounds = bounds;
-    native.layer(bindings.join(","), replay + "/" + irBytes.join(","));
+    native.mosaic = mosaic;
+    native.layer(type + "/" + bindings.join(","), replay + "/" + irBytes.join(","));
     if (cold || shouldReplay) requestDraw();
     updateStyle({vmin, vmax, rampKind, resample});
     native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
@@ -687,7 +692,21 @@ async function runQuery(msg) {
       try {
         if (size && !ptr) throw Error("Failed to allocate native resident list");
         if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
-        qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
+        if (mosaic) {
+          const bytes = srcIds.length * 32;
+          const boxes = wasm.rg_alloc(bytes);
+          if (!boxes) throw Error("Failed to allocate scene envelopes");
+          try {
+            const dst = new Float64Array(memory.buffer, boxes, srcIds.length * 4);
+            srcIds.forEach((_, i) => {
+              const b = inputs?.[i]?.bounds3857 ?? [NaN, NaN, NaN, NaN];
+              if (b.length !== 4) throw Error("Invalid scene envelope");
+              dst.set(b, 4 * i);
+            });
+            qid = wasm.rg_submit_native_mosaic_3857(handle, srcIdsPtr, srcIds.length, boxes,
+              ...bounds, width, height, irPtr, irBytes.byteLength, ptr, have.length / 4);
+          } finally { wasm.rg_free(boxes, bytes); }
+        } else qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
           irPtr, irBytes.byteLength, ptr, have.length / 3);
       } finally {
         wasm.rg_free(ptr, size);
@@ -951,7 +970,7 @@ async function runQuery(msg) {
         const message = el > 0
           ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
           : "Engine returned failure state";
-        if (code === -2 && nativeMode) {
+        if (code === -2 && nativeMode && !mosaic) {
           self.postMessage({ type: "fallback", reason: message });
           void submit({ ...msg, type: "viewport3857", slowMo: "off" });
           break;
