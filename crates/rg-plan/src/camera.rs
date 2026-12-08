@@ -269,6 +269,17 @@ pub fn plan_native_view_with_budget(
     camera: Camera3857,
     gpu_bytes: u64,
 ) -> Result<NativeView, PlanError> {
+    plan_native_view_with_residency(sources, inputs, camera, gpu_bytes, &[])
+}
+
+/// Prefer an already rendered underlay covering this camera when the adjacent level needs I/O.
+pub fn plan_native_view_with_residency(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    gpu_bytes: u64,
+    have: &[(u16, u32, u32)],
+) -> Result<NativeView, PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cog = sources
@@ -312,6 +323,7 @@ pub fn plan_native_view_with_budget(
         .iter()
         .rposition(|l| l.0 <= ratio * 1.15)
         .unwrap_or(0);
+    let resident: BTreeSet<_> = have.iter().copied().collect();
     'target: for i in target..levels.len() {
         let (_, idx, level) = &levels[i];
         let mut tiles = vec![];
@@ -333,6 +345,42 @@ pub fn plan_native_view_with_budget(
                 fine_cells = cells;
             }
             tiles.append(&mut meshes);
+        }
+        // Preserve the fine plan and its GPU reservation. If the normal underlay
+        // would need I/O, a complete resident overview can cover it immediately.
+        let underlay_len = tiles.partition_point(|m| m.level == MeshLevel::Underlay);
+        let resident_tile =
+            |m: &TileMesh| resident.contains(&(m.tile.primary_ifd, m.tile.tx, m.tile.ty));
+        if !resident.is_empty() && tiles[..underlay_len].iter().any(|m| !resident_tile(m)) {
+            let underlay_budget = remaining
+                + tiles[..underlay_len]
+                    .iter()
+                    .map(TileMesh::gpu_bytes)
+                    .sum::<u64>();
+            for (_, id, _) in levels.iter().skip(i + 2) {
+                if resident
+                    .range((*id, 0, 0)..=(*id, u32::MAX, u32::MAX))
+                    .next()
+                    .is_none()
+                {
+                    continue;
+                }
+                let proj = projection(&cog.ifds[usize::from(*id)]);
+                if let Ok(Some((cached, _))) = level_meshes(
+                    &proj,
+                    *id,
+                    camera,
+                    &pieces,
+                    &footprints,
+                    MeshLevel::Underlay,
+                    underlay_budget,
+                ) && !cached.is_empty()
+                    && cached.iter().all(resident_tile)
+                {
+                    tiles.splice(..underlay_len, cached);
+                    break;
+                }
+            }
         }
         for (id, mesh) in tiles.iter_mut().enumerate() {
             mesh.tile.tile_id = id as u32;

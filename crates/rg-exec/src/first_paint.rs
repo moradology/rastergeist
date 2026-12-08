@@ -1,5 +1,5 @@
 //! First-paint scheduling for multiplexed transports with idle streams.
-use super::{BlockKey, CoalescedRange, Engine, ExecError, FetchId, Transport};
+use super::{BlockKey, CoalescedRange, Engine, FormatError, Transport};
 use cogzilla_tiff::Compression;
 use std::collections::VecDeque;
 
@@ -10,39 +10,48 @@ pub(super) struct SplitBlock {
     middle: u64,
     end: u64,
     buffered_tail: Vec<u8>,
+    /// Arena bytes reserved for `buffered_tail`.
+    charged: usize,
 }
 
 impl Engine {
     pub(super) fn clear_split_block(&mut self) -> Option<SplitBlock> {
         let split = self.split_block.take()?;
-        self.arena_used -= split.buffered_tail.capacity();
+        Self::release_arena_bytes(&mut self.arena_used, split.charged);
         Some(split)
+    }
+
+    pub(super) fn split_block_key(&self) -> Option<BlockKey> {
+        self.split_block.as_ref().map(|s| s.key)
+    }
+
+    pub(super) fn split_block_bytes(&self) -> usize {
+        self.split_block.as_ref().map_or(0, |s| s.charged)
     }
 
     pub(super) fn ingest_block_slice(
         &mut self,
-        id: FetchId,
         key: BlockKey,
         start: u64,
         data: &[u8],
         finishes_block: bool,
-    ) -> Result<bool, ExecError> {
+    ) -> Result<bool, FormatError> {
         let Some(split) = self.split_block.as_mut().filter(|s| s.key == key) else {
-            return self.decode_block_chunk(id, key, data, finishes_block);
+            return self.decode_block_chunk(key, data, finishes_block);
         };
         if start >= split.middle {
             split.buffered_tail.extend_from_slice(data);
             return Ok(false);
         }
         let prefix_complete = start + data.len() as u64 == split.middle;
-        let mut advanced = self.decode_block_chunk(id, key, data, false)?;
+        let mut advanced = self.decode_block_chunk(key, data, false)?;
         if prefix_complete {
             if let Some(split) = self
                 .clear_split_block()
                 .filter(|s| !s.buffered_tail.is_empty())
             {
                 let complete = split.middle + split.buffered_tail.len() as u64 == split.end;
-                advanced |= self.decode_block_chunk(id, key, &split.buffered_tail, complete)?;
+                advanced |= self.decode_block_chunk(key, &split.buffered_tail, complete)?;
             }
         }
         Ok(advanced)
@@ -50,10 +59,12 @@ impl Engine {
 
     pub(super) fn isolate_first_paint(&mut self) {
         let Some(q) = self.query.as_ref() else { return };
+        // A speculative drain does not reserve a stream. Dispatch preempts it.
+        let foreground = self.fetches.len() - usize::from(self.drain.is_some());
         let spare = self
             .cfg
             .max_inflight_fetches
-            .saturating_sub(self.fetches.len() + self.planned_ranges.len());
+            .saturating_sub(foreground + self.planned_ranges.len());
         if spare == 0
             || self.fixed_coalescing
             || q.stats.http_block_fetches != 0
@@ -94,7 +105,8 @@ impl Engine {
             if let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
                 let middle = block.offset + prefix;
                 let buffered_tail = Vec::with_capacity((end - middle) as usize);
-                self.arena_used += buffered_tail.capacity();
+                let charged = buffered_tail.capacity();
+                self.arena_used += charged;
                 self.arena_peak = self.arena_peak.max(self.arena_used);
                 if let Some(q) = self.query.as_mut() {
                     q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
@@ -104,6 +116,7 @@ impl Engine {
                     middle,
                     end,
                     buffered_tail,
+                    charged,
                 });
                 lead.end = middle;
                 self.planned_ranges.push_front(CoalescedRange {

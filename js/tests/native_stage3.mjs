@@ -30,7 +30,11 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     }
   }
   const send = (type, payload = {}) => worker.postMessage({ type, ...payload });
-  const pixels = () => receive("pixels", () => send("readPixels"));
+  async function pixels() {
+    const frame = await receive("pixels", () => send("readPixels"));
+    assert(frame.glError === 0, `Native draw/readPixels GL error ${frame.glError}`); // gl.NO_ERROR
+    return frame;
+  }
   const W = 256;
   const sources = [base + "/fixtures/seam_3857.tif"];
   const style = { resample: 1, vmin: 76, vmax: 114, rampKind: 0 };
@@ -133,10 +137,11 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     );
     assert(!samePixels(next.pixels, before.pixels), "style edit did not change pixels");
   }
-  const coarse = await run({ gpuBytes: 16384 });
+  // A single padded 32x32 R32UI tile plus its mesh fits this cap.
+  const coarse = await run({ gpuBytes: 8192 });
   assert(
     coarse.stats.resolvedIfd === 1 && coarse.proof.resident === 1 &&
-      coarse.proof.gpuBytes <= 16384,
+      coarse.proof.gpuBytes <= 8192,
     "GPU budget failed to downgrade and evict fine tiles",
   );
   const subset = await run({ bounds: [1004, 1992, 1008, 1996] });
@@ -146,6 +151,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   checkFrame(await pixels()); // new gutters must pull the resident tile's edges and corner
   const expr = await run({ irBytes: compileFormula("b0 + 7", { b0: 0 }) });
   assert(!expr.httpGets && expr.proof.rows === 160 && expr.fragsEmitted > 0, "warm expression failed");
+  assert(expr.stripBytes === 5 * 32 * 32 * 4, "unexpected native interior upload size");
   const edited = await pixels();
   checkFrame(edited, 7);
 

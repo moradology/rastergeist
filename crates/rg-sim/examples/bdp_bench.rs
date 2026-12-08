@@ -527,7 +527,7 @@ fn main() {
             tiles,
             inputs: vec![InputBinding::auto(SourceId(4), 0)],
             program: prog.clone(),
-            output_format: PixelFormat::Rg32f,
+            output_format: PixelFormat::R32ui,
             have: vec![],
             band_rows: 16,
         };
