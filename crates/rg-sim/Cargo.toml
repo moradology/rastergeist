@@ -27,3 +27,7 @@ test = true
 [[example]]
 name = "mosaic_dynamic_cancel_bench"
 test = true
+
+[[example]]
+name = "ome_layout_bench"
+test = true
