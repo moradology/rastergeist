@@ -383,6 +383,16 @@ export interface RunStats {
   bytesBlocks: number;
   unitsEmitted: number;
   peakArenaBytes: number;
+  /** Blocks settled at their row horizon instead of their full height. */
+  earlyStopBlocks: number;
+  /** Rows never inflated or predictor-reversed because no output reads them. */
+  rowsSaved: number;
+  rowsDecoded: number;
+  /** HTTP ranges cancelled once every block they carried reached its horizon. */
+  fetchesCancelled: number;
+  bytesCancelled: number;
+  /** Cached partial blocks re-fetched because a deeper view needed more rows. */
+  partialRefetches: number;
   [key: string]: number;
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */

@@ -119,7 +119,9 @@ impl LzwBlockDecoder {
     }
 
     pub(super) fn push_bytes(&mut self, mut input: &[u8]) -> Result<u32, FormatError> {
-        while !self.ended {
+        // Stop expanding codes once the horizon's rows are written. At most the phrase
+        // that crossed it lands past `limit`, and those bytes are never published.
+        while !self.ended && !self.output.past_horizon() {
             let Some(code) = self.code(&mut input) else {
                 break;
             };

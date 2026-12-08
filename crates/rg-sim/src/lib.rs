@@ -871,3 +871,6 @@ mod registration_tests;
 
 #[cfg(test)]
 mod inspect_tests;
+
+#[cfg(test)]
+mod early_stop_tests;

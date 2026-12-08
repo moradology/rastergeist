@@ -1863,6 +1863,17 @@ function runQuery(msg) {
           peakArenaBytes: Number(sv.getBigUint64(56, true)),
           resolvedIfd: wasm.rg_last_resolved_ifd(handle),
         };
+        // Row-horizon early stop: blocks settled short of their height, rows never
+        // inflated, and HTTP ranges cancelled once every block they carried was done.
+        if (wasm.rg_last_early_stop?.(handle, statsPtr)) {
+          const es = new BigUint64Array(memory.buffer, statsPtr, 6);
+          stats.earlyStopBlocks = Number(es[0]);
+          stats.rowsSaved = Number(es[1]);
+          stats.rowsDecoded = Number(es[2]);
+          stats.fetchesCancelled = Number(es[3]);
+          stats.bytesCancelled = Number(es[4]);
+          stats.partialRefetches = Number(es[5]);
+        }
         const nbins = wasm.rg_last_histogram(handle, histPtr, 64);
         const histogram = Array.from(new Uint32Array(memory.buffer, histPtr, nbins));
         const sketch = nativeMode ? readSketch(msg) : null;

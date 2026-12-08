@@ -89,6 +89,10 @@ pub struct Config {
     pub retain_warm: bool,
     /// Default tail budget for a GET until its transport policy is known.
     pub drain_policy: DrainPolicy,
+    /// Stop decoding each block at its exact row horizon (`PlannedBlock::needed_rows`) and
+    /// cancel HTTP ranges whose blocks all reached theirs (default: true). `false` decodes
+    /// whole blocks, the full-tile baseline.
+    pub early_stop: bool,
 }
 
 impl Default for Config {
@@ -102,6 +106,7 @@ impl Default for Config {
             coalesce_max_span_bytes: 2 * 1024 * 1024,
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
+            early_stop: true,
         }
     }
 }
@@ -146,6 +151,40 @@ pub struct QueryStats {
     /// Final histogram reduced in unit order for windows or physical tile/row order for cameras.
     pub histogram: Option<Histogram>,
     pub sketch: Option<DdSketch>,
+    /// Row-horizon early stop and HTTP early-cancel counters for this query's blocks.
+    pub early_stop: EarlyStopStats,
+    /// Milliseconds from submission, on the host clock set by [`Engine::set_clock_ms`].
+    /// `None` when the host never set a clock or the milestone does not apply.
+    pub timeline: Timeline,
+}
+
+/// Decode work and network bytes saved by stopping blocks at their row horizon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EarlyStopStats {
+    /// Blocks settled short of their full height because no unit reads further rows.
+    pub early_stop_blocks: u32,
+    /// Rows never inflated or predictor-reversed (`height - stop_row` per stopped block).
+    pub rows_saved: u64,
+    /// Rows inflated and predictor-reversed across every block this query settled.
+    pub rows_decoded: u64,
+    /// HTTP ranges cancelled because every block they carried reached its horizon.
+    pub fetches_cancelled: u32,
+    /// Bytes of those ranges never delivered (requested end minus delivered cursor).
+    pub bytes_cancelled: u64,
+    /// Cached partial blocks re-fetched because this query needs rows past their horizon.
+    pub partial_refetches: u32,
+}
+
+/// Host-clock milestones of a query, relative to its submission.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timeline {
+    /// First display output (screen fragment or native strip).
+    pub first_emit_ms: Option<f64>,
+    /// Every coarse underlay unit resolved: the whole view has coarse coverage.
+    /// Only plans with a coarse prefix (native camera, mosaic, adaptive native) set it.
+    pub coarse_coverage_ms: Option<f64>,
+    /// The query reported `Done`.
+    pub complete_ms: Option<f64>,
 }
 
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
@@ -209,10 +248,14 @@ enum BlockState {
         decoder: StreamBlockDecoder,
         allocated_bytes: usize,
     },
+    /// Settled: no more bytes will be decoded. `rows < spec.height` for a block stopped at
+    /// its row horizon. Rows at or past `rows` are undefined and never readable, so a later
+    /// query that needs them re-fetches the block (see `admit_units`).
     Complete {
         spec: rg_format::BlockSpec,
         buf: Vec<u8>,
         allocated_bytes: usize,
+        rows: u32,
     },
 }
 
@@ -221,7 +264,17 @@ impl BlockState {
     fn watermark(&self) -> u32 {
         match self {
             Self::Decoding { decoder, .. } => decoder.watermark(),
-            Self::Complete { spec, .. } => spec.height,
+            Self::Complete { rows, .. } => *rows,
+        }
+    }
+
+    /// Whether this block can still provide `rows` rows. A settled block stopped short
+    /// of them, or a decoder that already stopped short, never can.
+    #[inline]
+    fn can_reach(&self, rows: u32) -> bool {
+        match self {
+            Self::Decoding { decoder, .. } => decoder.stop_row() >= rows || !decoder.is_stopped(),
+            Self::Complete { rows: have, .. } => *have >= rows,
         }
     }
 
@@ -243,7 +296,13 @@ impl BlockState {
     fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
         match self {
             Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
-            Self::Complete { spec, buf, .. } => {
+            Self::Complete {
+                spec,
+                buf,
+                rows: have,
+                ..
+            } => {
+                assert!(rows.end <= *have, "read past a settled block's horizon");
                 let stride = buf.len().checked_div(spec.height as usize).unwrap_or(0);
                 &buf[rows.start as usize * stride..rows.end as usize * stride]
             }
@@ -436,6 +495,12 @@ struct ActiveQuery {
     hist_partials: BTreeMap<UnitId, Histogram>,
     stats: QueryStats,
     failed: Option<ExecError>,
+    /// Host clock at submission, when the host supplies one.
+    submitted_ms: Option<f64>,
+    /// Coarse prefix units (`plan.units[..coarse_units]`) not yet executed or cancelled.
+    /// Unlike `underlay_units`, never reset by tail pipelining.
+    coarse_units: usize,
+    coarse_left: usize,
 }
 
 impl ActiveQuery {
@@ -462,6 +527,18 @@ impl ActiveQuery {
         self.frontier
             .as_ref()
             .is_some_and(|f| f.skipped.contains(&index))
+    }
+
+    /// Record `n` coarse prefix units as executed or cancelled. The last one stamps
+    /// coarse coverage on the host clock.
+    fn resolve_coarse(&mut self, n: usize, clock: Option<f64>) {
+        if n == 0 || self.coarse_left == 0 {
+            return;
+        }
+        self.coarse_left = self.coarse_left.saturating_sub(n);
+        if self.coarse_left == 0 {
+            self.stats.timeline.coarse_coverage_ms = Engine::since(clock, self.submitted_ms);
+        }
     }
 }
 
@@ -500,6 +577,11 @@ pub struct Engine {
 
     /// Engine-wide decoded block cache + arena accounting + reusable buffer pools.
     blocks: BTreeMap<BlockKey, CachedBlock>,
+    /// Blocks that reached their row horizon during the current ingest. Their remaining
+    /// bytes are dropped from every range that carries them (see `retire_stopped_blocks`).
+    stopped_blocks: Vec<BlockKey>,
+    /// Host-supplied monotonic clock for `QueryStats::timeline`.
+    clock_ms: Option<f64>,
     arena_used: usize,
     arena_peak: usize,
     unreleased_frags: BTreeMap<FragToken, usize>,
@@ -598,6 +680,8 @@ impl Engine {
             meta_parsers: BTreeMap::new(),
             pending_meta_sources: BTreeSet::new(),
             blocks: BTreeMap::new(),
+            stopped_blocks: Vec::new(),
+            clock_ms: None,
             arena_used: 0,
             arena_peak: 0,
             unreleased_frags: BTreeMap::new(),
@@ -996,10 +1080,13 @@ impl Engine {
                     (!u.histogram_only
                         && u.output_rect.y1 == t.valid_rect.height()
                         && q.completed_units.contains(&u.id)
+                        // A block settled at a row horizon counts only if it holds
+                        // every row this tile reads (all valid rows).
                         && u.deps.iter().all(|d| {
-                            self.blocks
-                                .get(&d.block)
-                                .is_none_or(|b| matches!(b.state, BlockState::Complete { .. }))
+                            self.blocks.get(&d.block).is_none_or(|b| {
+                                matches!(b.state, BlockState::Complete { .. })
+                                    && b.state.watermark() >= d.row_end
+                            })
                         }))
                     .then_some(t.tile_id)
                 })
@@ -1099,6 +1186,9 @@ impl Engine {
             hist_partials: BTreeMap::new(),
             stats,
             failed,
+            submitted_ms: self.clock_ms,
+            coarse_units: 0,
+            coarse_left: 0,
         });
         if self.fetches.values().any(FetchKind::is_background) {
             if self.pending_meta_sources.is_empty()
@@ -1264,6 +1354,9 @@ impl Engine {
                     if !background && let Some(q) = self.query.as_mut() {
                         q.failed = Some(ExecError::FetchFailed(id, err.to_string()));
                     }
+                    // Settle blocks that stopped earlier in this chunk first, so their
+                    // keys never linger to detach a later decoder of the same block.
+                    self.retire_stopped_blocks();
                     self.discard_fetch(id, true);
                     return Err(ExecError::Format(err));
                 }
@@ -1289,6 +1382,7 @@ impl Engine {
             *usage = RangeUse::Detached;
             self.reconcile_ranges();
         }
+        self.retire_stopped_blocks();
         Ok(())
     }
 
@@ -1298,48 +1392,171 @@ impl Engine {
         data: &[u8],
         completes_now: bool,
     ) -> Result<bool, FormatError> {
-        let mut wm_advanced = false;
-        if let Some(cb) = self.blocks.get_mut(&key) {
-            cb.bytes_seen += data.len() as u64;
-            self.tick += 1;
-            cb.last_ingest = self.tick;
-            let prev_wm = cb.state.watermark();
-            if let BlockState::Decoding { decoder, .. } = &mut cb.state {
-                let new_wm = decoder.push_bytes(data).and_then(|wm| {
-                    if completes_now {
-                        decoder.finish()
-                    } else {
-                        Ok(wm)
-                    }
-                })?;
-                if new_wm > prev_wm {
-                    wm_advanced = true;
-                }
+        let Some(cb) = self.blocks.get_mut(&key) else {
+            return Ok(completes_now);
+        };
+        cb.bytes_seen += data.len() as u64;
+        self.tick += 1;
+        cb.last_ingest = self.tick;
+        let BlockState::Decoding { decoder, .. } = &mut cb.state else {
+            return Ok(completes_now);
+        };
+        let prev_wm = decoder.watermark();
+        let new_wm = decoder.push_bytes(data).and_then(|wm| {
+            if completes_now {
+                decoder.finish()
+            } else {
+                Ok(wm)
             }
-            if completes_now && matches!(cb.state, BlockState::Decoding { .. }) {
-                let cur_spec = cb.state.spec();
-                if let BlockState::Decoding {
-                    decoder,
-                    allocated_bytes,
-                } = std::mem::replace(
-                    &mut cb.state,
-                    BlockState::Complete {
-                        spec: cur_spec,
-                        buf: Vec::new(),
-                        allocated_bytes: 0,
-                    },
-                ) {
-                    let spec = decoder.spec();
-                    let buf = decoder.into_buffer();
-                    cb.state = BlockState::Complete {
-                        spec,
-                        buf,
-                        allocated_bytes,
-                    };
+        })?;
+        // A decoder that reached its row horizon will never read another byte. Settle it
+        // now (freeing codec state) and let the ingest drop its remaining bytes.
+        let stopped = decoder.is_stopped();
+        if completes_now || stopped {
+            let placeholder = BlockState::Complete {
+                spec: decoder.spec(),
+                buf: Vec::new(),
+                allocated_bytes: 0,
+                rows: 0,
+            };
+            let BlockState::Decoding {
+                decoder,
+                allocated_bytes,
+            } = std::mem::replace(&mut cb.state, placeholder)
+            else {
+                unreachable!("matched Decoding above");
+            };
+            let spec = decoder.spec();
+            let rows = decoder.watermark();
+            cb.state = BlockState::Complete {
+                spec,
+                buf: decoder.into_buffer(),
+                allocated_bytes,
+                rows,
+            };
+            if stopped {
+                self.stopped_blocks.push(key);
+            }
+            if let Some(q) = self.query.as_mut()
+                && q.plan.as_ref().is_some_and(|p| p.blocks.contains_key(&key))
+            {
+                let es = &mut q.stats.early_stop;
+                es.rows_decoded += u64::from(rows);
+                if rows < spec.height {
+                    es.early_stop_blocks += 1;
+                    es.rows_saved += u64::from(spec.height - rows);
                 }
             }
         }
-        Ok(wm_advanced || completes_now)
+        Ok(new_wm > prev_wm || completes_now)
+    }
+
+    /// Drop the remaining bytes of blocks that reached their row horizon from every range
+    /// carrying them, and cancel each range none of whose blocks still needs a byte. A
+    /// coalesced range with any block still short of its horizon keeps streaming (the
+    /// stopped block's slices are skipped in O(1)).
+    fn retire_stopped_blocks(&mut self) {
+        // `stopped_blocks` is filled and drained within one ingest (or one replacement).
+        if self.stopped_blocks.is_empty() {
+            return;
+        }
+        let stopped = std::mem::take(&mut self.stopped_blocks);
+        // A first-paint split block's buffered suffix is no longer needed.
+        if self.split_block_key().is_some_and(|k| stopped.contains(&k)) {
+            self.clear_split_block();
+        }
+        // An unissued range (e.g. a first-paint suffix) never requests a stopped block.
+        for span in &mut self.planned_ranges {
+            span.blocks.retain(|b| !stopped.contains(&b.key));
+            if let (Some(start), Some(end)) = (
+                span.blocks.iter().map(|b| b.offset).min(),
+                span.blocks.iter().map(|b| b.offset + u64::from(b.len)).max(),
+            ) {
+                span.start = span.start.max(start);
+                span.end = span.end.min(end);
+            }
+        }
+        self.planned_ranges.retain(|s| !s.blocks.is_empty());
+
+        let plan = self.query.as_ref().and_then(|q| q.plan.as_ref());
+        let mut cancel = Vec::new();
+        let mut detached = false;
+        for (&id, fetch) in &mut self.fetches {
+            let FetchKind::CoalescedBlocks {
+                blocks,
+                finished,
+                cursor,
+                expected_end,
+                usage,
+                ..
+            } = fetch
+            else {
+                continue;
+            };
+            let mut touched = false;
+            for (block, done) in blocks.iter().zip(finished.iter_mut()) {
+                if !*done && stopped.contains(&block.key) {
+                    *done = true;
+                    touched = true;
+                }
+            }
+            if !touched || cursor >= expected_end {
+                continue;
+            }
+            if finished.iter().all(|&done| done) {
+                let background = matches!(usage, RangeUse::Detached);
+                cancel.push((id, *expected_end - *cursor, background));
+                continue;
+            }
+            // The rest only serves blocks of an earlier query: stop counting it as this
+            // query's work, and let the drain policy decide whether it may finish.
+            if let Some(plan) = plan
+                && !matches!(usage, RangeUse::Detached)
+            {
+                let live_end = blocks
+                    .iter()
+                    .zip(finished.iter())
+                    .filter(|(b, done)| !**done && plan.blocks.contains_key(&b.key))
+                    .map(|(b, _)| b.offset + u64::from(b.len))
+                    .max();
+                match live_end {
+                    Some(end) if end > *cursor => {
+                        if end < *expected_end {
+                            let shared = match usage {
+                                RangeUse::SharedUntil(old) => end.min(*old),
+                                _ => end,
+                            };
+                            *usage = RangeUse::SharedUntil(shared);
+                        }
+                    }
+                    _ => {
+                        *usage = RangeUse::Detached;
+                        detached = true;
+                    }
+                }
+            }
+        }
+        for (id, tail, background) in cancel {
+            if !background && let Some(q) = self.query.as_mut() {
+                q.stats.early_stop.fetches_cancelled += 1;
+                q.stats.early_stop.bytes_cancelled += tail;
+            }
+            self.discard_fetch(id, true);
+        }
+        if detached {
+            self.limit_detached();
+        }
+    }
+
+    /// Host monotonic clock in milliseconds. Stamps `QueryStats::timeline`; the engine
+    /// itself never reads time, so scheduling stays deterministic.
+    pub fn set_clock_ms(&mut self, now_ms: f64) {
+        self.clock_ms = Some(now_ms);
+    }
+
+    /// Host-clock milliseconds since `start`, when the host supplies a clock.
+    fn since(clock: Option<f64>, start: Option<f64>) -> Option<f64> {
+        Some(clock? - start?)
     }
 
     /// Signal completion (or failure) of an in-flight fetch.
@@ -1909,8 +2126,16 @@ impl Engine {
             }
             if let Some(cb) = self.blocks.get_mut(key) {
                 cb.remaining_uses = pb.total_uses;
+                // An in-flight block adopted from an earlier query keeps decoding up to
+                // max(existing, new) rows. One that already stopped short is re-fetched
+                // at admission.
+                if let BlockState::Decoding { decoder, .. } = &mut cb.state {
+                    decoder.extend_stop_row(self.cfg.early_stop.then_some(pb.needed_rows));
+                }
             }
         }
+        q.coarse_units = q.underlay_units;
+        q.coarse_left = q.underlay_units;
         if !self.blocks.is_empty() {
             q.resident_candidates.extend(
                 plan.units
@@ -2176,6 +2401,7 @@ impl Engine {
             }
             self.reset_block_uses();
             q.stats.native = self.native_stats;
+            q.stats.timeline.complete_ms = Self::since(self.clock_ms, q.submitted_ms);
             return Action::Done {
                 query: q.id,
                 stats: q.stats,
@@ -2274,7 +2500,16 @@ impl Engine {
                 }
                 let all_deps = unit.block_keys();
                 let mut missing = Vec::new();
-                for key in all_deps.iter().filter(|key| !self.blocks.contains_key(key)) {
+                // A cached block settled short of this plan's horizon (an early stop by an
+                // earlier, shallower query) can never serve the deeper rows: decode it
+                // again from its first byte. Its partial rows are never read here. A
+                // pinned block was admitted by this query at this plan's horizon.
+                let usable = |key: &BlockKey| {
+                    self.blocks.get(key).is_some_and(|cb| {
+                        cb.pins > 0 || cb.state.can_reach(plan.blocks[key].needed_rows)
+                    })
+                };
+                for key in all_deps.iter().filter(|key| !usable(key)) {
                     if block_count >= max_blocks_this_wave {
                         break 'admit;
                     }
@@ -2294,6 +2529,7 @@ impl Engine {
                             .filter(|&&i| !q.completed_units.contains(&plan.units[i].id))
                             .count()
                     } as u32;
+                    let stop_row = self.cfg.early_stop.then_some(pb.needed_rows);
                     missing.push((
                         CoalescedBlock {
                             key: *key,
@@ -2302,6 +2538,7 @@ impl Engine {
                         },
                         pb.spec,
                         uses,
+                        stop_row,
                     ));
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
@@ -2318,7 +2555,12 @@ impl Engine {
                 )
             };
 
-            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _)| {
+            for (block, ..) in &missing {
+                if self.blocks.contains_key(&block.key) {
+                    self.drop_partial_block(block.key);
+                }
+            }
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, ..)| {
                 sum.checked_add(spec.total_decoded_bytes()?)
                     .ok_or(FormatError::BlockTooLarge)
             })?;
@@ -2331,7 +2573,7 @@ impl Engine {
                 }
             }
 
-            for (block, pb_spec, remaining_from_here) in missing {
+            for (block, pb_spec, remaining_from_here, stop_row) in missing {
                 let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
                 let jpeg_tables = self
@@ -2340,7 +2582,8 @@ impl Engine {
                     .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
                 let decoder =
-                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?;
+                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?
+                        .with_stop_row(stop_row);
                 self.tick += 1;
                 self.blocks.insert(
                     block.key,
@@ -2683,11 +2926,13 @@ impl Engine {
             return;
         };
         let mut dead = BTreeSet::new();
+        let mut coarse = 0;
         for pos in ranges.into_iter().flatten() {
             let unit = &plan.units[pos];
             debug_assert!(!f.ready.contains(&pos) && !q.admitted_units.contains(&unit.id));
             q.resident_candidates.remove(&pos);
             f.skipped.insert(pos);
+            coarse += usize::from(pos < q.coarse_units);
             for key in unit.block_keys() {
                 let entry = f.uses.get_mut(&key).unwrap();
                 *entry = entry.saturating_sub(1);
@@ -2700,6 +2945,7 @@ impl Engine {
                 }
             }
         }
+        q.resolve_coarse(coarse, self.clock_ms);
         self.release_dead_blocks(&dead);
     }
 
@@ -2808,6 +3054,36 @@ impl Engine {
                 Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
             }
         }
+    }
+
+    /// Replace a cached block settled short of the active plan's row horizon. No unit of
+    /// the active query holds it (it was never admitted at this horizon). Every range that
+    /// still carries the key is detached from it first, so stale bytes can never feed the
+    /// fresh decoder, which starts again from the block's first byte.
+    fn drop_partial_block(&mut self, key: BlockKey) {
+        self.stopped_blocks.push(key);
+        self.retire_stopped_blocks();
+        let Some(cb) = self.blocks.remove(&key) else {
+            return;
+        };
+        debug_assert_eq!(cb.pins, 0, "a pinned block always reaches its horizon");
+        Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+        if let BlockState::Complete { mut buf, .. } = cb.state {
+            let cap = buf.capacity();
+            if cap > 0
+                && self.block_buf_pool.len() < 4
+                && cap <= self.cfg.arena_bytes.saturating_sub(self.arena_used)
+            {
+                buf.clear();
+                self.pool_bytes += cap;
+                self.arena_used += cap;
+                self.block_buf_pool.push(buf);
+            }
+        }
+        if let Some(q) = self.query.as_mut() {
+            q.stats.early_stop.partial_refetches += 1;
+        }
+        self.assert_arena_accounting();
     }
 
     fn evict_for(
@@ -3308,6 +3584,7 @@ impl Engine {
                 q.largest_admitted_output = 0;
             }
             q.completed_units.insert(unit_id);
+            q.resolve_coarse(usize::from((unit_id.0 as usize) < q.coarse_units), self.clock_ms);
             q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let (Some(native), Some(t), Some(sketch)) = (&mut q.native_hist, tile, unit_sketch) {
@@ -3325,6 +3602,7 @@ impl Engine {
             }
             if !histogram_only && q.stats.first_emit_at_block_bytes.is_none() {
                 q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
+                q.stats.timeline.first_emit_ms = Self::since(self.clock_ms, q.submitted_ms);
             }
         }
 

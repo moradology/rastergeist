@@ -101,7 +101,8 @@ impl ZstdDecoder {
 
     pub(super) fn push_bytes(&mut self, mut input: &[u8]) -> Result<u32, FormatError> {
         let mut pending = std::mem::take(&mut self.pending);
-        while !input.is_empty() {
+        // A short horizon ends decoding at the first block boundary past it.
+        while !input.is_empty() && !self.output.past_horizon() {
             if let Phase::Skip(remaining) = self.phase {
                 let skip = remaining.min(input.len());
                 input = &input[skip..];
@@ -238,22 +239,31 @@ impl ZstdDecoder {
             return Err(FormatError::Zstd("oversized block"));
         }
         let limit = self.output_limit();
-        let dst = self.output.buf[self.output.written..limit]
-            .get_mut(..new_len)
-            .ok_or(FormatError::Zstd("decoded data exceeds output limit"))?;
+        let written = self.output.written;
+        if self.output.buf[written..limit].len() < new_len {
+            return Err(FormatError::Zstd("decoded data exceeds output limit"));
+        }
+        // Copy only up to the row horizon. Bytes past it are never stored or un-predicted.
+        let keep = new_len.min(self.output.limit.saturating_sub(written));
+        let dst = &mut self.output.buf[written..written + keep];
         // The retained history may end in either half of the ring.
         let right = &right[retained.saturating_sub(left.len())..];
         let left = &left[retained.min(left.len())..];
-        dst[..left.len()].copy_from_slice(left);
-        dst[left.len()..].copy_from_slice(right);
+        let (head, tail) = dst.split_at_mut(left.len().min(keep));
+        head.copy_from_slice(&left[..head.len()]);
+        tail.copy_from_slice(&right[..tail.len()]);
         if let Some(checksum) = &mut self.checksum {
             checksum.write(dst);
         }
-        self.output.written += new_len;
+        self.output.written += keep;
         self.output.advance_watermark()?;
         self.frame
             .collect_to_writer(std::io::sink())
             .map_err(|_| FormatError::Zstd("failed to discard published output"))?;
+        // Stopped at the horizon: the frame trailer and checksum are never read.
+        if self.output.past_horizon() {
+            return Ok(());
+        }
         if last {
             if self.frame_end.is_some_and(|end| self.output.written != end) {
                 return Err(FormatError::Zstd("frame content size mismatch"));

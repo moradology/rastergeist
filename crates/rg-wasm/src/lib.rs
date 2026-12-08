@@ -1629,6 +1629,30 @@ pub extern "C" fn rg_last_stats(handle: *const EngineHandle, out_u64_8: *mut u64
     1
 }
 
+/// Read the last completed query's early-stop counters into `out_u64_6`:
+/// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled, partial_refetches]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_early_stop(handle: *const EngineHandle, out_u64_6: *mut u64) -> u32 {
+    if handle.is_null() || out_u64_6.is_null() {
+        return 0;
+    }
+    let Some(s) = unsafe { &*handle }.last_stats.as_ref().map(|s| s.early_stop) else {
+        return 0;
+    };
+    let values = [
+        u64::from(s.early_stop_blocks),
+        s.rows_saved,
+        s.rows_decoded,
+        u64::from(s.fetches_cancelled),
+        s.bytes_cancelled,
+        u64::from(s.partial_refetches),
+    ];
+    unsafe {
+        out_u64_6.cast::<[u64; 6]>().write_unaligned(values);
+    }
+    1
+}
+
 /// Copy final histogram bin counts (`u32`) into `out_bins` (up to `max_bins`). Returns number of bins written.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_last_histogram(
