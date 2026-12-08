@@ -8,7 +8,7 @@ import {
   RastergeistClient, compileFormula, ExprBuilder, ExprRef,
   ORIGIN_SHIFT, WORLD_SPAN, RAMP, RESAMPLE, isDiscreteRamp, normalizeRamp, normalizeResample,
   lonLatTo3857, mercator3857ToLonLat, zoomToResolution, resolutionToZoom, viewportBounds,
-  panCamera, zoomCameraAt, parseHashState, formatHashState,
+  panCamera, zoomCameraAt, parseHashState, formatHashState, splitChannelFormulas,
 } from "../rastergeist.js";
 
 class MockWorker {
@@ -374,6 +374,108 @@ describe("style", () => {
     const { client } = await readyClient();
     assert.throws(() => client.setStyle({ ramp: "rainbow" }), RangeError);
     assert.throws(() => client.setStyle({ resample: "cubic" }), RangeError);
+  });
+});
+
+describe("RGB true color", () => {
+  const ENV = { r: { idx: 0, addOffset: -1000 }, g: { idx: 1, addOffset: -1000 }, b: { idx: 2, addOffset: -1000 } };
+  const RGB = {
+    sources: ["https://example.com/B04.tif", "https://example.com/B03.tif", "https://example.com/B02.tif"],
+    rgb: "r, g, b",
+    env: ENV,
+    bounds: [0, 0, 100, 100],
+    width: 10,
+    height: 10,
+    ramp: "grayscale",
+    vmin: 0,
+    vmax: 3000,
+    gamma: 2,
+    resample: "bilinear",
+  };
+
+  test("splitChannelFormulas splits top-level commas only", () => {
+    assert.deepEqual(splitChannelFormulas(" r , clamp(g, 0, 1), b "), ["r", "clamp(g, 0, 1)", "b"]);
+    assert.throws(() => splitChannelFormulas("r, g"), SyntaxError);
+    assert.throws(() => splitChannelFormulas("r, , b"), SyntaxError);
+    assert.throws(() => splitChannelFormulas("r, g, b, a"), SyntaxError);
+  });
+
+  test("render compiles 3 channels and posts rgbIrBytes + gamma", async () => {
+    const { client, worker } = await readyClient();
+    assert.equal(client.render(RGB), true);
+    const m = worker.last("nativeTiles3857");
+    assert.equal(m.irBytes, null);
+    assert.deepEqual(m.rgbIrBytes, ["r", "g", "b"].map((c) => compileFormula(c, ENV)));
+    assert.equal(m.gamma, 2);
+    assert.equal(m.discrete, false);
+    assert.equal(m.resample, 1);
+    assert.deepEqual([m.vmin, m.vmax], [0, 3000]);
+    assert.equal(client.rgb, true);
+
+    // Array form, `rgb: true` + formula, and precompiled IR are equivalent; patches mode works too.
+    client.render({ ...RGB, rgb: ["r", "g", "b"], mode: "patches" });
+    assert.deepEqual(worker.last("viewport3857").rgbIrBytes, m.rgbIrBytes);
+    client.render({ ...RGB, rgb: true, formula: "r,g,b", mode: "native" });
+    assert.equal(worker.count("nativeTiles3857"), 2);
+    assert.deepEqual(worker.last("nativeTiles3857").rgbIrBytes, m.rgbIrBytes);
+    const { rgb: _rgb, ...noRgb } = RGB;
+    client.render({ ...noRgb, rgbIrBytes: m.rgbIrBytes });
+    assert.equal(worker.count("nativeTiles3857"), 3);
+    assert.deepEqual(worker.last("nativeTiles3857").rgbIrBytes, m.rgbIrBytes);
+
+    // A scalar render afterwards carries no RGB fields.
+    client.render(BASE);
+    assert.equal(worker.count("nativeTiles3857"), 4);
+    const s = worker.last("nativeTiles3857");
+    assert.equal("rgbIrBytes" in s, false);
+    assert.equal("gamma" in s, false);
+    assert.equal(client.rgb, false);
+  });
+
+  test("RGB ignores discrete ramps for resampling", async () => {
+    const { client, worker } = await readyClient();
+    client.render({ ...RGB, ramp: "nlcd" });
+    const m = worker.last("nativeTiles3857");
+    assert.equal(m.discrete, false);
+    assert.equal(m.resample, 1);
+  });
+
+  test("RGB option errors throw synchronously without posting", async () => {
+    const { client, worker } = await readyClient();
+    assert.throws(() => client.render({ ...RGB, rgb: "r, g" }), SyntaxError);
+    assert.throws(() => client.render({ ...RGB, rgb: "r, g, nope" }));
+    assert.throws(() => client.render({ ...RGB, gamma: 0 }), RangeError);
+    assert.throws(() => client.render({ ...RGB, type: "xyzTile" }), RangeError);
+    assert.throws(() => client.render({ ...RGB, rgb: undefined, rgbIrBytes: [new Uint8Array(1)] }), TypeError);
+    assert.equal(worker.count("nativeTiles3857"), 0);
+  });
+
+  test("setStyle: resample is a GPU update, stretch changes re-render", async () => {
+    const { client, worker } = await readyClient();
+    client.render(RGB);
+    client.setStyle({ resample: "nearest" });
+    assert.equal(worker.count("nativeTiles3857"), 1);
+    const st = worker.last("nativeStyle").style;
+    assert.equal(st.resample, 0);
+    assert.equal(st.discrete, false);
+
+    client.setStyle({ vmin: 0, vmax: 3000 }); // unchanged stretch: no re-render
+    assert.equal(worker.count("nativeTiles3857"), 1);
+    assert.equal(worker.count("nativeStyle"), 2);
+
+    client.setStyle({ vmax: 2500 });
+    assert.equal(worker.count("nativeTiles3857"), 2);
+    assert.equal(worker.count("nativeStyle"), 2);
+    let m = worker.last("nativeTiles3857");
+    assert.deepEqual([m.vmax, m.gamma, m.resample], [2500, 2, 0]);
+    assert.deepEqual(m.rgbIrBytes, ["r", "g", "b"].map((c) => compileFormula(c, ENV)));
+
+    client.setStyle({ gamma: 1.5 });
+    assert.equal(worker.count("nativeTiles3857"), 3);
+    m = worker.last("nativeTiles3857");
+    assert.equal(m.gamma, 1.5);
+    assert.equal(client.lastRenderOpts.gamma, 1.5);
+    assert.throws(() => client.setStyle({ gamma: -1 }), RangeError);
   });
 });
 

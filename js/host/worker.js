@@ -428,9 +428,14 @@ function abortActive() {
   }
 }
 
-function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null }) {
+function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   let ptr = 0;
   try {
+    if (rgbIrBytes) {
+      native.style(vmin, vmax, resample === 1, null, false);
+      requestDraw();
+      return;
+    }
     if (paletteBytes !== null && paletteBytes !== undefined) {
       if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
         throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
@@ -643,6 +648,8 @@ function runQuery(msg) {
     type,
     sources = msg.inputs?.map(i=>i.url),
     irBytes,
+    rgbIrBytes = null,
+    gamma = 1.0,
     ifd = 0,
     x0 = 0,
     y0 = 0,
@@ -666,6 +673,7 @@ function runQuery(msg) {
     throw Error(`Too many sources (${sources.length} > ${MAX_INPUTS})`);
   }
 
+  const isRgb = Array.isArray(rgbIrBytes) && rgbIrBytes.length === 3;
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
   nativeMode = type === "nativeTiles3857";
@@ -688,7 +696,10 @@ function runQuery(msg) {
     meshOverlay = msg.mesh ?? true;
     resize(width, height);
     curBounds = bounds;
-    native.layer(bindings.join(","), replay + "/" + irBytes.join(","));
+    const exprKey = isRgb
+      ? `${replay}/rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
+      : `${replay}/${irBytes.join(",")}`;
+    native.layer(bindings.join(","), exprKey, isRgb);
     if (cold || shouldReplay) requestDraw();
     updateStyle({
       vmin,
@@ -697,6 +708,7 @@ function runQuery(msg) {
       resample,
       paletteBytes: msg.paletteBytes ?? null,
       discrete: msg.discrete ?? null,
+      rgbIrBytes,
     });
     native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
     wasm.rg_set_native_gpu_budget(handle, native.byteCap);
@@ -720,104 +732,175 @@ function runQuery(msg) {
 
   const t0 = performance.now();
   wasmCpuMs = 0;
-  const irPtr = wasm.rg_alloc(irBytes.byteLength);
-  if (!irPtr) {
-    throw Error("WASM IR allocation failed");
-  }
-  new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
-
-  let effectiveRampKind = rampKind;
-  if (!nativeMode && msg.paletteBytes !== null && msg.paletteBytes !== undefined) {
-    if (!(msg.paletteBytes instanceof Uint8Array) || msg.paletteBytes.byteLength !== 1024) {
-      throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
-    }
-    const pPtr = wasm.rg_alloc(1024);
-    try {
-      new Uint8Array(memory.buffer, pPtr, 1024).set(msg.paletteBytes);
-      if (wasm.rg_set_custom_palette(handle, pPtr, 1024) !== 1024) {
-        throw Error("Failed to upload custom palette");
-      }
-    } finally {
-      wasm.rg_free(pPtr, 1024);
-    }
-    effectiveRampKind = 6;
-  }
-  const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
-    ? 0 : resample;
 
   let qid = 0;
-  try {
-    if (nativeMode) {
-      new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
-      const have = native.have();
-      const size = have.length * 4;
-      const ptr = wasm.rg_alloc(size);
-      try {
-        if (size && !ptr) throw Error("Failed to allocate native resident list");
-        if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
-        wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
-        qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
-          irPtr, irBytes.byteLength, ptr, have.length / 3);
-      } finally {
-        wasm.rg_free(ptr, size);
+  if (isRgb) {
+    const irPtrs = [0, 0, 0];
+    try {
+      for (let c = 0; c < 3; c++) {
+        irPtrs[c] = wasm.rg_alloc(rgbIrBytes[c].byteLength);
+        if (!irPtrs[c]) {
+          throw Error("WASM RGB IR allocation failed");
+        }
+        new Uint8Array(memory.buffer, irPtrs[c], rgbIrBytes[c].byteLength).set(rgbIrBytes[c]);
       }
-    } else if (isMap) {
-      const bandsPtr = msg.inputs ? srcIdsPtr + 4 * srcIds.length : 0;
-      if (bandsPtr) new Uint32Array(memory.buffer, bandsPtr, srcIds.length).set(msg.inputs.map(i => i.band ?? 0));
-      qid = wasm.rg_submit_viewport_3857_with_bands(
-        handle,
-        srcIdsPtr,
-        srcIds.length,
-        bounds[0],
-        bounds[1],
-        bounds[2],
-        bounds[3],
-        width,
-        height,
-        effectiveResample,
-        vmin,
-        vmax,
-        effectiveRampKind,
-        irPtr,
-        irBytes.byteLength,
-        bandsPtr,
-      );
-    } else if (type === "xyzTile") {
-      qid = wasm.rg_submit_xyz_tile(
-        handle,
-        srcIdsPtr,
-        srcIds.length,
-        z,
-        tx,
-        ty,
-        tmsFlip,
-        width,
-        effectiveResample,
-        vmin,
-        vmax,
-        effectiveRampKind,
-        irPtr,
-        irBytes.byteLength,
-      );
-    } else {
-      qid = wasm.rg_submit_ir(
-        handle,
-        srcIdsPtr,
-        srcIds.length,
-        ifd,
-        x0,
-        y0,
-        x0 + width,
-        y0 + height,
-        vmin,
-        vmax,
-        rampKind,
-        irPtr,
-        irBytes.byteLength,
-      );
+      new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+      if (nativeMode) {
+        const have = native.have();
+        const size = have.length * 4;
+        const ptr = wasm.rg_alloc(size);
+        try {
+          if (size && !ptr) throw Error("Failed to allocate native resident list");
+          if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+          qid = wasm.rg_submit_native_3857_rgb(
+            handle,
+            srcIdsPtr,
+            srcIds.length,
+            ...bounds,
+            width,
+            height,
+            irPtrs[0],
+            rgbIrBytes[0].byteLength,
+            irPtrs[1],
+            rgbIrBytes[1].byteLength,
+            irPtrs[2],
+            rgbIrBytes[2].byteLength,
+            vmin,
+            vmax,
+            gamma,
+            ptr,
+            have.length / 3,
+          );
+        } finally {
+          wasm.rg_free(ptr, size);
+        }
+      } else {
+        qid = wasm.rg_submit_viewport_3857_rgb(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          bounds[0],
+          bounds[1],
+          bounds[2],
+          bounds[3],
+          width,
+          height,
+          resample,
+          irPtrs[0],
+          rgbIrBytes[0].byteLength,
+          irPtrs[1],
+          rgbIrBytes[1].byteLength,
+          irPtrs[2],
+          rgbIrBytes[2].byteLength,
+          vmin,
+          vmax,
+          gamma,
+        );
+      }
+    } finally {
+      for (let c = 0; c < 3; c++) {
+        if (irPtrs[c]) wasm.rg_free(irPtrs[c], rgbIrBytes[c].byteLength);
+      }
     }
-  } finally {
-    wasm.rg_free(irPtr, irBytes.byteLength);
+  } else {
+    const irPtr = wasm.rg_alloc(irBytes.byteLength);
+    if (!irPtr) {
+      throw Error("WASM IR allocation failed");
+    }
+    new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
+
+    let effectiveRampKind = rampKind;
+    if (!nativeMode && msg.paletteBytes !== null && msg.paletteBytes !== undefined) {
+      if (!(msg.paletteBytes instanceof Uint8Array) || msg.paletteBytes.byteLength !== 1024) {
+        throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
+      }
+      const pPtr = wasm.rg_alloc(1024);
+      try {
+        new Uint8Array(memory.buffer, pPtr, 1024).set(msg.paletteBytes);
+        if (wasm.rg_set_custom_palette(handle, pPtr, 1024) !== 1024) {
+          throw Error("Failed to upload custom palette");
+        }
+      } finally {
+        wasm.rg_free(pPtr, 1024);
+      }
+      effectiveRampKind = 6;
+    }
+    const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
+      ? 0 : resample;
+
+    try {
+      if (nativeMode) {
+        new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+        const have = native.have();
+        const size = have.length * 4;
+        const ptr = wasm.rg_alloc(size);
+        try {
+          if (size && !ptr) throw Error("Failed to allocate native resident list");
+          if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+          wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
+          qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
+            irPtr, irBytes.byteLength, ptr, have.length / 3);
+        } finally {
+          wasm.rg_free(ptr, size);
+        }
+      } else if (isMap) {
+        const bandsPtr = msg.inputs ? srcIdsPtr + 4 * srcIds.length : 0;
+        if (bandsPtr) new Uint32Array(memory.buffer, bandsPtr, srcIds.length).set(msg.inputs.map(i => i.band ?? 0));
+        qid = wasm.rg_submit_viewport_3857_with_bands(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          bounds[0],
+          bounds[1],
+          bounds[2],
+          bounds[3],
+          width,
+          height,
+          effectiveResample,
+          vmin,
+          vmax,
+          effectiveRampKind,
+          irPtr,
+          irBytes.byteLength,
+          bandsPtr,
+        );
+      } else if (type === "xyzTile") {
+        qid = wasm.rg_submit_xyz_tile(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          z,
+          tx,
+          ty,
+          tmsFlip,
+          width,
+          effectiveResample,
+          vmin,
+          vmax,
+          effectiveRampKind,
+          irPtr,
+          irBytes.byteLength,
+        );
+      } else {
+        qid = wasm.rg_submit_ir(
+          handle,
+          srcIdsPtr,
+          srcIds.length,
+          ifd,
+          x0,
+          y0,
+          x0 + width,
+          y0 + height,
+          vmin,
+          vmax,
+          rampKind,
+          irPtr,
+          irBytes.byteLength,
+        );
+      }
+    } finally {
+      wasm.rg_free(irPtr, irBytes.byteLength);
+    }
   }
 
   if (qid === 0) {
@@ -907,7 +990,12 @@ function runQuery(msg) {
           const desc = new Uint32Array(memory.buffer, rectPtr, 10);
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = wasm.rg_last_emit_len(handle);
-          native.upload(desc, new Uint32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          const format = desc[9];
+          const ptr = wasm.rg_last_emit_ptr(handle);
+          const pixels = format === 0
+            ? new Uint8Array(memory.buffer, ptr, len)
+            : new Uint32Array(memory.buffer, ptr, len / 4);
+          native.upload(desc, pixels);
           if (testHooks) {
             const error = gl.getError();
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);

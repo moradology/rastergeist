@@ -362,6 +362,25 @@ pub enum RowView<'a> {
     },
 }
 
+/// Linear + optional gamma stretch for 3-band True-Color RGB (`Rgba8` output).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RgbStretch {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// Display gamma (> 0.0). `1.0` is linear; e.g. `2.0` applies `t^(1/2.0)` to brighten midtones.
+    pub gamma: f32,
+}
+
+impl RgbStretch {
+    pub const fn uniform(min: f32, max: f32, gamma: f32) -> Self {
+        Self {
+            min: [min; 3],
+            max: [max; 3],
+            gamma,
+        }
+    }
+}
+
 /// 256-entry RGBA8 color ramp / discrete palette LUT (1 KiB — stays hot in L1d).
 #[derive(Debug, Clone, Copy)]
 pub struct ColorRamp {
@@ -925,6 +944,82 @@ impl Frame {
             };
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
+    }
+}
+
+/// Pack 3 evaluated channels (`R, G, B`) into `len` RGBA8 pixels using `stretch`.
+/// Any pixel where any channel is invalid or non-finite emits `[0, 0, 0, 0]`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_rgb_rgba8(
+    r_f: &F32Reg,
+    r_m: &Mask,
+    r_s: Summary,
+    g_f: &F32Reg,
+    g_m: &Mask,
+    g_s: Summary,
+    b_f: &F32Reg,
+    b_m: &Mask,
+    b_s: Summary,
+    len: usize,
+    stretch: &RgbStretch,
+    out: &mut [u8],
+) {
+    debug_assert!(out.len() >= len * 4);
+    let combined = r_s.and(g_s).and(b_s);
+    if combined == Summary::NoneValid {
+        out[..len * 4].fill(0);
+        return;
+    }
+    let inv_span = [
+        if stretch.max[0] > stretch.min[0] {
+            1.0 / (stretch.max[0] - stretch.min[0])
+        } else {
+            0.0
+        },
+        if stretch.max[1] > stretch.min[1] {
+            1.0 / (stretch.max[1] - stretch.min[1])
+        } else {
+            0.0
+        },
+        if stretch.max[2] > stretch.min[2] {
+            1.0 / (stretch.max[2] - stretch.min[2])
+        } else {
+            0.0
+        },
+    ];
+    let use_gamma =
+        stretch.gamma.is_finite() && stretch.gamma > 0.0 && (stretch.gamma - 1.0).abs() > 1e-6;
+    let inv_gamma = if use_gamma { 1.0 / stretch.gamma } else { 1.0 };
+
+    for i in 0..len {
+        let off = i * 4;
+        if combined == Summary::Mixed
+            && ((r_s == Summary::Mixed && r_m.0[i] == 0)
+                || (g_s == Summary::Mixed && g_m.0[i] == 0)
+                || (b_s == Summary::Mixed && b_m.0[i] == 0))
+        {
+            out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let rv = r_f.0[i];
+        let gv = g_f.0[i];
+        let bv = b_f.0[i];
+        if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
+            out[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let mut tr = ((rv - stretch.min[0]) * inv_span[0]).clamp(0.0, 1.0);
+        let mut tg = ((gv - stretch.min[1]) * inv_span[1]).clamp(0.0, 1.0);
+        let mut tb = ((bv - stretch.min[2]) * inv_span[2]).clamp(0.0, 1.0);
+        if use_gamma {
+            tr = tr.powf(inv_gamma);
+            tg = tg.powf(inv_gamma);
+            tb = tb.powf(inv_gamma);
+        }
+        out[off] = (tr * 255.0 + 0.5) as u8;
+        out[off + 1] = (tg * 255.0 + 0.5) as u8;
+        out[off + 2] = (tb * 255.0 + 0.5) as u8;
+        out[off + 3] = 255;
     }
 }
 

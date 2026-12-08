@@ -87,6 +87,7 @@
         <select id="scene">
           <option value="tilted" selected>Svalbard Tilted Deflate (EPSG:3413, row-streaming)</option>
           <option value="nlcd-5070">CONUS Albers Land Cover (EPSG:5070, Discrete NLCD)</option>
+          <option value="s2-sf-rgb">SF Bay — Sentinel-2 True Color (B04+B03+B02, EPSG:32610)</option>
           <option value="s2-sf">SF Bay — Sentinel-2 NDVI (EPSG:32610 UTM 10N)</option>
           <option value="arctic-svalbard">Svalbard — ArcticDEM 10m (EPSG:3413 Polar N, ~58° rot)</option>
           <option value="rema-peninsula">Antarctic Peninsula — REMA 10m (EPSG:3031 Polar S, ~63° rot)</option>
@@ -196,6 +197,24 @@
         env: {cls:0,b0:0}, expr:"cls", lon:-121.812221,lat:45.639507,res:180,
         vmin:0,vmax:255,rampKind:4,
       },
+      "s2-sf-rgb": {
+        label: "Live 3-Band RGB (S3 SF Bay B04+B03+B02)",
+        rgb: true,
+        gamma: 2.0,
+        sources: [`${S2_BASE}/B04.tif`, `${S2_BASE}/B03.tif`, `${S2_BASE}/B02.tif`],
+        env: {
+          r: { idx: 0, addOffset: -1000 },
+          g: { idx: 1, addOffset: -1000 },
+          b: { idx: 2, addOffset: -1000 },
+          red: { idx: 0, addOffset: -1000 },
+          green: { idx: 1, addOffset: -1000 },
+          blue: { idx: 2, addOffset: -1000 },
+          b0: 0, b1: 1, b2: 2,
+        },
+        expr: "r, g, b",
+        lon: -122.38, lat: 37.76, res: 120.0,
+        vmin: 0, vmax: 3000, rampKind: 0,
+      },
       "s2-sf": {
         label: "Live Primitive Expression (S3 SF Bay B04+B08)",
         sources: [`${S2_BASE}/B04.tif`, `${S2_BASE}/B08.tif`],
@@ -265,7 +284,9 @@
     let continuousResample = $("resample").value;
     const discreteUi = () => isDiscreteRamp(Number($("ramp").value));
     function syncDiscreteUi() {
-      const disc = discreteUi();
+      const rgb = Boolean(activeScene.rgb);
+      const disc = !rgb && discreteUi();
+      $("ramp").disabled = rgb;
       $("vmin").disabled = disc;
       $("vmax").disabled = disc;
       if (disc) {
@@ -286,7 +307,7 @@
 
     function currentStyle() {
       const rampKind = Number($("ramp").value);
-      const discrete = isDiscreteRamp(rampKind);
+      const discrete = !activeScene.rgb && isDiscreteRamp(rampKind);
       return { rampKind, discrete, vmin: $("vmin").valueAsNumber,
         vmax: $("vmax").valueAsNumber, resample: discrete ? 0 : Number($("resample").value) };
     }
@@ -437,13 +458,18 @@
       const formula = $("exprInput").value.trim() || activeScene.expr;
       const [w, h] = getViewSize();
       try {
+        // RGB scenes take three comma-separated channel formulas (e.g. "r, g, b"); the client
+        // splits and compiles them and streams a 3-band True-Color RGBA8 layer.
+        const expr = activeScene.rgb
+          ? { rgb: formula, gamma: activeScene.gamma ?? 1.0 }
+          : { formula };
         client.render({
           mode,
           mesh: $("mesh").checked, slowMo: mode === "native" ? $("slow").value : "off",
           forceReplay: Boolean(forceReplay),
           coldReload: Boolean(coldReload),
           sources: activeScene.sources,
-          formula,
+          ...expr,
           env: activeScene.env,
           bounds: getBounds(),
           width: w,
@@ -536,18 +562,21 @@
     $("clearCacheBtn").onclick = () => submitViewport(true, true);
     $("replayBtn").onclick = () => submitViewport(true);
     $("stepBtn").onclick = () => client.step();
-    function styleChanged() {
+    function styleChanged(recomputeRgb = false) {
       if (!discreteUi()) continuousResample = $("resample").value;
       syncDiscreteUi();
       if (!validStyle()) return;
       saveHash();
-      if (mode === "native") client.setStyle(currentStyle());
+      // RGB stretch (vmin/vmax) is baked into the RGBA8 strips, so it re-submits with the
+      // current camera instead of a zero-GET GPU restyle.
+      if (mode === "native" && !(activeScene.rgb && recomputeRgb)) client.setStyle(currentStyle());
       else submitViewport();
     }
-    $("ramp").onchange = $("resample").onchange = styleChanged;
+    $("ramp").onchange = () => styleChanged(false);
+    $("resample").onchange = () => styleChanged(false);
     for (const id of ["vmin", "vmax"]) {
-      $(id).oninput = () => { if (mode === "native") styleChanged(); };
-      $(id).onchange = () => { if (mode === "patches") styleChanged(); };
+      $(id).oninput = () => { if (mode === "native" && !activeScene.rgb) styleChanged(false); };
+      $(id).onchange = () => { if (mode === "patches" || activeScene.rgb) styleChanged(true); };
     }
     function switchMode(next) {
       if (mode === next) return;
@@ -621,8 +650,9 @@
     });
     client.on("view", (m) => {
       showProof(m);
-      const deflate = ["tilted", "s2-sf", "nlcd-5070"].includes($("scene").value);
-      $("codec").textContent = (deflate ? "Deflate" : "LZW") + " · " +
+      const deflate = ["tilted", "s2-sf", "s2-sf-rgb", "nlcd-5070"].includes($("scene").value);
+      $("codec").textContent = (deflate ? "Deflate" : "LZW") +
+        (activeScene.rgb ? " · RGB" : "") + " · " +
         (m.rowStreaming ? "row-streaming" : "block-at-once");
     });
     client.on("ready", () => submitViewport($("slow").value !== "off"));

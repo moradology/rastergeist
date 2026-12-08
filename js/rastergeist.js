@@ -54,6 +54,40 @@ export function isDiscreteRamp(ramp) {
   }
 }
 
+/**
+ * Split a True-Color channel list such as `"r, g, b"` or `"clamp(r, 0, 3000), g, b"` at its
+ * top-level commas (commas inside parentheses belong to function calls). Exactly three
+ * non-empty channel formulas are required; throws `SyntaxError` otherwise.
+ */
+export function splitChannelFormulas(expr) {
+  const src = String(expr ?? "");
+  const parts = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(src.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(src.slice(start).trim());
+  if (parts.length !== 3 || parts.some((p) => !p)) {
+    throw new SyntaxError("RGB expects 3 comma-separated channel expressions (e.g. r, g, b)");
+  }
+  return parts;
+}
+
+/** Validate an RGB display gamma (finite, > 0; 1 = linear). */
+function normalizeGamma(gamma) {
+  const g = Number(gamma);
+  if (typeof gamma === "boolean" || !Number.isFinite(g) || g <= 0) {
+    throw new RangeError(`Invalid gamma ${JSON.stringify(gamma)} (expected a finite number > 0)`);
+  }
+  return g;
+}
+
 export function lonLatTo3857(lon, lat) {
   const x = (lon * ORIGIN_SHIFT) / 180.0;
   const y = (Math.log(Math.tan(((90.0 + lat) * Math.PI) / 360.0)) / (Math.PI / 180.0)) * (ORIGIN_SHIFT / 180.0);
@@ -187,7 +221,33 @@ const WORKER_EVENT = {
 const RENDER_TYPES = ["nativeTiles3857", "viewport3857", "xyzTile", "run"];
 const PASSTHROUGH = ["inputs", "paletteBytes", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
   "tmsFlip", "throttleMbps"];
-const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete"];
+const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
+// RGB stretch parameters are baked into the RGBA8 strips on the CPU, so changing them re-renders.
+const RGB_STRETCH_KEYS = ["vmin", "vmax", "gamma"];
+
+/** True when render options select the 3-band True-Color path. */
+function isRgbOpts(opts) {
+  return Boolean(opts) && ((opts.rgb !== undefined && opts.rgb !== null && opts.rgb !== false) ||
+    (opts.rgbIrBytes !== undefined && opts.rgbIrBytes !== null));
+}
+
+/** Compile `rgb` (3 formulas or one comma-separated string) or validate `rgbIrBytes`. */
+function compileRgb(opts) {
+  if (opts.rgbIrBytes !== undefined && opts.rgbIrBytes !== null) {
+    const ir = opts.rgbIrBytes;
+    if (!Array.isArray(ir) || ir.length !== 3 || !ir.every((b) => b instanceof Uint8Array && b.byteLength > 0)) {
+      throw new TypeError("`rgbIrBytes` must be an array of 3 non-empty Uint8Arrays");
+    }
+    return ir;
+  }
+  let channels = opts.rgb;
+  if (channels === true) channels = opts.formula;
+  if (typeof channels === "string") channels = splitChannelFormulas(channels);
+  if (!Array.isArray(channels) || channels.length !== 3) {
+    throw new TypeError("`rgb` must be 3 channel formulas, a comma-separated string, or `true` with `formula`");
+  }
+  return channels.map((f) => compileFormula(String(f), opts.env ?? {}));
+}
 
 /** Normalize a partial style object. Output uses `rampKind` (never `ramp`). */
 function normalizeStyle(style) {
@@ -201,14 +261,18 @@ function normalizeStyle(style) {
   if (style.paletteBytes !== undefined) out.paletteBytes = style.paletteBytes;
   if (style.discrete !== undefined && style.discrete !== null) out.discrete = Boolean(style.discrete);
   else if (hasRamp) out.discrete = isDiscreteRamp(out.rampKind);
+  if (style.gamma !== undefined && style.gamma !== null) out.gamma = normalizeGamma(style.gamma);
   return out;
 }
 
-/** Merge a normalized style patch over a base style (a new ramp drops a stale custom palette). */
-function mergeStyle(base, patch) {
+/**
+ * Merge a normalized style patch over a base style (a new ramp drops a stale custom palette).
+ * Discrete palettes force nearest resampling, except for RGB where ramps do not apply.
+ */
+function mergeStyle(base, patch, rgb = false) {
   const merged = { ...base, ...patch };
   if (hasOwn(patch, "rampKind") && !hasOwn(patch, "paletteBytes")) delete merged.paletteBytes;
-  if (merged.discrete) merged.resample = 0;
+  if (merged.discrete && !rgb) merged.resample = 0;
   return merged;
 }
 
@@ -237,6 +301,8 @@ export class RastergeistClient {
   get disposed() { return this._disposed; }
   get mode() { return this._mode; }
   get renderer() { return this._renderer; }
+  /** True when the last render used the 3-band True-Color (RGB) path. */
+  get rgb() { return isRgbOpts(this.lastRenderOpts); }
 
   init(canvas, opts = {}) {
     if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
@@ -356,13 +422,21 @@ export class RastergeistClient {
     if (mode !== "native" && mode !== "patches") throw new RangeError(`Invalid mode "${mode}"`);
     type ??= mode === "native" ? "nativeTiles3857" : "viewport3857";
 
-    let irBytes = opts.irBytes;
-    if (opts.formula !== undefined && opts.formula !== null) irBytes = compileFormula(String(opts.formula), opts.env ?? {});
-    if (!irBytes) throw new TypeError("render() requires `formula` (+ `env`) or `irBytes`");
+    const rgb = isRgbOpts(opts);
+    let irBytes = opts.irBytes ?? null;
+    let rgbIrBytes = null;
+    if (rgb) {
+      if (type === "xyzTile" || type === "run") throw new RangeError(`RGB is not supported for render type "${type}"`);
+      rgbIrBytes = compileRgb(opts);
+      irBytes = null;
+    } else {
+      if (opts.formula !== undefined && opts.formula !== null) irBytes = compileFormula(String(opts.formula), opts.env ?? {});
+      if (!irBytes) throw new TypeError("render() requires `formula` (+ `env`), `irBytes`, `rgb` or `rgbIrBytes`");
+    }
     const sources = opts.sources ?? opts.inputs?.map((i) => i.url);
     if (!Array.isArray(sources) || sources.length === 0) throw new TypeError("render() requires `sources` or `inputs`");
 
-    const style = mergeStyle(this.lastStyle, normalizeStyle(opts));
+    const style = mergeStyle(this.lastStyle, normalizeStyle(opts), rgb);
     const msg = {
       type,
       sources,
@@ -378,6 +452,15 @@ export class RastergeistClient {
       forceReplay: Boolean(opts.forceReplay),
       coldReload: Boolean(opts.coldReload),
     };
+    if (rgb) {
+      // True-Color ignores ramps and palettes; the stretch is [vmin, vmax] + gamma per channel.
+      msg.rgbIrBytes = rgbIrBytes;
+      msg.gamma = style.gamma ?? 1.0;
+      msg.discrete = false;
+      delete msg.paletteBytes;
+    } else {
+      delete msg.gamma;
+    }
     for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k)) msg[k] = opts[k];
     return { msg, mode, style };
   }
@@ -432,8 +515,10 @@ export class RastergeistClient {
 
   setStyle(style = {}) {
     if (this._disposed) return null;
+    const rgb = this.rgb;
     const patch = normalizeStyle(style);
-    const merged = mergeStyle(this.lastStyle, patch);
+    const prev = this.lastStyle;
+    const merged = mergeStyle(prev, patch, rgb);
     this.lastStyle = merged;
     if (this.lastRenderOpts) {
       const next = { ...this.lastRenderOpts };
@@ -441,8 +526,11 @@ export class RastergeistClient {
       Object.assign(next, merged);
       this.lastRenderOpts = next;
     }
-    if (this._mode === "native") {
-      if (this._ready) this._post({ type: "nativeStyle", style: { ...merged } });
+    // RGB stretch is applied on the CPU when strips are packed to RGBA8, so a changed
+    // vmin/vmax/gamma needs a re-render; resampling alone stays a zero-GET GPU update.
+    const restretch = rgb && RGB_STRETCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== prev[k]);
+    if (this._mode === "native" && !restretch) {
+      if (this._ready) this._post({ type: "nativeStyle", style: rgb ? { ...merged, discrete: false } : { ...merged } });
     } else if (this.lastRenderOpts) {
       this.render(this.lastRenderOpts);
     }

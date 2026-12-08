@@ -13,7 +13,7 @@ use rg_exec::{
     StripData, Transport,
 };
 use rg_expr::{Expr, Program};
-use rg_kernel::{ColorRamp, ResampleMode};
+use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
 use rg_plan::{InputBinding, ReprojTarget};
 
 /// Opaque handle to a Rastergeist `Engine` instance inside WASM linear memory.
@@ -520,6 +520,238 @@ pub extern "C" fn rg_submit_native_3857(
             prog,
             keys,
             h.native_histogram,
+        )
+        .0
+}
+
+fn compile_rgb_programs(
+    h: &mut EngineHandle,
+    n: u32,
+    ir_r: *const u8,
+    ir_r_len: usize,
+    ir_g: *const u8,
+    ir_g_len: usize,
+    ir_b: *const u8,
+    ir_b_len: usize,
+) -> Option<[Program; 3]> {
+    if ir_r.is_null()
+        || ir_r_len == 0
+        || ir_g.is_null()
+        || ir_g_len == 0
+        || ir_b.is_null()
+        || ir_b_len == 0
+    {
+        h.last_error = "invalid RGB expression IR buffers".into();
+        return None;
+    }
+    let compile_one = |ptr: *const u8, len: usize| -> Result<Program, String> {
+        let p = Program::compile_ir(unsafe { std::slice::from_raw_parts(ptr, len) })
+            .map_err(|e| e.to_string())?;
+        if p.num_inputs as u32 > n {
+            return Err("IR reads an unbound input".into());
+        }
+        Ok(p)
+    };
+    let pr = match compile_one(ir_r, ir_r_len) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = e;
+            return None;
+        }
+    };
+    let pg = match compile_one(ir_g, ir_g_len) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = e;
+            return None;
+        }
+    };
+    let pb = match compile_one(ir_b, ir_b_len) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = e;
+            return None;
+        }
+    };
+    Some([pr, pg, pb])
+}
+
+/// Submit 3-channel True-Color RGB native TIFF tiles (`PixelFormat::Rgba8`) for a Mercator camera.
+/// Bindings are `(source, band)` pairs. Resident keys are `(primary IFD, tx, ty)` triples.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rg_submit_native_3857_rgb(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    ir_r: *const u8,
+    ir_r_len: usize,
+    ir_g: *const u8,
+    ir_g_len: usize,
+    ir_b: *const u8,
+    ir_b_len: usize,
+    vmin: f32,
+    vmax: f32,
+    gamma: f32,
+    have: *const u32,
+    n_have: u32,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if bindings.is_null()
+        || n == 0
+        || n > 256
+        || (n_have > 0 && have.is_null())
+        || n_have as usize > isize::MAX as usize / 12
+    {
+        h.last_error = "invalid native RGB bindings or resident list".into();
+        return 0;
+    }
+    let Some(progs) = compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len)
+    else {
+        return 0;
+    };
+    let mut inputs = Vec::with_capacity(n as usize);
+    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+        let Ok(band) = u16::try_from(pair[1]) else {
+            h.last_error = "invalid band".into();
+            return 0;
+        };
+        inputs.push(InputBinding::auto(SourceId(pair[0]), band));
+    }
+    let mut keys = Vec::new();
+    if n_have > 0 {
+        for key in unsafe { std::slice::from_raw_parts(have, n_have as usize * 3) }.chunks_exact(3)
+        {
+            let Ok(ifd) = u16::try_from(key[0]) else {
+                h.last_error = "invalid IFD".into();
+                return 0;
+            };
+            keys.push((ifd, key[1], key[2]));
+        }
+    }
+    let stretch = RgbStretch::uniform(vmin, vmax, gamma);
+    h.engine
+        .submit_native_camera_rgb(
+            inputs,
+            rg_plan::Camera3857 {
+                bounds: [min_x, min_y, max_x, max_y],
+                width,
+                height,
+            },
+            progs,
+            stretch,
+            keys,
+        )
+        .0
+}
+
+/// Submit a 3-channel True-Color RGB reprojected Web Mercator (`EPSG:3857`) viewport query.
+/// Bindings are `(source, band)` pairs.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rg_submit_viewport_3857_rgb(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    resample_mode: u32,
+    ir_r: *const u8,
+    ir_r_len: usize,
+    ir_g: *const u8,
+    ir_g_len: usize,
+    ir_b: *const u8,
+    ir_b_len: usize,
+    vmin: f32,
+    vmax: f32,
+    gamma: f32,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if bindings.is_null()
+        || n == 0
+        || n > 256
+        || width == 0
+        || height == 0
+        || !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || max_x <= min_x
+        || max_y <= min_y
+    {
+        h.last_error = "invalid RGB EPSG:3857 viewport bounds, dimensions, or bindings".into();
+        return 0;
+    }
+    let Some(progs) = compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len)
+    else {
+        return 0;
+    };
+    let mut inputs = Vec::with_capacity(n as usize);
+    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+        let Ok(band) = u16::try_from(pair[1]) else {
+            h.last_error = "invalid band".into();
+            return 0;
+        };
+        inputs.push(InputBinding::auto(SourceId(pair[0]), band));
+    }
+    let dst_crs = match CrsModel::from_epsg(3857) {
+        Ok(c) => c,
+        Err(e) => {
+            h.last_error = format!("EPSG:3857 init failed: {e}");
+            return 0;
+        }
+    };
+    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
+    if min_y >= ORIGIN_SHIFT || max_y <= -ORIGIN_SHIFT {
+        h.last_error = "viewport Y completely outside Web Mercator domain".to_string();
+        return 0;
+    }
+    let dst_affine = Affine2D::from_gdal([
+        min_x,
+        (max_x - min_x) / (width as f64),
+        0.0,
+        max_y,
+        0.0,
+        -(max_y - min_y) / (height as f64),
+    ]);
+    let (resample, halo) = if resample_mode == 1 {
+        (ResampleMode::Bilinear, 1)
+    } else {
+        (ResampleMode::Nearest, 0)
+    };
+    let target = ReprojTarget {
+        dst_crs,
+        dst_pixel_to_crs: dst_affine,
+        width,
+        height,
+        patch_size: 64,
+        resample_halo: halo,
+    };
+    let stretch = RgbStretch::uniform(vmin, vmax, gamma);
+    h.engine
+        .submit_rgb(
+            inputs,
+            Rect::new(0, 0, width, height),
+            Some(target),
+            resample,
+            progs,
+            stretch,
         )
         .0
 }
