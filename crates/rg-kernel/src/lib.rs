@@ -130,7 +130,13 @@ impl<'a> HistogramStrip<'a> {
         }
     }
 
-    fn range<const FINITE_ONLY: bool>(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
+    fn range<const FINITE_ONLY: bool>(
+        &mut self,
+        frame: &Frame,
+        reg: usize,
+        start: usize,
+        end: usize,
+    ) {
         let vals = &frame.f[reg].0[start..end];
         match frame.s[reg] {
             Summary::NoneValid => {
@@ -196,7 +202,14 @@ impl<'a> HistogramStrip<'a> {
                 (t as usize).min(last)
             }
         };
-        let valid_value = |v: f32| FINITE || if FINITE_ONLY { v.is_finite() } else { !v.is_nan() };
+        let valid_value = |v: f32| {
+            FINITE
+                || if FINITE_ONLY {
+                    v.is_finite()
+                } else {
+                    !v.is_nan()
+                }
+        };
         let mut sum = hist.sum;
         let mut valid = 0;
         let (quads, tail) = vals.as_chunks::<4>();
@@ -205,9 +218,8 @@ impl<'a> HistogramStrip<'a> {
             let bins = histogram_bins4(v, min, scale, last);
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             let bins = v.map(index);
-            let ok: [bool; 4] = std::array::from_fn(|k| {
-                valid_value(v[k]) && (!MASKED || mask[4 * i + k] != 0)
-            });
+            let ok: [bool; 4] =
+                std::array::from_fn(|k| valid_value(v[k]) && (!MASKED || mask[4 * i + k] != 0));
             for k in 0..4 {
                 // Adding -0 leaves every finite f64 unchanged, even a -0
                 // accumulator. Invalid lanes thus need no data-dependent branch.
@@ -633,7 +645,13 @@ impl Frame {
 
     /// Execute `program` for `len` pixels starting at column `x0` in `inputs`.
     /// Returns the output register index.
-    pub fn eval_chunk(&mut self, program: &Program, inputs: &[RowView<'_>], x0: usize, len: usize) -> usize {
+    pub fn eval_chunk(
+        &mut self,
+        program: &Program,
+        inputs: &[RowView<'_>],
+        x0: usize,
+        len: usize,
+    ) -> usize {
         debug_assert!(len <= LANES);
         for &insn in &program.insns {
             match insn {
@@ -739,7 +757,11 @@ impl Frame {
                             any_neg = true;
                         } else {
                             self.f[d].0[i] = v.sqrt();
-                            self.m[d].0[i] = if sa == Summary::AllValid { 0xFF } else { self.m[a].0[i] };
+                            self.m[d].0[i] = if sa == Summary::AllValid {
+                                0xFF
+                            } else {
+                                self.m[a].0[i]
+                            };
                         }
                     }
                     self.s[d] = if any_neg || sa == Summary::Mixed {
@@ -764,7 +786,11 @@ impl Frame {
                             any_nonpos = true;
                         } else {
                             self.f[d].0[i] = v.log10();
-                            self.m[d].0[i] = if sa == Summary::AllValid { 0xFF } else { self.m[a].0[i] };
+                            self.m[d].0[i] = if sa == Summary::AllValid {
+                                0xFF
+                            } else {
+                                self.m[a].0[i]
+                            };
                         }
                     }
                     self.s[d] = if any_nonpos || sa == Summary::Mixed {
@@ -793,7 +819,11 @@ impl Frame {
                         continue;
                     }
                     for i in 0..LANES {
-                        self.f[d].0[i] = if self.f[a].0[i] > self.f[b].0[i] { 1.0 } else { 0.0 };
+                        self.f[d].0[i] = if self.f[a].0[i] > self.f[b].0[i] {
+                            1.0
+                        } else {
+                            0.0
+                        };
                     }
                     if sum == Summary::Mixed {
                         combine_and_mask(&mut self.m, d, a, b, sa, sb);
@@ -808,7 +838,11 @@ impl Frame {
                         continue;
                     }
                     for i in 0..LANES {
-                        self.f[d].0[i] = if self.f[a].0[i] < self.f[b].0[i] { 1.0 } else { 0.0 };
+                        self.f[d].0[i] = if self.f[a].0[i] < self.f[b].0[i] {
+                            1.0
+                        } else {
+                            0.0
+                        };
                     }
                     if sum == Summary::Mixed {
                         combine_and_mask(&mut self.m, d, a, b, sa, sb);
@@ -820,7 +854,12 @@ impl Frame {
                     then_v,
                     else_v,
                 } => {
-                    let (d, c, t, e) = (dst as usize, cond as usize, then_v as usize, else_v as usize);
+                    let (d, c, t, e) = (
+                        dst as usize,
+                        cond as usize,
+                        then_v as usize,
+                        else_v as usize,
+                    );
                     let (sc, st, se) = (self.s[c], self.s[t], self.s[e]);
                     if sc == Summary::NoneValid {
                         self.s[d] = Summary::NoneValid;
@@ -836,10 +875,15 @@ impl Frame {
                         self.f[d].0[i] = if pick_then { ft[i] } else { fe[i] };
                         sel[i] = (pick_then as u8).wrapping_neg();
                     }
-                    if sc == Summary::AllValid && st == Summary::AllValid && se == Summary::AllValid {
+                    if sc == Summary::AllValid && st == Summary::AllValid && se == Summary::AllValid
+                    {
                         self.s[d] = Summary::AllValid;
                     } else {
-                        let mc_buf = if sc == Summary::Mixed { self.m[c].0 } else { [0xFF; LANES] };
+                        let mc_buf = if sc == Summary::Mixed {
+                            self.m[c].0
+                        } else {
+                            [0xFF; LANES]
+                        };
                         let mt_buf = match st {
                             Summary::AllValid => [0xFF; LANES],
                             Summary::NoneValid => [0x00; LANES],
@@ -898,7 +942,11 @@ impl Frame {
                             let fa = self.f[a].0;
                             let fb = self.f[b].0;
                             let ma_buf = self.m[a].0;
-                            let mb_buf = if sb == Summary::AllValid { [0xFF; LANES] } else { self.m[b].0 };
+                            let mb_buf = if sb == Summary::AllValid {
+                                [0xFF; LANES]
+                            } else {
+                                self.m[b].0
+                            };
                             for i in 0..LANES {
                                 if ma_buf[i] != 0 {
                                     self.f[d].0[i] = fa[i];
@@ -998,7 +1046,8 @@ impl Frame {
         let vals = &self.f[reg].0;
         let mask = &self.m[reg].0;
         for i in 0..len {
-            let v = if summary == Summary::NoneValid || (summary == Summary::Mixed && mask[i] == 0) {
+            let v = if summary == Summary::NoneValid || (summary == Summary::Mixed && mask[i] == 0)
+            {
                 f32::NAN
             } else {
                 vals[i]
@@ -1194,11 +1243,16 @@ fn load_band_values(
                             }
                             return summary_from_counts(valid_cnt, len);
                         } else {
-                            for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut()) {
+                            for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut())
+                            {
                                 let raw = u16::from_le_bytes([pair[0], pair[1]]);
                                 *dst_f = transform(raw as f32);
                             }
-                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                            return if len > 0 {
+                                Summary::AllValid
+                            } else {
+                                Summary::NoneValid
+                            };
                         }
                     }
                     SampleType::Float32 => {
@@ -1212,7 +1266,8 @@ fn load_band_values(
                                     .zip(out_f[..len].iter_mut())
                                     .zip(out_m[..len].iter_mut())
                                 {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (!raw.is_nan()) as u8;
                                     *dst_m = ok.wrapping_neg();
                                     *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
@@ -1227,7 +1282,8 @@ fn load_band_values(
                                     .zip(out_f[..len].iter_mut())
                                     .zip(out_m[..len].iter_mut())
                                 {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (raw != nd_f32) as u8;
                                     *dst_m = ok.wrapping_neg();
                                     *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
@@ -1237,11 +1293,18 @@ fn load_band_values(
                             }
                             _ => {
                                 // Unrepresentable f64 sentinel can never equal any f32 sample.
-                                for (quad, dst_f) in slice.chunks_exact(4).zip(out_f[..len].iter_mut()) {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                for (quad, dst_f) in
+                                    slice.chunks_exact(4).zip(out_f[..len].iter_mut())
+                                {
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     *dst_f = transform(raw);
                                 }
-                                return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                                return if len > 0 {
+                                    Summary::AllValid
+                                } else {
+                                    Summary::NoneValid
+                                };
                             }
                         }
                     }
@@ -1267,7 +1330,11 @@ fn load_band_values(
                             for (&raw, dst_f) in slice.iter().zip(out_f[..len].iter_mut()) {
                                 *dst_f = transform(raw as f32);
                             }
-                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                            return if len > 0 {
+                                Summary::AllValid
+                            } else {
+                                Summary::NoneValid
+                            };
                         }
                     }
                     _ => {}
@@ -1359,10 +1426,30 @@ mod tests {
         let mut frame = seeded_dirty_frame();
         let prog = Program {
             insns: vec![
-                Insn::LoadBand { dst: 0, input_idx: 0, scale: 1.0, add_offset: 0.0 }, // cond
-                Insn::LoadBand { dst: 1, input_idx: 1, scale: 1.0, add_offset: 0.0 }, // then
-                Insn::LoadBand { dst: 2, input_idx: 2, scale: 1.0, add_offset: 0.0 }, // else
-                Insn::Select { dst: 0, cond: 0, then_v: 1, else_v: 2 },               // dst == cond!
+                Insn::LoadBand {
+                    dst: 0,
+                    input_idx: 0,
+                    scale: 1.0,
+                    add_offset: 0.0,
+                }, // cond
+                Insn::LoadBand {
+                    dst: 1,
+                    input_idx: 1,
+                    scale: 1.0,
+                    add_offset: 0.0,
+                }, // then
+                Insn::LoadBand {
+                    dst: 2,
+                    input_idx: 2,
+                    scale: 1.0,
+                    add_offset: 0.0,
+                }, // else
+                Insn::Select {
+                    dst: 0,
+                    cond: 0,
+                    then_v: 1,
+                    else_v: 2,
+                }, // dst == cond!
                 Insn::IsValid { dst: 3, a: 0 },
             ],
             output_reg: 0,
@@ -1379,13 +1466,26 @@ mod tests {
             let else_m = vec![0x00u8; len]; // invalid else!
 
             let inputs = [
-                RowView::ResampledF32 { values: &cond_v, valid: &cond_m },
-                RowView::ResampledF32 { values: &then_v, valid: &then_m },
-                RowView::ResampledF32 { values: &else_v, valid: &else_m },
+                RowView::ResampledF32 {
+                    values: &cond_v,
+                    valid: &cond_m,
+                },
+                RowView::ResampledF32 {
+                    values: &then_v,
+                    valid: &then_m,
+                },
+                RowView::ResampledF32 {
+                    values: &else_v,
+                    valid: &else_m,
+                },
             ];
             let out = frame.eval_chunk(&prog, &inputs, 0, len);
             assert_eq!(out, 0);
-            assert_eq!(frame.s[0], Summary::AllValid, "len={len}: valid zero must remain AllValid");
+            assert_eq!(
+                frame.s[0],
+                Summary::AllValid,
+                "len={len}: valid zero must remain AllValid"
+            );
             for i in 0..len {
                 assert_eq!(frame.f[0].0[i], 0.0);
                 assert_eq!(frame.f[3].0[i], 1.0, "IsValid must be 1.0 at lane {i}");
@@ -1412,10 +1512,25 @@ mod tests {
 
         let prog = Program {
             insns: vec![
-                Insn::LoadBand { dst: 0, input_idx: 0, scale: 1.0, add_offset: 0.0 },
-                Insn::LoadBand { dst: 1, input_idx: 1, scale: 1.0, add_offset: 0.0 },
-                Insn::LoadBand { dst: 2, input_idx: 2, scale: 1.0, add_offset: 0.0 },
-                Insn::Add { dst: 0, a: 0, b: 1 },      // dst == AllValid operand!
+                Insn::LoadBand {
+                    dst: 0,
+                    input_idx: 0,
+                    scale: 1.0,
+                    add_offset: 0.0,
+                },
+                Insn::LoadBand {
+                    dst: 1,
+                    input_idx: 1,
+                    scale: 1.0,
+                    add_offset: 0.0,
+                },
+                Insn::LoadBand {
+                    dst: 2,
+                    input_idx: 2,
+                    scale: 1.0,
+                    add_offset: 0.0,
+                },
+                Insn::Add { dst: 0, a: 0, b: 1 }, // dst == AllValid operand!
                 Insn::Coalesce { dst: 0, a: 0, b: 2 }, // Coalesce(Mixed, NoneValid)!
             ],
             output_reg: 0,
@@ -1423,17 +1538,32 @@ mod tests {
             num_inputs: 3,
         };
         let inputs = [
-            RowView::ResampledF32 { values: &a_v, valid: &a_m },
-            RowView::ResampledF32 { values: &b_v, valid: &b_m },
-            RowView::ResampledF32 { values: &c_v, valid: &c_m },
+            RowView::ResampledF32 {
+                values: &a_v,
+                valid: &a_m,
+            },
+            RowView::ResampledF32 {
+                values: &b_v,
+                valid: &b_m,
+            },
+            RowView::ResampledF32 {
+                values: &c_v,
+                valid: &c_m,
+            },
         ];
         frame.eval_chunk(&prog, &inputs, 0, 16);
         assert_eq!(frame.s[0], Summary::Mixed);
         for i in 0..16 {
             if i == 3 {
-                assert_eq!(frame.m[0].0[i], 0x00, "lane 3 must stay invalid (no resurrection)");
+                assert_eq!(
+                    frame.m[0].0[i], 0x00,
+                    "lane 3 must stay invalid (no resurrection)"
+                );
             } else {
-                assert_eq!(frame.m[0].0[i], 0xFF, "lane {i} must stay valid (no stale mask)");
+                assert_eq!(
+                    frame.m[0].0[i], 0xFF,
+                    "lane {i} must stay valid (no stale mask)"
+                );
                 assert_eq!(frame.f[0].0[i], 12.0);
             }
         }
@@ -1447,8 +1577,14 @@ mod tests {
         let b = [2.0f32; 13];
         let m = [0xFFu8; 13];
         let inputs = [
-            RowView::ResampledF32 { values: &a, valid: &m },
-            RowView::ResampledF32 { values: &b, valid: &m },
+            RowView::ResampledF32 {
+                values: &a,
+                valid: &m,
+            },
+            RowView::ResampledF32 {
+                values: &b,
+                valid: &m,
+            },
         ];
         let out = frame.eval_chunk(&prog, &inputs, 0, 13);
         assert_eq!(frame.s[out], Summary::AllValid);
@@ -1481,7 +1617,11 @@ mod tests {
                 &mut out_f,
                 &mut out_m,
             );
-            assert_eq!(sum, Summary::AllValid, "u16 nodata={nd} must not match any sample");
+            assert_eq!(
+                sum,
+                Summary::AllValid,
+                "u16 nodata={nd} must not match any sample"
+            );
             assert_eq!(&out_f[..4], &[0.0, 1.0, 100.0, 65535.0]);
         }
 
@@ -1507,7 +1647,11 @@ mod tests {
                 &mut out_f,
                 &mut out_m,
             );
-            assert_eq!(sum, Summary::AllValid, "f32 nodata={nd} must not invent match");
+            assert_eq!(
+                sum,
+                Summary::AllValid,
+                "f32 nodata={nd} must not invent match"
+            );
         }
     }
 
@@ -1533,14 +1677,14 @@ mod tests {
         ep_frame.s[0] = Summary::AllValid;
         let mut ep_out = vec![0xAAu8; ep_vals.len() * 4];
         ep_frame.pack_rgba8(0, ep_vals.len(), &endpoints, &mut ep_out);
-        assert_eq!(&ep_out[0..4], &[1, 2, 3, 255]);       // 0.0 -> class 0
-        assert_eq!(&ep_out[4..8], &[1, 2, 3, 255]);       // -0.49 -> rounds to 0
-        assert_eq!(&ep_out[8..12], &[0, 0, 0, 0]);        // -0.51 -> -1 -> invalid (NOT clamped to 0!)
-        assert_eq!(&ep_out[12..16], &[0, 0, 0, 0]);       // -1.0 -> invalid
+        assert_eq!(&ep_out[0..4], &[1, 2, 3, 255]); // 0.0 -> class 0
+        assert_eq!(&ep_out[4..8], &[1, 2, 3, 255]); // -0.49 -> rounds to 0
+        assert_eq!(&ep_out[8..12], &[0, 0, 0, 0]); // -0.51 -> -1 -> invalid (NOT clamped to 0!)
+        assert_eq!(&ep_out[12..16], &[0, 0, 0, 0]); // -1.0 -> invalid
         assert_eq!(&ep_out[16..20], &[250, 240, 230, 255]); // 255.0 -> class 255
         assert_eq!(&ep_out[20..24], &[250, 240, 230, 255]); // 255.49 -> rounds to 255
-        assert_eq!(&ep_out[24..28], &[0, 0, 0, 0]);       // 255.5 -> 256 -> invalid (NOT clamped to 255!)
-        assert_eq!(&ep_out[28..32], &[0, 0, 0, 0]);       // 256.0 -> invalid
+        assert_eq!(&ep_out[24..28], &[0, 0, 0, 0]); // 255.5 -> 256 -> invalid (NOT clamped to 255!)
+        assert_eq!(&ep_out[28..32], &[0, 0, 0, 0]); // 256.0 -> invalid
 
         let wc = ColorRamp::worldcover();
         assert!(wc.discrete);
@@ -1550,16 +1694,16 @@ mod tests {
 
         let mut frame = Frame::new();
         let vals = [
-            11.0f32,     // Open Water
-            42.0,        // Evergreen Forest
-            13.0,        // Unmapped -> [0,0,0,0]
-            -1.0,        // Negative -> must NOT clamp to 0
-            256.0,       // >255 -> must NOT clamp to 255
-            f32::NAN,    // NaN -> [0,0,0,0]
+            11.0f32,  // Open Water
+            42.0,     // Evergreen Forest
+            13.0,     // Unmapped -> [0,0,0,0]
+            -1.0,     // Negative -> must NOT clamp to 0
+            256.0,    // >255 -> must NOT clamp to 255
+            f32::NAN, // NaN -> [0,0,0,0]
             f32::INFINITY,
-            10.6,        // rounds to 11
-            -0.4,        // rounds to 0 (unmapped)
-            -0.6,        // rounds to -1 -> out of range
+            10.6, // rounds to 11
+            -0.4, // rounds to 0 (unmapped)
+            -0.6, // rounds to -1 -> out of range
         ];
         frame.f[0].0[..vals.len()].copy_from_slice(&vals);
         frame.s[0] = Summary::AllValid;
@@ -1678,8 +1822,18 @@ mod pack_tests {
     fn histogram_subranges_match_r32ui_display_for_all_summaries_and_bin_paths() {
         let mut frame = Frame::new();
         let values = [
-            f32::NAN, 1e25, 1., f32::INFINITY, -1e25, 1., -0.,
-            f32::NEG_INFINITY, f32::MIN, f32::MAX, -0.5, 1.0,
+            f32::NAN,
+            1e25,
+            1.,
+            f32::INFINITY,
+            -1e25,
+            1.,
+            -0.,
+            f32::NEG_INFINITY,
+            f32::MIN,
+            f32::MAX,
+            -0.5,
+            1.0,
         ];
         for i in 0..LANES {
             frame.f[0].0[i] = values[i % values.len()];
@@ -1695,13 +1849,13 @@ mod pack_tests {
                 let mut expected = actual.clone();
                 for (start, end) in [(3, 4), (4, 139), (141, 254)] {
                     frame.accumulate_histogram_range(0, start, end, &mut actual);
-                    for word in packed[start*4..end*4].chunks_exact(4) {
+                    for word in packed[start * 4..end * 4].chunks_exact(4) {
                         let word = u32::from_le_bytes(word.try_into().unwrap());
                         if let Some(v) = r32ui::decode(word) {
                             expected.sum += f64::from(v);
                             expected.valid_count += 1;
                             let bin = ((v + 1.) * (n as f32 / 2.)) as usize;
-                            expected.bins[bin.min(n-1)] += 1;
+                            expected.bins[bin.min(n - 1)] += 1;
                         } else {
                             expected.invalid_count += 1;
                         }

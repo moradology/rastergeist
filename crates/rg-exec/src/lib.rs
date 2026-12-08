@@ -5,11 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, UnitId, WorkBudget,
 };
-use cogzilla_proj::CrsModel;
 use rg_expr::{Expr, Program};
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
@@ -18,8 +18,7 @@ use rg_kernel::{
 };
 use rg_plan::{
     ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode,
-    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where,
-    optimize_block_ranges,
+    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where, optimize_block_ranges,
 };
 use thiserror::Error;
 
@@ -89,6 +88,10 @@ pub struct Config {
     pub retain_warm: bool,
     /// Default tail budget for a GET until its transport policy is known.
     pub drain_policy: DrainPolicy,
+    /// Stop decoding each block at its exact row horizon (`PlannedBlock::needed_rows`) and
+    /// cancel HTTP ranges whose blocks all reached theirs (default: true). `false` decodes
+    /// whole blocks, the full-tile baseline.
+    pub early_stop: bool,
 }
 
 impl Default for Config {
@@ -102,6 +105,7 @@ impl Default for Config {
             coalesce_max_span_bytes: 2 * 1024 * 1024,
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
+            early_stop: true,
         }
     }
 }
@@ -146,6 +150,40 @@ pub struct QueryStats {
     /// Final histogram reduced in unit order for windows or physical tile/row order for cameras.
     pub histogram: Option<Histogram>,
     pub sketch: Option<DdSketch>,
+    /// Row-horizon early stop and HTTP early-cancel counters for this query's blocks.
+    pub early_stop: EarlyStopStats,
+    /// Milliseconds from submission, on the host clock set by [`Engine::set_clock_ms`].
+    /// `None` when the host never set a clock or the milestone does not apply.
+    pub timeline: Timeline,
+}
+
+/// Decode work and network bytes saved by stopping blocks at their row horizon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EarlyStopStats {
+    /// Blocks settled short of their full height because no unit reads further rows.
+    pub early_stop_blocks: u32,
+    /// Rows never inflated or predictor-reversed (`height - stop_row` per stopped block).
+    pub rows_saved: u64,
+    /// Rows inflated and predictor-reversed across every block this query settled.
+    pub rows_decoded: u64,
+    /// HTTP ranges cancelled because every block they carried reached its horizon.
+    pub fetches_cancelled: u32,
+    /// Bytes of those ranges never delivered (requested end minus delivered cursor).
+    pub bytes_cancelled: u64,
+    /// Cached partial blocks re-fetched because this query needs rows past their horizon.
+    pub partial_refetches: u32,
+}
+
+/// Host-clock milestones of a query, relative to its submission.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timeline {
+    /// First display output (screen fragment or native strip).
+    pub first_emit_ms: Option<f64>,
+    /// Every coarse underlay unit resolved: the whole view has coarse coverage.
+    /// Only plans with a coarse prefix (native camera, mosaic, adaptive native) set it.
+    pub coarse_coverage_ms: Option<f64>,
+    /// The query reported `Done`.
+    pub complete_ms: Option<f64>,
 }
 
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
@@ -209,10 +247,14 @@ enum BlockState {
         decoder: StreamBlockDecoder,
         allocated_bytes: usize,
     },
+    /// Settled: no more bytes will be decoded. `rows < spec.height` for a block stopped at
+    /// its row horizon. Rows at or past `rows` are undefined and never readable, so a later
+    /// query that needs them re-fetches the block (see `admit_units`).
     Complete {
         spec: rg_format::BlockSpec,
         buf: Vec<u8>,
         allocated_bytes: usize,
+        rows: u32,
     },
 }
 
@@ -221,16 +263,29 @@ impl BlockState {
     fn watermark(&self) -> u32 {
         match self {
             Self::Decoding { decoder, .. } => decoder.watermark(),
-            Self::Complete { spec, .. } => spec.height,
+            Self::Complete { rows, .. } => *rows,
+        }
+    }
+
+    /// Whether this block can still provide `rows` rows. A settled block stopped short
+    /// of them, or a decoder that already stopped short, never can.
+    #[inline]
+    fn can_reach(&self, rows: u32) -> bool {
+        match self {
+            Self::Decoding { decoder, .. } => decoder.stop_row() >= rows || !decoder.is_stopped(),
+            Self::Complete { rows: have, .. } => *have >= rows,
         }
     }
 
     #[inline]
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::Decoding { allocated_bytes, .. } | Self::Complete { allocated_bytes, .. } => {
-                *allocated_bytes
+            Self::Decoding {
+                allocated_bytes, ..
             }
+            | Self::Complete {
+                allocated_bytes, ..
+            } => *allocated_bytes,
         }
     }
 
@@ -243,7 +298,13 @@ impl BlockState {
     fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
         match self {
             Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
-            Self::Complete { spec, buf, .. } => {
+            Self::Complete {
+                spec,
+                buf,
+                rows: have,
+                ..
+            } => {
+                assert!(rows.end <= *have, "read past a settled block's horizon");
                 let stride = buf.len().checked_div(spec.height as usize).unwrap_or(0);
                 &buf[rows.start as usize * stride..rows.end as usize * stride]
             }
@@ -390,7 +451,11 @@ impl QueryProgram {
 /// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
 /// single poll grows with the number of overlapping scenes.
 /// A fitted mosaic layout, optional finished analytics masks, and optional overlap DAG.
-type MosaicReady = (rg_plan::MosaicLayout, Option<Vec<ClipMask>>, Option<OverlapDag>);
+type MosaicReady = (
+    rg_plan::MosaicLayout,
+    Option<Vec<ClipMask>>,
+    Option<OverlapDag>,
+);
 
 enum StagedView {
     MosaicFit(rg_plan::MosaicFit),
@@ -436,6 +501,12 @@ struct ActiveQuery {
     hist_partials: BTreeMap<UnitId, Histogram>,
     stats: QueryStats,
     failed: Option<ExecError>,
+    /// Host clock at submission, when the host supplies one.
+    submitted_ms: Option<f64>,
+    /// Coarse prefix units (`plan.units[..coarse_units]`) not yet executed or cancelled.
+    /// Unlike `underlay_units`, never reset by tail pipelining.
+    coarse_units: usize,
+    coarse_left: usize,
 }
 
 impl ActiveQuery {
@@ -462,6 +533,18 @@ impl ActiveQuery {
         self.frontier
             .as_ref()
             .is_some_and(|f| f.skipped.contains(&index))
+    }
+
+    /// Record `n` coarse prefix units as executed or cancelled. The last one stamps
+    /// coarse coverage on the host clock.
+    fn resolve_coarse(&mut self, n: usize, clock: Option<f64>) {
+        if n == 0 || self.coarse_left == 0 {
+            return;
+        }
+        self.coarse_left = self.coarse_left.saturating_sub(n);
+        if self.coarse_left == 0 {
+            self.stats.timeline.coarse_coverage_ms = Engine::since(clock, self.submitted_ms);
+        }
     }
 }
 
@@ -500,6 +583,11 @@ pub struct Engine {
 
     /// Engine-wide decoded block cache + arena accounting + reusable buffer pools.
     blocks: BTreeMap<BlockKey, CachedBlock>,
+    /// Blocks that reached their row horizon during the current ingest. Their remaining
+    /// bytes are dropped from every range that carries them (see `retire_stopped_blocks`).
+    stopped_blocks: Vec<BlockKey>,
+    /// Host-supplied monotonic clock for `QueryStats::timeline`.
+    clock_ms: Option<f64>,
     arena_used: usize,
     arena_peak: usize,
     unreleased_frags: BTreeMap<FragToken, usize>,
@@ -598,6 +686,8 @@ impl Engine {
             meta_parsers: BTreeMap::new(),
             pending_meta_sources: BTreeSet::new(),
             blocks: BTreeMap::new(),
+            stopped_blocks: Vec::new(),
+            clock_ms: None,
             arena_used: 0,
             arena_peak: 0,
             unreleased_frags: BTreeMap::new(),
@@ -996,10 +1086,14 @@ impl Engine {
                     (!u.histogram_only
                         && u.output_rect.y1 == t.valid_rect.height()
                         && q.completed_units.contains(&u.id)
+                        // GPU residency needs the physically complete block. A block
+                        // settled at a shorter row horizon never qualifies, whatever
+                        // the plan says.
                         && u.deps.iter().all(|d| {
-                            self.blocks
-                                .get(&d.block)
-                                .is_none_or(|b| matches!(b.state, BlockState::Complete { .. }))
+                            self.blocks.get(&d.block).is_none_or(|b| {
+                                matches!(b.state, BlockState::Complete { rows, spec, .. }
+                                    if rows == spec.height)
+                            })
                         }))
                     .then_some(t.tile_id)
                 })
@@ -1026,9 +1120,10 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } | Target::Camera { .. } | Target::Mosaic { .. } | Target::Probe => {
-                true
-            }
+            Target::Window { .. }
+            | Target::Camera { .. }
+            | Target::Mosaic { .. }
+            | Target::Probe => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
@@ -1099,6 +1194,9 @@ impl Engine {
             hist_partials: BTreeMap::new(),
             stats,
             failed,
+            submitted_ms: self.clock_ms,
+            coarse_units: 0,
+            coarse_left: 0,
         });
         if self.fetches.values().any(FetchKind::is_background) {
             if self.pending_meta_sources.is_empty()
@@ -1264,6 +1362,9 @@ impl Engine {
                     if !background && let Some(q) = self.query.as_mut() {
                         q.failed = Some(ExecError::FetchFailed(id, err.to_string()));
                     }
+                    // Settle blocks that stopped earlier in this chunk first, so their
+                    // keys never linger to detach a later decoder of the same block.
+                    self.retire_stopped_blocks();
                     self.discard_fetch(id, true);
                     return Err(ExecError::Format(err));
                 }
@@ -1289,6 +1390,7 @@ impl Engine {
             *usage = RangeUse::Detached;
             self.reconcile_ranges();
         }
+        self.retire_stopped_blocks();
         Ok(())
     }
 
@@ -1298,48 +1400,176 @@ impl Engine {
         data: &[u8],
         completes_now: bool,
     ) -> Result<bool, FormatError> {
-        let mut wm_advanced = false;
-        if let Some(cb) = self.blocks.get_mut(&key) {
-            cb.bytes_seen += data.len() as u64;
-            self.tick += 1;
-            cb.last_ingest = self.tick;
-            let prev_wm = cb.state.watermark();
-            if let BlockState::Decoding { decoder, .. } = &mut cb.state {
-                let new_wm = decoder.push_bytes(data).and_then(|wm| {
-                    if completes_now {
-                        decoder.finish()
-                    } else {
-                        Ok(wm)
-                    }
-                })?;
-                if new_wm > prev_wm {
-                    wm_advanced = true;
-                }
+        let Some(cb) = self.blocks.get_mut(&key) else {
+            return Ok(completes_now);
+        };
+        cb.bytes_seen += data.len() as u64;
+        self.tick += 1;
+        cb.last_ingest = self.tick;
+        let BlockState::Decoding { decoder, .. } = &mut cb.state else {
+            return Ok(completes_now);
+        };
+        let prev_wm = decoder.watermark();
+        let new_wm = decoder.push_bytes(data).and_then(|wm| {
+            if completes_now {
+                decoder.finish()
+            } else {
+                Ok(wm)
             }
-            if completes_now && matches!(cb.state, BlockState::Decoding { .. }) {
-                let cur_spec = cb.state.spec();
-                if let BlockState::Decoding {
-                    decoder,
-                    allocated_bytes,
-                } = std::mem::replace(
-                    &mut cb.state,
-                    BlockState::Complete {
-                        spec: cur_spec,
-                        buf: Vec::new(),
-                        allocated_bytes: 0,
-                    },
-                ) {
-                    let spec = decoder.spec();
-                    let buf = decoder.into_buffer();
-                    cb.state = BlockState::Complete {
-                        spec,
-                        buf,
-                        allocated_bytes,
-                    };
+        })?;
+        // A decoder that reached its row horizon will never read another byte. Settle it
+        // now (freeing codec state) and let the ingest drop its remaining bytes.
+        let stopped = decoder.is_stopped();
+        if completes_now || stopped {
+            let placeholder = BlockState::Complete {
+                spec: decoder.spec(),
+                buf: Vec::new(),
+                allocated_bytes: 0,
+                rows: 0,
+            };
+            let BlockState::Decoding {
+                decoder,
+                allocated_bytes,
+            } = std::mem::replace(&mut cb.state, placeholder)
+            else {
+                unreachable!("matched Decoding above");
+            };
+            let spec = decoder.spec();
+            let rows = decoder.watermark();
+            cb.state = BlockState::Complete {
+                spec,
+                buf: decoder.into_buffer(),
+                allocated_bytes,
+                rows,
+            };
+            if stopped {
+                self.stopped_blocks.push(key);
+            }
+            if let Some(q) = self.query.as_mut()
+                && q.plan.as_ref().is_some_and(|p| p.blocks.contains_key(&key))
+            {
+                let es = &mut q.stats.early_stop;
+                es.rows_decoded += u64::from(rows);
+                if rows < spec.height {
+                    es.early_stop_blocks += 1;
+                    es.rows_saved += u64::from(spec.height - rows);
                 }
             }
         }
-        Ok(wm_advanced || completes_now)
+        Ok(new_wm > prev_wm || completes_now)
+    }
+
+    /// Drop the remaining bytes of blocks that reached their row horizon from every range
+    /// carrying them, and cancel each range none of whose blocks still needs a byte. A
+    /// coalesced range with any block still short of its horizon keeps streaming (the
+    /// stopped block's slices are skipped in O(1)).
+    fn retire_stopped_blocks(&mut self) {
+        // `stopped_blocks` is filled and drained within one ingest (or one replacement).
+        if self.stopped_blocks.is_empty() {
+            return;
+        }
+        let stopped = std::mem::take(&mut self.stopped_blocks);
+        // A first-paint split block's buffered suffix is no longer needed.
+        if self.split_block_key().is_some_and(|k| stopped.contains(&k)) {
+            self.clear_split_block();
+        }
+        // An unissued range (e.g. a first-paint suffix) never requests a stopped block.
+        for span in &mut self.planned_ranges {
+            span.blocks.retain(|b| !stopped.contains(&b.key));
+            if let (Some(start), Some(end)) = (
+                span.blocks.iter().map(|b| b.offset).min(),
+                span.blocks
+                    .iter()
+                    .map(|b| b.offset + u64::from(b.len))
+                    .max(),
+            ) {
+                span.start = span.start.max(start);
+                span.end = span.end.min(end);
+            }
+        }
+        self.planned_ranges.retain(|s| !s.blocks.is_empty());
+
+        let plan = self.query.as_ref().and_then(|q| q.plan.as_ref());
+        let mut cancel = Vec::new();
+        let mut detached = false;
+        for (&id, fetch) in &mut self.fetches {
+            let FetchKind::CoalescedBlocks {
+                blocks,
+                finished,
+                cursor,
+                expected_end,
+                usage,
+                ..
+            } = fetch
+            else {
+                continue;
+            };
+            let mut touched = false;
+            for (block, done) in blocks.iter().zip(finished.iter_mut()) {
+                if !*done && stopped.contains(&block.key) {
+                    *done = true;
+                    touched = true;
+                }
+            }
+            if !touched || cursor >= expected_end {
+                continue;
+            }
+            if finished.iter().all(|&done| done) {
+                let background = matches!(usage, RangeUse::Detached);
+                cancel.push((id, *expected_end - *cursor, background));
+                continue;
+            }
+            // The rest only serves blocks of an earlier query: stop counting it as this
+            // query's work, and let the drain policy decide whether it may finish.
+            if let Some(plan) = plan
+                && !matches!(usage, RangeUse::Detached)
+            {
+                let live_end = blocks
+                    .iter()
+                    .zip(finished.iter())
+                    .filter(|(b, done)| !**done && plan.blocks.contains_key(&b.key))
+                    .map(|(b, _)| b.offset + u64::from(b.len))
+                    .max();
+                match live_end {
+                    Some(end) if end > *cursor => {
+                        if end < *expected_end {
+                            let shared = match usage {
+                                RangeUse::SharedUntil(old) => end.min(*old),
+                                _ => end,
+                            };
+                            *usage = RangeUse::SharedUntil(shared);
+                        }
+                    }
+                    _ => {
+                        *usage = RangeUse::Detached;
+                        detached = true;
+                    }
+                }
+            }
+        }
+        for (id, tail, background) in cancel {
+            if !background && let Some(q) = self.query.as_mut() {
+                q.stats.early_stop.fetches_cancelled += 1;
+                q.stats.early_stop.bytes_cancelled += tail;
+            }
+            self.discard_fetch(id, true);
+        }
+        if detached {
+            self.limit_detached();
+        }
+    }
+
+    /// Host monotonic clock in milliseconds. Stamps `QueryStats::timeline`; the engine
+    /// itself never reads time, so scheduling stays deterministic. Non-finite values are ignored.
+    pub fn set_clock_ms(&mut self, now_ms: f64) {
+        if now_ms.is_finite() {
+            self.clock_ms = Some(now_ms);
+        }
+    }
+
+    /// Host-clock milliseconds since `start`, when the host supplies a clock.
+    fn since(clock: Option<f64>, start: Option<f64>) -> Option<f64> {
+        Some((clock? - start?).max(0.0))
     }
 
     /// Signal completion (or failure) of an in-flight fetch.
@@ -1477,7 +1707,9 @@ impl Engine {
     /// One planning step. Returns its work units (native pixels touched), so a
     /// poll budget bounds staged planning the way it bounds decoding.
     fn prepare_plan(&mut self) -> u64 {
-        let Some(q) = self.query.as_mut() else { return 0 };
+        let Some(q) = self.query.as_mut() else {
+            return 0;
+        };
         let mut manifest = None;
         let mut step_cost = 0u64;
         let mut preloaded = Vec::new();
@@ -1585,11 +1817,16 @@ impl Engine {
                                         Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
                                     if *analytics {
                                         // Publish the geometry now; masks follow in later polls.
-                                        rg_plan::MosaicMasks::new(layout, *camera, &self.sources, scenes)
-                                            .map(|job| {
-                                                q.staged = Some(StagedView::MosaicMasks(job));
-                                                None
-                                            })
+                                        rg_plan::MosaicMasks::new(
+                                            layout,
+                                            *camera,
+                                            &self.sources,
+                                            scenes,
+                                        )
+                                        .map(|job| {
+                                            q.staged = Some(StagedView::MosaicMasks(job));
+                                            None
+                                        })
                                     } else if q.output.format == PixelFormat::R32ui {
                                         if let Some(builder) = rg_plan::OverlapDagBuilder::new(
                                             &layout.view,
@@ -1909,8 +2146,16 @@ impl Engine {
             }
             if let Some(cb) = self.blocks.get_mut(key) {
                 cb.remaining_uses = pb.total_uses;
+                // An in-flight block adopted from an earlier query keeps decoding up to
+                // max(existing, new) rows. One that already stopped short is re-fetched
+                // at admission.
+                if let BlockState::Decoding { decoder, .. } = &mut cb.state {
+                    decoder.extend_stop_row(self.cfg.early_stop.then_some(pb.needed_rows));
+                }
             }
         }
+        q.coarse_units = q.underlay_units;
+        q.coarse_left = q.underlay_units;
         if !self.blocks.is_empty() {
             q.resident_candidates.extend(
                 plan.units
@@ -2176,6 +2421,7 @@ impl Engine {
             }
             self.reset_block_uses();
             q.stats.native = self.native_stats;
+            q.stats.timeline.complete_ms = Self::since(self.clock_ms, q.submitted_ms);
             return Action::Done {
                 query: q.id,
                 stats: q.stats,
@@ -2202,7 +2448,10 @@ impl Engine {
         let mut block_count = 0;
         // A speculative drain never blocks admission. dispatch_range preempts it
         // when its connection is needed.
-        let foreground = self.fetches.len().saturating_sub(usize::from(self.drain.is_some()));
+        let foreground = self
+            .fetches
+            .len()
+            .saturating_sub(usize::from(self.drain.is_some()));
         let max_new_fetches = self
             .cfg
             .max_inflight_fetches
@@ -2211,9 +2460,7 @@ impl Engine {
         // Let fine handshakes overlap the last coarse body only after first paint
         // and after admitting every dependency of the underlay.
         if self.query.as_ref().is_some_and(|q| {
-            q.underlay_units > 0
-                && q.next_admit_idx == q.underlay_units
-                && q.resolved_units() > 0
+            q.underlay_units > 0 && q.next_admit_idx == q.underlay_units && q.resolved_units() > 0
         }) && self.can_pipeline_underlay_tail()
         {
             self.query.as_mut().unwrap().underlay_units = 0;
@@ -2246,7 +2493,8 @@ impl Engine {
                 // A cold dependency at the admission frontier must not hide a
                 // later cached tile while physical reads are queued. A frontier
                 // admits only tiles whose coverage predecessors have resolved.
-                let runnable = |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
+                let runnable =
+                    |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
                 let candidate = q
                     .resident_candidates
                     .iter()
@@ -2274,7 +2522,16 @@ impl Engine {
                 }
                 let all_deps = unit.block_keys();
                 let mut missing = Vec::new();
-                for key in all_deps.iter().filter(|key| !self.blocks.contains_key(key)) {
+                // A cached block settled short of this plan's horizon (an early stop by an
+                // earlier, shallower query) can never serve the deeper rows: decode it
+                // again from its first byte. Its partial rows are never read here. A
+                // pinned block was admitted by this query at this plan's horizon.
+                let usable = |key: &BlockKey| {
+                    self.blocks.get(key).is_some_and(|cb| {
+                        cb.pins > 0 || cb.state.can_reach(plan.blocks[key].needed_rows)
+                    })
+                };
+                for key in all_deps.iter().filter(|key| !usable(key)) {
                     if block_count >= max_blocks_this_wave {
                         break 'admit;
                     }
@@ -2294,6 +2551,7 @@ impl Engine {
                             .filter(|&&i| !q.completed_units.contains(&plan.units[i].id))
                             .count()
                     } as u32;
+                    let stop_row = self.cfg.early_stop.then_some(pb.needed_rows);
                     missing.push((
                         CoalescedBlock {
                             key: *key,
@@ -2302,6 +2560,7 @@ impl Engine {
                         },
                         pb.spec,
                         uses,
+                        stop_row,
                     ));
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
@@ -2318,20 +2577,33 @@ impl Engine {
                 )
             };
 
-            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _)| {
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, ..)| {
                 sum.checked_add(spec.total_decoded_bytes()?)
                     .ok_or(FormatError::BlockTooLarge)
             })?;
             let total_needed = needed_block_bytes.saturating_add(headroom);
+            // Stale partial blocks among `missing` are replaced, so their bytes come back.
+            let reclaimed: usize = missing
+                .iter()
+                .filter_map(|(block, ..)| self.blocks.get(&block.key))
+                .map(|cb| cb.state.allocated_bytes())
+                .sum();
+            let net_needed = total_needed.saturating_sub(reclaimed);
 
-            // Protect this unit's already-resident deps so eviction never drops a block we assume is present!
-            if total_needed > self.cfg.arena_bytes.saturating_sub(self.arena_used) {
-                if !self.evict_for(total_needed, order_idx, &all_deps) {
-                    break;
+            // Protect this unit's already-resident deps so eviction never drops a block we
+            // assume is present. Admission must be feasible before a partial block is dropped.
+            if net_needed > self.cfg.arena_bytes.saturating_sub(self.arena_used)
+                && !self.evict_for(net_needed, order_idx, &all_deps)
+            {
+                break;
+            }
+            for (block, ..) in &missing {
+                if self.blocks.contains_key(&block.key) {
+                    self.drop_partial_block(block.key);
                 }
             }
 
-            for (block, pb_spec, remaining_from_here) in missing {
+            for (block, pb_spec, remaining_from_here, stop_row) in missing {
                 let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
                 let jpeg_tables = self
@@ -2340,7 +2612,8 @@ impl Engine {
                     .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
                 let decoder =
-                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?;
+                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?
+                        .with_stop_row(stop_row);
                 self.tick += 1;
                 self.blocks.insert(
                     block.key,
@@ -2427,13 +2700,16 @@ impl Engine {
         // A speculative drain is preempted by the next dispatch, so only the
         // query's own GETs decide whether the coarse tail is the last one.
         let mut foreground = self.fetches.values().filter(|f| !f.is_background());
-        let (Some(FetchKind::CoalescedBlocks {
-            source,
-            start,
-            cursor,
-            expected_end,
-            ..
-        }), None) = (foreground.next(), foreground.next())
+        let (
+            Some(FetchKind::CoalescedBlocks {
+                source,
+                start,
+                cursor,
+                expected_end,
+                ..
+            }),
+            None,
+        ) = (foreground.next(), foreground.next())
         else {
             return false;
         };
@@ -2475,7 +2751,11 @@ impl Engine {
     }
 
     fn has_capacity(&self, source: SourceId, ignore: Option<FetchId>) -> bool {
-        let live = || self.fetches.iter().filter(move |(id, _)| Some(**id) != ignore);
+        let live = || {
+            self.fetches
+                .iter()
+                .filter(move |(id, _)| Some(**id) != ignore)
+        };
         if live().count() >= self.cfg.max_inflight_fetches {
             return false;
         }
@@ -2615,7 +2895,8 @@ impl Engine {
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
         let frontier = self.query.as_ref().and_then(|q| q.frontier.as_ref());
-        let fenced = |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
+        let fenced =
+            |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
         let fixed = |blocks| {
             let gap = self.cfg.coalesce_max_gap_bytes;
             let max_gap = if frontier.is_some() { gap } else { u64::MAX };
@@ -2683,11 +2964,13 @@ impl Engine {
             return;
         };
         let mut dead = BTreeSet::new();
+        let mut coarse = 0;
         for pos in ranges.into_iter().flatten() {
             let unit = &plan.units[pos];
             debug_assert!(!f.ready.contains(&pos) && !q.admitted_units.contains(&unit.id));
             q.resident_candidates.remove(&pos);
             f.skipped.insert(pos);
+            coarse += usize::from(pos < q.coarse_units);
             for key in unit.block_keys() {
                 let entry = f.uses.get_mut(&key).unwrap();
                 *entry = entry.saturating_sub(1);
@@ -2700,6 +2983,7 @@ impl Engine {
                 }
             }
         }
+        q.resolve_coarse(coarse, self.clock_ms);
         self.release_dead_blocks(&dead);
     }
 
@@ -2808,6 +3092,36 @@ impl Engine {
                 Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
             }
         }
+    }
+
+    /// Replace a cached block settled short of the active plan's row horizon. No unit of
+    /// the active query holds it (it was never admitted at this horizon). Every range that
+    /// still carries the key is detached from it first, so stale bytes can never feed the
+    /// fresh decoder, which starts again from the block's first byte.
+    fn drop_partial_block(&mut self, key: BlockKey) {
+        self.stopped_blocks.push(key);
+        self.retire_stopped_blocks();
+        let Some(cb) = self.blocks.remove(&key) else {
+            return;
+        };
+        debug_assert_eq!(cb.pins, 0, "a pinned block always reaches its horizon");
+        Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+        if let BlockState::Complete { mut buf, .. } = cb.state {
+            let cap = buf.capacity();
+            if cap > 0
+                && self.block_buf_pool.len() < 4
+                && cap <= self.cfg.arena_bytes.saturating_sub(self.arena_used)
+            {
+                buf.clear();
+                self.pool_bytes += cap;
+                self.arena_used += cap;
+                self.block_buf_pool.push(buf);
+            }
+        }
+        if let Some(q) = self.query.as_mut() {
+            q.stats.early_stop.partial_refetches += 1;
+        }
+        self.assert_arena_accounting();
     }
 
     fn evict_for(
@@ -2965,8 +3279,11 @@ impl Engine {
             let bpp = q.output.format.bytes_per_pixel();
 
             debug_assert_eq!(out.len(), if histogram_only { 0 } else { h * w * bpp });
-            let ramp = (q.output.format == PixelFormat::Rgba8)
-                .then(|| q.output.ramp.unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0)));
+            let ramp = (q.output.format == PixelFormat::Rgba8).then(|| {
+                q.output
+                    .ramp
+                    .unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0))
+            });
             let clip =
                 tile.and_then(|t| q.native_hist.as_ref().map(|h| &h.masks[t.tile_id as usize]));
             let mut unit_sketch = clip
@@ -3014,14 +3331,23 @@ impl Engine {
                         }
                         QueryProgram::Rgb { programs, stretch } => {
                             let reg_r = self.frame.eval_chunk(&programs[0], views, cx0, len);
-                            let (r_f, r_m, r_s) =
-                                (self.frame.f[reg_r], self.frame.m[reg_r], self.frame.s[reg_r]);
+                            let (r_f, r_m, r_s) = (
+                                self.frame.f[reg_r],
+                                self.frame.m[reg_r],
+                                self.frame.s[reg_r],
+                            );
                             let reg_g = self.frame.eval_chunk(&programs[1], views, cx0, len);
-                            let (g_f, g_m, g_s) =
-                                (self.frame.f[reg_g], self.frame.m[reg_g], self.frame.s[reg_g]);
+                            let (g_f, g_m, g_s) = (
+                                self.frame.f[reg_g],
+                                self.frame.m[reg_g],
+                                self.frame.s[reg_g],
+                            );
                             let reg_b = self.frame.eval_chunk(&programs[2], views, cx0, len);
-                            let (b_f, b_m, b_s) =
-                                (self.frame.f[reg_b], self.frame.m[reg_b], self.frame.s[reg_b]);
+                            let (b_f, b_m, b_s) = (
+                                self.frame.f[reg_b],
+                                self.frame.m[reg_b],
+                                self.frame.s[reg_b],
+                            );
                             pack_rgb_rgba8(
                                 &r_f, &r_m, r_s, &g_f, &g_m, g_s, &b_f, &b_m, b_s, len, stretch,
                                 dst,
@@ -3035,7 +3361,10 @@ impl Engine {
                 // Reprojected path: assemble halo-padded SourceWindow per input, compute
                 // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
                 // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
-                let meta = plan.reproj_meta.as_ref().expect("reprojected plan must have reproj_meta");
+                let meta = plan
+                    .reproj_meta
+                    .as_ref()
+                    .expect("reprojected plan must have reproj_meta");
                 let mut windows: Vec<SourceWindow> = Vec::with_capacity(warps.len());
                 for warp in warps {
                     let sw = warp.src_rect.width() as usize;
@@ -3138,7 +3467,11 @@ impl Engine {
                         })
                         .collect();
 
-                    evaluate(&row_views, 0, &mut out[local_y * w * bpp..(local_y + 1) * w * bpp]);
+                    evaluate(
+                        &row_views,
+                        0,
+                        &mut out[local_y * w * bpp..(local_y + 1) * w * bpp],
+                    );
                 }
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
                 let sketch = unit_sketch.as_mut().expect("camera analytics unit");
@@ -3185,12 +3518,19 @@ impl Engine {
                             continue;
                         }
                         let len = end - x;
-                        let program = q.program.scalar().expect("camera histograms are scalar-only");
+                        let program = q
+                            .program
+                            .scalar()
+                            .expect("camera histograms are scalar-only");
                         let reg = self.frame.eval_chunk(program, &row_views, tile_x + x, len);
-                        let ranges = spans
-                            .iter()
-                            .take_while(|s| (s.start as usize) < end)
-                            .map(|s| (s.start as usize).saturating_sub(x)..(s.end as usize).min(end) - x);
+                        let ranges =
+                            spans
+                                .iter()
+                                .take_while(|s| (s.start as usize) < end)
+                                .map(|s| {
+                                    (s.start as usize).saturating_sub(x)
+                                        ..(s.end as usize).min(end) - x
+                                });
                         if histogram_only {
                             for span in ranges {
                                 strip_hist.accumulate(&self.frame, reg, span.start, span.end);
@@ -3297,7 +3637,10 @@ impl Engine {
             }
             if drop_now {
                 if let Some(removed) = self.blocks.remove(&key) {
-                    Self::release_arena_bytes(&mut self.arena_used, removed.state.allocated_bytes());
+                    Self::release_arena_bytes(
+                        &mut self.arena_used,
+                        removed.state.allocated_bytes(),
+                    );
                 }
             }
         }
@@ -3308,6 +3651,10 @@ impl Engine {
                 q.largest_admitted_output = 0;
             }
             q.completed_units.insert(unit_id);
+            q.resolve_coarse(
+                usize::from((unit_id.0 as usize) < q.coarse_units),
+                self.clock_ms,
+            );
             q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let (Some(native), Some(t), Some(sketch)) = (&mut q.native_hist, tile, unit_sketch) {
@@ -3325,6 +3672,7 @@ impl Engine {
             }
             if !histogram_only && q.stats.first_emit_at_block_bytes.is_none() {
                 q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
+                q.stats.timeline.first_emit_ms = Self::since(self.clock_ms, q.submitted_ms);
             }
         }
 
@@ -3339,11 +3687,15 @@ impl Engine {
             if let (Some(f), Some(plan)) = (&mut q.frontier, &q.plan) {
                 let t = tile.tile_id as usize;
                 let skipped = f.observe(t, out_rect, &data, plan);
-                if let (Some((scene, spec, invalid)), Target::Mosaic { scenes, .. }, Some(program)) =
-                    (f.completed(t), &q.target, q.program.scalar())
+                if let (
+                    Some((scene, spec, invalid)),
+                    Target::Mosaic { scenes, .. },
+                    Some(program),
+                ) = (f.completed(t), &q.target, q.program.scalar())
                 {
                     let key = (spec.primary_ifd, spec.tx, spec.ty);
-                    self.validity.insert(&scenes[scene].inputs, program, key, invalid);
+                    self.validity
+                        .insert(&scenes[scene].inputs, program, key, invalid);
                 }
                 if !skipped.is_empty() {
                     self.skip_units(skipped);

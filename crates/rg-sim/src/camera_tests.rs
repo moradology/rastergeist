@@ -565,8 +565,8 @@ fn native_camera_grid_mismatch_propagates_typed_poll_code_before_block_io() {
     assert_eq!(err.poll_code(), -2);
 }
 
-mod histogram;
 mod deep_zoom;
+mod histogram;
 
 #[test]
 fn cap_and_seam_meshes_pair_shared_edges_after_packing() {

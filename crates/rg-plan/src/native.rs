@@ -98,7 +98,7 @@ pub(super) fn resolve_cached_grid(
 }
 
 /// Work required for a tile in the native manifest.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeTileMode {
     Skip,
     Display,

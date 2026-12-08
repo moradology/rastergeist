@@ -196,6 +196,13 @@ pub struct PlannedBlock {
     pub total_uses: u32,
     /// Sorted list of `order_idx` positions in `π` that use this block (for Belady's MIN).
     pub use_positions: Vec<usize>,
+    /// Exact row horizon: `max(dep.row_end)` over every unit that reads this block,
+    /// including resampling halos. Rows at or past it are never read by this plan, so a
+    /// decoder may stop there. Blocks of displayed native tiles (which also source the
+    /// GPU gutters) use the whole block height: GPU residency is granted only to
+    /// physically complete, validated blocks. `HistogramOnly` units of already-resident
+    /// tiles read their valid rows only.
+    pub needed_rows: u32,
 }
 
 /// Offline Belady's MIN simulation report computed *before* fetching a single byte.
@@ -637,6 +644,7 @@ impl Plan {
                     spec,
                     total_uses: 0,
                     use_positions: Vec::new(),
+                    needed_rows: 0,
                 });
                 if seen_in_unit.insert(key) {
                     pb.total_uses += 1;
@@ -644,6 +652,18 @@ impl Plan {
                     self.block_to_units.entry(key).or_default().push(unit_id);
                     min_unit_bytes += decoded_bytes(spec);
                 }
+                let row_end = y_end - ty * th;
+                // A native GPU tile becomes resident across queries only once its block is
+                // physically complete and validated (trailer and checksum included), so a
+                // displayed tile's horizon is the whole block (gutters sample those same
+                // textures). A HistogramOnly unit serves a tile that is already resident and
+                // reads only its valid rows, never the TIFF padding below them.
+                let horizon = if native_tile.is_some() && format.is_some() {
+                    spec.height
+                } else {
+                    row_end
+                };
+                pb.needed_rows = pb.needed_rows.max(horizon);
 
                 let band_offset = match ifd.planar_config {
                     PlanarConfig::Chunky => binding.band,
@@ -654,7 +674,7 @@ impl Plan {
                     block: key,
                     tile_x_off: vis.x0 - tx * tw,
                     row_start: y - ty * th,
-                    row_end: y_end - ty * th,
+                    row_end,
                     band_offset,
                     block_origin_x: tx * tw,
                     block_origin_y: ty * th,
@@ -916,6 +936,7 @@ impl Plan {
                                     spec,
                                     total_uses: 0,
                                     use_positions: Vec::new(),
+                                    needed_rows: 0,
                                 });
                                 if seen_in_unit.insert(key) {
                                     pb.total_uses += 1;
@@ -926,8 +947,10 @@ impl Plan {
 
                                 let block_y0 = ty * th;
                                 let row_start = src_rect.y0.saturating_sub(block_y0);
+                                // src_rect already includes the resampling halo.
                                 let row_end =
                                     (src_rect.y1.saturating_sub(block_y0)).min(spec.height);
+                                pb.needed_rows = pb.needed_rows.max(row_end);
 
                                 deps.push(BlockDep {
                                     input_idx: inp_idx as u8,

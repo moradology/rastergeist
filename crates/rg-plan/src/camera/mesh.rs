@@ -58,11 +58,20 @@ impl TileMesh {
         vertices: Vec<MeshVertex>,
         indices: Vec<u16>,
     ) -> Self {
-        let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
         for v in &vertices {
             for (axis, hi) in v.off_hi.into_iter().enumerate() {
                 let d = v.offset()[axis];
-                bounds[axis] = bounds[axis].min(if f64::from(hi) > d { hi.next_down() } else { hi });
+                bounds[axis] = bounds[axis].min(if f64::from(hi) > d {
+                    hi.next_down()
+                } else {
+                    hi
+                });
                 bounds[axis + 2] =
                     bounds[axis + 2].max(if f64::from(hi) < d { hi.next_up() } else { hi });
             }
@@ -900,7 +909,14 @@ mod tests {
                 width: 100,
                 height: 100,
             };
-            let mut b = Builder::new(&proj, tile, &Domain::Regular(2f64.powi(-20)), 8, camera, &[]);
+            let mut b = Builder::new(
+                &proj,
+                tile,
+                &Domain::Regular(2f64.powi(-20)),
+                8,
+                camera,
+                &[],
+            );
             let corners = [[0., 0.], [512., 0.], [128., 128.]].map(|uv| b.sample(uv));
             let reference_x = corners[0].world.unwrap()[0];
             let indices = corners.map(|p| b.vertex(p, reference_x).unwrap());

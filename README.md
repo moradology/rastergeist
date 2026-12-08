@@ -8,6 +8,7 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 ## Highlights
 
 - **Push-incremental sub-block streaming:** Monotone row-watermark decoders (`Uncompressed`, streaming `DEFLATE` + TIFF Predictors 2 & 3, `Zstd`) start computing and emitting fragments *before* compressed tiles or HTTP responses finish downloading.
+- **Early-stop inflate:** each block is decoded only to the last row any output reads, then its HTTP range is cancelled. A 64-row window in a 1024-row tile inflates 6.25% of the rows (14.8× faster warm completion) and stops engine ingestion after 7% of the compressed stream ([benchmark](#early-stop-streaming-inflate)).
 - **Primitive SSA DAG + CSE + 256-lane SIMD128 VM:** Compose expressions from primitives (`+`, `-`, `*`, `/`, `>`, `<`, `where`, `clamp`, `abs`, `sqrt`, `log10`, `coalesce`); CSE deduplicates band loads and repeated subexpressions automatically with an explicit 3-state validity algebra (never `NaN`-as-nodata).
 - **Exact liveness & Belady's MIN arena:** Static bipartite graph (`source blocks ↔ output units`) with atomic consumer-side admission, engine-wide warm LRU cache, reusable block/fragment buffer pools, and streaming HTTP range coalescing ($O(1)$ gap discard).
 - **Zero `wasm-bindgen`, zero frameworks:** Thin raw `extern "C"` WASM boundary (`+simd128,+bulk-memory`, `wasm-opt -O3`) driven by a Web Worker with a single 64 KiB ingest slab and dual-texture zero-copy WebGL2 `texSubImage2D` compositing.
@@ -137,6 +138,121 @@ Texture residency follows ordered source IDs, bands and expression bytes across 
 Run `cargo run --release -p rg-sim --example mosaic_bench` to compare sequential and mosaic execution on the same HTTP/1.1 link. The WebGL2 readback instructions are in [native_mosaic.mjs](js/tests/native_mosaic.mjs).
 
 Mosaics with viewport analytics stay responsive at high scene counts. Planning is staged across bounded polls: scene layouts are fitted one step at a time and published as geometry only (`NativeView`), then exact occlusion masks are built a few tiles per poll, at a cost that grows with footprint edge length rather than overlap area. No single poll grows with the scene count. The worker bounds every synchronous stretch to one frame slice, upload backpressure always has a release path, and network waits have deadlines. The client deduplicates (`requestRender`) and coalesces (`scheduleRender`) render submissions. [docs/responsiveness.md](docs/responsiveness.md) describes these invariants and how a new integration inherits them. `node js/tests/bench_mosaic_first_paint.mjs` measures first paint against the audit scenarios.
+
+## Early-stop streaming inflate
+
+**TTFC** (time to first useful coverage) is the time until the whole view is covered, at
+coarse resolution when the view has a coarse pass. **First strip** is the time to the first
+output row band. Streaming decoders already make the first strip early. Early stop shortens
+completion: each block is decoded only to the last row any output reads.
+
+- **Row horizon.** For every block the planner records `needed_rows`, the largest `row_end`
+  of any unit that reads it. Resampling halos are part of each unit's source rectangle, so
+  bilinear taps are counted. A displayed native GPU tile (which also sources the gutters)
+  uses the whole block, because a tile becomes resident only once its block is physically
+  complete and validated. A `HistogramOnly` unit of an already-resident tile reads its valid
+  rows only.
+- **Decoder.** `StreamBlockDecoder::with_stop_row(Some(n))` stops DEFLATE, LZW, Zstd and
+  uncompressed decoding at row `n`. Nothing past `n × stride` is written or un-predicted.
+  DEFLATE's output window ends at `n`, an LZW phrase that crosses `n` is cut there, and Zstd
+  stops inside a block: the vendored ruzstd's `BlockDecodingStrategy::BlockPrefix` ends RLE
+  fills, raw copies and sequence execution at the limit. `Some(n ≥ height)` behaves exactly
+  like `None`, including trailer validation. `extend_stop_row` only raises the horizon.
+- **Network.** A block that reaches its horizon is marked done in every range carrying it.
+  A range is cancelled (`Action::Cancel`) only when all of its blocks are done, so a
+  coalesced range keeps streaming while any block needs rows. Over HTTP/2 the first-paint
+  split never adds a suffix GET for a block that will stop early.
+- **Cache safety.** A stopped block is cached with its decoded row count, and rows past it
+  cannot be read. A deeper view decodes the block again from byte 0 once admission is
+  feasible. A shallower view reuses it. A native tile is reported complete only for a
+  full-height block.
+- **Telemetry.** `QueryStats::early_stop` reports `early_stop_blocks`, `rows_saved`,
+  `rows_decoded`, `fetches_cancelled`, `bytes_cancelled` and `partial_refetches`.
+  `QueryStats::timeline` reports `first_emit_ms`, `coarse_coverage_ms` and `complete_ms`. The
+  worker feeds `performance.now()` through `rg_set_clock_ms` and reports both in its `done`
+  stats (`rg_last_early_stop`, `rg_last_timeline`). `Config::early_stop = false` decodes
+  whole tiles.
+
+### Benchmark
+
+`cargo run --release -p rg-sim --example ttfc_bench` prints its methodology, every table
+below, and 24 pass/fail gates.
+
+- **Data.** Synthetic Sentinel-2-like uint16 reflectance, written by cogzilla-tiff with
+  DEFLATE and Predictor 2 (2.12:1).
+- **warm.** Every byte is local and fed in 64 KiB slabs. Times are engine CPU, shown as
+  median ±half-IQR of 61 interleaved runs (21 for polar) on an Apple M5. They vary by
+  machine and load.
+- **HTTP/1.1.** 60 ms to first byte, 40 Mbit/s shared, 6 connections, 16 KiB reads. Times
+  are network-only and deterministic, so they reproduce to the digit; engine CPU is listed
+  separately.
+- **Modes.** Each scenario compares early stop with full-tile streaming on the same engine.
+  The whole-tile decoder row models a reader that downloads the whole tile and inflates it
+  with cogzilla before emitting anything.
+- **Wire bytes.** These count what crossed the link. On a real link the read in flight when
+  a range is cancelled still arrives; this model cancels on a read boundary.
+
+**64×64 window, rows 0–64, in a 1024×1024 tile (967 KiB compressed)**
+
+| Link | Decoder | First strip | Complete | Engine CPU | Rows inflated | Wire |
+|---|---|--:|--:|--:|--:|--:|
+| warm | early stop | 0.35 ±0.02 ms | **0.35 ±0.02 ms** | **0.35 ms** | **64** | local |
+| warm | full-tile streaming | 0.34 ±0.00 ms | 5.17 ±0.08 ms | 5.17 ms | 1024 | local |
+| warm | whole-tile decoder | 3.37 ±0.04 ms | 3.37 ±0.04 ms | 3.37 ms | 1024 | local |
+| HTTP/1.1 | early stop | 66.6 ms | **73.1 ms** | 0.39 ms | **64** | **64.0 KiB** |
+| HTTP/1.1 | full-tile streaming | 66.6 ms | 258.1 ms | 5.56 ms | 1024 | 967.4 KiB |
+| HTTP/1.1 | whole-tile decoder | 258.1 ms + inflate | 258.1 ms + inflate | 3.37 ms | 1024 | 967.4 KiB |
+
+- **From streaming (either mode):** the first strip arrives 3.9× sooner than the whole-tile
+  decoder over HTTP/1.1 and about 9.6× sooner warm.
+- **From early stop:** completion is 3.5× sooner over simulated HTTP/1.1 and 14.8× sooner warm, with
+  16× fewer rows inflated and 93.4% fewer engine-received bytes (ideal cancel; real HTTP/1.1 links
+  also carry up to ~1 BDP of bytes already in flight when an abort fires, and incur a TCP+TLS reset
+  on the cancelled connection).
+
+**Same tile, 64×64 windows at different depths (early stop / full-tile)**
+
+| Rows | Rows inflated | Saved | Warm complete (ms) | HTTP complete (ms) | Wire (KiB) | Exact |
+|---|--:|--:|--:|--:|--:|:-:|
+| 0–64 | 64 / 1024 | 93.8% | 0.35 ±0.02 / 5.24 ±0.10 | 73.1 / 258.1 | 64.0 / 967.4 | yes |
+| 512–576 | 576 / 1024 | 43.8% | 2.93 ±0.05 / 5.22 ±0.09 | 174.7 / 258.1 | 560.0 / 967.4 | yes |
+| 960–1024 | 1024 / 1024 | 0% | 5.19 ±0.09 / 5.20 ±0.07 | 258.1 / 258.1 | 967.4 / 967.4 | yes |
+
+At the bottom of the tile nothing is saved. The bytes and HTTP time are identical to the
+full decode, and the warm times are equal within noise. Every output pixel matches the
+whole-tile decode.
+
+**Polar coarse-to-fine view (EPSG:3413 → EPSG:3857, 4096² at 10 m, 1024² tiles + overviews)**
+
+Screen patches draw a 192×128 coarse pass from an overview, then a 768×512 full-resolution
+pass centred where four tiles meet near 79°N.
+
+| Link | Path / decoder | First strip | Coarse done | Fine complete | Rows | Engine-received |
+|---|---|--:|--:|--:|--:|--:|
+| warm | patches, early stop | 4.83 ±0.10 ms | **5.87 ±0.13 ms** | **40.6 ±0.32 ms** | **3315** | local |
+| warm | patches, full-tile | 4.82 ±0.05 ms | 8.96 ±0.08 ms | 51.1 ±0.37 ms | 5120 | local |
+| HTTP/1.1 | patches, early stop | 194.3 ms | **220.6 ms** | **932.4 ms** | **3315** | **3967 KiB** |
+| HTTP/1.1 | patches, full-tile | 194.3 ms | 328.5 ms | 1180.8 ms | 5120 | 5180 KiB |
+| HTTP/1.1 | native tiles, early stop on or off † | 86.2 ms | 975.7 ms | 1828.0 ms | 8192 | 8340 KiB |
+
+- Early stop finishes the coarse query 1.49× sooner over simulated HTTP/1.1 (1.53× warm) and
+  finishes the fine view 1.27× sooner, with 35% fewer rows and 23% fewer engine-received bytes
+  (ideal cancel). The first strip is unchanged.
+- The early-stop patches are bit-identical to the full-tile patches.
+- † Native GPU tiles are exempt from early stop, so on and off are identical. Their times
+  come from the engine's own `timeline`; their coarse milestone is `coarse_coverage_ms`.
+
+**Panning down after an early stop (one engine, warm cache, HTTP/1.1)**
+
+| Step | Window | Rows inflated | Re-fetches | Wire | Time | Corrupt or missing rows |
+|---|---|--:|--:|--:|--:|--:|
+| 1 | rows 0–64 | 64 | 0 | 64.0 KiB | 73.1 ms | 0 |
+| 2 | rows 0–256 | 256 | 1 | 256.0 KiB | 112.4 ms | 0 |
+| 3 | full tile | 1024 | 1 | 967.4 KiB | 258.1 ms | 0 |
+| 4 | rows 0–64 again | 0 | 0 | 0 | 0 ms (cache) | 0 |
+
+Each deeper view re-fetches the block from byte 0. The three views move 1287 KiB in total,
+against 967 KiB for a single full-tile view. Every row matches the whole-tile decode.
 
 ## GPU pan cache
 

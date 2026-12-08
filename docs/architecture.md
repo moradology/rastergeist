@@ -16,6 +16,7 @@ The original vision — organizing raster computation around the **flow and life
    - Every `BlockDecoder` is **push-incremental** (`push_bytes(&[u8]) -> advances row watermark`).
    - Unit readiness is a single uniform rule: `∀ dep (block, rows): watermark(block) ≥ rows.end`.
    - Streaming codecs (uncompressed, DEFLATE/LZW/Zstd on tall strips or 1024² tiles, coalesced multi-tile GETs) advance the watermark mid-download; whole-blob codecs (LERC) jump `0 → H` on their final byte. No special-case scheduler paths.
+   - The same rule bounds work from above: a block's horizon is `needed_rows(b) = max_{u ∋ b} rows.end` over the plan (full height for native GPU tiles). Its decoder stops inflating and un-predicting at that row, and a range is cancelled once every block it carries is settled. A cached block settled at `r < needed_rows` for a later plan is decoded again from its first byte, never extended from partial state.
 3. **Single-worker latency reality:**
    $$T \approx \max(T_{\text{net}},\; T_{\text{decode}} + T_{\text{compute}} + T_{\text{pack}})$$
    Only network I/O overlaps for free on one Web Worker. Because WASM DEFLATE (~100–200 MPx/s) is ~5–10× slower than SIMD128 arithmetic (~0.5–1+ GPx/s), the complexity budget goes to **I/O planning, incremental decode, and exact memory lifetimes**, not runtime WASM JIT codegen.

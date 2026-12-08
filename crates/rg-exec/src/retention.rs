@@ -161,7 +161,8 @@ impl Engine {
         }
         self.network.end(id, false);
         if let Some(q) = self.query.as_mut()
-            && q.awaiting_first_headers.is_some_and(|(first, _)| first == id)
+            && q.awaiting_first_headers
+                .is_some_and(|(first, _)| first == id)
         {
             q.awaiting_first_headers = None;
         }
@@ -368,11 +369,20 @@ mod tests {
     #[test]
     fn registered_origin_transport_sets_the_initial_drain_policy() {
         let mut engine = Engine::new(Config::default());
-        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::default());
+        assert_eq!(
+            engine.initial_drain_policy(SourceId(1)),
+            DrainPolicy::default()
+        );
         engine.set_transport(SourceId(1), 7, crate::Transport::Multiplexed);
-        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::MULTIPLEXED);
+        assert_eq!(
+            engine.initial_drain_policy(SourceId(1)),
+            DrainPolicy::MULTIPLEXED
+        );
         engine.set_transport(SourceId(1), 7, crate::Transport::Http1 { connections: 6 });
-        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::default());
+        assert_eq!(
+            engine.initial_drain_policy(SourceId(1)),
+            DrainPolicy::default()
+        );
     }
 
     #[test]
