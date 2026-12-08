@@ -588,8 +588,10 @@ async function runQuery(msg) {
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
   nativeMode = type === "nativeTiles3857";
-  if (slowMo !== lastSlow && slowMo === "paced") replay++;
-  if (slowMo !== lastSlow && ["net1", "net02", "step"].includes(slowMo)) {
+  const isNetSlow = ["net1", "net02", "step"].includes(slowMo);
+  const shouldReplay = msg.forceReplay || slowMo !== lastSlow;
+  if (shouldReplay && slowMo === "paced") replay++;
+  if (shouldReplay && isNetSlow) {
     // Deliberately start the network demonstration cold, including displayed rows.
     const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
     if (!replacement) throw Error("Failed to recreate the streaming engine");
@@ -721,7 +723,7 @@ async function runQuery(msg) {
   let lastProgressPost = 0;
   let done = false;
 
-  let viewSeen = false, stripBytes = 0, frameQuota = 2, paceGate = null;
+  let viewSeen = false, stripBytes = 0, frameQuota = 1, paceGate = null;
   const waitForSlice = async () => {
     while (paceGate && runId === activeRunId) await paceGate;
     if (slowMo === "step" && viewSeen && runId === activeRunId) {
@@ -755,11 +757,12 @@ async function runQuery(msg) {
           sourceIdToUrl.get(sourceId),
           offset,
           len,
-          throttleMbps,
+          viewSeen ? throttleMbps : 0,
           slowMo, waitForSlice,
           pump,
           () => done,
           (n) => { totalBytesIn += n; },
+          () => viewSeen,
         );
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
@@ -831,10 +834,10 @@ async function runQuery(msg) {
           });
         }
         if (slowMo === "paced" && --frameQuota === 0) {
-          paceGate = new Promise((resolve) => requestAnimationFrame(resolve));
+          paceGate = new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           paceGate.then(() => {
             paceGate = null;
-            frameQuota = 2;
+            frameQuota = 1;
             pump();
           });
           break;
@@ -937,7 +940,7 @@ async function runQuery(msg) {
   pump();
 }
 
-async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes) {
+async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes, isViewSeen = () => true) {
   const ctrl = new AbortController();
   activeControllers.set(fetchId, ctrl);
   const endInclusive = offset + len - 1n;
@@ -969,7 +972,7 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
     const reader = resp.body.getReader();
     const bytesPerMs = throttleMbps > 0 ? (throttleMbps * 1_000_000) / 8 / 1000 : 0;
     const throttleSlice = throttleMbps > 0 ? Math.max(throttleMbps<=0.25 ? 1024 : 4096, Math.floor(bytesPerMs * 16)) : INGEST_SLAB_BYTES;
-    const maxSlice = Math.min(slowMo==="step" ? 1024 : INGEST_SLAB_BYTES, throttleSlice);
+    const maxSlice = Math.min(slowMo === "step" && isViewSeen() ? 1024 : INGEST_SLAB_BYTES, throttleSlice);
 
     while (true) {
       const { value, done } = await reader.read();

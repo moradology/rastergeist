@@ -137,8 +137,12 @@
       <div>
         <label for="slow">Slow-Mo</label>
         <select id="slow"><option value="off">Off</option><option value="net1">Net 1 Mbps</option>
-          <option value="net02">Net 0.2 Mbps</option><option value="paced">Paced reveal · 2 strips/frame</option>
-          <option value="step">Step · press . for one ingest slice</option></select>
+          <option value="net02">Net 0.2 Mbps</option><option value="paced">Paced reveal · 1 strip / 2 frames</option>
+          <option value="step">Step · click Step or press .</option></select>
+        <div class="btns" id="slowBtns" style="margin-top:6px" hidden>
+          <button id="replayBtn" class="secondary" type="button">Replay</button>
+          <button id="stepBtn" class="primary" type="button" hidden>Step (+1 KiB)</button>
+        </div>
       </div>
       <div class="btns">
         <button id="applyBtn" class="primary">Apply Expr</button>
@@ -325,7 +329,7 @@
         cam.cy = y;
         cam.res = sc.res;
       }
-      submitViewport();
+      submitViewport($("slow").value !== "off");
     }
 
     function getViewSize() {
@@ -407,9 +411,17 @@
       return b + " B";
     }
 
-    function submitViewport() {
+    function syncSlowUi() {
+      const v = $("slow").value;
+      const on = mode === "native" && v !== "off";
+      $("slowBtns").hidden = !on;
+      $("stepBtn").hidden = !(on && v === "step");
+    }
+
+    function submitViewport(forceReplay = false) {
       if (!workerReady || !validStyle()) return;
       saveHash();
+      syncSlowUi();
       panQuery=panPending; panPending=false;
       const formula = $("exprInput").value.trim() || activeScene.expr;
       let irBytes;
@@ -427,6 +439,7 @@
       worker.postMessage({
         type: mode==="native" ? "nativeTiles3857" : "viewport3857",
         mesh:$("mesh").checked,slowMo:mode==="native" ? $("slow").value : "off",
+        forceReplay: Boolean(forceReplay),
         sources: activeScene.sources,
         irBytes,
         bounds,
@@ -445,7 +458,7 @@
       if (submitTimer) clearTimeout(submitTimer);
       submitTimer = setTimeout(() => {
         submitTimer = null;
-        submitViewport();
+        submitViewport(false);
       }, delayMs);
     }
 
@@ -477,7 +490,7 @@
       activePointerId = null;
       wrap.classList.remove("dragging");
       if (submitTimer) { clearTimeout(submitTimer); submitTimer = null; }
-      submitViewport();
+      submitViewport(false);
     };
     wrap.addEventListener("pointerup", endDrag);
     wrap.addEventListener("pointercancel", endDrag);
@@ -506,10 +519,12 @@
       cam.cx = x;
       cam.cy = y;
       cam.res = activeScene.res;
-      submitViewport();
+      submitViewport($("slow").value !== "off");
     };
     $("scene").onchange = (e) => selectScene(e.target.value, true);
-    $("applyBtn").onclick = submitViewport;
+    $("applyBtn").onclick = () => submitViewport(false);
+    $("replayBtn").onclick = () => submitViewport(true);
+    $("stepBtn").onclick = () => worker.postMessage({ type: "netStep" });
     function styleChanged() {
       if (!validStyle()) return;
       saveHash();
@@ -526,7 +541,7 @@
       mode = next;
       $("fallback").hidden = true;
       modeControls();
-      submitViewport();
+      submitViewport($("slow").value !== "off");
     }
     $("native").onclick = () => switchMode("native");
     $("patches").onclick = () => switchMode("patches");
@@ -535,7 +550,7 @@
       drawTileGrid();
       worker.postMessage({ type: "mesh", enabled: $("mesh").checked });
     };
-    $("slow").onchange = submitViewport;
+    $("slow").onchange = () => { $("slow").blur(); syncSlowUi(); submitViewport(true); };
     window.addEventListener("keydown", (e) => {
       if (e.ctrlKey || e.altKey || e.metaKey || e.target.matches("input,textarea,select")) return;
       if (e.key.toLowerCase() === "m") switchMode(mode === "native" ? "patches" : "native");
@@ -543,7 +558,8 @@
       if (e.key.toLowerCase() === "s" && mode === "native") {
         const slow = $("slow");
         slow.selectedIndex = (slow.selectedIndex + 1) % slow.options.length;
-        submitViewport();
+        syncSlowUi();
+        submitViewport(true);
       }
       if (e.key === "." && mode === "native" && $("slow").value === "step") {
         worker.postMessage({ type: "netStep" });
@@ -597,7 +613,7 @@
       }
       if (m.type === "ready") {
         workerReady = true;
-        submitViewport();
+        submitViewport($("slow").value !== "off");
       } else if (m.type === "progress") {
         const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
         $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
