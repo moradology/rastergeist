@@ -360,7 +360,7 @@ impl Dag {
         let mut node_reg: BTreeMap<NodeId, u8> = BTreeMap::new();
         let mut reg_in_use = [false; MAX_REGS];
         let mut max_reg = 0u8;
-        let mut num_inputs = 0u8;
+        let mut num_inputs = 0u16;
         let mut insns: Vec<Insn> = Vec::with_capacity(order.len());
 
         for (pos, &nid) in order.iter().enumerate() {
@@ -392,7 +392,7 @@ impl Dag {
                     scale_bits,
                     add_offset_bits,
                 } => {
-                    num_inputs = num_inputs.max(input_idx + 1);
+                    num_inputs = num_inputs.max(u16::from(input_idx) + 1);
                     Insn::LoadBand {
                         dst,
                         input_idx,
@@ -769,7 +769,7 @@ pub struct Program {
     pub insns: Vec<Insn>,
     pub output_reg: u8,
     pub num_regs: u8,
-    pub num_inputs: u8,
+    pub num_inputs: u16,
 }
 
 impl Program {
@@ -815,6 +815,12 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_u8_expression_slot_requires_256_bindings() {
+        let program = Program::compile(&Expr::band(255)).unwrap();
+        assert_eq!(program.num_inputs, 256);
+    }
 
     #[test]
     fn same_bytecode_compares_float_immediate_bits() {

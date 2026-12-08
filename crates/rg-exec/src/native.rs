@@ -72,6 +72,8 @@ impl std::ops::Deref for StripData {
 
 /// Canonical reduction order (IFD, tile row, tile column).
 type TileKey = (u16, u32, u32);
+/// Mosaics reduce scene by scene in painter order. A single layer is group 0.
+type GroupKey = (usize, TileKey);
 
 fn tile_key(t: NativeTileSpec) -> TileKey {
     (t.primary_ifd, t.ty, t.tx)
@@ -257,26 +259,43 @@ impl TileReduction {
 
 pub(super) struct NativeHistogram {
     pub masks: Vec<ClipMask>,
-    sums: BTreeMap<TileKey, TileReduction>,
-    layer: Option<u64>,
+    sums: BTreeMap<GroupKey, TileReduction>,
+    /// Group (mosaic painter index) of each manifest tile ID.
+    groups: Vec<usize>,
+    /// Cache layer of each group.
+    layers: BTreeMap<usize, u64>,
 }
 
 impl NativeHistogram {
     pub(super) fn new(
-        mut masks: Vec<ClipMask>,
+        masks: Vec<ClipMask>,
         tiles: &[NativeTileSpec],
         cache: &mut HistogramCache,
         layer: Option<u64>,
     ) -> Self {
+        let groups = vec![0; masks.len()];
+        let layers = layer.map(|id| (0, id)).into_iter().collect();
+        Self::grouped(masks, tiles, groups, layers, cache)
+    }
+
+    /// `groups[tile_id]` selects the cache layer for each tile's reduction.
+    pub(super) fn grouped(
+        mut masks: Vec<ClipMask>,
+        tiles: &[NativeTileSpec],
+        groups: Vec<usize>,
+        layers: BTreeMap<usize, u64>,
+        cache: &mut HistogramCache,
+    ) -> Self {
         let mut sums = BTreeMap::new();
         for &tile in tiles {
+            let group = groups[tile.tile_id as usize];
             let key = tile_key(tile);
             let mask = &mut masks[tile.tile_id as usize];
             if matches!(mask, ClipMask::Full)
-                && let Some(hit) = layer.and_then(|id| cache.lookup((id, key)))
+                && let Some(hit) = layers.get(&group).and_then(|&id| cache.lookup((id, key)))
             {
                 sums.insert(
-                    key,
+                    (group, key),
                     TileReduction {
                         hist: Some(hit),
                         ..Default::default()
@@ -285,7 +304,12 @@ impl NativeHistogram {
                 *mask = ClipMask::Empty;
             }
         }
-        Self { masks, sums, layer }
+        Self {
+            masks,
+            sums,
+            groups,
+            layers,
+        }
     }
 
     pub(super) fn add_strip(
@@ -295,9 +319,10 @@ impl NativeHistogram {
         y1: u32,
         partial: TileAnalytics,
     ) {
+        let group = self.groups[tile.tile_id as usize];
         let sum = self
             .sums
-            .entry(tile_key(tile))
+            .entry((group, tile_key(tile)))
             .or_insert_with(|| TileReduction {
                 cache_full: matches!(self.masks[tile.tile_id as usize], ClipMask::Full),
                 ..Default::default()
@@ -313,16 +338,85 @@ impl NativeHistogram {
     }
 
     pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut TileAnalytics) {
-        for (key, tile) in self.sums {
+        for ((group, key), tile) in self.sums {
             debug_assert!(tile.pending.is_empty());
             let hist = tile.hist.expect("tile has a complete row sequence");
             merged.merge(&hist);
             if tile.cache_full
-                && let Some(id) = self.layer
+                && let Some(&id) = self.layers.get(&group)
             {
                 cache.insert((id, key), hist);
             }
         }
+    }
+}
+
+impl NativeStats {
+    pub(super) fn observe_view(&mut self, view: &rg_plan::NativeView) {
+        self.tiles_visible = view.tiles.len() as u64;
+        self.mesh_verts = view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
+        self.mesh_tris = view
+            .tiles
+            .iter()
+            .map(|t| (t.indices.len() / 3) as u64)
+            .sum();
+        self.max_err_micro_px = view.max_err_micro_px.into();
+        self.proj_points = view.proj_points;
+    }
+}
+
+/// Max-min fair HTTP slots across mosaic scenes. A GET belongs to the first
+/// painter scene binding its source; the engine's range table is
+/// authoritative for live requests, and a cursor breaks ties round-robin.
+pub(super) struct SceneSlots {
+    source_scene: BTreeMap<SourceId, usize>,
+    next_scene: usize,
+}
+
+impl SceneSlots {
+    pub fn new<'a>(scenes: impl Iterator<Item = &'a rg_plan::MosaicScene>) -> Self {
+        let mut source_scene = BTreeMap::new();
+        for (scene, spec) in scenes.enumerate() {
+            for input in &spec.inputs {
+                // A shared physical source consumes just one slot per GET.
+                source_scene.entry(input.source).or_insert(scene);
+            }
+        }
+        Self {
+            source_scene,
+            next_scene: 0,
+        }
+    }
+
+    pub fn owner(&self, source: SourceId) -> usize {
+        self.source_scene.get(&source).copied().unwrap_or(usize::MAX)
+    }
+
+    /// Pick among dispatchable candidates `(position, scene)`: the scene with
+    /// the fewest live requests, then the next scene after the cursor. Order
+    /// within a scene is preserved.
+    pub fn choose(
+        &mut self,
+        candidates: impl Iterator<Item = (usize, usize)>,
+        live: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
+        let mut active = BTreeMap::<usize, usize>::new();
+        for scene in live {
+            *active.entry(scene).or_default() += 1;
+        }
+        let mut waiting = BTreeMap::new();
+        for (pos, scene) in candidates {
+            waiting.entry(scene).or_insert(pos);
+        }
+        let (&scene, &pos) = waiting.iter().min_by_key(|&(&scene, _)| {
+            (
+                active.get(&scene).copied().unwrap_or(0),
+                scene < self.next_scene,
+                scene,
+            )
+        })?;
+        self.next_scene = scene.wrapping_add(1);
+        Some(pos)
     }
 }
 
@@ -331,6 +425,22 @@ mod tests {
     use super::*;
     use rg_core::Rect;
     use rg_expr::Expr;
+
+    #[test]
+    fn fair_slots_prefer_the_least_served_scene_then_rotate() {
+        let scenes = [[1, 2], [3, 3]].map(|ids| rg_plan::MosaicScene {
+            inputs: ids.map(|id| InputBinding::auto(SourceId(id), 0)).to_vec(),
+            bounds: None,
+        });
+        let mut slots = SceneSlots::new(scenes.iter());
+        assert_eq!((slots.owner(SourceId(2)), slots.owner(SourceId(3))), (0, 1));
+        // Scene 0 has two live GETs and scene 1 none: scene 1 wins.
+        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [0, 0].into_iter()), Some(4));
+        // Equal service: the cursor moves past scene 1, so scene 0 is next.
+        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(0));
+        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(4));
+        assert_eq!(slots.choose([].into_iter(), [].into_iter()), None);
+    }
 
     #[test]
     fn strips_merge_in_row_order_even_if_the_last_arrives_first() {

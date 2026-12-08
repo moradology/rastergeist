@@ -10,6 +10,49 @@ import { createTexture, NativeBudgetError, linkProgram, GpuLedger } from "./gl_n
 const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
 const MAX_INPUTS = 16;
+// rg_submit_native_mosaic_3857 accepts up to 256 painter scenes of up to 256 inputs each.
+const MAX_MOSAIC_SCENES = 256;
+const MAX_MOSAIC_INPUTS = 4096;
+const NATIVE_TYPES = ["nativeTiles3857", "nativeMosaic3857"];
+
+// Normalize `scenes` (bottom first): each is { url, band?, revision?, bounds3857? } or
+// { inputs: [{ url, band?, revision? }], bounds3857? }. Scalar expressions only.
+function mosaicScenes(msg) {
+  const scenes = msg.scenes;
+  if (!Array.isArray(scenes) || !scenes.length || scenes.length > MAX_MOSAIC_SCENES) {
+    throw Error(`nativeMosaic3857 needs 1..${MAX_MOSAIC_SCENES} scenes`);
+  }
+  if (msg.rgbIrBytes) throw Error("RGB mosaics are not supported; use a scalar expression");
+  const inputs = [], counts = [], envelopes = [];
+  for (const scene of scenes) {
+    const group = scene?.inputs ?? [scene];
+    if (!Array.isArray(group) || !group.length || group.some((i) => typeof i?.url !== "string")) {
+      throw Error("Each mosaic scene needs a `url` or non-empty `inputs` of { url }");
+    }
+    const b = scene.bounds3857;
+    if (b != null && !(Array.isArray(b) && b.length === 4 && b.every(Number.isFinite))) {
+      throw Error("Mosaic scene bounds3857 must be [minX, minY, maxX, maxY]");
+    }
+    inputs.push(...group.map((i) => ({ url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision })));
+    counts.push(group.length);
+    envelopes.push(...(b ?? [NaN, NaN, NaN, NaN]));
+  }
+  if (inputs.length > MAX_MOSAIC_INPUTS) throw Error(`Too many mosaic inputs (${inputs.length} > ${MAX_MOSAIC_INPUTS})`);
+  return { inputs, counts, envelopes };
+}
+
+// Copy `array` into a fresh WASM allocation for the duration of `use(ptr)`.
+function withWasmArray(Type, values, use) {
+  const size = values.length * Type.BYTES_PER_ELEMENT;
+  const ptr = size ? wasm.rg_alloc(size) : 0;
+  if (size && !ptr) throw Error("WASM allocation failed");
+  try {
+    if (size) new Type(memory.buffer, ptr, values.length).set(values);
+    return use(ptr);
+  } finally {
+    if (ptr) wasm.rg_free(ptr, size);
+  }
+}
 
 let wasm = null;
 let memory = null;
@@ -663,7 +706,10 @@ function exactAt(x, y) {
   const r = readF64(10);
   const rgb = kind === 2;
   const packed = r[9];
+  const mosaic = lastQuery?.type === "nativeMosaic3857";
   return {
+    // Painter index of the mosaic scene that answered (topmost valid, else topmost covering).
+    ...(mosaic ? { scene: wasm.rg_last_inspect_scene(handle) } : {}),
     kind: rgb ? "rgb" : "scalar",
     valid: r[0] === 1,
     value: r[1],
@@ -778,7 +824,7 @@ async function submit(msg) {
   try {
     if (!wasm) await ensureWasm();
     if (msg !== lastQuery || epoch !== generation || hidden) return;
-    if (msg.type === "nativeTiles3857" && capabilities.reason) {
+    if (NATIVE_TYPES.includes(msg.type) && capabilities.reason) {
       fallback(msg, capabilities.reason);
     } else runQuery(msg);
   } catch (err) {
@@ -789,6 +835,12 @@ async function submit(msg) {
 }
 
 function fallback(msg, reason) {
+  // Screen Patches composite one source set; a mosaic has no patch fallback.
+  if (msg.type === "nativeMosaic3857") {
+    abortActive();
+    self.postMessage({ type: "error", message: "Native mosaic unavailable: " + reason });
+    return;
+  }
   self.postMessage({ type: "fallback", reason });
   runQuery({ ...msg, type: "viewport3857", slowMo: "off" });
 }
@@ -920,7 +972,7 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "nativeStyle") {
-    if (lastQuery?.type === "nativeTiles3857") {
+    if (NATIVE_TYPES.includes(lastQuery?.type)) {
       if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes")) {
         lastQuery.paletteBytes = null;
       }
@@ -989,7 +1041,7 @@ self.onmessage = async (ev) => {
     }, [pixels.buffer]);
     return;
   }
-  if (["run", "viewport3857", "xyzTile", "nativeTiles3857"].includes(msg.type)) {
+  if (["run", "viewport3857", "xyzTile", ...NATIVE_TYPES].includes(msg.type)) {
     await submit(msg);
   }
 };
@@ -1054,9 +1106,12 @@ function runQuery(msg) {
   const runId = activeRunId, epoch = generation;
   lastNetError = "";
 
+  const mosaic = msg.type === "nativeMosaic3857" ? mosaicScenes(msg) : null;
+  const inputs = mosaic ? mosaic.inputs : msg.inputs;
+  // A mosaic binds its scenes' inputs; any `sources` field is ignored.
+  const sources = mosaic ? inputs.map((i) => i.url) : msg.sources ?? inputs?.map((i) => i.url);
   const {
     type,
-    sources = msg.inputs?.map(i=>i.url),
     irBytes,
     rgbIrBytes = null,
     gamma = 1.0,
@@ -1077,7 +1132,7 @@ function runQuery(msg) {
     rampKind,
   } = msg;
 
-  if (sources.length > MAX_INPUTS) {
+  if (!mosaic && sources.length > MAX_INPUTS) {
     throw Error(`Too many sources (${sources.length} > ${MAX_INPUTS})`);
   }
 
@@ -1089,7 +1144,7 @@ function runQuery(msg) {
   dpr = Math.max(1, msg.dpr ?? 1);
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
-  nativeMode = type === "nativeTiles3857";
+  nativeMode = NATIVE_TYPES.includes(type);
   if (shouldReplay && (cold || slowMo === "paced")) replay++;
   if (replaceEngine) {
     // Deliberately start the network demonstration cold, including displayed rows.
@@ -1101,8 +1156,8 @@ function runQuery(msg) {
   }
   lastSlow = slowMo;
   wasm.rg_set_draining_enabled(handle, slowMo === "off");
-  const srcIds = sources.map((url, i) => getOrAssignSourceId(url, msg.inputs?.[i].revision ?? msg.sourceRevision));
-  const bindings = srcIds.flatMap((id, i) => [id, msg.inputs?.[i].band ?? 0]);
+  const srcIds = sources.map((url, i) => getOrAssignSourceId(url, inputs?.[i].revision ?? msg.sourceRevision));
+  const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
   if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
     releasePatchTextures();
@@ -1125,7 +1180,15 @@ function runQuery(msg) {
     const exprKey = isRgb
       ? `${replay}/rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
       : `${replay}/${irBytes.join(",")}`;
-    native.layer(bindings.join(","), exprKey, isRgb);
+    if (mosaic) {
+      // Mosaic tiles are keyed by their scene's bindings, so scene edits keep residency.
+      native.layer("mosaic", exprKey, false);
+      let at = 0;
+      native.setScenes(mosaic.counts.map((n) => bindings.slice(2 * at, 2 * (at += n)).join(",")));
+    } else {
+      native.layer(bindings.join(","), exprKey, isRgb);
+      native.setScenes(null);
+    }
     if (cold || shouldReplay) requestDraw();
     updateStyle({
       vmin,
@@ -1160,7 +1223,7 @@ function runQuery(msg) {
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
   sources.forEach((url, i) => configureTransport(url, srcIds[i]));
 
-  new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
+  if (!mosaic) new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
   const t0 = performance.now();
   wasmCpuMs = 0;
@@ -1261,7 +1324,16 @@ function runQuery(msg) {
       ? 0 : resample;
 
     try {
-      if (nativeMode) {
+      if (mosaic) {
+        const have = native.have();
+        wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
+        qid = withWasmArray(Uint32Array, bindings, (bindingPtr) =>
+          withWasmArray(Uint32Array, mosaic.counts, (countPtr) =>
+            withWasmArray(Float64Array, mosaic.envelopes, (envelopePtr) =>
+              withWasmArray(Uint32Array, have, (havePtr) => wasm.rg_submit_native_mosaic_3857(
+                handle, bindingPtr, srcIds.length, countPtr, mosaic.counts.length, envelopePtr,
+                ...bounds, width, height, irPtr, irBytes.byteLength, havePtr, have.length / 4)))));
+      } else if (nativeMode) {
         new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
         const have = native.have();
         const size = have.length * 4;
@@ -1346,6 +1418,7 @@ function runQuery(msg) {
   let totalBytesIn = 0;
   let httpGets = 0;
   let fragsEmitted = 0;
+  const fetchedUrls = new Set();
   let lastProgressPost = 0;
   let done = false;
 
@@ -1389,6 +1462,7 @@ function runQuery(msg) {
         const len = dv.getBigUint64(24, true);
         httpGets++;
         totals.httpGets++;
+        fetchedUrls.add(sourceIdToUrl.get(sourceId));
         void startFetch(fetchId, sourceId, offset, len, cold, slowMo === "off" && !(throttleMbps > 0));
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
@@ -1522,6 +1596,7 @@ function runQuery(msg) {
           firstEmitMs,
           totalBytesIn,
           httpGets,
+          fetchedUrls: [...fetchedUrls],
           fragsEmitted,
           stats,
           histogram,

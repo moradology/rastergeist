@@ -22,6 +22,8 @@ pub use camera::{
 };
 mod grid;
 pub use grid::source_point_to_pixel;
+mod mosaic;
+pub use mosaic::{MosaicLayout, MosaicPlan, MosaicResidency, MosaicScene};
 mod warp;
 use grid::{GeoGrid, SourceGrids, source_grids};
 mod native;
@@ -62,14 +64,14 @@ pub enum PlanError {
 }
 
 /// How to select an overview IFD for an input source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IfdChoice {
     Fixed(u16),
     Auto,
 }
 
 /// Binding of one expression input slot (`0, 1, ...`) to a `(source, ifd, band)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InputBinding {
     pub source: SourceId,
     pub ifd: u16,

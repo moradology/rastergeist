@@ -58,6 +58,14 @@ Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCame
 - `js/host`: Raw-WASM Web Worker (`worker.js`) + fluent expression builder & formula parser (`expr.js`).
 - `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).
 
+## Native mosaics
+
+Send the worker a `nativeMosaic3857` query with the same camera, expression and style fields as `nativeTiles3857`. Supply `scenes` in bottom-to-top painter order. For a single input, give the scene a `url` and optional zero-based `band` (default 0) and `revision`. For an expression with multiple inputs, give each scene an ordered `inputs` array. For example, `{ inputs: [{ url: redUrl }, { url: nirUrl }] }` binds red to `b0` and NIR to `b1`. Inputs within a scene must share a compatible affine grid at the chosen overview. Each scene can also supply a `bounds3857` envelope in `[west, south, east, north]` order. A conservative catalog envelope lets the scheduler reject an offscreen scene before any HTTP request. Without an envelope, the planner uses the TIFF metadata.
+
+Texture residency follows ordered source IDs, bands and expression bytes across pans and scene reordering. The worker uses the v2 mosaic manifest with an eight-word header and 84-byte tile records. The first two words are the magic `0x52474d32` and version `2`. Each record stores the level at byte 72 (fine `0`, underlay `1`) and painter index at byte 80. Single-scene callers and the original mosaic WASM export retain their original layouts.
+
+Run `cargo run --release -p rg-sim --example mosaic_bench` to compare sequential and mosaic execution on the same HTTP/1.1 link. The WebGL2 readback instructions are in [native_mosaic.mjs](js/tests/native_mosaic.mjs).
+
 ## Local Development
 
 ```bash

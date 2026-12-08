@@ -268,7 +268,38 @@ const WORKER_EVENT = {
   nativeView: "view",
   cancelled: "cancelled",
 };
-const RENDER_TYPES = ["nativeTiles3857", "viewport3857", "xyzTile", "run"];
+const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
+/** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
+export const MAX_MOSAIC_SCENES = 256;
+
+/**
+ * Validate `mosaic` scenes (bottom first). Each scene is a URL string, `{ url, band?, bounds3857? }`
+ * or `{ inputs: [{ url, band?, revision? }], bounds3857? }`. Returns worker scene records.
+ */
+export function normalizeMosaic(mosaic) {
+  if (!Array.isArray(mosaic) || mosaic.length === 0 || mosaic.length > MAX_MOSAIC_SCENES) {
+    throw new TypeError(`\`mosaic\` must list 1..${MAX_MOSAIC_SCENES} scenes (bottom first)`);
+  }
+  return mosaic.map((scene, i) => {
+    if (typeof scene === "string") scene = { url: scene };
+    const inputs = scene?.inputs ?? (scene?.url !== undefined ? [scene] : null);
+    if (!Array.isArray(inputs) || !inputs.length || inputs.length > MAX_SOURCES ||
+        inputs.some((input) => typeof input?.url !== "string" || !input.url)) {
+      throw new TypeError(`Mosaic scene ${i} needs a \`url\` or 1..${MAX_SOURCES} \`inputs\` with \`url\``);
+    }
+    const out = { inputs: inputs.map(({ url, band, revision }) => ({
+      url, ...(band !== undefined ? { band } : {}), ...(revision !== undefined ? { revision } : {}),
+    })) };
+    const b = scene.bounds3857;
+    if (b !== undefined && b !== null) {
+      if (!Array.isArray(b) || b.length !== 4 || !b.every(Number.isFinite) || !(b[0] < b[2] && b[1] < b[3])) {
+        throw new TypeError(`Mosaic scene ${i} bounds3857 must be [minX, minY, maxX, maxY]`);
+      }
+      out.bounds3857 = [...b];
+    }
+    return out;
+  });
+}
 const PASSTHROUGH = ["inputs", "paletteBytes", "dpr", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
   "tmsFlip", "throttleMbps"];
 const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
@@ -345,6 +376,8 @@ function normalizeInspection(m) {
     srcY: exact?.srcY ?? null,
     raw: exact?.raw ?? null,
     tile: gpu ? { tx: gpu.tx, ty: gpu.ty, col: gpu.col, row: gpu.row } : null,
+    // Mosaic renders: painter index (bottom = 0) of the scene whose texel is drawn there.
+    scene: (gpu ? gpu.scene : exact?.scene) ?? null,
     gpu,
     exact,
   };
@@ -572,11 +605,20 @@ export class RastergeistClient {
   _buildRenderMessage(opts) {
     let type = opts.type;
     if (type !== undefined && !RENDER_TYPES.includes(type)) throw new RangeError(`Unknown render type "${type}"`);
-    const mode = opts.mode ?? (type === "nativeTiles3857" ? "native" : type === "viewport3857" ? "patches" : this._mode);
+    const hasMosaic = opts.mosaic !== undefined && opts.mosaic !== null;
+    if (hasMosaic && type !== undefined && type !== "nativeMosaic3857") {
+      throw new RangeError(`\`mosaic\` requires render type "nativeMosaic3857", not "${type}"`);
+    }
+    if (type === "nativeMosaic3857" && !hasMosaic) throw new TypeError("nativeMosaic3857 requires `mosaic` scenes");
+    if (hasMosaic && opts.mode === "patches") throw new RangeError("Mosaics render only in native mode");
+    const nativeType = type === "nativeTiles3857" || type === "nativeMosaic3857";
+    const mode = hasMosaic ? "native" : opts.mode ?? (nativeType ? "native" : type === "viewport3857" ? "patches" : this._mode);
     if (mode !== "native" && mode !== "patches") throw new RangeError(`Invalid mode "${mode}"`);
-    type ??= mode === "native" ? "nativeTiles3857" : "viewport3857";
+    type ??= hasMosaic ? "nativeMosaic3857" : mode === "native" ? "nativeTiles3857" : "viewport3857";
+    const scenes = hasMosaic ? normalizeMosaic(opts.mosaic) : null;
 
     const rgb = isRgbOpts(opts);
+    if (rgb && scenes) throw new RangeError("RGB is not supported for mosaics; use a scalar formula");
     let irBytes = opts.irBytes ?? null;
     let rgbIrBytes = null;
     if (rgb) {
@@ -587,8 +629,8 @@ export class RastergeistClient {
       if (opts.formula !== undefined && opts.formula !== null) irBytes = compileFormula(String(opts.formula), opts.env ?? {});
       if (!irBytes) throw new TypeError("render() requires `formula` (+ `env`), `irBytes`, `rgb` or `rgbIrBytes`");
     }
-    const sources = opts.sources ?? opts.inputs?.map((i) => i.url);
-    if (!Array.isArray(sources) || sources.length === 0) throw new TypeError("render() requires `sources` or `inputs`");
+    const sources = scenes ? scenes.flatMap((s) => s.inputs.map((i) => i.url)) : opts.sources ?? opts.inputs?.map((i) => i.url);
+    if (!Array.isArray(sources) || sources.length === 0) throw new TypeError("render() requires `sources`, `inputs` or `mosaic`");
 
     const style = mergeStyle(this.lastStyle, normalizeStyle(opts), rgb);
     const msg = {
@@ -602,7 +644,7 @@ export class RastergeistClient {
       arenaBytes: opts.arenaBytes ?? 33554432,
       bandRows: opts.bandRows ?? 16,
       mesh: opts.mesh ?? true,
-      slowMo: type === "nativeTiles3857" ? (opts.slowMo ?? "off") : "off",
+      slowMo: type === "nativeTiles3857" || type === "nativeMosaic3857" ? (opts.slowMo ?? "off") : "off",
       forceReplay: Boolean(opts.forceReplay),
       coldReload: Boolean(opts.coldReload),
     };
@@ -615,7 +657,8 @@ export class RastergeistClient {
     } else {
       delete msg.gamma;
     }
-    for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k)) msg[k] = opts[k];
+    if (scenes) msg.scenes = scenes;
+    for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k) && !(scenes && k === "inputs")) msg[k] = opts[k];
     return { msg, mode, style };
   }
 

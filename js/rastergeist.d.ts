@@ -164,7 +164,7 @@ export declare function formatHashState(state: HashStateInput): string;
 // ----- Client -----
 
 export type RenderMode = "native" | "patches";
-export type RenderType = "nativeTiles3857" | "viewport3857" | "xyzTile" | "run";
+export type RenderType = "nativeTiles3857" | "nativeMosaic3857" | "viewport3857" | "xyzTile" | "run";
 
 export interface StyleOptions {
   /** Alias of `rampKind`; accepts names. */
@@ -202,6 +202,20 @@ export interface SourceInput {
   revision?: string | number;
 }
 
+/**
+ * One painter scene of a native mosaic: a COG URL, one source, or several band inputs on the
+ * same grid (an expression's `b0`, `b1`, … bind to them in order). Optional `bounds3857` lets
+ * the planner skip scenes outside the viewport without reading their headers.
+ */
+export type MosaicScene =
+  | string
+  | (SourceInput & { bounds3857?: Bounds3857 })
+  | { inputs: SourceInput[]; bounds3857?: Bounds3857 };
+/** Max scenes per mosaic. */
+export declare const MAX_MOSAIC_SCENES: 256;
+/** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
+export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
+
 export interface RenderOptions extends StyleOptions {
   /** Defaults to the client's current mode. */
   mode?: RenderMode;
@@ -209,6 +223,15 @@ export interface RenderOptions extends StyleOptions {
   type?: RenderType;
   sources?: string[];
   inputs?: SourceInput[];
+  /**
+   * Native multi-COG mosaic, painter order bottom first: each scene keeps its own grid and CRS
+   * (e.g. adjacent UTM zones) and draws where it has valid data, so a scene's nodata reveals
+   * the scenes beneath it. Implies `type: "nativeMosaic3857"` and native mode; replaces
+   * `sources`/`inputs`. Scalar formulas only (`rgb` throws). The viewport sketch counts each
+   * location once, from the topmost scene whose footprint covers it; `inspect()` reports the
+   * drawn scene's painter index as `scene`.
+   */
+  mosaic?: MosaicScene[];
   /** Compiled with `compileFormula(formula, env)`; compile errors are thrown synchronously. */
   formula?: string;
   env?: FormulaEnv;
@@ -348,6 +371,8 @@ export interface DoneMessage {
   firstEmitMs: number | null;
   elapsedMs: number;
   httpGets: number;
+  /** Distinct source URLs this render issued GETs for. */
+  fetchedUrls?: string[];
   stripBytes?: number;
   proof?: ProofCounters;
   [key: string]: unknown;
@@ -436,6 +461,8 @@ export interface GpuReadout {
   ty: number;
   col: number;
   row: number;
+  /** Mosaic renders: painter index of the drawn scene. */
+  scene?: number;
 }
 export interface InspectResult {
   x: number;
@@ -453,6 +480,8 @@ export interface InspectResult {
   srcY: number | null;
   raw: number | null;
   tile: { tx: number; ty: number; col: number; row: number } | null;
+  /** Mosaic renders: painter index (bottom = 0) of the answering scene; otherwise null. */
+  scene: number | null;
   gpu: GpuReadout | null;
   exact: ExactReadout | null;
 }

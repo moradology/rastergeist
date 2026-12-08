@@ -11,7 +11,7 @@ pub(super) const TARGET_ERROR_PX: f64 = 0.19;
 
 /// Three consecutive vec2 attributes in the native little-endian vertex stream.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshVertex {
     /// Offset in Mercator metres, relative to the tile origin.
     pub off_hi: [f32; 2],
@@ -48,6 +48,12 @@ pub struct TileMesh {
 }
 
 impl TileMesh {
+    /// The f64 Mercator position the df64 vertex shader reconstructs.
+    pub fn position(&self, v: MeshVertex) -> [f64; 2] {
+        let [dx, dy] = v.offset();
+        [self.origin[0] + dx, self.origin[1] + dy]
+    }
+
     fn geometry_key(&self) -> u32 {
         // FNV-1a over the wire representation. The high bit reserves 8/16/32 for grids.
         let mut hash = 0x811c9dc5u32;
@@ -70,7 +76,7 @@ impl TileMesh {
     }
 
     // Conservative for regular grids whose index buffer is shared in WebGL.
-    pub(super) fn gpu_bytes(&self) -> u64 {
+    pub fn gpu_bytes(&self) -> u64 {
         let r = self.tile.valid_rect;
         (u64::from(r.width()) + 2)
             * (u64::from(r.height()) + 2)
@@ -125,10 +131,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         let origin = match domain {
             Domain::Seam(origin) => *origin,
             Domain::Ring(ring) => [0., two_cap_origin(ring.cap_y)],
-            Domain::Regular => [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
+            Domain::Regular(step) => [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
                 .into_iter()
                 .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
-                .unwrap_or([0., 0.]),
+                .unwrap_or([0., 0.])
+                .map(|v| snap(v, *step)),
         };
         let resolution = camera.resolution();
         Self {
@@ -136,7 +143,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             mesh: TileMesh {
                 tile,
                 level: MeshLevel::Fine,
-                cells: if matches!(domain, Domain::Regular) {
+                cells: if matches!(domain, Domain::Regular(_)) {
                     n
                 } else {
                     0
@@ -215,7 +222,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         let i = self.mesh.vertices.len() as u16;
         self.vertices.insert(key, i);
         let oy = self.mesh.origin[1];
-        let offset = [x + f64::from(k) * WORLD - self.mesh.origin[0], y - oy];
+        // Tiles of a regular IFD have different origins, all on a common dyadic
+        // grid. Wherever a coordinate's f64 ULP is at least that step, its
+        // offset is exact in f64 and in hi + lo, so a shared vertex
+        // reconstructs to the same f64 point in every incident tile.
+        let world = [x + f64::from(k) * WORLD, y];
+        let offset = [world[0] - self.mesh.origin[0], world[1] - oy];
         let off_hi = offset.map(|d| d as f32);
         let mut off_lo: [f32; 2] =
             std::array::from_fn(|i| (offset[i] - f64::from(off_hi[i])) as f32);
@@ -665,7 +677,8 @@ fn triangle_intersects(t: [Point; 3], b: Bounds) -> bool {
 }
 
 pub(super) enum Domain {
-    Regular,
+    /// Per-tile origins on a dyadic grid with this step, shared by the IFD.
+    Regular(f64),
     Seam(Point),
     Ring(ring::PolarRing),
 }
@@ -700,8 +713,18 @@ impl Domain {
                 previous_copy = Some(copy);
             }
         }
-        Self::Regular
+        // A vertex is offset only from the origins of its incident tiles. Bound
+        // that by eight tile spans of the sampled extent, so 47 fraction bits
+        // fit the 48-bit hi + lo pair. Only origins are rounded to this step.
+        let tile = (f64::from(proj.ifd.tile_width) / w).max(f64::from(proj.ifd.tile_height) / h);
+        let reach = 8. * (span[2] - span[0]).max(span[3] - span[1]) * tile.min(1.);
+        Self::Regular(2f64.powi(reach.max(1.).log2().ceil() as i32 - 47))
     }
+}
+
+/// Round to a multiple of a power-of-two step.
+fn snap(value: f64, step: f64) -> f64 {
+    (value / step).round() * step
 }
 
 // Keep offsets local while making the nearer cap exactly representable in f32.
@@ -740,7 +763,7 @@ pub(super) fn build(
                 h * f64::from(y) / f64::from(n),
             ]);
             // Preseed ordinary grids in row-major order to share a GL index buffer.
-            if matches!(domain, Domain::Regular) && side(p) == 0 {
+            if matches!(domain, Domain::Regular(_)) && side(p) == 0 {
                 b.vertex(p, origin[0])?;
             }
             grid.push(p);
@@ -844,7 +867,7 @@ mod tests {
                 width: 100,
                 height: 100,
             };
-            let mut b = Builder::new(&proj, tile, &Domain::Regular, 8, camera, &[]);
+            let mut b = Builder::new(&proj, tile, &Domain::Regular(2f64.powi(-20)), 8, camera, &[]);
             let corners = [[0., 0.], [512., 0.], [128., 128.]].map(|uv| b.sample(uv));
             let reference_x = corners[0].world.unwrap()[0];
             let indices = corners.map(|p| b.vertex(p, reference_x).unwrap());

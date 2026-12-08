@@ -563,6 +563,110 @@ test("GPU timer samples degrade quality with cheap CPU submissions and ignore di
   assert.equal(h.g.gl.getError(), 0);
 });
 
+// Mosaic manifest v2: [magic, version] + the single-view header, then 84 B records
+// whose last word is the painter scene. Positions equal pixel coordinates.
+function mosaicManifest(records, size = 4) {
+  const nv = 4, ni = 6, vertices = 32 + 84*records.length;
+  const bytes = new Uint8Array(vertices + records.length*(nv*24+ni*2));
+  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
+  word(0, 0x52474d32); word(4, 2); word(8, records.length); word(12, 1); word(28, records.length*nv);
+  records.forEach(({ scene, tx = 0, level = 0 }, i) => {
+    const p = 32+84*i;
+    word(p, i); word(p+8, tx); word(p+16, size); word(p+20, size);
+    word(p+40, i*nv); word(p+44, nv); word(p+48, i*ni); word(p+52, ni);
+    [0, 0, size, size].forEach((v, j) => dv.setFloat32(p+56+4*j, v, true));
+    word(p+72, level); word(p+76, 1); word(p+80, scene);
+    [[0,0],[size,0],[0,size],[size,size]].forEach(([x, y], k) => {
+      const v = vertices + 24*(i*nv+k);
+      dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
+      dv.setFloat32(v+16, x, true); dv.setFloat32(v+20, y, true);
+    });
+  });
+  return bytes;
+}
+
+test("mosaic tiles share the ledger, key residency by scene and resolve the drawn painter", () => {
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  r.layer("mosaic", "b0");
+  r.setScenes(["A", "B"]);
+  // The same TIFF tile in two scenes is two textures; B's coarse underlay draws first.
+  r.manifest(mosaicManifest([{ scene: 0 }, { scene: 1 }, { scene: 1, tx: 9, level: 1 }]));
+  assert.deepEqual([...r.tiles.keys()], ["A|0/0/0", "B|0/0/0", "B|0/9/0"]);
+  assert.equal(r.gpuBytes, g.bytes);
+  const fill = (id, words) => r.upload([1, id, 0, id === 2 ? 9 : 0, 0, 0, 4, 4, 4, 3], Uint32Array.from(words));
+  const encode = v => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
+  fill(0, Array(16).fill(encode(1)));
+  fill(1, Array.from({ length: 16 }, (_, i) => i < 8 ? 0 : encode(2)));
+  fill(2, Array(16).fill(encode(3)));
+  assert.deepEqual(r.drawTiles.map(t => t.key), ["A|0/0/0", "B|0/9/0", "B|0/0/0"]);
+  // B's valid rows win. While streaming, B's nodata reveals B's own coarse underlay.
+  assert.deepEqual([r.lookup(1.5, 3.5).value, r.lookup(1.5, 3.5).scene], [2, 1]);
+  assert.deepEqual([r.lookup(1.5, 0.5).value, r.lookup(1.5, 0.5).scene], [3, 1]);
+  r.commit();
+  // A finished mosaic stops drawing underlays, so B's nodata now reveals A beneath.
+  assert.deepEqual(r.drawTiles.map(t => t.key), ["A|0/0/0", "B|0/0/0"]);
+  assert.deepEqual([r.lookup(1.5, 0.5).value, r.lookup(1.5, 0.5).scene], [1, 0]);
+  assert.equal(r.lookup(9, 9), null);
+  assert.deepEqual(r.have(), [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 9, 0]);
+  r.draw([-1, -1, 5, 5], 8, 8, true);
+  // Inserting a bottom scene renumbers painters without touching residency.
+  r.setScenes(["C", "A", "B"]);
+  assert.deepEqual(r.have(), [1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 9, 0]);
+  assert.deepEqual(r.lookup(1.5, 0.5).scene, 1);
+  // Dropping A hides it at once; trim releases it and its bytes.
+  r.setScenes(["B"]);
+  assert.deepEqual(r.drawTiles.map(t => t.key), ["B|0/0/0"]);
+  r.trim([-1, -1, 5, 5]);
+  assert.deepEqual([...r.tiles.keys()], ["B|0/0/0"]);
+  assert.equal(r.gpuBytes, g.bytes);
+  // The budget evicts offscreen scene tiles before failing the visible set.
+  r.setScenes(["A", "B"]);
+  r.byteCap = r.gpuBytes;
+  r.manifest(mosaicManifest([{ scene: 0, tx: 1 }]));
+  assert.deepEqual([...r.tiles.keys()], ["A|0/1/0"]);
+  assert.throws(() => r.manifest(mosaicManifest([{ scene: 0 }, { scene: 1 }])), /budget/);
+  assert.throws(() => r.manifest(manifest(0, 32, 8)), /mosaic mode/);
+  r.setScenes(null);
+  assert.equal(r.tiles.size, 0);
+  r.dispose();
+  assert.equal(g.bytes, 0);
+  assert.equal(g.live.size, 0);
+});
+
+test("a mosaic survives mid-stream context loss and its resubmission stays resident", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+  delete mosaic.sources;
+  h.g.uploadCost = 6;
+  await h.send({ ...mosaic, slowMo: "paced" });
+  await h.until(() => h.count("progress") >= 1);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+  assert.equal(h.g.bytes, 0);
+  h.restore();
+  await h.until(() => h.count("done") === 1);
+  const done = h.events.filter(e => e.type === "done").at(-1);
+  assert.equal(done.proof.gpuBytes, h.g.bytes);
+  assert.ok(h.g.peak <= cap);
+  assert.deepEqual(done.fetchedUrls.toSorted(), ["https://test.invalid/a.tif", "https://test.invalid/b.tif"]);
+  await h.send({ type: "readPixels" });
+  const pixels = h.events.at(-1);
+  assert.equal(pixels.glError, 0);
+  assert.ok(pixels.tiles.length && pixels.tiles.every(t => t.key.includes("|") && t.rows === 32));
+  await h.run(mosaic);
+  const warm = h.events.filter(e => e.type === "done").at(-1);
+  assert.equal(warm.httpGets, 0);
+  assert.equal(warm.fragsEmitted, 0);
+  // A scene rejected by the client is rejected by the worker too.
+  await h.send({ ...mosaic, rgbIrBytes: [query.irBytes, query.irBytes, query.irBytes] });
+  assert.match(h.events.at(-1).message, /RGB mosaics are not supported/);
+  h.events.pop();
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+});
+
 test("a hidden restore defers its probe and a failed relink can be retried", async t => {
   const fault = {}, h = await worker(t, fault);
   await h.run({});

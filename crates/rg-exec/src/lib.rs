@@ -31,13 +31,15 @@ pub use inspect::{
 };
 
 mod native;
-use native::{HistogramCache, NativeHistogram, TileAnalytics};
+use native::{HistogramCache, NativeHistogram, SceneSlots, TileAnalytics};
 mod network;
 mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::RangeUse;
-pub use rg_plan::{Camera3857, NativeTileSpec, NetworkCost, Transport};
+pub use rg_plan::{
+    Camera3857, MosaicResidency, MosaicScene, NativeTileSpec, NetworkCost, Transport,
+};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -318,6 +320,13 @@ impl FetchKind {
 }
 
 enum Target {
+    /// Painter-ordered scenes, each binding the expression slots independently.
+    Mosaic {
+        analytics: bool,
+        camera: Camera3857,
+        scenes: Vec<MosaicScene>,
+        have: MosaicResidency,
+    },
     Camera {
         analytics: bool,
         camera: Camera3857,
@@ -372,6 +381,8 @@ struct ActiveQuery {
     program: QueryProgram,
     output: OutputSpec,
     target: Target,
+    /// Fair HTTP slots across the scenes of a mosaic query.
+    mosaic_slots: Option<SceneSlots>,
     resample: ResampleMode,
     /// Keep room for one runnable output while admitting physical blocks. Reset when this
     /// group drains. Tokens held by the caller are charged separately in arena_used.
@@ -442,7 +453,8 @@ pub struct Engine {
 
     /// Inputs + program of the last non-probe submission, kept after completion for
     /// `inspect_point_3857`, plus lazily built per-source CRS models.
-    inspect_ctx: Option<(Vec<InputBinding>, QueryProgram)>,
+    /// Painter-ordered binding groups (one for a single layer), bottom to top.
+    inspect_ctx: Option<(Vec<Vec<InputBinding>>, QueryProgram)>,
     identity_program: Program,
     crs_cache: BTreeMap<SourceId, Option<CrsModel>>,
 }
@@ -815,6 +827,59 @@ impl Engine {
         )
     }
 
+    /// Native mosaic over painter-ordered scenes (bottom to top). Each scene binds
+    /// the expression's input slots independently; tiles of all scenes share one
+    /// GPU budget, arena and fair HTTP schedule. Resident keys are per binding group.
+    pub fn submit_native_mosaic(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+    ) -> QueryId {
+        self.submit_native_mosaic_with_sketch(scenes, camera, program, have, false, None)
+    }
+
+    /// Mosaic analytics count each visible fine pixel center once, for the
+    /// topmost scene whose raster footprint contains it (see
+    /// [`rg_plan::MosaicLayout::clip_masks`]), reduced in painter order.
+    pub fn submit_native_mosaic_with_sketch(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+        analytics: bool,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        let mut inputs: Vec<InputBinding> = Vec::new();
+        for input in scenes
+            .iter()
+            .filter(|s| s.intersects(camera).unwrap_or(true))
+            .flat_map(|s| s.inputs.iter().copied())
+        {
+            if !inputs.contains(&input) {
+                inputs.push(input);
+            }
+        }
+        self.start_query(
+            inputs,
+            QueryProgram::Scalar(program),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram: histogram.filter(|_| analytics),
+            },
+            ResampleMode::Nearest,
+            Target::Mosaic {
+                analytics,
+                camera,
+                scenes,
+                have,
+            },
+        )
+    }
+
     /// Submit a 3-channel True-Color RGB camera query emitting `PixelFormat::Rgba8` native strips.
     pub fn submit_native_camera_rgb(
         &mut self,
@@ -883,7 +948,9 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } | Target::Camera { .. } | Target::Probe => true,
+            Target::Window { .. } | Target::Camera { .. } | Target::Mosaic { .. } | Target::Probe => {
+                true
+            }
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
@@ -900,14 +967,31 @@ impl Engine {
             }
         }
         if !matches!(target, Target::Probe) {
-            self.inspect_ctx = Some((inputs.clone(), program.clone()));
+            let groups = match &target {
+                Target::Mosaic { scenes, .. } => scenes.iter().map(|s| s.inputs.clone()).collect(),
+                _ => vec![inputs.clone()],
+            };
+            self.inspect_ctx = Some((groups, program.clone()));
         }
         let mut stats = QueryStats::default();
         stats.peak_arena_bytes = self.arena_used;
 
         self.native_stats = NativeStats::default();
-        let failed = (inputs.len() < program.max_inputs() || inputs.len() > 256)
-            .then_some(ExecError::InvalidInputs);
+        let invalid = match &target {
+            Target::Mosaic { scenes, .. } => scenes.iter().any(|s| {
+                s.inputs.is_empty() || s.inputs.len() > 256 || s.inputs.len() < program.max_inputs()
+            }),
+            _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
+        };
+        let failed = invalid.then_some(ExecError::InvalidInputs);
+        let mosaic_slots = match &target {
+            Target::Mosaic { scenes, camera, .. } => Some(SceneSlots::new(
+                scenes
+                    .iter()
+                    .filter(|scene| scene.intersects(*camera).unwrap_or(true)),
+            )),
+            _ => None,
+        };
         self.query = Some(ActiveQuery {
             id,
             inputs,
@@ -915,6 +999,7 @@ impl Engine {
             output,
             resample,
             target,
+            mosaic_slots,
             largest_admitted_output: 0,
             plan: None,
             pending_view: None,
@@ -1305,9 +1390,85 @@ impl Engine {
             && q.inputs
                 .iter()
                 .any(|i| self.network.origin(i.source).is_some());
-        q.prioritize_levels = matches!(q.target, Target::Camera { .. })
+        q.prioritize_levels = matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. })
             || adaptive && matches!(q.target, Target::Native { .. });
         let plan_res = match &mut q.target {
+            Target::Mosaic {
+                analytics,
+                camera,
+                scenes,
+                have,
+            } => {
+                // Opaque occlusion is exact only when validity is the input's own.
+                let identity = matches!(
+                    q.program.scalar().map(|p| p.insns.as_slice()),
+                    Some([rg_expr::Insn::LoadBand {
+                        scale: 1.,
+                        add_offset: 0.,
+                        ..
+                    }])
+                );
+                rg_plan::MosaicLayout::build(
+                    &self.sources,
+                    scenes,
+                    *camera,
+                    self.native_gpu_bytes,
+                    identity,
+                    have,
+                )
+                .and_then(|mut layout| {
+                    let program = q.program.scalar().expect("mosaics are scalar-only");
+                    if *analytics {
+                        let masks = layout.clip_masks(*camera, &self.sources, scenes)?;
+                        let tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
+                        let mut layers = BTreeMap::new();
+                        for (mask, &id) in masks.iter().zip(&layout.scene_ids) {
+                            if matches!(mask, ClipMask::Full) && !layers.contains_key(&id) {
+                                let layer = self.histogram_cache.select(
+                                    &scenes[id].inputs,
+                                    program,
+                                    q.output.histogram,
+                                    self.cfg.streaming_band_rows,
+                                );
+                                layers.insert(id, layer);
+                            }
+                        }
+                        q.native_hist = Some(NativeHistogram::grouped(
+                            masks,
+                            &tiles,
+                            layout.scene_ids.clone(),
+                            layers,
+                            &mut self.histogram_cache,
+                        ));
+                    }
+                    self.native_stats.observe_view(&layout.view);
+                    let resident = |id: usize, t: &NativeTileSpec| {
+                        have.get(&scenes[id].inputs)
+                            .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
+                    };
+                    let (plan, coarse_units) = layout.schedule(
+                        &self.sources,
+                        scenes,
+                        self.cfg.arena_bytes,
+                        self.cfg.streaming_band_rows,
+                        q.output.format,
+                        |id, t| {
+                            if !resident(id, t) {
+                                NativeTileMode::Display
+                            } else if q.native_hist.as_ref().is_some_and(|h| {
+                                !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
+                            }) {
+                                NativeTileMode::HistogramOnly
+                            } else {
+                                NativeTileMode::Skip
+                            }
+                        },
+                    )?;
+                    q.underlay_units = coarse_units;
+                    manifest = Some((0, layout.view.pack_scenes(&layout.scene_ids)));
+                    Ok(plan)
+                })
+            }
             Target::Camera {
                 camera,
                 have,
@@ -1574,10 +1735,8 @@ impl Engine {
         }
 
         if !self.pending_meta_ranges.is_empty() {
-            if let Some(idx) = self
-                .pending_meta_ranges
-                .iter()
-                .position(|r| self.can_dispatch(r.0))
+            if let Some(idx) =
+                self.fair_position(self.pending_meta_ranges.iter().map(|r| r.0).collect())
             {
                 let (source, offset, len) = self.pending_meta_ranges.remove(idx).unwrap();
                 self.preempt_drain_for(source);
@@ -1947,6 +2106,29 @@ impl Engine {
                 .is_some_and(|limit| expected_end - cursor <= limit)
     }
 
+    /// First dispatchable queued GET, in order. A mosaic instead gives the next
+    /// slot to the scene with the fewest live GETs (round-robin on ties),
+    /// preserving each scene's own order.
+    fn fair_position(&mut self, sources: Vec<SourceId>) -> Option<usize> {
+        let Some(slots) = self.query.as_ref().and_then(|q| q.mosaic_slots.as_ref()) else {
+            return sources.iter().position(|&s| self.can_dispatch(s));
+        };
+        let candidates: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.can_dispatch(**s))
+            .map(|(pos, s)| (pos, slots.owner(*s)))
+            .collect();
+        let live: Vec<_> = self
+            .fetches
+            .values()
+            .filter(|f| !f.is_background())
+            .map(|f| slots.owner(f.source()))
+            .collect();
+        let slots = self.query.as_mut()?.mosaic_slots.as_mut()?;
+        slots.choose(candidates.into_iter(), live.into_iter())
+    }
+
     /// Whether a new GET to `source` fits the global and per-origin limits.
     /// The speculative drain does not count: dispatch preempts it.
     fn can_dispatch(&self, source: SourceId) -> bool {
@@ -2029,10 +2211,8 @@ impl Engine {
         {
             return None;
         }
-        let index = self
-            .planned_ranges
-            .iter()
-            .position(|s| self.can_dispatch(s.source))?;
+        let index = self.fair_position(self.planned_ranges.iter().map(|s| s.source).collect())?;
+        let q = self.query.as_ref()?;
         let span = self.planned_ranges.remove(index)?;
         let len = span.end - span.start;
         let count = self.planned_ranges.len() + 1;
@@ -2251,7 +2431,7 @@ impl Engine {
                     q.resident_candidates.insert(index);
                     continue;
                 }
-                if matches!(q.target, Target::Camera { .. }) {
+                if matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. }) {
                     // Several tiles may become ready in one coalesced ingest. Their unit IDs
                     // follow the manifest's center-out order, independent of TIFF byte offsets.
                     let pos = q.ready_queue.partition_point(|queued| *queued < uid);

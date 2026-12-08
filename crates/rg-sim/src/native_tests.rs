@@ -356,6 +356,218 @@ fn separate_deflate_cogs_match_whole_block_ndvi_on_padded_corner() {
 }
 
 #[test]
+fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
+    use rg_plan::{Camera3857, MosaicResidency, MosaicScene};
+
+    // Each physical source has a different signal and nodata pattern.
+    let biases = [1, 11, 21, 31, 41, 51];
+    let mut net = SimNet::new(71, 17, 121);
+    for (id, bias) in biases.into_iter().enumerate() {
+        net.add_source(
+            SourceId(id as u32),
+            single(32, 16, bias, Compression::Deflate),
+            "v1",
+        );
+    }
+    let scene = |id| MosaicScene {
+        inputs: vec![binding(id, 0), binding(id + 1, 0)],
+        bounds: None,
+    };
+    let program = Program::compile(&Expr::norm_diff(Expr::band(1), Expr::band(0))).unwrap();
+    let mut engine = Engine::new(Config::default());
+    let mut have = MosaicResidency::new();
+    for (offset, scenes) in [
+        (0., vec![scene(0), scene(2)]),
+        (0.25, vec![scene(4), scene(0), scene(2)]),
+    ] {
+        let camera = Camera3857 {
+            bounds: [offset, 0., 32. + offset, 32.],
+            width: 32,
+            height: 32,
+        };
+        engine.submit_native_mosaic(scenes.clone(), camera, program.clone(), have.clone());
+        let mut tile_scenes = Vec::new();
+        let mut samples = vec![0; scenes.len()];
+        net.drive(&mut engine, |engine, action| {
+            match action {
+                Action::NativeView(blob) => {
+                    let word = |p| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
+                    assert_eq!(
+                        (word(0), word(4), word(8)),
+                        (0x5247_4d32, 2, 4 * scenes.len())
+                    );
+                    for i in 0..word(8) {
+                        let p = 32 + 84 * i;
+                        assert_eq!((word(p), word(p + 72)), (i, 0));
+                        tile_scenes.push(word(p + 80));
+                    }
+                }
+                Action::NativeStrip {
+                    tile_id,
+                    ifd,
+                    tx,
+                    ty,
+                    tile_w,
+                    row_start,
+                    data,
+                    token,
+                    ..
+                } => {
+                    let scene_id = tile_scenes[tile_id as usize];
+                    let bindings = &scenes[scene_id].inputs;
+                    for (i, word) in data.chunks_exact(4).enumerate() {
+                        let x = tx * 16 + i as u32 % tile_w;
+                        let y = ty * 16 + row_start + i as u32 / tile_w;
+                        let sample = |slot: usize| {
+                            let bias = biases[bindings[slot].source.0 as usize];
+                            let n = y * 32 + x + u32::from(bias);
+                            (n % 31 != 0).then_some((n * (n + 1) % 31001) as f32)
+                        };
+                        let expected = sample(0).zip(sample(1)).map(|(r, n)| (n - r) / (n + r));
+                        // R32UI: finite f32 bits ^ 0x7f800000, 0 = nodata.
+                        assert_eq!(
+                            u32::from_le_bytes(word.try_into().unwrap()),
+                            expected.map_or(0, rg_core::r32ui::encode)
+                        );
+                        samples[scene_id] += 1;
+                    }
+                    have.entry(bindings.clone())
+                        .or_default()
+                        .insert((ifd, tx, ty));
+                    engine.release(token);
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap();
+        if offset == 0. {
+            assert_eq!(samples, [1024, 1024]);
+        } else {
+            assert_eq!(samples, [1024, 0, 0]);
+        }
+    }
+}
+
+#[test]
+fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter() {
+    use rg_plan::{Camera3857, MosaicScene};
+    // Two 32x32 one-metre grids. The upper one is shifted 16 m east, so the
+    // lower owns x < 16, the upper x in [16, 48), and they overlap in [16, 32).
+    let biases = [1u16, 11];
+    let mut net = SimNet::new(73, 17, 121);
+    let mut engine = Engine::new(Config::default());
+    for (id, bias) in biases.into_iter().enumerate() {
+        let bytes = single(32, 16, bias, Compression::Deflate);
+        let mut cog = parse_cog(&bytes).unwrap();
+        if id == 1 {
+            let ifds = std::sync::Arc::make_mut(&mut cog.ifds);
+            for d in ifds.iter_mut() {
+                d.pixel_to_crs.c += 16.;
+                d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+            }
+        }
+        engine.register_source_index(SourceId(id as u32), cog);
+        net.add_source(SourceId(id as u32), bytes, "v1");
+    }
+    let scenes = vec![0, 1].into_iter().map(|id| MosaicScene {
+        inputs: vec![binding(id, 0)],
+        bounds: None,
+    });
+    let camera = Camera3857 {
+        bounds: [0., 0., 48., 32.],
+        width: 48,
+        height: 32,
+    };
+    let valid = |bias: u16, x: u32, y: u32| (y * 32 + x + u32::from(bias)) % 31 != 0;
+    let mut expected = 0u64;
+    for y in 0..32 {
+        for x in 0..48 {
+            // Footprint precedence: the upper scene owns every center in its raster.
+            expected += u64::from(if x >= 16 {
+                valid(biases[1], x - 16, y)
+            } else {
+                valid(biases[0], x, y)
+            });
+        }
+    }
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    for _ in 0..2 {
+        engine.submit_native_mosaic_with_sketch(
+            scenes.clone().collect(),
+            camera,
+            program.clone(),
+            Default::default(),
+            true,
+            None,
+        );
+        let stats = net
+            .drive(&mut engine, |engine, action| {
+                if let Action::NativeStrip { token, .. } = action {
+                    engine.release(token);
+                }
+                Ok(())
+            })
+            .unwrap();
+        // Deterministic and cache-stable across a warm resubmission.
+        assert_eq!(stats.sketch.unwrap().valid_count, expected);
+    }
+    // Inspection draws the topmost valid scene: the upper wherever it is valid,
+    // the lower through the upper's nodata, and the lower alone west of x=16.
+    for (x, y) in [(20u32, 3u32), (5, 7), (24, 9)] {
+        let hit = engine
+            .inspect_point_3857(f64::from(x) + 0.5, 32. - f64::from(y) - 0.5)
+            .unwrap();
+        let upper = x >= 16 && valid(biases[1], x - 16, y);
+        assert_eq!(hit.scene, u32::from(upper), "at ({x},{y})");
+        assert!(hit.valid || !(valid(biases[0], x, y) || upper));
+    }
+    let hole = (0..32)
+        .flat_map(|y| (16..32).map(move |x| (x, y)))
+        .find(|&(x, y)| !valid(biases[1], x - 16, y) && valid(biases[0], x, y))
+        .unwrap();
+    let hit = engine
+        .inspect_point_3857(f64::from(hole.0) + 0.5, 32. - f64::from(hole.1) - 0.5)
+        .unwrap();
+    assert_eq!((hit.scene, hit.valid), (0, true), "lower through upper nodata");
+}
+
+#[test]
+fn repeated_painter_uses_one_physical_gpu_allocation_and_one_stream() {
+    use rg_plan::{Camera3857, MosaicPlan, MosaicScene};
+    let file = single(32, 32, 11, Compression::Deflate);
+    let source = SourceId(0);
+    let sources = BTreeMap::from([(source, parse_cog(&file).unwrap())]);
+    let a = MosaicScene {
+        inputs: vec![binding(0, 0)],
+        bounds: None,
+    };
+    let camera = Camera3857 {
+        bounds: [0., 0., 32., 32.],
+        width: 32,
+        height: 32,
+    };
+    let build = |scenes: &[MosaicScene], budget| {
+        MosaicPlan::build(
+            &sources,
+            scenes,
+            camera,
+            budget,
+            1 << 20,
+            16,
+            true,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let single = build(std::slice::from_ref(&a), 1 << 20);
+    assert_eq!(single.view.tiles.len(), 1);
+    let repeated = build(&[a.clone(), a], single.view.tiles[0].gpu_bytes());
+    assert_eq!(repeated.scene_ids, [1]);
+    assert_eq!(repeated.plan.units.len(), single.plan.units.len());
+}
+
+#[test]
 fn chunky_and_planar_share_only_physical_dependencies() {
     for layout in [GeoTiffLayout::Chunky, GeoTiffLayout::Planar] {
         let files = [fixture(96, 64, 3, layout, 43, Compression::Deflate)];

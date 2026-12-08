@@ -27,6 +27,7 @@ pub struct EngineHandle {
     last_stats: Option<QueryStats>,
     last_error: String,
     custom_palette: Option<ColorRamp>,
+    last_inspect_scene: u32,
 }
 
 struct EmitBuf {
@@ -93,6 +94,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
         last_stats: None,
         last_error: String::new(),
         custom_palette: None,
+        last_inspect_scene: 0,
     }))
 }
 
@@ -524,6 +526,157 @@ pub extern "C" fn rg_submit_native_3857(
         .0
 }
 
+// Callers supply initialized, readable allocations for the duration of the call.
+// Work in bytes so host records need no Rust alignment. Validate the entire
+// range before pointer arithmetic, including the wasm32 linear-memory limit.
+unsafe fn ffi_bytes<'a>(
+    ptr: *const u8,
+    count: usize,
+    stride: usize,
+) -> Result<&'a [u8], &'static str> {
+    let len = count.checked_mul(stride).ok_or("buffer size overflow")?;
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let end = (ptr as usize)
+        .checked_add(len)
+        .ok_or("buffer address overflow")?;
+    if ptr.is_null() || len > isize::MAX as usize {
+        return Err("invalid FFI buffer");
+    }
+    #[cfg(target_arch = "wasm32")]
+    if end as u64 > (core::arch::wasm32::memory_size(0) as u64) * 65536 {
+        return Err("buffer outside WASM memory");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = end;
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn tile_key(bytes: &[u8]) -> Result<(u16, u32, u32), &'static str> {
+    let mut w = words(bytes);
+    Ok((
+        u16::try_from(w.next().unwrap()).map_err(|_| "invalid resident IFD")?,
+        w.next().unwrap(),
+        w.next().unwrap(),
+    ))
+}
+
+/// Native mosaic over painter-ordered scenes (bottom to top). `bindings` are
+/// flat (source, band) pairs grouped by each scene's input count; null counts
+/// select one binding per scene. A null envelope pointer or a four-NaN record
+/// means unknown Mercator bounds. Resident records are [scene, IFD, tx, ty].
+/// Scalar expressions only (RGB mosaics are rejected by the client).
+/// Viewport analytics follow `rg_set_native_histogram`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rg_submit_native_mosaic_3857(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n_bindings: u32,
+    counts: *const u32,
+    n_scenes: u32,
+    envelopes: *const f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    ir: *const u8,
+    ir_len: usize,
+    have: *const u32,
+    n_have: u32,
+) -> u32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    let result = (|| -> Result<_, String> {
+        if !(1..=256).contains(&n_scenes) || n_bindings > n_scenes * 256 {
+            return Err("invalid mosaic size".into());
+        }
+        let counts = if counts.is_null() {
+            vec![1; n_scenes as usize]
+        } else {
+            words(unsafe { ffi_bytes(counts.cast(), n_scenes as usize, 4) }?).collect()
+        };
+        let program =
+            Program::compile_ir(unsafe { ffi_bytes(ir, ir_len, 1) }?).map_err(|e| e.to_string())?;
+        if counts
+            .iter()
+            .any(|&n| !(1..=256).contains(&n) || n < u32::from(program.num_inputs))
+            || counts.iter().sum::<u32>() != n_bindings
+        {
+            return Err("invalid input count or unbound expression slot in mosaic scene".into());
+        }
+        let inputs = unsafe { ffi_bytes(bindings.cast(), n_bindings as usize, 8) }?
+            .chunks_exact(8)
+            .map(|pair| {
+                let mut w = words(pair);
+                let source = SourceId(w.next().unwrap());
+                let band = u16::try_from(w.next().unwrap()).map_err(|_| "invalid band")?;
+                Ok(InputBinding::auto(source, band))
+            })
+            .collect::<Result<Vec<_>, &str>>()?;
+        let mut inputs = inputs.as_slice();
+        let boxes = if envelopes.is_null() {
+            &[]
+        } else {
+            unsafe { ffi_bytes(envelopes.cast(), n_scenes as usize, 32) }?
+        };
+        let mut boxes = boxes.chunks_exact(32);
+        let mut scenes = Vec::with_capacity(n_scenes as usize);
+        for count in counts {
+            let bounds = boxes.next().and_then(|bytes| {
+                let mut coords = bytes
+                    .chunks_exact(8)
+                    .map(|b| f64::from_le_bytes(b.try_into().unwrap()));
+                let bounds: [f64; 4] = std::array::from_fn(|_| coords.next().unwrap());
+                (!bounds.iter().all(|v| v.is_nan())).then_some(bounds)
+            });
+            let (group, tail) = inputs.split_at(count as usize);
+            scenes.push(rg_plan::MosaicScene {
+                inputs: group.to_vec(),
+                bounds,
+            });
+            inputs = tail;
+        }
+        let mut resident = rg_plan::MosaicResidency::new();
+        for key in unsafe { ffi_bytes(have.cast(), n_have as usize, 16) }?.chunks_exact(16) {
+            let id = u32::from_le_bytes(key[..4].try_into().unwrap());
+            let scene = scenes.get(id as usize).ok_or("invalid resident scene")?;
+            resident
+                .entry(scene.inputs.clone())
+                .or_default()
+                .insert(tile_key(&key[4..])?);
+        }
+        Ok(h.engine
+            .submit_native_mosaic_with_sketch(
+                scenes,
+                rg_plan::Camera3857 {
+                    bounds: [min_x, min_y, max_x, max_y],
+                    width,
+                    height,
+                },
+                program,
+                resident,
+                h.native_histogram.is_some(),
+                h.native_histogram,
+            )
+            .0)
+    })();
+    result.unwrap_or_else(|e| {
+        h.last_error = e;
+        0
+    })
+}
+
 fn compile_rgb_programs(
     h: &mut EngineHandle,
     n: u32,
@@ -876,8 +1029,16 @@ pub extern "C" fn rg_inspect_3857(
     let Some(hit) = h.engine.inspect_point_3857(x_3857, y_3857) else {
         return 0;
     };
+    h.last_inspect_scene = hit.scene;
     unsafe { out_f64_10.cast::<[f64; 10]>().write_unaligned(hit.to_array_ex()) };
     if hit.rgb.is_some() { 2 } else { 1 }
+}
+
+/// Painter index of the mosaic scene behind the last successful `rg_inspect_3857`
+/// (0 for a single layer).
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_inspect_scene(handle: *const EngineHandle) -> u32 {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.last_inspect_scene)
 }
 
 /// Submit a continuous Web Mercator (`EPSG:3857`) reprojected viewport query with automatic
@@ -1558,4 +1719,61 @@ pub extern "C" fn rg_last_error_len(handle: *const EngineHandle) -> usize {
         return 0;
     }
     unsafe { (&*handle).last_error.len() }
+}
+
+#[cfg(test)]
+mod mosaic_ffi_tests {
+    use super::*;
+
+    #[test]
+    fn mosaic_records_accept_unaligned_host_memory_and_check_counts_before_reading() {
+        let handle = rg_engine_new(1 << 20, 16);
+        // Force all typed pointers off their natural alignment.
+        #[repr(align(8))]
+        struct Aligned([u8; 128]);
+        let mut storage = Aligned([0; 128]);
+        let bytes = &mut storage.0;
+        let pairs = 1;
+        let counts = 21;
+        let bounds = 29;
+        let have = 67;
+        let ir = 87;
+        bytes[pairs..pairs + 16].copy_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0]);
+        bytes[counts..counts + 4].copy_from_slice(&2u32.to_le_bytes());
+        for (i, v) in [10f64, 10., 20., 20.].into_iter().enumerate() {
+            bytes[bounds + 8 * i..bounds + 8 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        // IR loads input one. Scene envelope is offscreen.
+        bytes[ir..ir + 12].copy_from_slice(&[1, 0, 0, 1, 0, 0, 128, 63, 0, 0, 0, 0]);
+        let base = bytes.as_mut_ptr();
+        let submit = |n_bindings, count_ptr| {
+            rg_submit_native_mosaic_3857(
+                handle,
+                base.wrapping_add(pairs).cast(),
+                n_bindings,
+                count_ptr,
+                1,
+                base.wrapping_add(bounds).cast(),
+                0.,
+                0.,
+                1.,
+                1.,
+                1,
+                1,
+                base.wrapping_add(ir),
+                12,
+                base.wrapping_add(have).cast(),
+                1,
+            )
+        };
+        let count_ptr = base.wrapping_add(counts).cast();
+        assert_ne!(submit(2, count_ptr), 0);
+        assert_eq!(rg_poll(handle, u64::MAX), 6); // empty manifest without metadata GET
+        assert_eq!(submit(1, count_ptr), 0);
+        assert_eq!(submit(2, std::ptr::null()), 0);
+        unsafe { base.add(have).write(1) }; // refers to a scene beyond the end
+        assert_eq!(submit(2, count_ptr), 0);
+        assert!(unsafe { ffi_bytes(base, usize::MAX, 4) }.is_err());
+        rg_engine_free(handle);
+    }
 }
