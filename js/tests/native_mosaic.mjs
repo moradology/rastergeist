@@ -23,7 +23,17 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
     bounds: catalog.bounds, width: 1024, height: 1024, irBytes: compileFormula("b0", { b0: 0 }),
     resample: 0, vmin: 1000, vmax: 5000, rampKind: 0, arenaBytes: 16 << 20, mesh: false,
   };
-  const frame = async () => (await request("pixels", { type: "readPixels" })).pixels;
+  // Compare only full-quality frames: under load the mobile governor may shed
+  // resolution or taps, and recovers once the paused renderer goes idle.
+  const frame = async () => {
+    for (let i = 0; ; i++) {
+      const f = await request("pixels", { type: "readPixels" });
+      const taps = f.counters?.maxTaps;
+      if ((taps === undefined || taps === 24) && f.width === query.width) return f.pixels;
+      if (i >= 100) throw Error(`Renderer did not recover full quality (maxTaps ${taps}, width ${f.width})`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
   // Independent framebuffer oracle: read four separate native layers, then
   // select the highest valid pixel. The grayscale LUT cannot produce the blue background.
   const expected = new Uint8Array(query.width * query.height * 4);
