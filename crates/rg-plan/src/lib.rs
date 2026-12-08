@@ -13,7 +13,10 @@ use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 
 mod camera;
-pub use camera::{Camera3857, NativeView, TileMesh, plan_native_view};
+pub use camera::{
+    Camera3857, DEFAULT_GPU_BYTES, MeshLevel, NativeView, TileMesh, plan_native_view,
+    plan_native_view_with_budget,
+};
 mod native;
 pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
 
@@ -43,6 +46,8 @@ pub enum PlanError {
     InvalidCamera,
     #[error("native mesh exceeds the 0.25 framebuffer-pixel geometry limit")]
     GeometryLimit,
+    #[error("no common IFD fits the native GPU budget")]
+    GpuBudget,
     #[error("query window is empty")]
     EmptyWindow,
     #[error("minimum unit footprint ({needed} bytes) exceeds arena budget ({budget} bytes)")]

@@ -663,6 +663,7 @@ fn provisional_edge_rows_wait_for_physical_completion_and_retry_after_failure() 
     };
     engine.release(token);
     assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    assert_eq!(engine.completed_native_tiles().count(), 0);
     engine.fetch_end(id, Ok(())); // truncated successful response
     assert!(matches!(
         engine.poll(WorkBudget::UNLIMITED),
@@ -685,6 +686,7 @@ fn provisional_edge_rows_wait_for_physical_completion_and_retry_after_failure() 
         panic!("missing retry")
     };
     engine.release(token);
+    assert_eq!(engine.completed_native_tiles().collect::<Vec<_>>(), [10]);
     assert!(matches!(
         engine.poll(WorkBudget::UNLIMITED),
         Action::Done { .. }

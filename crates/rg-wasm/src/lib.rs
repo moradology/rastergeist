@@ -277,6 +277,13 @@ pub extern "C" fn rg_submit_ndvi(
     qid.0
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_native_gpu_budget(handle: *mut EngineHandle, bytes: u32) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.set_native_gpu_budget(u64::from(bytes));
+    }
+}
+
 /// Submit native TIFF tiles for a Mercator camera. Bindings are (source,band)
 /// pairs. Resident keys are (primary IFD,tx,ty) triples scoped to this layer.
 #[unsafe(no_mangle)]
@@ -354,6 +361,29 @@ pub extern "C" fn rg_submit_native_3857(
         .0
 }
 
+/// Query-local tile IDs safe to retain when interrupting a partial generation.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_native_completed_tiles(
+    handle: *const EngineHandle,
+    out: *mut u32,
+    cap: usize,
+) -> usize {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    if out.is_null() {
+        return 0;
+    }
+    let mut count = 0;
+    for id in h.engine.completed_native_tiles().take(cap) {
+        unsafe {
+            out.add(count).write(id);
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Manifest storage remains valid until the next native view or engine destruction.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_native_view_ptr(handle: *const EngineHandle) -> *const u8 {
@@ -384,6 +414,46 @@ pub extern "C" fn rg_submit_viewport_3857(
     ramp_kind: u32,
     ir_ptr: *const u8,
     ir_len: usize,
+) -> u32 {
+    rg_submit_viewport_3857_with_bands(
+        handle,
+        source_ids_ptr,
+        num_inputs,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        width,
+        height,
+        resample_mode,
+        vmin,
+        vmax,
+        ramp_kind,
+        ir_ptr,
+        ir_len,
+        std::ptr::null(),
+    )
+}
+
+/// Band-aware viewport submission. A null bands pointer selects band zero in each source.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_viewport_3857_with_bands(
+    handle: *mut EngineHandle,
+    source_ids_ptr: *const u32,
+    num_inputs: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    resample_mode: u32,
+    vmin: f32,
+    vmax: f32,
+    ramp_kind: u32,
+    ir_ptr: *const u8,
+    ir_len: usize,
+    bands_ptr: *const u32,
 ) -> u32 {
     if handle.is_null() || ir_ptr.is_null() || ir_len == 0 {
         return 0;
@@ -420,11 +490,20 @@ pub extern "C" fn rg_submit_viewport_3857(
         );
         return 0;
     }
-    let source_ids: Vec<u32> = if n_in == 0 {
-        Vec::new()
-    } else {
-        unsafe { core::slice::from_raw_parts(source_ids_ptr, n_in).to_vec() }
-    };
+    let mut inputs = Vec::with_capacity(n_in);
+    for i in 0..n_in {
+        let source = SourceId(unsafe { *source_ids_ptr.add(i) });
+        let band = if bands_ptr.is_null() {
+            0
+        } else {
+            unsafe { *bands_ptr.add(i) }
+        };
+        let Ok(band) = u16::try_from(band) else {
+            h.last_error = "invalid band".into();
+            return 0;
+        };
+        inputs.push(InputBinding::auto(source, band));
+    }
 
     let dst_crs = match CrsModel::from_epsg(3857) {
         Ok(c) => c,
@@ -463,10 +542,6 @@ pub extern "C" fn rg_submit_viewport_3857(
         resample_halo: halo,
     };
 
-    let inputs: Vec<InputBinding> = source_ids
-        .into_iter()
-        .map(|sid| InputBinding::auto(SourceId(sid), 0))
-        .collect();
     let ramp = pick_ramp(ramp_kind, vmin, vmax);
     let qid = h.engine.submit(QuerySpec {
         inputs,
@@ -651,7 +726,7 @@ pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
 }
 
 /// Poll the engine by up to `work_budget` deterministic units.
-/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `6 = NativeView`, `7 = NativeStrip`, `-1 = Failed`.
+/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `6 = NativeView`, `7 = NativeStrip`, `-1 = Failed`, `-2 = GridMismatch`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     if handle.is_null() {
@@ -742,7 +817,7 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
         }
         Action::Failed { err, .. } => {
             h.last_error = err.to_string();
-            -1
+            err.poll_code()
         }
     }
 }

@@ -237,6 +237,15 @@ fn scale_at(proj: &Projection, p: Point, res: Point) -> Option<f64> {
     sigma.is_finite().then_some(sigma)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MeshLevel {
+    Fine = 0,
+    Underlay = 1,
+}
+
+pub const DEFAULT_GPU_BYTES: u64 = 192 << 20;
+
 pub struct NativeView {
     pub tiles: Vec<TileMesh>,
     pub mesh_cells: u32,
@@ -250,6 +259,15 @@ pub fn plan_native_view(
     sources: &BTreeMap<SourceId, CogIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
+) -> Result<NativeView, PlanError> {
+    plan_native_view_with_budget(sources, inputs, camera, DEFAULT_GPU_BYTES)
+}
+
+pub fn plan_native_view_with_budget(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    gpu_bytes: u64,
 ) -> Result<NativeView, PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
@@ -285,46 +303,103 @@ pub fn plan_native_view(
         }
     }
     levels.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let Some((_, idx, level)) = (if !ratio.is_finite() {
-        levels.last()
-    } else {
-        levels
-            .iter()
-            .rev()
-            .find(|l| l.0 <= ratio * 1.15)
-            .or(levels.first())
-    }) else {
+    if levels.is_empty() {
         return Err(resolve_common_grid(sources, inputs, 0).unwrap_err());
-    };
-    let ifd = &cog.ifds[*idx as usize];
-    let proj = projection(ifd);
-    let mut candidates = BTreeSet::new();
+    }
+    // Only strictly coarser levels qualify as underlays or budget downgrades.
+    levels.dedup_by(|a, b| a.0 == b.0);
+    let target = levels
+        .iter()
+        .rposition(|l| l.0 <= ratio * 1.15)
+        .unwrap_or(0);
+    'target: for i in target..levels.len() {
+        let (_, idx, level) = &levels[i];
+        let mut tiles = vec![];
+        let mut remaining = gpu_bytes;
+        let mut fine_cells = 8;
+        for (entry, role) in [
+            (levels.get(i + 1), MeshLevel::Underlay),
+            (levels.get(i), MeshLevel::Fine),
+        ] {
+            let Some((_, ifd, _)) = entry else { continue };
+            let proj = projection(&cog.ifds[usize::from(*ifd)]);
+            let Some((mut meshes, cells)) =
+                level_meshes(&proj, *ifd, camera, &pieces, &footprints, role, remaining)?
+            else {
+                continue 'target;
+            };
+            remaining -= meshes.iter().map(TileMesh::gpu_bytes).sum::<u64>();
+            if role == MeshLevel::Fine {
+                fine_cells = cells;
+            }
+            tiles.append(&mut meshes);
+        }
+        for (id, mesh) in tiles.iter_mut().enumerate() {
+            mesh.tile.tile_id = id as u32;
+        }
+        let err = tiles.iter().map(|m| m.error).fold(0., f64::max);
+        return Ok(NativeView {
+            tiles,
+            mesh_cells: fine_cells,
+            max_err_micro_px: (err * 1e6).ceil() as u32,
+            row_streaming: level.row_streaming,
+            resolved_ifd: *idx,
+            proj_points: points.get(),
+        });
+    }
+    Err(PlanError::GpuBudget)
+}
+
+fn level_meshes(
+    proj: &Projection,
+    idx: u16,
+    camera: Camera3857,
+    pieces: &[Bounds],
+    footprints: &[Footprint],
+    role: MeshLevel,
+    budget: u64,
+) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
+    let ifd = proj.ifd;
+    let mut regions = Vec::with_capacity(pieces.len());
     for (i, &piece) in pieces.iter().enumerate() {
-        let b = if *idx == 0 {
+        let b = if idx == 0 {
             footprints[i].bounds
         } else {
-            Footprint::new(&proj, piece).bounds
+            Footprint::new(proj, piece).bounds
         };
         // Densification resolves edges to half a source pixel. Round outwards.
         let tile_range = |lo: f64, hi: f64, step: u32, n: u32| {
             (((lo - 2.) / f64::from(step)).floor() as u32).min(n)
                 ..(((hi + 2.) / f64::from(step)).ceil() as u32).min(n)
         };
-        for ty in tile_range(b[1], b[3], ifd.tile_height, ifd.tiles_down) {
-            for tx in tile_range(b[0], b[2], ifd.tile_width, ifd.tiles_across) {
-                candidates.insert((ty, tx));
-            }
-        }
+        regions.push((
+            tile_range(b[0], b[2], ifd.tile_width, ifd.tiles_across),
+            tile_range(b[1], b[3], ifd.tile_height, ifd.tiles_down),
+        ));
     }
+    // A wrapped viewport has at most two regions. Iterate their union lazily:
+    // an uncertain whole-image footprint can exceed the budget after only a few tiles.
+    let candidates = regions.iter().enumerate().flat_map(|(i, (xs, ys))| {
+        let previous = &regions[..i];
+        ys.clone().flat_map(move |ty| {
+            xs.clone().filter_map(move |tx| {
+                (!previous
+                    .iter()
+                    .any(|(x, y)| x.contains(&tx) && y.contains(&ty)))
+                .then_some((ty, tx))
+            })
+        })
+    });
     for cells in [8, 16, 32] {
         let mut tiles = vec![];
         let mut err = 0f64;
-        for &(ty, tx) in &candidates {
+        let mut bytes = 0;
+        for (ty, tx) in candidates.clone() {
             let x = tx * ifd.tile_width;
             let y = ty * ifd.tile_height;
             let tile = NativeTileSpec {
                 tile_id: tiles.len() as u32,
-                primary_ifd: *idx,
+                primary_ifd: idx,
                 tx,
                 ty,
                 valid_rect: Rect::new(
@@ -334,27 +409,35 @@ pub fn plan_native_view(
                     y.saturating_add(ifd.tile_height).min(ifd.height),
                 ),
             };
-            if let Some(m) = mesh::build(&proj, tile, cells, camera, &pieces)? {
+            if let Some(mut m) = mesh::build(proj, tile, cells, camera, pieces)? {
+                m.level = role;
+                bytes += m.gpu_bytes();
+                if bytes > budget {
+                    return Ok(None);
+                }
                 err = err.max(m.error);
                 tiles.push(m);
             }
         }
         if err <= 0.25 {
-            return Ok(NativeView {
-                tiles,
-                mesh_cells: cells,
-                max_err_micro_px: (err * 1e6).ceil() as u32,
-                row_streaming: level.row_streaming,
-                resolved_ifd: *idx,
-                proj_points: points.get(),
-            });
+            let [cx, cy] = mix(
+                [camera.bounds[0], camera.bounds[1]],
+                [camera.bounds[2], camera.bounds[3]],
+                0.5,
+            );
+            let [rx, ry] = camera.resolution();
+            let distance = |m: &TileMesh| {
+                ((near(m.origin[0], cx, WORLD) - cx) / rx).hypot((m.origin[1] - cy) / ry)
+            };
+            tiles.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+            return Ok(Some((tiles, cells)));
         }
     }
     Err(PlanError::GeometryLimit)
 }
 
 impl NativeView {
-    /// Little endian. Six u32 header words (last = total vertex count), 72-byte
+    /// Little endian. Six u32 header words (last = total vertex count), 80-byte
     /// records, vec4 f32 vertices, tile-local u16 indices. Bounds are origin-relative.
     pub fn pack(&self) -> Vec<u8> {
         let mut out = vec![];
@@ -396,6 +479,8 @@ impl NativeView {
             for v in m.bounds {
                 out.extend(v.to_le_bytes());
             }
+            out.extend((m.level as u32).to_le_bytes());
+            out.extend(m.cells.to_le_bytes());
             vert_start += m.vertices.len() as u32;
             idx_start += m.indices.len() as u32;
         }

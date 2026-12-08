@@ -4,11 +4,23 @@ use super::*;
 
 pub struct TileMesh {
     pub tile: NativeTileSpec,
+    pub level: MeshLevel,
+    pub cells: u32,
     pub origin: Point,
     pub bounds: [f32; 4],
     pub vertices: Vec<[f32; 4]>,
     pub indices: Vec<u16>,
     pub error: f64,
+}
+
+impl TileMesh {
+    // Conservative for regular grids whose index buffer is shared in WebGL.
+    pub(super) fn gpu_bytes(&self) -> u64 {
+        let r = self.tile.valid_rect;
+        (u64::from(r.width()) + 2) * (u64::from(r.height()) + 2) * 8
+            + self.vertices.len() as u64 * 16
+            + self.indices.len() as u64 * 2
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,12 +140,23 @@ impl Builder<'_, '_> {
         self.mesh.error = self.mesh.error.max(error);
         self.mesh.indices.extend(idx);
         if !self.visible {
+            // Project a one-source-texel support pad through this triangle's
+            // affine map. This includes diagonal neighbours on rotated grids.
+            let [du1, dv1] = [b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]];
+            let [du2, dv2] = [c.uv[0] - a.uv[0], c.uv[1] - a.uv[1]];
+            let det = (du1 * dv2 - du2 * dv1).abs();
+            let pad = |axis: usize| {
+                let p = actual[1][axis] - actual[0][axis];
+                let q = actual[2][axis] - actual[0][axis];
+                ((p * dv2 - q * dv1).abs() + (du1 * q - du2 * p).abs()) / det
+                    + self.resolution[axis] * error
+            };
+            let (ex, ey) = (pad(0), pad(1));
             self.visible = self.pieces.iter().any(|&view| {
                 let mid = (view[0] + view[2]) * 0.5;
                 let k = ((ref_x - mid) / WORLD).round();
                 [k - 1., k, k + 1.].iter().any(|copy| {
                     let shift = copy * WORLD;
-                    let [ex, ey] = self.resolution.map(|s| s * error);
                     triangle_intersects(
                         actual,
                         [
@@ -207,6 +230,8 @@ pub(super) fn build(
         proj,
         mesh: TileMesh {
             tile,
+            level: MeshLevel::Fine,
+            cells: n,
             origin,
             bounds: EMPTY.map(|x| x as f32),
             vertices: vec![],

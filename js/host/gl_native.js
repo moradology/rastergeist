@@ -20,13 +20,30 @@ uniform sampler2D u_tile, u_lut;
 uniform vec2 u_size, u_ramp;
 uniform vec3 u_bg;
 uniform float u_ready;
+uniform bool u_bilinear;
 out vec4 color;
+vec2 tap(ivec2 at, float weight) {
+  vec2 pair = texelFetch(u_tile, at + 1, 0).rg;
+  // Gutter validity comes from the neighbour's own arrived strip.
+  bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
+  if (pair.g < 0.5 || (interior && float(at.y) >= u_ready)) return vec2(0.);
+  return vec2(pair.r * weight, weight);
+}
 void main() {
   ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
   if (float(own.y) >= u_ready) discard;
   vec2 samplePair = texelFetch(u_tile, own+1, 0).rg;
   if (samplePair.g < 0.5) { color = vec4(u_bg, 1.); return; }
-  int index = int(clamp((samplePair.r-u_ramp.x)*u_ramp.y, 0., 255.));
+  float value = samplePair.r;
+  if (u_bilinear) {
+    vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
+    ivec2 i = ivec2(floor(q));
+    vec2 f = fract(q);
+    vec2 sum = tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
+             + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
+    value = sum.x / sum.y;
+  }
+  int index = int(clamp((value-u_ramp.x)*u_ramp.y, 0., 255.));
   vec4 c = texelFetch(u_lut, ivec2(index,0), 0);
   color = vec4(mix(u_bg,c.rgb,c.a),1.);
 }`;
@@ -93,11 +110,11 @@ export class NativeRenderer {
     this.shared = new Map();
     this.visible = [];
     this.bytes = 0;
-    this.byteCap = 192 * 1024 * 1024;
+    this.defaultByteCap = 192 * 1024 * 1024;
+    this.byteCap = this.defaultByteCap;
   }
 
-  layer(sources, expr, min, max, lut) {
-    const gl = this.gl;
+  layer(sources, expr) {
     if (expr !== this.expr || sources !== this.sources) {
       this.visible = [];
       for (const [key, t] of this.tiles) {
@@ -107,8 +124,14 @@ export class NativeRenderer {
     }
     this.sources = sources;
     this.expr = expr;
+  }
+
+  style(min, max, bilinear, lut) {
+    const gl = this.gl;
+    this.bilinear = bilinear;
     const lo = Math.fround(min), hi = Math.fround(max);
     this.ramp = [lo, hi > lo ? Math.fround(255 / Math.fround(hi - lo)) : 0];
+    if (!lut) return;
     gl.bindTexture(gl.TEXTURE_2D, this.lut);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, lut);
   }
@@ -117,16 +140,41 @@ export class NativeRenderer {
     if (!t.tex) return;
     this.gl.deleteTexture(t.tex);
     this.bytes -= t.textureBytes;
-    t.tex = null;
+    t.tex = t.edges = null;
+    t.complete = false;
     t.genRows = t.readyRows = 0;
     t.flash = -Infinity;
   }
 
-  // An edge tile can produce every valid row before its compressed padding finishes.
-  // A failed contributing range invalidates provisional uploads from this generation.
-  invalidateVisible() {
-    for (const t of this.visible) this.dropTexture(t);
+  // Only publish complete textures to the next query after the compressed
+  // ranges finish successfully (edge-tile padding can still fail to decode).
+  commit() {
+    this.streaming = false;
+    for (const t of this.visible) {
+      if (t.genRows === t.h) t.complete = true;
+    }
+  }
+
+  have() {
+    const keys = [];
+    for (const t of this.tiles.values()) {
+      if (t.complete) keys.push(t.ifd, t.tx, t.ty);
+    }
+    return keys;
+  }
+
+  clear() {
+    this.streaming = false;
+    for (const [key, t] of this.tiles) this.evict(key, t);
     this.visible = [];
+  }
+
+  dispose() {
+    this.clear();
+    for (const g of this.shared.values()) this.gl.deleteBuffer(g.buffer);
+    this.gl.deleteTexture(this.lut);
+    this.gl.deleteProgram(this.data.p);
+    this.gl.deleteProgram(this.overlay.p);
   }
 
   evict(key, t) {
@@ -155,16 +203,17 @@ export class NativeRenderer {
   }
 
   manifest(bytes) {
+    this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
-    const count = word(0), cells = word(4), vertexBase = 24 + 72 * count;
+    const count = word(0), vertexBase = 24 + 80 * count;
     const indexBase = vertexBase + 16 * word(20);
     // Reserve the new visible set before allocating. Evict offscreen results in
     // Map order so a pan never needs both full working sets at once.
     const wanted = new Set();
     let required = 0;
     for (let i = 0; i < count; i++) {
-      const p = 24 + i * 72;
+      const p = 24 + i * 80;
       const key = [word(p + 4), word(p + 8), word(p + 12)].join("/");
       wanted.add(key);
       required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + word(p + 44) * 16 + word(p + 52) * 2;
@@ -181,19 +230,23 @@ export class NativeRenderer {
         this.evict(key, t);
       }
     }
-    this.cells = cells;
+    this.cells = word(4);
+    this.underlayIfd = null;
     this.rowStreaming = !!word(12);
     this.ifd = word(16);
     this.visible = [];
     for (let i = 0; i < count; i++) {
-      const p = 24 + i * 72, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
+      const p = 24 + i * 80, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
       const w = word(p + 16), h = word(p + 20), key = [ifd, tx, ty].join("/");
-      const nv = word(p + 44), ni = word(p + 52);
+      const nv = word(p + 44), ni = word(p + 52), cells = word(p + 76);
+      if (word(p + 72) === 1) this.underlayIfd = ifd;
       let t = this.tiles.get(key);
       if (!t) {
         t = {
           key,
           ifd,
+          tx,
+          ty,
           w,
           h,
           genRows: 0,
@@ -235,6 +288,13 @@ export class NativeRenderer {
       }
       if (!t.tex) {
         t.tex = this.texture(gl.RG32F, w + 2, h + 2);
+        t.edges = {
+          left: new Float32Array(2 * h),
+          right: new Float32Array(2 * h),
+          top: new Float32Array(2 * w),
+          bottom: new Float32Array(2 * w),
+        };
+        this.neighbours(t, (other, dx, dy) => this.copyEdge(other, t, -dx, -dy, 0, other.readyRows));
         this.bytes += t.textureBytes;
       }
       t.genRows = 0;
@@ -242,6 +302,33 @@ export class NativeRenderer {
       this.tiles.set(key, t);
       this.visible[id] = t;
     }
+  }
+
+  neighbours(t, visit) {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const other = this.tiles.get([t.ifd, t.tx + dx, t.ty + dy].join("/"));
+        if (other?.tex) visit(other, dx, dy);
+      }
+    }
+  }
+
+  // dx,dy locate the destination relative to the source in TIFF tile space.
+  copyEdge(src, dst, dx, dy, row, end) {
+    if (end <= row || (dy < 0 && row !== 0) || (dy > 0 && end !== src.h)) return;
+    const gl = this.gl;
+    const x = dx < 0 ? dst.w + 1 : dx > 0 ? 0 : 1;
+    const y = dy < 0 ? dst.h + 1 : dy > 0 ? 0 : row + 1;
+    let bytes;
+    if (dy) {
+      bytes = dy < 0 ? src.edges.top : src.edges.bottom;
+      if (dx) bytes = dx < 0 ? bytes.subarray(0, 2) : bytes.subarray(-2);
+    } else {
+      bytes = (dx < 0 ? src.edges.left : src.edges.right).subarray(2 * row, 2 * end);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, dst.tex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, dx ? 1 : src.w, dy ? 1 : end - row, gl.RG, gl.FLOAT, bytes);
   }
 
   upload(desc, values) {
@@ -256,6 +343,17 @@ export class NativeRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, t.tex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, row + 1, w, rows, gl.RG, gl.FLOAT, values);
+    const stride = w * 2;
+    for (let i = 0; i < rows; i++) {
+      const dst = 2 * (i + row), first = i * stride, last = first + stride - 2;
+      t.edges.left[dst] = values[first];
+      t.edges.left[dst + 1] = values[first + 1];
+      t.edges.right[dst] = values[last];
+      t.edges.right[dst + 1] = values[last + 1];
+    }
+    if (!row) t.edges.top.set(values.subarray(0, stride));
+    if (row + rows === h) t.edges.bottom.set(values.subarray(-stride));
+    this.neighbours(t, (other, dx, dy) => this.copyEdge(t, other, dx, dy, row, row + rows));
     t.genRows = row + rows;
     t.readyRows = Math.max(t.readyRows, t.genRows);
     t.row = row;
@@ -276,12 +374,18 @@ export class NativeRenderer {
     gl.enable(gl.SCISSOR_TEST);
     let flashing = false;
     const labels = [];
+    // Include cached neighbours for immediate camera redraw before the next manifest.
+    const levels = this.underlayIfd == null ? [this.ifd] : [this.underlayIfd, this.ifd];
+    const drawTiles = levels.flatMap((ifd) =>
+      Array.from(this.tiles.values()).filter((t) => t.tex && t.ifd === ifd)
+    );
     for (const pass of showMesh ? [this.data, this.overlay] : [this.data]) {
       gl.useProgram(pass.p);
       gl.uniform2f(pass.u_scale, 2 / (x1 - x0), 2 / (y1 - y0));
       if (pass === this.data) {
         gl.uniform2fv(pass.u_ramp, this.ramp);
         gl.uniform3fv(pass.u_bg, BG);
+        gl.uniform1i(pass.u_bilinear, +this.bilinear);
         gl.uniform1i(pass.u_tile, 0);
         gl.uniform1i(pass.u_lut, 1);
         gl.activeTexture(gl.TEXTURE1);
@@ -290,8 +394,7 @@ export class NativeRenderer {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
-      for (const t of this.tiles.values()) {
-        if (!t.tex || t.ifd !== this.ifd) continue;
+      for (const t of drawTiles) {
         const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
         if (oy + top < y0 || oy + bottom > y1) continue;
         gl.bindVertexArray(t.vao);

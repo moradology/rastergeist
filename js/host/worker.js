@@ -23,11 +23,12 @@ let nextSourceId = 1;
 const urlToSourceId = new Map();
 const sourceIdToUrl = new Map();
 
-function getOrAssignSourceId(url) {
-  let id = urlToSourceId.get(url);
+function getOrAssignSourceId(url, revision) {
+  const key = JSON.stringify([url, revision]);
+  let id = urlToSourceId.get(key);
   if (id === undefined) {
     id = nextSourceId++;
-    urlToSourceId.set(url, id);
+    urlToSourceId.set(key, id);
     sourceIdToUrl.set(id, url);
   }
   return id;
@@ -59,6 +60,10 @@ const activeControllers = new Map();
 
 let native = null;
 let nativeMode = false;
+let lastQuery = null;
+let contextLost = false;
+const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
+
 let meshOverlay = true;
 let framePending = false;
 let labelsDue = 0;
@@ -78,10 +83,11 @@ function resize(width, height) {
 }
 
 function requestDraw() {
-  if (framePending) return;
+  if (framePending || contextLost) return;
   framePending = true;
   requestAnimationFrame(() => {
     framePending = false;
+    if (contextLost) return;
     if (!nativeMode || !native || !curBounds) {
       if (gl && (frontBounds || backBounds)) presentFrame(false);
       return;
@@ -388,6 +394,22 @@ function ensureWasm() {
 }
 
 function abortActive() {
+  if (native?.streaming && native.visible.length) {
+    const capacity = native.visible.length;
+    const ptr = wasm.rg_alloc(4 * capacity);
+    if (ptr) {
+      try {
+        const count = wasm.rg_native_completed_tiles(handle, ptr, capacity);
+        for (const id of new Uint32Array(memory.buffer, ptr, count)) {
+          const t = native.visible[id];
+          if (t.genRows === t.h) t.complete = true;
+        }
+      } finally {
+        wasm.rg_free(ptr, 4 * capacity);
+      }
+    }
+    native.streaming = false;
+  }
   activeRunId++;
   stepCredit=0;
   for (const wake of stepWaiters.splice(0)) wake();
@@ -397,6 +419,32 @@ function abortActive() {
   activeControllers.clear();
   if (wasm && handle) {
     wasm.rg_cancel_active(handle);
+  }
+}
+
+function updateStyle({ vmin, vmax, resample, rampKind }) {
+  let ptr = 0;
+  try {
+    if (rampKind !== native.rampKind) {
+      ptr = wasm.rg_alloc(1024);
+      if (!ptr || wasm.rg_ramp_lut(rampKind, ptr) !== 1024) throw Error("Invalid native color ramp");
+    }
+    native.style(vmin, vmax, resample === 1, ptr ? new Uint8Array(memory.buffer, ptr, 1024) : null);
+    native.rampKind = rampKind;
+    requestDraw();
+  } finally {
+    wasm.rg_free(ptr, 1024);
+  }
+}
+
+async function submit(msg) {
+  lastQuery = msg;
+  if (contextLost) return;
+  try {
+    await runQuery(msg);
+  } catch (err) {
+    abortActive();
+    self.postMessage({ type: "error", message: err.message });
   }
 }
 
@@ -414,11 +462,28 @@ self.onmessage = async (ev) => {
     if (!gl) {
       ctx2d = canvas.getContext("2d");
     }
+    if (gl) {
+      canvas.addEventListener("webglcontextlost", (event) => {
+        event.preventDefault();
+        contextLost = true;
+        // All objects belonging to this context are invalid, including cached meshes.
+        native = null;
+        abortActive();
+        frontTex = backTex = backMaskTex = null;
+        frontBounds = backBounds = null;
+      });
+      canvas.addEventListener("webglcontextrestored", () => {
+        gl = initWebGL2(canvas);
+        contextLost = false;
+        if (lastQuery) void submit(lastQuery);
+      });
+    }
     await ensureWasm();
     self.postMessage({ type: "ready", renderer: gl ? "webgl2" : "2d" });
     return;
   }
   if (msg.type === "cancel") {
+    lastQuery = null;
     abortActive();
     self.postMessage({ type: "cancelled" });
     return;
@@ -430,7 +495,20 @@ self.onmessage = async (ev) => {
     requestDraw();
     return;
   }
+  if (msg.type === "nativeStyle") {
+    if (lastQuery?.type === "nativeTiles3857") {
+      Object.assign(lastQuery, msg.style);
+      if (native && !contextLost) {
+        const before = liveCounters(), {httpGets, stripUploads} = totals;
+        updateStyle(lastQuery);
+        self.postMessage({ type: "nativeStyled", rows: liveCounters().rows - before.rows,
+          uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets });
+      }
+    }
+    return;
+  }
   if (msg.type === "mesh") {
+    if (lastQuery) lastQuery.mesh = msg.enabled;
     meshOverlay = msg.enabled;
     requestDraw();
     return;
@@ -440,7 +518,13 @@ self.onmessage = async (ev) => {
     else stepCredit++;
     return;
   }
-  if (testHooks && msg.type === "readPixels" && nativeMode) {
+  if (testHooks && msg.type === "testContextLoss" && gl) {
+    const loss = gl.getExtension("WEBGL_lose_context");
+    canvas.addEventListener("webglcontextlost", () => setTimeout(() => loss.restoreContext(), 10), {once:true});
+    loss.loseContext();
+    return;
+  }
+  if (testHooks && msg.type === "readPixels" && nativeMode && native) {
     native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -450,18 +534,13 @@ self.onmessage = async (ev) => {
       width: canvas.width,
       height: canvas.height,
       bounds: curBounds,
-      counters: liveCounters(),
+      counters: liveCounters(), totals,
       tiles: native.visible.map((t) => ({ key: t.key, rows: t.readyRows })),
     }, [pixels.buffer]);
     return;
   }
   if (["run", "viewport3857", "xyzTile", "nativeTiles3857"].includes(msg.type)) {
-    try {
-      await runQuery(msg);
-    } catch (err) {
-      abortActive();
-      self.postMessage({ type: "error", message: err.message });
-    }
+    await submit(msg);
   }
 };
 
@@ -512,32 +591,28 @@ async function runQuery(msg) {
   if (slowMo !== lastSlow && slowMo === "paced") replay++;
   if (slowMo !== lastSlow && ["net1", "net02", "step"].includes(slowMo)) {
     // Deliberately start the network demonstration cold, including displayed rows.
+    const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
+    if (!replacement) throw Error("Failed to recreate the streaming engine");
     wasm.rg_engine_free(handle);
-    handle = wasm.rg_engine_new(arenaBytes, bandRows);
+    handle = replacement;
     replay++;
   }
   lastSlow = slowMo;
+  const srcIds = sources.map((url, i) => getOrAssignSourceId(url, msg.inputs?.[i].revision ?? msg.sourceRevision));
+  const bindings = srcIds.flatMap((id, i) => [id, msg.inputs?.[i].band ?? 0]);
   if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
     native ??= new NativeRenderer(gl, createTex);
     meshOverlay = msg.mesh ?? true;
     resize(width, height);
     curBounds = bounds;
-    const scratch = wasm.rg_alloc(1024);
-    try {
-      if (wasm.rg_ramp_lut(rampKind, scratch) !== 1024) throw Error("Unknown color ramp");
-      native.layer(
-        JSON.stringify(msg.inputs ?? sources),
-        replay + "/" + irBytes.join(","),
-        vmin,
-        vmax,
-        new Uint8Array(memory.buffer, scratch, 1024),
-      );
-    } finally {
-      wasm.rg_free(scratch, 1024);
-    }
-    requestDraw();
+    native.layer(bindings.join(","), replay + "/" + irBytes.join(","));
+    updateStyle({vmin, vmax, rampKind, resample});
+    native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
+    wasm.rg_set_native_gpu_budget(handle, native.byteCap);
   } else {
+    native?.dispose();
+    native = null;
     ensureTextures(width, outH, isMap);
     backBounds = isMap ? bounds : null;
     curBounds = backBounds;
@@ -546,7 +621,6 @@ async function runQuery(msg) {
 
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
 
-  const srcIds = sources.map(getOrAssignSourceId);
   new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
   const t0 = performance.now();
@@ -559,64 +633,78 @@ async function runQuery(msg) {
   new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
 
   let qid = 0;
-  if (nativeMode) {
-    const bindings=srcIds.flatMap((id,i)=>[id,msg.inputs?.[i].band ?? 0]);
-    new Uint32Array(memory.buffer,srcIdsPtr,bindings.length).set(bindings);
-    qid=wasm.rg_submit_native_3857(handle,srcIdsPtr,srcIds.length,...bounds,width,height,
-      irPtr,irBytes.byteLength,0,0);
-  } else if (type === "viewport3857") {
-    qid = wasm.rg_submit_viewport_3857(
-      handle,
-      srcIdsPtr,
-      srcIds.length,
-      bounds[0],
-      bounds[1],
-      bounds[2],
-      bounds[3],
-      width,
-      height,
-      resample,
-      vmin,
-      vmax,
-      rampKind,
-      irPtr,
-      irBytes.byteLength,
-    );
-  } else if (type === "xyzTile") {
-    qid = wasm.rg_submit_xyz_tile(
-      handle,
-      srcIdsPtr,
-      srcIds.length,
-      z,
-      tx,
-      ty,
-      tmsFlip,
-      width,
-      resample,
-      vmin,
-      vmax,
-      rampKind,
-      irPtr,
-      irBytes.byteLength,
-    );
-  } else {
-    qid = wasm.rg_submit_ir(
-      handle,
-      srcIdsPtr,
-      srcIds.length,
-      ifd,
-      x0,
-      y0,
-      x0 + width,
-      y0 + height,
-      vmin,
-      vmax,
-      rampKind,
-      irPtr,
-      irBytes.byteLength,
-    );
+  try {
+    if (nativeMode) {
+      new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+      const have = native.have();
+      const size = have.length * 4;
+      const ptr = wasm.rg_alloc(size);
+      try {
+        if (size && !ptr) throw Error("Failed to allocate native resident list");
+        if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+        qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
+          irPtr, irBytes.byteLength, ptr, have.length / 3);
+      } finally {
+        wasm.rg_free(ptr, size);
+      }
+    } else if (isMap) {
+      const bandsPtr = msg.inputs ? srcIdsPtr + 4 * srcIds.length : 0;
+      if (bandsPtr) new Uint32Array(memory.buffer, bandsPtr, srcIds.length).set(msg.inputs.map(i => i.band ?? 0));
+      qid = wasm.rg_submit_viewport_3857_with_bands(
+        handle,
+        srcIdsPtr,
+        srcIds.length,
+        bounds[0],
+        bounds[1],
+        bounds[2],
+        bounds[3],
+        width,
+        height,
+        resample,
+        vmin,
+        vmax,
+        rampKind,
+        irPtr,
+        irBytes.byteLength,
+        bandsPtr,
+      );
+    } else if (type === "xyzTile") {
+      qid = wasm.rg_submit_xyz_tile(
+        handle,
+        srcIdsPtr,
+        srcIds.length,
+        z,
+        tx,
+        ty,
+        tmsFlip,
+        width,
+        resample,
+        vmin,
+        vmax,
+        rampKind,
+        irPtr,
+        irBytes.byteLength,
+      );
+    } else {
+      qid = wasm.rg_submit_ir(
+        handle,
+        srcIdsPtr,
+        srcIds.length,
+        ifd,
+        x0,
+        y0,
+        x0 + width,
+        y0 + height,
+        vmin,
+        vmax,
+        rampKind,
+        irPtr,
+        irBytes.byteLength,
+      );
+    }
+  } finally {
+    wasm.rg_free(irPtr, irBytes.byteLength);
   }
-  wasm.rg_free(irPtr, irBytes.byteLength);
 
   if (qid === 0) {
     const ep = wasm.rg_last_error_ptr(handle);
@@ -660,6 +748,7 @@ async function runQuery(msg) {
         const offset = dv.getBigUint64(16, true);
         const len = dv.getBigUint64(24, true);
         httpGets++;
+        totals.httpGets++;
         startFetch(
           runId,
           fetchId,
@@ -717,6 +806,8 @@ async function runQuery(msg) {
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = wasm.rg_last_emit_len(handle);
           native.upload(desc, new Float32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          totals.stripUploads++;
+          totals.rows += desc[6];
           stripBytes += len;
         } finally {
           wasm.rg_release_frag(handle, token);
@@ -750,7 +841,7 @@ async function runQuery(msg) {
         }
       } else if (code === 3) {
         done = true;
-        if (nativeMode) requestDraw();
+        if (nativeMode) { native.commit(); requestDraw(); }
         else if (isMap && gl && backBounds) {
           // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
           const tmp = frontTex;
@@ -813,7 +904,12 @@ async function runQuery(msg) {
         const message = el > 0
           ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
           : "Engine returned failure state";
-        if (viewSeen) { native.invalidateVisible(); requestDraw(); }
+        if (code === -2 && nativeMode) {
+          self.postMessage({ type: "fallback", reason: message });
+          void submit({ ...msg, type: "viewport3857", slowMo: "off" });
+          break;
+        }
+        if (viewSeen) { native.clear(); requestDraw(); }
         self.postMessage({ type: "error", message });
         break;
       }
@@ -830,7 +926,7 @@ async function runQuery(msg) {
       done = true;
       abortActive();
       if (viewSeen) {
-        native.invalidateVisible();
+        native.clear();
         requestDraw();
       }
       self.postMessage({ type: "error", message: err.message });

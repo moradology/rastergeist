@@ -284,7 +284,8 @@ fn sparse_strips_do_not_mask_the_first_physical_dependency() {
     let mut cog = parse_cog(TIFF).unwrap();
     let ifd = &mut std::sync::Arc::make_mut(&mut cog.ifds)[0];
     ifd.tile_byte_counts[0] = 0;
-    let count = ifd.tile_byte_counts[1];
+    let counts = ifd.tile_byte_counts.clone();
+    let mut first_count = None;
     let mut engine = Engine::new(Config::default());
     engine.register_source_index(SourceId(1), cog);
     let geo = CrsModel::from_epsg(4326).unwrap();
@@ -309,11 +310,13 @@ fn sparse_strips_do_not_mask_the_first_physical_dependency() {
                     assert_eq!(u32::from_le_bytes(blob[..4].try_into().unwrap()), 4);
                     got_view = true;
                 }
-                Action::NativeStrip { tile_id, token, .. } => {
+                Action::NativeStrip { tx, ty, token, .. } => {
                     assert!(got_view);
-                    if tile_id == 0 {
+                    if tx == 0 && ty == 0 {
                         assert_eq!(engine.native_stats().first_strip_block_len, 0);
                         got_sparse = true;
+                    } else {
+                        first_count.get_or_insert(counts[(ty * 2 + tx) as usize]);
                     }
                     engine.release(token);
                 }
@@ -323,7 +326,10 @@ fn sparse_strips_do_not_mask_the_first_physical_dependency() {
         })
         .unwrap();
     assert!(got_sparse);
-    assert_eq!(stats.native.first_strip_block_len, u64::from(count));
+    assert_eq!(
+        stats.native.first_strip_block_len,
+        u64::from(first_count.unwrap())
+    );
     assert!((1..stats.native.first_strip_block_len).contains(&stats.native.first_strip_bytes_seen));
     assert_eq!(
         (
@@ -333,4 +339,162 @@ fn sparse_strips_do_not_mask_the_first_physical_dependency() {
         ),
         (128, 0, 0)
     );
+}
+
+const GRADIENT: &[u8] = include_bytes!("../../../js/demo/fixtures/seam_3857.tif");
+
+#[test]
+fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
+    let sources = BTreeMap::from([(SourceId(1), parse_cog(GRADIENT).unwrap())]);
+    let cam = view(1042., 1957., 100, 100, 1.);
+    let v = plan_native_view(&sources, &[binding()], cam).unwrap();
+    let order: Vec<_> = v
+        .tiles
+        .iter()
+        .map(|m| (m.tile.primary_ifd, m.tile.tx, m.tile.ty))
+        .collect();
+    assert_eq!(
+        order,
+        [(1, 0, 0), (0, 1, 1), (0, 0, 1), (0, 1, 0), (0, 0, 0)]
+    );
+    assert_eq!(v.tiles[0].level, rg_plan::MeshLevel::Underlay);
+    assert!(
+        v.tiles[1..]
+            .iter()
+            .all(|m| m.level == rg_plan::MeshLevel::Fine)
+    );
+
+    let mut engine = Engine::new(Config::default());
+    let mut net = SimNet::new(42, 37, 127);
+    net.add_source(SourceId(1), GRADIENT.to_vec(), "gradient");
+    let query = |e: &mut Engine, camera, expr, have| {
+        e.submit_native_camera(
+            vec![binding()],
+            camera,
+            Program::compile(&expr).unwrap(),
+            have,
+        );
+    };
+    let mut coarse_rows = 0;
+    let mut next_rows = BTreeMap::new();
+    query(&mut engine, cam, Expr::band(0), vec![]);
+    let cold = net
+        .drive(&mut engine, |e, action| {
+            if let Action::NativeStrip {
+                ifd,
+                tile_id,
+                row_start,
+                row_count,
+                token,
+                ..
+            } = action
+            {
+                let next = next_rows.entry(tile_id).or_insert(0);
+                assert_eq!(row_start, *next);
+                *next += row_count;
+                if ifd == 1 {
+                    coarse_rows += row_count;
+                } else {
+                    assert_eq!(coarse_rows, 32);
+                }
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(cold.native.rows, 160);
+    assert!(cold.http_block_fetches > 0);
+
+    let pan = view(1043., 1957., 100, 100, 1.);
+    query(&mut engine, pan, Expr::band(0), order);
+    let resident = net
+        .drive(&mut engine, |_, action| {
+            assert!(matches!(action, Action::NativeView(_)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            resident.http_block_fetches,
+            resident.bytes_ingested_metadata,
+            resident.native.rows,
+            resident.native.strips,
+            resident.units_emitted
+        ),
+        (0, 0, 0, 0, 0)
+    );
+
+    query(
+        &mut engine,
+        pan,
+        Expr::add(Expr::band(0), Expr::constant(10.)),
+        vec![],
+    );
+    let mut ready_order = vec![];
+    let warm = net
+        .drive(&mut engine, |e, action| {
+            if let Action::NativeStrip {
+                tx,
+                ty,
+                row_start,
+                token,
+                data,
+                tile_id,
+                ..
+            } = action
+            {
+                if row_start == 0 {
+                    ready_order.push(tile_id);
+                }
+                if tile_id != 0 {
+                    let expected = 11 + tx * 32 + 2 * (ty * 32 + row_start);
+                    assert_eq!(
+                        f32::from_le_bytes(data[..4].try_into().unwrap()),
+                        expected as f32
+                    );
+                }
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ready_order, [0, 1, 2, 3, 4]);
+    assert_eq!((warm.http_block_fetches, warm.native.rows), (0, 160));
+}
+
+#[test]
+fn native_gpu_budget_and_one_texel_corner_support() {
+    let sources = BTreeMap::from([(SourceId(1), parse_cog(GRADIENT).unwrap())]);
+    // Camera is inside the top left tile, a quarter pixel short of its corner.
+    let cam = view(1031.5, 1968.5, 4, 4, 0.125);
+    let plan = |bytes| rg_plan::plan_native_view_with_budget(&sources, &[binding()], cam, bytes);
+    let v = plan(1 << 20).unwrap();
+    assert_eq!(v.tiles.len(), 5);
+    assert_eq!(v.resolved_ifd, 0);
+    let coarse = plan(16_384).unwrap();
+    assert_eq!((coarse.resolved_ifd, coarse.tiles.len()), (1, 1));
+    assert!(matches!(plan(512), Err(rg_plan::PlanError::GpuBudget)));
+}
+
+#[test]
+fn native_camera_grid_mismatch_propagates_typed_poll_code_before_block_io() {
+    let mut engine = Engine::new(Config::default());
+    let cog = parse_cog(GRADIENT).unwrap();
+    engine.register_source_index(SourceId(1), cog.clone());
+    let mut shifted = cog;
+    for d in std::sync::Arc::make_mut(&mut shifted.ifds) {
+        d.pixel_to_crs.c += 0.5;
+        d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+    }
+    engine.register_source_index(SourceId(2), shifted);
+    engine.submit_native_camera(
+        vec![binding(), InputBinding::auto(SourceId(2), 0)],
+        view(1032., 1968., 64, 64, 1.),
+        Program::compile(&Expr::add(Expr::band(0), Expr::band(1))).unwrap(),
+        vec![],
+    );
+    let Action::Failed { err, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!("expected GridMismatch before fetching blocks");
+    };
+    assert_eq!(err.poll_code(), -2);
 }

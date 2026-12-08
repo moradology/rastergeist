@@ -1,0 +1,223 @@
+// From the repository root, run the demo server and scripts/build-pages.sh, then:
+// node js/tests/native_stage3.mjs http://127.0.0.1:8787 (requires Playwright).
+// seam_3857.tif is a 64x64 uint16 TIFF with 32x32 tiles and a 2x nearest
+// overview. Sample (x,y) = 1+x+2y except nodata at (31,31). Top left = (1000,2000).
+export async function verifyNative(worker, canvas, compileFormula, base, testContext = true) {
+  const assert = (ok, message) => {
+    if (!ok) throw Error(message);
+  };
+  const waiters = new Map();
+  let failure;
+  worker.onmessage = ({ data }) => {
+    if (data.type === "error") {
+      failure = Error(data.message);
+      for (const { reject } of waiters.values()) reject(failure);
+    }
+    waiters.get(data.type)?.resolve(data);
+  };
+  async function receive(type, action) {
+    if (failure) throw failure;
+    let timer;
+    try {
+      return await new Promise((resolve, reject) => {
+        waiters.set(type, { resolve, reject });
+        timer = setTimeout(() => reject(Error("Timed out waiting for " + type)), 30000);
+        action();
+      });
+    } finally {
+      clearTimeout(timer);
+      waiters.delete(type);
+    }
+  }
+  const send = (type, payload = {}) => worker.postMessage({ type, ...payload });
+  const pixels = () => receive("pixels", () => send("readPixels"));
+  const W = 256;
+  const sources = [base + "/fixtures/seam_3857.tif"];
+  const style = { resample: 1, vmin: 76, vmax: 114, rampKind: 0 };
+  const query = {
+    sources,
+    irBytes: compileFormula("b0", { b0: 0 }),
+    bounds: [1016, 1952, 1048, 1984],
+    width: W,
+    height: W,
+    ...style,
+    arenaBytes: 1 << 24,
+    mesh: false,
+    slowMo: "off",
+  };
+  const run = (edits = {}) => receive("done", () => send("nativeTiles3857", { ...query, ...edits }));
+  await receive("ready", () => worker.postMessage({ type: "init", canvas, testHooks: true }, [canvas]));
+  await receive("nativeView", () => send("nativeTiles3857", { ...query, slowMo: "step" }));
+
+  // Independent oracle in global IFD texels, including provisional taps and the coarse
+  // fallback. GL readPixels starts at the bottom of the viewport.
+  function checkFrame(frame, bias = 0) {
+    const rows = new Map(frame.tiles.map((t) => [t.key, t.rows]));
+    const ready = (ifd, x, y) => {
+      const key = [ifd, Math.floor(x / 32), Math.floor(y / 32)].join("/");
+      return y % 32 < (rows.get(key) ?? 0);
+    };
+    let holes = 0, fine = 0, coarse = 0;
+    for (let py = 0; py < W; py++) {
+      for (let px = 0; px < W; px++) {
+        let u = frame.bounds[0] - 1000 + (px + 0.5) / 8;
+        let v = 2000 - frame.bounds[3] + (W - py - 0.5) / 8;
+        const ifd = ready(0, Math.floor(u), Math.floor(v)) ? 0 : 1;
+        const factor = ifd ? 2 : 1;
+        u /= factor;
+        v /= factor;
+        const valid = (x, y) => !!ifd || x !== 31 || y !== 31;
+        let expected = [11, 15, 23];
+        if (ready(ifd, Math.floor(u), Math.floor(v)) && valid(Math.floor(u), Math.floor(v))) {
+          let sum = 0, weights = 0;
+          const x0 = Math.floor(u - 0.5), y0 = Math.floor(v - 0.5);
+          for (const x of [x0, x0 + 1]) {
+            for (const y of [y0, y0 + 1]) {
+              if (!valid(x, y) || !ready(ifd, x, y)) continue;
+              const w = (1 - Math.abs(x + 0.5 - u)) * (1 - Math.abs(y + 0.5 - v));
+              weights += w;
+              sum += w * (1 + factor * (x + 2 * y) + bias);
+            }
+          }
+          const c = Math.trunc(
+            Math.max(0, Math.min(255, (sum / weights - style.vmin) * 255 / (style.vmax - style.vmin))),
+          );
+          expected = [c, c, c];
+          if (ifd) coarse++;
+          else fine++;
+        } else if (!ifd) holes++;
+        const off = 4 * (py * W + px);
+        const actual = frame.pixels.subarray(off, off + 4);
+        assert(
+          expected.every((c, i) =>
+            Math.abs(actual[i] - c) <= (expected[0] === 11 && expected[1] === 15 ? 0 : 1)
+          ) &&
+            actual[3] === 255,
+          `pixel (${px},${py}) IFD ${ifd}: got ${actual}, expected ${expected}`,
+        );
+      }
+    }
+    return { fine, coarse, holes };
+  }
+
+  let frontier;
+  for (let n = 0; n < 40 && !frontier; n++) {
+    send("netStep");
+    // Step gates ingest. Wait until the worker has delivered the slice before sampling.
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    const frame = await pixels();
+    if (frame.tiles.some((t) => t.key.startsWith("0/") && t.rows === 16)) {
+      const observed = checkFrame(frame);
+      if (observed.fine && observed.coarse) frontier = observed;
+    }
+  }
+  assert(frontier, "No frame showed both arrived fine rows and exposed underlay");
+  const resumed = await run(); // interrupt the stepped generation, keep verified textures
+  assert(resumed.proof.rows <= 128, "interrupted query re-evaluated its complete underlay");
+  const cold = await pixels();
+  const full = checkFrame(cold);
+  assert(full.holes === 64 && full.coarse === 0, "Nodata must own exactly one source pixel");
+  const pan = await run({ bounds: [1016.125, 1952, 1048.125, 1984] });
+  assert(!pan.httpGets && !pan.proof.rows && !pan.fragsEmitted, "resident pan performed work");
+  const before = await pixels();
+  checkFrame(before);
+  const samePixels = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  for (const change of [{ rampKind: 1 }, { rampKind: 2 }, { rampKind: 3 }, { vmin: 80 }, { vmax: 105 }, { resample: 0 }]) {
+    const nextStyle = { ...style, ...change };
+    const delta = await receive("nativeStyled", () => send("nativeStyle", { style: nextStyle }));
+    const next = await pixels();
+    assert(
+      !delta.uploads && !delta.rows && !delta.gets &&
+        JSON.stringify(before.totals) === JSON.stringify(next.totals),
+      "style edit performed raster work",
+    );
+    assert(!samePixels(next.pixels, before.pixels), "style edit did not change pixels");
+  }
+  const coarse = await run({ gpuBytes: 16384 });
+  assert(
+    coarse.stats.resolvedIfd === 1 && coarse.proof.resident === 1 &&
+      coarse.proof.gpuBytes <= 16384,
+    "GPU budget failed to downgrade and evict fine tiles",
+  );
+  const subset = await run({ bounds: [1004, 1992, 1008, 1996] });
+  assert(subset.proof.rows === 32, "expected one newly allocated fine tile");
+  const expanded = await run();
+  assert(expanded.proof.rows === 96, "resident edge donor re-uploaded");
+  checkFrame(await pixels()); // new gutters must pull the resident tile's edges and corner
+  const expr = await run({ irBytes: compileFormula("b0 + 7", { b0: 0 }) });
+  assert(!expr.httpGets && expr.proof.rows === 160 && expr.fragsEmitted > 0, "warm expression failed");
+  const edited = await pixels();
+  checkFrame(edited, 7);
+
+  if (testContext) {
+    const restored = await receive("done", () => send("testContextLoss"));
+    assert(restored.proof.rows === 160 && restored.fragsEmitted > 0, "restore reused lost textures");
+    assert(samePixels((await pixels()).pixels, edited.pixels), "restore changed the evaluated frame");
+  }
+  const revised = await run({ sourceRevision: "replacement" });
+  assert(revised.httpGets > 0 && revised.proof.rows === 160, "new revision reused old results");
+  assert(samePixels((await pixels()).pixels, cold.pixels), "cold revision differs from initial render");
+
+  const fallback = receive("fallback", () => {});
+  const patched = await run({
+    inputs: [{ url: sources[0], band: 0 }, {
+      url: base + "/fixtures/svalbard_deflate_3413.tif",
+      band: 0,
+    }],
+    sources: undefined,
+    irBytes: compileFormula("b0 + b1", { b0: 0, b1: 1 }),
+  });
+  assert(
+    (await fallback).reason.includes("grid mismatch") && patched.proof.resident === 0 &&
+      patched.proof.warpCalls > 0,
+    "missing Screen Patches fallback",
+  );
+  return {
+    pixels: W * W,
+    holes: full.holes,
+    frontier,
+    panGets: pan.httpGets,
+    panUploads: pan.fragsEmitted,
+    expressionGets: expr.httpGets,
+    expressionRows: expr.proof.rows,
+    contextRestore: testContext,
+  };
+}
+
+if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
+  const { chromium } = await import("playwright");
+  const base = process.argv[2] ?? "http://127.0.0.1:8787";
+  const browser = await chromium.launch({
+    args: [
+      "--use-angle=swiftshader",
+      "--enable-unsafe-swiftshader",
+      "--disable-gl-extensions=GL_OES_texture_float_linear",
+    ],
+  });
+  try {
+    const page = await browser.newPage();
+    await page.goto(base + "/host/expr.js");
+    await page.addScriptTag({ content: "window.verifyNative = " + verifyNative.toString() });
+    console.log(
+      await page.evaluate(async (base) => {
+        const { compileFormula } = await import(base + "/host/expr.js");
+        const worker = new Worker(base + "/host/worker.js", { type: "module" });
+        try {
+          // A transferred DOM canvas supplies the worker's animation frame clock.
+          const canvas = document.createElement("canvas");
+          document.body.append(canvas);
+          return await window.verifyNative(
+            worker,
+            canvas.transferControlToOffscreen(),
+            compileFormula,
+            base,
+          );
+        } finally {
+          worker.terminate();
+        }
+      }, base),
+    );
+  } finally {
+    await browser.close();
+  }
+}

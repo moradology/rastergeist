@@ -37,6 +37,16 @@ pub enum ExecError {
     RangeContract(FetchId, String),
 }
 
+impl ExecError {
+    /// Stable failure codes returned by the WASM poll ABI.
+    pub fn poll_code(&self) -> i32 {
+        match self {
+            Self::Plan(PlanError::GridMismatch { .. }) => -2,
+            _ => -1,
+        }
+    }
+}
+
 /// Engine-wide static configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
@@ -278,6 +288,7 @@ struct ActiveQuery {
     plan: Option<Plan>,
     next_admit_idx: usize,
     admitted_units: BTreeSet<UnitId>,
+    underlay_units: usize,
     completed_units: BTreeSet<UnitId>,
     ready_queue: VecDeque<UnitId>,
     hist_partials: BTreeMap<UnitId, Histogram>,
@@ -288,6 +299,7 @@ struct ActiveQuery {
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
     cfg: Config,
+    native_gpu_bytes: u64,
     next_query_id: u32,
     next_fetch_id: u64,
     next_frag_token: u64,
@@ -326,6 +338,7 @@ impl Engine {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg,
+            native_gpu_bytes: rg_plan::DEFAULT_GPU_BYTES,
             next_query_id: 1,
             next_fetch_id: 1,
             next_frag_token: 1,
@@ -380,6 +393,10 @@ impl Engine {
         }
     }
 
+    pub fn set_native_gpu_budget(&mut self, bytes: u64) {
+        self.native_gpu_bytes = bytes;
+    }
+
     /// Submit a new query. Cancels any prior active query first and reconciles orphaned fetches.
     pub fn submit(&mut self, spec: QuerySpec) -> QueryId {
         self.start_query(
@@ -430,6 +447,27 @@ impl Engine {
             ResampleMode::Nearest,
             Target::Camera { camera, have },
         )
+    }
+
+    /// Fully evaluated tiles whose physical inputs have finished, even if the camera
+    /// query is cancelled before other tiles finish. Only completed blocks can be evicted.
+    pub fn completed_native_tiles(&self) -> impl Iterator<Item = u32> + '_ {
+        self.query
+            .iter()
+            .filter(|q| q.failed.is_none())
+            .flat_map(|q| {
+                q.plan.iter().flat_map(|plan| &plan.units).filter_map(|u| {
+                    let t = u.native_tile?;
+                    (u.output_rect.y1 == t.valid_rect.height()
+                        && q.completed_units.contains(&u.id)
+                        && u.deps.iter().all(|d| {
+                            self.blocks
+                                .get(&d.block)
+                                .is_none_or(|b| matches!(b.state, BlockState::Complete { .. }))
+                        }))
+                    .then_some(t.tile_id)
+                })
+            })
     }
 
     /// Live counters, retained through completion and reset at the next submission.
@@ -488,6 +526,7 @@ impl Engine {
             plan: None,
             next_admit_idx: 0,
             admitted_units: BTreeSet::new(),
+            underlay_units: 0,
             completed_units: BTreeSet::new(),
             ready_queue: VecDeque::new(),
             hist_partials: BTreeMap::new(),
@@ -942,32 +981,44 @@ impl Engine {
             let q = self.query.as_mut().unwrap();
             let mut manifest = None;
             let plan_res = match &q.target {
-                Target::Camera { camera, have } => {
-                    rg_plan::plan_native_view(&self.sources, &q.inputs, *camera).and_then(|view| {
-                        self.native_stats.tiles_visible = view.tiles.len() as u64;
-                        self.native_stats.mesh_verts =
-                            view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
-                        self.native_stats.mesh_tris = view
-                            .tiles
-                            .iter()
-                            .map(|t| (t.indices.len() / 3) as u64)
-                            .sum();
-                        self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
-                        self.native_stats.proj_points = view.proj_points;
-                        let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                        let plan = Plan::build_native_rows(
-                            &self.sources,
-                            &q.inputs,
-                            &tiles,
-                            have,
-                            self.cfg.streaming_band_rows,
-                            q.output.format,
-                            self.cfg.arena_bytes,
-                        )?;
-                        manifest = Some((view.resolved_ifd, view.pack()));
-                        Ok(plan)
-                    })
-                }
+                Target::Camera { camera, have } => rg_plan::plan_native_view_with_budget(
+                    &self.sources,
+                    &q.inputs,
+                    *camera,
+                    self.native_gpu_bytes,
+                )
+                .and_then(|view| {
+                    self.native_stats.tiles_visible = view.tiles.len() as u64;
+                    self.native_stats.mesh_verts =
+                        view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
+                    self.native_stats.mesh_tris = view
+                        .tiles
+                        .iter()
+                        .map(|t| (t.indices.len() / 3) as u64)
+                        .sum();
+                    self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
+                    self.native_stats.proj_points = view.proj_points;
+                    let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
+                    let plan = Plan::build_native_rows(
+                        &self.sources,
+                        &q.inputs,
+                        &tiles,
+                        have,
+                        self.cfg.streaming_band_rows,
+                        q.output.format,
+                        self.cfg.arena_bytes,
+                    )?;
+                    q.underlay_units = plan
+                        .units
+                        .iter()
+                        .take_while(|u| {
+                            u.native_tile
+                                .is_some_and(|t| t.primary_ifd != view.resolved_ifd)
+                        })
+                        .count();
+                    manifest = Some((view.resolved_ifd, view.pack()));
+                    Ok(plan)
+                }),
                 Target::Native {
                     tiles,
                     have,
@@ -1127,6 +1178,12 @@ impl Engine {
                 let Some(plan) = q.plan.as_ref() else {
                     break;
                 };
+                // Finish coarse coverage before fine ranges compete for bandwidth.
+                if q.next_admit_idx == q.underlay_units
+                    && q.completed_units.len() < q.underlay_units
+                {
+                    break;
+                }
                 if q.next_admit_idx >= plan.units.len() {
                     break;
                 }
@@ -1235,11 +1292,24 @@ impl Engine {
 
         // Coalesce newly admitted blocks per source into merged streaming HTTP ranges!
         if !to_fetch.is_empty() {
-            let spans = coalesce_block_ranges(
+            let mut spans = coalesce_block_ranges(
                 to_fetch,
                 self.cfg.coalesce_max_gap_bytes,
                 self.cfg.coalesce_max_span_bytes,
             );
+            if let Some(q) = self
+                .query
+                .as_ref()
+                .filter(|q| matches!(q.target, Target::Camera { .. }))
+            {
+                let blocks = &q.plan.as_ref().unwrap().blocks;
+                spans.sort_by_key(|s| {
+                    s.blocks
+                        .iter()
+                        .map(|b| blocks[&b.key].use_positions[0])
+                        .min()
+                });
+            }
             for span in spans {
                 let fid = self.alloc_fetch_id();
                 let len = span.end - span.start;
@@ -1364,7 +1434,14 @@ impl Engine {
                     .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
             });
             if all_ready {
-                q.ready_queue.push_back(uid);
+                if matches!(q.target, Target::Camera { .. }) {
+                    // Several tiles may become ready in one coalesced ingest. Their unit IDs
+                    // follow the manifest's center-out order, independent of TIFF byte offsets.
+                    let pos = q.ready_queue.partition_point(|queued| *queued < uid);
+                    q.ready_queue.insert(pos, uid);
+                } else {
+                    q.ready_queue.push_back(uid);
+                }
             }
         }
     }

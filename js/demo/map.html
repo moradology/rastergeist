@@ -81,6 +81,7 @@
         <button id="native" aria-pressed="true">Native Mesh · GPU</button>
         <button id="patches" aria-pressed="false">Screen Patches · CPU</button>
       </div>
+      <div class="badge" id="fallback" role="status" hidden></div>
       <div>
         <label for="scene">Scene</label>
         <select id="scene">
@@ -113,6 +114,16 @@
             <option value="67108864">64 MiB</option>
           </select>
         </div>
+      </div>
+
+      <div>
+        <label for="ramp">Ramp</label>
+        <select id="ramp"><option value="1">NDVI</option><option value="2">Viridis</option>
+          <option value="3">Magma</option><option value="0">Grayscale</option></select>
+      </div>
+      <div class="row">
+        <div><label for="vmin">vmin</label><input type="number" id="vmin" step="any" required></div>
+        <div><label for="vmax">vmax</label><input type="number" id="vmax" step="any" required></div>
       </div>
 
       <div class="check-row">
@@ -247,7 +258,27 @@
     const priorMetrics = { native: {}, patches: {} };
     const metricIds = ["mZoom", "mTime", "mGets", "mArena"];
     for (const id of metricIds) $(id).after(document.createElement("small"));
-    let patchFilter = $("resample").value;
+    function setStyle(ramp, min, max) {
+      $("ramp").value = ramp;
+      $("vmin").value = min;
+      $("vmax").value = max;
+    }
+    const savedMin = Number(hash.get("vmin")), savedMax = Number(hash.get("vmax"));
+    const validRange = hash.has("vmin") && hash.has("vmax") && Number.isFinite(savedMin) &&
+      Number.isFinite(savedMax) && savedMin < savedMax;
+    setStyle(/^[0-3]$/.test(hash.get("ramp")) ? hash.get("ramp") : activeScene.rampKind,
+      validRange ? savedMin : activeScene.vmin, validRange ? savedMax : activeScene.vmax);
+
+    function currentStyle() {
+      return { rampKind: Number($("ramp").value), vmin: $("vmin").valueAsNumber,
+        vmax: $("vmax").valueAsNumber, resample: Number($("resample").value) };
+    }
+    function validStyle() {
+      const {vmin, vmax} = currentStyle();
+      const valid = Number.isFinite(vmin) && Number.isFinite(vmax) && vmin < vmax;
+      $("vmax").setCustomValidity(valid ? "" : "vmax must be greater than vmin");
+      return valid;
+    }
     function modeControls() {
       const gpu = mode === "native";
       $("native").setAttribute("aria-pressed", gpu);
@@ -257,8 +288,6 @@
         const value = priorMetrics[other][id];
         $(id).nextElementSibling.textContent = value ? (gpu ? "CPU  " : "GPU  ") + value : "";
       }
-      $("resample").disabled = gpu;
-      $("resample").value = gpu ? "0" : patchFilter;
       $("mesh").disabled = !gpu;
       $("slow").disabled = !gpu;
       $("codec").textContent = gpu ? "EPSG:3857" : "Screen patches";
@@ -277,7 +306,7 @@
         grid: +$("showGrid").checked,
         expr: $("exprInput").value,
         arena: $("arena").value,
-        resample: patchFilter,
+        resample: $("resample").value, ramp: $("ramp").value, vmin: $("vmin").value, vmax: $("vmax").value,
         camera: [cam.cx, cam.cy, cam.res].join(","),
       });
       history.replaceState(null, "", "#" + params);
@@ -286,6 +315,8 @@
     function selectScene(key, resetCamera = true) {
       const sc = SCENES[key] || SCENES["s2-sf"];
       activeScene = sc;
+      $("fallback").hidden = true;
+      setStyle(sc.rampKind, sc.vmin, sc.vmax);
       $("exprLabel").textContent = sc.label;
       $("exprInput").value = sc.expr;
       if (resetCamera) {
@@ -377,7 +408,7 @@
     }
 
     function submitViewport() {
-      if (!workerReady) return;
+      if (!workerReady || !validStyle()) return;
       saveHash();
       panQuery=panPending; panPending=false;
       const formula = $("exprInput").value.trim() || activeScene.expr;
@@ -401,11 +432,8 @@
         bounds,
         width: w,
         height: h,
-        resample: Number($("resample").value),
+        ...currentStyle(),
         arenaBytes: Number($("arena").value),
-        vmin: activeScene.vmin,
-        vmax: activeScene.vmax,
-        rampKind: activeScene.rampKind,
       });
     }
 
@@ -482,13 +510,21 @@
     };
     $("scene").onchange = (e) => selectScene(e.target.value, true);
     $("applyBtn").onclick = submitViewport;
-    $("resample").onchange = () => {
-      patchFilter = $("resample").value;
-      submitViewport();
-    };
+    function styleChanged() {
+      if (!validStyle()) return;
+      saveHash();
+      if (mode === "native") worker.postMessage({ type: "nativeStyle", style: currentStyle() });
+      else submitViewport();
+    }
+    $("ramp").onchange = $("resample").onchange = styleChanged;
+    for (const id of ["vmin", "vmax"]) {
+      $(id).oninput = () => { if (mode === "native") styleChanged(); };
+      $(id).onchange = () => { if (mode === "patches") styleChanged(); };
+    }
     function switchMode(next) {
       if (mode === next) return;
       mode = next;
+      $("fallback").hidden = true;
       modeControls();
       submitViewport();
     }
@@ -501,7 +537,7 @@
     };
     $("slow").onchange = submitViewport;
     window.addEventListener("keydown", (e) => {
-      if (e.ctrlKey || e.altKey || e.metaKey || e.target.matches("input[type=text],textarea")) return;
+      if (e.ctrlKey || e.altKey || e.metaKey || e.target.matches("input,textarea,select")) return;
       if (e.key.toLowerCase() === "m") switchMode(mode === "native" ? "patches" : "native");
       if (e.key.toLowerCase() === "g" && mode === "native") $("mesh").click();
       if (e.key.toLowerCase() === "s" && mode === "native") {
@@ -533,10 +569,22 @@
           $("firstStrip").textContent = p.blockLen ? (100 * p.firstBytes / p.blockLen).toFixed(1) + "%" : "—";
         }
         if (panQuery && m.type === "done") {
-          $("pan").textContent = m.stats.httpBlockFetches + " GET · " + (mode === "native"
+          $("pan").textContent = m.httpGets + " GET · " + (mode === "native"
             ? p.strips + " strips · " + p.drawMs.toFixed(1) + " ms draw"
             : p.warpPx + " warp px");
         }
+      }
+      if (m.type === "fallback") {
+        mode = "patches";
+        modeControls();
+        $("fallback").textContent = "Screen Patches · Source bands use different native grids";
+        $("fallback").title = m.reason;
+        $("fallback").hidden = false;
+        drawTileGrid();
+        saveHash();
+      }
+      if (m.type === "nativeStyled") {
+        $("status").textContent = `Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
       }
       if (m.type === "manifestLabels") {
         labels = m.labels;
