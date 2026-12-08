@@ -7,6 +7,7 @@ import { glob, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { acquireChromeLock } from "./chrome_lock.mjs";
 import { pathToFileURL } from "node:url";
 import { verifyNative } from "./native_stage3.mjs";
 import test from "node:test";
@@ -655,12 +656,14 @@ test("Chrome SwiftShader preserves pixels over five interrupted restores and acc
   const chrome = process.env.CHROME_BIN ?? [...shells.sort().reverse(),"/usr/bin/google-chrome", "/usr/bin/chromium",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync);
   if (!chrome) return t.skip("Set CHROME_BIN to run the WebGL2 pixel oracle");
+  const release = await acquireChromeLock();
   const dir = await mkdtemp(join(tmpdir(), "rg-webgl-"));
   let browser, closed;
   t.after(async () => {
     browser?.kill();
     await closed;
     await rm(dir, { recursive: true, force: true, maxRetries: 4 });
+    await release();
   });
   // File URLs keep the test offline. Supply HTTP range and MIME semantics to the
   // built worker, equivalent to serving the checked-in fixtures with a 206 server.

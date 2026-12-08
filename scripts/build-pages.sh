@@ -5,16 +5,18 @@ cd "$(dirname "$0")/.."
 ./scripts/build-wasm.sh
 
 rm -rf dist
-mkdir -p dist/host dist/stac dist/wasm dist/fixtures
+mkdir -p dist/host dist/stac dist/maplibre dist/wasm dist/fixtures
 
 cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
 cp js/demo/stac-mosaic.html dist/stac-mosaic.html
+cp js/demo/maplibre.html dist/maplibre.html
+cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts js/maplibre/internals.js js/maplibre/internals.d.ts dist/maplibre/
 cp js/host/worker.js dist/host/worker.js
 cp js/rastergeist.js js/rastergeist.d.ts dist/
-cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js dist/host/
+cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js js/host/relay.js dist/host/
 cp js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
-cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif dist/fixtures/
+cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
@@ -42,7 +44,7 @@ assert "new Worker(" not in sm, "stac-mosaic must drive the worker through raste
 assert "cancel({ clear: true })" in sm and "style.visibility" not in sm, "stac-mosaic clears frames via the worker"
 w = Path("dist/host/worker.js")
 ws = w.read_text()
-for module in ["gl_native.js", "fetch_timing.mjs", "scheduler.js"]:
+for module in ["gl_native.js", "fetch_timing.mjs", "scheduler.js", "relay.js"]:
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
 w.write_text(ws)

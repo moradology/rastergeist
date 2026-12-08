@@ -1,0 +1,946 @@
+// Rastergeist × MapLibre GL JS — a `CustomLayerInterface` that draws Rastergeist's
+// native-TIFF-tile curved meshes directly inside MapLibre's own WebGL2 context.
+//
+// Architecture
+//   worker (host/worker.js, relay mode)          main thread (this module)
+//   ───────────────────────────────────          ─────────────────────────
+//   WASM planner + HTTP 206 range streaming      RastergeistLayer.render(gl, …)
+//   push decoders → R32UI / RGBA8 strips    ──▶  FIFO of cache ops, drained under a
+//   NativeRenderer mirror on an inert GL         per-frame byte/ms upload budget into
+//   (budget decisions, residency, lookups)       the same NativeRenderer code on `gl`
+//                                           ◀──  acks (backpressure), resyncs (epochs)
+//
+// Every GL state the layer touches is snapshotted and restored (GLStateGuard), the
+// layer never spins requestAnimationFrame (repaints are requested only for queued
+// uploads, arriving tiles or style changes) and positions stay df64-exact: tile
+// origins are made camera-relative in doubles on the CPU before MapLibre's
+// projection matrix sees them, so z18–z22 scenes do not jitter.
+//
+// Zero runtime dependencies. MapLibre GL JS v4 (`render(gl, matrix)`) and v5
+// (`render(gl, { defaultProjectionData: { mainMatrix } })`) are both supported.
+
+import { lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
+import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
+import {
+  CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, MirrorDriftError, RGB_DEFAULT_RANGE,
+  SharedTileRenderer, TELEMETRY_INTERVAL_MS, extractMatrix, filterName, lightVector, normalizeColormap, normalizeHillshade,
+  normalizeRange, normalizeSource, planViewport, relativeMatrix, toLngLat, visibleBounds3857,
+} from "./internals.js";
+
+export { COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET };
+
+// ---------------------------------------------------------------------------------------------
+// The custom layer
+// ---------------------------------------------------------------------------------------------
+
+const EVENTS = ["ready", "view", "progress", "done", "styled", "error", "telemetry", "context"];
+
+/**
+ * MapLibre GL JS custom layer streaming a Cloud-Optimized GeoTIFF through Rastergeist.
+ *
+ * ```js
+ * const layer = new RastergeistLayer({ id: "dem", url: "https://…/dem.tif", colormap: "magma", range: "auto" });
+ * map.addLayer(layer, firstSymbolLayerId); // labels stay on top
+ * ```
+ */
+export class RastergeistLayer {
+  constructor(options = {}) {
+    this.id = options.id ?? "rastergeist";
+    this.type = "custom";
+    this.renderingMode = "2d";
+    const o = options;
+    this._wasAdded = false; // telemetry: "detached" before the first onAdd, "removed" after onRemove
+    this._workerUrl = o.workerUrl ?? new URL("../host/worker.js", import.meta.url);
+    this._workerFactory = o.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
+    this._uploadBudget = { ...DEFAULT_UPLOAD_BUDGET, ...(o.uploadBudget ?? {}) };
+    this._arenaBytes = o.arenaBytes ?? 32 * 1024 * 1024;
+    this._gpuBudgetBytes = o.gpuBudgetBytes ?? null;
+    this._relayWindow = o.relayWindow ?? 8 * 1024 * 1024;
+    this._selfTest = o.selfTest ?? true;
+    this._verifyState = o.verifyState ?? "sampled";
+    this._planDelay = o.planDelayMs ?? 90;
+    this._planMaxWait = o.planMaxWaitMs ?? 350;
+    this._maxCopies = o.maxWorldCopies ?? 4;
+    this._maxPitchExtent = o.maxPitchExtent ?? 6;
+    this._restoreOnContextLoss = o.restoreOnContextLoss ?? true;
+    this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
+    this._listeners = new Map();
+    this._source = null;
+    const cmap = normalizeColormap(o.colormap ?? o.ramp ?? "viridis", { discrete: o.discrete });
+    const rgb = o.rgb !== undefined && o.rgb !== null && o.rgb !== false;
+    // RGB strips carry no viewport sketch, so "auto" cannot apply: 8-bit stretch by default.
+    const range = normalizeRange(o.range ?? (o.vmin !== undefined ? [o.vmin, o.vmax] : rgb ? RGB_DEFAULT_RANGE : "auto"));
+    this._style = {
+      rampKind: cmap.rampKind ?? 2, paletteBytes: cmap.paletteBytes, discrete: cmap.discrete,
+      colormap: cmap.name, vmin: range.vmin ?? 0, vmax: range.vmax ?? 1, autoRange: range.auto,
+      resample: normalizeResample(o.filter ?? o.resample ?? "bilinear"),
+    };
+    this._opacity = 1;
+    this.setOpacity(o.opacity ?? 1);
+    this._hillshade = normalizeHillshade(DEFAULT_HILLSHADE, o.hillshade ?? { enabled: false });
+    this._showMesh = Boolean(o.showMesh);
+    this._resetRuntime();
+    if (o.url || o.urls || o.sources) this._source = normalizeSource(o);
+  }
+
+  _resetRuntime() {
+    this.map = null;
+    this._gl = null;
+    this._worker = null;
+    this._renderer = null;
+    this._guard = null;
+    this._caps = null;
+    this._ready = false;
+    this._lost = false;
+    this._failed = null;
+    this._epoch = 1;
+    this._queue = [];
+    this._queueHead = 0;
+    this._queuedBytes = 0;
+    this._pendingAck = 0;
+    this._matrix = null;
+    this._cameraKey = "";
+    this._viewport = [1, 1];
+    this._planTimer = 0;
+    this._lastPlanAt = -Infinity;
+    this._lastPlan = null;
+    this._seq = 0;
+    this._viewportId = 0;
+    this._waiters = new Map();
+    this._mapHandlers = [];
+    this._lastEmit = -Infinity;
+    this._stats = null;
+    this._driftStreak = 0;
+    this._t = {
+      bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
+      repaintsRequested: 0, plans: 0, contextLosses: 0, contextRestores: 0, resyncs: 0, errors: 0,
+      lastError: null, lastUploadMs: 0, lastDrawMs: 0, maxUploadBytesPerFrame: 0, done: 0, lastDone: null,
+      sketch: null, ifd: null, droppedOps: 0,
+    };
+    // Network counters of the query in flight (folded into the totals when it completes or is superseded).
+    this._run = { bytes: 0, gets: 0 };
+  }
+
+  // ------------------------------------------------------------------ events
+
+  /** Subscribe to `ready`, `view`, `progress`, `done`, `styled`, `error`, `telemetry` or `context`. */
+  on(event, handler) {
+    if (!EVENTS.includes(event)) throw new RangeError(`Unknown event "${event}" (expected ${EVENTS.join(", ")})`);
+    if (typeof handler !== "function") throw new TypeError("handler must be a function");
+    if (!this._listeners.has(event)) this._listeners.set(event, new Set());
+    this._listeners.get(event).add(handler);
+    return () => this.off(event, handler);
+  }
+
+  off(event, handler) {
+    this._listeners.get(event)?.delete(handler);
+  }
+
+  _emit(event, payload) {
+    for (const fn of [...(this._listeners.get(event) ?? [])]) {
+      try { fn(payload); } catch (e) { setTimeout(() => { throw e; }, 0); }
+    }
+  }
+
+  // ------------------------------------------------------------------ CustomLayerInterface
+
+  onAdd(map, gl) {
+    if (this.map) throw new Error(`RastergeistLayer "${this.id}" is already added to a map`);
+    this._resetRuntime();
+    this._wasAdded = true;
+    this.map = map;
+    this._gl = gl;
+    if (!gl || typeof gl.texStorage2D !== "function" || typeof gl.bindVertexArray !== "function") {
+      this._fail(new Error("RastergeistLayer requires a WebGL2 context (MapLibre GL JS v3+)"));
+      return;
+    }
+    this._guard = new GLStateGuard(gl);
+    try {
+      this._caps = this._runProbe();
+      if (this._caps.reason) throw new Error(`WebGL2 self-test failed: ${this._caps.reason}`);
+      this._createGpu();
+    } catch (error) {
+      this._fail(error);
+      return;
+    }
+    this._listen("webglcontextlost", () => this._onContextLost());
+    this._listen("webglcontextrestored", () => this._onContextRestored());
+    this._startWorker();
+    this._requestRepaint();
+  }
+
+  render(gl, matrixOrOptions) {
+    if (!this._renderer || this._lost || this._failed || gl.isContextLost?.()) return;
+    const t = this._t;
+    t.frames++;
+    const worldSize = this.map?.transform?.worldSize ?? (this.map?.getZoom ? 512 * 2 ** this.map.getZoom() : NaN);
+    const extracted = extractMatrix(matrixOrOptions, worldSize);
+    if (!extracted) return;
+    this._projection = extracted.projection;
+    this._apiVersion = extracted.version;
+    if (extracted.projection !== "mercator") return; // Globe: Mercator meshes would be misplaced.
+    const m = extracted.matrix;
+    const width = gl.drawingBufferWidth || 1, height = gl.drawingBufferHeight || 1;
+    this._observeCamera(m, width, height);
+    const renderer = this._renderer;
+    const pending = this._queue.length - this._queueHead;
+    if (!pending && !renderer.drawTiles.length) return; // Nothing to do: touch no GL state at all.
+    const verify = this._verifyState === true || this._verifyState === "always" ||
+      (this._verifyState === "sampled" && (this._guard.checks === 0 || t.drawFrames % 120 === 0));
+    let flashing = false;
+    this._guard.save();
+    try {
+      if (pending) this._drainUploads();
+      if (this._renderer && renderer.drawTiles.length) flashing = this._draw(m, width, height);
+    } catch (error) {
+      this._onRenderError(error);
+    } finally {
+      this._guard.restore(verify);
+    }
+    if (this._pendingAck) this._ack();
+    const remaining = this._queue.length > this._queueHead;
+    if (remaining || flashing) this._requestRepaint();
+    // Report the drained state at once: no further frame may come to flush a throttled update.
+    if (pending && !remaining) this._emitTelemetry();
+    else this._maybeTelemetry();
+  }
+
+  onRemove(map, gl) {
+    const lost = Boolean(gl?.isContextLost?.() ?? this._gl?.isContextLost?.());
+    const beforeId = lost && this._restoreOnContextLoss ? this._layerAbove(map) : undefined;
+    clearTimeout(this._planTimer);
+    for (const [type, fn] of this._mapHandlers) map?.off?.(type, fn);
+    this._mapHandlers = [];
+    this._disposeGpu();
+    if (this._worker) {
+      this._worker.onmessage = null;
+      this._worker.onerror = null;
+      this._worker.terminate();
+      this._worker = null;
+    }
+    for (const w of this._waiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve(null);
+    }
+    this._waiters.clear();
+    this._queue = [];
+    this._queueHead = this._queuedBytes = 0;
+    this._ready = false;
+    this.map = null;
+    this._gl = null;
+    this._emit("context", { state: "removed" });
+    // MapLibre v5 destroys the style on context loss (calling onRemove) and cannot restore
+    // custom layers itself. Re-add this layer once the restored style is ready.
+    if (lost && beforeId !== undefined && map?.once) this._scheduleReAdd(map, beforeId);
+  }
+
+  // ------------------------------------------------------------------ runtime controls
+
+  /** Stream a new COG (`url` string, comma list or array of band URLs). `opts` as in `setSource`. */
+  setUrl(url, opts = {}) {
+    return this.setSource({ ...opts, url });
+  }
+
+  /**
+   * Replace the source: `{ url | urls, formula?, env?, rgb?, gamma?, colormap?, range?, filter? }`.
+   * Resident tiles of the previous source are evicted; the new one streams immediately.
+   */
+  setSource(source) {
+    const next = normalizeSource(source);
+    const wasRgb = Boolean(this._source?.rgb);
+    this._source = next;
+    if (source && typeof source === "object") {
+      if (source.colormap !== undefined || source.ramp !== undefined) {
+        Object.assign(this._style, this._colormapStyle(source.colormap ?? source.ramp, source));
+      }
+      if (source.filter !== undefined || source.resample !== undefined) {
+        this._style.resample = normalizeResample(source.filter ?? source.resample);
+      }
+      // Range: an explicit `range` wins. Without one, RGB sources stretch [0, 255]; a scalar source
+      // keeps the current scalar stretch, or goes "auto" when switching away from RGB.
+      let range;
+      if (source.range !== undefined) range = normalizeRange(source.range);
+      else if (next.rgb) range = normalizeRange(RGB_DEFAULT_RANGE);
+      else if (wasRgb || this._style.autoRange) range = normalizeRange("auto");
+      if (range) {
+        this._style.autoRange = !next.rgb && range.auto;
+        if (!range.auto) Object.assign(this._style, { vmin: range.vmin, vmax: range.vmax });
+      }
+    }
+    this._t.sketch = null;
+    // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
+    // byte window and mirror), drop the host cache, then stream the new source.
+    if (this._worker && this._ready) this._resync("source changed", false);
+    this._plan(true);
+    this._requestRepaint();
+    return this;
+  }
+
+  /** Current source (normalized URLs and expression). */
+  getSource() {
+    const s = this._source;
+    return s && { urls: [...s.urls], formula: s.rgb ? null : s.formula, rgb: s.rgb ? [...s.rgb] : null, gamma: s.gamma };
+  }
+
+  _colormapStyle(ramp, opts = {}) {
+    const c = normalizeColormap(ramp, opts);
+    return { rampKind: c.rampKind ?? this._style.rampKind, paletteBytes: c.paletteBytes, discrete: c.discrete, colormap: c.name };
+  }
+
+  /** Colormap: a name from `COLORMAPS`, a ramp id, a color list, or a 1024-byte RGBA LUT. */
+  setColormap(ramp, opts = {}) {
+    Object.assign(this._style, this._colormapStyle(ramp, opts));
+    this._sendStyle({ rampKind: this._style.rampKind, paletteBytes: this._style.paletteBytes, discrete: this._style.discrete,
+      resample: this._effectiveResample() });
+    return this;
+  }
+
+  /** Alias of `setColormap`. */
+  setRamp(ramp, opts) {
+    return this.setColormap(ramp, opts);
+  }
+
+  /** Stretch: `setRange(min, max)`, `setRange([min, max])` or `setRange("auto")` (viewport P2–P98). */
+  setRange(min, max) {
+    const range = normalizeRange(max === undefined ? min : [min, max]);
+    this._style.autoRange = range.auto;
+    if (range.auto) {
+      if (this._t.sketch) this._applyAutoRange(this._t.sketch);
+      return this;
+    }
+    this._style.vmin = range.vmin;
+    this._style.vmax = range.vmax;
+    if (this._source?.rgb) this._plan(true); // RGB stretch is baked into RGBA8 strips by the worker.
+    else this._sendStyle({ vmin: range.vmin, vmax: range.vmax });
+    return this;
+  }
+
+  /** Layer opacity in [0, 1]; a pure uniform change (no worker round trip, no upload). */
+  setOpacity(opacity) {
+    const next = typeof opacity === "number" ? opacity : NaN;
+    if (!(next >= 0 && next <= 1)) {
+      throw new RangeError(`opacity must be a number in [0, 1], received ${typeof opacity === "number" ? opacity : JSON.stringify(opacity) ?? String(opacity)}`);
+    }
+    if (next !== this._opacity) {
+      this._opacity = next;
+      this._requestRepaint();
+    }
+    return this;
+  }
+
+  /** `"nearest"` or `"bilinear"` (anisotropic footprint filtering on minification). */
+  setFilter(mode) {
+    this._style.resample = normalizeResample(mode);
+    this._sendStyle({ resample: this._effectiveResample() });
+    return this;
+  }
+
+  /** Alias of `setFilter`. */
+  setResample(mode) {
+    return this.setFilter(mode);
+  }
+
+  /** Shader hillshade on scalar (R32UI) data: `true`/`false` or `{ enabled, azimuth, altitude, strength, exaggeration }`. */
+  setHillshade(options) {
+    // An options object without `enabled` keeps the current on/off state.
+    this._hillshade = normalizeHillshade(this._hillshade, options);
+    this._requestRepaint();
+    return this;
+  }
+
+  /** Debug overlay of the curved tile meshes and the streaming row frontier. */
+  setMeshOverlay(enabled) {
+    this._showMesh = Boolean(enabled);
+    this._requestRepaint();
+    return this;
+  }
+
+  /** Current style. */
+  getStyle() {
+    const s = this._style;
+    return {
+      colormap: s.colormap, range: [s.vmin, s.vmax], autoRange: s.autoRange, filter: filterName(s.resample),
+      discrete: s.discrete, opacity: this._opacity, hillshade: { ...this._hillshade }, meshOverlay: this._showMesh,
+    };
+  }
+
+  /**
+   * Value under `{ lng, lat }` / `[lng, lat]`. Resolves `{ value, valid, source, … }` from the texel
+   * being drawn (`source: "gpu"`) and the engine's exact readout from its warm cache (`exact`);
+   * `null` where nothing is loaded. Never fetches.
+   */
+  async inspect(lngLat, { timeoutMs = 2000 } = {}) {
+    const ll = toLngLat(lngLat);
+    if (!ll) throw new TypeError("inspect() takes { lng, lat } or [lng, lat]");
+    const [lng, lat] = ll;
+    if (Math.abs(lat) > MAX_LAT) return null;
+    const [x, y] = lonLatTo3857(lng, lat);
+    const gpu = this._lookup(x, y);
+    let exact = null;
+    if (this._worker && this._ready) {
+      const reply = await this._request({ type: "inspect", x, y }, timeoutMs);
+      exact = reply?.exact ?? null;
+    }
+    return composeInspection(lng, lat, x, y, gpu, exact);
+  }
+
+  /** Synchronous drawn-texel readout (scalar layers only); `null` where nothing is drawn. */
+  inspectRendered(lngLat) {
+    const ll = toLngLat(lngLat);
+    if (!ll || Math.abs(ll[1]) > MAX_LAT) return null;
+    const [x, y] = lonLatTo3857(ll[0], ll[1]);
+    return composeInspection(ll[0], ll[1], x, y, this._lookup(x, y), null);
+  }
+
+  /** Probe the source headers and resolve its footprint as `[[west, south], [east, north]]` (or null). */
+  async getSourceBounds({ timeoutMs = 20000 } = {}) {
+    if (!this._source) return null;
+    if (!this._worker || !this._ready) await this._whenReady(timeoutMs);
+    const reply = await this._request({ type: "probe", sources: this._source.urls }, timeoutMs);
+    this._plan(true); // A probe supersedes the active render.
+    if (!reply || reply.type !== "probed") {
+      if (reply?.message) throw new Error(reply.message);
+      return null;
+    }
+    const b = reply.bounds?.[0];
+    if (!b) return null;
+    const [w, s] = mercator3857ToLonLat(b[0], Math.max(-CAP, b[1]));
+    const [e, n] = mercator3857ToLonLat(b[2], Math.min(CAP, b[3]));
+    return [[w, s], [e, n]];
+  }
+
+  /** Fit the map to the source footprint (`map.fitBounds` options pass through). */
+  async fitToSource(options = {}) {
+    const bounds = await this.getSourceBounds();
+    if (bounds && this.map) this.map.fitBounds(bounds, { padding: 40, maxZoom: 16, ...options });
+    return bounds;
+  }
+
+  /** Snapshot of streaming, upload, GPU and state-hygiene counters. */
+  getTelemetry() {
+    const t = this._t, r = this._renderer, g = this._guard;
+    return {
+      state: this._failed ? "failed" : this._lost ? "context-lost" : !this.map ? (this._wasAdded ? "removed" : "detached") : !this._ready ? "starting"
+        : this._queue.length > this._queueHead ? "uploading" : t.inFlight ? "streaming" : "idle",
+      apiVersion: this._apiVersion ?? null,
+      projection: this._projection ?? null,
+      bytesFetched: t.bytesFetched + this._run.bytes,
+      httpRequests: t.httpRequests + this._run.gets,
+      activeTiles: r ? r.drawTiles.length : 0,
+      residentTiles: r ? r.tiles.size : 0,
+      drawCalls: this._stats?.draws ?? 0,
+      culledCopies: this._stats?.culled ?? 0,
+      worldCopies: this._stats ? [...this._stats.copies].sort((a, b) => a - b) : [],
+      queuedUploads: this._queue.length - this._queueHead,
+      queuedBytes: this._queuedBytes,
+      uploadedBytes: t.uploadedBytes,
+      uploadedOps: t.uploadedOps,
+      strips: t.strips,
+      maxUploadBytesPerFrame: t.maxUploadBytesPerFrame,
+      uploadBudget: { ...this._uploadBudget },
+      lastUploadMs: t.lastUploadMs,
+      lastDrawMs: t.lastDrawMs,
+      gpuBytes: r ? r.gpuBytes : 0,
+      gpuBudgetBytes: this._caps?.gpuBudgetBytes ?? null,
+      frames: t.frames,
+      drawFrames: t.drawFrames,
+      repaintsRequested: t.repaintsRequested,
+      plans: t.plans,
+      ifd: r?.ifd ?? null,
+      sketch: t.sketch,
+      stateHygiene: {
+        checks: g?.checks ?? 0, leaks: g?.leaks ?? 0, lastLeak: g?.lastLeak ?? null,
+        ok: (g?.leaks ?? 0) === 0, mode: this._verifyState,
+      },
+      selfTest: this._caps ? { tested: Boolean(this._caps.tested), df64Verified: Boolean(this._caps.df64Verified),
+        tier: this._caps.tier ?? null } : null,
+      contextLosses: t.contextLosses,
+      contextRestores: t.contextRestores,
+      resyncs: t.resyncs,
+      errors: t.errors,
+      lastError: t.lastError,
+    };
+  }
+
+  /** True once the worker and WASM engine are ready. */
+  get ready() { return this._ready; }
+
+  // ------------------------------------------------------------------ GPU lifecycle
+
+  /** Self-test under a full-profile guard with clean unpack/pack state. */
+  _runProbe() {
+    const gl = this._gl;
+    return this._guard.run(() => {
+      // The probe uploads texels and reads one back: MapLibre may have left FLIP_Y / ROW_LENGTH /
+      // an unpack or pack buffer set.
+      this._guard.prepareUploads();
+      this._guard.prepareReadback();
+      gl.activeTexture(gl.TEXTURE0);
+      return this._probe(gl);
+    }, { full: true, verify: true });
+  }
+
+  _probe(gl) {
+    let caps;
+    if (this._selfTest) {
+      // Runs the native renderer's GLSL decode/LUT readback and df64 TwoSum probes on this context.
+      caps = NativeRenderer.capabilities(gl, {}, new GpuLedger());
+    } else {
+      // Budget tiering only; no shader probes.
+      const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      caps = { ...NativeRenderer.capabilities(null, {}), maxTextureSize, tested: false, reason: null };
+      if (maxTextureSize <= 4096) caps.gpuBudgetBytes = Math.min(caps.gpuBudgetBytes, 32 * 1024 * 1024);
+    }
+    if (this._gpuBudgetBytes) caps.gpuBudgetBytes = this._gpuBudgetBytes;
+    return caps;
+  }
+
+  _createGpu() {
+    this._guard.run(() => {
+      // Texture creation binds on the active unit; keep it on a guarded unit (MapLibre may leave TEXTURE3+ active).
+      this._gl.activeTexture(this._gl.TEXTURE0);
+      this._renderer = new SharedTileRenderer(this._gl, this._caps, new GpuLedger());
+      this._renderer.byteCap = this._caps.gpuBudgetBytes;
+    }, { verify: true });
+  }
+
+  _disposeGpu() {
+    const r = this._renderer;
+    this._renderer = null;
+    if (!r) return;
+    if (this._gl?.isContextLost?.()) return; // Objects died with the context; drop the references.
+    this._guard.run(() => r.dispose());
+  }
+
+  _onContextLost() {
+    if (this._lost) return;
+    this._lost = true;
+    this._epoch++; // In-flight relay batches belong to the dead context.
+    this._renderer = null;
+    this._queue = [];
+    this._queueHead = this._queuedBytes = this._pendingAck = 0;
+    this._t.contextLosses++;
+    this._emit("context", { state: "lost" });
+    this._emitTelemetry();
+  }
+
+  _onContextRestored() {
+    if (!this._lost || !this.map) return;
+    this._lost = false;
+    try {
+      // A restored context may come back on a different driver path: re-run the GLSL self-test.
+      this._caps = { ...this._caps, ...this._runProbe() };
+      if (this._caps.reason) throw new Error(`WebGL2 self-test failed after restore: ${this._caps.reason}`);
+      this._createGpu();
+    } catch (error) {
+      this._fail(error);
+      return;
+    }
+    this._t.contextRestores++;
+    this._resync("context restored");
+    this._emit("context", { state: "restored" });
+    this._requestRepaint();
+  }
+
+  _scheduleReAdd(map, beforeId) {
+    const readd = () => {
+      if (this.map) return;
+      const tryAdd = () => {
+        if (this.map) return;
+        if (map.isStyleLoaded && !map.isStyleLoaded()) {
+          map.once("styledata", tryAdd);
+          return;
+        }
+        try {
+          map.addLayer(this, beforeId && map.getLayer?.(beforeId) ? beforeId : undefined);
+          this._t.contextRestores++;
+        } catch (error) {
+          this._emit("error", { message: `Re-adding after context restore failed: ${error.message}`, error });
+        }
+      };
+      tryAdd();
+    };
+    map.once("webglcontextrestored", readd);
+  }
+
+  _layerAbove(map) {
+    try {
+      const order = map.getLayersOrder?.() ?? map.style?._order ?? map.getStyle?.()?.layers?.map((l) => l.id) ?? [];
+      const i = order.indexOf(this.id);
+      return i >= 0 ? order[i + 1] ?? null : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _listen(type, fn) {
+    if (!this.map?.on) return;
+    this.map.on(type, fn);
+    this._mapHandlers.push([type, fn]);
+  }
+
+  _fail(error) {
+    this._failed = error;
+    this._t.errors++;
+    this._t.lastError = error.message;
+    this._emit("error", { message: error.message, error, fatal: true });
+    this._emitTelemetry();
+  }
+
+  _onRenderError(error) {
+    this._t.errors++;
+    this._t.lastError = error.message;
+    this._emit("error", { message: error.message, error });
+    if (error instanceof MirrorDriftError && ++this._driftStreak > 3) {
+      this._fail(new Error(`Tile cache could not be resynchronized: ${error.message}`));
+      return;
+    }
+    // A failed replay leaves the cache in an unknown state: rebuild from the worker.
+    this._queue = [];
+    this._queueHead = this._queuedBytes = 0;
+    this._resync(error.message);
+  }
+
+  /**
+   * Start a new relay epoch: queued and in-flight ops of the old epoch are dropped (the worker
+   * resets its in-flight byte window, so no acks are owed) and the worker restarts from an empty
+   * mirror. `resubmit` re-runs its last query; `false` when the caller posts a new one.
+   */
+  _resync(reason, resubmit = true) {
+    this._epoch++;
+    this._queue = [];
+    this._queueHead = this._queuedBytes = this._pendingAck = 0;
+    this._t.resyncs++;
+    this._t.lastResync = reason;
+    const r = this._renderer, gl = this._gl;
+    if (r && r.tiles.size && gl && !gl.isContextLost?.()) this._guard.run(() => r.clear());
+    this._post({ type: "relayResync", epoch: this._epoch, resubmit });
+  }
+
+  // ------------------------------------------------------------------ uploads (bounded per frame)
+
+  _drainUploads() {
+    const start = performance.now(), budget = this._uploadBudget;
+    const renderer = this._renderer, gl = this._gl;
+    this._guard.prepareUploads();
+    gl.activeTexture(gl.TEXTURE0);
+    let bytes = 0, ops = 0;
+    while (this._queueHead < this._queue.length) {
+      if (ops > 0 && (bytes >= budget.bytes || performance.now() - start >= budget.ms)) break;
+      const item = this._queue[this._queueHead];
+      this._queue[this._queueHead++] = undefined;
+      this._queuedBytes -= item.cost;
+      this._pendingAck += item.wire;
+      renderer.apply(item.op);
+      if (item.op.op === "strip") this._t.strips++;
+      if (item.op.op === "manifest") this._driftStreak = 0;
+      bytes += item.cost;
+      ops++;
+    }
+    if (this._queueHead === this._queue.length) {
+      this._queue = [];
+      this._queueHead = 0;
+    } else if (this._queueHead > 1024) {
+      this._queue = this._queue.slice(this._queueHead);
+      this._queueHead = 0;
+    }
+    const t = this._t;
+    t.uploadedBytes += bytes;
+    t.uploadedOps += ops;
+    t.maxUploadBytesPerFrame = Math.max(t.maxUploadBytesPerFrame, bytes);
+    t.lastUploadMs = performance.now() - start;
+  }
+
+  _draw(m, width, height) {
+    const start = performance.now();
+    const view = visibleBounds3857(m, width, height, { maxExtent: this._maxPitchExtent });
+    if (!view) return false;
+    const center = view.center;
+    const u64 = relativeMatrix(m, center);
+    const h = this._hillshade;
+    this._guard.prepareDraw();
+    const stats = this._renderer.drawLayer({
+      u64, u32: Float32Array.from(u64), center,
+      // Every copy within ±maxWorldCopies is frustum-culled in clip space; the planner's
+      // horizon-clamped bounds must not hide far copies at 75–85° pitch.
+      x0: -Infinity, x1: Infinity,
+      opacity: this._opacity,
+      hillshade: h,
+      light: lightVector(h.azimuth, h.altitude),
+      showMesh: this._showMesh,
+      maxCopies: this.map?.getRenderWorldCopies?.() === false ? -1 : this._maxCopies,
+    });
+    this._stats = stats;
+    this._t.drawFrames++;
+    this._t.lastDrawMs = performance.now() - start;
+    return stats.flashing;
+  }
+
+  _lookup(x, y) {
+    const r = this._renderer;
+    if (!r || this._lost) return null;
+    return r.lookup(x, y);
+  }
+
+  // ------------------------------------------------------------------ camera → planner
+
+  _observeCamera(m, width, height) {
+    let key = `${width}x${height}`;
+    for (let i = 0; i < 16; i++) key += "," + m[i];
+    this._matrix = m;
+    this._viewport = [width, height];
+    if (key === this._cameraKey) return;
+    this._cameraKey = key;
+    clearTimeout(this._planTimer);
+    const wait = performance.now() - this._lastPlanAt >= this._planMaxWait ? 0 : this._planDelay;
+    this._planTimer = setTimeout(() => this._plan(), wait);
+  }
+
+  /** Submit the worker query for the latest camera (`force` re-submits even when unchanged). */
+  _plan(force = false) {
+    clearTimeout(this._planTimer);
+    this._planTimer = 0;
+    if (!this._ready || !this._source || !this._matrix || this._lost || this._failed) return false;
+    const [width, height] = this._viewport;
+    const plan = planViewport(this._matrix, width, height, { maxExtent: this._maxPitchExtent });
+    if (!plan) return false;
+    const key = plan.bounds.map((v) => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
+    if (!force && key === this._lastPlan) return false;
+    this._lastPlan = key;
+    this._lastPlanAt = performance.now();
+    const s = this._source, st = this._style;
+    const msg = {
+      type: "nativeTiles3857",
+      sources: s.urls,
+      irBytes: s.irBytes,
+      bounds: plan.bounds,
+      width: plan.width,
+      height: plan.height,
+      dpr: globalThis.devicePixelRatio ?? 1,
+      rampKind: st.rampKind,
+      vmin: st.vmin,
+      vmax: st.vmax,
+      resample: this._effectiveResample(),
+      discrete: st.discrete,
+      arenaBytes: this._arenaBytes,
+      bandRows: 16,
+      mesh: false,
+      slowMo: "off",
+      viewportId: ++this._viewportId,
+    };
+    if (st.paletteBytes) msg.paletteBytes = st.paletteBytes;
+    if (s.rgb) {
+      msg.rgbIrBytes = s.rgbIrBytes;
+      msg.gamma = s.gamma;
+      msg.discrete = false;
+      delete msg.irBytes;
+      delete msg.paletteBytes;
+    }
+    this._foldRun();
+    this._t.plans++;
+    this._t.inFlight = true;
+    this._t.plan = { bounds: plan.bounds, width: plan.width, height: plan.height, resolution: plan.resolution };
+    this._post(msg);
+    return true;
+  }
+
+  _foldRun() {
+    this._t.bytesFetched += this._run.bytes;
+    this._t.httpRequests += this._run.gets;
+    this._run = { bytes: 0, gets: 0 };
+  }
+
+  _effectiveResample() {
+    return this._style.discrete && !this._source?.rgb ? 0 : this._style.resample;
+  }
+
+  _sendStyle(patch) {
+    if (this._ready) this._post({ type: "nativeStyle", style: patch });
+    this._requestRepaint();
+  }
+
+  _applyAutoRange(sketch) {
+    if (!sketch?.valid || !(sketch.p2 < sketch.p98)) return false;
+    this._style.vmin = sketch.p2;
+    this._style.vmax = sketch.p98;
+    this._style.autoRange = false;
+    this._sendStyle({ vmin: sketch.p2, vmax: sketch.p98 });
+    return true;
+  }
+
+  // ------------------------------------------------------------------ worker
+
+  _startWorker() {
+    let worker;
+    try {
+      worker = this._workerFactory(this._workerUrl);
+    } catch (error) {
+      this._fail(error);
+      return;
+    }
+    this._worker = worker;
+    worker.onmessage = (ev) => this._onWorkerMessage(ev.data);
+    worker.onerror = (e) => {
+      e?.preventDefault?.();
+      this._fail(new Error("Rastergeist worker error: " + (e?.message ?? e)));
+    };
+    const caps = this._caps;
+    worker.postMessage({
+      type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
+      capabilities: { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
+        df64Verified: caps.df64Verified ?? false },
+    });
+  }
+
+  _post(msg, transfer) {
+    if (!this._worker) return false;
+    if (transfer) this._worker.postMessage(msg, transfer);
+    else this._worker.postMessage(msg);
+    return true;
+  }
+
+  _request(msg, timeoutMs) {
+    if (!this._worker) return Promise.resolve(null);
+    const seq = ++this._seq;
+    return new Promise((resolve) => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
+        if (this._waiters.delete(seq)) resolve(null);
+      }, timeoutMs) : 0;
+      this._waiters.set(seq, { resolve, timer });
+      this._post({ ...msg, seq });
+    });
+  }
+
+  _whenReady(timeoutMs) {
+    if (this._ready) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { off(); resolve(false); }, timeoutMs);
+      const off = this.on("ready", () => { clearTimeout(timer); off(); resolve(true); });
+    });
+  }
+
+  _ack() {
+    this._post({ type: "relayAck", epoch: this._epoch, bytes: this._pendingAck });
+    this._pendingAck = 0;
+  }
+
+  _onWorkerMessage(m) {
+    if (!m || typeof m !== "object" || !this.map) return;
+    const t = this._t;
+    switch (m.type) {
+      case "ready":
+        this._ready = true;
+        this._emit("ready", { renderer: m.renderer, capabilities: this._caps });
+        this._plan(true);
+        break;
+      case "relay": {
+        if (m.epoch !== this._epoch || this._lost || !this._renderer) {
+          t.droppedOps += m.ops.length;
+          return;
+        }
+        for (const op of m.ops) {
+          const cost = SharedTileRenderer.cost(op);
+          this._queue.push({ op, cost, wire: cost });
+          this._queuedBytes += cost;
+        }
+        this._requestRepaint();
+        break;
+      }
+      case "nativeView":
+        t.inFlight = true;
+        this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
+        break;
+      case "progress":
+        this._run = { bytes: m.bytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
+        this._emit("progress", m);
+        break;
+      case "done": {
+        t.done++;
+        t.inFlight = false;
+        this._run = { bytes: m.totalBytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
+        this._foldRun();
+        t.lastDone = { elapsedMs: m.elapsedMs, firstEmitMs: m.firstEmitMs, httpGets: m.httpGets, bytes: m.totalBytesIn,
+          ifd: m.stats?.resolvedIfd ?? null };
+        if (m.sketch) {
+          t.sketch = { ...m.sketch, bins: [...(m.sketch.bins ?? [])], rampColors: m.rampColors ?? [] };
+          if (this._style.autoRange) this._applyAutoRange(m.sketch);
+        }
+        this._emit("done", m);
+        this._emitTelemetry();
+        break;
+      }
+      case "nativeStyled":
+        if (t.sketch && m.bins) t.sketch = { ...t.sketch, bins: [...m.bins], rampColors: m.rampColors ?? t.sketch.rampColors };
+        this._emit("styled", m);
+        break;
+      case "inspected":
+      case "probed":
+      case "probeError": {
+        const w = this._waiters.get(m.seq);
+        if (!w) return;
+        this._waiters.delete(m.seq);
+        clearTimeout(w.timer);
+        w.resolve(m);
+        break;
+      }
+      case "error":
+        t.errors++;
+        t.inFlight = false;
+        t.lastError = m.message;
+        this._emit("error", { message: m.message, fatal: false });
+        this._emitTelemetry();
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ------------------------------------------------------------------ repaint & telemetry
+
+  _requestRepaint() {
+    if (!this.map || this._lost || this._failed) return;
+    this._t.repaintsRequested++;
+    this.map.triggerRepaint();
+  }
+
+  _maybeTelemetry() {
+    const now = performance.now();
+    if (now - this._lastEmit < TELEMETRY_INTERVAL_MS) return;
+    this._emitTelemetry(now);
+  }
+
+  _emitTelemetry(now = performance.now()) {
+    if (!this._telemetryCallback && !this._listeners.get("telemetry")?.size) return;
+    this._lastEmit = now;
+    const snapshot = this.getTelemetry();
+    if (this._telemetryCallback) {
+      try { this._telemetryCallback(snapshot); } catch (e) { setTimeout(() => { throw e; }, 0); }
+    }
+    this._emit("telemetry", snapshot);
+  }
+}
+
+function composeInspection(lng, lat, x, y, gpu, exact) {
+  if (!gpu && !exact) return null;
+  const primary = gpu ?? exact;
+  return {
+    lng, lat, x, y,
+    source: gpu ? "gpu" : "engine",
+    kind: gpu ? "scalar" : exact.kind,
+    valid: Boolean(primary.valid),
+    value: primary.valid ? primary.value : NaN,
+    rgb: exact?.rgb ?? null,
+    rgba: exact?.rgba ?? null,
+    ifd: primary.ifd ?? null,
+    tile: gpu ? { tx: gpu.tx, ty: gpu.ty, col: gpu.col, row: gpu.row } : null,
+    gpu: gpu ?? null,
+    exact: exact ?? null,
+  };
+}
+
+/** Convenience factory: `createRastergeistLayer({ id, url, … })`. */
+export function createRastergeistLayer(options) {
+  return new RastergeistLayer(options);
+}
+
+export default RastergeistLayer;

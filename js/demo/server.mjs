@@ -84,6 +84,13 @@ const server = http.createServer((req, res) => {
   if (urlPath === "/map" || urlPath === "/map.html") {
     return serveFile(req, res, path.join(__dirname, "map.html"));
   }
+  if (urlPath === "/maplibre" || urlPath === "/maplibre.html") {
+    return serveFile(req, res, path.join(__dirname, "maplibre.html"));
+  }
+  if (urlPath.startsWith("/maplibre/")) {
+    // The MapLibre custom layer module (js/maplibre/*); basename() keeps requests inside it.
+    return serveFile(req, res, path.join(ROOT, "js/maplibre", path.basename(urlPath)));
+  }
   if (urlPath === "/rastergeist.js" || urlPath === "/rastergeist.d.ts") {
     return serveFile(req, res, path.join(ROOT, "js", path.basename(urlPath)));
   }
@@ -112,4 +119,5 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`Rastergeist demo server listening at http://127.0.0.1:${PORT}`);
+  console.log(`  MapLibre custom layer demo: http://127.0.0.1:${PORT}/maplibre`);
 });
