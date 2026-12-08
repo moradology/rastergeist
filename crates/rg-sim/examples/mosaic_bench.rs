@@ -988,7 +988,7 @@ mod tests {
                     assert!(live.len() <= CAP);
                     starts.push(source);
                 }
-                Action::NativeView(_) => assert_eq!(engine.native_stats().tiles_scheduled, 19),
+                Action::NativeView(_) => assert_eq!(engine.native_stats().tiles_visible, 19),
                 Action::NativeStrip { token, .. } => engine.release(token),
                 Action::Idle => {
                     assert_eq!(live.len(), CAP.min(19 - finished));
@@ -1008,6 +1008,7 @@ mod tests {
                 other => panic!("unexpected action {other:?}"),
             }
         }
+        assert_eq!(engine.native_stats().tiles_scheduled, 19);
         assert_eq!(finished, 19);
         assert_eq!(&starts[..4], files.each_ref().map(|f| f.source_id));
         assert!(large_alone_at_capacity);

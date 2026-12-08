@@ -4,9 +4,12 @@ use cogzilla_tiff::IfdMeta;
 use std::cell::Cell;
 
 mod clip;
+mod occlusion;
 mod polar_clip;
 pub use clip::{ClipMask, ClipRows};
-pub(crate) use clip::{Occluder, exclude_occluded};
+pub(crate) use occlusion::{Occluder, exclude_occluded};
+#[cfg(test)]
+pub(crate) use occlusion::{exclude_occluded_reference, footprint_bounds};
 mod mesh;
 pub use mesh::{MeshVertex, TileMesh};
 

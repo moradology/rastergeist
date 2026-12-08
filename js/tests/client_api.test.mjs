@@ -235,9 +235,38 @@ describe("RastergeistClient lifecycle", () => {
       mock.timers.tick(100);
       assert.equal(worker.count("nativeTiles3857"), 0);
       assert.equal(worker.count("cancel"), 1);
+      assert.deepEqual(worker.last("cancel"), { type: "cancel" });
     } finally {
       mock.timers.reset();
     }
+  });
+
+  test("cancel({ clear: true }) asks the worker to blank the frame and labels", async () => {
+    const { client, worker } = await readyClient();
+    const labels = [], cancelled = [];
+    client.on("labels", (l) => labels.push(l));
+    client.on("cancelled", (m) => cancelled.push(m));
+    client.render(BASE);
+    worker.emit({ type: "done", viewportId: client.renderId, sketch: { valid: 4, invalid: 0, p2: 0, p98: 1, bins: [1] }, stats: {} });
+    assert.ok(client.sketch);
+    assert.equal(client.cancel({ clear: true }), true);
+    assert.deepEqual(worker.last("cancel"), { type: "cancel", clear: true });
+    // The cleared frame has no analytics: auto-stretch must not use the old viewport's sketch.
+    assert.equal(client.sketch, null);
+    assert.equal(client.autoStretch(), null);
+    // A late `done` of the blanked render must not resurrect its analytics.
+    worker.emit({ type: "done", viewportId: client.renderId, sketch: { valid: 4, invalid: 0, p2: 0, p98: 1, bins: [1] }, stats: {} });
+    assert.equal(client.sketch, null);
+    // The worker's protocol reply: empty labels, then `cancelled` with `cleared: true`.
+    worker.emit({ type: "manifestLabels", labels: [] });
+    worker.emit({ type: "cancelled", cleared: true });
+    assert.deepEqual(labels, [[]]);
+    assert.deepEqual(cancelled, [{ type: "cancelled", cleared: true }]);
+    // The dedup key is dropped: re-rendering the same view posts (and un-blanks the worker).
+    assert.equal(client.requestRender(BASE).status, "submitted");
+    // Falsy/absent options keep the plain cancel message.
+    client.cancel({ clear: false });
+    assert.deepEqual(worker.last("cancel"), { type: "cancel" });
   });
 
   test("dispose is idempotent and makes the client inert", async () => {

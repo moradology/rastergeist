@@ -1,0 +1,211 @@
+// Type declarations for `viewport-controller.js`: the DOM-free viewport state machine behind
+// `js/demo/stac-mosaic.html`, plus small UI helpers for STAC-driven mosaics.
+
+import type {
+  BuildVisibleMosaicOptions,
+  BuiltMosaic,
+  CoverageQuery,
+  EnsureCoverageOptions,
+  StacMosaicFilter,
+} from "./mosaic.js";
+
+/** EPSG:3857 `[minX, minY, maxX, maxY]`. */
+export type Bounds3857 = [number, number, number, number];
+
+/** A display stretch: other fields (e.g. `rampKind`, `resample`) pass through untouched. */
+export interface StretchStyle {
+  vmin: number;
+  vmax: number;
+  [key: string]: unknown;
+}
+
+/** True when `style.vmin`/`style.vmax` are finite and `vmin < vmax`. */
+export declare function isValidStyle(style: Partial<StretchStyle> | null | undefined): style is StretchStyle;
+
+export interface StyleResolution<S extends Partial<StretchStyle>> {
+  /**
+   * `raw` when valid; otherwise `raw` with the last valid `vmin`/`vmax` (other fields such as the
+   * ramp stay live), or null if no valid style was ever seen.
+   */
+  style: (S & StretchStyle) | null;
+  /** Whether `raw` itself was valid. */
+  valid: boolean;
+}
+
+export interface StyleKeeper {
+  /** Resolve the raw input style; a valid one becomes the new "last valid" style. */
+  resolve<S extends Partial<StretchStyle>>(raw: S): StyleResolution<S>;
+  /** The last valid style (a copy of what was resolved), or null. */
+  readonly last: StretchStyle | null;
+}
+
+/**
+ * Remembers the last valid style so transiently empty/invalid `vmin`/`vmax` inputs (mid-typing)
+ * keep rendering with the previous stretch instead of failing. `initial` seeds it when valid.
+ */
+export declare function createStyleKeeper(initial?: Partial<StretchStyle> | null): StyleKeeper;
+
+export interface FrameBatcher {
+  /** Ask for one run of `fn` on the next frame; extra requests before it runs are no-ops. */
+  request(): void;
+  /** True while a run is scheduled. */
+  readonly queued: boolean;
+}
+
+/**
+ * Runs `fn` at most once per animation frame no matter how often `request()` is called
+ * (pointer/wheel bursts). `schedule` defaults to `requestAnimationFrame` (or a 16 ms timer).
+ */
+export declare function createFrameBatcher(
+  fn: () => void,
+  schedule?: (callback: () => void) => unknown,
+): FrameBatcher;
+
+/** A label box in CSS pixels; `(x, y)` is its top-left corner. Extra fields pass through. */
+export interface LabelBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DeclutterOptions {
+  /** View width in CSS px; boxes entirely outside the view are skipped (default: Infinity). */
+  width?: number;
+  /** View height in CSS px (default: Infinity). */
+  height?: number;
+  /** Extra spacing in px required between kept boxes (default: 2). */
+  pad?: number;
+  /** Maximum boxes kept (default: 64). */
+  maxLabels?: number;
+}
+
+export interface DeclutterResult<B extends LabelBox> {
+  /** Boxes to draw, in input (priority) order. */
+  kept: B[];
+  /** On-screen boxes left out because they overlapped a kept box or exceeded `maxLabels`. */
+  hidden: number;
+}
+
+/**
+ * Greedy label decluttering for map overlays. Keeps boxes in the given (priority) order,
+ * skipping any entirely outside the `width`×`height` view or overlapping an already kept box
+ * (grown by `pad` px), and keeps at most `maxLabels`.
+ */
+export declare function declutterLabels<B extends LabelBox>(
+  boxes: readonly B[],
+  options?: DeclutterOptions,
+): DeclutterResult<B>;
+
+/** The catalog surface the controller uses; `LazyStacCatalog` implements it. */
+export interface ViewportCatalog {
+  isCovered(bounds: Bounds3857, query?: CoverageQuery): boolean;
+  ensureCoverage(bounds: Bounds3857, opts?: EnsureCoverageOptions): Promise<{ fetched: boolean }>;
+  buildVisibleMosaic(bounds: Bounds3857, opts?: BuildVisibleMosaicOptions): BuiltMosaic;
+}
+
+export interface ViewportRenderInfo {
+  /**
+   * `"preview"`: cached scenes rendered while a STAC search for the viewport runs.
+   * `"final"`: the viewport's settled mosaic (cache-only, or after the search).
+   */
+  phase: "preview" | "final";
+  /** The refresh that produced this render (see `StacViewportController.seq`). */
+  seq: number;
+  /**
+   * True for the render that follows a settled STAC search. A UI should update its status from
+   * it even when the client deduplicates the render (the search found nothing new).
+   */
+  searched: boolean;
+}
+
+/** Search lifecycle of the latest refresh; superseded refreshes report nothing. */
+export type DiscoveryEvent =
+  | {
+      state: "searching";
+      seq: number;
+      /** Cached scenes previewed for the viewport (0: nothing was rendered for it yet). */
+      cached: number;
+    }
+  | {
+      state: "settled";
+      seq: number;
+      /** Present when the search failed, timed out (`TimeoutError`) or was aborted. */
+      error?: unknown;
+    };
+
+export interface StacViewportControllerOptions {
+  /** e.g. a `LazyStacCatalog`. */
+  catalog: ViewportCatalog;
+  /** Current EPSG:3857 viewport (read again after every `await`). */
+  getBounds: () => Bounds3857;
+  /** Current mosaic filter (read at build time, so mid-search edits are honoured). */
+  getFilter: () => StacMosaicFilter;
+  /** Submit a built mosaic, e.g. through `RastergeistClient.requestRender`. */
+  render: (mosaic: BuiltMosaic, info: ViewportRenderInfo) => void;
+  /** Whether uncovered viewports query STAC automatically (default: always). */
+  autoFetch?: () => boolean;
+  /** Disabled exactly while at least one search is in flight. */
+  queryButton?: { disabled: boolean } | null;
+  /** Human-readable progress and error text. */
+  setStatus?: (text: string) => void;
+  /** Search lifecycle of the latest refresh (e.g. to mark a scene list stale). */
+  onDiscovery?: (event: DiscoveryEvent) => void;
+  /** Asset keys bound as formula inputs (default: `["red", "nir"]`). */
+  assets?: string[];
+  /**
+   * Minimum cloud cap pushed to STAC (default: 50), so the local cloud filter can tighten
+   * without re-querying.
+   */
+  stacCloudFloor?: number;
+}
+
+export interface RefreshOptions {
+  /** Query STAC even if the viewport is covered (e.g. a "Query" button). */
+  forceStac?: boolean;
+  /** Allow an automatic search for an uncovered viewport (default: true). */
+  allowAutoFetch?: boolean;
+}
+
+export interface RefreshResult {
+  /** Whether a STAC request was made (or joined) and settled successfully. */
+  fetched: boolean;
+  /** A newer refresh started before this one settled; it rendered nothing after its `await`. */
+  superseded?: boolean;
+  /** Search failure (also reported through `setStatus` when this refresh was the latest). */
+  error?: unknown;
+}
+
+/**
+ * Viewport state machine for STAC-driven mosaics. DOM-free: the catalog, readers, render
+ * callback, status sink and query button are injected.
+ *
+ * - Preview first: cached scenes render before any `/search` is awaited, then again once it
+ *   settles (client dedup makes the second render free when nothing changed).
+ * - Latest wins: only the newest refresh renders or reports after its `await`, and it re-reads
+ *   the viewport and filter then.
+ * - The query button is disabled exactly while a search is in flight (a counter).
+ * - Coverage checks and searches use the same `stacQuery()` parameters.
+ */
+export declare class StacViewportController {
+  constructor(deps: StacViewportControllerOptions);
+  readonly catalog: ViewportCatalog;
+  readonly stacCloudFloor: number;
+  /** Number of STAC searches this controller is waiting on. */
+  readonly fetching: number;
+  /** Sequence number of the latest refresh. */
+  readonly seq: number;
+  /** True while the latest refresh is waiting on a STAC search. */
+  readonly searching: boolean;
+  /** Search parameters for the current filter (`maxCloudCover` ≥ `stacCloudFloor`). */
+  stacQuery(): CoverageQuery;
+  /** Mosaic of cached scenes for `bounds` (default: current viewport) with the current filter. */
+  build(bounds?: Bounds3857): BuiltMosaic;
+  /**
+   * Preview cached scenes now, query STAC if the viewport needs it, then render the final
+   * mosaic if this is still the latest refresh. Resolves (never rejects).
+   */
+  refresh(opts?: RefreshOptions): Promise<RefreshResult>;
+  /** Abandon the current refresh's search wait (the search itself follows catalog semantics). */
+  abort(): void;
+}

@@ -1,0 +1,355 @@
+// Worker responsiveness architecture (Track 15, pillar 2): the frame-slice
+// scheduler, deadlock-free upload backpressure and network deadlines.
+// Unit tests drive js/host/scheduler.js with injected clocks; integration tests
+// run the real Pages worker + WASM engine against the deterministic GL mock.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { setImmediate as flush, setTimeout as sleep } from "node:timers/promises";
+import {
+  FetchTimeoutError, FrameSlice, PaceGate, deadline, macrotask,
+} from "../host/scheduler.js";
+import { compileFormula } from "../../dist/host/expr.js";
+import { gpu } from "./gl_mock.mjs";
+
+// ---------------------------------------------------------------------------
+// Unit: scheduler primitives
+// ---------------------------------------------------------------------------
+
+test("FrameSlice charges work, yields on a real macrotask and resets per turn", async () => {
+  let t = 0;
+  const posted = [];
+  const slice = new FrameSlice({ budgetMs: 6, now: () => t, post: (fn) => posted.push(fn) });
+  assert.equal(slice.exhausted, false);
+  slice.charge(4);
+  assert.equal(slice.exhausted, false);
+  assert.equal(posted.length, 1, "the first charge arms one turn boundary");
+  slice.measure(() => { t += 3; });
+  assert.equal(slice.exhausted, true);
+  assert.throws(() => slice.measure(() => { t += 2; throw Error("boom"); }), /boom/);
+  assert.equal(slice.spentMs, 9, "work that throws is still charged");
+  const a = slice.turn(), b = slice.turn();
+  assert.equal(posted.length, 1, "callers share one boundary");
+  let resumed = 0;
+  a.then(() => resumed++);
+  b.then(() => resumed++);
+  await flush();
+  assert.equal(resumed, 0, "a turn never ends inside the same task");
+  posted.shift()();
+  await Promise.resolve();
+  assert.equal(resumed, 2);
+  assert.equal(slice.spentMs, 0);
+  assert.equal(slice.exhausted, false);
+  assert.equal(slice.maxTurnMs, 9);
+  assert.equal(slice.yields, 2);
+  // A known task entry (message handler, rAF callback) starts a fresh turn at once.
+  slice.charge(7);
+  assert.equal(slice.exhausted, true);
+  slice.newTurn();
+  assert.equal(slice.exhausted, false);
+});
+
+test("macrotask runs after pending microtasks and is not starved by them", async () => {
+  const order = [];
+  macrotask(() => order.push("macro"));
+  await Promise.resolve();
+  order.push("micro");
+  await new Promise((resolve) => macrotask(resolve));
+  assert.deepEqual(order, ["micro", "macro"]);
+});
+
+test("PaceGate opens on a frame, on its watchdog, and on retirement", async () => {
+  const timers = [];
+  let fired = 0;
+  const gate = new PaceGate({
+    watchdogMs: 100,
+    onWatchdog: () => fired++,
+    setTimer: (fn, ms) => timers.push({ fn, ms }) && timers.length,
+    clearTimer: (id) => { timers[id - 1].cleared = true; },
+  });
+  assert.equal(gate.closed, false);
+  await gate.wait();
+  gate.close();
+  let woke = 0;
+  gate.wait().then(() => woke++);
+  assert.equal(gate.open("frame"), true);
+  await Promise.resolve();
+  assert.equal(woke, 1);
+  assert.equal(timers[0].cleared, true, "a frame disarms the watchdog");
+  // A throttled frame clock: only the watchdog can open the gate.
+  gate.close();
+  gate.wait().then(() => woke++);
+  assert.equal(timers[1].ms, 100);
+  timers[1].fn();
+  await Promise.resolve();
+  assert.equal(woke, 2);
+  assert.equal(fired, 1);
+  gate.close();
+  gate.open("retire");
+  assert.deepEqual(gate.releases, { frame: 1, watchdog: 1, retire: 1 });
+  assert.equal(gate.open("frame"), false, "opening an open gate is a no-op");
+});
+
+test("deadline rejects with an actionable TimeoutError and aborts the request", async () => {
+  const ctrl = new AbortController();
+  const never = new Promise(() => {});
+  await assert.rejects(
+    deadline(never, 5, "headers", "https://cog.example/a.tif", (e) => ctrl.abort(e)),
+    (e) => e instanceof FetchTimeoutError && e.name === "TimeoutError" && e.phase === "headers" &&
+      /5 ms waiting for response headers from https:\/\/cog\.example/.test(e.message),
+  );
+  assert.equal(ctrl.signal.aborted, true);
+  assert.equal(await deadline(Promise.resolve(7), 5, "body", "x"), 7);
+  assert.equal(await deadline(Promise.resolve(8), 0, "body", "x"), 8, "0 disables the deadline");
+  await assert.rejects(deadline(sleep(50), 5, "body", "https://cog.example/a.tif"), /stalled: no response bytes for 5 ms/);
+});
+
+// ---------------------------------------------------------------------------
+// Integration: the real worker and engine
+// ---------------------------------------------------------------------------
+
+const base = new URL("../../dist/host/worker.js", import.meta.url);
+const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", base));
+const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+// Spy on the renderer module instance the (versioned) worker imports.
+const [, rendererPath] = (await readFile(base, "utf8")).match(/import \{ NativeRenderer \} from "([^"]+)"/);
+const { NativeRenderer } = await import(new URL(rendererPath, base));
+const bounds = [1016, 1952, 1048, 1984];
+const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.tif"],
+  irBytes: compileFormula("b0", { b0: 0 }), bounds, width: 192, height: 192,
+  arenaBytes: 1 << 24, bandRows: 4, vmin: 0, vmax: 255, rampKind: 0, resample: 1, mesh: false };
+
+/**
+ * Boot the worker with a mock GL, frame clock and range server.
+ * `heavyMs` makes every CPU-budgeted engine call (rg_poll with a nonzero
+ * budget, rg_ingest_bytes) advance the clock, simulating expensive decoding;
+ * `serve(start, end, signal)` may replace the default 206 response.
+ */
+async function worker(t, { heavyMs = 0, serve } = {}) {
+  const g = gpu(), events = [], frames = new Map();
+  let serial = 0;
+  const scope = { location: base, postMessage: (e) => events.push(structuredClone(e)) };
+  const canvas = new EventTarget();
+  let w = 1, h = 1;
+  Object.defineProperties(canvas, {
+    width: { get: () => w, set: (n) => { w = n; } },
+    height: { get: () => h, set: (n) => { h = n; } },
+  });
+  canvas.getContext = () => g.gl;
+  const saved = {};
+  for (const [key, value] of Object.entries({ self: scope,
+    requestAnimationFrame(fn) { frames.set(++serial, fn); return serial; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  })) {
+    saved[key] = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+  }
+  t.after(async () => {
+    canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+    // Let retired timers and readers observe the new generation before teardown.
+    await sleep(5);
+    for (const [key, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  t.mock.method(performance, "now", () => g.now);
+  if (heavyMs) {
+    const instantiate = WebAssembly.instantiateStreaming;
+    t.mock.method(WebAssembly, "instantiateStreaming", async (...args) => {
+      const { instance, module } = await instantiate(...args);
+      const ex = { ...instance.exports };
+      ex.rg_poll = (handle, budget) => {
+        if (budget > 0n) g.now += heavyMs;
+        return instance.exports.rg_poll(handle, budget);
+      };
+      ex.rg_ingest_bytes = (...a) => {
+        g.now += heavyMs;
+        return instance.exports.rg_ingest_bytes(...a);
+      };
+      return { instance: { exports: ex }, module };
+    });
+  }
+  t.mock.method(performance, "addEventListener", () => {});
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (!options?.headers?.Range) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
+    const [, a, b] = options.headers.Range.match(/bytes=(\d+)-(\d+)/);
+    const start = +a, end = Math.min(+b + 1, tiff.length);
+    const custom = serve?.(start, end, options.signal);
+    if (custom) return custom;
+    return new Response(tiff.subarray(start, end), {
+      status: 206, headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
+    });
+  });
+  await import(base.href + "?scheduler=" + encodeURIComponent(t.name));
+  const send = (msg) => scope.onmessage({ data: msg });
+  const frame = (period = 16) => {
+    const copy = [...frames.values()];
+    frames.clear();
+    g.now += period;
+    for (const fn of copy) fn(g.now);
+  };
+  const count = (type) => events.filter((e) => e.type === type).length;
+  await send({ type: "init", canvas, deviceProfile: { deviceMemory: 8 }, testHooks: true });
+  return { g, events, frames, send, frame, count };
+}
+
+// Serve a range: headers immediately, one body chunk, then hold the rest until
+// `release()` (or forever). Aborts error the body like a real fetch.
+function heldBody(start, end, signal, held) {
+  const body = tiff.subarray(start, end);
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(body.subarray(0, Math.min(256, body.length)));
+      held.push(() => { c.enqueue(body.subarray(256)); c.close(); });
+      signal.addEventListener("abort", () => c.error(signal.reason), { once: true });
+    },
+  });
+  return new Response(stream, { status: 206, headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` } });
+}
+
+test("pumpOnce yields on its wall-clock slice under heavy work and camera input interleaves", async (t) => {
+  // Every decoding poll and ingest costs 2.5 ms of wall clock.
+  const h = await worker(t, { heavyMs: 2.5 });
+  const draws = [];
+  const draw = NativeRenderer.prototype.draw;
+  t.mock.method(NativeRenderer.prototype, "draw", function (b, ...rest) {
+    draws.push({ bounds: [...b], done: h.count("done") });
+    return draw.call(this, b, ...rest);
+  });
+  await h.send({ ...query, sliceMs: 6 });
+  const moved = bounds.map((v, i) => v + (i % 2 ? 0 : 2));
+  let sentCamera = false;
+  for (let i = 0; i < 500 && !h.count("done"); i++) {
+    await flush();
+    if (!sentCamera && h.count("sliceYield")) {
+      // Between slices the thread is free: the camera message is handled now.
+      await h.send({ type: "camera", bounds: moved });
+      sentCamera = true;
+    }
+    h.frame();
+  }
+  assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+  assert.equal(h.count("done"), 1);
+  const done = h.events.find((e) => e.type === "done");
+  assert.ok(done.proof.sliceYields > 0, "heavy work must yield");
+  // A turn may exceed the slice by at most the one unit of work that crossed it.
+  assert.ok(done.proof.maxTurnMs <= 6 + 2.5, `turn ran ${done.proof.maxTurnMs} ms`);
+  const panned = draws.findIndex((d) => d.bounds[0] === moved[0]);
+  assert.ok(sentCamera && panned >= 0, "the camera move was drawn");
+  assert.equal(draws[panned].done, 0, "the camera frame was drawn while the query was still streaming");
+  // Slicing changes timing, never results: the unsliced run counts the same 1023 centers.
+  assert.equal(done.sketch.valid, 1023);
+});
+
+test("upload backpressure recovers when native.draw throws", async (t) => {
+  const h = await worker(t);
+  h.g.uploadCost = 2; // every strip upload spends the paced 0.25 ms frame budget
+  let throws = 3;
+  const draw = NativeRenderer.prototype.draw;
+  t.mock.method(NativeRenderer.prototype, "draw", function (...args) {
+    if (throws-- > 0) throw Error("simulated draw failure");
+    return draw.apply(this, args);
+  });
+  await h.send({ ...query, slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000 });
+  for (let i = 0; i < 500 && !h.count("done"); i++) { await flush(); h.frame(); }
+  assert.equal(h.count("done"), 1, "ingestion never parks behind a failed frame");
+  assert.equal(h.count("renderError"), 3);
+  assert.match(h.events.find((e) => e.type === "renderError").message, /simulated draw failure/);
+  assert.equal(h.count("paceWatchdog"), 0, "frames, not the watchdog, released the gate");
+  assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+  // The frame loop is still alive: a later camera move schedules and draws a frame.
+  await h.send({ type: "camera", bounds });
+  assert.equal(h.frames.size, 1);
+  h.frame();
+  assert.equal(h.frames.size, 0);
+});
+
+test("a throttled worker rAF cannot park ingestion: the pace-gate watchdog releases it", async (t) => {
+  const h = await worker(t);
+  h.g.uploadCost = 2;
+  await h.send({ ...query, slowMo: "paced", coldReload: true, paceWatchdogMs: 5 });
+  // Never run a display frame (occluded tab / throttled OffscreenCanvas rAF).
+  for (let i = 0; i < 400 && !h.count("done"); i++) await sleep(1);
+  assert.equal(h.count("done"), 1);
+  assert.ok(h.count("paceWatchdog") >= 2, `watchdog releases: ${h.count("paceWatchdog")}`);
+  assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+});
+
+test("a server that never sends headers fails the query with an actionable timeout", async (t) => {
+  let metadata = true;
+  const h = await worker(t, {
+    serve(start, end, signal) {
+      if (metadata) { metadata = false; return null; }
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  await h.send({ ...query, fetchTimeouts: { headerMs: 20 } });
+  for (let i = 0; i < 200 && !h.count("error"); i++) await sleep(2);
+  const error = h.events.find((e) => e.type === "error");
+  assert.ok(error, "the stalled request must fail the query");
+  assert.match(error.message, /seam\.tif: timed out after 20 ms waiting for response headers from https:\/\/test\.invalid/);
+  assert.equal(h.count("done"), 0);
+});
+
+test("a stalled body times out, but time parked on backpressure is never charged to the network", async (t) => {
+  // Part 1: the body stops after its first chunk.
+  const stalled = [];
+  const h = await worker(t, { serve: (s, e, signal) => (s > 0 ? heldBody(s, e, signal, stalled) : null) });
+  await h.send({ ...query, fetchTimeouts: { idleMs: 25 } });
+  for (let i = 0; i < 200 && !h.count("error"); i++) { await sleep(2); h.frame(); }
+  assert.match(h.events.find((e) => e.type === "error")?.message ?? "", /stalled: no response bytes for 25 ms/);
+});
+
+test("healthy backpressure longer than the idle timeout does not trip it", async (t) => {
+  const h = await worker(t);
+  h.g.uploadCost = 2;
+  // The gate is held ~50 ms per strip (no frames, slow watchdog) against a 20 ms idle limit.
+  await h.send({ ...query, bandRows: 32, slowMo: "paced", coldReload: true, paceWatchdogMs: 50,
+    fetchTimeouts: { idleMs: 20 } });
+  for (let i = 0; i < 1000 && !h.count("done") && !h.count("error"); i++) await sleep(2);
+  assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+  assert.equal(h.count("done"), 1);
+  assert.ok(h.count("paceWatchdog") >= 1);
+});
+
+test("streaming and panning reallocate the drawing buffer a bounded number of times", async (t) => {
+  const h = await worker(t);
+  h.g.uploadCost = 0.5;
+  await h.send({ ...query });
+  for (let i = 0; i < 500 && !h.count("done"); i++) { await flush(); h.frame(); }
+  for (let i = 0; i < 40; i++) {
+    await h.send({ type: "camera", bounds: bounds.map((v, j) => v + (j % 2 ? 0 : i * 0.05)) });
+    h.frame();
+  }
+  assert.equal(h.count("done"), 1);
+  await h.send({ type: "readPixels" });
+  const { counters } = h.events.at(-1);
+  // 1x1 placeholder -> full drawable once; tile uploads moving the free
+  // budget by a few bytes must not reallocate it again.
+  assert.ok(counters.resizes <= 2, `resizes ${counters.resizes}`);
+});
+
+test("a stale-generation frame callback neither clears the new frame request nor releases its gate", async (t) => {
+  const h = await worker(t);
+  await h.send({ ...query, slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000 });
+  await flush();
+  const stale = [...h.frames.values()];
+  assert.ok(stale.length, "the first run requested a frame");
+  // Hide and show: a new generation resubmits and requests its own frame.
+  await h.send({ type: "visibility", hidden: true });
+  await h.send({ type: "visibility", hidden: false });
+  await flush();
+  assert.equal(h.frames.size, 1, "the new generation has exactly one frame pending");
+  for (const fn of stale) fn(h.g.now);
+  // The new generation's request is still recorded, so another draw request
+  // does not schedule a duplicate frame.
+  await h.send({ type: "camera", bounds });
+  assert.equal(h.frames.size, 1);
+  assert.equal(h.count("renderError"), 0);
+  h.frame();
+  assert.equal(h.frames.size, 0, "one frame ran; the clock is idle, not parked");
+  await h.send({ type: "camera", bounds });
+  assert.equal(h.frames.size, 1, "and the next request schedules again");
+  assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
+});

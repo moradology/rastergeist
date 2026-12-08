@@ -21,7 +21,7 @@ impl ClipRows {
         &self.spans[self.offsets[y] as usize..self.offsets[y + 1] as usize]
     }
 
-    fn new(height: usize) -> Self {
+    pub(super) fn new(height: usize) -> Self {
         let mut offsets = Vec::with_capacity(height + 1);
         offsets.push(0);
         Self {
@@ -34,7 +34,7 @@ impl ClipRows {
         self.offsets.push(self.spans.len() as u32);
     }
 
-    fn finish(self, mesh: &TileMesh) -> ClipMask {
+    pub(super) fn finish(self, mesh: &TileMesh) -> ClipMask {
         if self.spans.is_empty() {
             ClipMask::Empty
         } else if mesh.covers_tile
@@ -101,6 +101,17 @@ impl NativeView {
         camera: Camera3857,
         cog: &CogIndex,
     ) -> Result<Vec<ClipMask>, PlanError> {
+        self.clip_masks_range(camera, cog, 0..self.tiles.len())
+    }
+
+    /// Masks of the manifest tiles in `range` only, so a caller can spread
+    /// clipping of a large view over several bounded steps.
+    pub fn clip_masks_range(
+        &mut self,
+        camera: Camera3857,
+        cog: &CogIndex,
+        range: Range<usize>,
+    ) -> Result<Vec<ClipMask>, PlanError> {
         let pieces = camera.pieces()?;
         let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
         let points = Cell::new(0);
@@ -126,8 +137,7 @@ impl NativeView {
             _ => None,
         };
         let mut scratch = Scratch::default();
-        let masks = self
-            .tiles
+        let masks = self.tiles[range]
             .iter()
             .map(|m| {
                 if m.level == MeshLevel::Fine && m.tile.primary_ifd == self.resolved_ifd {
@@ -564,132 +574,3 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     Some(rows)
 }
 
-/// The full-resolution pixel-edge rectangle of an upper mosaic scene.
-pub(crate) struct Occluder {
-    src: CrsModel,
-    grid: crate::grid::GeoGrid,
-    /// Conservative Mercator box of the scene's planned geometry.
-    bbox: Bounds,
-}
-
-impl Occluder {
-    pub(crate) fn new(cog: &CogIndex, tiles: &[TileMesh]) -> Result<Option<Self>, PlanError> {
-        let mut bbox = EMPTY;
-        for m in tiles {
-            for i in [0, 2] {
-                extend(
-                    &mut bbox,
-                    [
-                        m.origin[0] + f64::from(m.bounds[i]),
-                        m.origin[1] + f64::from(m.bounds[i + 1]),
-                    ],
-                );
-            }
-        }
-        if bbox[0] > bbox[2] {
-            return Ok(None);
-        }
-        let grid = crate::grid::SourceGrids::new(cog)
-            .get(0)
-            .map_err(|_| PlanError::InvalidNativeTile("missing IFD0 grid for mosaic analytics"))?
-            .clone();
-        Ok(Some(Self {
-            src: CrsModel::from_geo_keys(&cog.geo_keys)?,
-            grid,
-            bbox,
-        }))
-    }
-
-    fn contains(&self, [x, y]: Point) -> bool {
-        CrsModel::Epsg3857
-            .transform_point(&self.src, x, y)
-            .is_some_and(|(sx, sy)| {
-                let (u, v) = self.grid.unproject_in_crs(&self.src, sx, sy);
-                (0.0..f64::from(self.grid.width)).contains(&u)
-                    && (0.0..f64::from(self.grid.height)).contains(&v)
-            })
-    }
-}
-
-/// Remove native pixel centers owned by an upper scene's raster footprint
-/// from a lower scene's analytics mask. Precedence is by footprint, so the
-/// counts never include a location twice and never depend on pixel values.
-pub(crate) fn exclude_occluded(
-    mask: ClipMask,
-    mesh: &TileMesh,
-    cog: &CogIndex,
-    ifd: u16,
-    occluders: &[&Occluder],
-) -> Result<ClipMask, PlanError> {
-    let r = mesh.tile.valid_rect;
-    let bbox: Bounds = std::array::from_fn(|i| mesh.origin[i % 2] + f64::from(mesh.bounds[i]));
-    let hit: Vec<&Occluder> = occluders
-        .iter()
-        .copied()
-        .filter(|o| {
-            let shift = ((bbox[0] + bbox[2] - o.bbox[0] - o.bbox[2]) * 0.5 / WORLD).round() * WORLD;
-            o.bbox[0] + shift <= bbox[2]
-                && bbox[0] <= o.bbox[2] + shift
-                && o.bbox[1] <= bbox[3]
-                && bbox[1] <= o.bbox[3]
-        })
-        .collect();
-    if hit.is_empty() || matches!(mask, ClipMask::Empty) {
-        return Ok(mask);
-    }
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
-    let points = Cell::new(0);
-    let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
-    let grids = crate::grid::SourceGrids::new(cog);
-    let proj = Projection {
-        src: &src,
-        ifd: cog.ifds.get(usize::from(ifd)).ok_or_else(missing)?,
-        grid: grids.get(ifd).map_err(|_| missing())?,
-        refine_perimeter: false,
-        points: &points,
-    };
-    let (w, h) = (r.width(), r.height());
-    // Every candidate center is tested. A projected UTM footprint edge can
-    // cross a Mercator row twice between sparse samples, so no stride is sound.
-    let visible = |x: u32, y: u32| {
-        let Some(p) = proj.forward_exact([
-            f64::from(r.x0 + x) + 0.5,
-            f64::from(r.y0 + y) + 0.5,
-        ]) else {
-            return true;
-        };
-        !hit.iter().any(|o| o.contains(p))
-    };
-    let mut rows = ClipRows::new(h as usize);
-    let full = [0..w];
-    let mut row = Vec::new();
-    for y in 0..h {
-        let spans: &[Range<u32>] = match &mask {
-            ClipMask::Full => &full,
-            ClipMask::Rows(rows) => rows.row(y as usize),
-            ClipMask::Empty => &[],
-        };
-        row.clear();
-        for span in spans {
-            let mut start = None;
-            for x in span.clone() {
-                match (visible(x, y), start) {
-                    (true, None) => start = Some(x),
-                    (false, Some(s)) => {
-                        row.push(s..x);
-                        start = None;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(s) = start {
-                row.push(s..span.end);
-            }
-        }
-        row.retain(|r| !r.is_empty());
-        union(&mut row);
-        rows.spans.extend(row.iter().cloned());
-        rows.finish_row();
-    }
-    Ok(rows.finish(mesh))
-}
