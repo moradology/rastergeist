@@ -2255,7 +2255,7 @@ impl Engine {
                 reproj: None,
             } => rg_geo::validate_aligned_geo_grids(&self.sources, &q.inputs)
                 .and_then(|()| {
-                    Plan::build_with_format(
+                    Plan::build_pixel_aligned_with_format(
                         &self.sources,
                         &q.inputs,
                         *window,

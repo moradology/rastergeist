@@ -296,15 +296,19 @@ pub fn check_footprint(
 }
 
 impl Plan {
-    /// Build a static bipartite plan for aligned-grid inputs over `window`.
-    pub fn build(
+    /// Build a static bipartite plan for pixel-aligned inputs over `window`.
+    ///
+    /// **Precondition:** this neutral planner checks only pixel dimensions and tile shape,
+    /// not CRS or geotransform alignment. Geo callers must use `rg_geo::build_aligned`
+    /// or call `rg_geo::validate_aligned_geo_grids` first.
+    pub fn build_pixel_aligned(
         sources: &BTreeMap<SourceId, CogIndex>,
         inputs: &[InputBinding],
         window: Rect,
         streaming_band_rows: u32,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
-        Self::build_with_format(
+        Self::build_pixel_aligned_with_format(
             sources,
             inputs,
             window,
@@ -314,7 +318,7 @@ impl Plan {
         )
     }
 
-    pub fn build_with_format(
+    pub fn build_pixel_aligned_with_format(
         sources: &BTreeMap<SourceId, CogIndex>,
         inputs: &[InputBinding],
         window: Rect,
@@ -450,6 +454,7 @@ impl Plan {
     ) -> Result<(), PlanError> {
         let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
         let (tw, th) = (primary.tile_width, primary.tile_height);
+        let band_h = band_h.max(1);
         let mut y = vis.y0;
         while y < vis.y1 {
             let y_end = y.saturating_add(band_h).min(vis.y1);

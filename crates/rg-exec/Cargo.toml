@@ -5,19 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-default = ["geo"]
-geo = ["dep:rg-geo", "dep:cogzilla-proj"]
-
 [dependencies]
 rg-core.workspace = true
 rg-format.workspace = true
 rg-expr.workspace = true
 rg-kernel.workspace = true
 rg-plan.workspace = true
-rg-geo = { workspace = true, optional = true }
+rg-geo.workspace = true
 cogzilla-raster.workspace = true
-cogzilla-proj = { workspace = true, optional = true }
+cogzilla-proj.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
 thiserror.workspace = true

@@ -120,7 +120,7 @@ pub fn build_aligned(
     arena_budget: usize,
 ) -> Result<Plan, PlanError> {
     validate_aligned_geo_grids(sources, inputs)?;
-    Plan::build(sources, inputs, window, streaming_band_rows, arena_budget)
+    Plan::build_pixel_aligned(sources, inputs, window, streaming_band_rows, arena_budget)
 }
 
 /// Build one graph across all requested geo-registered native tiles and levels.

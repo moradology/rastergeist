@@ -1,7 +1,7 @@
 //! GeoTIFF / CRS projection, Web Mercator (`EPSG:3857`) adaptive warp-mesh planning,
 //! multi-COG spatial mosaic occlusion & overlap DAGs, and CRS-reprojected patch planning.
 //!
-//! This crate is the sole owner of `cogzilla-proj` in the core RasterGeist engine.
+//! This crate isolates all geo-planning logic and `cogzilla-proj` usage out of `rg-plan`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +19,7 @@ use rg_plan::{
 
 mod camera;
 pub use camera::{
-    CAP, Camera3857, ClipMask, ClipRows, clip_masks, plan_native_view,
+    CAP, Camera3857, ClipMask, ClipRows, clip_masks, clip_masks_range, plan_native_view,
     plan_native_view_with_budget, plan_native_view_with_residency,
 };
 

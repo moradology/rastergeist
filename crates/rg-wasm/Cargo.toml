@@ -8,17 +8,12 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-default = ["geo"]
-geo = ["rg-exec/geo", "dep:rg-geo", "dep:cogzilla-proj"]
-bio = []
-
 [dependencies]
 rg-core.workspace = true
 rg-expr.workspace = true
 rg-kernel.workspace = true
-rg-exec = { workspace = true, default-features = false }
+rg-exec.workspace = true
 rg-plan.workspace = true
-rg-geo = { workspace = true, optional = true }
+rg-geo.workspace = true
 cogzilla-raster.workspace = true
-cogzilla-proj = { workspace = true, optional = true }
+cogzilla-proj.workspace = true
