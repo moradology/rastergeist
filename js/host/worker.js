@@ -179,7 +179,9 @@ function sizeNative(maxDrawable = Infinity) {
   // Keep room for a tile working set. Apply the quality multiplier *after*
   // fitting the base size, so it still saves work on a budget-limited display.
   const base = fitScale(fullWidth, fullHeight, byteCap / 16);
-  const free = Math.min(maxDrawable, byteCap - (ledger.bytes - bufferBytes));
+  // The pan cache ring is optional and yields to the drawable and the tiles: leave it
+  // out of the free budget (the renderer re-fits or drops it at the new size).
+  const free = Math.min(maxDrawable, byteCap - (ledger.bytes - bufferBytes - (native?.panCacheBytes ?? 0)));
   const scale = Math.min(base * scales[level], fitScale(fullWidth, fullHeight, free / 8));
   const width = snap(Math.max(1, Math.floor(fullWidth * scale)), fullWidth);
   const height = snap(Math.max(1, Math.floor(fullHeight * scale)), fullHeight);
@@ -402,6 +404,8 @@ function liveCounters() {
     drawMs: previewMs,
     wasmCpuMs,
     sliceYields: slice.yields, maxTurnMs: slice.maxTurnMs, resizes,
+    // GPU pan cache: ring-shifted frames, full redraws, saved fragment area, ring bytes.
+    ...native?.panTelemetry(),
   };
 }
 
@@ -1176,6 +1180,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "mesh") {
     if (lastQuery) lastQuery.mesh = msg.enabled;
     meshOverlay = msg.enabled;
+    native?.invalidatePan("meshOverlay");
     requestDraw();
     return;
   }
@@ -1363,8 +1368,9 @@ function runQuery(msg) {
     if (byteCap < 1032) return fallback(msg, "GPU budget cannot fit the native LUT and tile");
     sizeNative();
     try {
+      // Relay hosts draw on their own context; only the standalone canvas caches pans.
       native ??= relay ? new RelayRenderer(gl, createTex, capabilities, ledger, relay)
-        : new NativeRenderer(gl, createTex, capabilities, ledger);
+        : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true });
     } catch (error) {
       capabilities.reason = error.message;
       return fallback(msg, error.message);

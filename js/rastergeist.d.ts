@@ -343,7 +343,27 @@ export interface ProofCounters {
   firstBytes: number;
   drawMs: number;
   rows: number;
-  [key: string]: number;
+  /** 1 when the standalone GPU pan cache is enabled (0 in relay mode or after a GL failure). */
+  panCache?: number;
+  /** Frames served by shifting the cached view and re-shading only the exposed edge strips. */
+  panBlits?: number;
+  /** Frames whose data pass re-shaded the whole view (cache misses, bypasses, cache disabled). */
+  fullDraws?: number;
+  /** Frames that bypassed the pan cache (strip flash animation, budget, context loss). */
+  panBypassed?: number;
+  /** View pixels re-shaded by pan-cache frames, and the view pixels those frames presented. */
+  panShadedPx?: number;
+  panPx?: number;
+  /** 1 - panShadedPx / panPx: fragment-shading area saved while panning resident imagery. */
+  panSavedRatio?: number;
+  /** Fragment-shading area saved over every frame. */
+  shadeSavedRatio?: number;
+  /** GPU bytes held by the pan-cache ring texture (width × height × 4, in `gpuBytes`). */
+  panCacheBytes?: number;
+  panInvalidations?: number;
+  /** Times the ring was released so resident tiles fit the GPU budget. */
+  panBudgetEvictions?: number;
+  [key: string]: number | undefined;
 }
 
 export interface GpuProfile {

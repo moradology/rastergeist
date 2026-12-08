@@ -241,6 +241,42 @@ void main() {
   if (color.a < .004) discard;
 }`;
 
+// GPU pan cache. The settled view lives in an RGBA8 ring texture the size of the
+// drawable: view pixel (i, j) is stored at texel ((ox + i) mod W, (oy + j) mod H).
+// A pure pan advances (ox, oy) by the integer pixel shift, re-shades only the newly
+// exposed edge strips at their wrapped texels, and presents with one full-screen
+// quad. texelFetch at integer coordinates copies exactly: no filtering, no blur.
+//
+// Shifts are integers on an f64 lattice anchored at the last full draw. Each frame
+// recomputes its shift from that anchor, so residuals never accumulate, and reuses
+// the cache only if the residual is at most PAN_EPS pixels. Any fractional pan
+// re-anchors with a full draw at the exact camera.
+const PAN_EPS = 2 ** -12;
+const PAN_COPY_VS = `#version 300 es
+void main() {
+  gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.);
+}`;
+const PAN_COPY_FS = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D u_ring;
+uniform ivec2 u_ring_origin, u_ring_size;
+out vec4 color;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy) + u_ring_origin;
+  p -= u_ring_size * ivec2(greaterThanEqual(p, u_ring_size));
+  color = texelFetch(u_ring, p, 0);
+}`;
+const mod = (a, n) => ((a % n) + n) % n;
+// Frames [x0, y0, x1, y1, width, height]: same drawable, same zoom, moved camera.
+function isPan(a, b) {
+  if (!a || a[4] !== b[4] || a[5] !== b[5]) return false;
+  const sx = a[2] - a[0], sy = a[3] - a[1];
+  return Math.abs(b[2] - b[0] - sx) * b[4] <= PAN_EPS * sx && Math.abs(b[3] - b[1] - sy) * b[5] <= PAN_EPS * sy &&
+    (a[0] !== b[0] || a[1] !== b[1]);
+}
+
 export function linkProgram(gl, vs, fs, feedback = false) {
   const p = gl.createProgram();
   if (!p) throw Error("Cannot allocate GL program");
@@ -550,6 +586,8 @@ export class NativeRenderer {
   // `options.programs === false` keeps only the tile cache (manifest, strips, LUT):
   // hosts that draw with their own programs (the MapLibre layer) or mirror the
   // cache without a GPU (the worker relay) skip compiling the standalone passes.
+  // `options.panCache` enables the GPU pan cache. It needs the standalone passes and
+  // costs width × height × 4 bytes of the GPU budget, allocated on the first pan.
   constructor(gl, createTexture, caps, ledger, options = {}) {
     this.ledger = ledger ?? new GpuLedger();
     this.ownsDrawable = !ledger;
@@ -577,7 +615,25 @@ export class NativeRenderer {
     this.labelPool = [];
     this.labels = [];
     const renderer = this;
-    this.frame = { get labels() { return renderer.frameLabels(); }, flashing: false };
+    // `kind`: "pan" (ring shift + edge strips), "full" (whole view into the ring) or
+    // "direct" (legacy draw into the bound framebuffer). `shadedPx` counts the view
+    // pixels the data pass re-shaded; `bounds` is the camera the pixels show.
+    this.frame = { get labels() { return renderer.frameLabels(); }, flashing: false,
+      kind: "direct", shadedPx: 0, miss: null, bounds: null };
+    this.pan = {
+      enabled: Boolean(options.panCache) && options.programs !== false,
+      fbo: null, tex: null, copy: null, bytes: 0, w: 0, h: 0,
+      valid: false, reason: "cold", failed: null, last: "full",
+      // Lattice: the anchor camera of the last full draw, the view's integer pixel
+      // offset from it (and the next frame's, nkx/nky), and the display cap's rows.
+      ax0: 0, ay0: 0, ax1: 0, ay1: 0, spanX: 0, spanY: 0, kx: 0, ky: 0, nkx: 0, nky: 0, capLo: 0, capHi: 0,
+      // What the ring was shaded with, its world bounds, and the previous frame's camera.
+      mesh: false, maxTaps: 0, world: [0, 0, 0, 0], previous: null,
+    };
+    this.panStats = { frames: 0, fullDraws: 0, panBlits: 0, bypassed: 0, shadedPx: 0, viewPx: 0,
+      panPx: 0, panShadedPx: 0, invalidations: 0, budgetEvictions: 0, misses: {} };
+    this.stripsSinceCommit = 0;
+    this.lutCopy = null;
     this.tiles = new Map();
     this.shared = new Map();
     this.visible = [];
@@ -600,7 +656,9 @@ export class NativeRenderer {
   setScenes(keys) {
     const mosaic = Array.isArray(keys);
     if (mosaic !== Boolean(this.sceneKeys)) this.clear();
-    this.sceneKeys = mosaic ? keys.map(String) : null;
+    const next = mosaic ? keys.map(String) : null;
+    if (String(next) !== String(this.sceneKeys) || !next !== !this.sceneKeys) this.invalidatePan("scenes");
+    this.sceneKeys = next;
     this.sceneOrder = new Map();
     this.sceneKeys?.forEach((key, i) => { if (!this.sceneOrder.has(key)) this.sceneOrder.set(key, i); });
     this.rebuildDrawTiles();
@@ -625,6 +683,7 @@ export class NativeRenderer {
   layer(sources, expr, isRgba = false) {
     const rgba = Boolean(isRgba);
     if (expr !== this.expr || sources !== this.sources || rgba !== this.isRgba) {
+      this.invalidatePan("layer");
       this.visible = [];
       for (const [key, t] of this.tiles) {
         if (sources !== this.sources) this.evict(key, t);
@@ -639,11 +698,19 @@ export class NativeRenderer {
 
   style(min, max, bilinear, lut, discrete = false) {
     const gl = this.gl;
+    const before = [this.discrete, this.bilinear, ...(this.ramp ?? [])];
     this.discrete = Boolean(discrete);
     this.bilinear = Boolean(bilinear) && !this.discrete;
     const lo = Math.fround(min), hi = Math.fround(max);
     this.ramp = [lo, hi > lo ? Math.fround(255 / Math.fround(hi - lo)) : 0];
+    const after = [this.discrete, this.bilinear, ...this.ramp];
+    if (after.some((v, i) => !Object.is(v, before[i]))) this.invalidatePan("style");
     if (!lut) return;
+    // Hosts resend unchanged custom palettes with every query; only new colours invalidate.
+    if (!this.lutCopy || lut.length !== this.lutCopy.length || lut.some((v, i) => v !== this.lutCopy[i])) {
+      this.invalidatePan("style");
+      this.lutCopy = Uint8Array.from(lut);
+    }
     gl.bindTexture(gl.TEXTURE_2D, this.lut);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, lut);
   }
@@ -661,6 +728,7 @@ export class NativeRenderer {
   dropTexture(t) {
     this.dropValues(t);
     if (!t.tex) return;
+    if (this.panShows(t)) this.invalidatePan("evict");
     this.gl.deleteTexture(t.tex);
     this.bytes -= t.textureBytes;
     this.account(-t.textureBytes);
@@ -674,6 +742,8 @@ export class NativeRenderer {
   // ranges finish successfully (edge-tile padding can still fail to decode).
   commit() {
     this.streaming = false;
+    if (this.stripsSinceCommit) this.invalidatePan("commit");
+    this.stripsSinceCommit = 0;
     for (const t of this.visible) {
       if (t && t.genRows === t.h) t.complete = true;
     }
@@ -699,6 +769,7 @@ export class NativeRenderer {
 
   clear() {
     this.streaming = false;
+    this.invalidatePan("clear");
     for (const [key, t] of this.tiles) this.evict(key, t);
     this.visible = [];
     this.rebuildDrawTiles();
@@ -707,6 +778,10 @@ export class NativeRenderer {
 
   dispose() {
     this.clear();
+    this.releasePan("dispose");
+    if (this.pan.copy) this.gl.deleteProgram(this.pan.copy.p);
+    this.pan.copy = null;
+    this.pan.enabled = false;
     this.gl.deleteTexture(this.lut);
     this.account(-LUT_BYTES);
     this.lut = null;
@@ -721,6 +796,7 @@ export class NativeRenderer {
   }
 
   dropGeometry(t) {
+    if (this.panShows(t)) this.invalidatePan("geometry");
     this.dropMesh(t);
     const gl = this.gl;
     gl.deleteVertexArray(t.vao ?? null);
@@ -745,7 +821,9 @@ export class NativeRenderer {
     t.cells = undefined;
   }
 
+  // Background trim. Tiles win over the pan cache, so its ring is released first.
   trim(bounds) {
+    this.releasePan("trim");
     for (const [key, t] of this.tiles) {
       const level = this.sceneKeys ? !this.drawable(t) || t.level !== 0 : t.ifd !== this.ifd;
       if (level || !(bounds ? intersects(t, bounds) : this.visible.includes(t))) {
@@ -766,18 +844,48 @@ export class NativeRenderer {
 
   rebuildDrawTiles() {
     const out = this.drawTiles ??= [];
+    const before = this.pan?.valid ? this.panSignature(out) : null;
     out.length = 0;
     if (this.sceneKeys) {
       // Painter order: scenes bottom to top, each scene's coarse underlay before its fine level.
       for (const t of this.tiles.values()) if (this.drawable(t)) out.push(t);
       const order = this.sceneOrder;
       out.sort((a, b) => order.get(a.prefix) - order.get(b.prefix) || b.level - a.level);
-      return;
+    } else {
+      if (this.underlayIfd != null) {
+        for (const t of this.tiles.values()) if (t.tex && t.ifd === this.underlayIfd) out.push(t);
+      }
+      for (const t of this.tiles.values()) if (t.tex && t.ifd === this.ifd) out.push(t);
     }
-    if (this.underlayIfd != null) {
-      for (const t of this.tiles.values()) if (t.tex && t.ifd === this.underlayIfd) out.push(t);
+    if (before !== null && this.panSignature(out) !== before) this.invalidatePan("drawList");
+  }
+
+  // True when tile `t` paints pixels inside the cached view.
+  panShows(t) {
+    const pan = this.pan;
+    return Boolean(pan?.valid && t.tex && t.readyRows > 0 && t.origin && intersects(t, pan.world));
+  }
+
+  // The cached pixels depend on the painter groups (scene and level, in draw order)
+  // of the tiles they show, not on the order inside a group: the planner's meshes
+  // pair shared edges, so same-level tiles never overlap. A resident pan re-inserts
+  // its tiles in manifest order without changing the signature. Tiles with no
+  // ready rows discard every fragment and are left out.
+  panSignature(list) {
+    let signature = "", group = null, keys = [];
+    const flush = () => { if (group !== null) signature += group + ":" + keys.sort().join(",") + ";"; };
+    for (const t of list) {
+      if (!this.panShows(t)) continue;
+      const g = (t.prefix ?? "") + "/" + t.ifd;
+      if (g !== group) {
+        flush();
+        group = g;
+        keys = [];
+      }
+      keys.push(t.key);
     }
-    for (const t of this.tiles.values()) if (t.tex && t.ifd === this.ifd) out.push(t);
+    flush();
+    return signature;
   }
 
   grid(n) {
@@ -843,7 +951,9 @@ export class NativeRenderer {
     // Map order so a pan never needs both full working sets at once.
     const entries = [], wanted = new Set(), grids = new Map();
     // Start with the final allocation for each requested tile, plus retained neighbours.
-    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0);
+    // Tile residency always wins over the pan cache: budget the tiles as if its ring
+    // were already released, then keep the ring only if everything still fits.
+    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0) - (this.pan?.bytes ?? 0);
     const charge = (bytes, cells, sign) => {
       total += sign * bytes;
       if (!(cells & 0x80000000)) {
@@ -889,6 +999,11 @@ export class NativeRenderer {
     }
     if (!fits() && fitFramebuffer && total > this.byteCap) {
       total -= fitFramebuffer(total - this.byteCap);
+    }
+    // Free the ring before the first tile allocation, so the peak never counts both.
+    if (this.pan?.bytes && total + this.pan.bytes > this.byteCap) {
+      this.panStats.budgetEvictions++;
+      this.releasePan("budget");
     }
     if (!fits()) throw new NativeBudgetError("Visible native tiles exceed the GPU cache budget");
     for (const key of evictions) this.evict(key, this.tiles.get(key));
@@ -1050,6 +1165,10 @@ export class NativeRenderer {
       throw Error("Native strip differs from manifest or row sequence");
     }
     const gl = this.gl;
+    // New texels (and the gutters copied into neighbours below) are not baked into
+    // the ring yet: the next frame is a full draw.
+    this.invalidatePan("upload");
+    this.stripsSinceCommit++;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, t.tex);
     gl.texSubImage2D(
@@ -1165,9 +1284,54 @@ export class NativeRenderer {
     return hit;
   }
 
+  // Draw the view `bounds` (EPSG:3857) into a width × height framebuffer.
   draw(bounds, width, height, showMesh) {
     this.syncDrawable();
-    const gl = this.gl, now = performance.now();
+    const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
+    stats.frames++;
+    stats.viewPx += width * height;
+    let bypass = !pan.enabled ? "disabled" : pan.failed ? "failed" : null;
+    if (!bypass && gl.isContextLost?.()) {
+      this.releasePan("contextLost");
+      bypass = "contextLost";
+    }
+    // The amber strip flash animates the overlay every frame: draw it the legacy way.
+    if (!bypass && showMesh && this.drawTiles.some((t) => now - t.flash < 300)) {
+      this.invalidatePan("flashing");
+      bypass = "flashing";
+    }
+    // The ring costs VRAM only once the camera actually pans: static views, zooms,
+    // rotations and streaming never allocate it. After a release (budget, trim,
+    // resize) it waits for the next pan.
+    const previous = pan.previous;
+    pan.previous = [bounds[0], bounds[1], bounds[2], bounds[3], width, height];
+    if (pan.tex && (pan.w !== width || pan.h !== height)) this.releasePan("resize");
+    if (!bypass && !pan.tex && !isPan(previous, pan.previous)) bypass = "idle";
+    let target = null;
+    if (!bypass) {
+      target = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) ?? null;
+      if (target === pan.fbo) target = null;
+      bypass = this.ensurePan(width, height, target);
+    }
+    if (bypass) {
+      if (pan.enabled) {
+        if (bypass !== "idle") stats.bypassed++;
+        stats.misses[bypass] = (stats.misses[bypass] ?? 0) + 1;
+      }
+      pan.last = "direct";
+      this.frame.miss = bypass;
+      return this.drawDirect(bounds, width, height, showMesh, now);
+    }
+    try {
+      return this.drawCached(bounds, width, height, showMesh, now, target);
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    }
+  }
+
+  // Legacy path: shade every view pixel straight into the bound framebuffer.
+  drawDirect(bounds, width, height, showMesh, now) {
+    const gl = this.gl;
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
     gl.disable(gl.SCISSOR_TEST);
@@ -1183,60 +1347,310 @@ export class NativeRenderer {
     gl.enable(gl.SCISSOR_TEST);
     let flashing = false;
     const dataPass = this.isRgba ? this.rgbaData : this.data;
+    const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
     this.drawBounds = bounds;
     for (let i = 0; i < (showMesh ? 2 : 1); i++) {
       const pass = i === 0 ? dataPass : this.overlay;
-      gl.useProgram(pass.p);
-      gl.uniform2f(pass.u_scale, 2 / (x1 - x0), 2 / (y1 - y0));
-      if (pass === dataPass) {
-        gl.uniform3fv(pass.u_bg, BG);
-        gl.uniform1i(pass.u_bilinear, +this.bilinear);
-        gl.uniform1i(pass.u_max_taps, this.maxTaps);
-        gl.uniform1i(pass.u_tile, 0);
-        if (!this.isRgba) {
-          gl.uniform1i(pass.u_reveal, +Boolean(this.sceneKeys));
-          gl.uniform2fv(pass.u_ramp, this.ramp);
-          gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
-          gl.uniform1i(pass.u_lut, 1);
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, this.lut);
-        }
-      } else {
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      }
-      for (let j = 0; j < this.drawTiles.length; j++) {
-        const t = this.drawTiles[j];
-        const ox = t.origin[0], oy = t.origin[1];
-        const left = t.bbox[0], bottom = t.bbox[1], right = t.bbox[2], top = t.bbox[3];
-        if (oy + top < y0 || oy + bottom > y1) continue;
-        gl.bindVertexArray(t.vao);
-        gl.uniform2f(pass.u_size, t.w, t.h);
-        gl.uniform1f(pass.u_ready, t.readyRows);
-        if (pass === dataPass) {
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, t.tex);
-        } else {
-          const glow = Math.max(0, 1 - (now - t.flash) / 300);
-          flashing ||= glow > 0;
-          gl.uniform1f(pass.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
-          gl.uniform3f(pass.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
-        }
-        const last = Math.floor((x1 - ox - left) / WORLD);
-        for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= last; k++) {
-          const x = ox + k * WORLD;
-          const dx = x - (x0 + x1) / 2, dy = oy - (y0 + y1) / 2;
-          const hx = Math.fround(dx), hy = Math.fround(dy);
-          gl.uniform2f(pass.u_origin_hi, hx, hy);
-          gl.uniform2f(pass.u_origin_lo, Math.fround(dx - hx), Math.fround(dy - hy));
-          gl.drawElements(gl.TRIANGLES, t.ni, t.indexType, 0);
-        }
-      }
+      this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
+      flashing = this.drawPassTiles(pass, dataPass, mx, my, bounds, now) || flashing;
     }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
-    this.frame.flashing = flashing;
-    return this.frame;
+    this.panStats.fullDraws++;
+    this.panStats.shadedPx += width * height;
+    return this.finishFrame("direct", width * height, bounds, flashing);
+  }
+
+  // Ring path: re-shade only what the ring lacks, then present it with one quad.
+  drawCached(bounds, width, height, showMesh, now, target) {
+    const gl = this.gl, pan = this.pan, stats = this.panStats;
+    const miss = this.panMiss(bounds, width, height, showMesh);
+    const rects = [];
+    if (miss) {
+      // Re-anchor the lattice at the exact camera and shade the whole view.
+      const [x0, y0, x1, y1] = bounds;
+      Object.assign(pan, { ax0: x0, ay0: y0, ax1: x1, ay1: y1, spanX: x1 - x0, spanY: y1 - y0,
+        kx: 0, ky: 0, mesh: showMesh, maxTaps: this.maxTaps });
+      const scale = height / (y1 - y0);
+      pan.capLo = Math.ceil((-CAP - y0) * scale - 0.5);
+      pan.capHi = Math.ceil((CAP - y0) * scale - 0.5);
+      rects.push([0, 0, width, height]);
+    } else {
+      // Columns scrolled in on one side, then rows scrolled in above or below them.
+      const dx = pan.nkx - pan.kx, dy = pan.nky - pan.ky;
+      const cx0 = dx < 0 ? -dx : 0, cx1 = dx > 0 ? width - dx : width;
+      if (dx > 0) rects.push([width - dx, 0, width, height]);
+      if (dx < 0) rects.push([0, 0, -dx, height]);
+      if (dy > 0) rects.push([cx0, height - dy, cx1, height]);
+      if (dy < 0) rects.push([cx0, 0, cx1, -dy]);
+      pan.kx = pan.nkx;
+      pan.ky = pan.nky;
+    }
+    // The camera these pixels show: the anchor shifted by whole pixels. At the anchor
+    // it is `bounds` itself, bit for bit.
+    const pw = pan.spanX / width, ph = pan.spanY / height;
+    const shiftX = pan.kx ? pan.kx * pw : 0, shiftY = pan.ky ? pan.ky * ph : 0;
+    const view = [pan.ax0 + shiftX, pan.ay0 + shiftY, pan.ax1 + shiftX, pan.ay1 + shiftY];
+    const mx = (view[0] + view[2]) / 2, my = (view[1] + view[3]) / 2;
+    const ox = mod(pan.kx, width), oy = mod(pan.ky, height);
+    const capLo = Math.max(0, Math.min(height, pan.capLo - pan.ky));
+    const capHi = Math.max(0, Math.min(height, pan.capHi - pan.ky));
+    pan.world = view;
+    this.drawBounds = view;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pan.fbo);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.clearColor(BG[0], BG[1], BG[2], 1);
+    const dataPass = this.isRgba ? this.rgbaData : this.data;
+    if (rects.length) this.beginPass(dataPass, dataPass, pan.spanX, pan.spanY);
+    let shaded = 0;
+    for (const [rx0, ry0, rx1, ry1] of rects) {
+      shaded += (rx1 - rx0) * (ry1 - ry0);
+      // View pixel (i, j) lives at ring texel (ox + i, oy + j) mod size, so a view
+      // rectangle covers at most four ring pieces. Each piece draws the view with a
+      // viewport offset by whole ring sizes.
+      for (const py of [oy, oy - height]) {
+        for (const px of [ox, ox - width]) {
+          const sx0 = Math.max(rx0 + px, 0), sx1 = Math.min(rx1 + px, width);
+          const sy0 = Math.max(ry0 + py, 0), sy1 = Math.min(ry1 + py, height);
+          if (sx0 >= sx1 || sy0 >= sy1) continue;
+          gl.viewport(px, py, width, height);
+          gl.scissor(sx0, sy0, sx1 - sx0, sy1 - sy0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          // Shade only the pixel centers inside the display cap.
+          const vy0 = Math.max(sy0 - py, capLo), vy1 = Math.min(sy1 - py, capHi);
+          if (vy0 >= vy1) continue;
+          gl.scissor(sx0, vy0 + py, sx1 - sx0, vy1 - vy0);
+          // Cull tiles to this piece (one pixel of slack for float32 bounding boxes).
+          const cull = [view[0] + (sx0 - px - 1) * pw, view[1] + (vy0 - 1) * ph,
+            view[0] + (sx1 - px + 1) * pw, view[1] + (vy1 + 1) * ph];
+          this.drawPassTiles(dataPass, dataPass, mx, my, cull, now);
+        }
+      }
+    }
+
+    // Present: one full-screen quad, integer texel fetches with wrap-around.
+    const copy = pan.copy;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindVertexArray(null);
+    gl.useProgram(copy.p);
+    gl.uniform1i(copy.u_ring, 0);
+    gl.uniform2i(copy.u_ring_origin, ox, oy);
+    gl.uniform2i(copy.u_ring_size, width, height);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, pan.tex);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // Never leave the ring bound to a sampler while it is a render target.
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    let flashing = false;
+    if (showMesh) {
+      gl.scissor(0, capLo, width, capHi - capLo);
+      gl.enable(gl.SCISSOR_TEST);
+      this.beginPass(this.overlay, dataPass, pan.spanX, pan.spanY);
+      flashing = this.drawPassTiles(this.overlay, dataPass, mx, my, view, now);
+    }
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+
+    pan.valid = true;
+    pan.reason = null;
+    pan.last = miss ? "full" : "pan";
+    stats.shadedPx += shaded;
+    if (miss) {
+      stats.fullDraws++;
+      stats.misses[miss] = (stats.misses[miss] ?? 0) + 1;
+    } else {
+      stats.panBlits++;
+      stats.panPx += width * height;
+      stats.panShadedPx += shaded;
+    }
+    this.frame.miss = miss;
+    return this.finishFrame(miss ? "full" : "pan", shaded, view, flashing);
+  }
+
+  finishFrame(kind, shadedPx, bounds, flashing) {
+    const frame = this.frame;
+    frame.kind = kind;
+    frame.shadedPx = shadedPx;
+    frame.bounds = bounds;
+    frame.flashing = flashing;
+    return frame;
+  }
+
+  // Null when the ring can be shifted to `bounds`, else why the frame re-shades the
+  // whole view. On success `pan.nkx/nky` hold the view's new lattice offset.
+  panMiss(bounds, width, height, showMesh) {
+    const pan = this.pan;
+    if (!pan.valid) return pan.reason ?? "invalid";
+    if (showMesh !== pan.mesh) return "meshOverlay";
+    if (this.maxTaps !== pan.maxTaps) return "quality";
+    const [x0, y0, x1, y1] = bounds;
+    // Same zoom: the spans may differ by at most PAN_EPS pixels across the view.
+    if (!(Math.abs(x1 - x0 - pan.spanX) * width <= PAN_EPS * pan.spanX &&
+          Math.abs(y1 - y0 - pan.spanY) * height <= PAN_EPS * pan.spanY)) return "zoom";
+    // Whole-pixel shift from the anchor, recomputed every frame (never accumulated).
+    const fx = (x0 - pan.ax0) * width / pan.spanX, fy = (y0 - pan.ay0) * height / pan.spanY;
+    const kx = Math.round(fx), ky = Math.round(fy);
+    if (!(Math.abs(fx - kx) <= PAN_EPS && Math.abs(fy - ky) <= PAN_EPS)) return "subpixel";
+    const dx = kx - pan.kx, dy = ky - pan.ky;
+    if (Math.abs(dx) >= width || Math.abs(dy) >= height) return "jump";
+    // A stationary frame outside a pan is an explicit repaint (quality change,
+    // readback, idle): shade it in full so the frame-time governor measures real
+    // work. A stationary frame within a pan reuses the ring.
+    if (!dx && !dy && pan.last !== "pan") return "repaint";
+    pan.nkx = kx;
+    pan.nky = ky;
+    return null;
+  }
+
+  // Uniforms shared by every tile of one pass, for a camera span of spanX × spanY.
+  beginPass(pass, dataPass, spanX, spanY) {
+    const gl = this.gl;
+    gl.useProgram(pass.p);
+    gl.uniform2f(pass.u_scale, 2 / spanX, 2 / spanY);
+    if (pass === dataPass) {
+      gl.uniform3fv(pass.u_bg, BG);
+      gl.uniform1i(pass.u_bilinear, +this.bilinear);
+      gl.uniform1i(pass.u_max_taps, this.maxTaps);
+      gl.uniform1i(pass.u_tile, 0);
+      if (!this.isRgba) {
+        gl.uniform1i(pass.u_reveal, +Boolean(this.sceneKeys));
+        gl.uniform2fv(pass.u_ramp, this.ramp);
+        gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
+        gl.uniform1i(pass.u_lut, 1);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.lut);
+      }
+    } else {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+  }
+
+  // Draw every world copy of every tile that meets `cull` = [x0, y0, x1, y1], relative
+  // to the camera center (mx, my). Returns whether an overlay strip is still flashing.
+  drawPassTiles(pass, dataPass, mx, my, cull, now) {
+    const gl = this.gl;
+    const x0 = cull[0], y0 = cull[1], x1 = cull[2], y1 = cull[3];
+    let flashing = false;
+    for (let j = 0; j < this.drawTiles.length; j++) {
+      const t = this.drawTiles[j];
+      const ox = t.origin[0], oy = t.origin[1];
+      const left = t.bbox[0], bottom = t.bbox[1], right = t.bbox[2], top = t.bbox[3];
+      if (oy + top < y0 || oy + bottom > y1) continue;
+      gl.bindVertexArray(t.vao);
+      gl.uniform2f(pass.u_size, t.w, t.h);
+      gl.uniform1f(pass.u_ready, t.readyRows);
+      if (pass === dataPass) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, t.tex);
+      } else {
+        const glow = Math.max(0, 1 - (now - t.flash) / 300);
+        flashing ||= glow > 0;
+        gl.uniform1f(pass.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
+        gl.uniform3f(pass.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
+      }
+      const last = Math.floor((x1 - ox - left) / WORLD);
+      for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= last; k++) {
+        const x = ox + k * WORLD;
+        const dx = x - mx, dy = oy - my;
+        const hx = Math.fround(dx), hy = Math.fround(dy);
+        gl.uniform2f(pass.u_origin_hi, hx, hy);
+        gl.uniform2f(pass.u_origin_lo, Math.fround(dx - hx), Math.fround(dy - hy));
+        gl.drawElements(gl.TRIANGLES, t.ni, t.indexType, 0);
+      }
+    }
+    return flashing;
+  }
+
+  // Mark the ring stale: the next frame re-shades the whole view.
+  invalidatePan(reason) {
+    const pan = this.pan;
+    if (!pan?.valid) return;
+    pan.valid = false;
+    pan.reason = reason;
+    this.panStats.invalidations++;
+  }
+
+  // Free the ring: budget pressure, background trim, resize, context loss or dispose.
+  releasePan(reason) {
+    const pan = this.pan, gl = this.gl;
+    if (!pan) return;
+    this.invalidatePan(reason);
+    if (!pan.tex && !pan.fbo) return;
+    pan.reason = reason;
+    if (pan.fbo) gl.deleteFramebuffer(pan.fbo);
+    if (pan.tex) {
+      gl.deleteTexture(pan.tex);
+      this.account(-pan.bytes);
+    }
+    pan.fbo = pan.tex = null;
+    pan.bytes = pan.w = pan.h = 0;
+  }
+
+  get panCacheBytes() { return this.pan.bytes; }
+
+  // Allocate the ring at the drawable size. Returns null when it is ready, else the
+  // reason this frame bypasses it. The ring never displaces tiles: it is allocated
+  // only into budget the resident tiles leave free.
+  ensurePan(width, height, target) {
+    const pan = this.pan, gl = this.gl;
+    if (pan.tex && pan.w === width && pan.h === height) return null;
+    this.releasePan("resize");
+    const bytes = width * height * 4;
+    if (!(width > 0 && height > 0) || Math.max(width, height) > (this.capabilities?.maxTextureSize ?? Infinity)) {
+      return "size";
+    }
+    if (this.gpuBytes + bytes > this.byteCap) return "budget";
+    try {
+      pan.copy ??= program(gl, PAN_COPY_FS, PAN_COPY_VS);
+      gl.activeTexture(gl.TEXTURE0);
+      pan.tex = this.texture(gl.RGBA8, width, height);
+      pan.bytes = bytes;
+      pan.w = width;
+      pan.h = height;
+      this.account(bytes);
+      pan.fbo = gl.createFramebuffer();
+      if (!pan.fbo) throw Error("Cannot allocate pan cache framebuffer");
+      gl.bindFramebuffer(gl.FRAMEBUFFER, pan.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pan.tex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        throw Error("Incomplete pan cache framebuffer");
+      }
+      return null;
+    } catch (error) {
+      // Permanent for this renderer: frames keep drawing the legacy way.
+      this.releasePan("failed");
+      pan.failed = error.message;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      return "failed";
+    }
+  }
+
+  // Numeric `proof` counters. panSavedRatio is the fraction of view pixels the data
+  // pass did not re-shade over ring-shifted frames; shadeSavedRatio is the same over
+  // all frames. Per-reason full-draw counts stay in `panStats.misses`.
+  panTelemetry() {
+    const s = this.panStats, pan = this.pan;
+    return {
+      panCache: +(pan.enabled && !pan.failed),
+      panBlits: s.panBlits,
+      fullDraws: s.fullDraws,
+      panBypassed: s.bypassed,
+      panShadedPx: s.panShadedPx,
+      panPx: s.panPx,
+      panSavedRatio: s.panPx ? 1 - s.panShadedPx / s.panPx : 0,
+      shadeSavedRatio: s.viewPx ? 1 - s.shadedPx / s.viewPx : 0,
+      panCacheBytes: pan.bytes,
+      panInvalidations: s.invalidations,
+      panBudgetEvictions: s.budgetEvictions,
+    };
   }
 }
