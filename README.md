@@ -181,7 +181,8 @@ below, and 24 pass/fail gates.
 - **Data.** Synthetic Sentinel-2-like uint16 reflectance, written by cogzilla-tiff with
   DEFLATE and Predictor 2 (2.12:1).
 - **warm.** Every byte is local and fed in 64 KiB slabs. Times are engine CPU, shown as
-  median ±half-IQR of 61 interleaved runs on an Apple M5. They vary by machine and load.
+  median ±half-IQR of 61 interleaved runs (21 for polar) on an Apple M5. They vary by
+  machine and load.
 - **HTTP/1.1.** 60 ms to first byte, 40 Mbit/s shared, 6 connections, 16 KiB reads. Times
   are network-only and deterministic, so they reproduce to the digit; engine CPU is listed
   separately.
@@ -195,25 +196,25 @@ below, and 24 pass/fail gates.
 
 | Link | Decoder | First strip | Complete | Engine CPU | Rows inflated | Wire |
 |---|---|--:|--:|--:|--:|--:|
-| warm | early stop | 0.42 ±0.02 ms | **0.43 ±0.02 ms** | **0.43 ms** | **64** | local |
-| warm | full-tile streaming | 0.40 ±0.01 ms | 6.21 ±0.22 ms | 6.21 ms | 1024 | local |
-| warm | whole-tile decoder | 4.00 ±0.09 ms | 4.00 ±0.09 ms | 4.00 ms | 1024 | local |
-| HTTP/1.1 | early stop | 66.6 ms | **73.1 ms** | 0.47 ms | **64** | **64.0 KiB** |
-| HTTP/1.1 | full-tile streaming | 66.6 ms | 258.1 ms | 6.49 ms | 1024 | 967.4 KiB |
-| HTTP/1.1 | whole-tile decoder | 258.1 ms + inflate | 258.1 ms + inflate | 4.00 ms | 1024 | 967.4 KiB |
+| warm | early stop | 0.35 ±0.02 ms | **0.35 ±0.02 ms** | **0.35 ms** | **64** | local |
+| warm | full-tile streaming | 0.34 ±0.00 ms | 5.17 ±0.08 ms | 5.17 ms | 1024 | local |
+| warm | whole-tile decoder | 3.37 ±0.04 ms | 3.37 ±0.04 ms | 3.37 ms | 1024 | local |
+| HTTP/1.1 | early stop | 66.6 ms | **73.1 ms** | 0.39 ms | **64** | **64.0 KiB** |
+| HTTP/1.1 | full-tile streaming | 66.6 ms | 258.1 ms | 5.56 ms | 1024 | 967.4 KiB |
+| HTTP/1.1 | whole-tile decoder | 258.1 ms + inflate | 258.1 ms + inflate | 3.37 ms | 1024 | 967.4 KiB |
 
 - **From streaming (either mode):** the first strip arrives 3.9× sooner than the whole-tile
-  decoder over HTTP/1.1 and about 10× sooner warm.
-- **From early stop:** completion is 3.5× sooner over HTTP/1.1 and 14.6× sooner warm, with
+  decoder over HTTP/1.1 and about 9.6× sooner warm.
+- **From early stop:** completion is 3.5× sooner over HTTP/1.1 and 14.8× sooner warm, with
   16× fewer rows inflated and 93.4% fewer bytes on the wire.
 
 **Same tile, 64×64 windows at different depths (early stop / full-tile)**
 
-| Rows | Rows inflated | Saved | Warm complete (ms) | HTTP complete (ms) | Wire (KiB) |
-|---|--:|--:|--:|--:|--:|
-| 0–64 | 64 / 1024 | 93.8% | 0.29 / 4.58 | 73.1 / 258.1 | 64.0 / 967.4 |
-| 512–576 | 576 / 1024 | 43.8% | 2.57 / 4.60 | 174.7 / 258.1 | 560.0 / 967.4 |
-| 960–1024 | 1024 / 1024 | 0% | 4.59 / 4.58 | 258.1 / 258.1 | 967.4 / 967.4 |
+| Rows | Rows inflated | Saved | Warm complete (ms) | HTTP complete (ms) | Wire (KiB) | Exact |
+|---|--:|--:|--:|--:|--:|:-:|
+| 0–64 | 64 / 1024 | 93.8% | 0.35 ±0.02 / 5.24 ±0.10 | 73.1 / 258.1 | 64.0 / 967.4 | yes |
+| 512–576 | 576 / 1024 | 43.8% | 2.93 ±0.05 / 5.22 ±0.09 | 174.7 / 258.1 | 560.0 / 967.4 | yes |
+| 960–1024 | 1024 / 1024 | 0% | 5.19 ±0.09 / 5.20 ±0.07 | 258.1 / 258.1 | 967.4 / 967.4 | yes |
 
 At the bottom of the tile nothing is saved. The bytes and HTTP time are identical to the
 full decode, and the warm times are equal within noise. Every output pixel matches the
@@ -226,8 +227,8 @@ pass centred where four tiles meet near 79°N.
 
 | Link | Path / decoder | First strip | TTFC (coarse) | Fine complete | Rows | Wire |
 |---|---|--:|--:|--:|--:|--:|
-| warm | patches, early stop | 5.72 ±0.15 ms | **6.88 ±0.20 ms** | **47.9 ±1.7 ms** | **3315** | local |
-| warm | patches, full-tile | 5.65 ±0.15 ms | 10.5 ±0.2 ms | 60.8 ±1.6 ms | 5120 | local |
+| warm | patches, early stop | 4.83 ±0.10 ms | **5.87 ±0.13 ms** | **40.6 ±0.32 ms** | **3315** | local |
+| warm | patches, full-tile | 4.82 ±0.05 ms | 8.96 ±0.08 ms | 51.1 ±0.37 ms | 5120 | local |
 | HTTP/1.1 | patches, early stop | 194.3 ms | **220.6 ms** | **932.4 ms** | **3315** | **3967 KiB** |
 | HTTP/1.1 | patches, full-tile | 194.3 ms | 328.5 ms | 1180.8 ms | 5120 | 5180 KiB |
 | HTTP/1.1 | native tiles, early stop on or off † | 86.2 ms | 975.7 ms | 1828.0 ms | 8192 | 8340 KiB |
