@@ -84,14 +84,19 @@ impl SimNet {
         let out_h = win.height() as usize;
         let mut canvas = vec![0u8; out_w * out_h * bpp];
 
-        engine.submit(query);
+        let qid = engine.submit(query);
         let stats = self.drive(engine, |engine, action| {
             let Action::Emit {
-                rect, data, token, ..
+                query,
+                rect,
+                data,
+                token,
+                ..
             } = action
             else {
                 return Err("window query emitted a native strip".into());
             };
+            assert_eq!(query, qid);
             // Blit emitted fragment into the output canvas.
             let fw = rect.width() as usize;
             let fh = rect.height() as usize;

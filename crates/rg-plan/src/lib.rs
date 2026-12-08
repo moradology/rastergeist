@@ -15,7 +15,7 @@ use thiserror::Error;
 mod camera;
 pub use camera::{
     Camera3857, DEFAULT_GPU_BYTES, MeshLevel, NativeView, TileMesh, plan_native_view,
-    plan_native_view_with_budget,
+    plan_native_view_with_budget, plan_native_view_with_residency,
 };
 mod native;
 pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
