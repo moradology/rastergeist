@@ -893,7 +893,8 @@ fn superseded_ranges_feed_only_the_new_strip_and_fragment_programs() {
         panic!("the new program must run immediately on the old watermark")
     };
     assert_eq!((query, row_start), (second, 0));
-    assert_eq!(f32::from_le_bytes(data[..4].try_into().unwrap()), 156.0);
+    let word = u32::from_le_bytes(data[..4].try_into().unwrap());
+    assert_eq!(r32ui::decode(word), Some(156.0));
     engine.release(token);
 
     // Switch output port while another native strip is ready. Only the as-yet

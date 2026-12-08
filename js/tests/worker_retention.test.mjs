@@ -59,6 +59,9 @@ function mockGl() {
   return new Proxy({
     getShaderParameter: () => true,
     getProgramParameter: (_, param) => param === "LINK_STATUS",
+    // The worker's test hooks check getError after each R32UI strip upload.
+    NO_ERROR: 0,
+    getError: () => 0,
   }, {
     get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})),
   });
