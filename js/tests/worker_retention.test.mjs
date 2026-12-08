@@ -90,19 +90,22 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
   globalThis.self = scope;
   const frames = [];
   globalThis.requestAnimationFrame = fn => frames.push(fn);
-  t.after(() => {
+  await import(`${workerUrl}?test=${encodeURIComponent(t.name)}`);
+  const send = msg => scope.onmessage({ data: msg });
+  t.after(async () => {
+    try { await send({ type: "cancel" }); } catch {}
+    scope.postMessage = () => {};
     delete globalThis.self;
     delete globalThis.requestAnimationFrame;
   });
-  await import(`${workerUrl}?test=${encodeURIComponent(t.name)}`);
-  const send = msg => scope.onmessage({ data: msg });
   const canvas = { getContext: mockGl, addEventListener() {} };
   await send({ type: "init", canvas, testHooks: true });
+  events.length = 0;
   const view = (bounds, extra) => send({
     type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
     irBytes: compileFormula("b0", { b0: 0 }), bounds, width: 128, height: 128,
     arenaBytes: 1 << 24, bandRows: 16, vmin: 0, vmax: 256, rampKind: 0,
-    slowMo, ...extra,
+    slowMo, sliceMs: 5000, ...extra,
   });
   const done = () => events.filter(e => e.type === "done");
   // Step and paced playback need credits and animation frames. Network modes

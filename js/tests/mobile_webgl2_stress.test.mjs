@@ -13,6 +13,7 @@ import { verifyNative } from "./native_stage3.mjs";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { GpuLedger, NativeRenderer, createTexture } from "../../dist/host/gl_native.js";
+import { gpu } from "./gl_mock.mjs";
 import { compileFormula } from "../../dist/host/expr.js";
 
 const base = new URL("../../dist/host/worker.js", import.meta.url);
@@ -22,160 +23,6 @@ const bounds = [1016, 1952, 1048, 1984], cap = 32 * 1024 * 1024;
 const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.tif"],
   irBytes: compileFormula("b0", { b0: 0 }), bounds, width: 192, height: 192, dpr: 3,
   arenaBytes: 1 << 24, bandRows: 4, vmin: 0, vmax: 255, rampKind: 0, resample: 1, mesh: false };
-
-function gpu(fault = {}) {
-  const live = new Set(), formats = new Map(), bindings = new Map();
-  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, errors: 0,
-    now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
-    uploadCost: 0, frame: 0, uploadFrames: [] };
-  let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
-  const enabled = new Set();
-  const uniforms = new Map();
-  function valid(obj) {
-    if (obj && !live.has(obj)) {
-      state.errors++;
-      assert.fail("GL used a deleted " + obj.kind);
-    }
-    return obj;
-  }
-  function allocate(obj, size) {
-    valid(obj);
-    state.bytes += size - obj.bytes;
-    obj.bytes = size;
-    state.peak = Math.max(state.peak, state.bytes);
-  }
-  const gl = {
-    NO_ERROR: 0, getError: () => state.errors,
-    getParameter(key) {
-      return ({ disjoint: !!fault.disjoint, MAX_TEXTURE_SIZE: fault.size ?? 4096, CURRENT_PROGRAM: prog, VIEWPORT: viewport,
-        ACTIVE_TEXTURE: unit, TEXTURE_BINDING_2D: bindings.get(unit), VERTEX_ARRAY_BINDING: vao,
-        ARRAY_BUFFER_BINDING: formats.get("ARRAY_BUFFER"), TRANSFORM_FEEDBACK_BINDING: tf,
-        TRANSFORM_FEEDBACK_BUFFER_BINDING: formats.get("TRANSFORM_FEEDBACK_BUFFER"),
-        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb })[key] ?? null;
-    },
-    isContextLost: () => false,
-    getExtension: name => fault.timer && name === "EXT_disjoint_timer_query_webgl2"
-      ? { TIME_ELAPSED_EXT: "elapsed", GPU_DISJOINT_EXT: "disjoint" } : null,
-    beginQuery(_, q) { assert.ok(!query); query = valid(q); queryStart = state.drawCost; },
-    endQuery() { query.ns = (state.drawCost - queryStart) * 1e6; query = null; },
-    getQueryParameter(q, name) { return name === "QUERY_RESULT_AVAILABLE" || valid(q).ns; },
-    isProgram: o => live.has(o), isBuffer: o => live.has(o), isVertexArray: o => live.has(o),
-    isTransformFeedback: o => live.has(o),
-    isEnabled: k => enabled.has(k), enable: k => enabled.add(k), disable: k => enabled.delete(k),
-    bindTransformFeedback(_, o) { tf = valid(o); },
-    bindBufferBase(k, i, o) { formats.set(k, valid(o)); },
-    getBufferSubData(k, off, dest) {
-      valid(formats.get(k));
-      dest.set([3/256, fault.df64 ? 1 : 1 + 2**-23, 0, 1]);
-    },
-    getShaderPrecisionFormat: (_, format) => format === "HIGH_FLOAT"
-      ? { precision: fault.precision ?? 23, rangeMax: 127, rangeMin: 127 }
-      : { precision: 0, rangeMax: fault.intRange ?? 30, rangeMin: 31 },
-    shaderSource(s, src) { valid(s).src = src; },
-    getShaderParameter: () => !fault.compile,
-    attachShader(p, s) {
-      (valid(p).attached ??= new Set()).add(valid(s));
-      (p.src ??= []).push(s.src);
-    },
-    detachShader(p, s) { assert.ok(valid(p).attached.delete(valid(s))); },
-    linkProgram(p) { p.uniforms = [...new Set(p.src.join(" ").match(/\bu_\w+/g))]; },
-    getProgramParameter(p, name) { return name === "LINK_STATUS" ? true : p.uniforms.length; },
-    getActiveUniform(p, i) { return { name: p.uniforms[i] }; },
-    getUniformLocation: (_, name) => name,
-    useProgram(p) { prog = valid(p); },
-    uniform1i(name, x) { uniforms.set(name, x); if (name === "u_max_taps") state.taps = x; },
-    uniform2f(name, x, y) { uniforms.set(name, [x, y]); },
-    activeTexture(u) { unit = u; },
-    bindTexture(_, t) { bindings.set(unit, valid(t)); },
-    texStorage2D(_, levels, fmt, w, h) {
-      const tex = bindings.get(unit);
-      allocate(tex, w * h * (fmt === "R8" ? 1 : 4));
-      tex.w = w;
-      tex.h = h;
-      tex.fmt = fmt;
-      // Only small fixture textures need a backing store.
-      if (w <= 256 && h <= 256) tex.image = fmt === "R32UI" ? new Uint32Array(w*h) : new Uint8Array(w*h*4);
-    },
-    texSubImage2D(_, lvl, x, y, w, h, fmt, type, src) {
-      const tex = valid(bindings.get(unit));
-      assert.ok(x + w <= tex.w && y + h <= tex.h);
-      const channels = fmt === "RGBA" ? 4 : 1;
-      if (tex.fmt === "R32UI" && x === 1 && y > 0 && y + h < tex.h && w === tex.w - 2) {
-        state.uploads++;
-        state.uploadFrames.push(state.frame);
-        state.now += state.uploadCost;
-      }
-      if (!tex.image) return;
-      for (let row = 0; row < h; row++) {
-        tex.image.set(src.subarray(row*w*channels, (row+1)*w*channels), ((y+row)*tex.w+x)*channels);
-      }
-    },
-    bindBuffer(target, buf) {
-      formats.set(target, valid(buf));
-      if (vao && target === "ELEMENT_ARRAY_BUFFER") vao.indices = buf;
-    },
-    vertexAttribPointer(index) {
-      (valid(vao).attributes ??= [])[index] = valid(formats.get("ARRAY_BUFFER"));
-    },
-    bufferData(target, data) { allocate(formats.get(target), data.byteLength ?? data); },
-    bindVertexArray(o) { vao = valid(o); },
-    bindFramebuffer(_, f) { fb = valid(f); },
-    framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
-    checkFramebufferStatus: () => "FRAMEBUFFER_COMPLETE",
-    viewport(x, y, w, h) { viewport = [x,y,w,h]; },
-    drawArrays(mode) {
-      if (mode === "POINTS" || !fb) return;
-      // Independently decode the word and look up the uploaded palette entry.
-      assert.match(prog.src.join(" "), /uintBitsToFloat\(word \^ 0x7f800000u\)/);
-      const tile = bindings.get("TEXTURE" + uniforms.get("u_tile"));
-      const lut = bindings.get("TEXTURE" + uniforms.get("u_lut"));
-      const word = fault.fetch ? 0 : tile.image[0];
-      const val = new Float32Array(Uint32Array.of(word ^ (fault.xor ? 0 : 0x7f800000)).buffer)[0];
-      const [lo, mult] = uniforms.get("u_ramp");
-      const i = Math.trunc(Math.min(255, Math.max(0, (val-lo)*mult))) * 4;
-      fb.attachment.image.set(lut.image.subarray(i, i+4));
-    },
-    readPixels(x, y, w, h, format, type, dest) {
-      if (fb) { state.reads++; dest.set(fb.attachment.image); }
-    },
-    drawElements() {
-      state.draws++;
-      valid(prog);
-      assert.ok(valid(vao)?.indices);
-      valid(vao.indices);
-      for (const buffer of vao.attributes) valid(buffer);
-      valid(bindings.get("TEXTURE1"));
-      const tex = valid(bindings.get("TEXTURE0"));
-      if (!prog.uniforms.includes("u_max_taps")) return;
-      // Measure submitted pixels and the actual bound tap uniform. Preserve a
-      // decoded interior texel as an independent nearest-sample control.
-      const cost = state.load * viewport[2]*viewport[3] / (192*192) * (0.6 + 0.4*state.taps/24);
-      if (state.measureWork) state.now += cost;
-      state.drawCost += cost;
-      if (tex.image) state.sample = new Float32Array(Uint32Array.of(tex.image[tex.w+1] ^ 0x7f800000).buffer)[0];
-    },
-  };
-  for (const kind of ["Shader", "Program", "Texture", "Buffer", "VertexArray", "TransformFeedback", "Framebuffer", "Query"]) {
-    gl["create"+kind] = () => { const obj = { kind, bytes: 0 }; live.add(obj); return obj; };
-    gl["delete"+kind] = obj => {
-      if (obj == null) return;
-      valid(obj);
-      assert.equal(obj.kind, kind);
-      state.bytes -= obj.bytes;
-      if (kind === "Shader") for (const p of live) assert.ok(!p.attached?.has(obj));
-      if (prog === obj) prog = null;
-      if (vao === obj) vao = null;
-      if (tf === obj) tf = null;
-      if (fb === obj) fb = null;
-      for (const map of [bindings, formats]) {
-        for (const [k, v] of map) if (v === obj) map.delete(k);
-      }
-      live.delete(obj);
-    };
-  }
-  state.gl = new Proxy(gl, { get: (obj, k) => obj[k] ?? (k === k.toUpperCase() ? k : () => {}) });
-  return state;
-}
 
 function manifest(pan, size, cells) {
   const count = 4, nv = (cells+1)**2, ni = 6*cells*cells;
@@ -191,6 +38,34 @@ function manifest(pan, size, cells) {
   }
   return bytes;
 }
+
+test("incremental manifest installation yields per tile and matches the synchronous install", () => {
+  const install = (stepwise) => {
+    const g = gpu(), gl = g.gl;
+    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+    const bytes = manifest(3, 1024, 8);
+    let yields = 0;
+    if (stepwise) {
+      const job = r.manifestSteps(bytes);
+      for (let step = job.next(); !step.done; step = job.next()) {
+        yields++;
+        assert.equal(r.installing, true, "draws are suspended mid-install");
+      }
+    } else {
+      r.manifest(bytes);
+    }
+    assert.equal(r.installing, false);
+    const frame = r.draw([-10, -10, 10, 10], 20, 20, true);
+    const state = { yields, visible: r.visible.map((t) => t?.key ?? null), gpu: r.gpuBytes, labels: frame.labels.length };
+    r.dispose();
+    assert.equal(g.live.size, 0);
+    return state;
+  };
+  const stepwise = install(true), whole = install(false);
+  // One yield after the budget/eviction prelude, then one between each of the four tiles.
+  assert.equal(stepwise.yields, 4);
+  assert.deepEqual({ ...stepwise, yields: 0 }, { ...whole, yields: 0 });
+});
 
 test("32 MiB ceiling includes transient allocations, shared geometry and LUT during pan/zoom", () => {
   for (const budget of [16 << 20, 24 << 20, cap]) {
@@ -564,6 +439,114 @@ test("GPU timer samples degrade quality with cheap CPU submissions and ignore di
   assert.equal(h.g.gl.getError(), 0);
 });
 
+// Mosaic manifest v2: [magic, version] + the single-view header, then 84 B records
+// whose last word is the painter scene. Positions equal pixel coordinates.
+function mosaicManifest(records, size = 4) {
+  const nv = 4, ni = 6, vertices = 32 + 84*records.length;
+  const bytes = new Uint8Array(vertices + records.length*(nv*24+ni*2));
+  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
+  word(0, 0x52474d32); word(4, 2); word(8, records.length); word(12, 1); word(28, records.length*nv);
+  records.forEach(({ scene, tx = 0, level = 0 }, i) => {
+    const p = 32+84*i;
+    word(p, i); word(p+8, tx); word(p+16, size); word(p+20, size);
+    word(p+40, i*nv); word(p+44, nv); word(p+48, i*ni); word(p+52, ni);
+    [0, 0, size, size].forEach((v, j) => dv.setFloat32(p+56+4*j, v, true));
+    word(p+72, level); word(p+76, 1); word(p+80, scene);
+    [[0,0],[size,0],[0,size],[size,size]].forEach(([x, y], k) => {
+      const v = vertices + 24*(i*nv+k);
+      dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
+      dv.setFloat32(v+16, x, true); dv.setFloat32(v+20, y, true);
+    });
+  });
+  return bytes;
+}
+
+test("mosaic tiles share the ledger, key residency by scene and resolve the drawn painter", () => {
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  r.layer("mosaic", "b0");
+  r.setScenes(["A", "B"]);
+  // The same TIFF tile in two scenes is two textures; B's coarse underlay draws first.
+  r.manifest(mosaicManifest([{ scene: 0 }, { scene: 1 }, { scene: 1, tx: 9, level: 1 }]));
+  assert.deepEqual([...r.tiles.keys()], ["A|0/0/0", "B|0/0/0", "B|0/9/0"]);
+  assert.equal(r.gpuBytes, g.bytes);
+  const fill = (id, words) => r.upload([1, id, 0, id === 2 ? 9 : 0, 0, 0, 4, 4, 4, 3], Uint32Array.from(words));
+  const encode = v => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
+  fill(0, Array(16).fill(encode(1)));
+  fill(1, Array.from({ length: 16 }, (_, i) => i < 8 ? 0 : encode(2)));
+  fill(2, Array(16).fill(encode(3)));
+  assert.deepEqual(r.drawTiles.map(t => t.key), ["A|0/0/0", "B|0/9/0", "B|0/0/0"]);
+  // B's valid rows win. While streaming, B's nodata reveals B's own coarse underlay.
+  assert.deepEqual([r.lookup(1.5, 3.5).value, r.lookup(1.5, 3.5).scene], [2, 1]);
+  assert.deepEqual([r.lookup(1.5, 0.5).value, r.lookup(1.5, 0.5).scene], [3, 1]);
+  r.commit();
+  // A finished mosaic stops drawing underlays, so B's nodata now reveals A beneath.
+  assert.deepEqual(r.drawTiles.map(t => t.key), ["A|0/0/0", "B|0/0/0"]);
+  assert.deepEqual([r.lookup(1.5, 0.5).value, r.lookup(1.5, 0.5).scene], [1, 0]);
+  assert.equal(r.lookup(9, 9), null);
+  assert.deepEqual(r.have(), [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 9, 0]);
+  r.draw([-1, -1, 5, 5], 8, 8, true);
+  // Inserting a bottom scene renumbers painters without touching residency.
+  r.setScenes(["C", "A", "B"]);
+  assert.deepEqual(r.have(), [1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 9, 0]);
+  assert.deepEqual(r.lookup(1.5, 0.5).scene, 1);
+  // Dropping A hides it at once; trim releases it and its bytes.
+  r.setScenes(["B"]);
+  assert.deepEqual(r.drawTiles.map(t => t.key), ["B|0/0/0"]);
+  r.trim([-1, -1, 5, 5]);
+  assert.deepEqual([...r.tiles.keys()], ["B|0/0/0"]);
+  assert.equal(r.gpuBytes, g.bytes);
+  // The budget evicts offscreen scene tiles before failing the visible set.
+  r.setScenes(["A", "B"]);
+  r.byteCap = r.gpuBytes;
+  r.manifest(mosaicManifest([{ scene: 0, tx: 1 }]));
+  assert.deepEqual([...r.tiles.keys()], ["A|0/1/0"]);
+  assert.throws(() => r.manifest(mosaicManifest([{ scene: 0 }, { scene: 1 }])), /budget/);
+  assert.throws(() => r.manifest(manifest(0, 32, 8)), /mosaic mode/);
+  r.setScenes(null);
+  assert.equal(r.tiles.size, 0);
+  r.dispose();
+  assert.equal(g.bytes, 0);
+  assert.equal(g.live.size, 0);
+});
+
+test("a mosaic survives mid-stream context loss and its resubmission stays resident", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+  delete mosaic.sources;
+  h.g.uploadCost = 6;
+  await h.send({ ...mosaic, slowMo: "paced" });
+  await h.until(() => h.count("progress") >= 1);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+  assert.equal(h.g.bytes, 0);
+  h.restore();
+  await h.until(() => h.count("done") === 1);
+  const done = h.events.filter(e => e.type === "done").at(-1);
+  assert.equal(done.proof.gpuBytes, h.g.bytes);
+  assert.ok(h.g.peak <= cap);
+  assert.deepEqual(done.fetchedUrls.toSorted(), ["https://test.invalid/a.tif", "https://test.invalid/b.tif"]);
+  await h.send({ type: "readPixels" });
+  const pixels = h.events.at(-1);
+  assert.equal(pixels.glError, 0);
+  // Every top-scene tile streams. Dynamic coverage may cancel a lower-scene
+  // tile that valid upper data hides; such a tile stays empty.
+  const top = pixels.tiles.filter(t => t.key.startsWith("2,"));
+  assert.ok(top.length && top.every(t => t.rows === 32));
+  assert.ok(pixels.tiles.every(t => t.key.includes("|") && (t.rows === 32 || (t.rows === 0 && !top.includes(t)))));
+  await h.run(mosaic);
+  const warm = h.events.filter(e => e.type === "done").at(-1);
+  assert.equal(warm.httpGets, 0);
+  assert.equal(warm.fragsEmitted, 0);
+  // A scene rejected by the client is rejected by the worker too.
+  await h.send({ ...mosaic, rgbIrBytes: [query.irBytes, query.irBytes, query.irBytes] });
+  assert.match(h.events.at(-1).message, /RGB mosaics are not supported/);
+  h.events.pop();
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+});
+
 test("a hidden restore defers its probe and a failed relink can be retried", async t => {
   const fault = {}, h = await worker(t, fault);
   await h.run({});
@@ -658,7 +641,10 @@ async function exerciseMobile(makeWorker, compileFormula, fixture) {
       widths.push(m.width);
     }
     const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
-    return { first: mean(times.slice(0, 3)), last: mean(times.slice(-10)), firstWidth: widths[0], lastWidth: widths.at(-1) };
+    // The first samples can still report the previous query's drawable before the
+    // camera resize lands, so measure the governor's step-down from the burst peak.
+    return { first: mean(times.slice(0, 3)), last: mean(times.slice(-10)), firstWidth: widths[0],
+      peakWidth: Math.max(...widths), lastWidth: widths.at(-1) };
   } finally { worker.terminate(); canvas.remove(); }
 }
 
@@ -744,7 +730,7 @@ test("Chrome SwiftShader preserves pixels over five interrupted restores and acc
     assert.ok(!result.error, result.error);
     assert.equal(result.pixels, 65536);
     t.diagnostic("SwiftShader 3x DPR " + JSON.stringify(result.burst));
-    assert.ok(result.burst.lastWidth < result.burst.firstWidth);
+    assert.ok(result.burst.lastWidth < result.burst.peakWidth, "governor never lowered the 3x DPR drawable");
     assert.ok(result.burst.last <= 0.75 * result.burst.first, "3x DPR pan/zoom burst missed its frame-time target");
     return;
   }

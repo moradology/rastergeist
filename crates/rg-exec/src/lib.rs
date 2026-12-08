@@ -17,11 +17,14 @@ use rg_kernel::{
     decode_sample_f64, pack_rgb_rgba8,
 };
 use rg_plan::{
-    ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode, Plan,
-    PlanError, ReprojTarget, coalesce_block_ranges, optimize_block_ranges,
+    ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode,
+    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where,
+    optimize_block_ranges,
 };
 use thiserror::Error;
 
+mod coverage;
+use coverage::{MosaicFrontier, ValidityCache};
 mod first_paint;
 use first_paint::SplitBlock;
 
@@ -31,13 +34,15 @@ pub use inspect::{
 };
 
 mod native;
-use native::{HistogramCache, NativeHistogram, TileAnalytics};
+use native::{HistogramCache, NativeHistogram, SceneSlots, TileAnalytics};
 mod network;
 mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::RangeUse;
-pub use rg_plan::{Camera3857, NativeTileSpec, NetworkCost, Transport};
+pub use rg_plan::{
+    Camera3857, MosaicResidency, MosaicScene, NativeTileSpec, NetworkCost, Transport,
+};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -318,6 +323,13 @@ impl FetchKind {
 }
 
 enum Target {
+    /// Painter-ordered scenes, each binding the expression slots independently.
+    Mosaic {
+        analytics: bool,
+        camera: Camera3857,
+        scenes: Vec<MosaicScene>,
+        have: MosaicResidency,
+    },
     Camera {
         analytics: bool,
         camera: Camera3857,
@@ -366,18 +378,50 @@ impl QueryProgram {
     }
 }
 
+/// Staged planning for analytics queries. Phase one plans the visible
+/// geometry and publishes its manifest, so the host can start drawing and
+/// fetching coverage; phase two, on the next poll, derives exact viewport
+/// analytics masks from that same geometry and schedules execution. First
+/// paint therefore never waits on mask construction, and analytics stay exact
+/// because the masks are built from the identical published layout.
+///
+/// Mosaic planning is additionally incremental: each poll performs at most
+/// one scene fit ([`rg_plan::MosaicFit`]) or a couple of tiles of masks
+/// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
+/// single poll grows with the number of overlapping scenes.
+/// A fitted mosaic layout, optional finished analytics masks, and optional overlap DAG.
+type MosaicReady = (rg_plan::MosaicLayout, Option<Vec<ClipMask>>, Option<OverlapDag>);
+
+enum StagedView {
+    MosaicFit(rg_plan::MosaicFit),
+    MosaicMasks(rg_plan::MosaicMasks),
+    MosaicOverlap {
+        layout: rg_plan::MosaicLayout,
+        masks: Option<Vec<ClipMask>>,
+        builder: rg_plan::OverlapDagBuilder,
+    },
+    Camera(rg_plan::NativeView),
+}
+
 struct ActiveQuery {
     id: QueryId,
     inputs: Vec<InputBinding>,
     program: QueryProgram,
     output: OutputSpec,
     target: Target,
+    /// Fair HTTP slots across the scenes of a mosaic query.
+    mosaic_slots: Option<SceneSlots>,
+    /// Partial-order mosaic admission with dynamic coverage early-cancellation.
+    frontier: Option<MosaicFrontier>,
     resample: ResampleMode,
     /// Keep room for one runnable output while admitting physical blocks. Reset when this
     /// group drains. Tokens held by the caller are charged separately in arena_used.
     largest_admitted_output: usize,
     plan: Option<Plan>,
     pending_view: Option<Vec<u8>>,
+    /// Geometry already published as `NativeView` whose analytics masks and
+    /// schedule are built on the following poll (two-phase planning).
+    staged: Option<StagedView>,
     next_admit_idx: usize,
     resident_candidates: BTreeSet<usize>,
     prioritize_levels: bool,
@@ -392,6 +436,47 @@ struct ActiveQuery {
     hist_partials: BTreeMap<UnitId, Histogram>,
     stats: QueryStats,
     failed: Option<ExecError>,
+}
+
+impl ActiveQuery {
+    /// Executed plus dynamically cancelled units.
+    fn resolved_units(&self) -> usize {
+        self.completed_units.len() + self.frontier.as_ref().map_or(0, |f| f.skipped.len())
+    }
+
+    /// Executed or cancelled units of the coarse prefix.
+    fn resolved_coarse(&self) -> usize {
+        let executed = self
+            .completed_units
+            .iter()
+            .filter(|u| (u.0 as usize) < self.underlay_units)
+            .count();
+        executed
+            + self
+                .frontier
+                .as_ref()
+                .map_or(0, |f| f.skipped.range(..self.underlay_units).count())
+    }
+
+    fn skipped(&self, index: usize) -> bool {
+        self.frontier
+            .as_ref()
+            .is_some_and(|f| f.skipped.contains(&index))
+    }
+}
+
+/// Several tiles may become ready in one coalesced ingest, and a frontier tile
+/// can be admitted behind an already queued, higher unit ID. Camera and mosaic
+/// unit IDs follow the manifest's center-out order, independent of TIFF byte offsets.
+fn enqueue_ready(queue: &mut VecDeque<UnitId>, id: UnitId, target: &Target) {
+    if matches!(target, Target::Camera { .. } | Target::Mosaic { .. })
+        && queue.back().is_some_and(|&last| last > id)
+    {
+        let pos = queue.partition_point(|&queued| queued < id);
+        queue.insert(pos, id);
+    } else {
+        queue.push_back(id);
+    }
 }
 
 /// Deterministic, sans-IO streaming raster execution engine.
@@ -434,6 +519,8 @@ pub struct Engine {
     query: Option<ActiveQuery>,
     native_stats: NativeStats,
     histogram_cache: HistogramCache,
+    /// Validity of fully streamed mosaic textures, for later coverage proofs.
+    validity: ValidityCache,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -442,7 +529,8 @@ pub struct Engine {
 
     /// Inputs + program of the last non-probe submission, kept after completion for
     /// `inspect_point_3857`, plus lazily built per-source CRS models.
-    inspect_ctx: Option<(Vec<InputBinding>, QueryProgram)>,
+    /// Painter-ordered binding groups (one for a single layer), bottom to top.
+    inspect_ctx: Option<(Vec<Vec<InputBinding>>, QueryProgram)>,
     identity_program: Program,
     crs_cache: BTreeMap<SourceId, Option<CrsModel>>,
 }
@@ -525,6 +613,7 @@ impl Engine {
             query: None,
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
+            validity: ValidityCache::default(),
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -549,6 +638,7 @@ impl Engine {
                 });
             }
             self.histogram_cache.invalidate(source);
+            self.validity.invalidate(source);
             self.validators.remove(&source);
             // Retained or draining GETs for the old revision must not feed new decoders.
             let stale: Vec<_> = self
@@ -815,6 +905,59 @@ impl Engine {
         )
     }
 
+    /// Native mosaic over painter-ordered scenes (bottom to top). Each scene binds
+    /// the expression's input slots independently; tiles of all scenes share one
+    /// GPU budget, arena and fair HTTP schedule. Resident keys are per binding group.
+    pub fn submit_native_mosaic(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+    ) -> QueryId {
+        self.submit_native_mosaic_with_sketch(scenes, camera, program, have, false, None)
+    }
+
+    /// Mosaic analytics count each visible fine pixel center once, for the
+    /// topmost scene whose raster footprint contains it (see
+    /// [`rg_plan::MosaicLayout::clip_masks`]), reduced in painter order.
+    pub fn submit_native_mosaic_with_sketch(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+        analytics: bool,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        let mut inputs: Vec<InputBinding> = Vec::new();
+        for input in scenes
+            .iter()
+            .filter(|s| s.intersects(camera).unwrap_or(true))
+            .flat_map(|s| s.inputs.iter().copied())
+        {
+            if !inputs.contains(&input) {
+                inputs.push(input);
+            }
+        }
+        self.start_query(
+            inputs,
+            QueryProgram::Scalar(program),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram: histogram.filter(|_| analytics),
+            },
+            ResampleMode::Nearest,
+            Target::Mosaic {
+                analytics,
+                camera,
+                scenes,
+                have,
+            },
+        )
+    }
+
     /// Submit a 3-channel True-Color RGB camera query emitting `PixelFormat::Rgba8` native strips.
     pub fn submit_native_camera_rgb(
         &mut self,
@@ -883,7 +1026,9 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } | Target::Camera { .. } | Target::Probe => true,
+            Target::Window { .. } | Target::Camera { .. } | Target::Mosaic { .. } | Target::Probe => {
+                true
+            }
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
@@ -900,14 +1045,34 @@ impl Engine {
             }
         }
         if !matches!(target, Target::Probe) {
-            self.inspect_ctx = Some((inputs.clone(), program.clone()));
+            let groups = match &target {
+                Target::Mosaic { scenes, .. } => scenes.iter().map(|s| s.inputs.clone()).collect(),
+                _ => vec![inputs.clone()],
+            };
+            self.inspect_ctx = Some((groups, program.clone()));
         }
         let mut stats = QueryStats::default();
         stats.peak_arena_bytes = self.arena_used;
 
         self.native_stats = NativeStats::default();
-        let failed = (inputs.len() < program.max_inputs() || inputs.len() > 256)
-            .then_some(ExecError::InvalidInputs);
+        let invalid = match &target {
+            Target::Mosaic { scenes, .. } => scenes.iter().any(|s| {
+                s.inputs.is_empty() || s.inputs.len() > 256 || s.inputs.len() < program.max_inputs()
+            }),
+            _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
+        };
+        let failed = invalid.then_some(ExecError::InvalidInputs);
+        let mosaic_slots = match &target {
+            Target::Mosaic { scenes, camera, .. } => Some(
+                SceneSlots::new(
+                    scenes
+                        .iter()
+                        .filter(|scene| scene.intersects(*camera).unwrap_or(true)),
+                )
+                .with_probe_shares(scenes, *camera),
+            ),
+            _ => None,
+        };
         self.query = Some(ActiveQuery {
             id,
             inputs,
@@ -915,9 +1080,12 @@ impl Engine {
             output,
             resample,
             target,
+            mosaic_slots,
+            frontier: None,
             largest_admitted_output: 0,
             plan: None,
             pending_view: None,
+            staged: None,
             next_admit_idx: 0,
             resident_candidates: BTreeSet::new(),
             prioritize_levels: false,
@@ -938,7 +1106,15 @@ impl Engine {
             {
                 self.prepare_plan();
             }
-            self.reconcile_ranges();
+            // A staged (geometry-only) query adopts in-flight ranges once its
+            // plan exists, on the poll after its manifest.
+            if self
+                .query
+                .as_ref()
+                .is_none_or(|q| q.plan.is_some() || q.staged.is_none())
+            {
+                self.reconcile_ranges();
+            }
         }
         id
     }
@@ -1298,88 +1474,320 @@ impl Engine {
         }
     }
 
-    fn prepare_plan(&mut self) {
-        let Some(q) = self.query.as_mut() else { return };
+    /// One planning step. Returns its work units (native pixels touched), so a
+    /// poll budget bounds staged planning the way it bounds decoding.
+    fn prepare_plan(&mut self) -> u64 {
+        let Some(q) = self.query.as_mut() else { return 0 };
         let mut manifest = None;
+        let mut step_cost = 0u64;
+        let mut preloaded = Vec::new();
         let adaptive = !self.fixed_coalescing
             && q.inputs
                 .iter()
                 .any(|i| self.network.origin(i.source).is_some());
-        q.prioritize_levels = matches!(q.target, Target::Camera { .. })
+        q.prioritize_levels = matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. })
             || adaptive && matches!(q.target, Target::Native { .. });
-        let plan_res = match &mut q.target {
+        // Phase one stops after publishing geometry (`Ok(None)`).
+        let plan_res: Result<Option<Plan>, PlanError> = match &mut q.target {
+            Target::Mosaic {
+                analytics,
+                camera,
+                scenes,
+                have,
+            } => {
+                // Opaque occlusion is exact only when validity is the input's own.
+                let identity = matches!(
+                    q.program.scalar().map(|p| p.insns.as_slice()),
+                    Some([rg_expr::Insn::LoadBand {
+                        scale: 1.,
+                        add_offset: 0.,
+                        ..
+                    }])
+                );
+                // One bounded step per call: one scene fit, then (with analytics)
+                // a couple of tiles of masks, then the schedule. An unfinished
+                // step parks its state in `q.staged` and the poll yields.
+                let ready: Result<Option<MosaicReady>, PlanError> = 'step: {
+                    match q.staged.take() {
+                        Some(StagedView::MosaicOverlap {
+                            layout,
+                            masks,
+                            mut builder,
+                        }) => {
+                            // Charge a full poll slice so every overlap batch yields cleanly.
+                            step_cost = 1_000_000;
+                            if builder.advance(&layout.view) {
+                                let dag = builder.finish();
+                                Ok(Some((layout, masks, dag)))
+                            } else {
+                                q.staged = Some(StagedView::MosaicOverlap {
+                                    layout,
+                                    masks,
+                                    builder,
+                                });
+                                Ok(None)
+                            }
+                        }
+                        Some(StagedView::MosaicMasks(mut job)) => {
+                            let advanced = job.advance(&self.sources, scenes);
+                            step_cost = job.last_step_cost();
+                            match advanced {
+                                Err(e) => Err(e),
+                                Ok(false) => {
+                                    q.staged = Some(StagedView::MosaicMasks(job));
+                                    Ok(None)
+                                }
+                                Ok(true) => {
+                                    let (layout, masks) = job.finish();
+                                    if q.output.format == PixelFormat::R32ui {
+                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
+                                            &layout.view,
+                                            &layout.scene_ids,
+                                            *camera,
+                                        ) {
+                                            q.staged = Some(StagedView::MosaicOverlap {
+                                                layout,
+                                                masks: Some(masks),
+                                                builder,
+                                            });
+                                            break 'step Ok(None);
+                                        }
+                                    }
+                                    Ok(Some((layout, Some(masks), None)))
+                                }
+                            }
+                        }
+                        staged => {
+                            let mut fit = match staged {
+                                Some(StagedView::MosaicFit(fit)) => fit,
+                                _ => match rg_plan::MosaicFit::new(
+                                    scenes,
+                                    *camera,
+                                    self.native_gpu_bytes,
+                                    identity,
+                                ) {
+                                    Ok(fit) => fit,
+                                    Err(e) => break 'step Err(e),
+                                },
+                            };
+                            let advanced = fit.advance(&self.sources, scenes, have);
+                            step_cost = fit.last_step_cost();
+                            match advanced {
+                                Err(e) => Err(e),
+                                Ok(false) => {
+                                    q.staged = Some(StagedView::MosaicFit(fit));
+                                    Ok(None)
+                                }
+                                Ok(true) => {
+                                    let layout = fit.finish();
+                                    self.native_stats.observe_view(&layout.view);
+                                    manifest =
+                                        Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
+                                    if *analytics {
+                                        // Publish the geometry now; masks follow in later polls.
+                                        rg_plan::MosaicMasks::new(layout, *camera, &self.sources, scenes)
+                                            .map(|job| {
+                                                q.staged = Some(StagedView::MosaicMasks(job));
+                                                None
+                                            })
+                                    } else if q.output.format == PixelFormat::R32ui {
+                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
+                                            &layout.view,
+                                            &layout.scene_ids,
+                                            *camera,
+                                        ) {
+                                            q.staged = Some(StagedView::MosaicOverlap {
+                                                layout,
+                                                masks: None,
+                                                builder,
+                                            });
+                                            Ok(None)
+                                        } else {
+                                            Ok(Some((layout, None, None)))
+                                        }
+                                    } else {
+                                        Ok(Some((layout, None, None)))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                ready.and_then(|ready| {
+                    let Some((layout, masks, dag)) = ready else {
+                        return Ok(None);
+                    };
+                    let program = q.program.scalar().expect("mosaics are scalar-only");
+                    if let Some(masks) = masks {
+                        // Clipping adds its checked projections to the view's count.
+                        self.native_stats.proj_points = layout.view.proj_points;
+                        let tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
+                        let mut layers = BTreeMap::new();
+                        for (mask, &id) in masks.iter().zip(&layout.scene_ids) {
+                            if matches!(mask, ClipMask::Full) && !layers.contains_key(&id) {
+                                let layer = self.histogram_cache.select(
+                                    &scenes[id].inputs,
+                                    program,
+                                    q.output.histogram,
+                                    self.cfg.streaming_band_rows,
+                                );
+                                layers.insert(id, layer);
+                            }
+                        }
+                        q.native_hist = Some(NativeHistogram::grouped(
+                            masks,
+                            &tiles,
+                            layout.scene_ids.clone(),
+                            layers,
+                            &mut self.histogram_cache,
+                        ));
+                    }
+                    let resident = |id: usize, t: &NativeTileSpec| {
+                        have.get(&scenes[id].inputs)
+                            .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
+                    };
+                    let (plan, coarse_units) = layout.schedule(
+                        &self.sources,
+                        scenes,
+                        self.cfg.arena_bytes,
+                        self.cfg.streaming_band_rows,
+                        q.output.format,
+                        |id, t| {
+                            if !resident(id, t) {
+                                NativeTileMode::Display
+                            } else if q.native_hist.as_ref().is_some_and(|h| {
+                                !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
+                            }) {
+                                NativeTileMode::HistogramOnly
+                            } else {
+                                NativeTileMode::Skip
+                            }
+                        },
+                    )?;
+                    q.underlay_units = coarse_units;
+                    // Strip validity is read from the R32UI nodata word.
+                    if let Some(dag) = dag {
+                        let masks = q.native_hist.as_ref().map(|h| &h.masks);
+                        let validity = &self.validity;
+                        let tiles = &layout.view.tiles;
+                        let ids = &layout.scene_ids;
+                        q.frontier = MosaicFrontier::new(
+                            dag,
+                            &plan,
+                            // Footprint-precedence analytics still count
+                            // these tiles. Never cancel their units.
+                            |t| masks.is_some_and(|m| !matches!(m[t], ClipMask::Empty)),
+                            |t| {
+                                let s = tiles[t].tile;
+                                resident(ids[t], &s)
+                                    .then(|| {
+                                        validity.get(
+                                            &scenes[ids[t]].inputs,
+                                            program,
+                                            (s.primary_ifd, s.tx, s.ty),
+                                        )
+                                    })
+                                    .flatten()
+                            },
+                            coarse_units,
+                        );
+                        if let Some(f) = &mut q.frontier {
+                            preloaded = f.preload(&plan);
+                        }
+                    }
+                    manifest.get_or_insert((0, None));
+                    Ok(Some(plan))
+                })
+            }
             Target::Camera {
                 camera,
                 have,
                 analytics,
-            } => rg_plan::plan_native_view_with_residency(
-                &self.sources,
-                &q.inputs,
-                *camera,
-                self.native_gpu_bytes,
-                have,
-            )
-            .and_then(|mut view| {
-                self.native_stats.tiles_visible = view.tiles.len() as u64;
-                self.native_stats.mesh_verts =
-                    view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
-                self.native_stats.mesh_tris = view
-                    .tiles
-                    .iter()
-                    .map(|t| (t.indices.len() / 3) as u64)
-                    .sum();
-                self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
-                let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                if let (true, Some(program)) = (*analytics, q.program.scalar()) {
-                    // Underlay tiles get empty masks, so coarse units never count.
-                    let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
-                    let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
-                        self.histogram_cache.select(
-                            &q.inputs,
-                            program,
-                            q.output.histogram,
-                            self.cfg.streaming_band_rows,
-                        )
-                    });
-                    q.native_hist = Some(NativeHistogram::new(
-                        masks,
-                        &tiles,
-                        &mut self.histogram_cache,
-                        layer,
-                    ));
-                }
-                self.native_stats.proj_points = view.proj_points;
-                let resident: BTreeSet<_> = have.iter().copied().collect();
-                let plan = Plan::build_selected_native_rows(
-                    &self.sources,
-                    &q.inputs,
-                    &tiles,
-                    self.cfg.streaming_band_rows,
-                    q.output.format,
-                    self.cfg.arena_bytes,
-                    |t| {
-                        if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
-                            NativeTileMode::Display
-                        } else if q.native_hist.as_ref().is_some_and(|h| {
-                            !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
-                        }) {
-                            NativeTileMode::HistogramOnly
+            } => {
+                let staged = match q.staged.take() {
+                    Some(StagedView::Camera(view)) => Ok(Some(view)),
+                    _ => rg_plan::plan_native_view_with_residency(
+                        &self.sources,
+                        &q.inputs,
+                        *camera,
+                        self.native_gpu_bytes,
+                        have,
+                    )
+                    .map(|view| {
+                        self.native_stats.tiles_visible = view.tiles.len() as u64;
+                        self.native_stats.mesh_verts =
+                            view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
+                        self.native_stats.mesh_tris = view
+                            .tiles
+                            .iter()
+                            .map(|t| (t.indices.len() / 3) as u64)
+                            .sum();
+                        self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
+                        manifest = Some((view.resolved_ifd, Some(view.pack())));
+                        if *analytics && q.program.scalar().is_some() {
+                            q.staged = Some(StagedView::Camera(view));
+                            None
                         } else {
-                            NativeTileMode::Skip
+                            Some(view)
                         }
-                    },
-                )?;
-                q.underlay_units = plan
-                    .units
-                    .iter()
-                    .take_while(|u| {
-                        u.native_tile
-                            .is_some_and(|t| t.primary_ifd != view.resolved_ifd)
-                    })
-                    .count();
-                manifest = Some((view.resolved_ifd, view.pack()));
-                Ok(plan)
-            }),
+                    }),
+                };
+                staged.and_then(|view| {
+                    let Some(mut view) = view else {
+                        return Ok(None);
+                    };
+                    let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
+                    if let (true, Some(program)) = (*analytics, q.program.scalar()) {
+                        // Underlay tiles get empty masks, so coarse units never count.
+                        let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
+                        let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
+                            self.histogram_cache.select(
+                                &q.inputs,
+                                program,
+                                q.output.histogram,
+                                self.cfg.streaming_band_rows,
+                            )
+                        });
+                        q.native_hist = Some(NativeHistogram::new(
+                            masks,
+                            &tiles,
+                            &mut self.histogram_cache,
+                            layer,
+                        ));
+                    }
+                    self.native_stats.proj_points = view.proj_points;
+                    let resident: BTreeSet<_> = have.iter().copied().collect();
+                    let plan = Plan::build_selected_native_rows(
+                        &self.sources,
+                        &q.inputs,
+                        &tiles,
+                        self.cfg.streaming_band_rows,
+                        q.output.format,
+                        self.cfg.arena_bytes,
+                        |t| {
+                            if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
+                                NativeTileMode::Display
+                            } else if q.native_hist.as_ref().is_some_and(|h| {
+                                !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
+                            }) {
+                                NativeTileMode::HistogramOnly
+                            } else {
+                                NativeTileMode::Skip
+                            }
+                        },
+                    )?;
+                    q.underlay_units = plan
+                        .units
+                        .iter()
+                        .take_while(|u| {
+                            u.native_tile
+                                .is_some_and(|t| t.primary_ifd != view.resolved_ifd)
+                        })
+                        .count();
+                    manifest.get_or_insert((view.resolved_ifd, None));
+                    Ok(Some(plan))
+                })
+            }
             Target::Native {
                 tiles,
                 have,
@@ -1423,7 +1831,7 @@ impl Engine {
                             .count();
                     }
                 }
-                plan
+                plan.map(Some)
             }
             Target::Window {
                 reproj: Some(target),
@@ -1434,8 +1842,9 @@ impl Engine {
                 target,
                 q.output.format,
                 self.cfg.arena_bytes,
-            ),
-            Target::Probe => Ok(Plan::empty()),
+            )
+            .map(Some),
+            Target::Probe => Ok(Some(Plan::empty())),
             Target::Window {
                 window,
                 reproj: None,
@@ -1446,17 +1855,29 @@ impl Engine {
                 self.cfg.streaming_band_rows,
                 q.output.format,
                 self.cfg.arena_bytes,
-            ),
+            )
+            .map(Some),
         };
         let plan_res = plan_res.and_then(|plan| {
-            let sim = plan.simulate_min(self.cfg.arena_bytes)?;
-            Ok((plan, sim))
+            plan.map(|plan| {
+                let sim = plan.simulate_min(self.cfg.arena_bytes)?;
+                Ok((plan, sim))
+            })
+            .transpose()
         });
         let (plan, sim) = match plan_res {
-            Ok(planned) => planned,
+            Ok(Some(planned)) => planned,
+            Ok(None) => {
+                // Phase one: publish the geometry now, plan on the next poll.
+                if let Some((ifd, Some(blob))) = manifest {
+                    q.stats.resolved_ifd = ifd;
+                    q.pending_view = Some(blob);
+                }
+                return step_cost;
+            }
             Err(e) => {
                 q.failed = Some(e.into());
-                return;
+                return step_cost;
             }
         };
         self.native_stats.tiles_scheduled = plan
@@ -1508,11 +1929,39 @@ impl Engine {
         q.plan = Some(plan);
         if let Some((ifd, blob)) = manifest {
             q.stats.resolved_ifd = ifd;
-            q.pending_view = Some(blob);
+            if blob.is_some() {
+                q.pending_view = blob;
+            }
         }
+        // Resident upper textures can already prove tiles hidden.
+        if !preloaded.is_empty() {
+            self.skip_units(preloaded);
+        }
+        step_cost
+    }
+
+    /// `poll(WorkBudget(0))`: queued actions, a built manifest and already
+    /// planned ranges only. Returns `Yield` while CPU work (metadata parsing,
+    /// planning steps, admission, decoding) is deferred to a budgeted poll.
+    fn dispatch_only(&mut self) -> Action {
+        if let Some(blob) = self.query.as_mut().and_then(|q| q.pending_view.take()) {
+            return Action::NativeView(blob);
+        }
+        if self.query.as_ref().is_some_and(|q| q.plan.is_some()) {
+            self.isolate_first_paint();
+            if let Some(act) = self.dispatch_range() {
+                self.pending_actions.push_back(act);
+            }
+            if let Some(act) = self.pending_actions.pop_front() {
+                return act;
+            }
+        }
+        Action::Yield
     }
 
     /// Advance the sans-IO state machine by up to `budget` deterministic work units.
+    /// Planning is incremental: while a query's plan is staged, each poll
+    /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
         if let Some(q) = self.query.as_mut() {
             if let Some(err) = q.failed.take() {
@@ -1526,6 +1975,12 @@ impl Engine {
         }
         if self.query.is_none() {
             return Action::Idle;
+        }
+        // A zero budget is a dispatch-only poll for a host whose frame slice is
+        // spent: hand out a manifest that is already built or the next range
+        // that admission already planned, but never parse, plan, admit or decode.
+        if budget.0 == 0 {
+            return self.dispatch_only();
         }
 
         // Phase 1: Sans-IO sparse metadata discovery.
@@ -1541,10 +1996,16 @@ impl Engine {
                 {
                     continue;
                 }
+                let budget = self.cfg.header_probe_bytes;
+                let probe = self
+                    .query
+                    .as_ref()
+                    .and_then(|q| q.mosaic_slots.as_ref())
+                    .map_or(budget, |s| s.probe_bytes(source, budget));
                 let Some(parser) = self.meta_parsers.get_mut(&source) else {
                     continue;
                 };
-                match parser.poll_parse(self.cfg.header_probe_bytes) {
+                match parser.poll_parse(probe) {
                     Ok(SparseParseResult::Complete(index)) => {
                         self.crs_cache.remove(&source);
                         self.sources.insert(source, *index);
@@ -1574,10 +2035,8 @@ impl Engine {
         }
 
         if !self.pending_meta_ranges.is_empty() {
-            if let Some(idx) = self
-                .pending_meta_ranges
-                .iter()
-                .position(|r| self.can_dispatch(r.0))
+            if let Some(idx) =
+                self.fair_position(self.pending_meta_ranges.iter().map(|r| r.0).collect())
             {
                 let (source, offset, len) = self.pending_meta_ranges.remove(idx).unwrap();
                 self.preempt_drain_for(source);
@@ -1610,9 +2069,17 @@ impl Engine {
             return Action::Idle;
         }
 
-        // Phase 2: Build static bipartite Plan (aligned or reprojected).
-        if self.query.as_ref().is_some_and(|q| q.plan.is_none()) {
-            self.prepare_plan();
+        // Phase 2: Build static bipartite Plan (aligned or reprojected). Staged
+        // (mosaic / analytics) planning advances one bounded step at a time,
+        // each charged to the budget in native pixels like decoding. A newly
+        // published manifest is returned before any further planning.
+        let mut remaining = budget.0;
+        while self
+            .query
+            .as_ref()
+            .is_some_and(|q| q.plan.is_none() && q.pending_view.is_none())
+        {
+            let cost = self.prepare_plan();
             if let Some(q) = self.query.as_mut()
                 && let Some(err) = q.failed.take()
             {
@@ -1620,13 +2087,23 @@ impl Engine {
                 self.teardown_active_query();
                 return Action::Failed { query, err };
             }
-            self.reconcile_ranges();
+            if self.query.as_ref().is_some_and(|q| q.plan.is_some()) {
+                self.reconcile_ranges();
+                break;
+            }
+            remaining = remaining.saturating_sub(cost.max(1));
+            if remaining == 0 {
+                break;
+            }
         }
         if let Some(blob) = self.query.as_mut().and_then(|q| q.pending_view.take()) {
             return Action::NativeView(blob);
         }
+        // The budget ran out mid-plan; the host polls again for the next step.
+        if self.query.as_ref().is_some_and(|q| q.plan.is_none()) {
+            return Action::Yield;
+        }
 
-        let mut remaining = budget.0;
         loop {
             // Phase 3: Atomic consumer-side admission + streaming range coalescing.
             if let Err(err) = self.admit_units() {
@@ -1671,7 +2148,7 @@ impl Engine {
         let is_done = self.query.as_ref().is_some_and(|q| {
             q.plan
                 .as_ref()
-                .is_some_and(|p| q.completed_units.len() == p.units.len())
+                .is_some_and(|p| q.resolved_units() == p.units.len())
         });
         if is_done
             && self.planned_ranges.is_empty()
@@ -1736,7 +2213,7 @@ impl Engine {
         if self.query.as_ref().is_some_and(|q| {
             q.underlay_units > 0
                 && q.next_admit_idx == q.underlay_units
-                && !q.completed_units.is_empty()
+                && q.resolved_units() > 0
         }) && self.can_pipeline_underlay_tail()
         {
             self.query.as_mut().unwrap().underlay_units = 0;
@@ -1748,7 +2225,7 @@ impl Engine {
             let (index, unit_id, order_idx, level, missing, headroom, all_deps) = {
                 let Some(q) = self.query.as_mut() else { break };
                 let Some(plan) = q.plan.as_ref() else { break };
-                let limit = if q.completed_units.len() < q.underlay_units {
+                let limit = if q.resolved_coarse() < q.underlay_units {
                     q.underlay_units
                 } else {
                     plan.units.len()
@@ -1757,18 +2234,33 @@ impl Engine {
                     break;
                 }
                 let next = &plan.units[q.next_admit_idx];
-                if q.admitted_units.contains(&next.id) || q.completed_units.contains(&next.id) {
+                // With a frontier this is a low watermark: every earlier unit
+                // was admitted, executed or cancelled.
+                if q.admitted_units.contains(&next.id)
+                    || q.completed_units.contains(&next.id)
+                    || q.skipped(q.next_admit_idx)
+                {
                     q.next_admit_idx += 1;
                     continue;
                 }
                 // A cold dependency at the admission frontier must not hide a
-                // later cached tile while physical reads are queued.
+                // later cached tile while physical reads are queued. A frontier
+                // admits only tiles whose coverage predecessors have resolved.
+                let runnable = |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
                 let candidate = q
                     .resident_candidates
-                    .first()
+                    .iter()
                     .copied()
+                    .find(|index| runnable(index))
                     .filter(|&index| !self.planned_ranges.is_empty() && index < limit);
-                let index = candidate.unwrap_or(q.next_admit_idx);
+                let index = match (candidate, &q.frontier) {
+                    (Some(index), _) => index,
+                    (None, None) => q.next_admit_idx,
+                    (None, Some(f)) => match f.ready.range(q.next_admit_idx..limit).next() {
+                        Some(&index) => index,
+                        None => break,
+                    },
+                };
                 let unit = &plan.units[index];
                 if candidate.is_some()
                     && !unit.deps.iter().all(|dep| {
@@ -1791,7 +2283,10 @@ impl Engine {
                         .use_positions
                         .partition_point(|&idx| idx < unit.order_idx);
                     let remaining = &pb.use_positions[pos..];
-                    let uses = if q.completed_units.is_empty() {
+                    // Out-of-order admission: count every unexecuted, uncancelled use.
+                    let uses = if let Some(f) = &q.frontier {
+                        f.uses[key] as usize
+                    } else if q.completed_units.is_empty() {
                         remaining.len()
                     } else {
                         remaining
@@ -1890,13 +2385,16 @@ impl Engine {
                 q.next_admit_idx += 1;
             }
             q.resident_candidates.remove(&index);
+            if let Some(f) = &mut q.frontier {
+                f.ready.remove(&index);
+            }
             q.admitted_units.insert(unit_id);
             if plan.units[index].deps.iter().all(|dep| {
                 self.blocks
                     .get(&dep.block)
                     .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
             }) {
-                q.ready_queue.push_back(unit_id);
+                enqueue_ready(&mut q.ready_queue, unit_id, &q.target);
             }
         }
 
@@ -1945,6 +2443,29 @@ impl Engine {
                 .network
                 .underlay_tail_bytes(*source)
                 .is_some_and(|limit| expected_end - cursor <= limit)
+    }
+
+    /// First dispatchable queued GET, in order. A mosaic instead gives the next
+    /// slot to the scene with the fewest live GETs (round-robin on ties),
+    /// preserving each scene's own order.
+    fn fair_position(&mut self, sources: Vec<SourceId>) -> Option<usize> {
+        let Some(slots) = self.query.as_ref().and_then(|q| q.mosaic_slots.as_ref()) else {
+            return sources.iter().position(|&s| self.can_dispatch(s));
+        };
+        let candidates: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.can_dispatch(**s))
+            .map(|(pos, s)| (pos, slots.owner(*s)))
+            .collect();
+        let live: Vec<_> = self
+            .fetches
+            .values()
+            .filter(|f| !f.is_background())
+            .map(|f| slots.owner(f.source()))
+            .collect();
+        let slots = self.query.as_mut()?.mosaic_slots.as_mut()?;
+        slots.choose(candidates.into_iter(), live.into_iter())
     }
 
     /// Whether a new GET to `source` fits the global and per-origin limits.
@@ -2029,10 +2550,8 @@ impl Engine {
         {
             return None;
         }
-        let index = self
-            .planned_ranges
-            .iter()
-            .position(|s| self.can_dispatch(s.source))?;
+        let index = self.fair_position(self.planned_ranges.iter().map(|s| s.source).collect())?;
+        let q = self.query.as_ref()?;
         let span = self.planned_ranges.remove(index)?;
         let len = span.end - span.start;
         let count = self.planned_ranges.len() + 1;
@@ -2093,8 +2612,19 @@ impl Engine {
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
         let cap = self.cfg.coalesce_max_span_bytes;
+        // Never bridge bytes of a tile whose coverage is undecided: they may be
+        // cancelled. A frontier also bounds the discarded gap bytes per GET.
+        let frontier = self.query.as_ref().and_then(|q| q.frontier.as_ref());
+        let fenced = |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
+        let fixed = |blocks| {
+            let gap = self.cfg.coalesce_max_gap_bytes;
+            let max_gap = if frontier.is_some() { gap } else { u64::MAX };
+            coalesce_block_ranges_where(blocks, gap, cap, max_gap, |source, start, end| {
+                !fenced(source, start, end)
+            })
+        };
         if self.fixed_coalescing {
-            return coalesce_block_ranges(blocks, self.cfg.coalesce_max_gap_bytes, cap);
+            return fixed(blocks);
         }
         let mut pools = BTreeMap::<_, Vec<_>>::new();
         for block in blocks {
@@ -2126,10 +2656,11 @@ impl Engine {
                     cap,
                     |source, start, end| {
                         let planned = &self.query.as_ref().unwrap().physical_offsets;
-                        planned
-                            .range((source, start)..(source, end))
-                            .next()
-                            .is_some()
+                        fenced(source, start, end)
+                            || planned
+                                .range((source, start)..(source, end))
+                                .next()
+                                .is_some()
                             || self.level_boundaries.get(&source).is_some_and(|bounds| {
                                 bounds
                                     .get(bounds.partition_point(|&off| off < start))
@@ -2138,10 +2669,145 @@ impl Engine {
                     },
                 )
             } else {
-                coalesce_block_ranges(blocks, self.cfg.coalesce_max_gap_bytes, cap)
+                fixed(blocks)
             });
         }
         spans
+    }
+
+    /// Retire units whose tile is now provably hidden. None of them has been
+    /// admitted, pinned a block, or reached the ready queue.
+    fn skip_units(&mut self, ranges: Vec<std::ops::Range<usize>>) {
+        let Some(q) = self.query.as_mut() else { return };
+        let (Some(plan), Some(f)) = (&q.plan, &mut q.frontier) else {
+            return;
+        };
+        let mut dead = BTreeSet::new();
+        for pos in ranges.into_iter().flatten() {
+            let unit = &plan.units[pos];
+            debug_assert!(!f.ready.contains(&pos) && !q.admitted_units.contains(&unit.id));
+            q.resident_candidates.remove(&pos);
+            f.skipped.insert(pos);
+            for key in unit.block_keys() {
+                let entry = f.uses.get_mut(&key).unwrap();
+                *entry = entry.saturating_sub(1);
+                let uses = *entry;
+                if uses == 0 && f.cancelled(plan, &key) {
+                    dead.insert(key);
+                }
+                if let Some(cb) = self.blocks.get_mut(&key) {
+                    cb.remaining_uses = uses;
+                }
+            }
+        }
+        self.release_dead_blocks(&dead);
+    }
+
+    /// Stop reading bytes no remaining unit needs. Unissued ranges drop them.
+    /// A GET is released to the speculative drain policy at the end of its
+    /// last live block, exactly like a superseded query's range.
+    fn release_dead_blocks(&mut self, dead: &BTreeSet<BlockKey>) {
+        if dead.is_empty() {
+            return;
+        }
+        let mut forget = Vec::new();
+        for span in &mut self.planned_ranges {
+            span.blocks.retain(|b| {
+                let live = !dead.contains(&b.key);
+                if !live {
+                    forget.push(b.key);
+                }
+                live
+            });
+            // Shrink only. A first-paint split shares one block descriptor
+            // between its prefix and suffix GETs.
+            if let Some(start) = span.blocks.iter().map(|b| b.offset).min() {
+                span.start = span.start.max(start);
+                span.end = span.end.min(
+                    span.blocks
+                        .iter()
+                        .map(|b| b.offset + u64::from(b.len))
+                        .max()
+                        .unwrap(),
+                );
+            }
+        }
+        self.planned_ranges.retain(|s| !s.blocks.is_empty());
+        for key in forget {
+            self.forget_block(key);
+        }
+        let mut changed = false;
+        let mut unissued = Vec::new();
+        let query = self.query.as_ref();
+        let frontier = query.and_then(|q| q.frontier.as_ref().zip(q.plan.as_ref()));
+        for (&id, fetch) in &mut self.fetches {
+            let FetchKind::CoalescedBlocks {
+                blocks,
+                finished,
+                cursor,
+                usage,
+                ..
+            } = fetch
+            else {
+                continue;
+            };
+            if matches!(usage, RangeUse::Detached)
+                || !blocks
+                    .iter()
+                    .zip(finished.iter())
+                    .any(|(b, done)| !done && dead.contains(&b.key))
+            {
+                continue;
+            }
+            let live_end = blocks
+                .iter()
+                .zip(finished.iter())
+                .filter(|(b, done)| {
+                    !**done && frontier.is_none_or(|(f, plan)| !f.cancelled(plan, &b.key))
+                })
+                .map(|(b, _)| b.offset + u64::from(b.len))
+                .max();
+            let end = match usage {
+                RangeUse::SharedUntil(end) => *end,
+                _ => u64::MAX,
+            };
+            match live_end {
+                Some(live) if live > *cursor => {
+                    if live < end {
+                        *usage = RangeUse::SharedUntil(live);
+                    }
+                }
+                _ => {
+                    *usage = RangeUse::Detached;
+                    changed = true;
+                    if self
+                        .pending_actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Fetch { id: fid, .. } if *fid == id))
+                    {
+                        unissued.push(id);
+                    }
+                }
+            }
+        }
+        // A GET still queued for the host has no network progress to keep.
+        for id in unissued {
+            self.pending_actions
+                .retain(|a| !matches!(a, Action::Fetch { id: fid, .. } if *fid == id));
+            self.discard_fetch(id, false);
+        }
+        if changed {
+            self.limit_detached();
+        }
+        let retain_warm = self.cfg.retain_warm;
+        for key in dead {
+            if self.blocks.get(key).is_some_and(|cb| {
+                cb.pins == 0 && !retain_warm && matches!(cb.state, BlockState::Complete { .. })
+            }) {
+                let cb = self.blocks.remove(key).unwrap();
+                Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+            }
+        }
     }
 
     fn evict_for(
@@ -2251,14 +2917,7 @@ impl Engine {
                     q.resident_candidates.insert(index);
                     continue;
                 }
-                if matches!(q.target, Target::Camera { .. }) {
-                    // Several tiles may become ready in one coalesced ingest. Their unit IDs
-                    // follow the manifest's center-out order, independent of TIFF byte offsets.
-                    let pos = q.ready_queue.partition_point(|queued| *queued < uid);
-                    q.ready_queue.insert(pos, uid);
-                } else {
-                    q.ready_queue.push_back(uid);
-                }
+                enqueue_ready(&mut q.ready_queue, uid, &q.target);
             }
         }
     }
@@ -2618,6 +3277,10 @@ impl Engine {
         // Unpin & decrement exact liveness. Completed blocks stay warm in the engine-wide LRU
         // cache when `cfg.retain_warm == true` (evicted only under arena pressure by `evict_for`).
         for key in deps_keys {
+            if let Some(f) = self.query.as_mut().and_then(|q| q.frontier.as_mut()) {
+                let uses = f.uses.get_mut(&key).unwrap();
+                *uses = uses.saturating_sub(1);
+            }
             let mut drop_now = false;
             if let Some(cb) = self.blocks.get_mut(&key) {
                 cb.pins = cb.pins.saturating_sub(1);
@@ -2672,6 +3335,20 @@ impl Engine {
         let token = self.alloc_frag_token();
         self.unreleased_frags.insert(token, out_size);
         if let (Some(tile), Some(data)) = (tile, strip) {
+            let q = self.query.as_mut()?;
+            if let (Some(f), Some(plan)) = (&mut q.frontier, &q.plan) {
+                let t = tile.tile_id as usize;
+                let skipped = f.observe(t, out_rect, &data, plan);
+                if let (Some((scene, spec, invalid)), Target::Mosaic { scenes, .. }, Some(program)) =
+                    (f.completed(t), &q.target, q.program.scalar())
+                {
+                    let key = (spec.primary_ifd, spec.tx, spec.ty);
+                    self.validity.insert(&scenes[scene].inputs, program, key, invalid);
+                }
+                if !skipped.is_empty() {
+                    self.skip_units(skipped);
+                }
+            }
             self.native_stats.strips += 1;
             self.native_stats.rows += u64::from(out_rect.height());
             return Some(Action::NativeStrip {

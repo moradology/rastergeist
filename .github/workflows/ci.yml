@@ -91,6 +91,48 @@ jobs:
           echo "node --test" $tests
           node --test $tests
 
+  browser:
+    name: WebGL2 Browser Suites (SwiftShader)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: browser
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-opt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build optimized WASM & static demo bundle
+        run: ./scripts/build-pages.sh
+      - name: Generate mosaic WebGL fixtures
+        run: cargo run --release --locked -p rg-sim --example mosaic_bench -- --webgl-fixtures js/demo/fixtures
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.65.2
+          npx playwright install --with-deps chromium
+      # The Playwright page suites check shader output against CPU oracles:
+      # seam/edge ownership, anisotropic footprints, df64 deep zoom, native
+      # streaming + sketch + Auto P2-P98, and the cross-UTM mosaic painter.
+      - name: Run WebGL2 page suites against the demo server
+        run: |
+          node js/demo/server.mjs > server.log 2>&1 &
+          for i in $(seq 1 50); do curl -sf -o /dev/null http://127.0.0.1:8787/map && break; sleep 0.2; done
+          for suite in native_raster native_aniso deep_zoom_precision native_stage3 native_mosaic; do
+            echo "::group::$suite"
+            node "js/tests/$suite.mjs" http://127.0.0.1:8787
+            echo "::endgroup::"
+          done
+
   gate:
     name: CI Gate
     if: always()
@@ -98,6 +140,7 @@ jobs:
       - changes
       - test
       - wasm
+      - browser
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

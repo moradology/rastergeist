@@ -1,0 +1,382 @@
+/**
+ * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
+ * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
+ */
+export declare const EARTH_SEARCH_V1_ENDPOINT = "https://earth-search.aws.element84.com/v1/search";
+/** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
+export declare const MAX_MOSAIC_SCENES = 256;
+/** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
+export declare const MAX_SCENE_INPUTS = 16;
+export interface RasterBandInfo {
+    nodata?: number | string | null;
+    data_type?: string;
+    spatial_resolution?: number;
+    scale?: number;
+    offset?: number;
+    unit?: string;
+}
+export interface StacAsset {
+    href: string;
+    type?: string;
+    title?: string;
+    roles?: string[];
+    "raster:bands"?: RasterBandInfo[];
+    [key: string]: unknown;
+}
+export interface StacItemProperties {
+    datetime?: string | null;
+    start_datetime?: string;
+    end_datetime?: string;
+    "eo:cloud_cover"?: number;
+    "grid:code"?: string;
+    "proj:epsg"?: number;
+    "proj:code"?: string;
+    [key: string]: unknown;
+}
+export interface StacItem {
+    id: string;
+    type?: "Feature";
+    bbox?: readonly number[];
+    geometry?: unknown;
+    properties: StacItemProperties;
+    assets: Record<string, StacAsset>;
+    collection?: string;
+}
+export interface StacFeatureCollection {
+    type: "FeatureCollection";
+    features: StacItem[];
+    context?: {
+        matched?: number;
+        returned?: number;
+        limit?: number;
+    };
+    numberMatched?: number;
+    numberReturned?: number;
+}
+export interface StacSearchRequest {
+    collections?: string[];
+    bbox?: [number, number, number, number];
+    datetime?: string;
+    limit?: number;
+    ids?: string[];
+    query?: Record<string, Record<string, unknown>>;
+    sortby?: Array<{
+        field: string;
+        direction: "asc" | "desc";
+    }>;
+}
+export interface StacDateRange {
+    start?: string | Date;
+    end?: string | Date;
+}
+export interface StacMosaicFilter {
+    /** Maximum acceptable `eo:cloud_cover` percentage (0..100, inclusive). */
+    maxCloudCover?: number;
+    /** Inclusive datetime window for `properties.datetime`. */
+    dateRange?: StacDateRange;
+    /** Priority criterion: `"cloud"` (lowest cloud cover on top) or `"newest"` (most recent on top). */
+    sortBy?: "cloud" | "newest";
+    /** Keep only the highest-priority item per `properties["grid:code"]` (default: true). */
+    dedupeByGridCode?: boolean;
+    /** Maximum number of scenes to retain after filtering and deduplication. */
+    maxScenes?: number;
+    /** Asset keys that must exist on every kept item (e.g. `["red", "nir"]`). */
+    requiredAssets?: readonly string[];
+    /** Require HTTPS URLs and GeoTIFF/COG asset types for required assets (default: true). */
+    requireCogHttps?: boolean;
+}
+export interface MosaicInputSpec {
+    url: string;
+    band?: number;
+    revision?: string;
+    assetKey: string;
+    scale: number;
+    addOffset: number;
+    offset: number;
+    nodata: number | string | null;
+}
+export interface MosaicSceneSpec {
+    /** Per-band COG inputs ordered to match formula indices `0..N-1`. */
+    inputs: MosaicInputSpec[];
+    /** EPSG:3857 envelope `[minX, minY, maxX, maxY]` used by the engine for off-screen scene culling. */
+    bounds3857?: [number, number, number, number];
+    /** STAC item identifier. */
+    id: string;
+    /** Native CRS EPSG code (e.g. `32610`, `32611`), if declared on the STAC item. */
+    epsg: number | null;
+    /** Cloud cover percentage from `eo:cloud_cover`, if present. */
+    cloudCover: number | null;
+    /** ISO-8601 acquisition timestamp from `properties.datetime`, if present. */
+    datetime: string | null;
+    /** Grid cell code from `properties["grid:code"]` (e.g. `MGRS-10SGH`), if present. */
+    gridCode: string | null;
+    /** 0-based painter's order index (`0` = bottom, `scenes.length - 1` = top). */
+    painterOrder: number;
+    /** First `raster:bands` entry extracted for each bound asset key. */
+    rasterBands: Record<string, RasterBandInfo | null>;
+}
+/** One band input of a client mosaic scene (`normalizeMosaic` input shape). */
+export interface ClientMosaicInput {
+    url: string;
+    band: number;
+    revision?: string;
+}
+/**
+ * Exactly what `RastergeistClient.render({ mosaic })` / `normalizeMosaic` accept for one scene:
+ * per-band inputs (formula indices `0..N-1`) and an optional EPSG:3857 culling envelope.
+ */
+export interface ClientMosaicScene {
+    inputs: ClientMosaicInput[];
+    bounds3857?: [number, number, number, number];
+}
+/** A STAC item the builder deliberately left out of the mosaic. */
+export interface ExcludedScene {
+    id: string;
+    reason: "missing-asset" | "band-scaling" | "scene-cap";
+}
+export interface FormulaBandBinding {
+    idx: number;
+    scale: number;
+    addOffset: number;
+}
+export type FormulaBandEnv = Record<string, FormulaBandBinding>;
+export interface BuildMosaicOptions {
+    /** Ordered STAC asset keys to bind as formula inputs `0..N-1` (default: `["red", "nir"]`). */
+    assets?: readonly string[];
+    /** Optional mapping from asset key to formula variable name (defaults to asset key). */
+    bandNames?: Record<string, string>;
+    /** Optional STAC filter; when provided, `filterAndOrderStacItems` is applied automatically. */
+    filter?: StacMosaicFilter;
+}
+export interface BuiltMosaic {
+    /**
+     * The render payload: pass as `client.render({ mosaic, formula, env: formulaEnv, ... })`.
+     * Painter order, bottom first, index-aligned with `scenes`; carries only the fields
+     * `normalizeMosaic` reads (`inputs[].url/band/revision`, `bounds3857`).
+     */
+    mosaic: ClientMosaicScene[];
+    /**
+     * Scene metadata for UIs (STAC id, EPSG, cloud cover, date, grid code, painter index,
+     * `raster:bands`), painter order bottom first. `normalizeMosaic` also accepts these
+     * objects and ignores every field other than `inputs` and `bounds3857`.
+     */
+    scenes: MosaicSceneSpec[];
+    /**
+     * Items left out: a required asset is missing, `raster:bands` scale/offset differ from the
+     * top scene (a mosaic shares one formula env, so mixed scaling would mis-scale pixels), or
+     * more than `MAX_MOSAIC_SCENES` scenes (the bottom-most are dropped).
+     */
+    excluded: ExcludedScene[];
+    /** Union EPSG:3857 bounding box across all selected scenes, or `null` if empty. */
+    bounds3857: [number, number, number, number] | null;
+    /** Sorted unique EPSG codes represented in `scenes` (e.g. `[32610, 32611]`). */
+    epsgCodes: number[];
+    /** Formula variable bindings (`{ idx, scale, addOffset }`) ready for `compileFormula`. */
+    formulaEnv: FormulaBandEnv;
+    /** Number of items received before filtering. */
+    inputCount: number;
+    /** Number of scenes retained in `scenes`. */
+    filteredCount: number;
+}
+export declare function lonLatTo3857(lon: number, lat: number): [number, number];
+export declare function epsg3857ToLonLat(x: number, y: number): [number, number];
+export declare function bounds3857ToBbox4326(bounds3857: readonly [number, number, number, number]): [number, number, number, number];
+export declare function bboxesIntersect(a: readonly [number, number, number, number], b: readonly [number, number, number, number]): boolean;
+export declare function bboxContains(outer: readonly [number, number, number, number], inner: readonly [number, number, number, number]): boolean;
+/**
+ * Strictly pre-filter STAC items to those whose projected EPSG:3857 bbox
+ * intersects `viewportBounds3857`. Items without a valid bbox are excluded
+ * so off-screen scenes never trigger TIFF header probes in WASM.
+ */
+export declare function selectVisibleItems(items: readonly StacItem[], viewportBounds3857: readonly [number, number, number, number]): StacItem[];
+export declare function bboxTo3857(bbox: readonly number[] | undefined): [number, number, number, number] | undefined;
+export declare function extractEpsg(item: StacItem): number | null;
+export declare function isCogAsset(asset: StacAsset | undefined, requireHttps?: boolean): boolean;
+/** True for rejections caused by an abort signal (`AbortError`), not a timeout or HTTP error. */
+export declare function isAbortError(err: unknown): boolean;
+/** True for rejections caused by `timeoutMs` elapsing (`TimeoutError`). */
+export declare function isTimeoutError(err: unknown): boolean;
+export interface SearchStacOptions {
+    /** Forwarded to `fetch`; aborting it rejects with the signal's reason. */
+    signal?: AbortSignal;
+    /**
+     * Abort the request (headers and body) after this many ms and reject with a `TimeoutError`
+     * (see `isTimeoutError`). `0`, `Infinity` or absent: no timeout.
+     */
+    timeoutMs?: number;
+}
+/**
+ * Query any STAC API `/search` endpoint via HTTP POST. With `timeoutMs` (or an aborted
+ * `signal`), the returned promise rejects promptly even if `fetchImpl` ignores its signal.
+ */
+export declare function searchStac(endpoint: string, req: StacSearchRequest, fetchImpl?: typeof fetch, opts?: SearchStacOptions): Promise<StacFeatureCollection>;
+/**
+ * Filter, deduplicate, cap, and order STAC items into painter's order
+ * (`result[0]` = lowest priority / bottom, `result[n - 1]` = highest priority / top).
+ */
+export declare function filterAndOrderStacItems(items: readonly StacItem[], filter?: StacMosaicFilter): StacItem[];
+/**
+ * Convert painter-ordered STAC items (bottom first, as `filterAndOrderStacItems` returns
+ * them) into the `mosaic` option of `RastergeistClient.render()`, plus scene metadata, union
+ * EPSG:3857 bounds, unique EPSG codes, and `compileFormula`-ready band bindings.
+ *
+ * The client applies one formula env to every scene, so scenes whose `raster:bands`
+ * scale/offset differ from the top scene's are excluded rather than mis-scaled. At most
+ * `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
+ */
+export declare function buildRastergeistMosaic(items: readonly StacItem[], opts?: BuildMosaicOptions): BuiltMosaic;
+export interface LazyStacCatalogOptions {
+    endpoint?: string;
+    collections?: string[];
+    limit?: number;
+    query?: Record<string, Record<string, unknown>>;
+    datetime?: string;
+    /** Fractional padding added to each queried EPSG:3857 viewport (default: 0.25). */
+    padFraction?: number;
+    fetchImpl?: typeof fetch;
+    /**
+     * Maximum cached items (default: 2000). Beyond it the least-recently-used items (inserted,
+     * re-fetched or returned by `visibleItems` least recently) are evicted, and every covered
+     * region whose search returned an evicted item stops counting as covered.
+     */
+    maxItems?: number;
+    /**
+     * Maximum remembered covered regions (default: 256). Regions contained in a newer region are
+     * merged into it; beyond the cap the least-recently-hit region is forgotten (a later pan there
+     * simply re-queries).
+     */
+    maxRegions?: number;
+    /**
+     * Per-request timeout in ms (default: 15000; `0` or `Infinity` disables). A timed-out search
+     * rejects every caller waiting on it with a `TimeoutError`.
+     */
+    timeoutMs?: number;
+}
+/**
+ * The search parameters (besides the bbox) that key coverage and in-flight sharing. Pass the
+ * same values to `isCovered`, `ensureCoverage` and `visibleItems`.
+ */
+export interface CoverageQuery {
+    /** Optional cloud cover upper bound pushed down to the STAC API query. */
+    maxCloudCover?: number;
+    /** Optional STAC datetime filter string (default: the catalog's `datetime`). */
+    datetime?: string;
+    /** Override per-request feature limit. */
+    limit?: number;
+}
+export interface EnsureCoverageOptions extends CoverageQuery {
+    /** Force a fresh STAC API request even if the viewport is already covered. */
+    force?: boolean;
+    /**
+     * Abandons this call: it rejects at once with the signal's reason (an `AbortError` unless the
+     * signal carries another error). The underlying search is aborted only once every caller
+     * sharing it has abandoned it; callers that passed no signal keep it alive.
+     */
+    signal?: AbortSignal;
+    /** Timeout for a search this call starts (default: the catalog's `timeoutMs`). */
+    timeoutMs?: number;
+}
+export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
+    /** Restrict the cached items to those matching these search parameters (see `visibleItems`). */
+    query?: CoverageQuery;
+}
+export interface EnsureCoverageResult {
+    fetched: boolean;
+    /** True when this call joined a search another caller had already started. */
+    shared: boolean;
+    added: number;
+    totalCached: number;
+    stacQueries: number;
+    cacheHits: number;
+}
+/**
+ * In-memory spatial cache of discovered `StacItem`s keyed by `id` for lazy global
+ * pan/zoom coverage. Tracks queried EPSG:3857 regions so panning within already-covered
+ * bounds makes 0 STAC API calls, and strictly pre-filters items by bbox intersection
+ * before building `render({ mosaic })` payloads so the engine never probes off-screen COGs.
+ *
+ * Invariants:
+ * - Bounded memory: at most `maxItems` items (true LRU, touched on insert and visibility) and
+ *   `maxRegions` covered regions.
+ * - Coverage never lies: coverage is keyed by the search parameters (`CoverageQuery`: cloud
+ *   cap, datetime, limit, plus the catalog's collections and query). A region covers a request
+ *   only if it was searched with exactly the same parameters, or if its search was complete (not
+ *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
+ *   loose, so its results are a superset. A stricter search never covers a looser one. A region
+ *   also counts only while every item its search returned is still cached; evicting one drops it.
+ * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
+ *   in-flight search's padded bounds (exactly the same search parameters) share it.
+ * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
+ *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
+ *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
+ * - Items are treated as immutable: their EPSG:3857 bbox, timestamp and cloud cover are derived
+ *   once on insert, so culling and sorting never repeat projection or date parsing.
+ */
+export declare class LazyStacCatalog {
+    private readonly endpoint;
+    private readonly collections;
+    private readonly limit;
+    private readonly baseQuery?;
+    private readonly baseDatetime?;
+    private readonly padFraction;
+    private readonly fetchImpl;
+    private readonly maxItems;
+    private readonly maxRegions;
+    private readonly timeoutMs;
+    /** Insertion order is recency order: the first entry is the least recently used. */
+    private readonly itemsById;
+    /** Least recently hit first. */
+    private fetchedRegions;
+    private readonly inFlight;
+    private readonly metaOf;
+    stacQueries: number;
+    cacheHits: number;
+    /** `ensureCoverage` calls that joined an in-flight search instead of issuing a POST. */
+    sharedRequests: number;
+    /** Items evicted by the `maxItems` bound. */
+    evictedItems: number;
+    constructor(opts?: LazyStacCatalogOptions);
+    get size(): number;
+    /** Number of remembered covered regions. */
+    get regionCount(): number;
+    /** Number of STAC searches currently in flight. */
+    get pendingRequests(): number;
+    allItems(): StacItem[];
+    /** Aborts every in-flight search (waiters reject with an `AbortError`) and empties the cache. */
+    clear(): void;
+    /** Aborts every in-flight search; all of their waiters reject with an `AbortError`. */
+    abort(): void;
+    /**
+     * True when a remembered region contains the viewport and was searched with parameters that
+     * cover `query` (see the class invariants). Pass the same `query` as to `ensureCoverage`.
+     */
+    isCovered(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): boolean;
+    private coveredBy;
+    /**
+     * Insert `items` into the cache. With `coveredBounds3857`, the caller asserts they are every
+     * item matching `query` (default: the catalog's base search) inside those bounds, so the
+     * region then counts as covered for `query` and any stricter cloud cap.
+     */
+    addItems(items: readonly StacItem[], coveredBounds3857?: readonly [number, number, number, number], query?: CoverageQuery): number;
+    private newRegion;
+    private cacheItems;
+    ensureCoverage(viewportBounds3857: readonly [number, number, number, number], opts?: EnsureCoverageOptions): Promise<EnsureCoverageResult>;
+    /**
+     * Cached items whose bbox intersects the viewport and that match `query` as the STAC API would
+     * filter them: `maxCloudCover` drops items above the cap or without `eo:cloud_cover`, and
+     * `datetime` (an instant or `start/end` interval, open ends `..`) drops items whose acquisition
+     * time lies outside it. Absent fields do not filter. Returned items are LRU-touched.
+     */
+    visibleItems(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): StacItem[];
+    buildVisibleMosaic(viewportBounds3857: readonly [number, number, number, number], opts?: BuildVisibleMosaicOptions): BuiltMosaic;
+    /** Resolve `query` against the catalog's collections, limit, datetime and base query. */
+    private searchParams;
+    private result;
+    private startSearch;
+    private wait;
+    /** One waiter abandoned `search`; abort the request once nobody is waiting for it. */
+    private release;
+    private addRegion;
+    private detachRegion;
+    private evictItems;
+}

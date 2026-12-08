@@ -76,6 +76,8 @@ pub struct PointInspection {
     /// Primary input's raw decoded sample at full `f64` precision. Equals the nodata sentinel when
     /// that pixel is nodata; `NaN` when its block is sparse.
     pub raw: f64,
+    /// Painter index of the mosaic scene that produced this readout (0 for a single layer).
+    pub scene: u32,
     /// RGB queries only: the three channel expression outputs before the display stretch
     /// (`NaN` for an invalid channel).
     pub rgb: Option<[f64; 3]>,
@@ -403,6 +405,7 @@ fn inspect(
             src_y: primary.py,
             ifd: primary.ifd,
             raw,
+            scene: 0,
             rgb: None,
             rgba: None,
         };
@@ -487,25 +490,38 @@ impl Engine {
         }
         let x = (x + MERCATOR_CAP).rem_euclid(WORLD) - MERCATOR_CAP;
         let fallback;
-        let (inputs, program) = match &self.inspect_ctx {
-            Some((inputs, program)) => (inputs.as_slice(), program),
+        let (groups, program) = match &self.inspect_ctx {
+            Some((groups, program)) => (groups.as_slice(), program),
             None => {
                 fallback = (
-                    [InputBinding::auto(*self.sources.keys().next()?, 0)],
+                    [vec![InputBinding::auto(*self.sources.keys().next()?, 0)]],
                     QueryProgram::Scalar(self.identity_program.clone()),
                 );
                 (fallback.0.as_slice(), &fallback.1)
             }
         };
-        inspect(
-            &self.sources,
-            &self.blocks,
-            &mut self.crs_cache,
-            &mut self.frame,
-            inputs,
-            program,
-            x,
-            y,
-        )
+        // A mosaic draws the topmost scene with a valid value. Without one,
+        // report the topmost scene covering the point (an invalid hit).
+        let mut covering = None;
+        for (scene, inputs) in groups.iter().enumerate().rev() {
+            let Some(mut hit) = inspect(
+                &self.sources,
+                &self.blocks,
+                &mut self.crs_cache,
+                &mut self.frame,
+                inputs,
+                program,
+                x,
+                y,
+            ) else {
+                continue;
+            };
+            hit.scene = scene as u32;
+            if hit.valid {
+                return Some(hit);
+            }
+            covering.get_or_insert(hit);
+        }
+        covering
     }
 }

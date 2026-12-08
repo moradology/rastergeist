@@ -7,6 +7,9 @@ const VERTEX_BYTES = 24; // vec2 offset high, vec2 offset low, vec2 pixel
 const BG = [0.043, 0.059, 0.090];
 const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
 const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
+// Mosaic manifests (rg_plan MOSAIC_MAGIC, version 2) prefix the single-view
+// header with [magic, version] and append each record's painter scene index.
+const MOSAIC_MAGIC = 0x52474d32;
 // Both RGBA8 and R32UI use four bytes per texel, including the one-texel gutter.
 const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
 // Shared GLSL chunks. Hosts that draw the same native tiles in another WebGL2
@@ -144,6 +147,8 @@ uniform vec3 u_bg;
 uniform float u_ready;
 uniform int u_max_taps;
 uniform bool u_bilinear, u_discrete;
+// Mosaic painters let a lower scene show through this scene's nodata.
+uniform bool u_reveal;
 out vec4 color;
 ${COLOR_LOOKUP_GLSL}
 ${SCALAR_SAMPLING_GLSL}
@@ -153,7 +158,11 @@ void main() {
   ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
   if (float(own.y) >= u_ready) discard;
   uint word = texelFetch(u_tile, own+1, 0).r;
-  if (word == 0u) { color = vec4(u_bg, 1.); return; }
+  if (word == 0u) {
+    if (u_reveal) discard;
+    color = vec4(u_bg, 1.);
+    return;
+  }
   float value = decode(word);
   if (u_discrete) {
     float r = floor(value + 0.5);
@@ -578,6 +587,28 @@ export class NativeRenderer {
     this.cpuBytes = 0;
     this.byteCap = this.defaultByteCap;
     this.isRgba = false;
+    // Mosaic mode: painter-ordered scene keys (bottom first). Tiles are keyed by
+    // their scene's input bindings, so inserting or reordering scenes keeps residency.
+    this.sceneKeys = null;
+    this.sceneOrder = new Map();
+    this.viewSerial = 0;
+    this.settled = false;
+  }
+
+  // Select single-view (null) or mosaic mode with each scene's binding key, bottom first.
+  // Call before have() and before the query's manifest arrives.
+  setScenes(keys) {
+    const mosaic = Array.isArray(keys);
+    if (mosaic !== Boolean(this.sceneKeys)) this.clear();
+    this.sceneKeys = mosaic ? keys.map(String) : null;
+    this.sceneOrder = new Map();
+    this.sceneKeys?.forEach((key, i) => { if (!this.sceneOrder.has(key)) this.sceneOrder.set(key, i); });
+    this.rebuildDrawTiles();
+  }
+
+  tileKey(prefix, ifd, tx, ty) {
+    const key = ifd + "/" + tx + "/" + ty;
+    return prefix == null ? key : prefix + "|" + key;
   }
 
   syncDrawable() {
@@ -646,12 +677,22 @@ export class NativeRenderer {
     for (const t of this.visible) {
       if (t && t.genRows === t.h) t.complete = true;
     }
+    // A finished mosaic has every fine tile resident. Its coarse underlays would
+    // otherwise show through the fine level's nodata, since mosaic painters discard it.
+    if (this.sceneKeys) {
+      this.settled = true;
+      this.rebuildDrawTiles();
+    }
   }
 
+  // Resident tile records: [ifd, tx, ty] per tile, or [scene, ifd, tx, ty] in mosaic mode
+  // (the scene index in the current painter order, for rg_submit_native_mosaic_3857).
   have() {
     const keys = [];
     for (const t of this.tiles.values()) {
-      if (t.complete) keys.push(t.ifd, t.tx, t.ty);
+      if (!t.complete) continue;
+      if (!this.sceneKeys) keys.push(t.ifd, t.tx, t.ty);
+      else if (this.sceneOrder.has(t.prefix)) keys.push(this.sceneOrder.get(t.prefix), t.ifd, t.tx, t.ty);
     }
     return keys;
   }
@@ -706,7 +747,8 @@ export class NativeRenderer {
 
   trim(bounds) {
     for (const [key, t] of this.tiles) {
-      if (t.ifd !== this.ifd || !(bounds ? intersects(t, bounds) : this.visible.includes(t))) {
+      const level = this.sceneKeys ? !this.drawable(t) || t.level !== 0 : t.ifd !== this.ifd;
+      if (level || !(bounds ? intersects(t, bounds) : this.visible.includes(t))) {
         this.evict(key, t);
       }
     }
@@ -717,9 +759,21 @@ export class NativeRenderer {
     this.rebuildDrawTiles();
   }
 
+  // Mosaic tiles draw only as part of the current view and scene set.
+  drawable(t) {
+    return t.tex && t.view === this.viewSerial && this.sceneOrder.has(t.prefix) && (t.level === 0 || !this.settled);
+  }
+
   rebuildDrawTiles() {
     const out = this.drawTiles ??= [];
     out.length = 0;
+    if (this.sceneKeys) {
+      // Painter order: scenes bottom to top, each scene's coarse underlay before its fine level.
+      for (const t of this.tiles.values()) if (this.drawable(t)) out.push(t);
+      const order = this.sceneOrder;
+      out.sort((a, b) => order.get(a.prefix) - order.get(b.prefix) || b.level - a.level);
+      return;
+    }
     if (this.underlayIfd != null) {
       for (const t of this.tiles.values()) if (t.tex && t.ifd === this.underlayIfd) out.push(t);
     }
@@ -745,13 +799,46 @@ export class NativeRenderer {
     return grid;
   }
 
+  /** Install a manifest synchronously (see `manifestSteps`). */
   manifest(bytes, fitFramebuffer) {
+    for (const _ of this.manifestSteps(bytes, fitFramebuffer));
+  }
+
+  /**
+   * Incremental manifest installation: a generator that yields after the
+   * budget/eviction prelude and after each tile's geometry and texture are
+   * created, so a host can spread 16-64-scene manifests over frame slices.
+   * Until it completes, `installing` is true and `draw()` must not be called:
+   * evicted tiles may still be referenced by the previous draw list. The
+   * WebGL drawing buffer is preserved, so the last frame stays on screen.
+   */
+  *manifestSteps(bytes, fitFramebuffer) {
+    this.installing = true;
+    try {
+      yield* this._installManifest(bytes, fitFramebuffer);
+    } finally {
+      this.installing = false;
+    }
+  }
+
+  *_installManifest(bytes, fitFramebuffer) {
     this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
-    const count = word(0), vertexBase = 24 + 80 * count;
-    const indexBase = vertexBase + VERTEX_BYTES * word(20);
+    const mosaic = bytes.byteLength >= 8 && word(0) === MOSAIC_MAGIC;
+    if (mosaic && word(4) !== 2) throw Error("Unsupported mosaic manifest version " + word(4));
+    if (mosaic !== Boolean(this.sceneKeys)) throw Error("Manifest does not match the renderer's mosaic mode");
+    // Header word offsets below are relative to `head`; records start at `head + 24`.
+    const head = mosaic ? 8 : 0, stride = mosaic ? 84 : 80, first = head + 24;
+    const count = word(head), vertexBase = first + stride * count;
+    const indexBase = vertexBase + VERTEX_BYTES * word(head + 20);
+    const prefixOf = (p) => {
+      if (!mosaic) return null;
+      const prefix = this.sceneKeys[word(p + 80)];
+      if (prefix === undefined) throw Error("Mosaic manifest scene index out of range");
+      return prefix;
+    };
     // Reserve the new visible set before allocating. Evict offscreen results in
     // Map order so a pan never needs both full working sets at once.
     const entries = [], wanted = new Set(), grids = new Map();
@@ -768,12 +855,12 @@ export class NativeRenderer {
     const fits = () => total <= this.byteCap;
     this.skipped = new Set();
     for (let i = 0; i < count; i++) {
-      const p = 24 + i * 80, w = word(p + 16), h = word(p + 20);
+      const p = first + i * stride, w = word(p + 16), h = word(p + 20);
       if (Math.max(w, h) + 2 > this.capabilities?.maxTextureSize) {
         if (word(p + 72) === 1) { this.skipped.add(word(p)); continue; }
         throw new NativeBudgetError("Padded native tile exceeds MAX_TEXTURE_SIZE");
       }
-      const key = [word(p + 4), word(p + 8), word(p + 12)].join("/");
+      const key = this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12));
       entries.push({ key, w, h, id: word(p), cells: word(p + 76), underlay: word(p + 72) === 1,
         bytes: textureBytes(w, h) + word(p + 44) * VERTEX_BYTES + (word(p + 76) & 0x80000000 ? word(p + 52) * 2 : 0) });
       wanted.add(key);
@@ -813,21 +900,26 @@ export class NativeRenderer {
       if (t.w !== entry.w || t.h !== entry.h) this.evict(entry.key, t);
       else if (t.cells !== entry.cells) this.dropGeometry(t);
     }
-    this.cells = word(4);
+    this.cells = word(head + 4);
     this.underlayIfd = null;
-    this.rowStreaming = !!word(12);
-    this.ifd = word(16);
+    this.rowStreaming = !!word(head + 12);
+    this.ifd = word(head + 16);
     this.visible = [];
+    this.viewSerial++;
+    this.settled = false;
+    yield;
     for (let i = 0; i < count; i++) {
-      const p = 24 + i * 80, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
-      const w = word(p + 16), h = word(p + 20), key = [ifd, tx, ty].join("/");
+      if (i) yield;
+      const p = first + i * stride, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
+      const prefix = prefixOf(p), w = word(p + 16), h = word(p + 20), key = this.tileKey(prefix, ifd, tx, ty);
       const nv = word(p + 44), ni = word(p + 52), cells = word(p + 76);
       if (this.skipped.has(id)) { this.visible[id] = null; continue; }
-      if (word(p + 72) === 1) this.underlayIfd = ifd;
+      if (word(p + 72) === 1 && !mosaic) this.underlayIfd = ifd;
       let t = this.tiles.get(key);
       if (!t) {
         t = {
           key,
+          prefix,
           ifd,
           tx,
           ty,
@@ -899,6 +991,8 @@ export class NativeRenderer {
         this.neighbours(t, (other, dx, dy) => this.copyEdge(other, t, -dx, -dy, 0, other.readyRows));
       }
       t.genRows = 0;
+      t.level = word(p + 72);
+      t.view = this.viewSerial;
       this.tiles.delete(key);
       this.tiles.set(key, t);
       this.visible[id] = t;
@@ -910,7 +1004,7 @@ export class NativeRenderer {
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         if (!dx && !dy) continue;
-        const other = this.tiles.get([t.ifd, t.tx + dx, t.ty + dy].join("/"));
+        const other = this.tiles.get(this.tileKey(t.prefix, t.ifd, t.tx + dx, t.ty + dy));
         if (other?.tex) visit(other, dx, dy);
       }
     }
@@ -950,7 +1044,7 @@ export class NativeRenderer {
     const comps = this.isRgba ? 4 : 1;
     if (!t && this.skipped?.has(id)) return false;
     if (
-      !t || t.key !== [ifd, tx, ty].join("/") || format !== expectedFormat || w !== t.w || h !== t.h ||
+      !t || t.ifd !== ifd || t.tx !== tx || t.ty !== ty || format !== expectedFormat || w !== t.w || h !== t.h ||
       row !== t.genRows || !rows || row + rows > h || values.length !== rows * w * comps
     ) {
       throw Error("Native strip differs from manifest or row sequence");
@@ -1027,28 +1121,48 @@ export class NativeRenderer {
   // underlay, rows past the ready frontier fall through (the shader discards them), and nodata
   // texels are opaque hits with `valid: false`. Inverts the drawn df64 mesh, so curved
   // polar/UTM tiles resolve exactly. Always null for RGBA8 layers (see `cpuBytes`).
+  // Mosaic painters discard nodata, so the topmost valid drawn texel wins there; a location
+  // every covering painter leaves nodata reports the topmost one. `scene` is its painter index.
   lookup(x, y) {
     if (this.isRgba || !(Math.abs(y) < CAP)) return null;
+    if (this.sceneKeys) {
+      let hidden = null;
+      for (let j = this.drawTiles.length - 1; j >= 0; j--) {
+        const hit = this.hit(this.drawTiles[j], x, y);
+        if (!hit) continue;
+        if (hit.valid) return hit;
+        hidden ??= hit;
+      }
+      return hidden;
+    }
     const levels = this.underlayIfd == null ? [this.ifd] : [this.ifd, this.underlayIfd];
     for (const ifd of levels) {
       for (const t of this.tiles.values()) {
-        if (t.ifd !== ifd || !t.tex || !t.values || !t.mesh || !t.readyRows) continue;
-        const [left, bottom, right, top] = t.bbox;
-        const ly = y - t.origin[1];
-        if (ly < bottom || ly > top) continue;
-        let lx = x - t.origin[0];
-        lx -= Math.round((lx - (left + right) / 2) / WORLD) * WORLD;
-        if (lx < left || lx > right) continue;
-        const px = meshPixel(t.mesh, t.indices, t.ni, lx, ly);
-        if (!px) continue;
-        const col = Math.min(t.w - 1, Math.max(0, Math.floor(px[0])));
-        const row = Math.min(t.h - 1, Math.max(0, Math.floor(px[1])));
-        if (row >= t.readyRows) continue;
-        const value = decodeR32ui(t.values[row * t.w + col]);
-        return { value, valid: !Number.isNaN(value), ifd: t.ifd, tx: t.tx, ty: t.ty, col, row };
+        if (t.ifd !== ifd) continue;
+        const hit = this.hit(t, x, y);
+        if (hit) return hit;
       }
     }
     return null;
+  }
+
+  hit(t, x, y) {
+    if (!t.tex || !t.values || !t.mesh || !t.readyRows) return null;
+    const [left, bottom, right, top] = t.bbox;
+    const ly = y - t.origin[1];
+    if (ly < bottom || ly > top) return null;
+    let lx = x - t.origin[0];
+    lx -= Math.round((lx - (left + right) / 2) / WORLD) * WORLD;
+    if (lx < left || lx > right) return null;
+    const px = meshPixel(t.mesh, t.indices, t.ni, lx, ly);
+    if (!px) return null;
+    const col = Math.min(t.w - 1, Math.max(0, Math.floor(px[0])));
+    const row = Math.min(t.h - 1, Math.max(0, Math.floor(px[1])));
+    if (row >= t.readyRows) return null;
+    const value = decodeR32ui(t.values[row * t.w + col]);
+    const hit = { value, valid: !Number.isNaN(value), ifd: t.ifd, tx: t.tx, ty: t.ty, col, row };
+    if (this.sceneKeys) hit.scene = this.sceneOrder.get(t.prefix);
+    return hit;
   }
 
   draw(bounds, width, height, showMesh) {
@@ -1080,6 +1194,7 @@ export class NativeRenderer {
         gl.uniform1i(pass.u_max_taps, this.maxTaps);
         gl.uniform1i(pass.u_tile, 0);
         if (!this.isRgba) {
+          gl.uniform1i(pass.u_reveal, +Boolean(this.sceneKeys));
           gl.uniform2fv(pass.u_ramp, this.ramp);
           gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
           gl.uniform1i(pass.u_lut, 1);

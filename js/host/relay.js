@@ -62,8 +62,8 @@ export function relayRendererClass(NativeRenderer) {
         table ? [table.buffer] : [], table ? table.byteLength : 0);
     }
 
-    manifest(bytes, fitFramebuffer) {
-      super.manifest(bytes, fitFramebuffer);
+    *manifestSteps(bytes, fitFramebuffer) {
+      yield* super.manifestSteps(bytes, fitFramebuffer);
       const blob = copy(bytes);
       this.sink.op({ op: "manifest", bytes: blob, byteCap: this.byteCap, check: this.check() },
         [blob.buffer], blob.byteLength);

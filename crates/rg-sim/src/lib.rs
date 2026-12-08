@@ -53,11 +53,21 @@ pub struct SimNet {
     rng: Rng,
     min_chunk: usize,
     max_chunk: usize,
+    /// Work budget of every `Engine::poll` (default unlimited).
+    poll_budget: WorkBudget,
 }
 
 impl SimNet {
+    /// Poll the engine with `budget` instead of `WorkBudget::UNLIMITED`, as a
+    /// frame-sliced host does. Small budgets exercise incremental planning.
+    pub fn with_poll_budget(mut self, budget: WorkBudget) -> Self {
+        self.poll_budget = budget;
+        self
+    }
+
     pub fn new(seed: u64, min_chunk: usize, max_chunk: usize) -> Self {
         Self {
+            poll_budget: WorkBudget::UNLIMITED,
             files: BTreeMap::new(),
             etags: BTreeMap::new(),
             inflight: BTreeMap::new(),
@@ -120,7 +130,7 @@ impl SimNet {
         loop {
             // Drain all immediately ready actions from the engine before pumping more network bytes.
             loop {
-                match engine.poll(WorkBudget::UNLIMITED) {
+                match engine.poll(self.poll_budget) {
                     Action::Fetch {
                         id,
                         source,

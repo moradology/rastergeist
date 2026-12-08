@@ -30,10 +30,18 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     }
   }
   const send = (type, payload = {}) => worker.postMessage({ type, ...payload });
+  // The bilinear oracle assumes full quality. Under load the mobile governor may
+  // shed taps (maxTaps 1 disables bilinear) or resolution, so wait for it to
+  // recover on the paused stream before comparing. Older workers report no level.
   async function pixels() {
-    const frame = await receive("pixels", () => send("readPixels"));
-    assert(frame.glError === 0, `Native draw/readPixels GL error ${frame.glError}`); // gl.NO_ERROR
-    return frame;
+    for (let i = 0; ; i++) {
+      const frame = await receive("pixels", () => send("readPixels"));
+      assert(frame.glError === 0, `Native draw/readPixels GL error ${frame.glError}`); // gl.NO_ERROR
+      const taps = frame.counters?.maxTaps;
+      if ((taps === undefined || taps === 24) && frame.width === W) return frame;
+      assert(i < 100, `Renderer did not recover full quality (maxTaps ${taps}, width ${frame.width})`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
   const W = 256;
   const sources = [base + "/fixtures/seam_3857.tif"];
@@ -217,7 +225,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   };
 }
 
-if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
+export async function runBrowser(verify, helpers = []) {
   const { chromium } = await import("playwright");
   const base = process.argv[2] ?? "http://127.0.0.1:8787";
   const browser = await chromium.launch({
@@ -230,7 +238,10 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
   try {
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");
-    await page.addScriptTag({ content: "window.verifyNative = " + verifyNative.toString() });
+    for (const helper of helpers) {
+      await page.addScriptTag({ content: "window." + helper.name + " = " + helper.toString() });
+    }
+    await page.addScriptTag({ content: "window.verifyNative = " + verify.toString() });
     console.log(
       await page.evaluate(async (base) => {
         const { compileFormula } = await import(base + "/host/expr.js");
@@ -250,9 +261,22 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
         }
       }, base),
     );
+    const pageErrors = [];
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+    page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
     await page.goto(base + "/map#scene=tilted&mode=native");
     const auto = page.getByRole("button", { name: "Auto P2–P98" });
-    await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
+    try {
+      await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
+    } catch (err) {
+      const diag = await page.evaluate(() => ({
+        status: document.getElementById("status")?.textContent,
+        hist: document.getElementById("histogramStats")?.textContent,
+        fallback: !document.getElementById("fallback")?.hidden,
+        nativePressed: document.getElementById("native")?.getAttribute("aria-pressed"),
+      })).catch(() => null);
+      throw Error(`${err.message} | diag=${JSON.stringify(diag)} | errors=${JSON.stringify(pageErrors)}`);
+    }
     const spark = page.locator("#histogramSpark");
     const before = await spark.evaluate(canvas => canvas.toDataURL());
     await auto.click();
@@ -264,4 +288,8 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
   } finally {
     await browser.close();
   }
+}
+
+if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
+  await runBrowser(verifyNative);
 }

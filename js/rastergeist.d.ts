@@ -164,7 +164,7 @@ export declare function formatHashState(state: HashStateInput): string;
 // ----- Client -----
 
 export type RenderMode = "native" | "patches";
-export type RenderType = "nativeTiles3857" | "viewport3857" | "xyzTile" | "run";
+export type RenderType = "nativeTiles3857" | "nativeMosaic3857" | "viewport3857" | "xyzTile" | "run";
 
 export interface StyleOptions {
   /** Alias of `rampKind`; accepts names. */
@@ -202,6 +202,20 @@ export interface SourceInput {
   revision?: string | number;
 }
 
+/**
+ * One painter scene of a native mosaic: a COG URL, one source, or several band inputs on the
+ * same grid (an expression's `b0`, `b1`, … bind to them in order). Optional `bounds3857` lets
+ * the planner skip scenes outside the viewport without reading their headers.
+ */
+export type MosaicScene =
+  | string
+  | (SourceInput & { bounds3857?: Bounds3857 })
+  | { inputs: SourceInput[]; bounds3857?: Bounds3857 };
+/** Max scenes per mosaic. */
+export declare const MAX_MOSAIC_SCENES: 256;
+/** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
+export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
+
 export interface RenderOptions extends StyleOptions {
   /** Defaults to the client's current mode. */
   mode?: RenderMode;
@@ -209,6 +223,15 @@ export interface RenderOptions extends StyleOptions {
   type?: RenderType;
   sources?: string[];
   inputs?: SourceInput[];
+  /**
+   * Native multi-COG mosaic, painter order bottom first: each scene keeps its own grid and CRS
+   * (e.g. adjacent UTM zones) and draws where it has valid data, so a scene's nodata reveals
+   * the scenes beneath it. Implies `type: "nativeMosaic3857"` and native mode; replaces
+   * `sources`/`inputs`. Scalar formulas only (`rgb` throws). The viewport sketch counts each
+   * location once, from the topmost scene whose footprint covers it; `inspect()` reports the
+   * drawn scene's painter index as `scene`.
+   */
+  mosaic?: MosaicScene[];
   /** Compiled with `compileFormula(formula, env)`; compile errors are thrown synchronously. */
   formula?: string;
   env?: FormulaEnv;
@@ -247,6 +270,45 @@ export interface RenderOptions extends StyleOptions {
   ty?: number;
   tmsFlip?: number;
   throttleMbps?: number;
+  /** Worker frame-slice budget in ms for engine + GL work per event-loop turn (default 6). */
+  sliceMs?: number;
+  /** Upload backpressure watchdog in ms: releases the pace gate when frames stall (default 100). */
+  paceWatchdogMs?: number;
+  /**
+   * Network deadlines in ms: `headerMs` until response headers (default 20000), `idleMs` per body
+   * read (default 30000; time parked on the worker's own backpressure is not counted). `0` disables.
+   */
+  fetchTimeouts?: { headerMs?: number; idleMs?: number };
+  /** `requestRender`/`scheduleRender`: post even when identical to the last submitted render. */
+  force?: boolean;
+}
+
+/**
+ * Outcome of a render submission.
+ * - `submitted`: posted to the worker as `renderId`.
+ * - `queued`: accepted before `ready`; posted on `ready` as `renderId`.
+ * - `deduped`: identical (canonical worker request minus `viewportId`/`forceReplay`/`coldReload`)
+ *   to the last submitted render `renderId`, still streaming or complete; nothing was posted.
+ * - `skipped`: a `scheduleRender` factory returned null/undefined.
+ * - `cancelled`: a pending `scheduleRender` was dropped by `cancelPendingRender`/`cancel`/`probe`.
+ * - `disposed`: the client is disposed.
+ * - `error`: building the request threw (formula/option error); see `error`.
+ */
+export type RenderStatus = "submitted" | "queued" | "deduped" | "skipped" | "cancelled" | "disposed" | "error";
+export interface RenderResult {
+  status: RenderStatus;
+  /** The render now current (`client.renderId`) when the submission settled. */
+  renderId: number;
+  error?: unknown;
+}
+
+export interface ScheduleRenderOptions {
+  /** Trailing-edge delay in ms. Default: the client's `debounceMs`. */
+  delayMs?: number;
+  /** Fire on the next animation frame instead of after `delayMs` (falls back to ~16 ms). */
+  frame?: boolean;
+  /** Bypass dedup; sticky for the whole coalesced batch. */
+  force?: boolean;
 }
 
 export interface RastergeistClientOptions {
@@ -258,6 +320,8 @@ export interface RastergeistClientOptions {
   testHooks?: boolean;
   /** Default `scheduleRender` delay. Default 80 ms. */
   debounceMs?: number;
+  /** Deduplicate `requestRender`/`scheduleRender` submissions. Default true. */
+  dedupe?: boolean;
 }
 
 export interface InitOptions {
@@ -302,6 +366,8 @@ export interface ReadyMessage extends GpuProfile {
 }
 export interface ProgressMessage {
   type: "progress";
+  /** The render (`RenderResult.renderId`) this progress belongs to. */
+  viewportId?: number;
   firstEmitMs: number | null;
   elapsedMs: number;
   arenaPeak: number;
@@ -348,6 +414,8 @@ export interface DoneMessage {
   firstEmitMs: number | null;
   elapsedMs: number;
   httpGets: number;
+  /** Distinct source URLs this render issued GETs for. */
+  fetchedUrls?: string[];
   stripBytes?: number;
   proof?: ProofCounters;
   [key: string]: unknown;
@@ -355,6 +423,11 @@ export interface DoneMessage {
 export interface FallbackMessage { type: "fallback"; reason: string; }
 /** Worker-reported errors, or `{ type: "error", message, error }` for Worker `onerror`. */
 export interface ErrorMessage { type: "error"; message: string; error?: unknown; }
+/**
+ * A display frame failed to draw. Non-fatal: streaming continues, upload
+ * backpressure is released and the next frame retries.
+ */
+export interface RenderErrorMessage { type: "renderError"; message: string; generation: number; }
 export interface TileLabel { key: string; x: number; y: number; rows: number; h: number; [key: string]: unknown; }
 export interface ManifestLabelsMessage { type: "manifestLabels"; labels: TileLabel[]; }
 export interface StyledMessage {
@@ -375,8 +448,25 @@ export interface SketchEvent {
   sketch: ViewportSketch;
   rampColors: string[];
 }
-export interface ViewMessage { type: "nativeView"; rowStreaming: boolean; proof?: ProofCounters; }
-export interface CancelledMessage { type: "cancelled"; }
+export interface ViewMessage {
+  type: "nativeView";
+  /** The render (`RenderResult.renderId`) whose geometry was installed. */
+  viewportId?: number;
+  rowStreaming: boolean;
+  proof?: ProofCounters;
+}
+export interface CancelledMessage {
+  type: "cancelled";
+  /** True when it answers `cancel({ clear: true })`: the display shows only the background. */
+  cleared?: boolean;
+}
+export interface CancelOptions {
+  /**
+   * Also blank the display until the next render: the worker draws only the background and
+   * posts empty `labels`, but keeps resident tiles so re-rendering the same area stays warm.
+   */
+  clear?: boolean;
+}
 export interface PixelsMessage {
   type: "pixels";
   glError: number;
@@ -399,6 +489,7 @@ export interface RastergeistEventMap {
   /** The client's `mode` is already `"patches"` when this fires. */
   fallback: [FallbackMessage];
   error: [ErrorMessage];
+  renderError: [RenderErrorMessage];
   /** Payload is the label array itself; the raw worker message is the second argument. */
   labels: [TileLabel[], ManifestLabelsMessage];
   styled: [StyledMessage];
@@ -436,6 +527,8 @@ export interface GpuReadout {
   ty: number;
   col: number;
   row: number;
+  /** Mosaic renders: painter index of the drawn scene. */
+  scene?: number;
 }
 export interface InspectResult {
   x: number;
@@ -453,6 +546,8 @@ export interface InspectResult {
   srcY: number | null;
   raw: number | null;
   tile: { tx: number; ty: number; col: number; row: number } | null;
+  /** Mosaic renders: painter index (bottom = 0) of the answering scene; otherwise null. */
+  scene: number | null;
   gpu: GpuReadout | null;
   exact: ExactReadout | null;
 }
@@ -496,6 +591,10 @@ export declare class RastergeistClient {
   readonly renderId: number;
   /** Latest completed native viewport sketch (null until one completes, reset by `render`). */
   readonly sketch: ViewportSketch | null;
+  /** Latest worker WebGL context state, or null before the worker reported one. */
+  readonly contextState: "active" | "lost" | "restoring" | "failed" | null;
+  /** True while a `scheduleRender` is waiting to fire. */
+  readonly renderPending: boolean;
 
   /** Transfers control of `canvas` to the worker; resolves on the worker's `ready`. */
   init(canvas: HTMLCanvasElement | OffscreenCanvas, opts?: InitOptions): Promise<{ renderer: "webgl2" | "2d" }>;
@@ -505,15 +604,32 @@ export declare class RastergeistClient {
   /** Instant reprojection of already-resident content (no network). */
   setCamera(bounds: Bounds3857, width: number, height: number, opts?: { reverseWheel?: boolean; dpr?: number }): boolean;
   /**
-   * Submit a render. Returns true when posted, false when disposed or queued until ready.
-   * Throws synchronously on formula compile errors or invalid options.
+   * Submit a render unconditionally (no dedup). Returns true when posted, false when disposed or
+   * queued until ready. Throws synchronously on formula compile errors or invalid options.
+   * Supersedes a pending `scheduleRender`, whose promise resolves with this render's result.
    */
   render(opts: RenderOptions): boolean;
-  /** Debounced `render`. A factory (returning options, or null to skip) is invoked when the timer fires. */
-  scheduleRender(optsOrFactory: RenderOptions | (() => RenderOptions | null | undefined), delayMs?: number): void;
-  /** Runs any pending debounced render now; returns false if none was pending. */
+  /**
+   * Deduplicating `render`: skips (status "deduped") when the canonical request (scenes/sources,
+   * formula IR, bounds, size, style and render options) equals the last submitted render, unless
+   * `force`/`forceReplay`/`coldReload`. Throws synchronously like `render`.
+   */
+  requestRender(opts: RenderOptions): RenderResult;
+  /**
+   * Trailing-edge, latest-wins coalesced + deduplicated render. Calls while one is pending
+   * restart its wait, replace its options and share one promise, which resolves (never rejects)
+   * with the eventual result. A factory (returning options, or null to skip) runs at fire time.
+   */
+  scheduleRender(
+    optsOrFactory: RenderOptions | (() => RenderOptions | null | undefined),
+    delayOrOptions?: number | ScheduleRenderOptions,
+  ): Promise<RenderResult>;
+  /** Runs any pending scheduled render now; returns false if none was pending. */
   flushPendingRender(): boolean;
+  /** Drops a pending scheduled render; its promise resolves `{ status: "cancelled" }`. */
   cancelPendingRender(): void;
+  /** Forget the dedup key so the next identical `requestRender`/`scheduleRender` posts. */
+  invalidateRender(): void;
   /**
    * Live restyle: zero-GET GPU update in native mode, re-render in patches mode, and a
    * re-render when an RGB render's `vmin`/`vmax`/`gamma` change. Returns the merged style.
@@ -521,12 +637,20 @@ export declare class RastergeistClient {
   setStyle(style: StyleOptions): NormalizedStyle | null;
   /** `setStyle` to the latest sketch's P2–P98. Null if there is no non-empty sketch. */
   autoStretch(): NormalizedStyle | null;
+  /**
+   * Toggle the tile-mesh overlay live (no re-render). Updates `lastRenderOpts.mesh` and the dedup
+   * key in place, so re-requesting the same view with the same `mesh` stays "deduped".
+   */
   setMeshOverlay(enabled: boolean): boolean;
   /** Releases one network chunk in Slow-Mo `"step"` mode. */
   step(): boolean;
   /** Re-submits the last render cold (fresh arena, GPU tiles and HTTP cache). */
   clearCache(opts?: RenderOptions): boolean;
-  cancel(): boolean;
+  /**
+   * Aborts the worker's active query; drops a pending/queued render and the dedup key. With
+   * `{ clear: true }` the display is also blanked (see `CancelOptions`). Returns true when posted.
+   */
+  cancel(opts?: CancelOptions): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
   /**

@@ -94,9 +94,16 @@ const server = http.createServer((req, res) => {
   if (urlPath === "/rastergeist.js" || urlPath === "/rastergeist.d.ts") {
     return serveFile(req, res, path.join(ROOT, "js", path.basename(urlPath)));
   }
+  if (urlPath === "/stac-mosaic" || urlPath === "/stac-mosaic.html") {
+    return serveFile(req, res, path.join(__dirname, "stac-mosaic.html"));
+  }
   if (urlPath.startsWith("/host/")) {
     const name = path.basename(urlPath);
     return serveFile(req, res, path.join(ROOT, "js/host", name));
+  }
+  if (urlPath.startsWith("/stac/")) {
+    const name = path.basename(urlPath);
+    return serveFile(req, res, path.join(ROOT, "js/stac", name));
   }
   if (urlPath === "/wasm/rg_wasm.wasm") {
     return serveFile(req, res, WASM_PATH);

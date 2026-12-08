@@ -9,7 +9,7 @@ import {
   ORIGIN_SHIFT, WORLD_SPAN, RAMP, RESAMPLE, isDiscreteRamp, normalizeRamp, normalizeResample,
   lonLatTo3857, mercator3857ToLonLat, zoomToResolution, resolutionToZoom, viewportBounds,
   panCamera, zoomCameraAt, parseHashState, formatHashState, splitChannelFormulas,
-  fitCamera, parseSourceUrls, MAX_SOURCES,
+  fitCamera, parseSourceUrls, MAX_SOURCES, normalizeMosaic, MAX_MOSAIC_SCENES,
 } from "../rastergeist.js";
 
 class MockWorker {
@@ -235,9 +235,38 @@ describe("RastergeistClient lifecycle", () => {
       mock.timers.tick(100);
       assert.equal(worker.count("nativeTiles3857"), 0);
       assert.equal(worker.count("cancel"), 1);
+      assert.deepEqual(worker.last("cancel"), { type: "cancel" });
     } finally {
       mock.timers.reset();
     }
+  });
+
+  test("cancel({ clear: true }) asks the worker to blank the frame and labels", async () => {
+    const { client, worker } = await readyClient();
+    const labels = [], cancelled = [];
+    client.on("labels", (l) => labels.push(l));
+    client.on("cancelled", (m) => cancelled.push(m));
+    client.render(BASE);
+    worker.emit({ type: "done", viewportId: client.renderId, sketch: { valid: 4, invalid: 0, p2: 0, p98: 1, bins: [1] }, stats: {} });
+    assert.ok(client.sketch);
+    assert.equal(client.cancel({ clear: true }), true);
+    assert.deepEqual(worker.last("cancel"), { type: "cancel", clear: true });
+    // The cleared frame has no analytics: auto-stretch must not use the old viewport's sketch.
+    assert.equal(client.sketch, null);
+    assert.equal(client.autoStretch(), null);
+    // A late `done` of the blanked render must not resurrect its analytics.
+    worker.emit({ type: "done", viewportId: client.renderId, sketch: { valid: 4, invalid: 0, p2: 0, p98: 1, bins: [1] }, stats: {} });
+    assert.equal(client.sketch, null);
+    // The worker's protocol reply: empty labels, then `cancelled` with `cleared: true`.
+    worker.emit({ type: "manifestLabels", labels: [] });
+    worker.emit({ type: "cancelled", cleared: true });
+    assert.deepEqual(labels, [[]]);
+    assert.deepEqual(cancelled, [{ type: "cancelled", cleared: true }]);
+    // The dedup key is dropped: re-rendering the same view posts (and un-blanks the worker).
+    assert.equal(client.requestRender(BASE).status, "submitted");
+    // Falsy/absent options keep the plain cancel message.
+    client.cancel({ clear: false });
+    assert.deepEqual(worker.last("cancel"), { type: "cancel" });
   });
 
   test("dispose is idempotent and makes the client inert", async () => {
@@ -741,6 +770,74 @@ describe("inspection", () => {
     client.dispose();
     await assert.rejects(p, /disposed/);
     await assert.rejects(client.inspect(0, 0), /disposed/);
+  });
+});
+
+describe("native mosaic", () => {
+  const { sources, ...scalar } = BASE;
+  const west = [-13e6, 4e6, -12.5e6, 4.5e6];
+
+  test("mosaic posts nativeMosaic3857 with painter-ordered scene inputs", async () => {
+    const { client, worker } = await readyClient();
+    const mosaic = [
+      "https://example.com/bottom.tif",
+      { url: "https://example.com/mid.tif", band: 2, bounds3857: west },
+      { inputs: [{ url: "https://example.com/red.tif" }, { url: "https://example.com/nir.tif", revision: 3 }] },
+    ];
+    assert.equal(client.render({ ...scalar, mosaic, slowMo: "paced" }), true);
+    const m = worker.last("nativeMosaic3857");
+    assert.equal(worker.count("nativeTiles3857"), 0);
+    assert.deepEqual(m.scenes, [
+      { inputs: [{ url: "https://example.com/bottom.tif" }] },
+      { inputs: [{ url: "https://example.com/mid.tif", band: 2 }], bounds3857: west },
+      { inputs: [{ url: "https://example.com/red.tif" }, { url: "https://example.com/nir.tif", revision: 3 }] },
+    ]);
+    assert.deepEqual(m.sources, ["https://example.com/bottom.tif", "https://example.com/mid.tif",
+      "https://example.com/red.tif", "https://example.com/nir.tif"]);
+    assert.equal(m.inputs, undefined);
+    assert.deepEqual(m.irBytes, compileFormula("elev", { elev: 0 }));
+    assert.equal(m.slowMo, "paced");
+    assert.equal(client.mode, "native");
+    // Styles stay zero-GET GPU updates, and a re-render keeps the scene list.
+    client.setStyle({ vmax: 9 });
+    assert.equal(worker.last("nativeStyle").style.vmax, 9);
+    client.clearCache();
+    assert.deepEqual(worker.last("nativeMosaic3857").scenes, m.scenes);
+    assert.equal(worker.last("nativeMosaic3857").coldReload, true);
+  });
+
+  test("mosaic rejects RGB, patches mode, other types and malformed scenes synchronously", async () => {
+    const { client, worker } = await readyClient();
+    const mosaic = ["https://example.com/a.tif"];
+    assert.throws(() => client.render({ ...scalar, mosaic, rgb: ["b0", "b0", "b0"] }), /RGB is not supported for mosaics/);
+    assert.throws(() => client.render({ ...scalar, mosaic, mode: "patches" }), /native mode/);
+    assert.throws(() => client.render({ ...scalar, mosaic, type: "viewport3857" }), /requires render type/);
+    assert.throws(() => client.render({ ...BASE, type: "nativeMosaic3857" }), /requires `mosaic`/);
+    assert.throws(() => client.render({ ...scalar, mosaic: [] }), /1\.\.256 scenes/);
+    assert.throws(() => client.render({ ...scalar, mosaic: [{ inputs: [] }] }), /scene 0/);
+    assert.throws(() => client.render({ ...scalar, mosaic: [{ url: "a", bounds3857: [1, 0, 0, 1] }] }), /bounds3857/);
+    assert.equal(worker.count("nativeMosaic3857"), 0);
+    assert.equal(MAX_MOSAIC_SCENES, 256);
+    assert.throws(() => normalizeMosaic(Array(257).fill("https://example.com/a.tif")), /1\.\.256/);
+  });
+
+  test("mosaic inspection reports the drawn scene", async () => {
+    const { client, worker } = await readyClient();
+    client.render({ ...scalar, mosaic: ["https://example.com/a.tif", "https://example.com/b.tif"] });
+    const p = client.inspect(10, 20), q = client.inspect(30, 40);
+    const [a, b] = worker.posted.filter((m) => m.type === "inspect");
+    worker.emit({ type: "inspected", seq: a.seq, x: 10, y: 20,
+      gpu: { value: 2, valid: true, ifd: 0, tx: 0, ty: 0, col: 1, row: 1, scene: 1 }, exact: null });
+    worker.emit({ type: "inspected", seq: b.seq, x: 30, y: 40, gpu: null,
+      exact: { kind: "scalar", valid: false, value: NaN, srcX: 0, srcY: 0, ifd: 0, raw: 0, rgb: null, rgba: null, scene: 0 } });
+    assert.equal((await p).scene, 1);
+    assert.equal((await q).scene, 0);
+    client.render(BASE);
+    const r = client.inspect(0, 0);
+    const m = worker.last("inspect");
+    worker.emit({ type: "inspected", seq: m.seq, x: 0, y: 0, gpu: null,
+      exact: { kind: "scalar", valid: true, value: 1, srcX: 0, srcY: 0, ifd: 0, raw: 1, rgb: null, rgba: null } });
+    assert.equal((await r).scene, null);
   });
 });
 

@@ -21,7 +21,7 @@ impl ClipRows {
         &self.spans[self.offsets[y] as usize..self.offsets[y + 1] as usize]
     }
 
-    fn new(height: usize) -> Self {
+    pub(super) fn new(height: usize) -> Self {
         let mut offsets = Vec::with_capacity(height + 1);
         offsets.push(0);
         Self {
@@ -34,7 +34,7 @@ impl ClipRows {
         self.offsets.push(self.spans.len() as u32);
     }
 
-    fn finish(self, mesh: &TileMesh) -> ClipMask {
+    pub(super) fn finish(self, mesh: &TileMesh) -> ClipMask {
         if self.spans.is_empty() {
             ClipMask::Empty
         } else if mesh.covers_tile
@@ -101,6 +101,17 @@ impl NativeView {
         camera: Camera3857,
         cog: &CogIndex,
     ) -> Result<Vec<ClipMask>, PlanError> {
+        self.clip_masks_range(camera, cog, 0..self.tiles.len())
+    }
+
+    /// Masks of the manifest tiles in `range` only, so a caller can spread
+    /// clipping of a large view over several bounded steps.
+    pub fn clip_masks_range(
+        &mut self,
+        camera: Camera3857,
+        cog: &CogIndex,
+        range: Range<usize>,
+    ) -> Result<Vec<ClipMask>, PlanError> {
         let pieces = camera.pieces()?;
         let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
         let points = Cell::new(0);
@@ -126,8 +137,7 @@ impl NativeView {
             _ => None,
         };
         let mut scratch = Scratch::default();
-        let masks = self
-            .tiles
+        let masks = self.tiles[range]
             .iter()
             .map(|m| {
                 if m.level == MeshLevel::Fine && m.tile.primary_ifd == self.resolved_ifd {
@@ -563,3 +573,4 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     fill(last, last + 1, end, end, &cuts, &mut rows)?;
     Some(rows)
 }
+

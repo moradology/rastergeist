@@ -1,0 +1,352 @@
+// Render dedup + trailing-edge coalescing of RastergeistClient (zero dependencies).
+// Run: node --test js/tests/client_coalesce.test.mjs
+
+import { test, describe, afterEach, mock } from "node:test";
+import assert from "node:assert/strict";
+
+import { RastergeistClient, compileFormula } from "../rastergeist.js";
+
+const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857"];
+
+class MockWorker {
+  constructor() { this.posted = []; this.onmessage = null; this.onerror = null; }
+  postMessage(msg) { this.posted.push(msg); }
+  terminate() {}
+  emit(data) { this.onmessage?.({ data }); }
+  count(type) { return this.posted.filter((m) => m.type === type).length; }
+  renders() { return this.posted.filter((m) => RENDER_TYPES.includes(m.type)).length; }
+  last(type) { return this.posted.filter((m) => m.type === type).at(-1); }
+}
+
+function makeClient(opts = {}) {
+  const worker = new MockWorker();
+  const client = new RastergeistClient({ workerFactory: () => worker, ...opts });
+  return { client, worker };
+}
+
+async function readyClient(opts = {}) {
+  const h = makeClient(opts);
+  const p = h.client.init({});
+  h.worker.emit({ type: "ready", renderer: "webgl2" });
+  await p;
+  return h;
+}
+
+const BASE = {
+  sources: ["https://example.com/a.tif"],
+  formula: "elev",
+  env: { elev: 0 },
+  bounds: [0, 0, 100, 100],
+  width: 10,
+  height: 10,
+  ramp: "viridis",
+  vmin: 0,
+  vmax: 1,
+};
+const MOSAIC = {
+  mosaic: [
+    { inputs: [{ url: "https://e.com/a/red.tif", band: 0 }, { url: "https://e.com/a/nir.tif", band: 0 }], bounds3857: [0, 0, 50, 50] },
+    { inputs: [{ url: "https://e.com/b/red.tif", band: 0 }, { url: "https://e.com/b/nir.tif", band: 0 }], bounds3857: [40, 0, 90, 50] },
+  ],
+  formula: "(nir - red) / (nir + red)",
+  env: { red: { idx: 0, scale: 0.0001, addOffset: -1000 }, nir: { idx: 1, scale: 0.0001, addOffset: -1000 } },
+  bounds: [0, 0, 100, 100],
+  width: 64,
+  height: 64,
+  ramp: "ndvi",
+  vmin: -0.25,
+  vmax: 0.75,
+};
+
+describe("requestRender dedup", () => {
+  test("identical requests post once; changes, force, forceReplay and coldReload post", async () => {
+    const { client, worker } = await readyClient();
+    const a = client.requestRender(MOSAIC);
+    assert.deepEqual(a, { status: "submitted", renderId: 1 });
+    // Fresh but equal objects (new arrays, env key order, new scene objects) are the same request.
+    const clone = structuredClone(MOSAIC);
+    clone.env = { nir: MOSAIC.env.nir, red: MOSAIC.env.red };
+    assert.deepEqual(client.requestRender(clone), { status: "deduped", renderId: 1 });
+    assert.equal(worker.renders(), 1);
+
+    assert.equal(client.requestRender({ ...MOSAIC, bounds: [1, 0, 101, 100] }).status, "submitted");
+    assert.equal(client.requestRender({ ...MOSAIC, bounds: [1, 0, 101, 100] }).status, "deduped");
+    assert.equal(client.requestRender({ ...MOSAIC, bounds: [1, 0, 101, 100], force: true }).status, "submitted");
+    assert.equal(client.requestRender({ ...MOSAIC, bounds: [1, 0, 101, 100], forceReplay: true }).status, "submitted");
+    assert.equal(client.requestRender({ ...MOSAIC, bounds: [1, 0, 101, 100], coldReload: true }).status, "submitted");
+    assert.equal(worker.renders(), 5);
+    assert.equal("force" in client.lastRenderOpts, false);
+
+    // Scene order, formula, style, size and render options are all part of the key.
+    const variants = [
+      { mosaic: [...MOSAIC.mosaic].reverse() },
+      { formula: "nir - red" },
+      { vmax: 0.8 },
+      { ramp: "viridis" },
+      { width: 65 },
+      { mesh: false },
+      { arenaBytes: 1 << 20 },
+      { mosaic: [MOSAIC.mosaic[0]] },
+    ];
+    for (const v of variants) {
+      const before = worker.renders();
+      assert.equal(client.requestRender({ ...MOSAIC, ...v }).status, "submitted", JSON.stringify(Object.keys(v)));
+      assert.equal(worker.renders(), before + 1);
+    }
+    assert.equal(client.requestRender({ ...MOSAIC, mosaic: [MOSAIC.mosaic[0]] }).status, "deduped");
+  });
+
+  test("typed arrays are keyed by content and precompiled IR equals the formula", async () => {
+    const { client, worker } = await readyClient();
+    const ir = compileFormula("elev", { elev: 0 });
+    const { formula: _f, ...noFormula } = BASE;
+    client.requestRender({ ...noFormula, irBytes: ir });
+    assert.equal(client.requestRender({ ...noFormula, irBytes: new Uint8Array(ir) }).status, "deduped");
+    assert.equal(client.requestRender(BASE).status, "deduped");
+    const other = new Uint8Array(ir);
+    other[other.length - 1] ^= 1;
+    assert.equal(client.requestRender({ ...noFormula, irBytes: other }).status, "submitted");
+    assert.equal(worker.renders(), 2);
+  });
+
+  test("legacy render() always posts but records the key", async () => {
+    const { client, worker } = await readyClient();
+    assert.equal(client.render(BASE), true);
+    assert.equal(client.render(BASE), true);
+    assert.equal(worker.renders(), 2);
+    assert.equal(client.requestRender(BASE).status, "deduped");
+    assert.equal(client.renderId, 2);
+  });
+
+  test("camera moves are separate messages and never touch the key", async () => {
+    const { client, worker } = await readyClient();
+    client.requestRender(BASE);
+    client.setCamera([5, 5, 105, 105], 10, 10);
+    client.setCamera([0, 0, 100, 100], 10, 10, { dpr: 2 });
+    assert.equal(worker.count("camera"), 2);
+    assert.equal(client.requestRender(BASE).status, "deduped");
+    // A reversing wheel may abort the in-flight query, so the next identical render posts.
+    client.setCamera([0, 0, 100, 100], 10, 10, { reverseWheel: true });
+    assert.equal(client.requestRender(BASE).status, "submitted");
+  });
+
+  test("native setStyle updates the key exactly as the worker merges the style", async () => {
+    const { client, worker } = await readyClient();
+    client.requestRender(BASE);
+    client.setStyle({ vmin: 5, vmax: 6 });
+    assert.equal(client.requestRender({ ...BASE, vmin: 5, vmax: 6 }).status, "deduped");
+    assert.equal(client.requestRender(BASE).status, "submitted");
+    client.setStyle({ ramp: "magma" });
+    assert.equal(client.requestRender({ ...BASE, ramp: "magma" }).status, "deduped");
+    assert.equal(worker.renders(), 2);
+  });
+
+  test("the key is dropped whenever the worker's query may have diverged", async () => {
+    const { client, worker } = await readyClient();
+    const again = () => client.requestRender(BASE).status;
+    client.requestRender(BASE);
+    const steps = [
+      () => client.cancel(),
+      () => client.cancel({ clear: true }),
+      () => client.invalidateRender(),
+      () => worker.emit({ type: "error", message: "HTTP 500" }),
+      () => worker.emit({ type: "fallback", reason: "x" }),
+      () => worker.emit({ type: "context", state: "failed", generation: 2 }),
+      () => worker.onerror({ message: "crash" }),
+    ];
+    for (const step of steps) {
+      step();
+      assert.equal(again(), "submitted", step.toString());
+      assert.equal(again(), "deduped", step.toString());
+    }
+    const p = client.probe("https://example.com/b.tif", { timeoutMs: 0 });
+    assert.equal(again(), "submitted");
+    worker.emit({ type: "probed", seq: worker.last("probe").seq, sources: [], bounds: [null], bytesMeta: 0, httpGets: 0 });
+    await p;
+
+    // Context loss keeps the query (the worker resubmits it on restore).
+    worker.emit({ type: "context", state: "lost", generation: 3 });
+    assert.equal(client.contextState, "lost");
+    assert.equal(again(), "deduped");
+    worker.emit({ type: "context", state: "active", generation: 3 });
+    assert.equal(client.contextState, "active");
+
+    // A late `cancelled` reply must not drop the key of a render submitted after cancel().
+    client.cancel();
+    assert.equal(again(), "submitted");
+    worker.emit({ type: "cancelled" });
+    assert.equal(again(), "deduped");
+  });
+
+  test("setMeshOverlay updates the key in place instead of dropping it", async () => {
+    const { client, worker } = await readyClient();
+    assert.equal(client.requestRender(MOSAIC).status, "submitted");
+    client.setMeshOverlay(false);
+    assert.deepEqual(worker.last("mesh"), { type: "mesh", enabled: false });
+    // The worker applied mesh=false live: re-requesting the same view with mesh=false is free...
+    assert.equal(client.requestRender({ ...MOSAIC, mesh: false }).status, "deduped");
+    assert.equal(client.requestRender(client.lastRenderOpts).status, "deduped");
+    // ...while the stale mesh=true request is a real change and posts with the right flag.
+    assert.equal(client.requestRender(MOSAIC).status, "submitted");
+    assert.equal(worker.last("nativeMosaic3857").mesh, true);
+    // Toggling back and forth leaves the key matching the live state.
+    client.setMeshOverlay(false);
+    client.setMeshOverlay(true);
+    assert.equal(client.requestRender(MOSAIC).status, "deduped");
+    // Mesh and style updates compose: both are reflected in the in-place key.
+    client.setMeshOverlay(false);
+    client.setStyle({ vmax: 0.9 });
+    assert.equal(client.requestRender({ ...MOSAIC, mesh: false, vmax: 0.9 }).status, "deduped");
+    // An explicit render() always posts and carries the live mesh value.
+    assert.equal(client.render(client.lastRenderOpts), true);
+    assert.equal(worker.last("nativeMosaic3857").mesh, false);
+    assert.equal(worker.renders(), 3);
+  });
+
+  test("setMeshOverlay before ready updates the queued render", async () => {
+    const { client, worker } = makeClient();
+    const p = client.init({});
+    assert.equal(client.requestRender(BASE).status, "queued");
+    client.setMeshOverlay(false);
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    assert.equal(worker.last("nativeTiles3857").mesh, false);
+    assert.equal(client.requestRender({ ...BASE, mesh: false }).status, "deduped");
+  });
+
+  test("before ready: queued once, identical requests dedup against the queued one", async () => {
+    const { client, worker } = makeClient();
+    const p = client.init({});
+    assert.equal(client.requestRender(BASE).status, "queued");
+    assert.equal(client.requestRender(BASE).status, "deduped");
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    assert.equal(worker.renders(), 1);
+  });
+
+  test("a render submitted from a ready listener supersedes the queued one", async () => {
+    const { client, worker } = makeClient();
+    client.on("ready", () => client.requestRender({ ...BASE, vmax: 2 }));
+    const p = client.init({});
+    client.requestRender(BASE);
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    assert.equal(worker.renders(), 1);
+    assert.equal(worker.last("nativeTiles3857").vmax, 2);
+    assert.equal(worker.last("nativeTiles3857").viewportId, client.renderId);
+  });
+
+  test("dedupe: false always submits; disposed reports disposed", async () => {
+    const { client, worker } = await readyClient({ dedupe: false });
+    client.requestRender(BASE);
+    assert.equal(client.requestRender(BASE).status, "submitted");
+    assert.equal(worker.renders(), 2);
+    client.dispose();
+    assert.equal(client.requestRender(BASE).status, "disposed");
+  });
+});
+
+describe("scheduleRender coalescing", () => {
+  afterEach(() => mock.timers.reset());
+
+  test("rapid calls share one promise; latest wins; an unchanged batch posts nothing", async () => {
+    const { client, worker } = await readyClient({ debounceMs: 40 });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const promises = [];
+    for (let i = 0; i < 30; i++) promises.push(client.scheduleRender({ ...BASE, vmax: 1 + i }));
+    assert.ok(promises.every((p) => p === promises[0]));
+    assert.equal(client.renderPending, true);
+    mock.timers.tick(40);
+    assert.equal(client.renderPending, false);
+    const r = await promises[0];
+    assert.deepEqual(r, { status: "submitted", renderId: 1 });
+    assert.equal(worker.renders(), 1);
+    assert.equal(worker.last("nativeTiles3857").vmax, 30);
+
+    // A slider that lands back on the rendered value does not restart the worker.
+    const q = client.scheduleRender({ ...BASE, vmax: 30 });
+    mock.timers.tick(40);
+    assert.deepEqual(await q, { status: "deduped", renderId: 1 });
+    assert.equal(worker.renders(), 1);
+  });
+
+  test("superseded, cancelled, skipped, failed and disposed batches all resolve", async () => {
+    const { client, worker } = await readyClient();
+    mock.timers.enable({ apis: ["setTimeout"] });
+
+    const superseded = client.scheduleRender({ ...BASE, vmax: 9 }, 50);
+    client.render(BASE);
+    assert.deepEqual(await superseded, { status: "submitted", renderId: 1 });
+    const viaRequest = client.scheduleRender({ ...BASE, vmax: 9 }, 50);
+    client.requestRender(BASE);
+    assert.deepEqual(await viaRequest, { status: "deduped", renderId: 1 });
+    const viaThrow = client.scheduleRender(BASE, 50);
+    assert.throws(() => client.requestRender({ ...BASE, formula: "nope" }), /Unknown band/);
+    assert.equal((await viaThrow).status, "error");
+
+    const cancelled = client.scheduleRender({ ...BASE, vmax: 3 }, 50);
+    client.cancelPendingRender();
+    assert.equal((await cancelled).status, "cancelled");
+    const viaCancel = client.scheduleRender({ ...BASE, vmax: 3 }, 50);
+    client.cancel();
+    assert.equal((await viaCancel).status, "cancelled");
+
+    const skipped = client.scheduleRender(() => null, 10);
+    mock.timers.tick(10);
+    assert.equal((await skipped).status, "skipped");
+
+    const failed = client.scheduleRender({ ...BASE, formula: "nope + 1" }, 10);
+    mock.timers.tick(10);
+    const f = await failed;
+    assert.equal(f.status, "error");
+    assert.match(f.error.message, /Unknown band/);
+
+    const flushed = client.scheduleRender({ ...BASE, vmax: 4 }, 1000);
+    assert.equal(client.flushPendingRender(), true);
+    assert.equal((await flushed).status, "submitted");
+    assert.equal(client.flushPendingRender(), false);
+
+    const disposed = client.scheduleRender({ ...BASE, vmax: 5 }, 50);
+    client.dispose();
+    assert.equal((await disposed).status, "disposed");
+    assert.equal((await client.scheduleRender(BASE)).status, "disposed");
+    mock.timers.tick(100);
+    assert.equal(worker.last("nativeTiles3857").vmax, 4);
+  });
+
+  test("force is sticky across a coalesced batch", async () => {
+    const { client, worker } = await readyClient();
+    mock.timers.enable({ apis: ["setTimeout"] });
+    client.requestRender(BASE);
+    client.scheduleRender(BASE, { delayMs: 20, force: true });
+    const p = client.scheduleRender(BASE, 20);
+    mock.timers.tick(20);
+    assert.equal((await p).status, "submitted");
+    assert.equal(worker.renders(), 2);
+  });
+
+  test("frame: true fires once on the next animation frame", async () => {
+    const frames = [];
+    const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame };
+    globalThis.requestAnimationFrame = (cb) => frames.push(cb);
+    globalThis.cancelAnimationFrame = (id) => { frames[id - 1] = null; };
+    try {
+      const { client, worker } = await readyClient();
+      let reads = 0;
+      let vmax = 1;
+      const factory = () => { reads++; return { ...BASE, vmax }; };
+      const p = client.scheduleRender(factory, { frame: true });
+      for (vmax = 2; vmax <= 10; vmax++) client.scheduleRender(factory, { frame: true });
+      vmax = 42;
+      assert.equal(worker.renders(), 0);
+      for (const cb of frames) cb?.(16);
+      assert.equal((await p).status, "submitted");
+      assert.equal(reads, 1);
+      assert.equal(worker.renders(), 1);
+      assert.equal(worker.last("nativeTiles3857").vmax, 42);
+    } finally {
+      globalThis.requestAnimationFrame = saved.raf;
+      globalThis.cancelAnimationFrame = saved.caf;
+    }
+  });
+});

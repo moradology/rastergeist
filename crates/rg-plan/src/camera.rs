@@ -4,8 +4,12 @@ use cogzilla_tiff::IfdMeta;
 use std::cell::Cell;
 
 mod clip;
+mod occlusion;
 mod polar_clip;
 pub use clip::{ClipMask, ClipRows};
+pub(crate) use occlusion::{Occluder, exclude_occluded};
+#[cfg(test)]
+pub(crate) use occlusion::{exclude_occluded_reference, footprint_bounds};
 mod mesh;
 pub use mesh::{MeshVertex, TileMesh};
 
@@ -22,6 +26,18 @@ pub struct Camera3857 {
 }
 
 impl Camera3857 {
+    /// Test a conservative Mercator envelope against all periodic camera copies.
+    pub fn intersects(self, b: [f64; 4]) -> Result<bool, PlanError> {
+        if !b.iter().all(|x| x.is_finite()) || b[2] < b[0] || b[3] < b[1] {
+            return Err(PlanError::InvalidCamera);
+        }
+        Ok(self.pieces()?.iter().any(|p| {
+            b[1] <= p[3]
+                && b[3] >= p[1]
+                && ((p[0] - b[2]) / WORLD).ceil() <= ((p[2] - b[0]) / WORLD).floor()
+        }))
+    }
+
     fn resolution(self) -> Point {
         [
             (self.bounds[2] - self.bounds[0]) / f64::from(self.width),
@@ -497,14 +513,24 @@ fn coverage_scale(proj: &impl ViewProjection, footprints: &[Footprint], resoluti
     ratio
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum MeshLevel {
     Fine = 0,
     Underlay = 1,
 }
 
+impl MeshLevel {
+    /// A data-dependent witness must belong to the same rendering stage.
+    /// In particular, coarse fill cannot wait for fine data across scenes.
+    pub fn may_cover(self, lower: Self) -> bool {
+        self == lower
+    }
+}
+
 pub const DEFAULT_GPU_BYTES: u64 = 192 << 20;
+/// "2MGR" little endian: a versioned mosaic manifest.
+pub const MOSAIC_MAGIC: u32 = 0x5247_4d32;
 
 pub struct NativeView {
     pub tiles: Vec<TileMesh>,
@@ -540,6 +566,36 @@ pub fn plan_native_view_with_residency(
     gpu_bytes: u64,
     have: &[(u16, u32, u32)],
 ) -> Result<NativeView, PlanError> {
+    plan_native_view_from_rank(
+        sources,
+        inputs,
+        camera,
+        gpu_bytes,
+        have,
+        0..usize::MAX,
+        None,
+    )
+    .map(|(view, _, _)| view)
+}
+
+/// Upper mosaic layers which can hide, or still need gutter taps from, a lower tile.
+pub(super) trait MeshOcclusion {
+    fn hidden(&self, tile: &TileMesh) -> bool;
+    fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool;
+}
+
+// Ranks index compatible IFDs from fine to coarse. Return their actual
+// decimation factors so a fixed IFD or missing intermediate overview keeps
+// its physical scale. `ranks.end` is inclusive of `usize::MAX`.
+pub(super) fn plan_native_view_from_rank(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    gpu_bytes: u64,
+    have: &[(u16, u32, u32)],
+    ranks: std::ops::Range<usize>,
+    occlusion: Option<&dyn MeshOcclusion>,
+) -> Result<(NativeView, usize, Vec<f64>), PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cog = sources
@@ -580,7 +636,8 @@ pub fn plan_native_view_with_residency(
         .rposition(|l| l.0 <= ratio * 1.15)
         .unwrap_or(0);
     let resident: BTreeSet<_> = have.iter().copied().collect();
-    for i in target..levels.len() {
+    let last = ranks.end.min(levels.len()).max(1) - 1;
+    for i in target.min(last).max(ranks.start)..=last {
         let (_, idx, level) = &levels[i];
         let build_level = |idx, role, paired, budget| {
             level_meshes(
@@ -591,6 +648,7 @@ pub fn plan_native_view_with_residency(
                 &footprints,
                 role,
                 budget,
+                occlusion,
             )
         };
         let build_pair = |underlay| -> Result<_, PlanError> {
@@ -657,14 +715,18 @@ pub fn plan_native_view_with_residency(
             mesh.tile.tile_id = id as u32;
         }
         let err = tiles.iter().map(|m| m.error).fold(0., f64::max);
-        return Ok(NativeView {
-            tiles,
-            mesh_cells: fine_cells,
-            max_err_micro_px: (err * 1e6).ceil() as u32,
-            row_streaming: level.row_streaming,
-            resolved_ifd: *idx,
-            proj_points: points.get(),
-        });
+        return Ok((
+            NativeView {
+                tiles,
+                mesh_cells: fine_cells,
+                max_err_micro_px: (err * 1e6).ceil() as u32,
+                row_streaming: level.row_streaming,
+                resolved_ifd: *idx,
+                proj_points: points.get(),
+            },
+            i,
+            levels.iter().map(|l| l.0).collect(),
+        ));
     }
     Err(PlanError::GpuBudget)
 }
@@ -677,6 +739,7 @@ fn level_meshes(
     footprints: &[Footprint],
     role: MeshLevel,
     budget: u64,
+    occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
     let ifd = proj.ifd;
     let mut regions = Vec::with_capacity(pieces.len());
@@ -720,11 +783,11 @@ fn level_meshes(
         let mut tiles = vec![];
         let mut err = 0f64;
         let mut bytes = 0;
-        for (ty, tx) in candidates.clone() {
+        let build = |tx: u32, ty: u32| {
             let x = tx * ifd.tile_width;
             let y = ty * ifd.tile_height;
             let tile = NativeTileSpec {
-                tile_id: tiles.len() as u32,
+                tile_id: 0, // assigned after sorting the retained meshes
                 primary_ifd: idx,
                 tx,
                 ty,
@@ -735,14 +798,60 @@ fn level_meshes(
                     y.saturating_add(ifd.tile_height).min(ifd.height),
                 ),
             };
-            if let Some(mut m) = mesh::build(proj, tile, &domain, cells, camera, pieces)? {
+            mesh::build(proj, tile, &domain, cells, camera, pieces)
+        };
+        for (ty, tx) in candidates.clone() {
+            if let Some(mut m) = build(tx, ty)? {
                 m.level = role;
+                // Cull and charge only after accounting for the projection
+                // tolerance of this tessellation, including hidden tiles.
+                err = err.max(m.refinement_error);
+                if occlusion.is_some_and(|c| c.hidden(&m)) {
+                    continue;
+                }
                 bytes += m.gpu_bytes();
                 if bytes > budget {
                     return Ok(None);
                 }
-                err = err.max(m.refinement_error);
                 tiles.push(m);
+            }
+        }
+        // Only neighbours of visible tiles can contribute bilinear taps.
+        // Rebuild those on demand instead of storing all hidden geometry.
+        if let Some(c) = occlusion {
+            let mut kept: BTreeSet<_> = tiles.iter().map(|t| (t.tile.tx, t.tile.ty)).collect();
+            let mut gutters = BTreeSet::new();
+            for t in &tiles {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (Some(x), Some(y)) = (
+                            t.tile.tx.checked_add_signed(dx),
+                            t.tile.ty.checked_add_signed(dy),
+                        ) else {
+                            continue;
+                        };
+                        if !kept.contains(&(x, y))
+                            && regions
+                                .iter()
+                                .any(|(xs, ys)| xs.contains(&x) && ys.contains(&y))
+                            && c.needs_gutter(t, dx, dy)
+                        {
+                            kept.insert((x, y));
+                            gutters.insert((x, y));
+                        }
+                    }
+                }
+            }
+            for (x, y) in gutters {
+                if let Some(mut m) = build(x, y)? {
+                    m.level = role;
+                    bytes += m.gpu_bytes();
+                    if bytes > budget {
+                        return Ok(None);
+                    }
+                    err = err.max(m.refinement_error);
+                    tiles.push(m);
+                }
             }
         }
         // Prefer the tighter refinement target while preserving the public
@@ -776,7 +885,23 @@ impl NativeView {
     /// tile-local u16 indices. Record offsets count vertices and indices
     /// respectively. Bounds are relative to the f64 tile origin.
     pub fn pack(&self) -> Vec<u8> {
+        self.pack_records(None)
+    }
+
+    /// Mosaic v2 prepends a magic and version to the header above and appends
+    /// a painter scene index to each tile record (84 bytes). The level word has
+    /// the same meaning in both formats.
+    pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
+        assert_eq!(scenes.len(), self.tiles.len());
+        self.pack_records(Some(scenes))
+    }
+
+    fn pack_records(&self, scenes: Option<&[usize]>) -> Vec<u8> {
         let mut out = vec![];
+        if scenes.is_some() {
+            out.extend(MOSAIC_MAGIC.to_le_bytes());
+            out.extend(2_u32.to_le_bytes());
+        }
         let mut vert_start = 0;
         let mut idx_start = 0;
         for v in [
@@ -789,7 +914,7 @@ impl NativeView {
         ] {
             out.extend(v.to_le_bytes());
         }
-        for m in &self.tiles {
+        for (i, m) in self.tiles.iter().enumerate() {
             let t = m.tile;
             for v in [
                 t.tile_id,
@@ -817,6 +942,9 @@ impl NativeView {
             }
             out.extend((m.level as u32).to_le_bytes());
             out.extend(m.cells.to_le_bytes());
+            if let Some(ids) = scenes {
+                out.extend((ids[i] as u32).to_le_bytes());
+            }
             vert_start += m.vertices.len() as u32;
             idx_start += m.indices.len() as u32;
         }
