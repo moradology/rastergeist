@@ -3,7 +3,8 @@
 const CAP = Math.PI * 6378137;
 const WORLD = 2 * CAP;
 const BG = [0.043, 0.059, 0.090];
-const R32UI_FORMAT = 3; // rg_core::PixelFormat strip ABI
+const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
+const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
 const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
 const vertex = `#version 300 es
 layout(location=0) in vec2 a_off;
@@ -129,6 +130,38 @@ void main() {
   vec4 c = texelFetch(u_lut, ivec2(index,0), 0);
   color = vec4(mix(u_bg,c.rgb,c.a),1.);
 }`;
+const rgbaData = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_px;
+uniform sampler2D u_tile;
+uniform vec2 u_size;
+uniform vec3 u_bg;
+uniform float u_ready;
+uniform bool u_bilinear;
+out vec4 color;
+vec4 tap(ivec2 at, float weight) {
+  vec4 px = texelFetch(u_tile, at + 1, 0);
+  bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
+  if (px.a < 0.5 || (interior && float(at.y) >= u_ready)) return vec4(0.);
+  return vec4(px.rgb * weight, weight);
+}
+void main() {
+  ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
+  if (float(own.y) >= u_ready) discard;
+  vec4 px = texelFetch(u_tile, own + 1, 0);
+  if (px.a < 0.5) { color = vec4(u_bg, 1.); return; }
+  vec3 rgb = px.rgb;
+  if (u_bilinear) {
+    vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
+    ivec2 i = ivec2(floor(q));
+    vec2 f = fract(q);
+    vec4 sum = tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
+             + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
+    rgb = sum.a > 0.0 ? sum.rgb / sum.a : px.rgb;
+  }
+  color = vec4(rgb, 1.);
+}`;
 const overlay = `#version 300 es
 precision highp float;
 in vec2 v_px;
@@ -186,6 +219,7 @@ export class NativeRenderer {
     this.gl = gl;
     this.texture = createTexture;
     this.data = program(gl, data);
+    this.rgbaData = program(gl, rgbaData);
     this.overlay = program(gl, overlay);
     this.lut = createTexture(gl.RGBA8, 256, 1);
     this.tiles = new Map();
@@ -194,10 +228,12 @@ export class NativeRenderer {
     this.bytes = 0;
     this.defaultByteCap = 192 * 1024 * 1024;
     this.byteCap = this.defaultByteCap;
+    this.isRgba = false;
   }
 
-  layer(sources, expr) {
-    if (expr !== this.expr || sources !== this.sources) {
+  layer(sources, expr, isRgba = false) {
+    const rgba = Boolean(isRgba);
+    if (expr !== this.expr || sources !== this.sources || rgba !== this.isRgba) {
       this.visible = [];
       for (const [key, t] of this.tiles) {
         if (sources !== this.sources) this.evict(key, t);
@@ -206,6 +242,7 @@ export class NativeRenderer {
     }
     this.sources = sources;
     this.expr = expr;
+    this.isRgba = rgba;
   }
 
   style(min, max, bilinear, lut, discrete = false) {
@@ -257,6 +294,7 @@ export class NativeRenderer {
     for (const g of this.shared.values()) this.gl.deleteBuffer(g.buffer);
     this.gl.deleteTexture(this.lut);
     this.gl.deleteProgram(this.data.p);
+    this.gl.deleteProgram(this.rgbaData.p);
     this.gl.deleteProgram(this.overlay.p);
   }
 
@@ -371,14 +409,16 @@ export class NativeRenderer {
       }
       if (!t.tex) {
         // worker.createTex uses texStorage2D with one mip level and NEAREST for
-        // both filters. LINEAR would make this integer texture incomplete.
+        // both filters. LINEAR would make integer textures incomplete.
         // Zero-initialized gutters remain nodata until a neighbour arrives.
-        t.tex = this.texture(gl.R32UI, w + 2, h + 2);
+        t.tex = this.texture(this.isRgba ? gl.RGBA8 : gl.R32UI, w + 2, h + 2);
+        const Arr = this.isRgba ? Uint8Array : Uint32Array;
+        const comps = this.isRgba ? 4 : 1;
         t.edges = {
-          left: new Uint32Array(h),
-          right: new Uint32Array(h),
-          top: new Uint32Array(w),
-          bottom: new Uint32Array(w),
+          left: new Arr(comps * h),
+          right: new Arr(comps * h),
+          top: new Arr(comps * w),
+          bottom: new Arr(comps * w),
         };
         this.neighbours(t, (other, dx, dy) => this.copyEdge(other, t, -dx, -dy, 0, other.readyRows));
         this.bytes += t.textureBytes;
@@ -404,37 +444,64 @@ export class NativeRenderer {
   copyEdge(src, dst, dx, dy, row, end) {
     if (end <= row || (dy < 0 && row !== 0) || (dy > 0 && end !== src.h)) return;
     const gl = this.gl;
+    const comps = this.isRgba ? 4 : 1;
     const x = dx < 0 ? dst.w + 1 : dx > 0 ? 0 : 1;
     const y = dy < 0 ? dst.h + 1 : dy > 0 ? 0 : row + 1;
     let bytes;
     if (dy) {
       bytes = dy < 0 ? src.edges.top : src.edges.bottom;
-      if (dx) bytes = dx < 0 ? bytes.subarray(0, 1) : bytes.subarray(-1);
+      if (dx) bytes = dx < 0 ? bytes.subarray(0, comps) : bytes.subarray(-comps);
     } else {
-      bytes = (dx < 0 ? src.edges.left : src.edges.right).subarray(row, end);
+      bytes = (dx < 0 ? src.edges.left : src.edges.right).subarray(comps * row, comps * end);
     }
     gl.bindTexture(gl.TEXTURE_2D, dst.tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, dx ? 1 : src.w, dy ? 1 : end - row, gl.RED_INTEGER, gl.UNSIGNED_INT, bytes);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      x,
+      y,
+      dx ? 1 : src.w,
+      dy ? 1 : end - row,
+      this.isRgba ? gl.RGBA : gl.RED_INTEGER,
+      this.isRgba ? gl.UNSIGNED_BYTE : gl.UNSIGNED_INT,
+      bytes,
+    );
   }
 
   upload(desc, values) {
     const [, id, ifd, tx, ty, row, rows, w, h, format] = desc, t = this.visible[id];
+    const expectedFormat = this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT;
+    const comps = this.isRgba ? 4 : 1;
     if (
-      !t || t.key !== [ifd, tx, ty].join("/") || format !== R32UI_FORMAT || w !== t.w || h !== t.h ||
-      row !== t.genRows || !rows || row + rows > h || values.length !== rows * w
+      !t || t.key !== [ifd, tx, ty].join("/") || format !== expectedFormat || w !== t.w || h !== t.h ||
+      row !== t.genRows || !rows || row + rows > h || values.length !== rows * w * comps
     ) {
       throw Error("Native strip differs from manifest or row sequence");
     }
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, t.tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, row + 1, w, rows, gl.RED_INTEGER, gl.UNSIGNED_INT, values);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      1,
+      row + 1,
+      w,
+      rows,
+      this.isRgba ? gl.RGBA : gl.RED_INTEGER,
+      this.isRgba ? gl.UNSIGNED_BYTE : gl.UNSIGNED_INT,
+      values,
+    );
+    const stride = w * comps;
     for (let i = 0; i < rows; i++) {
-      t.edges.left[row + i] = values[i * w];
-      t.edges.right[row + i] = values[(i + 1) * w - 1];
+      const dst = comps * (row + i), first = i * stride, last = first + stride - comps;
+      for (let c = 0; c < comps; c++) {
+        t.edges.left[dst + c] = values[first + c];
+        t.edges.right[dst + c] = values[last + c];
+      }
     }
-    if (!row) t.edges.top.set(values.subarray(0, w));
-    if (row + rows === h) t.edges.bottom.set(values.subarray(-w));
+    if (!row) t.edges.top.set(values.subarray(0, stride));
+    if (row + rows === h) t.edges.bottom.set(values.subarray(-stride));
     this.neighbours(t, (other, dx, dy) => this.copyEdge(t, other, dx, dy, row, row + rows));
     const end = row + rows;
     t.genRows = end;
@@ -465,18 +532,21 @@ export class NativeRenderer {
     const drawTiles = levels.flatMap((ifd) =>
       Array.from(this.tiles.values()).filter((t) => t.tex && t.ifd === ifd)
     );
-    for (const pass of showMesh ? [this.data, this.overlay] : [this.data]) {
+    const dataPass = this.isRgba ? this.rgbaData : this.data;
+    for (const pass of showMesh ? [dataPass, this.overlay] : [dataPass]) {
       gl.useProgram(pass.p);
       gl.uniform2f(pass.u_scale, 2 / (x1 - x0), 2 / (y1 - y0));
-      if (pass === this.data) {
-        gl.uniform2fv(pass.u_ramp, this.ramp);
+      if (pass === dataPass) {
         gl.uniform3fv(pass.u_bg, BG);
         gl.uniform1i(pass.u_bilinear, +this.bilinear);
-        gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
         gl.uniform1i(pass.u_tile, 0);
-        gl.uniform1i(pass.u_lut, 1);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.lut);
+        if (!this.isRgba) {
+          gl.uniform2fv(pass.u_ramp, this.ramp);
+          gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
+          gl.uniform1i(pass.u_lut, 1);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.lut);
+        }
       } else {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -487,7 +557,7 @@ export class NativeRenderer {
         gl.bindVertexArray(t.vao);
         gl.uniform2f(pass.u_size, t.w, t.h);
         gl.uniform1f(pass.u_ready, t.readyRows);
-        if (pass === this.data) {
+        if (pass === dataPass) {
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, t.tex);
         } else {
@@ -501,7 +571,7 @@ export class NativeRenderer {
           const x = ox + k * WORLD;
           gl.uniform2f(pass.u_origin, x - (x0 + x1) / 2, oy - (y0 + y1) / 2);
           gl.drawElements(gl.TRIANGLES, t.ni, gl.UNSIGNED_SHORT, 0);
-          if (pass === this.data) labels.push({ key: t.key, x, y: oy, rows: t.readyRows, h: t.h });
+          if (pass === dataPass) labels.push({ key: t.key, x, y: oy, rows: t.readyRows, h: t.h });
         }
       }
     }

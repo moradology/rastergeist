@@ -3,7 +3,7 @@ use super::*;
 use cogzilla_raster::{Affine2D, BandIndex, SampleValue};
 use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
 use rg_core::{PixelFormat, Rect, r32ui};
-use rg_exec::{Config, ExecError, NativeQuerySpec, NativeTileSpec};
+use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
 use rg_plan::{InputBinding, PlanError, resolve_common_grid};
@@ -1193,4 +1193,361 @@ fn detached_tail_is_excluded_from_live_query_bytes() {
         .unwrap();
     assert_eq!(stats.bytes_ingested_blocks, len as u64);
     assert_eq!(stats.native.rows, 64);
+}
+
+fn run_native_rgb(files: &[Vec<u8>], spec: NativeRgbQuerySpec) -> (Vec<u8>, QueryStats) {
+    let mut net = SimNet::new(0x5247_4201, 29, 1009);
+    let mut engine = Engine::new(Config::default());
+    for (i, file) in files.iter().enumerate() {
+        net.add_source(SourceId(i as u32), file.clone(), "v1");
+    }
+    let qid = engine.submit_native_rgb(spec.clone());
+    let tile = spec.tiles[0];
+    let w = tile.valid_rect.width() as usize;
+    let h = tile.valid_rect.height() as usize;
+    let mut out = vec![0u8; w * h * 4];
+    let mut rows_seen = 0u32;
+    let stats = net
+        .drive(&mut engine, |engine, action| {
+            let Action::NativeStrip {
+                query,
+                row_start,
+                row_count,
+                tile_w,
+                tile_h,
+                format,
+                data,
+                token,
+                ..
+            } = action
+            else {
+                panic!("unexpected action: {action:?}");
+            };
+            assert_eq!(query, qid);
+            assert_eq!(format, PixelFormat::Rgba8);
+            assert_eq!(tile_w as usize, w);
+            assert_eq!(tile_h as usize, h);
+            assert_eq!(row_start, rows_seen);
+            assert_eq!(data.len(), w * row_count as usize * 4);
+            let off = row_start as usize * w * 4;
+            out[off..off + data.len()].copy_from_slice(&data);
+            rows_seen += row_count;
+            engine.release(token);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows_seen as usize, h);
+    (out, stats)
+}
+
+#[test]
+fn native_rgb_three_separate_cogs_and_nodata() {
+    let files = [
+        single(64, 64, 1, Compression::Deflate),
+        single(64, 64, 5, Compression::Deflate),
+        single(64, 64, 11, Compression::Deflate),
+    ];
+    let stretch = rg_kernel::RgbStretch::uniform(0.0, 31000.0, 2.0);
+    let spec = NativeRgbQuerySpec {
+        tiles: vec![NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 64, 64),
+        }],
+        inputs: vec![binding(0, 0), binding(1, 0), binding(2, 0)],
+        programs: [
+            Program::compile(&Expr::band(0)).unwrap(),
+            Program::compile(&Expr::band(1)).unwrap(),
+            Program::compile(&Expr::band(2)).unwrap(),
+        ],
+        stretch,
+        have: Vec::new(),
+        band_rows: 16,
+    };
+    let (rgba, stats) = run_native_rgb(&files, spec);
+    assert_eq!(stats.blocks_fetched, 3);
+
+    let mut nodata_pixels = 0usize;
+    let mut valid_pixels = 0usize;
+    for px in 0..(64 * 64) {
+        let off = px * 4;
+        let sample = |bias: u32| -> Option<f32> {
+            let n = px as u32 + bias;
+            if n % 31 == 0 {
+                None
+            } else {
+                Some((n.wrapping_mul(n + 1) % 31001) as f32)
+            }
+        };
+        match (sample(1), sample(5), sample(11)) {
+            (Some(r), Some(g), Some(b)) => {
+                valid_pixels += 1;
+                let enc = |v: f32| {
+                    let t = (v / 31000.0).clamp(0.0, 1.0).powf(0.5);
+                    (t * 255.0 + 0.5) as u8
+                };
+                assert_eq!(&rgba[off..off + 4], &[enc(r), enc(g), enc(b), 255]);
+            }
+            _ => {
+                nodata_pixels += 1;
+                assert_eq!(&rgba[off..off + 4], &[0, 0, 0, 0]);
+            }
+        }
+    }
+    assert!(valid_pixels > 3000 && nodata_pixels > 100);
+}
+
+#[test]
+fn native_rgb_chunky_single_cog_three_bands() {
+    let spec = GeoTiffSpec {
+        width: 32,
+        height: 32,
+        sample: GeoTiffSample::U8,
+        bands: 3,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::Rgb,
+        extra_samples: &[],
+        sample_format_tag: true,
+        nodata: Some("0"),
+        bbox: [0., 0., 32., 32.],
+        epsg: 3857,
+    };
+    let options = GeoTiffWriteOptions {
+        compression: Compression::Deflate,
+        tile_size: Some(32),
+        ..Default::default()
+    };
+    let file = write_geotiff_with_options(&spec, options, |buf| {
+        for y in 0..32u8 {
+            for x in 0..32u8 {
+                if x == 0 && y == 0 {
+                    buf.extend_from_slice(&[0, 100, 200]);
+                } else {
+                    buf.extend_from_slice(&[x * 7 + 1, y * 7 + 1, (x ^ y) * 7 + 1]);
+                }
+            }
+        }
+    })
+    .to_vec();
+    let query = NativeRgbQuerySpec {
+        tiles: vec![NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 32, 32),
+        }],
+        inputs: vec![binding(0, 0), binding(0, 1), binding(0, 2)],
+        programs: [
+            Program::compile(&Expr::band(0)).unwrap(),
+            Program::compile(&Expr::band(1)).unwrap(),
+            Program::compile(&Expr::band(2)).unwrap(),
+        ],
+        stretch: rg_kernel::RgbStretch::uniform(0.0, 255.0, 1.0),
+        have: Vec::new(),
+        band_rows: 16,
+    };
+    let (rgba, stats) = run_native_rgb(&[file], query);
+    assert_eq!(stats.blocks_fetched, 1);
+    assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+    for y in 0..32u8 {
+        for x in 0..32u8 {
+            if x == 0 && y == 0 {
+                continue;
+            }
+            let off = (y as usize * 32 + x as usize) * 4;
+            assert_eq!(
+                &rgba[off..off + 4],
+                &[x * 7 + 1, y * 7 + 1, (x ^ y) * 7 + 1, 255]
+            );
+        }
+    }
+}
+
+#[test]
+fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
+    let mut dqt = vec![0xFF, 0xDB, 0x00, 67, 0x00];
+    dqt.extend_from_slice(&[1u8; 64]);
+    let mut dht_dc = vec![0xFF, 0xC4, 0x00, 31, 0x00];
+    let mut dc_counts = [0u8; 16];
+    dc_counts[3] = 12;
+    dht_dc.extend_from_slice(&dc_counts);
+    dht_dc.extend(0u8..12);
+    let mut dht_ac = vec![0xFF, 0xC4, 0x00, 20, 0x10];
+    let mut ac_counts = [0u8; 16];
+    ac_counts[0] = 1;
+    dht_ac.extend_from_slice(&ac_counts);
+    dht_ac.push(0x00);
+
+    let mut sof = vec![0xFF, 0xC0, 0x00, 17, 8, 0, 16, 0, 16, 3];
+    for c in 1..=3u8 {
+        sof.extend_from_slice(&[c, 0x11, 0x00]);
+    }
+    let mut sos = vec![0xFF, 0xDA, 0x00, 12, 3];
+    for c in 1..=3u8 {
+        sos.extend_from_slice(&[c, 0x00]);
+    }
+    sos.extend_from_slice(&[0x00, 0x3F, 0x00]);
+
+    let comps = [128u8, 180, 128];
+    let mut scan = Vec::new();
+    let mut bit_buf = 0u32;
+    let mut bit_cnt = 0u8;
+    let mut push_bits = |val: u32, len: u8| {
+        bit_buf = (bit_buf << len) | (val & ((1u32 << len) - 1));
+        bit_cnt += len;
+        while bit_cnt >= 8 {
+            bit_cnt -= 8;
+            let byte = ((bit_buf >> bit_cnt) & 0xFF) as u8;
+            scan.push(byte);
+            if byte == 0xFF {
+                scan.push(0x00);
+            }
+        }
+    };
+    let mut prev_dc = [0i32; 3];
+    for _ in 0..4 {
+        for (c, &val) in comps.iter().enumerate() {
+            let dc = (val as i32 - 128) * 8;
+            let diff = dc - prev_dc[c];
+            prev_dc[c] = dc;
+            if diff == 0 {
+                push_bits(0, 4);
+            } else {
+                let abs = diff.unsigned_abs();
+                let cat = (32 - abs.leading_zeros()) as u8;
+                push_bits(cat as u32, 4);
+                let mag = if diff > 0 {
+                    diff as u32
+                } else {
+                    ((1i32 << cat) - 1 + diff) as u32
+                };
+                push_bits(mag, cat);
+            }
+            push_bits(0, 1);
+        }
+    }
+    drop(push_bits);
+    if bit_cnt > 0 {
+        let pad = 8 - bit_cnt;
+        let byte = (((bit_buf << pad) | ((1u32 << pad) - 1)) & 0xFF) as u8;
+        scan.push(byte);
+        if byte == 0xFF {
+            scan.push(0x00);
+        }
+    }
+
+    let mut jpeg_tables = vec![0xFF, 0xD8];
+    jpeg_tables.extend_from_slice(&dqt);
+    jpeg_tables.extend_from_slice(&dht_dc);
+    jpeg_tables.extend_from_slice(&dht_ac);
+    jpeg_tables.extend_from_slice(&[0xFF, 0xD9]);
+
+    let mut tile_bytes = vec![0xFF, 0xD8];
+    tile_bytes.extend_from_slice(&sof);
+    tile_bytes.extend_from_slice(&sos);
+    tile_bytes.extend_from_slice(&scan);
+    tile_bytes.extend_from_slice(&[0xFF, 0xD9]);
+
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+
+    let n_tags = 15u16;
+    let ifd_size = 2 + (n_tags as usize) * 12 + 4;
+    let mut data_off = 8 + ifd_size;
+    let mut extra = Vec::new();
+    let mut alloc = |bytes: &[u8]| -> u32 {
+        let off = data_off as u32;
+        extra.extend_from_slice(bytes);
+        data_off += bytes.len();
+        off
+    };
+
+    let bps_off = alloc(&[8u16, 8, 8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let tables_off = alloc(&jpeg_tables);
+    let scale_off = alloc(
+        &[1.0f64, 1.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let tie_off = alloc(
+        &[0.0f64, 0.0, 0.0, 0.0, 16.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let geokeys_off = alloc(
+        &[1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let tile_off = alloc(&tile_bytes);
+
+    let push_tag = |out: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    };
+    tiff.extend_from_slice(&n_tags.to_le_bytes());
+    push_tag(&mut tiff, 256, 4, 1, 16);
+    push_tag(&mut tiff, 257, 4, 1, 16);
+    push_tag(&mut tiff, 258, 3, 3, bps_off);
+    push_tag(&mut tiff, 259, 3, 1, 7);
+    push_tag(&mut tiff, 262, 3, 1, 6);
+    push_tag(&mut tiff, 277, 3, 1, 3);
+    push_tag(&mut tiff, 284, 3, 1, 1);
+    push_tag(&mut tiff, 322, 4, 1, 16);
+    push_tag(&mut tiff, 323, 4, 1, 16);
+    push_tag(&mut tiff, 324, 4, 1, tile_off);
+    push_tag(&mut tiff, 325, 4, 1, tile_bytes.len() as u32);
+    push_tag(&mut tiff, 347, 7, jpeg_tables.len() as u32, tables_off);
+    push_tag(&mut tiff, 33550, 12, 3, scale_off);
+    push_tag(&mut tiff, 33922, 12, 6, tie_off);
+    push_tag(&mut tiff, 34735, 3, 16, geokeys_off);
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(&extra);
+
+    let cog = parse_cog(&tiff).expect("parse JPEG COG with JPEGTables");
+    assert_eq!(cog.full_res().compression, Compression::Jpeg);
+    assert!(cog.full_res().jpeg_tables.is_some());
+
+    let mut sources = BTreeMap::new();
+    sources.insert(SourceId(0), cog);
+    let inputs = vec![binding(0, 0), binding(0, 1), binding(0, 2)];
+    let level = resolve_common_grid(&sources, &inputs, 0).unwrap();
+    assert!(!level.row_streaming, "JPEG must set row_streaming = false");
+
+    let query = NativeRgbQuerySpec {
+        tiles: vec![NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 16, 16),
+        }],
+        inputs,
+        programs: [
+            Program::compile(&Expr::band(0)).unwrap(),
+            Program::compile(&Expr::band(1)).unwrap(),
+            Program::compile(&Expr::band(2)).unwrap(),
+        ],
+        stretch: rg_kernel::RgbStretch::uniform(0.0, 255.0, 1.0),
+        have: Vec::new(),
+        band_rows: 16,
+    };
+    let (rgba, stats) = run_native_rgb(&[tiff], query);
+    assert_eq!(stats.blocks_fetched, 1);
+    for px in rgba.chunks_exact(4) {
+        assert!(px[0].abs_diff(128) <= 2, "R={}", px[0]);
+        assert!(px[1].abs_diff(110) <= 2, "G={}", px[1]);
+        assert!(px[2].abs_diff(220) <= 2, "B={}", px[2]);
+        assert_eq!(px[3], 255);
+    }
 }

@@ -13,6 +13,7 @@ fn spec(compression: Compression, width: u32, height: u32) -> BlockSpec {
         planar_config: PlanarConfig::Chunky,
         predictor: Predictor::None,
         byte_order: ByteOrder::Little,
+        photometric: 1,
         nodata: None,
     }
 }

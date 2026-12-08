@@ -1,5 +1,6 @@
 use rg_core::PixelFormat;
 use rg_expr::Program;
+use rg_kernel::RgbStretch;
 use rg_plan::{InputBinding, NativeTileSpec};
 
 /// Explicit tile request. Resident keys are scoped to the caller's expression and sources.
@@ -9,6 +10,17 @@ pub struct NativeQuerySpec {
     pub inputs: Vec<InputBinding>,
     pub program: Program,
     pub output_format: PixelFormat,
+    pub have: Vec<(u16, u32, u32)>,
+    pub band_rows: u32,
+}
+
+/// Explicit 3-channel True-Color RGB native tile request (`PixelFormat::Rgba8`).
+#[derive(Clone, Debug)]
+pub struct NativeRgbQuerySpec {
+    pub tiles: Vec<NativeTileSpec>,
+    pub inputs: Vec<InputBinding>,
+    pub programs: [Program; 3],
+    pub stretch: RgbStretch,
     pub have: Vec<(u16, u32, u32)>,
     pub band_rows: u32,
 }
