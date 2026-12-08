@@ -6,6 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const GRID: usize = 128;
 
+/// Screen-grid proofs pad by one camera pixel, which absorbs vertex snapping
+/// (>= 4 subpixel bits in OpenGL ES 3.0) only while the host draws at least
+/// this fraction of the planned camera size on each axis. Hosts must not
+/// shrink the drawable further while a mosaic manifest is displayed.
+pub const MOSAIC_MIN_DRAW_FRACTION: u32 = 8;
+
 /// Bit x of row y denotes a closed viewport cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenMask(pub [u128; GRID]);
@@ -92,10 +98,11 @@ impl ScreenMask {
 }
 
 struct Triangle {
-    /// Reconstructed df64 Mercator positions. Seams are matched on these, as
-    /// in the static fine coverage: screen coordinates may round distinct
-    /// positions together.
-    pos: [Point; 3],
+    /// Shader inputs of each vertex: tile origin and both df64 offset words.
+    /// Only bit-identical inputs give bit-identical gl_Position. Equal f64
+    /// sums from different origins can round apart by a sub-pixel amount,
+    /// and a pixel center in that crack is drawn by neither tile.
+    words: [Word; 3],
     xy: [Point; 3],
     uv: [Point; 3],
     // d(screen xy)/d(texture u,v), per axis.
@@ -169,9 +176,6 @@ fn polygons_overlap(a: &Polygon, b: &Polygon) -> bool {
 
 pub struct TileFootprint {
     triangles: Vec<Triangle>,
-    /// Owner texel columns/rows next to each edge whose filter taps can read
-    /// the gutter copied from the neighbouring texture.
-    pub gutter_reach: [u32; 2],
     pub cells: ScreenMask,
     pub spec: super::NativeTileSpec,
     pub scene: usize,
@@ -212,10 +216,16 @@ impl TileFootprint {
     }
 }
 
-type Edge = ([u64; 2], [u64; 2]);
+type Word = ([u64; 2], [u32; 4]);
+type Edge = (Word, Word);
 
-fn edge_key(a: Point, b: Point) -> (Edge, i64) {
-    let (a, b) = (a.map(f64::to_bits), b.map(f64::to_bits));
+fn vertex_word(origin: Point, v: super::super::MeshVertex) -> Word {
+    let [a, b] = v.off_hi.map(f32::to_bits);
+    let [c, d] = v.off_lo.map(f32::to_bits);
+    (origin.map(f64::to_bits), [a, b, c, d])
+}
+
+fn edge_key(a: Word, b: Word) -> (Edge, i64) {
     if a < b { ((a, b), 1) } else { ((b, a), -1) }
 }
 
@@ -231,7 +241,7 @@ impl Outline {
     fn add(&mut self, tri: &Triangle) {
         for i in 0..3 {
             let j = (i + 1) % 3;
-            let (edge, sign) = edge_key(tri.pos[i], tri.pos[j]);
+            let (edge, sign) = edge_key(tri.words[i], tri.words[j]);
             let screen = if sign > 0 {
                 [tri.xy[i], tri.xy[j]]
             } else {
@@ -306,8 +316,11 @@ fn footprint(
     for indices in mesh.indices.chunks_exact(3) {
         let vs = [indices[0], indices[1], indices[2]].map(|i| mesh.vertices[usize::from(i)]);
         // The df64 Mercator position the vertex shader reconstructs.
-        let pos = vs.map(|v| mesh.position(v));
-        let xy = pos.map(|p| std::array::from_fn(|k| (p[k] - camera.bounds[k]) * scale[k]));
+        let words = vs.map(|v| vertex_word(mesh.origin, v));
+        let xy = vs.map(|v| {
+            let p = mesh.position(v);
+            std::array::from_fn(|k| (p[k] - camera.bounds[k]) * scale[k])
+        });
         let uv = vs.map(|v| v.px.map(f64::from));
         let [du, dv] = [0, 1].map(|k| uv[1][k] - uv[0][k]);
         let [eu, ev] = [0, 1].map(|k| uv[2][k] - uv[0][k]);
@@ -324,7 +337,7 @@ fn footprint(
             return None;
         }
         let tri = Triangle {
-            pos,
+            words,
             xy,
             uv,
             jac,
@@ -333,34 +346,8 @@ fn footprint(
         outline.add(&tri);
         triangles.push(tri);
     }
-    // gl_native.js keeps every tap inside the screen-pixel box around the
-    // fragment: a texel offset of at most r = (|dFdx| + |dFdy|) / 2 per axis.
-    // A tap at q = v_px + offset - 0.5 below 0 reads the gutter, so owners in
-    // [0, 0.5 + r) can. Double r for a quality governor rendering at down to
-    // half the camera resolution.
-    let size = [mesh.tile.valid_rect.width(), mesh.tile.valid_rect.height()];
-    let mut gutter_reach = [1u32; 2];
-    for tri in &triangles {
-        let det = tri.jac[0][0] * tri.jac[1][1] - tri.jac[0][1] * tri.jac[1][0];
-        // d(texel)/d(screen pixel), columns per screen axis.
-        let inv = [
-            [tri.jac[1][1] / det, -tri.jac[0][1] / det],
-            [-tri.jac[1][0] / det, tri.jac[0][0] / det],
-        ];
-        for k in 0..2 {
-            let r = 0.5 * (inv[k][0].abs() * screen_pixel[0] + inv[k][1].abs() * screen_pixel[1]);
-            let band = (0.5 + 2. * r).ceil();
-            let band = if band.is_finite() {
-                band.min(f64::from(size[k])) as u32
-            } else {
-                size[k]
-            };
-            gutter_reach[k] = gutter_reach[k].max(band);
-        }
-    }
     Some(TileFootprint {
         triangles,
-        gutter_reach,
         spec: mesh.tile,
         cells: ScreenMask::default(),
         scene,
@@ -370,7 +357,13 @@ fn footprint(
 
 /// Expand each target to include any neighbouring samples that use its
 /// texture gutter, then find the higher meshes that can certify each region.
-fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<ExactRegion>> {
+/// Also returns whether every neighbour lies inside the camera, as the
+/// screen grid requires of each tile it certifies.
+fn exact_regions(
+    view: &NativeView,
+    tiles: &mut [TileFootprint],
+    camera: Camera3857,
+) -> (Vec<Vec<ExactRegion>>, Vec<bool>) {
     let mut classes = Vec::with_capacity(tiles.len());
     let mut by_mesh = BTreeMap::new();
     let mut matches = BTreeMap::new();
@@ -400,17 +393,21 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
         );
     }
     let mut exact = vec![vec![]; tiles.len()];
+    let mut on_screen = vec![true; tiles.len()];
     let top = tiles.iter().map(|t| t.scene).max();
     for l in 0..tiles.len() {
         let lower = &tiles[l];
-        if Some(lower.scene) == top {
+        // The host may drop any coarse tile (texture size, GPU budget), so a
+        // coarse tile is never a witness and never cancelled.
+        if Some(lower.scene) == top || lower.level != MeshLevel::Fine {
             continue;
         }
         let spec = lower.spec;
         // A missing gutter changes the shader's renormalized bilinear sum,
         // including at diagonal corners. Its consumers lie inside the
-        // neighbour, so certify the band on that side of the seam whose
-        // owner texels can sample the gutter.
+        // neighbour. The host may draw at any fraction of the camera
+        // resolution, and under unbounded minification any fragment of the
+        // neighbour can sample its gutter, so certify every neighbour whole.
         let mut regions = vec![(
             l,
             Rect::new(0, 0, spec.valid_rect.width(), spec.valid_rect.height()),
@@ -431,27 +428,15 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
                     continue;
                 };
                 let neighbour = &tiles[n];
-                // Under minification the taps reach past the first texel.
-                let band = |size: u32, reach: u32, delta| match delta {
-                    -1 => (size.saturating_sub(reach), size),
-                    1 => (0, reach.min(size)),
-                    _ => (0, size),
-                };
-                let [rx, ry] = neighbour.gutter_reach;
-                let (x0, x1) = band(neighbour.spec.valid_rect.width(), rx, dx);
-                let (y0, y1) = band(neighbour.spec.valid_rect.height(), ry, dy);
-                let gutter = neighbour.invalid_cells(Rect::new(x0, y0, x1, y1));
-                if !gutter.empty() {
-                    // The host may draw below half the camera resolution
-                    // (framebuffer budget), where taps reach farther still.
-                    // A congruent witness must therefore cover the whole
-                    // neighbour.
-                    let r = neighbour.spec.valid_rect;
-                    regions.push((n, Rect::new(0, 0, r.width(), r.height())));
-                    for (row, mask) in needed.0.iter_mut().zip(gutter.0) {
-                        *row |= mask;
-                    }
+                let r = neighbour.spec.valid_rect;
+                let whole = Rect::new(0, 0, r.width(), r.height());
+                regions.push((n, whole));
+                for (row, mask) in needed.0.iter_mut().zip(neighbour.invalid_cells(whole).0) {
+                    *row |= mask;
                 }
+                let b = super::mesh_bounds(&view.tiles[n]);
+                on_screen[l] &=
+                    (0..2).all(|k| b[k] >= camera.bounds[k] && b[k + 2] <= camera.bounds[k + 2]);
             }
         }
         for (n, rect) in regions {
@@ -473,7 +458,7 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
         }
         tiles[l].cells = needed;
     }
-    exact
+    (exact, on_screen)
 }
 
 impl OverlapDag {
@@ -524,7 +509,7 @@ impl OverlapDag {
             for (tri, indices) in tile.triangles.iter().zip(mesh.indices.chunks_exact(3)) {
                 let shared = std::array::from_fn(|i| {
                     let j = (i + 1) % 3;
-                    let (edge, sign) = edge_key(tri.pos[i], tri.pos[j]);
+                    let (edge, sign) = edge_key(tri.words[i], tri.words[j]);
                     if outline.edges.get(&edge).map(|e| e.0) != Some(sign) {
                         return false;
                     }
@@ -554,7 +539,7 @@ impl OverlapDag {
             .into_iter()
             .map(|(k, o)| (k, o.interior()))
             .collect();
-        let exact = exact_regions(view, &mut tiles);
+        let (exact, neighbours_on_screen) = exact_regions(view, &mut tiles, camera);
         let polygons = vec![OnceCell::new(); tiles.len()];
         let polygons_for = |i: usize| -> &Vec<Polygon> {
             polygons[i].get_or_init(|| {
@@ -582,7 +567,9 @@ impl OverlapDag {
                 continue;
             }
             let b = super::mesh_bounds(mesh);
-            if !(0..2).all(|k| b[k] >= camera.bounds[k] && b[k + 2] <= camera.bounds[k + 2]) {
+            if !neighbours_on_screen[l]
+                || !(0..2).all(|k| b[k] >= camera.bounds[k] && b[k + 2] <= camera.bounds[k + 2])
+            {
                 continue;
             }
             let mut exposed = lower.cells.clone();
@@ -625,8 +612,15 @@ mod tests {
     use super::*;
     use crate::{MeshVertex, NativeTileSpec};
 
-    fn quad(id: u32, [x, y, r, t]: [f32; 4]) -> TileMesh {
+    fn quad_at(tx: u32, id: u32, rect: [f32; 4]) -> TileMesh {
+        quad_from(tx, id, [0.; 2], rect)
+    }
+
+    /// `rect` in world units; vertices are stored relative to `origin`.
+    fn quad_from(tx: u32, id: u32, origin: Point, [x, y, r, t]: [f32; 4]) -> TileMesh {
         let (w, h) = (r - x, t - y);
+        let [ox, oy] = origin.map(|v| v as f32);
+        let [x, y, r, t] = [x - ox, y - oy, r - ox, t - oy];
         let vertex = |p: [f32; 2], px: [f32; 2]| MeshVertex {
             off_hi: p,
             off_lo: [0.; 2],
@@ -636,12 +630,12 @@ mod tests {
             NativeTileSpec {
                 tile_id: id,
                 primary_ifd: 0,
-                tx: id,
+                tx,
                 ty: 0,
                 valid_rect: Rect::new(0, 0, w as u32, h as u32),
             },
             MeshLevel::Fine,
-            [0.; 2],
+            origin,
             vec![
                 vertex([x, y], [0., 0.]),
                 vertex([r, y], [w, 0.]),
@@ -652,17 +646,75 @@ mod tests {
         )
     }
 
-    #[test]
-    fn gutter_band_widens_with_minification() {
-        for (width, reach) in [(100, 2), (10, 11), (1, 32)] {
-            let camera = Camera3857 {
-                bounds: [0., 0., 100., 100.],
-                width,
-                height: width,
-            };
-            let mut outline = Outline::default();
-            let tile = footprint(&quad(0, [10., 10., 42., 42.]), camera, 0, &mut outline).unwrap();
-            assert_eq!(tile.gutter_reach, [reach; 2], "{width} px");
+    fn view(tiles: Vec<TileMesh>) -> NativeView {
+        NativeView {
+            tiles,
+            mesh_cells: 1,
+            max_err_micro_px: 0,
+            row_streaming: true,
+            resolved_ifd: 0,
+            proj_points: 0,
         }
+    }
+
+    const CAMERA: Camera3857 = Camera3857 {
+        bounds: [0., 0., 100., 100.],
+        width: 100,
+        height: 100,
+    };
+
+    // The host may draw at a small fraction of the camera resolution. At 1/16,
+    // a fragment of the neighbour whose owner texel is column 5 has taps up to
+    // 8 texels left of its center, so it samples the gutter holding the lower
+    // tile's last column. Certifying only a band near the seam was unsound.
+    #[test]
+    fn the_screen_grid_certifies_a_tile_only_with_its_whole_neighbours() {
+        let lower = |tx, x| quad_at(tx, 0, [x, 20., x + 20., 40.]);
+        let partial = view(vec![
+            lower(0, 20.),
+            lower(1, 40.),
+            quad_at(0, 0, [10., 10., 50., 50.]),
+        ]);
+        assert!(OverlapDag::build(&partial, &[0, 0, 1], CAMERA).is_none());
+        let whole = view(vec![
+            lower(0, 20.),
+            lower(1, 40.),
+            quad_at(0, 0, [10., 10., 70., 50.]),
+        ]);
+        let dag = OverlapDag::build(&whole, &[0, 0, 1], CAMERA).unwrap();
+        assert!(dag.predecessors[0] > 0 && dag.predecessors[1] > 0);
+    }
+
+    #[test]
+    fn coarse_tiles_are_never_witnesses_or_cancelled() {
+        let mut tiles = vec![
+            quad_at(0, 0, [20., 20., 40., 40.]),
+            quad_at(0, 0, [10., 10., 50., 50.]),
+        ];
+        for t in &mut tiles {
+            t.level = MeshLevel::Underlay;
+        }
+        assert!(OverlapDag::build(&view(tiles), &[0, 1], CAMERA).is_none());
+        let fine = view(vec![
+            quad_at(0, 0, [20., 20., 40., 40.]),
+            quad_at(0, 0, [10., 10., 50., 50.]),
+        ]);
+        assert!(OverlapDag::build(&fine, &[0, 1], CAMERA).is_some());
+    }
+
+    // Equal f64 vertex sums from different tile origins can round to different
+    // gl_Position bits. Such a seam must stay a barrier in the upper outline.
+    #[test]
+    fn a_seam_between_tiles_with_different_origins_is_a_barrier() {
+        let split = |origin| {
+            view(vec![
+                quad_at(0, 0, [40., 20., 60., 40.]),
+                quad_at(0, 1, [10., 10., 50., 50.]),
+                quad_from(1, 2, origin, [50., 10., 90., 50.]),
+            ])
+        };
+        assert!(OverlapDag::build(&split([50., 0.]), &[0, 1, 1], CAMERA).is_none());
+        let dag = OverlapDag::build(&split([0., 0.]), &[0, 1, 1], CAMERA).unwrap();
+        assert!(dag.predecessors[0] > 0);
     }
 }

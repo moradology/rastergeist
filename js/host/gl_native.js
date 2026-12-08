@@ -589,7 +589,9 @@ export class NativeRenderer {
     if (mosaic !== Boolean(this.sceneKeys)) this.clear();
     this.sceneKeys = mosaic ? keys.map(String) : null;
     this.sceneOrder = new Map();
-    this.sceneKeys?.forEach((key, i) => { if (!this.sceneOrder.has(key)) this.sceneOrder.set(key, i); });
+    // A repeated binding paints at its last index, as the planner keeps it there
+    // (A/B/A: the top A owns every valid A pixel and may certify B as hidden).
+    this.sceneKeys?.forEach((key, i) => this.sceneOrder.set(key, i));
     this.rebuildDrawTiles();
   }
 
@@ -787,7 +789,9 @@ export class NativeRenderer {
     return grid;
   }
 
-  manifest(bytes, fitFramebuffer) {
+  // `reserve` bytes are charged on top of the current drawable, e.g. to grow it
+  // to a minimum size after installation. Offscreen tiles are evicted for them.
+  manifest(bytes, fitFramebuffer, reserve = 0) {
     this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -809,7 +813,7 @@ export class NativeRenderer {
     // Map order so a pan never needs both full working sets at once.
     const entries = [], wanted = new Set(), grids = new Map();
     // Start with the final allocation for each requested tile, plus retained neighbours.
-    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0);
+    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0) + reserve;
     const charge = (bytes, cells, sign) => {
       total += sign * bytes;
       if (!(cells & 0x80000000)) {

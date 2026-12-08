@@ -23,7 +23,10 @@ pub use camera::{
 mod grid;
 pub use grid::source_point_to_pixel;
 mod mosaic;
-pub use mosaic::{MosaicLayout, MosaicPlan, MosaicResidency, MosaicScene, OverlapDag, ScreenMask};
+pub use mosaic::{
+    MOSAIC_MIN_DRAW_FRACTION, MosaicLayout, MosaicPlan, MosaicResidency, MosaicScene, OverlapDag,
+    ScreenMask,
+};
 mod warp;
 use grid::{GeoGrid, SourceGrids, source_grids};
 mod native;

@@ -89,6 +89,8 @@ pub struct Config {
     pub retain_warm: bool,
     /// Default tail budget for a GET until its transport policy is known.
     pub drain_policy: DrainPolicy,
+    /// Cancel mosaic tiles once streamed upper data provably hides them (default: true).
+    pub dynamic_coverage: bool,
 }
 
 impl Default for Config {
@@ -102,6 +104,7 @@ impl Default for Config {
             coalesce_max_span_bytes: 2 * 1024 * 1024,
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
+            dynamic_coverage: true,
         }
     }
 }
@@ -1521,7 +1524,7 @@ impl Engine {
                     )?;
                     q.underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
-                    if q.output.format == PixelFormat::R32ui {
+                    if q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage {
                         let masks = q.native_hist.as_ref().map(|h| &h.masks);
                         let validity = &self.validity;
                         let tiles = &layout.view.tiles;

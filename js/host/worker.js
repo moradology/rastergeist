@@ -127,6 +127,26 @@ let lastFrameStart = -Infinity, lastFrameEnd = -Infinity;
 let level = 0, frameMs = 16, fastFrames = 0, slowFrames = 0;
 let uploadMs = 0, stripMs = 0, frameUploads = 0, idleTimer = 0;
 let fullWidth = 1, fullHeight = 1, dpr = 1;
+// Mosaic coverage proofs pad by one planned camera pixel. With the >= 4
+// subpixel bits OpenGL ES 3.0 guarantees, vertex snapping stays within half a
+// planned pixel only while each drawable pixel spans at most 8 planned pixels
+// (rg_plan::MOSAIC_MIN_DRAW_FRACTION). Neither budget nor quality governor may
+// shrink the drawable below that while a mosaic manifest is displayed or about
+// to be. Plans are { bounds, width, height } as submitted to the engine.
+let displayedPlan = null, pendingPlan = null;
+function planFloor(plan) {
+  if (!plan || !curBounds) return [1, 1];
+  // Zooming out shows the same manifest at fewer drawable pixels per planned pixel.
+  return [0, 1].map(axis => {
+    const span = (curBounds[axis + 2] - curBounds[axis]) / (plan.bounds[axis + 2] - plan.bounds[axis]);
+    const full = axis ? fullHeight : fullWidth;
+    return Math.min(full, Math.ceil((axis ? plan.height : plan.width) * Math.max(1, span) / 8));
+  });
+}
+function drawFloor() {
+  const [a, b] = [planFloor(displayedPlan), planFloor(pendingPlan)];
+  return [Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+}
 let frameId, labelTimer, pumpTimer;
 const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
@@ -152,9 +172,36 @@ function sizeNative(maxDrawable = Infinity) {
   // Keep room for a tile working set. Apply the quality multiplier *after*
   // fitting the base size, so it still saves work on a budget-limited display.
   const base = fitScale(fullWidth, fullHeight, byteCap / 16);
-  const free = Math.min(maxDrawable, byteCap - (ledger.bytes - bufferBytes));
+  // Reserve the LUT a renderer about to be created allocates.
+  const budget = drawableBudget();
+  const free = Math.min(maxDrawable, budget);
   const scale = Math.min(base * scales[level], fitScale(fullWidth, fullHeight, free / 8));
-  resize(Math.max(1, Math.floor(fullWidth * scale)), Math.max(1, Math.floor(fullHeight * scale)));
+  let w = Math.max(1, Math.floor(fullWidth * scale)), h = Math.max(1, Math.floor(fullHeight * scale));
+  // The coverage floor overrides quality and a manifest's request to shrink,
+  // never the GPU budget: installManifest() rejects a manifest whose floor
+  // does not fit. Only a zoomed-out preview of a stale manifest can be clamped
+  // below its floor here, until its replacement arrives.
+  const [fw, fh] = drawFloor();
+  if (w < fw || h < fh) {
+    w = Math.max(w, fw);
+    h = Math.max(h, fh);
+    // Give back the axis the floor did not raise before exceeding the budget.
+    if (w * h * 8 > budget && w > fw) w = Math.max(fw, Math.floor(budget / 8 / h));
+    if (w * h * 8 > budget && h > fh) h = Math.max(fh, Math.floor(budget / 8 / w));
+    if (w * h * 8 > budget) {
+      const cap = fitScale(fullWidth, fullHeight, budget / 8);
+      w = Math.max(1, Math.min(w, Math.floor(fullWidth * cap)));
+      h = Math.max(1, Math.min(h, Math.floor(fullHeight * cap)));
+    }
+  }
+  resize(w, h);
+}
+function drawableBudget() {
+  return byteCap - (ledger.bytes - bufferBytes) - (native ? 0 : 1024);
+}
+function floorBytes() {
+  const [w, h] = drawFloor();
+  return w * h * 8;
 }
 function quality() {
   const dprScale = canvas.width / fullWidth;
@@ -912,6 +959,7 @@ self.onmessage = async (ev) => {
         abortActive();
         native?.dispose();
         native = null;
+        displayedPlan = pendingPlan = null;
         releasePatchTextures();
         gl?.useProgram(null);
         if (glProg) gl.deleteProgram(glProg);
@@ -1025,6 +1073,7 @@ self.onmessage = async (ev) => {
     return;
   }
   if (testHooks && msg.type === "readPixels" && nativeMode && native && !hidden && contextState === "active") {
+    sizeNative();
     native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -1161,7 +1210,30 @@ function runQuery(msg) {
   if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
     releasePatchTextures();
-    if (byteCap < 1032) return fallback(msg, "GPU budget cannot fit the native LUT and tile");
+    if (byteCap < 1032) {
+      // Release what the previous, larger cap allowed before rejecting.
+      native?.dispose();
+      native = null;
+      displayedPlan = pendingPlan = null;
+      sizeNative();
+      return fallback(msg, "GPU budget cannot fit the native LUT and tile");
+    }
+    // The engine plans mobile tiers in CSS pixels.
+    const cssPlan = capabilities.tier !== "desktop";
+    const planW = cssPlan ? Math.max(1, Math.round(width / dpr)) : width;
+    const planH = cssPlan ? Math.max(1, Math.round(height / dpr)) : height;
+    pendingPlan = mosaic ? { bounds, width: planW, height: planH } : null;
+    // A single view replaces the mosaic painters at once.
+    if (!mosaic) displayedPlan = null;
+    if (mosaic && Math.ceil(planW / 8) * Math.ceil(planH / 8) * 8 > byteCap - 1032) {
+      // Release what the previous, larger cap allowed before rejecting.
+      native?.dispose();
+      native = null;
+      displayedPlan = pendingPlan = null;
+      sizeNative();
+      return fallback(msg, "GPU budget cannot fit the mosaic's minimum drawable");
+    }
+    curBounds = bounds;
     sizeNative();
     try {
       native ??= new NativeRenderer(gl, createTex, capabilities, ledger);
@@ -1172,11 +1244,8 @@ function runQuery(msg) {
     native.byteCap = byteCap;
     native.maxTaps = tapLevels[level];
     meshOverlay = msg.mesh ?? true;
-    if (capabilities.tier !== "desktop") {
-      width = Math.max(1, Math.round(width / dpr));
-      height = Math.max(1, Math.round(height / dpr));
-    }
-    curBounds = bounds;
+    width = planW;
+    height = planH;
     const exprKey = isRgb
       ? `${replay}/rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
       : `${replay}/${irBytes.join(",")}`;
@@ -1207,6 +1276,7 @@ function runQuery(msg) {
   } else {
     native?.dispose();
     native = null;
+    displayedPlan = pendingPlan = null;
     resetFrames();
     ensureTextures(width, outH, isMap, isMap || type === "xyzTile");
     width = canvas.width;
@@ -1498,11 +1568,23 @@ function runQuery(msg) {
       } else if (code === 6) {
         viewSeen = true;
         const ptr = wasm.rg_native_view_ptr(handle), len = wasm.rg_native_view_len(handle);
+        // While installing, the floor covers both plans (pendingPlan is set).
+        // Charge the growth to the coverage floor, so the manifest evicts
+        // offscreen tiles for it rather than shrinking the drawable below it.
+        const reserve = pendingPlan ? Math.max(0, floorBytes() - bufferBytes) : 0;
         native.manifest(new Uint8Array(memory.buffer, ptr, len), deficit => {
           const before = bufferBytes;
           sizeNative(before - deficit);
           return before - bufferBytes;
-        });
+        }, reserve);
+        // A manifest that leaves no room for its coverage floor replans smaller.
+        if (pendingPlan && floorBytes() > drawableBudget()) {
+          // Never draw these tiles below the floor, even if the retry fails.
+          native.clear();
+          throw new NativeBudgetError("Mosaic tiles leave no room for the minimum drawable");
+        }
+        displayedPlan = pendingPlan;
+        sizeNative();
         labelsDue = 0;
         requestDraw();
         self.postMessage({ type: "nativeView", rowStreaming: native.rowStreaming, proof: liveCounters() });
@@ -1644,7 +1726,8 @@ function runQuery(msg) {
       done = true;
       abortActive();
       if (err instanceof NativeBudgetError) {
-        if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - bufferBytes) });
+        const drawable = Math.max(bufferBytes, pendingPlan ? floorBytes() : 0);
+        if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - drawable) });
         return fallback(msg, err.message);
       }
       if (viewSeen) {

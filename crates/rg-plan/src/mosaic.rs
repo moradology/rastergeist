@@ -1,7 +1,7 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
 use super::*;
 mod overlap;
-pub use overlap::{OverlapDag, ScreenMask};
+pub use overlap::{MOSAIC_MIN_DRAW_FRACTION, OverlapDag, ScreenMask};
 use std::collections::VecDeque;
 
 /// One scene in bottom-to-top painter order. Bounds, when supplied by a catalog,
