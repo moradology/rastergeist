@@ -39,7 +39,12 @@ pub struct TileMesh {
     pub bounds: [f32; 4],
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u16>,
+    /// Maximum sampled error in framebuffer pixels, including capped perimeter edges.
     pub error: f64,
+    /// Error used for subdivision selection. Excludes perimeter edges whose
+    /// optional refinement stopped at its depth or u16 vertex limit.
+    pub(super) refinement_error: f64,
+    pub(super) covers_tile: bool,
 }
 
 impl TileMesh {
@@ -81,6 +86,16 @@ struct Sample {
     world: Option<Point>,
 }
 
+/// An emitted (or deferred perimeter) triangle. `corners` carry solved cap
+/// ordinates; `oracle` is the fresh projection at the packed f32 UVs.
+#[derive(Clone, Copy)]
+struct Face {
+    corners: [Sample; 3],
+    oracle: [Sample; 3],
+    indices: [u16; 3],
+    reference_x: f64,
+}
+
 struct Builder<'a, 'b> {
     proj: &'a Projection<'b>,
     mesh: TileMesh,
@@ -91,10 +106,64 @@ struct Builder<'a, 'b> {
     pieces: &'a [Bounds],
     visible: bool,
     rebase_caps: bool,
+    perimeter_tolerance: f64,
+    // Allocate mandatory topology before spending any u16 vertices on the outline.
+    perimeter: Vec<(usize, Face)>,
 }
 
-impl Builder<'_, '_> {
+impl<'a, 'b> Builder<'a, 'b> {
+    fn new(
+        proj: &'a Projection<'b>,
+        tile: NativeTileSpec,
+        domain: &Domain,
+        n: u32,
+        camera: Camera3857,
+        pieces: &'a [Bounds],
+    ) -> Self {
+        let r = tile.valid_rect;
+        let (w, h) = (f64::from(r.width()), f64::from(r.height()));
+        let origin = match domain {
+            Domain::Seam(origin) => *origin,
+            Domain::Ring(ring) => [0., two_cap_origin(ring.cap_y)],
+            Domain::Regular => [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
+                .into_iter()
+                .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
+                .unwrap_or([0., 0.]),
+        };
+        let resolution = camera.resolution();
+        Self {
+            proj,
+            mesh: TileMesh {
+                tile,
+                level: MeshLevel::Fine,
+                cells: if matches!(domain, Domain::Regular) {
+                    n
+                } else {
+                    0
+                },
+                origin,
+                bounds: EMPTY.map(|x| x as f32),
+                vertices: vec![],
+                indices: vec![],
+                error: 0.,
+                refinement_error: 0.,
+                covers_tile: true,
+            },
+            vertices: BTreeMap::new(),
+            samples: BTreeMap::new(),
+            camera,
+            resolution,
+            pieces,
+            visible: false,
+            rebase_caps: false,
+            // Keep substantial zoom headroom when reusing this mesh between manifests.
+            perimeter_tolerance: (0.0001 * resolution[0].min(resolution[1])).max(0.0002),
+            perimeter: Vec::new(),
+        }
+    }
+
     fn finish(mut self) -> Option<TileMesh> {
+        self.flush_perimeter();
         if !self.visible {
             return None;
         }
@@ -139,7 +208,11 @@ impl Builder<'_, '_> {
         if let Some(&i) = self.vertices.get(&key) {
             return Ok(i);
         }
-        let i = u16::try_from(self.mesh.vertices.len()).map_err(|_| PlanError::GeometryLimit)?;
+        // WebGL2 reserves the all-ones index for fixed primitive restart.
+        if self.mesh.vertices.len() >= usize::from(u16::MAX) {
+            return Err(PlanError::GeometryLimit);
+        }
+        let i = self.mesh.vertices.len() as u16;
         self.vertices.insert(key, i);
         let oy = self.mesh.origin[1];
         let offset = [x + f64::from(k) * WORLD - self.mesh.origin[0], y - oy];
@@ -256,27 +329,43 @@ impl Builder<'_, '_> {
         }
         worst
     }
-    fn triangle(&mut self, t: [Sample; 3]) -> Result<(), PlanError> {
+    /// Returns the sample at the f32 UV consumed by WebGL, keeping a solved cap
+    /// ordinate, and the fresh projection there used as the error oracle.
+    fn pack(&mut self, p: Sample) -> (Sample, Sample) {
         // Measure the interpolant on the UVs actually consumed by WebGL.
-        let packed = t.map(|p| {
-            let uv = p.uv.map(|x| f64::from(x as f32));
-            if p.uv == uv && !p.world.is_some_and(|q| q[1].abs() == CAP) {
-                p
-            } else {
-                self.sample(uv)
-            }
-        });
-        // Keep the solved cap ordinate through UV packing. The error oracle
-        // below still uses the actual projection at the rounded UV.
-        let t = std::array::from_fn(|i| {
-            let mut p = packed[i];
-            if let (Some([_, y]), Some(q)) = (t[i].world, &mut p.world) {
-                if y.abs() == CAP {
-                    q[1] = y;
-                }
-            }
+        let uv = p.uv.map(|x| f64::from(x as f32));
+        let oracle = if p.uv == uv && !p.world.is_some_and(|q| q[1].abs() == CAP) {
             p
-        });
+        } else {
+            self.sample(uv)
+        };
+        // Keep the solved cap ordinate through UV packing. The error oracle
+        // still uses the actual projection at the rounded UV.
+        let mut corner = oracle;
+        if let (Some([_, y]), Some(q)) = (p.world, &mut corner.world) {
+            if y.abs() == CAP {
+                q[1] = y;
+            }
+        }
+        (corner, oracle)
+    }
+    fn world_of(&self, i: u16) -> Point {
+        let v = self.mesh.vertices[usize::from(i)].offset();
+        [self.mesh.origin[0] + v[0], self.mesh.origin[1] + v[1]]
+    }
+    fn on_outer_edge(&self, a: Sample, b: Sample) -> bool {
+        let r = self.mesh.tile.valid_rect;
+        (a.uv[0] == b.uv[0]
+            && ((r.x0 == 0 && a.uv[0] == 0.)
+                || (r.x1 == self.proj.grid.width && a.uv[0] == f64::from(r.width()))))
+            || (a.uv[1] == b.uv[1]
+                && ((r.y0 == 0 && a.uv[1] == 0.)
+                    || (r.y1 == self.proj.grid.height && a.uv[1] == f64::from(r.height()))))
+    }
+    fn triangle(&mut self, t: [Sample; 3]) -> Result<(), PlanError> {
+        let pairs = t.map(|p| self.pack(p));
+        let packed = pairs.map(|(_, oracle)| oracle);
+        let t = pairs.map(|(corner, _)| corner);
         let [a, b, c] = t;
         if (b.uv[0] - a.uv[0]) * (c.uv[1] - a.uv[1]) <= (b.uv[1] - a.uv[1]) * (c.uv[0] - a.uv[0]) {
             return Ok(());
@@ -304,6 +393,7 @@ impl Builder<'_, '_> {
             }
         }
         if beyond_cap(probes.clone()) {
+            self.mesh.covers_tile = false;
             return Ok(());
         }
         let ref_x = center.world.map_or(self.mesh.origin[0], |p| {
@@ -322,21 +412,142 @@ impl Builder<'_, '_> {
             self.vertex(b, ref_x)?,
             self.vertex(c, ref_x)?,
         ];
-        let actual = idx.map(|i| {
-            let v = self.mesh.vertices[usize::from(i)].offset();
-            [self.mesh.origin[0] + v[0], self.mesh.origin[1] + v[1]]
-        });
-        let mut error = 0f64;
+        let face = Face {
+            corners: t,
+            oracle: packed,
+            indices: idx,
+            reference_x: ref_x,
+        };
+        if self.proj.refine_perimeter && (0..3).any(|i| self.on_outer_edge(t[i], t[(i + 1) % 3])) {
+            // Reserve this triangle's position; flush_perimeter refines it last.
+            self.perimeter.push((self.mesh.indices.len(), face));
+            self.mesh.indices.extend(idx);
+        } else {
+            self.emit(face, mid, center, 0., false);
+        }
+        Ok(())
+    }
+
+    /// Paired coarse/fine levels share a curved outer outline: split raster
+    /// boundary edges until their chord stays within a scale-aware tolerance.
+    fn refine_edge(&mut self, face: Face, depth: u8) {
+        let Face {
+            corners: t,
+            oracle,
+            indices: idx,
+            reference_x: ref_x,
+        } = face;
+        let mid = [
+            self.middle(t[0], t[1]),
+            self.middle(t[1], t[2]),
+            self.middle(t[2], t[0]),
+        ];
+        let center = self.centroid(t);
+        let mut edge_error = 0f64;
+        let mut capped = false;
+        for i in 0..3 {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            if !self.on_outer_edge(t[i], t[j]) {
+                continue;
+            }
+            let (start, end) = (self.world_of(idx[i]), self.world_of(idx[j]));
+            let mut split = false;
+            for (probe, weight) in [
+                (self.middle(t[i], mid[i]), 0.25),
+                (mid[i], 0.5),
+                (self.middle(mid[i], t[j]), 0.75),
+            ] {
+                let Some([x, y]) = probe.world else { continue };
+                let linear = mix(start, end, weight);
+                let (dx, dy) = (near(x, ref_x, WORLD) - linear[0], y - linear[1]);
+                edge_error =
+                    edge_error.max((dx / self.resolution[0]).hypot(dy / self.resolution[1]));
+                split |= dx.hypot(dy) > self.perimeter_tolerance;
+            }
+            if split {
+                let (m, m_oracle) = self.pack(mid[i]);
+                if depth < 24
+                    && m.uv != t[i].uv
+                    && m.uv != t[j].uv
+                    && m.world.is_some_and(|q| q[1].abs() <= CAP)
+                    && let Ok(mi) = self.vertex(m, ref_x)
+                {
+                    self.refine_edge(
+                        Face {
+                            corners: [t[i], m, t[k]],
+                            oracle: [oracle[i], m_oracle, oracle[k]],
+                            indices: [idx[i], mi, idx[k]],
+                            reference_x: ref_x,
+                        },
+                        depth + 1,
+                    );
+                    self.refine_edge(
+                        Face {
+                            corners: [m, t[j], t[k]],
+                            oracle: [m_oracle, oracle[j], oracle[k]],
+                            indices: [mi, idx[j], idx[k]],
+                            reference_x: ref_x,
+                        },
+                        depth + 1,
+                    );
+                    return;
+                }
+                capped = true;
+            }
+        }
+        self.emit(face, mid, center, edge_error, capped);
+    }
+
+    fn flush_perimeter(&mut self) {
+        if self.perimeter.is_empty() {
+            return;
+        }
+        // Preserve row-major triangle order (and shared GL index buffers) when
+        // the scale-aware probes choose no extra vertices.
+        let count = self.mesh.vertices.len();
+        let indices = std::mem::take(&mut self.mesh.indices);
+        self.mesh.indices.reserve(indices.len());
+        let mut start = 0;
+        for (at, face) in std::mem::take(&mut self.perimeter) {
+            self.mesh.indices.extend_from_slice(&indices[start..at]);
+            self.refine_edge(face, 0);
+            start = at + 3;
+        }
+        self.mesh.indices.extend_from_slice(&indices[start..]);
+        if self.mesh.vertices.len() != count {
+            // No longer the shared grid: publish explicit indices under a content key.
+            self.mesh.cells = 0;
+        }
+    }
+
+    fn emit(&mut self, face: Face, mid: [Sample; 3], center: Sample, mut error: f64, capped: bool) {
+        let Face {
+            corners: t,
+            oracle,
+            indices: idx,
+            reference_x: ref_x,
+        } = face;
+        let [a, b, c] = t;
+        let actual = idx.map(|i| self.world_of(i));
+        let mut bounds = EMPTY;
+        for p in t
+            .into_iter()
+            .chain(mid)
+            .chain([center])
+            .filter_map(|s| s.world)
+        {
+            extend(&mut bounds, [near(p[0], ref_x, WORLD), p[1]]);
+        }
         for (s, w) in [
-            (packed[0], [1., 0., 0.]),
-            (packed[1], [0., 1., 0.]),
-            (packed[2], [0., 0., 1.]),
+            (oracle[0], [1., 0., 0.]),
+            (oracle[1], [0., 1., 0.]),
+            (oracle[2], [0., 0., 1.]),
             (mid[0], [0.5, 0.5, 0.]),
             (mid[1], [0., 0.5, 0.5]),
             (mid[2], [0.5, 0., 0.5]),
             (center, [1. / 3.; 3]),
         ] {
-            let exact = s.world.unwrap();
+            let Some(exact) = s.world else { continue };
             let interp = |axis: usize| (0..3).map(|j| actual[j][axis] * w[j]).sum::<f64>();
             error = error.max(
                 ((near(exact[0], ref_x, WORLD) - interp(0)) / self.resolution[0])
@@ -345,6 +556,9 @@ impl Builder<'_, '_> {
         }
         error += self.shader_error(idx, actual, bounds);
         self.mesh.error = self.mesh.error.max(error);
+        if !capped {
+            self.mesh.refinement_error = self.mesh.refinement_error.max(error);
+        }
         self.mesh.indices.extend(idx);
         if !self.visible {
             // Project a one-source-texel support pad through this triangle's
@@ -376,7 +590,6 @@ impl Builder<'_, '_> {
                 })
             });
         }
-        Ok(())
     }
 }
 
@@ -513,38 +726,8 @@ pub(super) fn build(
 ) -> Result<Option<TileMesh>, PlanError> {
     let r = tile.valid_rect;
     let (w, h) = (f64::from(r.width()), f64::from(r.height()));
-    let origin = match domain {
-        Domain::Seam(origin) => *origin,
-        Domain::Ring(ring) => [0., two_cap_origin(ring.cap_y)],
-        Domain::Regular => [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
-            .into_iter()
-            .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
-            .unwrap_or([0., 0.]),
-    };
-    let mut b = Builder {
-        proj,
-        mesh: TileMesh {
-            tile,
-            level: MeshLevel::Fine,
-            cells: if matches!(domain, Domain::Regular) {
-                n
-            } else {
-                0
-            },
-            origin,
-            bounds: EMPTY.map(|x| x as f32),
-            vertices: vec![],
-            indices: vec![],
-            error: 0.,
-        },
-        vertices: BTreeMap::new(),
-        samples: BTreeMap::new(),
-        camera,
-        resolution: camera.resolution(),
-        pieces,
-        visible: false,
-        rebase_caps: false,
-    };
+    let mut b = Builder::new(proj, tile, domain, n, camera, pieces);
+    let origin = b.mesh.origin;
     if let Domain::Ring(ring) = domain {
         ring.build(&mut b, n)?;
         return Ok(b.finish());
@@ -589,6 +772,7 @@ pub(super) fn build(
             }
         }
     }
+    b.flush_perimeter();
     if b.rebase_caps {
         let origin = [origin[0], two_cap_origin(origin[1])];
         return build(proj, tile, &Domain::Seam(origin), n, camera, pieces);
@@ -629,5 +813,70 @@ mod tests {
             }
         }
         assert!(moved > 0);
+    }
+
+    #[test]
+    fn capped_perimeter_keeps_triangle_and_reports_measured_error() {
+        let cog = cogzilla_tiff::parse_cog(include_bytes!(
+            "../../../../js/demo/fixtures/svalbard_deflate_3413.tif"
+        ))
+        .unwrap();
+        let grids = SourceGrids::new(&cog);
+        let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
+        let points = Cell::new(0);
+        let proj = Projection {
+            src: &src,
+            ifd: &cog.ifds[0],
+            grid: grids.get(0).unwrap(),
+            refine_perimeter: true,
+            points: &points,
+        };
+        let tile = NativeTileSpec {
+            tx: 0,
+            ty: 0,
+            tile_id: 0,
+            primary_ifd: 0,
+            valid_rect: Rect::new(0, 0, 512, 512),
+        };
+        for full in [false, true] {
+            let camera = Camera3857 {
+                bounds: [0., 0., 1., 1.],
+                width: 100,
+                height: 100,
+            };
+            let mut b = Builder::new(&proj, tile, &Domain::Regular, 8, camera, &[]);
+            let corners = [[0., 0.], [512., 0.], [128., 128.]].map(|uv| b.sample(uv));
+            let reference_x = corners[0].world.unwrap()[0];
+            let indices = corners.map(|p| b.vertex(p, reference_x).unwrap());
+            if full {
+                b.mesh.vertices.resize(
+                    usize::from(u16::MAX),
+                    MeshVertex {
+                        off_hi: [0.; 2],
+                        off_lo: [0.; 2],
+                        px: [0.; 2],
+                    },
+                );
+            }
+            let count = b.mesh.vertices.len();
+            b.refine_edge(
+                Face {
+                    corners,
+                    oracle: corners,
+                    indices,
+                    reference_x,
+                },
+                if full { 0 } else { 24 },
+            );
+            assert_eq!(b.mesh.vertices.len(), count);
+            assert_eq!(b.mesh.indices, indices);
+            let midpoint = proj.forward([256., 0.]).unwrap();
+            let chord = mix(corners[0].world.unwrap(), corners[1].world.unwrap(), 0.5);
+            let error =
+                (midpoint[0] - chord[0]).hypot(midpoint[1] - chord[1]) / camera.resolution()[0];
+            assert!(error > 0.25);
+            assert!(b.mesh.error + 1e-6 >= error && b.mesh.error.is_finite());
+            assert_eq!(b.mesh.refinement_error, 0.);
+        }
     }
 }

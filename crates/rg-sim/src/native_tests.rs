@@ -553,6 +553,7 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
         "dimensions",
         "tile shape",
         "registration",
+        "unknown raster type",
         "crs",
         "band",
     ] {
@@ -566,7 +567,12 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
             "rotation" => gt[2] += 1e-5,
             "dimensions" => ifd.height -= 1,
             "tile shape" => ifd.tile_width /= 2,
-            "registration" => other.geo_keys.raster_type = Some(2),
+            "registration" => {
+                other.geo_keys.raster_type = Some(2);
+                gt[0] -= 0.5 * (gt[1] + gt[2]);
+                gt[3] -= 0.5 * (gt[4] + gt[5]);
+            }
+            "unknown raster type" => other.geo_keys.raster_type = Some(3),
             "crs" => other.geo_keys.projected_cs_type = Some(32610),
             "band" => q.inputs[1].band = 1,
             _ => unreachable!(),

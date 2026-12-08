@@ -8,9 +8,8 @@ impl Builder<'_, '_> {
             let r = self.mesh.tile.valid_rect;
             let (_, lat) = self
                 .proj
-                .ifd
-                .pixel_to_crs
-                .forward(f64::from(r.x0) + p.uv[0], f64::from(r.y0) + p.uv[1]);
+                .grid
+                .project_edge(f64::from(r.x0) + p.uv[0], f64::from(r.y0) + p.uv[1]);
             return if lat > 0. { 1 } else { -1 };
         }
         side(p)
@@ -80,9 +79,8 @@ impl Builder<'_, '_> {
         let r = self.mesh.tile.valid_rect;
         let ordinate = |p: Sample| {
             self.proj
-                .ifd
-                .pixel_to_crs
-                .forward(f64::from(r.x0) + p.uv[0], f64::from(r.y0) + p.uv[1])
+                .grid
+                .project_edge(f64::from(r.x0) + p.uv[0], f64::from(r.y0) + p.uv[1])
                 .1
         };
         // In these two CRSs a cap is an affine level set in source pixel space,

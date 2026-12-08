@@ -855,3 +855,6 @@ mod camera_tests;
 mod network_tests;
 #[cfg(test)]
 mod polar_stress_tests;
+
+#[cfg(test)]
+mod registration_tests;

@@ -773,6 +773,31 @@ pub struct Program {
 }
 
 impl Program {
+    /// Compare executable instructions for reuse of previously evaluated results.
+    pub fn same_bytecode(&self, other: &Self) -> bool {
+        // Move immediate values into integer fields to preserve signed zeros
+        // and NaN payloads in the equality comparison.
+        fn key(mut op: Insn) -> (Insn, [u32; 2]) {
+            let take_bits = |v: &mut f32| std::mem::take(v).to_bits();
+            let bits = match &mut op {
+                Insn::LoadBand { scale, add_offset, .. } => [take_bits(scale), take_bits(add_offset)],
+                Insn::Clamp { lo, hi, .. } => [take_bits(lo), take_bits(hi)],
+                Insn::Splat { val, .. } => [take_bits(val), 0],
+                _ => [0; 2],
+            };
+            (op, bits)
+        }
+        self.output_reg == other.output_reg
+            && self.num_inputs == other.num_inputs
+            && self.num_regs == other.num_regs
+            && self.insns.len() == other.insns.len()
+            && self
+                .insns
+                .iter()
+                .zip(&other.insns)
+                .all(|(a, b)| key(*a) == key(*b))
+    }
+
     /// Lower an `Expr` into an SSA `Dag` (with automatic CSE & constant folding) and compile.
     pub fn compile(expr: &Expr) -> Result<Self, CompileError> {
         let mut dag = Dag::new();
@@ -790,6 +815,15 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_bytecode_compares_float_immediate_bits() {
+        let constant = |v| Program::compile(&Expr::Const(v)).unwrap();
+        assert!(!constant(-0.0).same_bytecode(&constant(0.0)));
+        let nan = f32::from_bits(0x7fc0_0001);
+        assert!(constant(nan).same_bytecode(&constant(nan)));
+        assert!(!constant(nan).same_bytecode(&constant(f32::from_bits(0x7fc0_0002))));
+    }
 
     #[test]
     fn primitive_ndvi_deduplicates_band_loads_via_cse() {

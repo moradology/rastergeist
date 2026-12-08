@@ -3,6 +3,9 @@ use super::*;
 use cogzilla_tiff::IfdMeta;
 use std::cell::Cell;
 
+mod clip;
+mod polar_clip;
+pub use clip::{ClipMask, ClipRows};
 mod mesh;
 pub use mesh::{MeshVertex, TileMesh};
 
@@ -44,7 +47,16 @@ impl Camera3857 {
         if x1 - x0 >= WORLD {
             return Ok(vec![[-CAP, lo, CAP, hi]]);
         }
-        let x = (x0 + CAP).rem_euclid(WORLD) - CAP;
+        // Reduce before shifting. Adding CAP to a distant world copy can
+        // round a boundary past a pixel center that lay exactly on the edge.
+        let x = x0 % WORLD;
+        let x = if x >= CAP {
+            x - WORLD
+        } else if x < -CAP {
+            x + WORLD
+        } else {
+            x
+        };
         let end = x + (x1 - x0);
         let mut out = vec![[x, lo, end.min(CAP), hi]];
         if end > CAP {
@@ -57,47 +69,38 @@ impl Camera3857 {
 struct Projection<'a> {
     src: &'a CrsModel,
     ifd: &'a IfdMeta,
+    grid: &'a GeoGrid,
+    refine_perimeter: bool,
     points: &'a Cell<u64>,
 }
 fn near(x: f64, reference: f64, period: f64) -> f64 {
     x + ((reference - x) / period).round() * period
 }
-impl Projection<'_> {
-    fn forward(&self, p: Point) -> Option<Point> {
-        self.points.set(self.points.get() + 1);
-        let (x, y) = self.ifd.pixel_to_crs.forward(p[0], p[1]);
-        if let CrsModel::PolarStereographic(ps) = self.src {
-            if let Some(world) = mesh::polar_mercator(ps, x, y) {
-                return Some(world);
-            }
-        }
-        self.src
-            .transform_point(&CrsModel::Epsg3857, x, y)
-            .map(|(x, y)| [x, y])
+/// A source pixel-edge grid viewed through one display projection. Native
+/// Mesh planning and Screen Patch overview selection share this footprint.
+pub(super) trait ViewProjection {
+    fn grid(&self) -> &GeoGrid;
+    fn forward(&self, p: Point) -> Option<Point>;
+    fn inverse(&self, p: Point) -> Option<Point>;
+    fn wrap_x(&self, x: f64, _reference: f64) -> f64 {
+        x
     }
     fn rect(&self) -> Bounds {
         [
             0.,
             0.,
-            f64::from(self.ifd.width),
-            f64::from(self.ifd.height),
+            f64::from(self.grid().width),
+            f64::from(self.grid().height),
         ]
     }
-
+    /// Source-CRS pole and display cap ordinate of a concentric polar chart.
     fn concentric_polar_cap(&self) -> Option<(Point, f64)> {
-        let CrsModel::PolarStereographic(ps) = self.src.unshifted() else {
-            return None;
-        };
-        // A translated datum moves the WGS84 cap off the source pole.
-        if matches!(self.src, CrsModel::DatumShifted { .. }) {
-            return None;
-        }
-        Some((
-            [ps.false_easting, ps.false_northing],
-            if ps.south { -CAP } else { CAP },
-        ))
+        None
     }
-
+    /// Conservative display-space envelope of the whole raster, if known.
+    fn tm_envelope(&self) -> Option<Bounds> {
+        None
+    }
     // Symmetric one-source-pixel stencil on a single world copy. Overview
     // selection limits the stencil to the visible Mercator domain.
     fn jacobian(&self, p: Point, q: Point, y_limit: f64) -> Option<[Point; 2]> {
@@ -113,12 +116,60 @@ impl Projection<'_> {
             let hi = self.forward(right)?;
             (lo[1].abs() <= y_limit && hi[1].abs() <= y_limit).then(|| {
                 [
-                    near(hi[0], q[0], WORLD) - near(lo[0], q[0], WORLD),
+                    self.wrap_x(hi[0], q[0]) - self.wrap_x(lo[0], q[0]),
                     hi[1] - lo[1],
                 ]
             })
         };
         Some([column(0)?, column(1)?])
+    }
+}
+
+impl Projection<'_> {
+    /// The general checked transform, without the display-band polar
+    /// shortcut. Histogram clip masks classify pixel centers with it so their
+    /// exact edge ties do not depend on the mesh's faster approximation.
+    /// Uses the same GeoGrid pixel-edge mapping as `forward`.
+    fn forward_exact(&self, p: Point) -> Option<Point> {
+        self.points.set(self.points.get() + 1);
+        let (x, y) = self.grid.project_edge(p[0], p[1]);
+        self.src
+            .transform_point(&CrsModel::Epsg3857, x, y)
+            .map(|(x, y)| [x, y])
+    }
+}
+
+impl ViewProjection for Projection<'_> {
+    fn grid(&self) -> &GeoGrid {
+        self.grid
+    }
+    fn wrap_x(&self, x: f64, reference: f64) -> f64 {
+        near(x, reference, WORLD)
+    }
+    fn forward(&self, p: Point) -> Option<Point> {
+        self.points.set(self.points.get() + 1);
+        let (x, y) = self.grid.project_edge(p[0], p[1]);
+        if let CrsModel::PolarStereographic(ps) = self.src {
+            if let Some(world) = mesh::polar_mercator(ps, x, y) {
+                return Some(world);
+            }
+        }
+        self.src
+            .transform_point(&CrsModel::Epsg3857, x, y)
+            .map(|(x, y)| [x, y])
+    }
+    fn concentric_polar_cap(&self) -> Option<(Point, f64)> {
+        let CrsModel::PolarStereographic(ps) = self.src.unshifted() else {
+            return None;
+        };
+        // A translated datum moves the WGS84 cap off the source pole.
+        if matches!(self.src, CrsModel::DatumShifted { .. }) {
+            return None;
+        }
+        Some((
+            [ps.false_easting, ps.false_northing],
+            if ps.south { -CAP } else { CAP },
+        ))
     }
 
     // Enclose the entire TM raster, including texel support, before asking the
@@ -131,7 +182,7 @@ impl Projection<'_> {
         let [_, _, w, h] = self.rect();
         let mut b = EMPTY;
         for [u, v] in corners([-2., -2., w + 2., h + 2.]) {
-            let (x, y) = self.ifd.pixel_to_crs.forward(u, v);
+            let (x, y) = self.grid.project_edge(u, v);
             let scale = tm.k0 * tm.rect_a;
             extend(
                 &mut b,
@@ -209,22 +260,10 @@ impl Projection<'_> {
 
     fn inverse(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
-        let (mut x, y) = CrsModel::Epsg3857.transform_point(self.src, p[0], p[1])?;
-        let period = if self.src.is_geographic() {
-            360.
-        } else if self.src.is_web_mercator() {
-            WORLD
-        } else {
-            0.
-        };
-        if period > 0. {
-            let (cx, _) = self.ifd.pixel_to_crs.forward(
-                f64::from(self.ifd.width) * 0.5,
-                f64::from(self.ifd.height) * 0.5,
-            );
-            x = near(x, cx, period);
-        }
-        let (x, y) = self.ifd.crs_to_pixel.forward(x, y);
+        let (x, y) = CrsModel::Epsg3857.transform_point(self.src, p[0], p[1])?;
+        // Unproject in the canonical pixel-edge grid, on the periodic copy
+        // nearest the raster.
+        let (x, y) = self.grid.unproject_in_crs(self.src, x, y);
         let uv = [x, y];
         if !uv.iter().all(|v| v.is_finite()) {
             return None;
@@ -237,7 +276,7 @@ impl Projection<'_> {
                 return None;
             }
             let [a, b] = self.jacobian(uv, q, f64::INFINITY)?;
-            let t = self.ifd.pixel_to_crs;
+            let t = self.grid.pixel_to_crs;
             let determinant = a[0] * b[1] - a[1] * b[0];
             if !determinant.is_finite()
                 || determinant == 0.
@@ -299,7 +338,7 @@ struct Footprint {
 impl Footprint {
     fn edge(
         &mut self,
-        proj: &Projection,
+        proj: &impl ViewProjection,
         screen: [Point; 2],
         pixels: [Option<Point>; 2],
         depth: u8,
@@ -346,7 +385,7 @@ impl Footprint {
         self.edge(proj, [mid, screen[1]], [pm, pixels[1]], depth + 1, rect);
     }
 
-    fn new(proj: &Projection, view: Bounds) -> Self {
+    fn new(proj: &impl ViewProjection, view: Bounds) -> Self {
         let mut f = Self {
             bounds: EMPTY,
             covered: vec![],
@@ -359,7 +398,7 @@ impl Footprint {
             // affine raster lies in it iff all four corners lie in it.
             if corners(rect).iter().all(|&p| match proj.forward(p) {
                 Some(q) => cap.signum() * q[1] > CAP,
-                None => proj.ifd.pixel_to_crs.forward(p[0], p[1]) == (px, py),
+                None => proj.grid().project_edge(p[0], p[1]) == (px, py),
             }) {
                 return f;
             }
@@ -370,7 +409,7 @@ impl Footprint {
             for col in 0..5 {
                 let p = [rect[2] * f64::from(col) / 4., rect[3] * f64::from(row) / 4.];
                 if let Some([x, y]) = proj.forward(p) {
-                    let q = [near(x, cx, WORLD), y];
+                    let q = [proj.wrap_x(x, cx), y];
                     extend(&mut screen_bounds, q);
                     count += 1;
                     if contains(view, q) {
@@ -387,7 +426,7 @@ impl Footprint {
                     let p = [rect[2] * i / 8., rect[3] * j / 8.];
                     if proj
                         .forward(p)
-                        .is_some_and(|[x, y]| contains(view, [near(x, cx, WORLD), y]))
+                        .is_some_and(|[x, y]| contains(view, [proj.wrap_x(x, cx), y]))
                     {
                         f.covered.push(p);
                     }
@@ -429,12 +468,33 @@ impl Footprint {
 
 // The smallest inverse singular value is the reciprocal of the largest
 // forward singular value. All probes stay local even for a world-wide view.
-fn scale_at(proj: &Projection, p: Point, res: Point) -> Option<f64> {
+fn scale_at(proj: &impl ViewProjection, p: Point, res: Point) -> Option<f64> {
     let [a, b] = proj.jacobian(p, proj.forward(p)?, CAP)?;
     let [a, c] = [a[0] / res[0], a[1] / res[1]];
     let [b, d] = [b[0] / res[0], b[1] / res[1]];
     let sigma = 2. / ((a + d).hypot(c - b) + (a - d).hypot(c + b));
     sigma.is_finite().then_some(sigma)
+}
+
+pub(super) fn target_scale(proj: &impl ViewProjection, view: Bounds) -> f64 {
+    coverage_scale(proj, &[Footprint::new(proj, view)], [1., 1.])
+}
+
+fn coverage_scale(proj: &impl ViewProjection, footprints: &[Footprint], resolution: Point) -> f64 {
+    let mut ratio = footprints
+        .iter()
+        .flat_map(|f| &f.covered)
+        .filter_map(|&p| scale_at(proj, p, resolution))
+        .fold(f64::INFINITY, f64::min);
+    if !ratio.is_finite() {
+        let center = [
+            f64::from(proj.grid().width) * 0.5,
+            f64::from(proj.grid().height) * 0.5,
+        ];
+        ratio = scale_at(proj, center, resolution).unwrap_or(f64::INFINITY);
+    }
+
+    ratio
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,35 +547,31 @@ pub fn plan_native_view_with_residency(
         .ok_or(PlanError::MissingSource(primary))?;
     let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
     let points = Cell::new(0);
-    let base = cog.ifds.first().ok_or(PlanError::InvalidIfd(primary, 0))?;
-    let projection = |ifd| Projection {
-        src: &src,
-        ifd,
-        points: &points,
+    let grids = source_grids(sources, inputs)?;
+    let cache = &grids[&primary];
+    let projection = |idx: u16, refine_perimeter: bool| -> Result<Projection<'_>, PlanError> {
+        let grid = cache.require(primary, idx)?;
+        Ok(Projection {
+            src: &src,
+            ifd: &cog.ifds[usize::from(idx)],
+            grid,
+            refine_perimeter,
+            points: &points,
+        })
     };
-    let proj = projection(base);
+    let proj = projection(0, false)?;
     let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&proj, p)).collect();
-    let mut ratio = footprints
-        .iter()
-        .flat_map(|f| &f.covered)
-        .filter_map(|&p| scale_at(&proj, p, camera.resolution()))
-        .fold(f64::INFINITY, f64::min);
-    if !ratio.is_finite() {
-        let center = [f64::from(base.width) * 0.5, f64::from(base.height) * 0.5];
-        ratio = scale_at(&proj, center, camera.resolution()).unwrap_or(f64::INFINITY);
-    }
-
+    let ratio = coverage_scale(&proj, &footprints, camera.resolution());
     let mut levels = vec![];
-    for (i, ifd) in cog.ifds.iter().enumerate() {
-        if let Ok(level) = resolve_common_grid(sources, inputs, i as u16) {
-            let dec = (f64::from(base.width) / f64::from(ifd.width))
-                .max(f64::from(base.height) / f64::from(ifd.height));
+    for i in 0..cog.ifds.len() {
+        if let Ok(level) = native::resolve_cached_grid(&grids, inputs, i as u16) {
+            let dec = cache.require(primary, i as u16)?.decimation();
             levels.push((dec, i as u16, level));
         }
     }
     levels.sort_by(|a, b| a.0.total_cmp(&b.0));
     if levels.is_empty() {
-        return Err(resolve_common_grid(sources, inputs, 0).unwrap_err());
+        return Err(native::resolve_cached_grid(&grids, inputs, 0).unwrap_err());
     }
     // Only strictly coarser levels qualify as underlays or budget downgrades.
     levels.dedup_by(|a, b| a.0 == b.0);
@@ -524,35 +580,57 @@ pub fn plan_native_view_with_residency(
         .rposition(|l| l.0 <= ratio * 1.15)
         .unwrap_or(0);
     let resident: BTreeSet<_> = have.iter().copied().collect();
-    'target: for i in target..levels.len() {
+    for i in target..levels.len() {
         let (_, idx, level) = &levels[i];
-        let mut tiles = vec![];
-        let mut remaining = gpu_bytes;
-        let mut fine_cells = 8;
-        for (entry, role) in [
-            (levels.get(i + 1), MeshLevel::Underlay),
-            (levels.get(i), MeshLevel::Fine),
-        ] {
-            let Some((_, ifd, _)) = entry else { continue };
-            let proj = projection(&cog.ifds[usize::from(*ifd)]);
-            let Some((mut meshes, cells)) =
-                level_meshes(&proj, *ifd, camera, &pieces, &footprints, role, remaining)?
-            else {
-                continue 'target;
+        let build_level = |idx, role, paired, budget| {
+            level_meshes(
+                &projection(idx, paired)?,
+                idx,
+                camera,
+                &pieces,
+                &footprints,
+                role,
+                budget,
+            )
+        };
+        let build_pair = |underlay| -> Result<_, PlanError> {
+            let Some((fine, cells)) = build_level(*idx, MeshLevel::Fine, true, gpu_bytes)? else {
+                return Ok(None);
             };
-            remaining -= meshes.iter().map(TileMesh::gpu_bytes).sum::<u64>();
-            if role == MeshLevel::Fine {
-                fine_cells = cells;
+            let remaining = gpu_bytes - fine.iter().map(TileMesh::gpu_bytes).sum::<u64>();
+            let Some((mut tiles, _)) = build_level(underlay, MeshLevel::Underlay, true, remaining)?
+            else {
+                return Ok(None);
+            };
+            if tiles.is_empty() {
+                return Ok(None);
             }
-            tiles.append(&mut meshes);
-        }
+            tiles.extend(fine);
+            Ok(Some((tiles, cells)))
+        };
+        // Optional geometry must never displace a fine level that fits alone.
+        let pair = match levels.get(i + 1) {
+            Some(&(_, underlay, _)) => build_pair(underlay),
+            None => Ok(None),
+        };
+        let (mut tiles, fine_cells) = match pair {
+            Ok(Some(pair)) => pair,
+            Ok(None) | Err(PlanError::GeometryLimit) => {
+                let Some(fine) = build_level(*idx, MeshLevel::Fine, false, gpu_bytes)? else {
+                    continue;
+                };
+                fine
+            }
+            Err(err) => return Err(err),
+        };
         // Preserve the fine plan and its GPU reservation. If the normal underlay
         // would need I/O, a complete resident overview can cover it immediately.
         let underlay_len = tiles.partition_point(|m| m.level == MeshLevel::Underlay);
         let resident_tile =
             |m: &TileMesh| resident.contains(&(m.tile.primary_ifd, m.tile.tx, m.tile.ty));
         if !resident.is_empty() && tiles[..underlay_len].iter().any(|m| !resident_tile(m)) {
-            let underlay_budget = remaining
+            let used = tiles.iter().map(TileMesh::gpu_bytes).sum::<u64>();
+            let underlay_budget = gpu_bytes - used
                 + tiles[..underlay_len]
                     .iter()
                     .map(TileMesh::gpu_bytes)
@@ -565,16 +643,9 @@ pub fn plan_native_view_with_residency(
                 {
                     continue;
                 }
-                let proj = projection(&cog.ifds[usize::from(*id)]);
-                if let Ok(Some((cached, _))) = level_meshes(
-                    &proj,
-                    *id,
-                    camera,
-                    &pieces,
-                    &footprints,
-                    MeshLevel::Underlay,
-                    underlay_budget,
-                ) && !cached.is_empty()
+                if let Ok(Some((cached, _))) =
+                    build_level(*id, MeshLevel::Underlay, true, underlay_budget)
+                    && !cached.is_empty()
                     && cached.iter().all(resident_tile)
                 {
                     tiles.splice(..underlay_len, cached);
@@ -670,7 +741,7 @@ fn level_meshes(
                 if bytes > budget {
                     return Ok(None);
                 }
-                err = err.max(m.error);
+                err = err.max(m.refinement_error);
                 tiles.push(m);
             }
         }
@@ -799,15 +870,19 @@ mod tests {
     #[test]
     fn continuous_footprint_edge_resolves_beyond_eight_bisections() {
         let bytes = include_bytes!("../../../js/demo/fixtures/svalbard_deflate_3413.tif");
-        let mut ifd = cogzilla_tiff::parse_cog(bytes).unwrap().ifds[0].clone();
+        let mut cog = cogzilla_tiff::parse_cog(bytes).unwrap();
+        let ifd = &mut std::sync::Arc::make_mut(&mut cog.ifds)[0];
         // A continuous Mercator meridian sampled in a high-resolution
         // geographic image. At depth eight its chord still misses by pixels.
         ifd.pixel_to_crs = Affine2D::from_gdal([0., 1e-5, 0., 60., 0., -1e-5]);
         ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
+        let grids = SourceGrids::new(&cog);
         let points = Cell::new(0);
         let proj = Projection {
             src: &CrsModel::Geographic,
-            ifd: &ifd,
+            ifd: &cog.ifds[0],
+            grid: grids.get(0).unwrap(),
+            refine_perimeter: false,
             points: &points,
         };
         let screen = [[0., 0.], [0., CAP]];
