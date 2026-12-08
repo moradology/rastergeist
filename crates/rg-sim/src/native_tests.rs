@@ -365,7 +365,7 @@ fn deflate_first_strip_counts_its_own_block_including_delayed_second_input() {
 
 // A TIFF LZW stream of literal codes. CLEAR every 200 bytes keeps codes nine bits wide.
 fn lzw_fixture() -> Vec<u8> {
-    let mut file = single(32, 32, 8, Compression::None);
+    let mut file = single(64, 64, 8, Compression::None);
     let cog = parse_cog(&file).unwrap();
     let offset = cog.full_res().tile_offsets[0] as usize;
     let len = cog.full_res().tile_byte_counts[0] as usize;
@@ -391,30 +391,27 @@ fn lzw_fixture() -> Vec<u8> {
 }
 
 #[test]
-fn lzw_waits_for_final_byte_then_matches_whole_block() {
+fn lzw_streams_first_strip_then_matches_whole_block() {
     let files = [lzw_fixture()];
     let cog = parse_cog(&files[0]).unwrap();
     let spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
     let level =
         resolve_common_grid(&BTreeMap::from([(SourceId(0), cog)]), &spec.inputs, 0).unwrap();
-    assert!(!level.row_streaming);
+    assert!(level.row_streaming);
     let mut engine = register(&files, Config::default());
     engine.submit_native(spec.clone());
     let (id, _, r) = fetch(&mut engine);
+    let seen = r.len() * 3 / 4;
     engine
-        .ingest_bytes(id, &files[0][r.start..r.end - 1])
-        .unwrap();
-    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
-    assert_eq!(engine.native_stats().strips, 0);
-    engine
-        .ingest_bytes(id, &files[0][r.end - 1..r.end])
+        .ingest_bytes(id, &files[0][r.start..r.start + seen])
         .unwrap();
     assert!(matches!(
         engine.poll(WorkBudget::UNLIMITED),
         Action::NativeStrip { row_start: 0, .. }
     ));
+    assert_eq!(engine.native_stats().first_strip_bytes_seen, seen as u64);
     let stats = compare(&files, &spec, 559, |s| s[0]);
-    assert_eq!(stats.native.first_strip_bytes_seen, r.len() as u64);
+    assert!(stats.native.first_strip_bytes_seen < stats.native.first_strip_block_len);
     assert_eq!(stats.native.first_strip_block_len, r.len() as u64);
 }
 
