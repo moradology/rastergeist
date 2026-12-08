@@ -44,6 +44,62 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 
 Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCamera(...)`, and debounce refetches with `scheduleRender(() => opts)`.
 
+## MapLibre GL JS Custom Layer
+
+`rastergeist/maplibre` (`js/maplibre/rastergeist-layer.js`, types in `rastergeist-layer.d.ts`) is a MapLibre GL JS
+`CustomLayerInterface` that draws the native curved tile meshes **inside MapLibre's own WebGL2 context**: no overlay
+canvas, no readback, and true z-order with the vector basemap (`map.addLayer(layer, firstLabelLayerId)` keeps roads
+and labels on top). It works with MapLibre v4 (`render(gl, matrix)`) and v5 (`render(gl, { defaultProjectionData })`).
+
+```html
+<script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+<script type="module">
+  import { RastergeistLayer } from "./maplibre/rastergeist-layer.js";
+
+  const map = new maplibregl.Map({ container: "map", style: "https://tiles.openfreemap.org/styles/positron" });
+  const layer = new RastergeistLayer({
+    id: "dem", url: "https://example.com/dem.tif", colormap: "magma", range: "auto",
+    hillshade: { azimuth: 315, altitude: 45, exaggeration: 1.5 },
+    onTelemetry: (t) => console.log(t.state, t.bytesFetched, t.stateHygiene.leaks),
+  });
+  map.on("load", () => map.addLayer(layer, map.getStyle().layers.find((l) => l.type === "symbol")?.id));
+
+  layer.setOpacity(0.8).setFilter("nearest").setRange(0, 1200).setColormap(["#0b3d2e", "#e8d9a8", "#ffffff"]);
+  map.on("click", async (e) => console.log(await layer.inspect(e.lngLat))); // drawn R32UI texel + engine readout
+</script>
+```
+
+How it fits together:
+
+- **Worker relay.** `host/worker.js` keeps planning, Range-fetching and decoding exactly as in standalone mode, but in
+  relay mode its `NativeRenderer` runs over an inert GL (`host/relay.js`). That mirror owns the budget decisions,
+  residency and `have()` lists, and forwards every cache mutation (manifest, strip, LUT, trim) as an ordered op. The
+  main thread replays the ops through the same `NativeRenderer` code on MapLibre's `gl` (R32UI/RGBA8 strips, one-texel
+  gutters, LUT). A per-manifest fingerprint detects drift; epochs plus `relayResync` rebuild the cache after an error or
+  context loss.
+- **Bounded uploads, no spin.** Replay is limited per `render()` call (default 4 MiB / 4 ms, `uploadBudget`). The layer
+  calls `map.triggerRepaint()` only while ops remain queued, when tiles arrive or when a setting changes. Acked bytes
+  are the worker's backpressure (`relayWindow`, default 8 MiB), so decoding never outruns the GPU. An idle map schedules
+  zero repaints.
+- **State hygiene.** Every GL section runs inside `GLStateGuard`. It saves and restores program, VAO, array/element
+  buffers, `PIXEL_UNPACK_BUFFER`, active texture, the 2D texture and sampler bindings of each touched unit, every
+  `UNPACK_*` pixel-store value, BLEND/DEPTH/CULL/SCISSOR/STENCIL/RASTERIZER_DISCARD, blend func/equation, depth and
+  color masks, and for the one-time GLSL self-test the framebuffers, transform feedback and viewport. Restores are
+  re-verified (sampled by default), and `getTelemetry().stateHygiene` reports any leak.
+- **Precision.** Tile origins are made camera-relative in doubles. The camera ground point is solved from the matrix
+  itself, so this holds under pitch and bearing. MapLibre's Mercator matrix is composed with the EPSG:3857 → [0,1]
+  Y-flip in float64, and the GPU only sees the df64 `(hi, lo)` offsets via the existing TwoSum vertex path. z18–z22
+  scenes are sub-millimetre exact (see the tests), world copies (`k·WORLD`) wrap across the antimeridian, and the
+  Mercator cap is clipped per fragment.
+- **Planner bounds** come from unprojecting the screen corners and edges onto the ground (horizon-clamped for steep
+  pitch). The center ground resolution picks the overview level, and steep pitch is capped to 2.5× the drawing buffer.
+- **Context loss.** On MapLibre v4 the layer rebuilds programs and LUT in place and resyncs the worker. On v5, which
+  removes custom layers on loss, it re-adds itself at the same position once the restored style is loaded.
+
+Demo: `node js/demo/server.mjs` then open <http://127.0.0.1:8787/maplibre> (`?maplibre=4` loads MapLibre 4.7.1).
+Tests: `node --test js/tests/maplibre_layer.test.mjs` (a strict WebGL2 state-machine mock plus an end-to-end run of
+the real relay worker and WASM engine).
+
 ## Workspace Layout
 
 - `crates/rg-core`: Core IDs, `Rect`, `WorkBudget`, 256-lane aligned `F32Reg` / `Mask` / 3-state `Summary`.
@@ -55,8 +111,9 @@ Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCame
 - `crates/rg-wasm`: Thin `cdylib` (`rg_submit_ir`, `rg_submit_native_3857`, `rg_submit_viewport_3857`, `rg_submit_xyz_tile`, header-only `rg_submit_probe` + `rg_source_bounds_3857`, `rg_inspect_3857`, raw C-ABI).
 - `crates/rg-sim`: Deterministic simulation harness (`SimNet`) testing chunking, reordering, coalescing, warm cache, cancellation, and reprojection.
 - `js/rastergeist.js`: Zero-dependency embeddable ES module (`RastergeistClient`, Web Mercator/camera/URL-hash helpers) with TypeScript declarations (`rastergeist.d.ts`).
-- `js/host`: Raw-WASM Web Worker (`worker.js`) + fluent expression builder & formula parser (`expr.js`).
-- `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).
+- `js/host`: Raw-WASM Web Worker (`worker.js`, plus `relay.js` for host-owned GL contexts) + fluent expression builder & formula parser (`expr.js`).
+- `js/maplibre`: MapLibre GL JS custom layer (`rastergeist-layer.js` + `.d.ts`), exported as `rastergeist/maplibre`.
+- `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), MapLibre custom-layer demo (`maplibre.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).
 
 ## Local Development
 
@@ -67,6 +124,6 @@ cargo test --workspace
 # Build optimized WASM + static GitHub Pages bundle (dist/)
 ./scripts/build-pages.sh
 
-# Run local HTTP 206 dev server (interactive map at /map, telemetry HUD at /)
+# Run local HTTP 206 dev server (interactive map at /map, MapLibre layer at /maplibre, telemetry HUD at /)
 node js/demo/server.mjs
 ```

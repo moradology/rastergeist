@@ -12,6 +12,11 @@
       "import": "./rastergeist.js",
       "default": "./rastergeist.js"
     },
+    "./maplibre": {
+      "types": "./maplibre/rastergeist-layer.d.ts",
+      "import": "./maplibre/rastergeist-layer.js",
+      "default": "./maplibre/rastergeist-layer.js"
+    },
     "./expr": "./host/expr.js",
     "./worker": "./host/worker.js",
     "./package.json": "./package.json"
@@ -22,8 +27,20 @@
     "host/worker.js",
     "host/expr.js",
     "host/gl_native.js",
-    "host/wheel.js"
+    "host/wheel.js",
+    "host/relay.js",
+    "host/fetch_timing.mjs",
+    "maplibre/rastergeist-layer.js",
+    "maplibre/rastergeist-layer.d.ts"
   ],
   "sideEffects": false,
-  "dependencies": {}
+  "dependencies": {},
+  "keywords": [
+    "cog",
+    "geotiff",
+    "webgl2",
+    "maplibre",
+    "maplibre-gl",
+    "custom-layer"
+  ]
 }

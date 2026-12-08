@@ -6,6 +6,9 @@
 import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker } from "./fetch_timing.mjs";
 import { createTexture, NativeBudgetError, linkProgram, GpuLedger } from "./gl_native.js";
+import { headlessGL, relayRendererClass } from "./relay.js";
+
+const RelayRenderer = relayRendererClass(NativeRenderer);
 
 const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
@@ -99,6 +102,11 @@ let lastDrawMs = 0;
 let panDrawPending = false;
 let previewMs = 0;
 let wasmCpuMs = 0;
+// Relay mode: the host owns the WebGL2 context (e.g. a MapLibre custom layer).
+// Cache ops are batched per task, tagged with the host's epoch and flow-controlled
+// by acknowledged bytes so decoding never outruns the host's upload budget.
+let relay = null;
+const RELAY_WINDOW = 8 * 1024 * 1024;
 
 function fitScale(w, h, pixels) {
   const max = Number(capabilities.maxTextureSize) || Infinity;
@@ -149,6 +157,7 @@ function pollGpuTime() {
   }
 }
 function uploadBudgetSpent(paced) {
+  if (relay) return relay.inflight > relay.window;
   const budget = paced ? 0.25 : 4 / (level + 1);
   // Only a probed renderer submits GPU work. Minimal host adapters can
   // synchronously consume a range without providing a display frame clock.
@@ -171,6 +180,7 @@ function resetFrames() {
 }
 
 function resize(width, height) {
+  if (relay) return; // The host's drawable is not part of this worker's budget.
   if (canvas.width === width && canvas.height === height) return;
   // Shrink first when rotating. The intermediate drawing buffer counts too.
   function set(axis, size) {
@@ -186,6 +196,7 @@ function resize(width, height) {
 }
 
 function requestDraw() {
+  if (relay) return; // The host schedules its own frames when relayed ops arrive.
   if (framePending || contextState !== "active" || hidden) return;
   framePending = true;
   const epoch = generation, requested = performance.now();
@@ -789,6 +800,11 @@ async function submit(msg) {
 }
 
 function fallback(msg, reason) {
+  if (relay) {
+    // Screen patches need a worker-owned canvas; a relayed host has none.
+    self.postMessage({ type: "error", message: reason, fallback: true });
+    return;
+  }
   self.postMessage({ type: "fallback", reason });
   runQuery({ ...msg, type: "viewport3857", slowMo: "off" });
 }
@@ -830,12 +846,83 @@ function restoreContext() {
 }
 
 function reportReady(type) {
-  self.postMessage({ type, renderer: gl ? "webgl2" : "2d", capabilities,
+  self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities,
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
+}
+
+function relaySink(epoch, window) {
+  const sink = {
+    epoch, window, inflight: 0, ops: [], transfer: [], bytes: 0, queued: false,
+    op(op, transfer = [], bytes = 0) {
+      // Count before flushing so a long synchronous pump gates mid-batch.
+      this.ops.push(op);
+      this.transfer.push(...transfer);
+      this.bytes += bytes;
+      this.inflight += bytes;
+      if (this.queued) return;
+      this.queued = true;
+      queueMicrotask(() => this.flush());
+    },
+    flush() {
+      this.queued = false;
+      if (!this.ops.length) return;
+      const ops = this.ops, transfer = this.transfer, bytes = this.bytes;
+      this.ops = [];
+      this.transfer = [];
+      this.bytes = 0;
+      self.postMessage({ type: "relay", epoch: this.epoch, ops, bytes }, transfer);
+    },
+  };
+  return sink;
+}
+
+function initRelay(msg) {
+  const caps = msg.capabilities ?? {};
+  relay = relaySink(msg.epoch ?? 0, Math.max(1 << 20, msg.relayWindow ?? RELAY_WINDOW));
+  canvas = { width: 1, height: 1 };
+  gl = headlessGL();
+  bufferBytes = 0;
+  capabilities = {
+    tested: true, reason: null, relay: true,
+    maxTextureSize: Number(caps.maxTextureSize) || 4096,
+    gpuBudgetBytes: Number(caps.gpuBudgetBytes) || 64 * 1024 * 1024,
+    tier: caps.tier ?? "relay",
+    df64Verified: caps.df64Verified ?? false,
+  };
+  byteCap = capabilities.gpuBudgetBytes;
 }
 
 self.onmessage = async (ev) => {
   const msg = ev.data;
+  if (msg.type === "init" && msg.relay) {
+    testHooks = !!msg.testHooks;
+    try {
+      initRelay(msg);
+      await ensureWasm();
+    } catch (e) {
+      self.postMessage({ type: "error", message: "Relay init failed: " + e.message });
+      return;
+    }
+    reportReady("ready");
+    return;
+  }
+  if (relay && msg.type === "relayAck") {
+    if (msg.epoch !== relay.epoch) return;
+    relay.inflight = Math.max(0, relay.inflight - (msg.bytes ?? 0));
+    if (relay.inflight <= relay.window) currentRun?.onFrame?.();
+    return;
+  }
+  if (relay && msg.type === "relayResync") {
+    // The host lost its GPU cache (context loss, replay error). Start a new epoch from
+    // an empty mirror so the engine re-emits every visible tile from its warm cache.
+    relay.epoch = msg.epoch;
+    relay.ops = [];
+    relay.transfer = [];
+    relay.bytes = relay.inflight = 0;
+    native?.clear();
+    if (lastQuery && contextState === "active") await submit(lastQuery);
+    return;
+  }
   if (msg.type === "init") {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
@@ -1109,7 +1196,8 @@ function runQuery(msg) {
     if (byteCap < 1032) return fallback(msg, "GPU budget cannot fit the native LUT and tile");
     sizeNative();
     try {
-      native ??= new NativeRenderer(gl, createTex, capabilities, ledger);
+      native ??= relay ? new RelayRenderer(gl, createTex, capabilities, ledger, relay)
+        : new NativeRenderer(gl, createTex, capabilities, ledger);
     } catch (error) {
       capabilities.reason = error.message;
       return fallback(msg, error.message);

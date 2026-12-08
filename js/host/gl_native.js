@@ -9,17 +9,10 @@ const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
 const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
 // Both RGBA8 and R32UI use four bytes per texel, including the one-texel gutter.
 const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
-const vertex = `#version 300 es
-precision highp float;
-precision highp int;
-layout(location=0) in vec2 a_off_hi;
-layout(location=1) in vec2 a_off_lo;
-layout(location=2) in vec2 a_px;
-uniform vec2 u_origin_hi, u_origin_lo, u_scale;
-invariant gl_Position;
-out vec2 v_px;
-
-// All uniforms start at zero on link. XOR with this runtime zero makes the
+// Shared GLSL chunks. Hosts that draw the same native tiles in another WebGL2
+// context (e.g. the MapLibre custom layer) compose their programs from these.
+// df64 camera-relative position: u_origin_hi/lo + a_off_hi/lo summed by TwoSum.
+export const DF64_GLSL = `// All uniforms start at zero on link. XOR with this runtime zero makes the
 // rounded IEEE bits observable between operations, even under fast-math on
 // drivers without GLSL 'precise'. Leave the mask at its initial value.
 uniform uint u_round_mask;
@@ -34,12 +27,23 @@ vec2 relativePosition() {
   vec2 error = rounded(rounded(u_origin_hi - a) + rounded(a_off_hi - b));
   vec2 low = rounded(u_origin_lo + a_off_lo);
   return rounded(sum + rounded(error + low));
-}
+}`;
+const vertex = `#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec2 a_off_hi;
+layout(location=1) in vec2 a_off_lo;
+layout(location=2) in vec2 a_px;
+uniform vec2 u_origin_hi, u_origin_lo, u_scale;
+invariant gl_Position;
+out vec2 v_px;
+
+${DF64_GLSL}
 void main() {
   v_px = a_px;
   gl_Position = vec4(relativePosition() * u_scale, 0., 1.);
 }`;
-const colorLookup = `// The highp integer fetch and XOR recover every finite binary32 bit pattern.
+export const COLOR_LOOKUP_GLSL = `// The highp integer fetch and XOR recover every finite binary32 bit pattern.
 // GLSL ES permits subnormal flushing once these bits enter the float pipeline.
 float decode(uint word) {
   return uintBitsToFloat(word ^ 0x7f800000u);
@@ -50,21 +54,10 @@ int rampIndex(float value) {
 vec4 lutColor(int index) {
   return texelFetch(u_lut, ivec2(index, 0), 0);
 }`;
-const data = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2D;
-in vec2 v_px;
-uniform highp usampler2D u_tile;
-uniform sampler2D u_lut;
-uniform vec2 u_size, u_ramp;
-uniform vec3 u_bg;
-uniform float u_ready;
-uniform int u_max_taps;
-uniform bool u_bilinear, u_discrete;
-out vec4 color;
-${colorLookup}
-vec2 tap(ivec2 at, float weight) {
+// Scalar R32UI reconstruction: nodata/ready-aware bilinear taps and the
+// anisotropic screen-footprint integral. Needs u_tile, u_size, u_ready, u_max_taps
+// and decode() (COLOR_LOOKUP_GLSL) in scope.
+export const SCALAR_SAMPLING_GLSL = `vec2 tap(ivec2 at, float weight) {
   uint word = texelFetch(u_tile, at + 1, 0).r;
   // Gutter validity comes from the neighbour's own arrived strip.
   bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
@@ -138,7 +131,22 @@ float footprint(vec2 dx, vec2 dy, float xx, float yy, float xy, float fallback) 
   float value = total.y > 0. ? total.x/total.y : fallback;
   if (sigma < 1.15) value = mix(centerValue(), value, clamp((sigma-1.)/.15, 0., 1.));
   return value;
-}
+}`;
+const data = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+in vec2 v_px;
+uniform highp usampler2D u_tile;
+uniform sampler2D u_lut;
+uniform vec2 u_size, u_ramp;
+uniform vec3 u_bg;
+uniform float u_ready;
+uniform int u_max_taps;
+uniform bool u_bilinear, u_discrete;
+out vec4 color;
+${COLOR_LOOKUP_GLSL}
+${SCALAR_SAMPLING_GLSL}
 void main() {
   // Derivatives must be evaluated before the non-uniform ownership exits.
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
@@ -198,7 +206,8 @@ void main() {
   }
   color = vec4(rgb, 1.);
 }`;
-const overlay = `#version 300 es
+// Mesh/row-frontier diagnostic overlay. Emits premultiplied color for ONE, ONE_MINUS_SRC_ALPHA.
+export const MESH_OVERLAY_FS = `#version 300 es
 precision highp float;
 in vec2 v_px;
 uniform vec2 u_size;
@@ -251,7 +260,7 @@ export function linkProgram(gl, vs, fs, feedback = false) {
   }
 }
 
-function program(gl, fragment, vertexSource = vertex, feedback = false) {
+export function program(gl, fragment, vertexSource = vertex, feedback = false) {
   const p = linkProgram(gl, vertexSource, fragment, feedback);
   const pass = { p };
   for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
@@ -288,7 +297,7 @@ function probe(gl, ledger) {
         throw Error("Insufficient " + name + " HIGH_FLOAT/HIGH_INT precision");
       }
     }
-    guard = program(gl, overlay, vertex, true);
+    guard = program(gl, MESH_OVERLAY_FS, vertex, true);
     caps.df64Verified = verifyDf64Guard(gl, guard, ledger);
     if (!caps.df64Verified) throw Error("df64 TwoSum precision probe failed");
     for (const k of disabled) gl.disable(k);
@@ -303,7 +312,7 @@ function probe(gl, ledger) {
       uniform highp sampler2D u_lut;
       uniform vec2 u_ramp;
       out vec4 color;
-      ${colorLookup}
+      ${COLOR_LOOKUP_GLSL}
       void main() {
         color = lutColor(rampIndex(decode(texelFetch(u_tile, ivec2(0), 0).r)));
       }`, `#version 300 es
@@ -529,7 +538,10 @@ export class NativeRenderer {
     return caps;
   }
 
-  constructor(gl, createTexture, caps, ledger) {
+  // `options.programs === false` keeps only the tile cache (manifest, strips, LUT):
+  // hosts that draw with their own programs (the MapLibre layer) or mirror the
+  // cache without a GPU (the worker relay) skip compiling the standalone passes.
+  constructor(gl, createTexture, caps, ledger, options = {}) {
     this.ledger = ledger ?? new GpuLedger();
     this.ownsDrawable = !ledger;
     this.gl = gl;
@@ -537,16 +549,17 @@ export class NativeRenderer {
     caps ??= NativeRenderer.capabilities(gl, {}, this.ledger);
     if (caps.reason) throw Error(caps.reason);
     this.texture = createTexture;
-    this.data = program(gl, data);
+    this.data = this.rgbaData = this.overlay = null;
     try {
-      this.rgbaData = program(gl, rgbaData);
-      this.overlay = program(gl, overlay, vertex, true);
+      if (options.programs !== false) {
+        this.data = program(gl, data);
+        this.rgbaData = program(gl, rgbaData);
+        this.overlay = program(gl, MESH_OVERLAY_FS, vertex, true);
+      }
       this.df64Verified = caps.df64Verified ?? false;
       this.lut = createTexture(gl.RGBA8, 256, 1);
     } catch (error) {
-      if (this.rgbaData) gl.deleteProgram(this.rgbaData.p);
-      if (this.overlay) gl.deleteProgram(this.overlay.p);
-      gl.deleteProgram(this.data.p);
+      for (const pass of [this.data, this.rgbaData, this.overlay]) if (pass) gl.deleteProgram(pass.p);
       throw error;
     }
     this.capabilities = caps;
@@ -656,9 +669,8 @@ export class NativeRenderer {
     this.gl.deleteTexture(this.lut);
     this.account(-LUT_BYTES);
     this.lut = null;
-    this.gl.deleteProgram(this.data.p);
-    this.gl.deleteProgram(this.rgbaData.p);
-    this.gl.deleteProgram(this.overlay.p);
+    for (const pass of [this.data, this.rgbaData, this.overlay]) if (pass) this.gl.deleteProgram(pass.p);
+    this.data = this.rgbaData = this.overlay = null;
   }
 
   evict(key, t) {
