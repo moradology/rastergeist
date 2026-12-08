@@ -1,5 +1,5 @@
 //! Physical range ownership across query generations.
-use super::{Action, BlockState, Engine, FetchId, FetchKind, QueryId};
+use super::{Action, BlockKey, BlockState, Engine, FetchId, FetchKind, QueryId};
 
 pub(super) enum RangeUse {
     Foreground,
@@ -108,6 +108,7 @@ impl Engine {
         }
         self.meta_parsers.clear();
         self.pending_meta_sources.clear();
+        self.pending_meta_ranges.clear();
     }
 
     /// Hard cancel, including detached streams still draining after query completion.
@@ -134,6 +135,12 @@ impl Engine {
     }
 
     fn discard_unissued_fetches(&mut self) {
+        // Planned ranges reserved decoders but were never handed to the host.
+        for span in std::mem::take(&mut self.planned_ranges) {
+            for block in span.blocks {
+                self.forget_block(block.key);
+            }
+        }
         // These GETs have no network progress and no host controller to cancel.
         let mut queued = Vec::new();
         self.pending_actions.retain(|action| match action {
@@ -152,14 +159,20 @@ impl Engine {
         if self.drain == Some(id) {
             self.drain = None;
         }
+        self.network.end(id, false);
+        if let Some(q) = self.query.as_mut()
+            && q.awaiting_first_headers.is_some_and(|(first, _)| first == id)
+        {
+            q.awaiting_first_headers = None;
+        }
         if let Some(FetchKind::CoalescedBlocks {
             blocks, finished, ..
         }) = self.fetches.remove(&id)
         {
             for (block, finished) in blocks.into_iter().zip(finished) {
                 // A finished key may already have been evicted and fetched again.
-                if !finished && let Some(cb) = self.blocks.remove(&block.key) {
-                    Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+                if !finished {
+                    self.forget_block(block.key);
                 }
             }
         }
@@ -169,11 +182,37 @@ impl Engine {
         self.assert_arena_accounting();
     }
 
+    /// Drop an incomplete block whose bytes will not arrive. A first-paint split
+    /// block has a second reader. Cancel it too so a stale GET can never feed a
+    /// later decoder for the same key.
+    fn forget_block(&mut self, key: BlockKey) {
+        if let Some(cb) = self.blocks.remove(&key) {
+            Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+        }
+        if self.split_block_key() == Some(key) {
+            self.clear_split_block();
+            let siblings: Vec<_> = self
+                .fetches
+                .iter()
+                .filter(|(_, f)| {
+                    matches!(f, FetchKind::CoalescedBlocks { blocks, finished, .. }
+                        if blocks.iter().zip(finished).any(|(b, done)| b.key == key && !done))
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for id in siblings {
+                self.discard_fetch(id, true);
+            }
+        }
+    }
+
     pub(super) fn teardown_active_query(&mut self) {
         self.query = None;
         self.reset_block_uses();
         self.meta_parsers.clear();
         self.pending_meta_sources.clear();
+        self.pending_meta_ranges.clear();
+        self.clear_split_block();
         self.discard_unissued_fetches();
         for id in self.fetches.keys().copied().collect::<Vec<_>>() {
             self.discard_fetch(id, true);
@@ -225,7 +264,8 @@ impl Engine {
 
     fn limit_detached(&mut self) {
         // Prefer the shortest tail across ALL generations, breaking ties by ID.
-        // Leave at least one connection available for foreground work.
+        // Leave at least one connection available for foreground work, both
+        // engine-wide and in the tail's own HTTP/1.1 origin pool.
         let foreground = self.fetches.values().filter(|f| !f.is_background()).count();
         self.drain = if self.draining_enabled
             && self.cfg.retain_warm
@@ -234,6 +274,7 @@ impl Engine {
             self.fetches
                 .iter()
                 .filter_map(|(&id, f)| Some((f.drain_cost()?, id)))
+                .filter(|&(_, id)| self.origin_has_room_for_drain(id))
                 .min()
                 .map(|(_, id)| id)
         } else {
@@ -316,6 +357,33 @@ mod tests {
             engine.supersede_active();
             assert_eq!(engine.drain, Some(survivor));
             assert_eq!(engine.fetches.len(), 1);
+        }
+    }
+
+    #[test]
+    fn registered_origin_transport_sets_the_initial_drain_policy() {
+        let mut engine = Engine::new(Config::default());
+        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::default());
+        engine.set_transport(SourceId(1), 7, crate::Transport::Multiplexed);
+        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::MULTIPLEXED);
+        engine.set_transport(SourceId(1), 7, crate::Transport::Http1 { connections: 6 });
+        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::default());
+    }
+
+    #[test]
+    fn a_drain_must_leave_its_http1_origin_a_foreground_connection() {
+        for (connections, survivor) in [(2, None), (3, Some(FetchId(2)))] {
+            let mut engine = Engine::new(Config::default());
+            engine.set_transport(SourceId(1), 1, crate::Transport::Http1 { connections });
+            let mut live = detached(1, 1);
+            if let FetchKind::CoalescedBlocks { usage, .. } = &mut live {
+                *usage = RangeUse::Foreground;
+            }
+            engine.fetches.insert(FetchId(1), live);
+            engine.fetches.insert(FetchId(2), detached(100, 1));
+            engine.limit_detached();
+            assert_eq!(engine.drain, survivor);
+            assert_eq!(engine.fetches.len(), 1 + usize::from(survivor.is_some()));
         }
     }
 

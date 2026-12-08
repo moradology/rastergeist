@@ -796,6 +796,238 @@ fn one_web_mercator_tile_can_pack_both_caps() {
 }
 
 #[test]
+fn high_offset_underlay_gets_its_own_first_range_in_both_targets() {
+    let src = SourceId(1);
+    let mut cog = parse_cog(GRADIENT).unwrap();
+    let mut bytes = Vec::new();
+    // Repack without a gap: an offset-only coalescer would fetch both levels together.
+    for ifd in std::sync::Arc::make_mut(&mut cog.ifds) {
+        let mut offsets = Vec::new();
+        for (&off, &len) in ifd.tile_offsets.iter().zip(&ifd.tile_byte_counts) {
+            offsets.push(bytes.len() as u64);
+            bytes.extend_from_slice(&GRADIENT[off as usize..off as usize + len as usize]);
+        }
+        ifd.tile_offsets = offsets.into();
+    }
+    let coarse_start = cog.ifds[1].tile_offsets[0];
+    let cam = view(1042., 1957., 100, 100, 1.);
+    let view = plan_native_view(&BTreeMap::from([(src, cog.clone())]), &[binding()], cam).unwrap();
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    for camera in [false, true] {
+        let mut e = Engine::new(Config::default());
+        e.set_transport(src, 0, rg_exec::Transport::Http1 { connections: 6 });
+        e.register_source_index(src, cog.clone());
+        if camera {
+            e.submit_native_camera(vec![binding()], cam, program.clone(), vec![]);
+        } else {
+            e.submit_native(rg_exec::NativeQuerySpec {
+                inputs: vec![binding()],
+                // Deliberately admit fine candidates first at the API boundary.
+                tiles: view.tiles.iter().rev().map(|m| m.tile).collect(),
+                output_format: rg_core::PixelFormat::R32ui,
+                program: program.clone(),
+                have: vec![],
+                band_rows: 16,
+            });
+        }
+        let mut gets = 0;
+        loop {
+            match e.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id, offset, len, ..
+                } => {
+                    if gets == 0 {
+                        assert_eq!(offset..offset + len, coarse_start..bytes.len() as u64);
+                    } else {
+                        assert!(offset + len <= coarse_start);
+                    }
+                    gets += 1;
+                    e.ingest_bytes(id, &bytes[offset as usize..(offset + len) as usize])
+                        .unwrap();
+                    e.fetch_end(id, Ok(()));
+                }
+                Action::NativeView(_) => assert!(camera),
+                Action::NativeStrip { token, .. } => e.release(token),
+                Action::Done { stats, .. } => {
+                    assert_eq!(gets, 2);
+                    assert_eq!(stats.bytes_ingested_blocks, stats.total_planned_block_bytes);
+                    assert_eq!(stats.native.rows, 160);
+                    break;
+                }
+                unexpected => panic!("unexpected {unexpected:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn interleaved_fine_coarse_fine_never_redownloads_underlay() {
+    let src = SourceId(1);
+    let mut cog = parse_cog(GRADIENT).unwrap();
+    let mut bytes = vec![];
+    for (level, tile) in [(0, 0), (1, 0), (0, 1), (0, 2), (0, 3)] {
+        let ifd = &mut std::sync::Arc::make_mut(&mut cog.ifds)[level];
+        let mut offsets = ifd.tile_offsets.to_vec();
+        let orig = offsets[tile] as usize;
+        offsets[tile] = bytes.len() as u64;
+        bytes.extend_from_slice(&GRADIENT[orig..orig + ifd.tile_byte_counts[tile] as usize]);
+        ifd.tile_offsets = offsets.into();
+    }
+    let start = cog.ifds[1].tile_offsets[0];
+    let end = start + u64::from(cog.ifds[1].tile_byte_counts[0]);
+    let cam = view(1042., 1957., 100, 100, 1.);
+    let view = plan_native_view(&BTreeMap::from([(src, cog.clone())]), &[binding()], cam).unwrap();
+    let tiles: Vec<_> = view.tiles.iter().rev().map(|m| m.tile).collect();
+    for cached in [false, true] {
+        let mut engine = Engine::new(Config::default());
+        engine.set_transport(src, 0, rg_exec::Transport::Http1 { connections: 1 });
+        engine.register_source_index(src, cog.clone());
+        engine.submit_native(rg_exec::NativeQuerySpec {
+            inputs: vec![binding()],
+            tiles: tiles.clone(),
+            output_format: rg_core::PixelFormat::R32ui,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            have: if cached { vec![(1, 0, 0)] } else { vec![] },
+            band_rows: 16,
+        });
+        let mut coarse_rows = if cached { 32 } else { 0 };
+        let mut coarse_gets = 0;
+        loop {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id, offset, len, ..
+                } => {
+                    if offset == start {
+                        coarse_gets += 1;
+                        assert_eq!(offset + len, end);
+                    } else {
+                        assert_eq!(coarse_rows, 32);
+                        assert!(offset + len <= start || offset >= end);
+                    }
+                    engine
+                        .ingest_bytes(id, &bytes[offset as usize..(offset + len) as usize])
+                        .unwrap();
+                    engine.fetch_end(id, Ok(()));
+                }
+                Action::NativeStrip {
+                    ifd,
+                    row_count,
+                    token,
+                    ..
+                } => {
+                    if ifd == 1 {
+                        coarse_rows += row_count;
+                    }
+                    engine.release(token);
+                }
+                Action::Done { stats, .. } => {
+                    assert_eq!(coarse_gets, usize::from(!cached));
+                    assert_eq!(stats.bytes_ingested_blocks, stats.total_planned_block_bytes);
+                    assert_eq!(
+                        stats.bytes_ingested_blocks,
+                        bytes.len() as u64 - if cached { end - start } else { 0 }
+                    );
+                    break;
+                }
+                unexpected => panic!("{unexpected:?}"),
+            }
+        }
+        // Reuse the fully decoded cache to observe fixed Native admission order
+        // directly, independently of HTTP completion order.
+        if !cached {
+            engine.set_coalescing(0, 65536, 1, 65536);
+            engine.set_transport(src, 0, rg_exec::Transport::Multiplexed);
+            engine.submit_native(rg_exec::NativeQuerySpec {
+                inputs: vec![binding()],
+                tiles: tiles.clone(),
+                output_format: rg_core::PixelFormat::R32ui,
+                program: Program::compile(&Expr::band(0)).unwrap(),
+                have: vec![],
+                band_rows: 16,
+            });
+            let mut order = vec![];
+            loop {
+                match engine.poll(WorkBudget::UNLIMITED) {
+                    Action::NativeStrip {
+                        row_start,
+                        tile_id,
+                        token,
+                        ..
+                    } => {
+                        if row_start == 0 {
+                            order.push(tile_id);
+                        }
+                        engine.release(token);
+                    }
+                    Action::Done { .. } => break,
+                    unexpected => panic!("{unexpected:?}"),
+                }
+            }
+            assert_eq!(order, tiles.iter().map(|t| t.tile_id).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn native_and_camera_wait_for_first_headers_only_for_large_h2_bodies() {
+    let src = SourceId(1);
+    let cam = view(1042., 1957., 100, 100, 1.);
+    for bytes in [64 * 1024, 800 * 1024] {
+        let mut cog = parse_cog(GRADIENT).unwrap();
+        let fine = &mut std::sync::Arc::make_mut(&mut cog.ifds)[0];
+        fine.tile_offsets = vec![1 << 20, 2 << 20, 3 << 20, 4 << 20].into();
+        fine.tile_byte_counts = vec![bytes; 4].into();
+        let view =
+            plan_native_view(&BTreeMap::from([(src, cog.clone())]), &[binding()], cam).unwrap();
+        for camera in [false, true] {
+            let mut engine = Engine::new(Config::default());
+            engine.register_source_index(src, cog.clone());
+            engine.set_transport(src, 0, rg_exec::Transport::Multiplexed);
+            let have = vec![(1, 0, 0)];
+            let program = Program::compile(&Expr::band(0)).unwrap();
+            if camera {
+                engine.submit_native_camera(vec![binding()], cam, program, have);
+                assert!(matches!(
+                    engine.poll(WorkBudget::UNLIMITED),
+                    Action::NativeView(_)
+                ));
+            } else {
+                engine.submit_native(rg_exec::NativeQuerySpec {
+                    inputs: vec![binding()],
+                    tiles: view.tiles.iter().map(|m| m.tile).collect(),
+                    output_format: rg_core::PixelFormat::R32ui,
+                    program,
+                    have,
+                    band_rows: 16,
+                });
+            }
+            let Action::Fetch { id, offset, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+                panic!()
+            };
+            if bytes > 600_000 {
+                assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+                engine
+                    .response_begin(
+                        id,
+                        &ResponseMeta {
+                            status: 206,
+                            content_range_start: Some(offset),
+                            content_range_end_inclusive: None,
+                            content_length: None,
+                            validator: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert!(matches!(
+                engine.poll(WorkBudget::UNLIMITED),
+                Action::Fetch { .. }
+            ));
+        }
+    }
+}
+
+#[test]
 fn resident_underlay_requires_every_visible_tile_and_preserves_fine_geometry() {
     let mut cog = grid(3857, [0., 0.], 1024.);
     cog.ifds = [1, 2, 4]
