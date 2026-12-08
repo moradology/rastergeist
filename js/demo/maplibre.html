@@ -291,14 +291,18 @@
     const lngLatOf = (x, y) => [(x / CAP) * 180, (Math.atan(Math.exp((y / CAP) * Math.PI)) * 360) / Math.PI - 90];
     // Surface reflectance × 10000 (this scene's samples carry no BOA offset: open water reads ~450–650).
     const S2_ENV = { r: 0, g: 1, b: 2 };
-    const LOCAL = "Local fixtures · instant", REMOTE = "Live remote COGs (S3, HTTP 206)";
+    const REMOTE = "Live remote COGs (HTTP 206)", LOCAL = "Local fixtures · instant";
+    const NLCD_2024 = "https://data.source.coop/kylebarron/usgs-landcover/annual-nlcd/c1/v1/cu/mosaic/Annual_NLCD_LndCov_2024_CU_C1V1.tif";
     const PRESETS = {
-      nlcd: { group: LOCAL, label: "Columbia Gorge · NLCD land cover", url: local("landcover_nlcd_5070.tif"),
-        colormap: "nlcd", range: [0, 255], opacity: 0.85, hillshade: false, unit: "class", center: [-121.62, 45.655], zoom: 9.6 },
-      svalbard: { group: LOCAL, label: "Svalbard · ArcticDEM + hillshade", url: local("svalbard_deflate_3413.tif"),
-        colormap: "terrain", range: [0, 925], hillshade: true, unit: "m", center: [13.10, 78.6223], zoom: 9.35 },
-      seam: { group: LOCAL, label: "Seam grid · 1 m pixels at z21 (EPSG:3857)", url: local("seam_3857.tif"),
-        colormap: "viridis", range: [35, 157], filter: "nearest", hillshade: false, unit: "", center: lngLatOf(1032, 1968), zoom: 19.4 },
+      nlcd: { group: REMOTE, label: "USGS Annual NLCD 2024 · CONUS 30 m (1.44 GB COG, Albers)", url: NLCD_2024,
+        colormap: "nlcd", range: [0, 255], filter: "nearest", opacity: 0.85, hillshade: false, unit: "class", center: [-121.8122, 45.6395], zoom: 8.8 },
+      s2rgb: { group: REMOTE, label: "Sentinel-2 true color · SF Bay (B04/B03/B02)",
+        url: [`${S2}/B04.tif`, `${S2}/B03.tif`, `${S2}/B02.tif`], rgb: "r, g, b", env: S2_ENV, gamma: 1.6,
+        range: [0, 2400], hillshade: false, unit: "", center: [-122.33, 37.80], zoom: 10.2 },
+      s2ndvi: { group: REMOTE, label: "Sentinel-2 NDVI · SF Bay ((B08 − B04) / (B08 + B04))",
+        url: [`${S2}/B04.tif`, `${S2}/B08.tif`], formula: "(nir - red) / (nir + red)",
+        env: { red: 0, nir: 1 },
+        colormap: "ndvi", range: [-0.25, 0.75], hillshade: false, unit: "", center: [-122.38, 37.76], zoom: 9.6 },
       arcticdem: { group: REMOTE, label: "ArcticDEM 10 m · Svalbard (178 MB COG)",
         url: `${PGC}/arcticdem/mosaics/v4.1/10m/34_51/34_51_10m_v4.1_dem.tif`, formula: "clamp(b0, 0, 1200)",
         colormap: "terrain", range: [0, 1200], hillshade: true, unit: "m", center: [13.20, 78.63], zoom: 7.6 },
@@ -308,13 +312,10 @@
       erebus: { group: REMOTE, label: "REMA 10 m · Mt. Erebus (EPSG:3031)",
         url: `${PGC}/rema/mosaics/v2.0/10m/17_33/17_33_10m_v2.0_dem.tif`, formula: "clamp(b0, 0, 3500)",
         colormap: "magma", range: [0, 3500], hillshade: true, unit: "m", center: [169.44, -77.41], zoom: 7.6 },
-      s2rgb: { group: REMOTE, label: "Sentinel-2 true color · SF Bay (B04/B03/B02)",
-        url: [`${S2}/B04.tif`, `${S2}/B03.tif`, `${S2}/B02.tif`], rgb: "r, g, b", env: S2_ENV, gamma: 1.6,
-        range: [0, 2400], hillshade: false, unit: "", center: [-122.33, 37.80], zoom: 10.2 },
-      s2ndvi: { group: REMOTE, label: "Sentinel-2 NDVI · SF Bay ((B08 − B04) / (B08 + B04))",
-        url: [`${S2}/B04.tif`, `${S2}/B08.tif`], formula: "(nir - red) / (nir + red)",
-        env: { red: 0, nir: 1 },
-        colormap: "ndvi", range: [-0.25, 0.75], hillshade: false, unit: "", center: [-122.38, 37.76], zoom: 9.6 },
+      svalbard: { group: LOCAL, label: "Svalbard · ArcticDEM + hillshade (local crop)", url: local("svalbard_deflate_3413.tif"),
+        colormap: "terrain", range: [0, 925], hillshade: true, unit: "m", center: [13.10, 78.6223], zoom: 9.35 },
+      seam: { group: LOCAL, label: "Seam grid · 1 m pixels at z21 (synthetic test fixture)", url: local("seam_3857.tif"),
+        colormap: "viridis", range: [35, 157], filter: "nearest", hillshade: false, unit: "", center: lngLatOf(1032, 1968), zoom: 19.4 },
     };
     // Continuous palettes built from color stops (interpolated into 256-entry LUTs by the layer).
     const CUSTOM_RAMPS = {
