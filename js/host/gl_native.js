@@ -437,6 +437,66 @@ function intersects(t, [x0, y0, x1, y1]) {
     Math.ceil((x0 - ox - right) / WORLD) <= Math.floor((x1 - ox - left) / WORLD);
 }
 
+// These are provisional draws; the ordinary tile cache retains useful textures under its VRAM cap.
+const MAX_FALLBACK_TILES = 64;
+
+// Only a complete monotone tensor grid certifies a filled rectangle. A curved,
+// clipped or folded mesh can have holes inside its axis-aligned bounding box.
+function solidRectangle(t) {
+  if (t.solidRect !== undefined) return t.solidRect;
+  t.solidRect = null;
+  const n = t.cells, mesh = t.mesh, stride = 4 * (n + 1);
+  if (!(n > 0) || (n & 0x80000000) || t.ni !== 6 * n * n || mesh.length !== stride * (n + 1)) return null;
+  const left = mesh[0], right = mesh[4 * n], bottom = mesh[1], top = mesh[n * stride + 1];
+  const dx = Math.sign(right - left), dy = Math.sign(top - bottom);
+  if (!dx || !dy) return null;
+  for (let j = 0; j <= n; j++) {
+    const y = mesh[j * stride + 1];
+    if (j && Math.sign(y - mesh[(j - 1) * stride + 1]) !== dy) return null;
+    for (let i = 0; i <= n; i++) {
+      const x = mesh[4 * i], k = j * stride + 4 * i;
+      if (!j && i && Math.sign(x - mesh[4 * (i - 1)]) !== dx) return null;
+      if (mesh[k] !== x || mesh[k + 1] !== y) return null;
+    }
+  }
+  const [ox, oy] = t.origin;
+  return t.solidRect = [ox + Math.min(left, right), oy + Math.min(bottom, top),
+    ox + Math.max(left, right), oy + Math.max(bottom, top)];
+}
+
+// Irregular meshes can certify a replacement with the identical drawn triangles.
+// The manifest's content key is a fast reject; verify the actual positions and topology too.
+function sameFootprint(a, b) {
+  if (a.cells !== b.cells || a.origin[0] !== b.origin[0] || a.origin[1] !== b.origin[1] ||
+      a.ni !== b.ni || a.mesh.length !== b.mesh.length) return false;
+  for (let k = 0; k < a.mesh.length; k += 4) {
+    if (a.mesh[k] !== b.mesh[k] || a.mesh[k + 1] !== b.mesh[k + 1]) return false;
+  }
+  return a.indices === b.indices || a.indices.every((idx, i) => idx === b.indices[i]);
+}
+
+// Subtract a proven rectangle from the remaining uncovered rectangles of ONE
+// fallback. Touching boundaries have no area; adjacent replacements may jointly
+// retire the tile. Limit fragmentation conservatively for adversarial layouts.
+function subtractCoverage(gaps, cover) {
+  const next = [];
+  for (const gap of gaps) {
+    const [x0, y0, x1, y1] = gap;
+    const l = Math.max(x0, cover[0]), b = Math.max(y0, cover[1]);
+    const r = Math.min(x1, cover[2]), t = Math.min(y1, cover[3]);
+    if (l >= r || b >= t) {
+      next.push(gap);
+    } else {
+      if (x0 < l) next.push([x0, y0, l, y1]);
+      if (r < x1) next.push([r, y0, x1, y1]);
+      if (y0 < b) next.push([l, y0, r, b]);
+      if (t < y1) next.push([l, t, r, y1]);
+    }
+    if (next.length > MAX_FALLBACK_TILES) return gaps;
+  }
+  return next;
+}
+
 export function createTexture(gl, internalFormat, width, height) {
   const t = gl.createTexture();
   if (!t) throw Error("Cannot allocate GL texture");
@@ -614,6 +674,10 @@ export class NativeRenderer {
     this.capabilities = caps;
     this.maxTaps = 24;
     this.drawTiles = [];
+    this.fallbackTiles = [];
+    this.sceneHistory = [];
+    this.useSerial = 0;
+    this.paintTiles = this.drawTiles;
     this.labelPool = [];
     this.labels = [];
     const renderer = this;
@@ -669,8 +733,31 @@ export class NativeRenderer {
     }
     this.sceneKeys = next;
     this.sceneOrder = new Map();
-    this.sceneKeys?.forEach((key, i) => { if (!this.sceneOrder.has(key)) this.sceneOrder.set(key, i); });
+    // Default to the last occurrence of duplicate keys; the manifest updates
+    // each active key with the planner's actual resolved painter index.
+    this.sceneKeys?.forEach((key, i) => { this.sceneOrder.set(key, i); });
+    for (const t of this.tiles.values()) t.scene = undefined;
+    this.pendingView = mosaic;
+    if (mosaic) this.captureFallback(t => this.drawable(t));
+    this.updateSceneHistory();
     this.rebuildDrawTiles();
+  }
+
+  // Keep each dropped scene just above its preceding surviving painter, ordered
+  // by the resolved painter indices in `this.sceneOrder`.
+  updateSceneHistory() {
+    const after = new Map(), retained = new Set(this.fallbackTiles.map(t => t.prefix));
+    let anchor = null;
+    for (const key of this.sceneHistory) {
+      if (this.sceneOrder.has(key)) anchor = key;
+      else if (retained.has(key)) {
+        if (!after.has(anchor)) after.set(anchor, []);
+        after.get(anchor).push(key);
+      }
+    }
+    const ordered = [...this.sceneOrder.entries()].sort((a, b) => a[1] - b[1]).map(([key]) => key);
+    this.sceneHistory = after.get(null) ?? [];
+    for (const key of ordered) this.sceneHistory.push(key, ...(after.get(key) ?? []));
   }
 
   tileKey(prefix, ifd, tx, ty) {
@@ -747,6 +834,17 @@ export class NativeRenderer {
     t.flash = -Infinity;
   }
 
+  // An explicit abort destroys the decoder which would validate these prefixes.
+  // Keep their pixels drawable until the next stream overwrites them.
+  abandonPartialRows() {
+    for (const t of this.tiles.values()) {
+      if (!t.complete) {
+        t.genRows = 0;
+        t.opaque = Boolean(this.sceneKeys);
+      }
+    }
+  }
+
   // Only publish complete textures to the next query after the compressed
   // ranges finish successfully (edge-tile padding can still fail to decode).
   commit(width, height) {
@@ -760,6 +858,7 @@ export class NativeRenderer {
     // otherwise show through the fine level's nodata, since mosaic painters discard it.
     if (this.sceneKeys) {
       this.settled = true;
+      this.pendingView = false;
       this.rebuildDrawTiles();
     }
     // The view settled: reserve the ring now at the actual drawable size (if provided)
@@ -769,12 +868,19 @@ export class NativeRenderer {
 
   // Resident tile records: [ifd, tx, ty] per tile, or [scene, ifd, tx, ty] in mosaic mode
   // (the scene index in the current painter order, for rg_submit_native_mosaic_3857).
-  have() {
+  have(certifyCoverage = false) {
     const keys = [];
     for (const t of this.tiles.values()) {
       if (!t.complete) continue;
       if (!this.sceneKeys) keys.push(t.ifd, t.tx, t.ty);
-      else if (this.sceneOrder.has(t.prefix)) keys.push(this.sceneOrder.get(t.prefix), t.ifd, t.tx, t.ty);
+      else if (this.sceneOrder.has(t.prefix)) {
+        let scene = this.sceneOrder.get(t.prefix);
+        // A mosaic painter discards only when its owning texel is zero. Gutter
+        // taps change the interpolated value, never ownership. Filtering still
+        // requires neighbours of any exposed lower tile.
+        if (certifyCoverage && t.opaque) scene += this.bilinear ? 0xc0000000 : 0x80000000;
+        keys.push(scene, t.ifd, t.tx, t.ty);
+      }
     }
     return keys;
   }
@@ -811,6 +917,7 @@ export class NativeRenderer {
   dropGeometry(t) {
     if (this.panShows(t)) this.invalidatePan("geometry");
     this.dropMesh(t);
+    t.solidRect = undefined;
     const gl = this.gl;
     gl.deleteVertexArray(t.vao ?? null);
     if (t.vbo) {
@@ -850,27 +957,56 @@ export class NativeRenderer {
     this.rebuildDrawTiles();
   }
 
-  // Mosaic tiles draw only as part of the current view and scene set.
+  // Snapshot the previous painter order before changing the stack or manifest.
+  // The tile LRU owns all resources. Dropped entries survive only in its spare
+  // budget, and are drawn below replacement pixels until the query settles.
+  captureFallback(active) {
+    const previous = new Set([...this.fallbackTiles, ...this.drawTiles]);
+    this.fallbackTiles = [...previous].filter(t => t.tex && t.readyRows && !active(t));
+    if (this.fallbackTiles.length > MAX_FALLBACK_TILES) {
+      this.fallbackTiles.sort((a, b) => b.lastUse - a.lastUse);
+      for (const t of this.fallbackTiles.splice(MAX_FALLBACK_TILES)) this.evict(t.key, t);
+    }
+  }
+
+  // Active mosaic painters belong to the current view and scene set.
   drawable(t) {
     return t.tex && t.view === this.viewSerial && this.sceneOrder.has(t.prefix) && (t.level === 0 || !this.settled);
   }
 
   rebuildDrawTiles() {
     const out = this.drawTiles ??= [];
-    const before = this.pan?.valid ? this.panSignature(out) : null;
     out.length = 0;
     if (this.sceneKeys) {
       // Painter order: scenes bottom to top, each scene's coarse underlay before its fine level.
       for (const t of this.tiles.values()) if (this.drawable(t)) out.push(t);
       const order = this.sceneOrder;
-      out.sort((a, b) => order.get(a.prefix) - order.get(b.prefix) || b.level - a.level);
+      out.sort((a, b) => (a.scene ?? order.get(a.prefix)) - (b.scene ?? order.get(b.prefix)) || b.level - a.level);
+      this.fallbackTiles = this.fallbackTiles.filter(t => t.tex && !this.drawable(t));
+      const history = new Map(this.sceneHistory.map((key, i) => [key, i]));
+      this.fallbackTiles.sort((a, b) => history.get(a.prefix) - history.get(b.prefix) ||
+        b.level - a.level || a.view - b.view);
+      // Recompute proofs on every camera/stack change: a previous contributing
+      // replacement may itself have left the current view.
+      for (const t of this.fallbackTiles) {
+        const [x, y] = t.origin;
+        t.uncovered = [solidRectangle(t) ?? [x + t.bbox[0], y + t.bbox[1], x + t.bbox[2], y + t.bbox[3]]];
+      }
+      for (const t of out) {
+        if (!this.fallbackTiles.length) break;
+        this.pruneFallback(t, false);
+      }
+      this.updatePaintOrder(false);
     } else {
       if (this.underlayIfd != null) {
         for (const t of this.tiles.values()) if (t.tex && t.ifd === this.underlayIfd) out.push(t);
       }
       for (const t of this.tiles.values()) if (t.tex && t.ifd === this.ifd) out.push(t);
+      this.paintTiles = out;
     }
-    if (before !== null && this.panSignature(out) !== before) this.invalidatePan("drawList");
+    if (this.pan?.valid && this.panSignature(this.paintTiles) !== this.pan.signature) {
+      this.invalidatePan("drawList");
+    }
   }
 
   // True when tile `t` paints pixels inside the cached view.
@@ -885,7 +1021,8 @@ export class NativeRenderer {
   // its tiles in manifest order without changing the signature. Tiles with no
   // ready rows discard every fragment and are left out.
   panSignature(list) {
-    let signature = "", group = null, keys = [];
+    const preview = this.sceneKeys ? (this.pendingView || !this.settled ? "P|" : "S|") : "";
+    let signature = preview, group = null, keys = [];
     const flush = () => { if (group !== null) signature += group + ":" + keys.sort().join(",") + ";"; };
     for (const t of list) {
       if (!this.panShows(t)) continue;
@@ -899,6 +1036,31 @@ export class NativeRenderer {
     }
     flush();
     return signature;
+  }
+
+  updatePaintOrder(notify = true) {
+    // Once settled, intentional holes belong to the requested scene set.
+    // Retain uncovered history for the next pan without reporting it as current data.
+    const preview = this.pendingView || !this.settled;
+    this.paintTiles = preview && this.fallbackTiles.length
+      ? this.fallbackTiles.concat(this.drawTiles)
+      : this.drawTiles;
+    if (notify && this.pan?.valid && this.panSignature(this.paintTiles) !== this.pan.signature) {
+      this.invalidatePan("fallback");
+    }
+  }
+
+  pruneFallback(t, notify = true) {
+    if (!this.fallbackTiles.length || t.level !== 0 || !t.opaque || t.genRows !== t.h) return;
+    const rect = solidRectangle(t);
+    const keep = this.fallbackTiles.filter(old => {
+      if (rect) old.uncovered = subtractCoverage(old.uncovered, rect);
+      return old.uncovered.length && !sameFootprint(old, t);
+    });
+    if (keep.length !== this.fallbackTiles.length) {
+      this.fallbackTiles = keep;
+      this.updatePaintOrder(notify);
+    }
   }
 
   grid(n) {
@@ -995,9 +1157,10 @@ export class NativeRenderer {
       if (wanted.has(key)) continue;
       const bytes = t.geometryBytes + (t.tex ? t.textureBytes : 0);
       charge(bytes, t.cells, 1);
-      offscreen.push({ key, bytes, cells: t.cells });
+      offscreen.push({ key, bytes, cells: t.cells, lastUse: t.lastUse });
     }
     const evictions = [];
+    if (!fits()) offscreen.sort((a, b) => a.lastUse - b.lastUse);
     for (const entry of offscreen) {
       if (fits()) break;
       evictions.push(entry.key);
@@ -1033,6 +1196,7 @@ export class NativeRenderer {
     this.rowStreaming = !!word(head + 12);
     this.ifd = word(head + 16);
     this.visible = [];
+    if (mosaic) this.captureFallback(t => wanted.has(t.key));
     this.viewSerial++;
     this.settled = false;
     yield;
@@ -1108,6 +1272,7 @@ export class NativeRenderer {
         // worker.createTex uses texStorage2D with one mip level and NEAREST for
         // both filters. LINEAR would make integer textures incomplete.
         // Zero-initialized gutters remain nodata until a neighbour arrives.
+        t.opaque = mosaic;
         t.tex = this.texture(this.isRgba ? gl.RGBA8 : gl.R32UI, w + 2, h + 2);
         const Arr = this.isRgba ? Uint8Array : Uint32Array;
         const comps = this.isRgba ? 4 : 1;
@@ -1121,13 +1286,20 @@ export class NativeRenderer {
         };
         this.neighbours(t, (other, dx, dy) => this.copyEdge(other, t, -dx, -dy, 0, other.readyRows));
       }
-      t.genRows = 0;
+      t.retainedRows = t.genRows;
       t.level = word(p + 72);
+      if (mosaic) {
+        const scene = word(p + 80);
+        t.scene = scene;
+        this.sceneOrder.set(prefix, scene);
+      }
       t.view = this.viewSerial;
+      t.lastUse = ++this.useSerial;
       this.tiles.delete(key);
       this.tiles.set(key, t);
       this.visible[id] = t;
     }
+    if (mosaic) this.updateSceneHistory();
     // A warm standalone mosaic refresh whose fine tiles are all resident and complete
     // stays settled: its coarse underlays would otherwise flash in under the finished
     // view (and invalidate the pan cache twice) until commit(). Relay mirrors keep the
@@ -1176,16 +1348,22 @@ export class NativeRenderer {
   }
 
   upload(desc, values) {
-    const [, id, ifd, tx, ty, row, rows, w, h, format] = desc, t = this.visible[id];
+    const [, id, ifd, tx, ty, start, count, w, h, format] = desc, t = this.visible[id];
     const expectedFormat = this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT;
     const comps = this.isRgba ? 4 : 1;
     if (!t && this.skipped?.has(id)) return false;
     if (
       !t || t.ifd !== ifd || t.tx !== tx || t.ty !== ty || format !== expectedFormat || w !== t.w || h !== t.h ||
-      row !== t.genRows || !rows || row + rows > h || values.length !== rows * w * comps
+      (start !== t.genRows && (start > t.retainedRows || t.genRows !== t.retainedRows)) || !count || start + count > h || values.length !== count * w * comps
     ) {
       throw Error("Native strip differs from manifest or row sequence");
     }
+    // Some hosts replay pending strips after supersession. Never write the
+    // preserved prefix again, including when the replacement band size differs.
+    const row = t.genRows, rows = start + count - row;
+    if (rows <= 0) return false;
+    if (row !== start) values = values.subarray((row - start) * w * comps);
+    if (t.opaque && values.includes(0)) t.opaque = false;
     const gl = this.gl;
     // New texels (and the gutters copied into neighbours below) are not baked into
     // the ring yet: the next frame is a full draw.
@@ -1230,6 +1408,7 @@ export class NativeRenderer {
       t.readyRows = end;
       t.flash = performance.now();
     }
+    if (end === h) this.pruneFallback(t);
     return true;
   }
 
@@ -1268,8 +1447,8 @@ export class NativeRenderer {
     if (this.isRgba || !(Math.abs(y) < CAP)) return null;
     if (this.sceneKeys) {
       let hidden = null;
-      for (let j = this.drawTiles.length - 1; j >= 0; j--) {
-        const hit = this.hit(this.drawTiles[j], x, y);
+      for (let j = this.paintTiles.length - 1; j >= 0; j--) {
+        const hit = this.hit(this.paintTiles[j], x, y);
         if (!hit) continue;
         if (hit.valid) return hit;
         hidden ??= hit;
@@ -1302,7 +1481,14 @@ export class NativeRenderer {
     if (row >= t.readyRows) return null;
     const value = decodeR32ui(t.values[row * t.w + col]);
     const hit = { value, valid: !Number.isNaN(value), ifd: t.ifd, tx: t.tx, ty: t.ty, col, row };
-    if (this.sceneKeys) hit.scene = this.sceneOrder.get(t.prefix);
+    if (this.sceneKeys) {
+      const scene = this.drawable(t) ? (t.scene ?? this.sceneOrder.get(t.prefix)) : this.sceneOrder.get(t.prefix);
+      if (scene !== undefined) hit.scene = scene;
+      if (!this.drawable(t)) {
+        hit.fallback = true;
+        hit.sceneKey = t.prefix;
+      }
+    }
     return hit;
   }
 
@@ -1513,6 +1699,11 @@ export class NativeRenderer {
     pan.valid = true;
     pan.reason = null;
     pan.last = miss ? "full" : "pan";
+    const painted = this.paintTiles ?? this.drawTiles;
+    for (const t of painted) {
+      if (t.readyRows && t.origin && intersects(t, view)) t.lastUse = ++this.useSerial;
+    }
+    pan.signature = this.panSignature(painted);
     stats.shadedPx += shaded;
     if (miss) {
       stats.fullDraws++;
@@ -1606,8 +1797,9 @@ export class NativeRenderer {
     const gl = this.gl;
     const x0 = cull[0], y0 = cull[1], x1 = cull[2], y1 = cull[3];
     let flashing = false;
-    for (let j = 0; j < this.drawTiles.length; j++) {
-      const t = this.drawTiles[j];
+    const tiles = pass === dataPass ? (this.paintTiles ?? this.drawTiles) : this.drawTiles;
+    for (let j = 0; j < tiles.length; j++) {
+      const t = tiles[j];
       const ox = t.origin[0], oy = t.origin[1];
       const left = t.bbox[0], bottom = t.bbox[1], right = t.bbox[2], top = t.bbox[3];
       if (oy + top < y0 || oy + bottom > y1) continue;
@@ -1615,6 +1807,7 @@ export class NativeRenderer {
       // The data pass skips tiles without a world copy in range before binding anything;
       // the overlay pass still visits them to report a flashing strip.
       if (pass === dataPass && first > last) continue;
+      if (pass === dataPass && t.readyRows) t.lastUse = ++this.useSerial;
       gl.bindVertexArray(t.vao);
       gl.uniform2f(pass.u_size, t.w, t.h);
       gl.uniform1f(pass.u_ready, t.readyRows);

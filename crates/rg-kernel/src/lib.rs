@@ -104,6 +104,18 @@ impl<'a> HistogramStrip<'a> {
         }
     }
 
+    /// Count the displayed expression words for a span of a resident native tile.
+    /// Encoded nodata decodes to +infinity and follows camera finite-only validity.
+    pub fn accumulate_r32ui(&mut self, words: &[u32]) {
+        let mut values = [0.; LANES];
+        for chunk in words.chunks(LANES) {
+            for (dst, &word) in values.iter_mut().zip(chunk) {
+                *dst = f32::from_bits(word ^ rg_core::r32ui::XOR_MASK);
+            }
+            self.values::<false, false, true>(&values[..chunk.len()], &[]);
+        }
+    }
+
     pub fn accumulate(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
         self.range::<true>(frame, reg, start, end);
     }

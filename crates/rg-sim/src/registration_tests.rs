@@ -6,7 +6,7 @@
 //! 3. Edge tiles on odd-dimension overviews (`2505x2505` with `512x512` tiles -> `457x457` corner).
 
 mod grid_regressions;
-mod shader;
+pub(crate) mod shader;
 
 use super::*;
 use cogzilla_proj::CrsModel;

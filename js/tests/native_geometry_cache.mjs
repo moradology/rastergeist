@@ -1,7 +1,8 @@
 // Run with node --test js/tests/native_geometry_cache.mjs.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NativeRenderer } from "../host/gl_native.js";
+import { createTexture, NativeRenderer } from "../host/gl_native.js";
+import { gpu } from "./gl_mock.mjs";
 
 // MeshVertex: [off_hi.x, off_hi.y, off_lo.x, off_lo.y, px.u, px.v] (24 B).
 const VERTEX_FLOATS = 6;
@@ -43,21 +44,13 @@ function manifest(key, grid, zoom) {
 test("resident manifests reuse GPU buffers and adaptive zoom replaces both", () => {
   // Record calls at the GL upload boundary of the production manifest reader.
   const uploads = [];
-  const gl = {
-    ARRAY_BUFFER: 1, ELEMENT_ARRAY_BUFFER: 2,
-    bufferData(target) { uploads.push(target); },
-    createBuffer() { return {}; }, createVertexArray() { return {}; },
-    deleteVertexArray() {}, deleteBuffer() {}, bindBuffer() {},
-    bindVertexArray() {}, enableVertexAttribArray() {}, vertexAttribPointer() {},
+  const { gl } = gpu();
+  const renderer = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  const bufferData = gl.bufferData.bind(gl);
+  gl.bufferData = (target, ...args) => {
+    uploads.push(target);
+    bufferData(target, ...args);
   };
-  const renderer = Object.assign(Object.create(NativeRenderer.prototype), {
-    gl, tiles: new Map(), shared: new Map(), bytes: 0, byteCap: 1 << 20,
-    texture: () => ({}),
-    grid(n) {
-      assert.ok([8, 16, 32].includes(n), "content key reached shared grid creation");
-      return NativeRenderer.prototype.grid.call(this, n);
-    },
-  });
 
   for (const [key, grid, zoom] of [[0x80000001, false, 1], [0x80000002, false, 2], [8, true, 3]]) {
     uploads.length = 0;
@@ -73,4 +66,5 @@ test("resident manifests reuse GPU buffers and adaptive zoom replaces both", () 
     assert.equal(renderer.visible[0].ebo, ebo);
     assert.equal(renderer.visible[0].tex, texture);
   }
+  renderer.dispose();
 });

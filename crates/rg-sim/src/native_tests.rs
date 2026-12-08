@@ -2324,3 +2324,167 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
         assert_eq!(px[3], 255);
     }
 }
+
+#[test]
+fn pan_delta_reads_only_the_uncovered_column() {
+    use rg_plan::{Camera3857, MosaicResidency, MosaicScene, ResidentPixels};
+
+    // A 64x32 strip over a 64x32 viewport, two disjoint blocks per column.
+    // Give the panned lower scene its own byte source and declare nodata: only
+    // actual opaque textures can rule out having to read its covered pixels.
+    let file = |left: f64, bias: u16| {
+        let spec = GeoTiffSpec {
+            width: 64,
+            height: 32,
+            bands: 1,
+            sample: GeoTiffSample::U16,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: Some("65535"),
+            bbox: [left, 0., left + 64., 32.],
+            epsg: 3857,
+        };
+        let options = GeoTiffWriteOptions {
+            compression: Compression::None,
+            tile_size: Some(16),
+            ..Default::default()
+        };
+        write_geotiff_with_options(&spec, options, |buf| {
+            for i in 0..2048u16 {
+                buf.extend_from_slice(&(i + bias).to_le_bytes());
+            }
+        })
+        .to_vec()
+    };
+    let scene = |id| MosaicScene {
+        inputs: vec![binding(id, 0)],
+        bounds: None,
+    };
+    let camera = |left| Camera3857 {
+        bounds: [left, 0., left + 64., 32.],
+        width: 64,
+        height: 32,
+    };
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let mut have = MosaicResidency::new();
+    let mut pixels = ResidentPixels {
+        bilinear: false,
+        ..Default::default()
+    };
+    let mut engine = Engine::new(Config::default());
+    let mut net = SimNet::new(71, 17, 121);
+    for (i, origin) in [0., 16.].into_iter().enumerate() {
+        let bytes = file(origin, i as u16 * 4096);
+        let id = SourceId(i as u32);
+        engine.register_source_index(id, parse_cog(&bytes).unwrap());
+        net.add_source(id, bytes, "v1");
+    }
+    engine.submit_native_mosaic(vec![scene(0)], camera(0.), program.clone(), have.clone());
+    net.drive(&mut engine, |e, action| {
+        if let Action::NativeStrip {
+            ifd,
+            tx,
+            ty,
+            data,
+            row_start,
+            row_count,
+            tile_h,
+            token,
+            ..
+        } = action
+        {
+            assert!(data.chunks_exact(4).all(|p| p != [0, 0, 0, 0]));
+            if row_start + row_count == tile_h {
+                have.entry(scene(0).inputs)
+                    .or_default()
+                    .insert((ifd, tx, ty));
+                pixels
+                    .opaque
+                    .entry(scene(0).inputs)
+                    .or_default()
+                    .insert((ifd, tx, ty));
+            }
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(have[&scene(0).inputs].len(), 8);
+    // A fresh engine and the same exact GPU keys, without opacity evidence,
+    // must read the entire newcomer because its upper may have holes.
+    let mut control = Engine::new(Config::default());
+    for (i, origin) in [0., 16.].into_iter().enumerate() {
+        control.register_source_index(
+            SourceId(i as u32),
+            parse_cog(&file(origin, i as u16 * 4096)).unwrap(),
+        );
+    }
+    control.submit_native_mosaic(
+        vec![scene(1), scene(0)],
+        camera(16.),
+        program.clone(),
+        have.clone(),
+    );
+    let baseline = net
+        .drive(&mut control, |e, action| {
+            if let Action::NativeStrip { token, .. } = action {
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        (baseline.blocks_fetched, baseline.bytes_ingested_blocks),
+        (8, 4096)
+    );
+    engine.submit_native_mosaic_with_pixels(
+        vec![scene(1), scene(0)],
+        camera(16.),
+        program,
+        have,
+        pixels,
+        false,
+        None,
+    );
+    let mut emitted = Vec::new();
+    let stats = net
+        .drive(&mut engine, |e, action| {
+            if let Action::NativeStrip {
+                tx,
+                ty,
+                row_start,
+                data,
+                token,
+                ..
+            } = action
+            {
+                if row_start == 0 {
+                    emitted.push((tx, ty));
+                }
+                // Verify the strip actually comes from the eastern part of the newcomer.
+                let first = u32::from_le_bytes(data[..4].try_into().unwrap());
+                assert_eq!(
+                    first,
+                    r32ui::encode((4096 + 48 + 64 * (ty * 16 + row_start)) as f32)
+                );
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    emitted.sort();
+    assert_eq!(emitted, [(3, 0), (3, 1)]);
+    assert_eq!(
+        (stats.blocks_fetched, stats.bytes_ingested_blocks),
+        (2, 1024)
+    );
+    // Eight pinned keys (the western column touches the viewport edge) and
+    // six wholly hidden newcomer tiles. Only its two eastern tiles stream.
+    assert_eq!(stats.native.resident_tiles_skipped, 14);
+    assert_eq!(stats.native.resident_hidden_tiles, 6);
+    assert!(stats.native.filter_donors_omitted);
+}
+
+mod pan_differential;

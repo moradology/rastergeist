@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 import {
-  LazyStacCatalog, bboxTo3857, isAbortError, isTimeoutError, lonLatTo3857, searchStac,
+  LazyStacCatalog, MAX_STAC_GRID_LEVEL, bounds3857ToBbox4326, bboxTo3857, isAbortError, isTimeoutError, lonLatTo3857, searchStac,
 } from "../stac/mosaic.js";
 
 function makeItem(id, bbox = [-120.6, 38.7, -119.7, 39.4], { cloud = 5, datetime = "2026-10-15T18:50:00Z" } = {}) {
@@ -445,6 +445,407 @@ test("culling and sorting reuse metadata computed once on insert", () => {
   const again = catalog.buildVisibleMosaic(view, { filter: { sortBy: "newest", maxCloudCover: 30, dedupeByGridCode: false, maxScenes: 64 } });
   assert.notEqual(again.scenes[0].bounds3857[0], 123);
   assert.notEqual(again.mosaic[0].bounds3857[0], 456);
+});
+
+const span = 2 * 20037508.342789244 / 2 ** MAX_STAC_GRID_LEVEL;
+const grid = (w, s, e, n) => [w, s, e, n].map((v) => v * span);
+const queryBbox = (...cellEdges) => bounds3857ToBbox4326(grid(...cellEdges));
+
+test("a 25% east pan uses one disjoint column, while pans inside the same cells issue no POST", async () => {
+  const requests = [];
+  const catalog = new LazyStacCatalog({ padFraction: 0, fetchImpl: async (_url, init) => {
+    requests.push(JSON.parse(init.body).bbox);
+    return ok([]);
+  } });
+  const initial = await catalog.ensureCoverage(grid(0, 0, 4, 1));
+  const pan = await catalog.ensureCoverage(grid(1, 0, 5, 1));
+  assert.deepEqual(catalog.lastDelta, { cellsHit: 1, cellsQueried: 1, cellsShared: 0, cellsSaved: 1 });
+  assert.deepEqual(requests, [queryBbox(0, 0, 4, 4), queryBbox(4, 0, 8, 4)]);
+  const hit = await catalog.ensureCoverage(grid(1.1, 0.1, 4.8, 0.9));
+  assert.equal(hit.fetched, false);
+  assert.deepEqual([initial.cellsQueried, pan.cellsHit, pan.cellsQueried, hit.cellsSaved], [1, 1, 1, 2]);
+  assert.deepEqual(catalog.deltaStats, { cellsHit: 3, cellsQueried: 2, cellsShared: 0, cellsSaved: 3 });
+  catalog.lastDelta.cellsHit = 999; // Mutating a snapshot cannot change its source.
+  assert.equal(catalog.lastDelta.cellsHit, 2);
+  assert.equal(requests.length, 2);
+});
+
+test("L-shaped gaps become disjoint row runs and an overlapping waiter survives supersession", async () => {
+  const net = deferredFetch();
+  const catalog = new LazyStacCatalog({ ...net, padFraction: 0 });
+  const ac = new AbortController();
+  const first = catalog.ensureCoverage(grid(0, 0, 4, 4), { signal: ac.signal });
+  const second = catalog.ensureCoverage(grid(1, 1, 5, 5));
+  ac.abort();
+  await assert.rejects(first, isAbortError);
+  assert.deepEqual(catalog.lastDelta, { cellsHit: 0, cellsQueried: 3, cellsShared: 1, cellsSaved: 1 });
+  assert.deepEqual(net.calls.map((call) => call.body.bbox),
+    [queryBbox(0, 0, 4, 4), queryBbox(4, 0, 8, 4), queryBbox(0, 4, 8, 8)]);
+  assert.equal(net.calls[0].signal.aborted, false);
+  net.calls.forEach((call) => call.respond([]));
+  const result = await second;
+  assert.equal(result.shared, true);
+  assert.equal(result.cellsShared, 1);
+  assert.equal((await catalog.ensureCoverage(grid(1, 1, 5, 5))).fetched, false);
+  assert.equal(net.calls.length, 3);
+});
+
+test("LRU eviction cuts only the evicted footprint out of an adaptive multi-cell POST", async () => {
+  const requests = [];
+  const west = makeItem("west", queryBbox(-0.9, 0.2, -0.1, 0.8));
+  const east = makeItem("east", queryBbox(0.1, 0.2, 0.9, 0.8));
+  const catalog = new LazyStacCatalog({ padFraction: 0, maxItems: 2, fetchImpl: async (_url, init) => {
+    requests.push(JSON.parse(init.body).bbox);
+    return ok(requests.length === 1 ? [west, east] : [west]);
+  } });
+  await catalog.ensureCoverage(grid(-1, 0, 1, 1));
+  catalog.addItems([makeItem("other")]);
+  assert.equal(catalog.isCovered(grid(-1, 0, 0, 1)), false);
+  assert.equal(catalog.isCovered(grid(0, 0, 1, 1)), true);
+  await catalog.ensureCoverage(grid(-1, 0, 1, 1));
+  assert.deepEqual(requests, [queryBbox(-2, 0, 2, 2), queryBbox(-2, 0, 0, 2)]);
+});
+
+test("sticky priority survives a lower-cloud newcomer, grid-code deduplication, and the scene cap", () => {
+  const catalog = new LazyStacCatalog();
+  const visible = bboxTo3857([0, 0, 4, 1]);
+  const east = bboxTo3857([1, 0, 5, 1]);
+  const filter = { sortBy: "cloud", maxScenes: 2 };
+  const ids = (view, opts = {}) => catalog.buildVisibleMosaic(view, { sticky: true, filter, ...opts }).scenes.map((s) => s.id);
+  const incumbent = makeItem("old", [0, 0, 4, 1], { cloud: 5 });
+  const newcomer = makeItem("new", [4.1, 0, 6, 1], { cloud: 4.9 });
+  const duplicate = makeItem("same-grid", [1, 0, 4, 1], { cloud: 3 });
+  duplicate.properties["grid:code"] = incumbent.properties["grid:code"];
+  catalog.addItems([incumbent]);
+  assert.deepEqual(ids(visible), ["old"]);
+  catalog.addItems([newcomer, duplicate]);
+  assert.deepEqual(ids(east), ["new", "old"]);
+  catalog.rerank();
+  assert.deepEqual(ids(east), ["new", "same-grid"]);
+  catalog.addItems([makeItem("best", [4.1, 0, 6, 1], { cloud: 1 })]);
+  assert.deepEqual(ids(east), ["new", "same-grid"]);
+  assert.deepEqual(ids(east, { sticky: false }), ["same-grid", "best"]);
+  assert.deepEqual(ids(bboxTo3857([5, 0, 6, 1])), ["new", "best"], "off-screen pins vacate their slots");
+});
+
+test("seeds keep exact sub-cell bounds; whole seeded cells subtract from a later POST", async () => {
+  const posts = [];
+  const catalog = new LazyStacCatalog({ padFraction: 0, fetchImpl: async (_url, init) => {
+    posts.push(JSON.parse(init.body).bbox);
+    return ok([]);
+  } });
+  catalog.addItems([], grid(0.25, 0, 2, 1));
+  assert.equal(catalog.isCovered(grid(0.5, 0.1, 0.7, 0.9)), true);
+  assert.equal(catalog.isCovered(grid(0, 0, 1, 1)), false, "seed is never rounded outward");
+  await catalog.ensureCoverage(grid(0, 0, 3, 1));
+  assert.deepEqual(posts, [queryBbox(0, 0, 1, 1), queryBbox(2, 0, 4, 1), queryBbox(0, 1, 4, 4)]);
+});
+
+test("replacing an id that moved releases the old footprint's coverage", async () => {
+  const catalog = new LazyStacCatalog({ padFraction: 0, fetchImpl: async () =>
+    ok([makeItem("moved", queryBbox(-0.9, 0.1, -0.1, 0.9))]) });
+  await catalog.ensureCoverage(grid(-1, 0, 1, 1));
+  catalog.addItems([makeItem("moved", queryBbox(3.1, 0.1, 3.9, 0.9))]);
+  assert.equal(catalog.isCovered(grid(-1, 0, 0, 1)), false);
+  assert.equal(catalog.isCovered(grid(0, 0, 1, 1)), true);
+});
+
+test("equivalent filter objects preserve pins independently of property insertion order", () => {
+  const catalog = new LazyStacCatalog();
+  catalog.addItems([makeItem("incumbent")]);
+  catalog.buildVisibleMosaic(TAHOE, { sticky: true, filter: { maxScenes: 1, sortBy: "cloud" } });
+  catalog.addItems([makeItem("best", undefined, { cloud: 1 })]);
+  const build = catalog.buildVisibleMosaic(TAHOE, { sticky: true, filter: { sortBy: "cloud", maxScenes: 1 } });
+  assert.deepEqual(build.scenes.map((scene) => scene.id), ["incumbent"]);
+});
+
+test("collection switches abort pending searches and clear old cells and pins; ids are scoped per collection", async () => {
+  const net = deferredFetch();
+  const collections = ["one", "two"];
+  const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, collections, padFraction: 0 });
+  collections.push("unrelated");
+  const first = catalog.ensureCoverage(TAHOE);
+  assert.deepEqual(net.calls[0].body.collections, ["one", "two"]);
+  net.calls[0].respond(["one", "two"].map(collection => ({ ...makeItem("same-id"), collection })));
+  await first;
+  assert.equal(catalog.size, 2);
+  const visible = () => catalog.buildVisibleMosaic(TAHOE, { filter: { dedupeByGridCode: false } }).scenes;
+  assert.deepEqual(visible().map(s => s.collection).sort(), ["one", "two"]);
+  catalog.setCollections(["two", "one"]); // Same selection.
+  assert.equal(catalog.isCovered(TAHOE), true);
+  const pending = catalog.ensureCoverage(shift(TAHOE, 9e5));
+  catalog.setCollections(["three"]);
+  await assert.rejects(pending, isAbortError);
+  net.calls[1].respond([{ ...makeItem("late"), collection: "one" }]);
+  await flush();
+  assert.equal(catalog.isCovered(TAHOE), false);
+  assert.deepEqual(visible(), []);
+  const next = catalog.ensureCoverage(TAHOE);
+  assert.deepEqual(net.calls[2].body.collections, ["three"]);
+  net.calls[2].respond([{ ...makeItem("same-id"), collection: "three" }]);
+  await next;
+  assert.deepEqual(visible().map(s => s.collection), ["three"]);
+});
+
+test("formula, filter, sort, and asset changes start fresh priority stacks", () => {
+  for (const edit of [{ formula: "nir - red" }, { filter: { sortBy: "newest" } },
+    { filter: { maxCloudCover: 50 } }, { assets: ["nir"] }]) {
+    const catalog = new LazyStacCatalog();
+    const incumbent = makeItem("incumbent");
+    const newcomer = makeItem("new", undefined, { cloud: 1, datetime: "2026-12-01T00:00:00Z" });
+    const ids = (opts = {}) => catalog.buildVisibleMosaic(TAHOE, { sticky: true, filter: {}, formula: "red", ...opts }).scenes.map((s) => s.id);
+    catalog.addItems([incumbent]);
+    ids();
+    catalog.addItems([newcomer]);
+    assert.deepEqual(ids(), ["new", "incumbent"]);
+    assert.deepEqual(ids(edit), ["incumbent", "new"]);
+  }
+});
+
+test("quadtree adapts from the world to level 14; ancestor cells and two child levels contribute coverage", async () => {
+  function recorder() {
+    const boxes = [];
+    const catalog = new LazyStacCatalog({ padFraction: 0, fetchImpl: async (_url, init) => {
+      boxes.push(JSON.parse(init.body).bbox);
+      return ok([]);
+    } });
+    return { catalog, boxes };
+  }
+  const parent = recorder();
+  await parent.catalog.ensureCoverage(grid(0, 0, 4, 4));
+  assert.equal((await parent.catalog.ensureCoverage(grid(.1, .1, .6, .6))).cellsHit, 1);
+  assert.deepEqual(parent.boxes, [queryBbox(0, 0, 4, 4)]);
+
+  const child = recorder();
+  await child.catalog.ensureCoverage(grid(.0001, .0001, .0002, .0002)); // Sub-metre viewport.
+  assert.deepEqual(child.boxes, [queryBbox(0, 0, 1, 1)], "finest zoom is capped at 2.45 km");
+  const zoomOut = await child.catalog.ensureCoverage(grid(0, 0, 4, 4));
+  assert.deepEqual(child.boxes.slice(1), [queryBbox(1, 0, 4, 1), queryBbox(0, 1, 4, 4)]);
+  assert.deepEqual([zoomOut.cellsHit, zoomOut.cellsQueried], [1, 15]);
+  assert.equal((await child.catalog.ensureCoverage(grid(0, 0, 4, 4))).fetched, false);
+
+  const globe = recorder();
+  const world = grid(-8192, -8192, 8192, 8192);
+  await globe.catalog.ensureCoverage(world);
+  assert.deepEqual(globe.boxes, [bounds3857ToBbox4326(world)]);
+  assert.equal((await globe.catalog.ensureCoverage(TAHOE)).fetched, false);
+});
+
+test("persistent prefetch ring extends on uncovered pans and stays quiet while the viewport is covered", async () => {
+  const boxes = [];
+  const catalog = new LazyStacCatalog({ padFraction: .25, fetchImpl: async (_, init) => {
+    boxes.push(JSON.parse(init.body).bbox);
+    return ok([]);
+  } });
+  await catalog.ensureCoverage(grid(.1, .1, 3.9, 3.9));
+  await catalog.ensureCoverage(grid(7.6, .1, 11.4, 3.9));
+  const later = await catalog.ensureCoverage(grid(12.1, .1, 15.9, 3.9));
+  assert.equal(later.fetched, false);
+  assert.deepEqual(boxes, [queryBbox(-4, -4, 8, 8), queryBbox(8, -4, 16, 8)]);
+});
+
+test("a viewport outside the Web Mercator Y caps has no covered cells and issues no POST", async () => {
+  const catalog = new LazyStacCatalog({ fetchImpl: () => { throw Error("unexpected STAC query"); } });
+  for (const view of [grid(0, 8300, 5, 8310), grid(0, -8310, 5, -8300)]) {
+    assert.equal(catalog.isCovered(view), false);
+    for (const force of [false, true]) {
+      const result = await catalog.ensureCoverage(view, { force });
+      assert.deepEqual([result.fetched, result.cellsHit, result.cellsShared, result.cellsQueried, result.cellsSaved],
+        [false, 0, 0, 0, 0]);
+    }
+  }
+  assert.equal(catalog.cacheHits, 0);
+});
+
+test("antimeridian-crossing viewports and items split across both hemispheres consistently", async () => {
+  const CAP = 20037508.342789244;
+  const boxes = [];
+  const crossingItem = makeItem("anti", [179, -1, -179, 1], { cloud: 5 });
+  const catalog = new LazyStacCatalog({
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      const bbox = JSON.parse(init.body).bbox;
+      boxes.push(bbox);
+      return ok([crossingItem]);
+    },
+  });
+  const crossingView = [CAP - 1000, -500, CAP + 1000, 500];
+  const res = await catalog.ensureCoverage(crossingView);
+  assert.equal(res.fetched, true);
+  assert.equal(boxes.length, 2, "must query both eastern and western hemispheres");
+  assert.ok(boxes.some(([w, , e]) => w > 170 && e === 180), "queried eastern hemisphere");
+  assert.ok(boxes.some(([w, , e]) => w === -180 && e < -170), "queried western hemisphere");
+  assert.equal(catalog.isCovered(crossingView), true);
+  assert.deepEqual(catalog.visibleItems(crossingView).map((i) => i.id), ["anti"]);
+  // Adjacent world viewport wraps modulo 2*CAP into the canonical world.
+  const adjacent = [CAP + 100, -500, CAP + 900, 500];
+  assert.equal(catalog.isCovered(adjacent), true);
+  assert.deepEqual(catalog.visibleItems(adjacent).map((i) => i.id), ["anti"]);
+  // Exact equator conversion has zero floating-point drift.
+  const westOfEq = makeItem("south", [0, -1, 1, 0]);
+  catalog.addItems([westOfEq]);
+  assert.ok(catalog.visibleItems([0, 0, 100000, 100000]).some((i) => i.id === "south"));
+  // Caller-seeded coverage splits crossing and adjacent-world viewports identically to lookup.
+  const seeded = new LazyStacCatalog({
+    padFraction: 0,
+    fetchImpl: () => { throw Error("unexpected POST for seeded wrapped viewport"); },
+  });
+  seeded.addItems([crossingItem], crossingView);
+  assert.equal(seeded.isCovered(crossingView), true);
+  assert.equal((await seeded.ensureCoverage(crossingView)).fetched, false);
+  const adjacentSeeded = new LazyStacCatalog({
+    padFraction: 0,
+    fetchImpl: () => { throw Error("unexpected POST for seeded adjacent viewport"); },
+  });
+  adjacentSeeded.addItems([], adjacent);
+  assert.equal(adjacentSeeded.isCovered(adjacent), true);
+  assert.equal((await adjacentSeeded.ensureCoverage(adjacent)).fetched, false);
+});
+
+test("truncated pages (limit=1 or next link) never satisfy child viewports, even via in-flight sharing", async () => {
+  const west = makeItem("west", [-130, 30, -110, 45], { cloud: 5 });
+  const east = makeItem("east", [10, 30, 30, 45], { cloud: 5 });
+  const world = [-20037508.342789244, -20037508.342789244, 20037508.342789244, 20037508.342789244];
+  const eastView = [1500000, 3800000, 2800000, 5200000];
+  let calls = 0;
+  const catalog = new LazyStacCatalog({
+    limit: 1,
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      calls++;
+      const [w] = JSON.parse(init.body).bbox;
+      if (w < 0) return ok([west], { numberMatched: 2 });
+      return ok([east], { numberMatched: 1 });
+    },
+  });
+  await catalog.ensureCoverage(world);
+  assert.equal(calls, 1);
+  // Exact identical world search reuses the truncated page.
+  assert.equal(catalog.isCovered(world), true);
+  // Child eastern viewport must NOT be considered covered by the truncated world search.
+  assert.equal(catalog.isCovered(eastView), false);
+  const child = await catalog.ensureCoverage(eastView);
+  assert.equal(child.fetched, true);
+  assert.equal(calls, 2);
+  assert.deepEqual(catalog.visibleItems(eastView).map((i) => i.id), ["east"]);
+
+  // Short page carrying a `next` link is also treated as truncated.
+  let nextCalls = 0;
+  const linked = new LazyStacCatalog({
+    limit: 10,
+    padFraction: 0,
+    fetchImpl: async () => {
+      nextCalls++;
+      return new Response(JSON.stringify({
+        type: "FeatureCollection",
+        features: [west],
+        links: [{ rel: "next", href: "https://example.test/next" }],
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  await linked.ensureCoverage(world);
+  assert.equal(linked.isCovered(eastView), false);
+  await linked.ensureCoverage(eastView);
+  assert.equal(nextCalls, 2);
+
+  // In-flight sharing with a truncated parent re-evaluates child waiter after parent settles.
+  let releaseParent;
+  let raceCalls = 0;
+  const racing = new LazyStacCatalog({
+    limit: 1,
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      raceCalls++;
+      const [w] = JSON.parse(init.body).bbox;
+      if (w < 0) {
+        await new Promise((r) => { releaseParent = r; });
+        return ok([west], { numberMatched: 2 });
+      }
+      return ok([east], { numberMatched: 1 });
+    },
+  });
+  const pWorld = racing.ensureCoverage(world);
+  const pEast = racing.ensureCoverage(eastView);
+  releaseParent();
+  await Promise.all([pWorld, pEast]);
+  assert.equal(raceCalls, 2, "child waiter must issue its own POST once parent turns out truncated");
+  assert.deepEqual(racing.visibleItems(eastView).map((i) => i.id), ["east"]);
+
+  // Evicting an item from a truncated multi-cell search invalidates the entire truncated region
+  // rather than shrinking it to falsely exact-match a child cell.
+  let evictCalls = 0;
+  const evicting = new LazyStacCatalog({
+    limit: 1,
+    maxItems: 1,
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      evictCalls++;
+      const [w] = JSON.parse(init.body).bbox;
+      if (w < 0) return ok([west], { numberMatched: 2 });
+      return ok([east], { numberMatched: 1 });
+    },
+  });
+  const twoCells = grid(-10, 10, 10, 20);
+  await evicting.ensureCoverage(twoCells);
+  assert.equal(evictCalls, 1);
+  // Insert an unrelated item to evict `west` under maxItems=1.
+  evicting.addItems([makeItem("evictor", [-5, -5, -4, -4])]);
+  const eastHalf = grid(1, 10, 9, 20);
+  assert.equal(evicting.isCovered(eastHalf), false);
+  const afterEvict = await evicting.ensureCoverage(eastHalf);
+  assert.equal(afterEvict.fetched, true);
+  assert.equal(evictCalls, 2);
+});
+
+test("direct catalog builds remain ranked by default, with unfiltered painter order distinct from filter:{}", () => {
+  const catalog = new LazyStacCatalog();
+  const a = makeItem("a", undefined, { cloud: 1 });
+  const b = makeItem("b", undefined, { cloud: 80 });
+  a.properties["grid:code"] = b.properties["grid:code"] = "shared";
+  const missing = makeItem("missing");
+  delete missing.assets.nir;
+  catalog.addItems([a, missing]);
+  catalog.buildVisibleMosaic(TAHOE);
+  catalog.addItems([b]);
+  const plain = catalog.buildVisibleMosaic(TAHOE);
+  assert.deepEqual(plain.scenes.map(s => s.id), ["a", "b"], "input order wins; no implicit grid dedup");
+  assert.deepEqual(plain.excluded.map(s => s.id), ["missing"]);
+  assert.equal(plain.stack.mode, "ranked");
+  const filtered = catalog.buildVisibleMosaic(TAHOE, { sticky: true, filter: {} });
+  assert.deepEqual(filtered.scenes.map(s => s.id), ["a"]);
+  assert.deepEqual([filtered.stack.reason, filtered.stack.pinned, filtered.stack.dropped], ["rank-change", 0, 1]);
+
+  const newcomer = makeItem("c");
+  catalog.addItems([newcomer]);
+  const fresh = catalog.buildVisibleMosaic(TAHOE, { sticky: true });
+  assert.deepEqual(fresh.scenes.map(s => s.id), ["a", "b", "c"]);
+  assert.equal(fresh.stack.reason, "rank-change");
+  catalog.addItems([makeItem("d")]);
+  const sticky = catalog.buildVisibleMosaic(TAHOE, { sticky: true });
+  assert.deepEqual(sticky.scenes.map(s => s.id), ["d", "a", "b", "c"]);
+  assert.equal(sticky.stack.outranked, 1);
+});
+
+test("stack reports enduring rank inversions among retained scenes and resets on re-rank or rankKey", () => {
+  const catalog = new LazyStacCatalog();
+  const build = (opts = {}) => catalog.buildVisibleMosaic(TAHOE, {
+    filter: { dedupeByGridCode: false }, sticky: true, rankKey: 1, ...opts,
+  });
+  assert.equal(build().stack.reason, "initial"); // Empty pre-search preview.
+  catalog.addItems([makeItem("old", undefined, { cloud: 9 })]);
+  assert.equal(build().stack.reason, "initial");
+  const incompatible = makeItem("excluded", undefined, { cloud: 0 });
+  incompatible.assets.red["raster:bands"][0].scale = 3;
+  catalog.addItems([makeItem("better", undefined, { cloud: 1 }), incompatible]);
+  const first = build();
+  assert.deepEqual(first.scenes.map(s => s.id), ["better", "old"]);
+  assert.deepEqual(first.stack, { mode: "sticky", reason: "pan", kept: 1, pinned: 1, appended: 1, dropped: 0,
+    outranked: 1, pinnedIds: ["old"], appendedIds: ["better"], pinnedOrders: [1], appendedOrders: [0] });
+  assert.equal(build().stack.outranked, 1, "newcomer remains buried after it becomes pinned");
+  catalog.rerank();
+  assert.deepEqual([build().stack.reason, build().stack.outranked], ["rerank", 0]);
+  const changed = build({ rankKey: 2 });
+  assert.deepEqual([changed.stack.mode, changed.stack.reason, changed.stack.outranked], ["ranked", "rank-change", 0]);
 });
 
 // ---------------------------------------------------------------------------------------------

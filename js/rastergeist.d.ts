@@ -334,6 +334,12 @@ export interface ProofCounters {
   warpCalls: number;
   visible: number;
   resident: number;
+  /** Exact resident tiles and lower tiles fully covered by valid resident pixels. */
+  residentCoveredTilesSkipped: number;
+  /** Subset hidden beneath opaque resident tiles from higher priority scenes. */
+  residentHiddenTiles: number;
+  /** Partial rows acknowledged in this manifest and preserved from the preceding render. */
+  retainedRows: number;
   gpuBytes: number;
   verts: number;
   cells: number;
@@ -395,6 +401,9 @@ export interface ProgressMessage {
   [key: string]: unknown;
 }
 export interface RunStats {
+  residentCoveredTilesSkipped: number;
+  /** Subset hidden beneath opaque resident tiles from higher priority scenes. */
+  residentHiddenTiles: number;
   resolvedIfd: number;
   httpBlockFetches: number;
   blocksFetched: number;
@@ -569,8 +578,12 @@ export interface GpuReadout {
   ty: number;
   col: number;
   row: number;
-  /** Mosaic renders: painter index of the drawn scene. */
+  /** Mosaic renders: painter index if the drawn scene belongs to the active stack. */
   scene?: number;
+  /** True for a provisional tile retained from a previous view. */
+  fallback?: boolean;
+  /** Stable scene binding of a provisional tile. */
+  sceneKey?: string;
 }
 export interface InspectResult {
   x: number;

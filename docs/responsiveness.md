@@ -254,17 +254,16 @@ superseded ones.
   to 80 queries again, while narrowing 80 to 50 is served from the cache.
   `isCovered(bounds, query)` and `visibleItems(bounds, query)` take the same
   query, and `visibleItems` filters cached items as the API would.
-- **One POST per region.** Concurrent `ensureCoverage` calls inside an
-  in-flight padded region with identical parameters share its promise.
+- **Concurrent discovery.** Calls with identical search parameters share
+  requests for overlapping cells and issue separate POSTs for uncovered runs.
 - **Abort and timeout.** Callers can pass a `signal`, and `timeoutMs` defaults
   to 15000; the standalone `searchStac(..., { signal, timeoutMs })` has both
   too. A shared request is aborted only when every waiter has abandoned it.
   Errors are distinguishable with `isAbortError()` and `isTimeoutError()`.
 - **Bounded memory.** The item cache is a true LRU with `maxItems` (default
-  2000). Evicting an item invalidates every covered region whose search
-  returned it, so coverage is never claimed falsely. `maxRegions` (default 256)
-  bounds the region list, and contained regions merge only when the outer one
-  covers the inner one's parameters.
+  2000). Entries are identified by collection and item ID. Evicting an entry
+  invalidates its overlapping cells in each search that returned it.
+  `maxRegions` (default 256) bounds the number of remembered search regions.
 - **Precomputed metadata.** The EPSG:3857 bbox and the numeric timestamp are
   computed once on insert. `visibleItems()` and sorting do no `Math.log`,
   `Math.tan` or `Date.parse`.
@@ -285,6 +284,46 @@ superseded ones.
   marks the input `aria-invalid`. `createFrameBatcher` coalesces pointer and
   wheel bursts to one update per animation frame. `declutterLabels` caps and
   de-overlaps tile labels at high tile counts.
+
+## 5. Incremental pans and resident coverage (Track 16)
+
+**Discovery.** The catalog chooses a Web Mercator quadtree level from viewport
+width and height. The unpadded view touches at most two cells per axis, down to
+level 14 (about 2.45 km per cell). A covered viewport makes zero requests. On a
+miss, `padFraction` extends the search margin and adjacent uncovered row runs
+share a POST. A covered parent serves a zoom-in. On zoom-out the catalog can
+reuse coverage from up to two child levels. Each `ensureCoverage` result
+reports `cellsHit`, `cellsQueried`, `cellsShared` and `cellsSaved` (hit plus
+shared). On mixed-level lookups the counts use the comparison grid.
+`lastDelta` and `deltaStats` return the latest and cumulative snapshots.
+
+**Scene priority.** Direct `catalog.buildVisibleMosaic(bounds, opts)` calls
+default to fresh ranking. The viewport controller defaults to sticky ordering.
+It keeps intersecting scenes in priority order and puts new scenes below them.
+Changes to filter, sort, collection, formula or the caller's `rankKey` establish
+a fresh order. Use `controller.rerank()` to apply the current sort explicitly.
+For live controls, pass `sticky: () => checkbox.checked` and
+`getRankKey: () => styleRevision` to the controller. A single
+`controller.build(bounds, { sticky: false })` also applies a fresh order.
+The returned `stack` describes kept, appended and dropped scenes. Its
+`outranked` count includes every displayed scene held below a worse-ranked
+one. The demo keeps Re-rank available while that count is positive.
+
+**Pixel streaming.** A repeated manifest resumes the existing row prefix for
+the same tile and binding. During replacement the renderer keeps up to 64
+fallback tiles within its GPU byte budget. A completed fine-tile union can
+retire an entire fallback before the rest of the view finishes. The planner
+skips a lower tile when opaque residents at sufficient resolution prove full
+coverage. Rectangular coverage checks guard framebuffer sample centers, and
+curved footprints include mesh error. Partial edges and finer zoom levels
+remain eligible for streaming. Bilinear sampling can still require a donor
+block beside an exposed seam.
+
+The demo's **STAC cells** card shows reuse and queries for the latest lookup,
+with session savings below. **Tiles skipped** splits the latest render into
+exact resident reuse and tiles hidden beneath residents. The worker exposes
+their sum as `residentCoveredTilesSkipped` and the hidden subset as
+`residentHiddenTiles`.
 
 ## Adopting it in a new demo
 

@@ -4,6 +4,9 @@ mod overlap;
 pub use overlap::{OverlapDag, OverlapDagBuilder, ScreenMask};
 use std::collections::VecDeque;
 
+mod resident;
+use resident::{RectangleProof, ResidentFootprint};
+
 /// One scene in bottom-to-top painter order. Bounds, when supplied by a catalog,
 /// must enclose the entire scene in EPSG:3857 (unwrapped X at the dateline).
 #[derive(Clone, Debug)]
@@ -14,6 +17,24 @@ pub struct MosaicScene {
 
 /// Completed textures for the submitted expression, grouped by ordered input bindings.
 pub type MosaicResidency = BTreeMap<Vec<InputBinding>, BTreeSet<(u16, u32, u32)>>;
+
+/// Opacity of complete textures of the submitted expression. A key certifies
+/// that every texel is valid; holes in any other texture can reveal lower scenes.
+pub struct ResidentPixels {
+    pub opaque: MosaicResidency,
+    /// Retain hidden neighbours needed to filter the edge of an exposed tile.
+    pub bilinear: bool,
+}
+
+impl Default for ResidentPixels {
+    fn default() -> Self {
+        // Earlier hosts report exact keys without specifying sampler state.
+        Self {
+            opaque: MosaicResidency::new(),
+            bilinear: true,
+        }
+    }
+}
 
 impl MosaicScene {
     pub fn intersects(&self, camera: Camera3857) -> Result<bool, PlanError> {
@@ -74,12 +95,14 @@ fn touches(a: Bounds, b: Bounds) -> bool {
 /// different packed position for a shared vertex leaves both edges as barriers.
 /// Coarse and fine have independent tessellations and must never cancel edges.
 struct Coverage {
+    fine: Vec<usize>,
     barriers: Vec<Bounds>,
     screen_pixel: Point,
+    max_projection_error: f64,
 }
 
 impl Coverage {
-    fn new(view: &NativeView, camera: Camera3857) -> Self {
+    fn new(view: &NativeView, camera: Camera3857, fine: Vec<usize>) -> Self {
         let mut edges = BTreeMap::new();
         let mut barriers = Vec::new();
         let mut barrier = |a: Point, b: Point| {
@@ -90,7 +113,8 @@ impl Coverage {
                 a[1].max(b[1]),
             ]);
         };
-        for m in view.tiles.iter().filter(|m| m.level == MeshLevel::Fine) {
+        for &i in &fine {
+            let m = &view.tiles[i];
             let r = m.tile.valid_rect;
             let vertices: Vec<_> = m
                 .vertices
@@ -120,8 +144,11 @@ impl Coverage {
         for (a, b) in edges.into_values() {
             barrier(a, b);
         }
+        let max_projection_error = fine.iter().map(|&i| view.tiles[i].error).fold(0., f64::max);
         Self {
+            fine,
             barriers,
+            max_projection_error,
             screen_pixel: [
                 (camera.bounds[2] - camera.bounds[0]) / f64::from(camera.width),
                 (camera.bounds[3] - camera.bounds[1]) / f64::from(camera.height),
@@ -132,7 +159,9 @@ impl Coverage {
     fn covers(&self, upper: &NativeView, bounds: Bounds) -> bool {
         // Include one screen pixel on all sides for raster subpixel rounding.
         let [x0, y0, x1, y1] = bounds;
-        let [dx, dy] = self.screen_pixel;
+        let [dx, dy] = self
+            .screen_pixel
+            .map(|step| step * (1. + self.max_projection_error));
         let b = [x0 - dx, y0 - dy, x1 + dx, y1 + dy];
         if self.barriers.iter().any(|&edge| touches(edge, b)) {
             return false;
@@ -142,9 +171,12 @@ impl Coverage {
         // point directly, avoiding ray crossings on horizontal edges/vertex rows.
         let p = [b[0] + (b[2] - b[0]) * 0.37, b[1] + (b[3] - b[1]) * 0.61];
         let mut multiplicity = 0i64;
-        for m in upper.tiles.iter().filter(|m| {
-            m.level == MeshLevel::Fine && touches(mesh_bounds(m), [p[0], p[1], p[0], p[1]])
-        }) {
+        for m in self
+            .fine
+            .iter()
+            .map(|&i| &upper.tiles[i])
+            .filter(|m| touches(mesh_bounds(m), [p[0], p[1], p[0], p[1]]))
+        {
             for tri in m.indices.chunks_exact(3) {
                 let [a, b, c] =
                     [tri[0], tri[1], tri[2]].map(|i| m.position(m.vertices[usize::from(i)]));
@@ -177,6 +209,8 @@ struct SceneView {
     id: usize,
     view: NativeView,
     coverage: Option<Coverage>,
+    resident: Option<ResidentFootprint>,
+    skipped: camera::ResidentSkips,
     rank: usize,
     scales: Vec<f64>,
     footprint: Bounds,
@@ -189,9 +223,15 @@ impl SceneView {
     /// upper hides either level; a coarse upper only a coarse lower). Equal
     /// footprints may still be tessellated differently (paired underlay
     /// perimeters), so compare registration rather than packed vertices.
-    fn occludes(&self, tile: &TileMesh, same_grid: bool) -> bool {
+    fn occludes(
+        &self,
+        tile: &TileMesh,
+        same_grid: bool,
+        camera: Camera3857,
+        analytics: bool,
+    ) -> bool {
         self.coverage.as_ref().is_some_and(|c| {
-            c.covers(&self.view, mesh_bounds(tile))
+            (!analytics && c.covers(&self.view, camera::footprint_bounds(tile, camera)))
                 || (same_grid
                     && self.view.tiles.iter().any(|upper| {
                         // Settled frames draw no underlays: a coarse upper
@@ -252,14 +292,69 @@ struct UpperViews<'a> {
     upper: &'a [SceneView],
     /// Whether each upper scene shares the lower scene's grid.
     same: Vec<bool>,
+    /// A registered source CRS is needed to compare native pixel dimensions.
+    common_crs: Vec<bool>,
+    has_resident: bool,
+    lower_grids: SourceGrids<'a>,
+    camera: Camera3857,
+    bilinear: bool,
+    analytics: bool,
 }
 
 impl camera::MeshOcclusion for UpperViews<'_> {
-    fn hidden(&self, tile: &TileMesh) -> bool {
+    fn hidden(&self, tile: &TileMesh) -> Option<camera::Occlusion> {
+        // Only complete, currently drawable fine textures of higher painter layers
+        // can satisfy another layer. An underlay can never hide a zoom upgrade.
+        if self.has_resident
+            && let Ok(grid) = self.lower_grids.get(tile.tile.primary_ifd)
+        {
+            let mut proof = (!self.analytics)
+                .then(|| RectangleProof::new(tile, self.lower_grids.cog, grid, self.camera));
+            let lower_step = std::cell::OnceCell::new();
+            for (i, scene) in self.upper.iter().enumerate() {
+                let Some(footprint) = &scene.resident else {
+                    continue;
+                };
+                if !(self.common_crs[i] && footprint.at_least_as_fine(grid)) {
+                    let min = lower_step.get_or_init(|| resident::mesh_steps(tile).map(|s| s.0));
+                    if !min
+                        .zip(footprint.max_texel_step(&scene.view))
+                        .is_some_and(|(min, max)| max <= min)
+                    {
+                        continue;
+                    }
+                }
+                if self.common_crs[i] && footprint.coincides(&scene.view, tile, grid) {
+                    return Some(camera::Occlusion::Resident);
+                }
+                // Analytics requires exact native-center ownership (half-open
+                // native predicates and exact forward projections). Never drop
+                // analytics work based on closed-rectangle unions or sampled
+                // mesh.error curved footprints.
+                if let Some(proof) = &mut proof {
+                    if footprint.interior_covers(&scene.view, proof.footprint) {
+                        return Some(camera::Occlusion::Resident);
+                    }
+                    for rect in &footprint.rectangles {
+                        if proof.add(rect) {
+                            return Some(camera::Occlusion::Resident);
+                        }
+                    }
+                }
+            }
+            if proof.is_some_and(|p| p.complete()) {
+                return Some(camera::Occlusion::Resident);
+            }
+        }
         self.upper
             .iter()
             .zip(&self.same)
-            .any(|(s, &same)| s.occludes(tile, same))
+            .any(|(s, &same)| s.occludes(tile, same, self.camera, self.analytics))
+            .then_some(camera::Occlusion::Planned)
+    }
+
+    fn resident_gutters(&self) -> bool {
+        self.bilinear
     }
 
     fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool {
@@ -326,7 +421,9 @@ fn build_scene(
     camera: Camera3857,
     gpu: u64,
     identity_band: bool,
+    analytics: bool,
     have: &MosaicResidency,
+    pixels: &ResidentPixels,
     bottom: usize,
     id: usize,
     ranks: (usize, usize),
@@ -337,6 +434,15 @@ fn build_scene(
     let primary = |id: usize| &sources[&scenes[id].inputs[0].source];
     let occluders = UpperViews {
         upper,
+        lower_grids: SourceGrids::new(primary(id)),
+        camera,
+        has_resident: upper.iter().any(|s| s.resident.is_some()),
+        common_crs: upper
+            .iter()
+            .map(|s| s.resident.is_some() && native::equivalent_crs(primary(id), primary(s.id)))
+            .collect(),
+        bilinear: pixels.bilinear,
+        analytics,
         same: upper
             .iter()
             .map(|s| same_grid(primary(s.id), primary(id)))
@@ -344,13 +450,13 @@ fn build_scene(
     };
     let culling = upper
         .iter()
-        .any(|s| s.coverage.is_some())
+        .any(|s| s.coverage.is_some() || s.resident.is_some())
         .then_some(&occluders as &dyn camera::MeshOcclusion);
     // A resident overview of this scene can stand in for its underlay.
     let resident: Vec<_> = have
         .get(&scene.inputs)
         .map_or_else(Vec::new, |keys| keys.iter().copied().collect());
-    let (view, rank, scales) = camera::plan_native_view_from_rank(
+    let (view, rank, scales, skipped) = camera::plan_native_view_from_rank(
         sources,
         &scene.inputs,
         camera,
@@ -364,12 +470,35 @@ fn build_scene(
         && identity_band
         && scene.inputs.len() == 1
         && opaque(&sources[&scene.inputs[0].source]);
-    let coverage = can_cover.then(|| Coverage::new(&view, camera));
+    let fine = || {
+        view.tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.level == MeshLevel::Fine).then_some(i))
+    };
+    let coverage = can_cover.then(|| Coverage::new(&view, camera, fine().collect()));
+    let certified = pixels.opaque.get(&scene.inputs);
+    let resident = if id != bottom && !resident.is_empty() {
+        let drawable = have.get(&scene.inputs).unwrap();
+        let indices = fine()
+            .filter(|&i| {
+                let t = &view.tiles[i].tile;
+                let k = (t.primary_ifd, t.tx, t.ty);
+                drawable.contains(&k)
+                    && (can_cover || certified.is_some_and(|set| set.contains(&k)))
+            })
+            .collect();
+        ResidentFootprint::new(&view, primary(id), camera, indices)
+    } else {
+        None
+    };
     let (footprint, weight) = priority(&view, camera);
     Ok(SceneView {
         id,
         view,
         coverage,
+        resident,
+        skipped,
         rank,
         scales,
         footprint,
@@ -398,6 +527,7 @@ pub struct MosaicFit {
     camera: Camera3857,
     gpu: u64,
     identity_band: bool,
+    analytics: bool,
     /// Visible physical layers in painter order (last occurrence of equal bindings).
     visible_ids: Vec<usize>,
     views: Vec<SceneView>,
@@ -446,12 +576,21 @@ impl MosaicFit {
             camera,
             gpu,
             identity_band,
+            analytics: false,
             visible_ids,
             views: Vec::new(),
             stage,
             steps: 0,
             last_cost: 0,
         })
+    }
+
+    /// When viewport analytics are active, retain any lower tile whose exact
+    /// native-center clip mask has not been proved empty (never drop analytics
+    /// work via display-only rectangle unions or sampled curved envelopes).
+    pub fn with_analytics(mut self, analytics: bool) -> Self {
+        self.analytics = analytics;
+        self
     }
 
     /// Work units (native pixels of the planned tiles) of the last step, so a
@@ -473,11 +612,24 @@ impl MosaicFit {
         scenes: &[MosaicScene],
         have: &MosaicResidency,
     ) -> Result<bool, PlanError> {
-        let (camera, gpu, identity) = (self.camera, self.gpu, self.identity_band);
+        self.advance_with_resident_pixels(sources, scenes, have, &ResidentPixels::default())
+    }
+
+    /// As `advance`, with host-certified opaque expression textures.
+    pub fn advance_with_resident_pixels(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        have: &MosaicResidency,
+        pixels: &ResidentPixels,
+    ) -> Result<bool, PlanError> {
+        let (camera, gpu, identity, analytics) =
+            (self.camera, self.gpu, self.identity_band, self.analytics);
         let bottom = self.visible_ids.first().copied().unwrap_or(usize::MAX);
         let build = |id: usize, ranks: (usize, usize), upper: &[SceneView]| {
             build_scene(
-                sources, scenes, camera, gpu, identity, have, bottom, id, ranks, upper,
+                sources, scenes, camera, gpu, identity, analytics, have, pixels, bottom, id, ranks,
+                upper,
             )
         };
         self.last_cost = 1;
@@ -581,11 +733,11 @@ impl MosaicFit {
                         .ok_or(PlanError::GpuBudget)?;
                     (i, views[i].rank + 1)
                 };
-                let was_opaque = views[i].coverage.is_some();
+                let was_opaque = views[i].coverage.is_some() || views[i].resident.is_some();
                 views[i] = build(views[i].id, (min_rank, last[i]), &views[i + 1..])?;
                 self.last_cost = tiles_area(&views[i].view.tiles);
                 self.steps += 1;
-                if was_opaque || views[i].coverage.is_some() {
+                if was_opaque || views[i].coverage.is_some() || views[i].resident.is_some() {
                     *cascade = (0..i).collect();
                 }
                 Ok(false)
@@ -606,7 +758,15 @@ impl MosaicFit {
         };
         let mut scene_ids = Vec::new();
         let mut resolved = BTreeMap::new();
-        for SceneView { id, view: v, .. } in self.views {
+        let mut skips = camera::ResidentSkips::default();
+        for SceneView {
+            id,
+            view: v,
+            skipped,
+            ..
+        } in self.views
+        {
+            skips = skips.merge(skipped);
             view.proj_points += v.proj_points;
             view.max_err_micro_px = view.max_err_micro_px.max(v.max_err_micro_px);
             view.row_streaming &= v.row_streaming;
@@ -622,6 +782,8 @@ impl MosaicFit {
             view,
             scene_ids,
             resolved,
+            resident_skipped: skips.tiles,
+            filter_donors_omitted: skips.filter_donors,
         }
     }
 }
@@ -638,6 +800,10 @@ type ExcludeOccluded = fn(
 
 /// Viewport geometry for every visible scene, in painter order.
 pub struct MosaicLayout {
+    /// Fully hidden lower tiles removed by current fine resident pixels.
+    pub resident_skipped: usize,
+    /// A live nearest-to-bilinear style change needs a new gutter plan.
+    pub filter_donors_omitted: bool,
     pub view: NativeView,
     /// Painter index of each manifest tile.
     pub scene_ids: Vec<usize>,
@@ -684,6 +850,8 @@ impl MosaicLayout {
                     proj_points: 0,
                 },
                 scene_ids: vec![],
+                resident_skipped: 0,
+                filter_donors_omitted: false,
                 resolved: BTreeMap::new(),
             },
         );
@@ -770,18 +938,14 @@ impl MosaicLayout {
                             e.insert(native::resolve_cached_grid(cache, inputs, t.primary_ifd)?)
                         }
                     };
-                    let r = t.valid_rect;
-                    plan.append_tile_rows(
+                    plan.append_native_tile(
                         sources,
                         &level.bindings,
-                        t.tx,
-                        t.ty,
-                        r,
-                        (r.x0, r.y0),
-                        rows.max(1),
-                        (mode == NativeTileMode::Display).then_some(format),
+                        t,
+                        rows,
+                        mode,
+                        format,
                         arena,
-                        Some(t),
                     )?;
                 }
                 if !progress {
@@ -1012,6 +1176,300 @@ mod tests {
             .transform_point(&crs, lon, lat)
             .unwrap();
         [x, y]
+    }
+
+    fn resident_layout(
+        sources: [CogIndex; 2],
+        camera: Camera3857,
+        keys: BTreeSet<(u16, u32, u32)>,
+    ) -> MosaicLayout {
+        let sources = BTreeMap::from_iter(
+            sources
+                .into_iter()
+                .enumerate()
+                .map(|(id, cog)| (SourceId(id as u32), cog)),
+        );
+        let scenes: Vec<_> = sources
+            .keys()
+            .map(|&source| MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            })
+            .collect();
+        let have = MosaicResidency::from([(scenes[1].inputs.clone(), keys)]);
+        let pixels = ResidentPixels {
+            opaque: have.clone(),
+            bilinear: false,
+        };
+        let mut fit = MosaicFit::new(&scenes, camera, 1 << 30, false).unwrap();
+        while !fit
+            .advance_with_resident_pixels(&sources, &scenes, &have, &pixels)
+            .unwrap()
+        {}
+        fit.finish()
+    }
+
+    #[test]
+    fn resident_rectangles_preserve_a_subpixel_gap_and_a_missing_tile() {
+        // Four upper 8x8 textures exactly cover the lower 16x16 texture. A
+        // single uncertified texture or a shift of one millionth of a pixel
+        // leaves a real gap, even though the bounding envelopes nearly agree.
+        let camera = Camera3857 {
+            bounds: [-1., -1., 17., 17.],
+            width: 32,
+            height: 32,
+        };
+        let lower = || scene(3857, [0., 16.], 16, 16, [1., 1.]);
+        let upper = |x| scene(3857, [x, 16.], 16, 8, [1., 1.]);
+        let keys = BTreeSet::from([(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1)]);
+        let exact = resident_layout([lower(), upper(0.)], camera, keys.clone());
+        assert_eq!(exact.resident_skipped, 1);
+        assert!(!exact.scene_ids.contains(&0));
+        let partial = resident_layout([lower(), upper(1e-6)], camera, keys.clone());
+        assert!(partial.scene_ids.contains(&0));
+        let mut hole = keys;
+        hole.remove(&(0, 1, 0));
+        assert!(
+            resident_layout([lower(), upper(0.)], camera, hole)
+                .scene_ids
+                .contains(&0)
+        );
+    }
+
+    #[test]
+    fn near_coincident_edges_require_phase_invariant_margin_for_display_skips() {
+        // An upper rectangle enclosing the lower by only 0.01m is unsafe under
+        // ±0.5 px pan-cache snap or governor scaling, so it must never skip at
+        // any camera phase. A ≥2 px margin is safe at every phase.
+        let [x, y] = project(3857, -120., 37.);
+        let run = |epsg, pad_m, dx, dy, size| {
+            let lower = scene(3857, [x, y + 16.], 16, 16, [1., 1.]);
+            let crs = CrsModel::from_epsg(epsg).unwrap();
+            let (west, north) = CrsModel::Epsg3857
+                .transform_point(&crs, x - pad_m, y + 16. + pad_m)
+                .unwrap();
+            let (east, south) = CrsModel::Epsg3857
+                .transform_point(&crs, x + 16. + pad_m, y - pad_m)
+                .unwrap();
+            let upper = scene(
+                epsg,
+                [west, north],
+                32,
+                32,
+                [(east - west) / 32., (north - south) / 32.],
+            );
+            let camera = Camera3857 {
+                bounds: [
+                    x + dx,
+                    y + dy,
+                    x + dx + f64::from(size),
+                    y + dy + f64::from(size),
+                ],
+                width: size,
+                height: size,
+            };
+            resident_layout([lower, upper], camera, BTreeSet::from([(0, 0, 0)])).resident_skipped
+        };
+        for epsg in [3857, 4326] {
+            // 0.01m margin is never skipped regardless of camera phase.
+            assert_eq!(run(epsg, 0.01, -0.5, -0.5, 17), 0);
+            assert_eq!(run(epsg, 0.01, -1., -1., 18), 0);
+            assert_eq!(run(epsg, 0.01, 2. * camera::CAP - 1., -1., 18), 0);
+            // 2.0m (2 px) margin is phase-invariant and skipped across phases.
+            assert_eq!(run(epsg, 2., -0.5, -0.5, 22), 1);
+            assert_eq!(run(epsg, 2., -1., -1., 22), 1);
+        }
+    }
+
+    #[test]
+    fn touching_seam_analytics_retains_lower_tile_for_exact_clip_mask() {
+        // Astra's x=4 touching-seam counterexample:
+        // Left upper scene over [0,4]×[0,8] with u=x; right upper scene over
+        // [4,8]×[0,8] with u=8-x (flipped X). At x=4, both upper half-open
+        // native predicates exclude u=4, so the 5 lower native centers at x=4,
+        // y=2..6 must survive in analytics.
+        let camera = Camera3857 {
+            bounds: [0., 0., 8., 8.],
+            width: 8,
+            height: 8,
+        };
+        let rect_scene = |corner: [f64; 2], w: u32, h: u32, res: [f64; 2]| {
+            let ifd = IfdMetaBuilder::new(w, h)
+                .tile_size(w, h)
+                .bands(2)
+                .sample_type(cogzilla_raster::SampleType::Uint16)
+                .pixel_to_crs(Affine2D {
+                    a: res[0],
+                    b: 0.,
+                    c: corner[0],
+                    d: 0.,
+                    e: -res[1],
+                    f: corner[1],
+                })
+                .build();
+            CogIndexBuilder::from_ifd(ifd).epsg(3857).build()
+        };
+        let lower = rect_scene([2.5, 6.5], 3, 5, [1., 1.]);
+        let left_upper = rect_scene([0., 8.], 4, 8, [1., 1.]);
+        // Flipped-X right upper scene: origin at (8, 8) with pixel scale (-1, 1)
+        // maps native u in [0,4) to x in (4,8], excluding x=4 (where u=4).
+        let right_upper = rect_scene([8., 8.], 4, 8, [-1., 1.]);
+        let sources = BTreeMap::from([
+            (SourceId(0), lower),
+            (SourceId(1), left_upper),
+            (SourceId(2), right_upper),
+        ]);
+        let scenes: Vec<_> = sources
+            .keys()
+            .map(|&source| MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            })
+            .collect();
+        let keys = BTreeSet::from([(0, 0, 0)]);
+        let have = MosaicResidency::from([
+            (scenes[1].inputs.clone(), keys.clone()),
+            (scenes[2].inputs.clone(), keys),
+        ]);
+        let pixels = ResidentPixels {
+            opaque: have.clone(),
+            bilinear: false,
+        };
+        for identity_band in [false, true] {
+            let mut fit = MosaicFit::new(&scenes, camera, 1 << 30, identity_band)
+                .unwrap()
+                .with_analytics(true);
+            while !fit
+                .advance_with_resident_pixels(&sources, &scenes, &have, &pixels)
+                .unwrap()
+            {}
+            let mut layout = fit.finish();
+            assert!(
+                layout.scene_ids.contains(&0),
+                "analytics must retain the lower tile on a touching seam (identity_band={identity_band})"
+            );
+            let masks = layout.clip_masks(camera, &sources, &scenes).unwrap();
+            let lower_idx = layout.scene_ids.iter().position(|&id| id == 0).unwrap();
+            let active = match &masks[lower_idx] {
+                ClipMask::Full => 15,
+                ClipMask::Empty => 0,
+                ClipMask::Rows(rows) => (0..5)
+                    .map(|y| {
+                        rows.row(y)
+                            .iter()
+                            .map(|r| (r.end - r.start) as usize)
+                            .sum::<usize>()
+                    })
+                    .sum(),
+            };
+            assert_eq!(
+                active, 5,
+                "all 5 lower centers at x=4, y=2..6 must survive (identity_band={identity_band})"
+            );
+        }
+    }
+
+    #[test]
+    fn mercator_rectangle_must_cover_the_curved_lowers_forward_projection() {
+        let (lon, lat) = (-120.01, 37.);
+        let [x, y] = project(3857, lon, lat);
+        let [e, n] = project(32610, lon, lat);
+        let camera = Camera3857 {
+            bounds: [x - 2400., y - 2400., x + 2400., y + 2400.],
+            width: 480,
+            height: 480,
+        };
+        let lower = || scene(32610, [e - 960., n + 960.], 64, 64, [30., 30.]);
+        let source = SourceId(0);
+        let view = plan_native_view(
+            &BTreeMap::from([(source, lower())]),
+            &[InputBinding::auto(source, 0)],
+            camera,
+        )
+        .unwrap();
+        let mesh = &view.tiles[0];
+        let raw = mesh_bounds(mesh);
+        let true_bounds = camera::footprint_bounds(mesh, camera);
+        let padding = (raw[0] - true_bounds[0]).min(raw[1] - true_bounds[1]);
+        assert!(mesh.error > 0. && padding > 0.);
+        let hidden = |pad| {
+            let upper = scene(
+                3857,
+                [raw[0] - pad, raw[3] + pad],
+                128,
+                128,
+                [
+                    (raw[2] - raw[0] + 2. * pad) / 128.,
+                    (raw[3] - raw[1] + 2. * pad) / 128.,
+                ],
+            );
+            resident_layout([lower(), upper], camera, BTreeSet::from([(0, 0, 0)])).resident_skipped
+        };
+        // This upper box contains every drawn lower vertex but falls inside
+        // its measured error envelope, so it cannot certify forward_exact centers.
+        assert_eq!(hidden(padding * 0.25), 0);
+        assert_eq!(hidden(padding + 30.), 1);
+    }
+
+    #[test]
+    fn resident_overview_never_occludes_zoomed_fine_tiles() {
+        let primary = || scene(3857, [0., 64.], 64, 16, [1., 1.]);
+        let pyramid = CogIndexBuilder::from_ifds(vec![
+            primary().ifds[0].clone(),
+            scene(3857, [0., 64.], 16, 16, [4., 4.]).ifds[0].clone(),
+        ])
+        .epsg(3857)
+        .build();
+        let keys = BTreeSet::from([(1, 0, 0)]);
+        let camera = Camera3857 {
+            bounds: [0., 0., 64., 64.],
+            width: 128,
+            height: 128,
+        };
+        let layout = resident_layout([primary(), pyramid], camera, keys);
+        assert_eq!(layout.resolved[&1], 0);
+        assert_eq!(layout.resident_skipped, 0);
+        for scene in [0, 1] {
+            assert_eq!(
+                layout
+                    .scene_ids
+                    .iter()
+                    .zip(&layout.view.tiles)
+                    .filter(|(id, m)| **id == scene && m.tile.primary_ifd == 0)
+                    .count(),
+                16
+            );
+        }
+    }
+
+    #[test]
+    fn resident_coverage_across_utm_zones_compares_projected_resolution() {
+        let (lon, lat) = (-120., 37.);
+        let center = project(3857, lon, lat);
+        let at = |epsg, size, step| {
+            let [e, n] = project(epsg, lon, lat);
+            let half = f64::from(size) * step * 0.5;
+            scene(epsg, [e - half, n + half], size, 32, [step, step])
+        };
+        let camera = Camera3857 {
+            bounds: [
+                center[0] - 900.,
+                center[1] - 900.,
+                center[0] + 900.,
+                center[1] + 900.,
+            ],
+            width: 512,
+            height: 512,
+        };
+        let keys = |side| {
+            (0..side)
+                .flat_map(|x| (0..side).map(move |y| (0, x, y)))
+                .collect()
+        };
+        let covered = resident_layout([at(32610, 32, 10.), at(32611, 128, 5.)], camera, keys(4));
+        assert_eq!(covered.resident_skipped, 1);
+        let too_coarse = resident_layout([at(32610, 32, 10.), at(32611, 64, 20.)], camera, keys(2));
+        assert_eq!(too_coarse.resident_skipped, 0);
     }
 
     fn rows(mask: &ClipMask, w: u32, h: u32) -> Vec<Vec<Range<u32>>> {

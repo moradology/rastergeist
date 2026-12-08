@@ -4,6 +4,7 @@
 import type {
   BuildVisibleMosaicOptions,
   BuiltMosaic,
+  BuiltVisibleMosaic,
   CoverageQuery,
   EnsureCoverageOptions,
   StacMosaicFilter,
@@ -98,10 +99,11 @@ export declare function declutterLabels<B extends LabelBox>(
 ): DeclutterResult<B>;
 
 /** The catalog surface the controller uses; `LazyStacCatalog` implements it. */
-export interface ViewportCatalog {
+export interface ViewportCatalog<M extends BuiltMosaic = BuiltMosaic> {
+  rerank?(): void;
   isCovered(bounds: Bounds3857, query?: CoverageQuery): boolean;
   ensureCoverage(bounds: Bounds3857, opts?: EnsureCoverageOptions): Promise<{ fetched: boolean }>;
-  buildVisibleMosaic(bounds: Bounds3857, opts?: BuildVisibleMosaicOptions): BuiltMosaic;
+  buildVisibleMosaic(bounds: Bounds3857, opts?: BuildVisibleMosaicOptions): M;
 }
 
 export interface ViewportRenderInfo {
@@ -134,15 +136,22 @@ export type DiscoveryEvent =
       error?: unknown;
     };
 
-export interface StacViewportControllerOptions {
+export interface StacViewportControllerOptions<M extends BuiltMosaic = BuiltVisibleMosaic> {
   /** e.g. a `LazyStacCatalog`. */
-  catalog: ViewportCatalog;
+  catalog: ViewportCatalog<M>;
   /** Current EPSG:3857 viewport (read again after every `await`). */
   getBounds: () => Bounds3857;
   /** Current mosaic filter (read at build time, so mid-search edits are honoured). */
   getFilter: () => StacMosaicFilter;
+  /** Changing expression resets scene priority on the next build. */
+  getFormula?: () => string;
+  /** Preserve the relative priority of visible scenes on pan (default true). */
+  sticky?: boolean | (() => boolean);
+  /** A caller-defined ranking revision. A change clears sticky priority. */
+  rankKey?: BuildVisibleMosaicOptions["rankKey"];
+  getRankKey?: () => BuildVisibleMosaicOptions["rankKey"];
   /** Submit a built mosaic, e.g. through `RastergeistClient.requestRender`. */
-  render: (mosaic: BuiltMosaic, info: ViewportRenderInfo) => void;
+  render: (mosaic: M, info: ViewportRenderInfo) => void;
   /** Whether uncovered viewports query STAC automatically (default: always). */
   autoFetch?: () => boolean;
   /** Disabled exactly while at least one search is in flight. */
@@ -160,7 +169,13 @@ export interface StacViewportControllerOptions {
   stacCloudFloor?: number;
 }
 
-export interface RefreshOptions {
+export interface ViewportBuildOptions {
+  /** Override sticky ordering for both the preview and the settled build. */
+  sticky?: boolean;
+  rankKey?: BuildVisibleMosaicOptions["rankKey"];
+}
+
+export interface RefreshOptions extends ViewportBuildOptions {
   /** Query STAC even if the viewport is covered (e.g. a "Query" button). */
   forceStac?: boolean;
   /** Allow an automatic search for an uncovered viewport (default: true). */
@@ -187,9 +202,13 @@ export interface RefreshResult {
  * - The query button is disabled exactly while a search is in flight (a counter).
  * - Coverage checks and searches use the same `stacQuery()` parameters.
  */
-export declare class StacViewportController {
-  constructor(deps: StacViewportControllerOptions);
-  readonly catalog: ViewportCatalog;
+export declare class StacViewportController<M extends BuiltMosaic = BuiltVisibleMosaic> {
+  constructor(deps: StacViewportControllerOptions<M>);
+  readonly catalog: ViewportCatalog<M>;
+  sticky: boolean | (() => boolean);
+  rankKey?: BuildVisibleMosaicOptions["rankKey"];
+  /** Reapply the current sort. Covered cells require no discovery. */
+  rerank(): Promise<RefreshResult>;
   readonly stacCloudFloor: number;
   /** Number of STAC searches this controller is waiting on. */
   readonly fetching: number;
@@ -200,7 +219,9 @@ export declare class StacViewportController {
   /** Search parameters for the current filter (`maxCloudCover` ≥ `stacCloudFloor`). */
   stacQuery(): CoverageQuery;
   /** Mosaic of cached scenes for `bounds` (default: current viewport) with the current filter. */
-  build(bounds?: Bounds3857): BuiltMosaic;
+  build(bounds?: Bounds3857, opts?: ViewportBuildOptions): M;
+  /** @deprecated Pass { sticky } as the second argument. */
+  build(bounds: Bounds3857 | undefined, sticky: boolean): M;
   /**
    * Preview cached scenes now, query STAC if the viewport needs it, then render the final
    * mosaic if this is still the latest refresh. Resolves (never rejects).
