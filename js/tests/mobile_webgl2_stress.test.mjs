@@ -529,7 +529,11 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
   await h.send({ type: "readPixels" });
   const pixels = h.events.at(-1);
   assert.equal(pixels.glError, 0);
-  assert.ok(pixels.tiles.length && pixels.tiles.every(t => t.key.includes("|") && t.rows === 32));
+  // Every top-scene tile streams. Dynamic coverage may cancel a lower-scene
+  // tile that valid upper data hides; such a tile stays empty.
+  const top = pixels.tiles.filter(t => t.key.startsWith("2,"));
+  assert.ok(top.length && top.every(t => t.rows === 32));
+  assert.ok(pixels.tiles.every(t => t.key.includes("|") && (t.rows === 32 || (t.rows === 0 && !top.includes(t)))));
   await h.run(mosaic);
   const warm = h.events.filter(e => e.type === "done").at(-1);
   assert.equal(warm.httpGets, 0);
@@ -636,7 +640,10 @@ async function exerciseMobile(makeWorker, compileFormula, fixture) {
       widths.push(m.width);
     }
     const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
-    return { first: mean(times.slice(0, 3)), last: mean(times.slice(-10)), firstWidth: widths[0], lastWidth: widths.at(-1) };
+    // The first samples can still report the previous query's drawable before the
+    // camera resize lands, so measure the governor's step-down from the burst peak.
+    return { first: mean(times.slice(0, 3)), last: mean(times.slice(-10)), firstWidth: widths[0],
+      peakWidth: Math.max(...widths), lastWidth: widths.at(-1) };
   } finally { worker.terminate(); canvas.remove(); }
 }
 
@@ -720,7 +727,7 @@ test("Chrome SwiftShader preserves pixels over five interrupted restores and acc
     assert.ok(!result.error, result.error);
     assert.equal(result.pixels, 65536);
     t.diagnostic("SwiftShader 3x DPR " + JSON.stringify(result.burst));
-    assert.ok(result.burst.lastWidth < result.burst.firstWidth);
+    assert.ok(result.burst.lastWidth < result.burst.peakWidth, "governor never lowered the 3x DPR drawable");
     assert.ok(result.burst.last <= 0.75 * result.burst.first, "3x DPR pan/zoom burst missed its frame-time target");
     return;
   }

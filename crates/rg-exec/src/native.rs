@@ -365,10 +365,54 @@ impl NativeStats {
     }
 }
 
+/// Nested visible catalog extents share the initial discovery budget. They
+/// often describe alternative observations of the same area. Each file still
+/// gets its own TIFF parse and any additional ranges its index requires.
+fn probe_shares(
+    scenes: &[rg_plan::MosaicScene],
+    camera: rg_plan::Camera3857,
+) -> BTreeMap<SourceId, usize> {
+    let extents: Vec<_> = scenes
+        .iter()
+        .filter(|s| s.intersects(camera).unwrap_or(true))
+        .map(|s| {
+            let clipped = s.bounds.map(|b| {
+                [
+                    b[0].max(camera.bounds[0]),
+                    b[1].max(camera.bounds[1]),
+                    b[2].min(camera.bounds[2]),
+                    b[3].min(camera.bounds[3]),
+                ]
+            });
+            (s, clipped)
+        })
+        .collect();
+    let contains =
+        |a: [f64; 4], b: [f64; 4]| a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3];
+    let mut shares = BTreeMap::new();
+    for (scene, bounds) in &extents {
+        let mut sources = std::collections::BTreeSet::new();
+        if let Some(b) = bounds {
+            for (other, a) in &extents {
+                if a.is_some_and(|a| contains(a, *b) || contains(*b, a)) {
+                    sources.extend(other.inputs.iter().map(|i| i.source));
+                }
+            }
+        }
+        for input in &scene.inputs {
+            let count = sources.len().max(1);
+            let share = shares.entry(input.source).or_insert(count);
+            *share = count.min(*share);
+        }
+    }
+    shares
+}
+
 /// Max-min fair HTTP slots across mosaic scenes. A GET belongs to the first
 /// painter scene binding its source; the engine's range table is
 /// authoritative for live requests, and a cursor breaks ties round-robin.
 pub(super) struct SceneSlots {
+    probe_shares: BTreeMap<SourceId, usize>,
     source_scene: BTreeMap<SourceId, usize>,
     next_scene: usize,
 }
@@ -383,9 +427,25 @@ impl SceneSlots {
             }
         }
         Self {
+            probe_shares: BTreeMap::new(),
             source_scene,
             next_scene: 0,
         }
+    }
+
+    pub fn with_probe_shares(
+        mut self,
+        scenes: &[rg_plan::MosaicScene],
+        camera: rg_plan::Camera3857,
+    ) -> Self {
+        self.probe_shares = probe_shares(scenes, camera);
+        self
+    }
+
+    pub fn probe_bytes(&self, source: SourceId, budget: u64) -> u64 {
+        let share = self.probe_shares.get(&source).copied().unwrap_or(1);
+        // Clamp at 16 KiB (matching set_coalescing's floor) so large stacks avoid extra RTTs.
+        (budget / share as u64).max(16 * 1024).min(budget)
     }
 
     pub fn owner(&self, source: SourceId) -> usize {
@@ -425,6 +485,30 @@ mod tests {
     use super::*;
     use rg_core::Rect;
     use rg_expr::Expr;
+
+    #[test]
+    fn nested_catalog_sources_share_the_probe_and_disjoint_sources_keep_their_budget() {
+        let camera = rg_plan::Camera3857 {
+            bounds: [0., 0., 10., 10.],
+            width: 100,
+            height: 100,
+        };
+        let scenes = [
+            (1, [0., 0., 5., 5.]),
+            (2, [1., 1., 3., 3.]),
+            (3, [6., 6., 9., 9.]),
+        ]
+        .map(|(s, b)| rg_plan::MosaicScene {
+            inputs: vec![InputBinding::auto(SourceId(s), 0)],
+            bounds: Some(b),
+        });
+        let slots = SceneSlots::new(scenes.iter()).with_probe_shares(&scenes, camera);
+        assert_eq!(slots.probe_bytes(SourceId(1), 128 * 1024), 64 * 1024);
+        assert_eq!(slots.probe_bytes(SourceId(2), 128 * 1024), 64 * 1024);
+        assert_eq!(slots.probe_bytes(SourceId(3), 128 * 1024), 128 * 1024);
+        assert_eq!(slots.probe_bytes(SourceId(1), 20 * 1024), 16 * 1024);
+        assert_eq!(slots.probe_bytes(SourceId(1), 8 * 1024), 8 * 1024);
+    }
 
     #[test]
     fn fair_slots_prefer_the_least_served_scene_then_rotate() {

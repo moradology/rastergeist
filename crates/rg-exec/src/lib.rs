@@ -17,11 +17,14 @@ use rg_kernel::{
     decode_sample_f64, pack_rgb_rgba8,
 };
 use rg_plan::{
-    ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode, Plan,
-    PlanError, ReprojTarget, coalesce_block_ranges, optimize_block_ranges,
+    ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode,
+    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where,
+    optimize_block_ranges,
 };
 use thiserror::Error;
 
+mod coverage;
+use coverage::{MosaicFrontier, ValidityCache};
 mod first_paint;
 use first_paint::SplitBlock;
 
@@ -386,12 +389,17 @@ impl QueryProgram {
 /// one scene fit ([`rg_plan::MosaicFit`]) or a couple of tiles of masks
 /// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
 /// single poll grows with the number of overlapping scenes.
-/// A fitted mosaic layout and, with analytics, its finished masks.
-type MosaicReady = (rg_plan::MosaicLayout, Option<Vec<ClipMask>>);
+/// A fitted mosaic layout, optional finished analytics masks, and optional overlap DAG.
+type MosaicReady = (rg_plan::MosaicLayout, Option<Vec<ClipMask>>, Option<OverlapDag>);
 
 enum StagedView {
     MosaicFit(rg_plan::MosaicFit),
     MosaicMasks(rg_plan::MosaicMasks),
+    MosaicOverlap {
+        layout: rg_plan::MosaicLayout,
+        masks: Option<Vec<ClipMask>>,
+        builder: rg_plan::OverlapDagBuilder,
+    },
     Camera(rg_plan::NativeView),
 }
 
@@ -403,6 +411,8 @@ struct ActiveQuery {
     target: Target,
     /// Fair HTTP slots across the scenes of a mosaic query.
     mosaic_slots: Option<SceneSlots>,
+    /// Partial-order mosaic admission with dynamic coverage early-cancellation.
+    frontier: Option<MosaicFrontier>,
     resample: ResampleMode,
     /// Keep room for one runnable output while admitting physical blocks. Reset when this
     /// group drains. Tokens held by the caller are charged separately in arena_used.
@@ -426,6 +436,47 @@ struct ActiveQuery {
     hist_partials: BTreeMap<UnitId, Histogram>,
     stats: QueryStats,
     failed: Option<ExecError>,
+}
+
+impl ActiveQuery {
+    /// Executed plus dynamically cancelled units.
+    fn resolved_units(&self) -> usize {
+        self.completed_units.len() + self.frontier.as_ref().map_or(0, |f| f.skipped.len())
+    }
+
+    /// Executed or cancelled units of the coarse prefix.
+    fn resolved_coarse(&self) -> usize {
+        let executed = self
+            .completed_units
+            .iter()
+            .filter(|u| (u.0 as usize) < self.underlay_units)
+            .count();
+        executed
+            + self
+                .frontier
+                .as_ref()
+                .map_or(0, |f| f.skipped.range(..self.underlay_units).count())
+    }
+
+    fn skipped(&self, index: usize) -> bool {
+        self.frontier
+            .as_ref()
+            .is_some_and(|f| f.skipped.contains(&index))
+    }
+}
+
+/// Several tiles may become ready in one coalesced ingest, and a frontier tile
+/// can be admitted behind an already queued, higher unit ID. Camera and mosaic
+/// unit IDs follow the manifest's center-out order, independent of TIFF byte offsets.
+fn enqueue_ready(queue: &mut VecDeque<UnitId>, id: UnitId, target: &Target) {
+    if matches!(target, Target::Camera { .. } | Target::Mosaic { .. })
+        && queue.back().is_some_and(|&last| last > id)
+    {
+        let pos = queue.partition_point(|&queued| queued < id);
+        queue.insert(pos, id);
+    } else {
+        queue.push_back(id);
+    }
 }
 
 /// Deterministic, sans-IO streaming raster execution engine.
@@ -468,6 +519,8 @@ pub struct Engine {
     query: Option<ActiveQuery>,
     native_stats: NativeStats,
     histogram_cache: HistogramCache,
+    /// Validity of fully streamed mosaic textures, for later coverage proofs.
+    validity: ValidityCache,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -560,6 +613,7 @@ impl Engine {
             query: None,
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
+            validity: ValidityCache::default(),
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -584,6 +638,7 @@ impl Engine {
                 });
             }
             self.histogram_cache.invalidate(source);
+            self.validity.invalidate(source);
             self.validators.remove(&source);
             // Retained or draining GETs for the old revision must not feed new decoders.
             let stale: Vec<_> = self
@@ -1008,11 +1063,14 @@ impl Engine {
         };
         let failed = invalid.then_some(ExecError::InvalidInputs);
         let mosaic_slots = match &target {
-            Target::Mosaic { scenes, camera, .. } => Some(SceneSlots::new(
-                scenes
-                    .iter()
-                    .filter(|scene| scene.intersects(*camera).unwrap_or(true)),
-            )),
+            Target::Mosaic { scenes, camera, .. } => Some(
+                SceneSlots::new(
+                    scenes
+                        .iter()
+                        .filter(|scene| scene.intersects(*camera).unwrap_or(true)),
+                )
+                .with_probe_shares(scenes, *camera),
+            ),
             _ => None,
         };
         self.query = Some(ActiveQuery {
@@ -1023,6 +1081,7 @@ impl Engine {
             resample,
             target,
             mosaic_slots,
+            frontier: None,
             largest_admitted_output: 0,
             plan: None,
             pending_view: None,
@@ -1421,6 +1480,7 @@ impl Engine {
         let Some(q) = self.query.as_mut() else { return 0 };
         let mut manifest = None;
         let mut step_cost = 0u64;
+        let mut preloaded = Vec::new();
         let adaptive = !self.fixed_coalescing
             && q.inputs
                 .iter()
@@ -1449,6 +1509,25 @@ impl Engine {
                 // step parks its state in `q.staged` and the poll yields.
                 let ready: Result<Option<MosaicReady>, PlanError> = 'step: {
                     match q.staged.take() {
+                        Some(StagedView::MosaicOverlap {
+                            layout,
+                            masks,
+                            mut builder,
+                        }) => {
+                            // Charge a full poll slice so every overlap batch yields cleanly.
+                            step_cost = 1_000_000;
+                            if builder.advance(&layout.view) {
+                                let dag = builder.finish();
+                                Ok(Some((layout, masks, dag)))
+                            } else {
+                                q.staged = Some(StagedView::MosaicOverlap {
+                                    layout,
+                                    masks,
+                                    builder,
+                                });
+                                Ok(None)
+                            }
+                        }
                         Some(StagedView::MosaicMasks(mut job)) => {
                             let advanced = job.advance(&self.sources, scenes);
                             step_cost = job.last_step_cost();
@@ -1460,7 +1539,21 @@ impl Engine {
                                 }
                                 Ok(true) => {
                                     let (layout, masks) = job.finish();
-                                    Ok(Some((layout, Some(masks))))
+                                    if q.output.format == PixelFormat::R32ui {
+                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
+                                            &layout.view,
+                                            &layout.scene_ids,
+                                            *camera,
+                                        ) {
+                                            q.staged = Some(StagedView::MosaicOverlap {
+                                                layout,
+                                                masks: Some(masks),
+                                                builder,
+                                            });
+                                            break 'step Ok(None);
+                                        }
+                                    }
+                                    Ok(Some((layout, Some(masks), None)))
                                 }
                             }
                         }
@@ -1497,8 +1590,23 @@ impl Engine {
                                                 q.staged = Some(StagedView::MosaicMasks(job));
                                                 None
                                             })
+                                    } else if q.output.format == PixelFormat::R32ui {
+                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
+                                            &layout.view,
+                                            &layout.scene_ids,
+                                            *camera,
+                                        ) {
+                                            q.staged = Some(StagedView::MosaicOverlap {
+                                                layout,
+                                                masks: None,
+                                                builder,
+                                            });
+                                            Ok(None)
+                                        } else {
+                                            Ok(Some((layout, None, None)))
+                                        }
                                     } else {
-                                        Ok(Some((layout, None)))
+                                        Ok(Some((layout, None, None)))
                                     }
                                 }
                             }
@@ -1506,7 +1614,7 @@ impl Engine {
                     }
                 };
                 ready.and_then(|ready| {
-                    let Some((layout, masks)) = ready else {
+                    let Some((layout, masks, dag)) = ready else {
                         return Ok(None);
                     };
                     let program = q.program.scalar().expect("mosaics are scalar-only");
@@ -1557,6 +1665,36 @@ impl Engine {
                         },
                     )?;
                     q.underlay_units = coarse_units;
+                    // Strip validity is read from the R32UI nodata word.
+                    if let Some(dag) = dag {
+                        let masks = q.native_hist.as_ref().map(|h| &h.masks);
+                        let validity = &self.validity;
+                        let tiles = &layout.view.tiles;
+                        let ids = &layout.scene_ids;
+                        q.frontier = MosaicFrontier::new(
+                            dag,
+                            &plan,
+                            // Footprint-precedence analytics still count
+                            // these tiles. Never cancel their units.
+                            |t| masks.is_some_and(|m| !matches!(m[t], ClipMask::Empty)),
+                            |t| {
+                                let s = tiles[t].tile;
+                                resident(ids[t], &s)
+                                    .then(|| {
+                                        validity.get(
+                                            &scenes[ids[t]].inputs,
+                                            program,
+                                            (s.primary_ifd, s.tx, s.ty),
+                                        )
+                                    })
+                                    .flatten()
+                            },
+                            coarse_units,
+                        );
+                        if let Some(f) = &mut q.frontier {
+                            preloaded = f.preload(&plan);
+                        }
+                    }
                     manifest.get_or_insert((0, None));
                     Ok(Some(plan))
                 })
@@ -1795,6 +1933,10 @@ impl Engine {
                 q.pending_view = blob;
             }
         }
+        // Resident upper textures can already prove tiles hidden.
+        if !preloaded.is_empty() {
+            self.skip_units(preloaded);
+        }
         step_cost
     }
 
@@ -1854,10 +1996,16 @@ impl Engine {
                 {
                     continue;
                 }
+                let budget = self.cfg.header_probe_bytes;
+                let probe = self
+                    .query
+                    .as_ref()
+                    .and_then(|q| q.mosaic_slots.as_ref())
+                    .map_or(budget, |s| s.probe_bytes(source, budget));
                 let Some(parser) = self.meta_parsers.get_mut(&source) else {
                     continue;
                 };
-                match parser.poll_parse(self.cfg.header_probe_bytes) {
+                match parser.poll_parse(probe) {
                     Ok(SparseParseResult::Complete(index)) => {
                         self.crs_cache.remove(&source);
                         self.sources.insert(source, *index);
@@ -2000,7 +2148,7 @@ impl Engine {
         let is_done = self.query.as_ref().is_some_and(|q| {
             q.plan
                 .as_ref()
-                .is_some_and(|p| q.completed_units.len() == p.units.len())
+                .is_some_and(|p| q.resolved_units() == p.units.len())
         });
         if is_done
             && self.planned_ranges.is_empty()
@@ -2065,7 +2213,7 @@ impl Engine {
         if self.query.as_ref().is_some_and(|q| {
             q.underlay_units > 0
                 && q.next_admit_idx == q.underlay_units
-                && !q.completed_units.is_empty()
+                && q.resolved_units() > 0
         }) && self.can_pipeline_underlay_tail()
         {
             self.query.as_mut().unwrap().underlay_units = 0;
@@ -2077,7 +2225,7 @@ impl Engine {
             let (index, unit_id, order_idx, level, missing, headroom, all_deps) = {
                 let Some(q) = self.query.as_mut() else { break };
                 let Some(plan) = q.plan.as_ref() else { break };
-                let limit = if q.completed_units.len() < q.underlay_units {
+                let limit = if q.resolved_coarse() < q.underlay_units {
                     q.underlay_units
                 } else {
                     plan.units.len()
@@ -2086,18 +2234,33 @@ impl Engine {
                     break;
                 }
                 let next = &plan.units[q.next_admit_idx];
-                if q.admitted_units.contains(&next.id) || q.completed_units.contains(&next.id) {
+                // With a frontier this is a low watermark: every earlier unit
+                // was admitted, executed or cancelled.
+                if q.admitted_units.contains(&next.id)
+                    || q.completed_units.contains(&next.id)
+                    || q.skipped(q.next_admit_idx)
+                {
                     q.next_admit_idx += 1;
                     continue;
                 }
                 // A cold dependency at the admission frontier must not hide a
-                // later cached tile while physical reads are queued.
+                // later cached tile while physical reads are queued. A frontier
+                // admits only tiles whose coverage predecessors have resolved.
+                let runnable = |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
                 let candidate = q
                     .resident_candidates
-                    .first()
+                    .iter()
                     .copied()
+                    .find(|index| runnable(index))
                     .filter(|&index| !self.planned_ranges.is_empty() && index < limit);
-                let index = candidate.unwrap_or(q.next_admit_idx);
+                let index = match (candidate, &q.frontier) {
+                    (Some(index), _) => index,
+                    (None, None) => q.next_admit_idx,
+                    (None, Some(f)) => match f.ready.range(q.next_admit_idx..limit).next() {
+                        Some(&index) => index,
+                        None => break,
+                    },
+                };
                 let unit = &plan.units[index];
                 if candidate.is_some()
                     && !unit.deps.iter().all(|dep| {
@@ -2120,7 +2283,10 @@ impl Engine {
                         .use_positions
                         .partition_point(|&idx| idx < unit.order_idx);
                     let remaining = &pb.use_positions[pos..];
-                    let uses = if q.completed_units.is_empty() {
+                    // Out-of-order admission: count every unexecuted, uncancelled use.
+                    let uses = if let Some(f) = &q.frontier {
+                        f.uses[key] as usize
+                    } else if q.completed_units.is_empty() {
                         remaining.len()
                     } else {
                         remaining
@@ -2219,13 +2385,16 @@ impl Engine {
                 q.next_admit_idx += 1;
             }
             q.resident_candidates.remove(&index);
+            if let Some(f) = &mut q.frontier {
+                f.ready.remove(&index);
+            }
             q.admitted_units.insert(unit_id);
             if plan.units[index].deps.iter().all(|dep| {
                 self.blocks
                     .get(&dep.block)
                     .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
             }) {
-                q.ready_queue.push_back(unit_id);
+                enqueue_ready(&mut q.ready_queue, unit_id, &q.target);
             }
         }
 
@@ -2443,8 +2612,19 @@ impl Engine {
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
         let cap = self.cfg.coalesce_max_span_bytes;
+        // Never bridge bytes of a tile whose coverage is undecided: they may be
+        // cancelled. A frontier also bounds the discarded gap bytes per GET.
+        let frontier = self.query.as_ref().and_then(|q| q.frontier.as_ref());
+        let fenced = |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
+        let fixed = |blocks| {
+            let gap = self.cfg.coalesce_max_gap_bytes;
+            let max_gap = if frontier.is_some() { gap } else { u64::MAX };
+            coalesce_block_ranges_where(blocks, gap, cap, max_gap, |source, start, end| {
+                !fenced(source, start, end)
+            })
+        };
         if self.fixed_coalescing {
-            return coalesce_block_ranges(blocks, self.cfg.coalesce_max_gap_bytes, cap);
+            return fixed(blocks);
         }
         let mut pools = BTreeMap::<_, Vec<_>>::new();
         for block in blocks {
@@ -2476,10 +2656,11 @@ impl Engine {
                     cap,
                     |source, start, end| {
                         let planned = &self.query.as_ref().unwrap().physical_offsets;
-                        planned
-                            .range((source, start)..(source, end))
-                            .next()
-                            .is_some()
+                        fenced(source, start, end)
+                            || planned
+                                .range((source, start)..(source, end))
+                                .next()
+                                .is_some()
                             || self.level_boundaries.get(&source).is_some_and(|bounds| {
                                 bounds
                                     .get(bounds.partition_point(|&off| off < start))
@@ -2488,10 +2669,145 @@ impl Engine {
                     },
                 )
             } else {
-                coalesce_block_ranges(blocks, self.cfg.coalesce_max_gap_bytes, cap)
+                fixed(blocks)
             });
         }
         spans
+    }
+
+    /// Retire units whose tile is now provably hidden. None of them has been
+    /// admitted, pinned a block, or reached the ready queue.
+    fn skip_units(&mut self, ranges: Vec<std::ops::Range<usize>>) {
+        let Some(q) = self.query.as_mut() else { return };
+        let (Some(plan), Some(f)) = (&q.plan, &mut q.frontier) else {
+            return;
+        };
+        let mut dead = BTreeSet::new();
+        for pos in ranges.into_iter().flatten() {
+            let unit = &plan.units[pos];
+            debug_assert!(!f.ready.contains(&pos) && !q.admitted_units.contains(&unit.id));
+            q.resident_candidates.remove(&pos);
+            f.skipped.insert(pos);
+            for key in unit.block_keys() {
+                let entry = f.uses.get_mut(&key).unwrap();
+                *entry = entry.saturating_sub(1);
+                let uses = *entry;
+                if uses == 0 && f.cancelled(plan, &key) {
+                    dead.insert(key);
+                }
+                if let Some(cb) = self.blocks.get_mut(&key) {
+                    cb.remaining_uses = uses;
+                }
+            }
+        }
+        self.release_dead_blocks(&dead);
+    }
+
+    /// Stop reading bytes no remaining unit needs. Unissued ranges drop them.
+    /// A GET is released to the speculative drain policy at the end of its
+    /// last live block, exactly like a superseded query's range.
+    fn release_dead_blocks(&mut self, dead: &BTreeSet<BlockKey>) {
+        if dead.is_empty() {
+            return;
+        }
+        let mut forget = Vec::new();
+        for span in &mut self.planned_ranges {
+            span.blocks.retain(|b| {
+                let live = !dead.contains(&b.key);
+                if !live {
+                    forget.push(b.key);
+                }
+                live
+            });
+            // Shrink only. A first-paint split shares one block descriptor
+            // between its prefix and suffix GETs.
+            if let Some(start) = span.blocks.iter().map(|b| b.offset).min() {
+                span.start = span.start.max(start);
+                span.end = span.end.min(
+                    span.blocks
+                        .iter()
+                        .map(|b| b.offset + u64::from(b.len))
+                        .max()
+                        .unwrap(),
+                );
+            }
+        }
+        self.planned_ranges.retain(|s| !s.blocks.is_empty());
+        for key in forget {
+            self.forget_block(key);
+        }
+        let mut changed = false;
+        let mut unissued = Vec::new();
+        let query = self.query.as_ref();
+        let frontier = query.and_then(|q| q.frontier.as_ref().zip(q.plan.as_ref()));
+        for (&id, fetch) in &mut self.fetches {
+            let FetchKind::CoalescedBlocks {
+                blocks,
+                finished,
+                cursor,
+                usage,
+                ..
+            } = fetch
+            else {
+                continue;
+            };
+            if matches!(usage, RangeUse::Detached)
+                || !blocks
+                    .iter()
+                    .zip(finished.iter())
+                    .any(|(b, done)| !done && dead.contains(&b.key))
+            {
+                continue;
+            }
+            let live_end = blocks
+                .iter()
+                .zip(finished.iter())
+                .filter(|(b, done)| {
+                    !**done && frontier.is_none_or(|(f, plan)| !f.cancelled(plan, &b.key))
+                })
+                .map(|(b, _)| b.offset + u64::from(b.len))
+                .max();
+            let end = match usage {
+                RangeUse::SharedUntil(end) => *end,
+                _ => u64::MAX,
+            };
+            match live_end {
+                Some(live) if live > *cursor => {
+                    if live < end {
+                        *usage = RangeUse::SharedUntil(live);
+                    }
+                }
+                _ => {
+                    *usage = RangeUse::Detached;
+                    changed = true;
+                    if self
+                        .pending_actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Fetch { id: fid, .. } if *fid == id))
+                    {
+                        unissued.push(id);
+                    }
+                }
+            }
+        }
+        // A GET still queued for the host has no network progress to keep.
+        for id in unissued {
+            self.pending_actions
+                .retain(|a| !matches!(a, Action::Fetch { id: fid, .. } if *fid == id));
+            self.discard_fetch(id, false);
+        }
+        if changed {
+            self.limit_detached();
+        }
+        let retain_warm = self.cfg.retain_warm;
+        for key in dead {
+            if self.blocks.get(key).is_some_and(|cb| {
+                cb.pins == 0 && !retain_warm && matches!(cb.state, BlockState::Complete { .. })
+            }) {
+                let cb = self.blocks.remove(key).unwrap();
+                Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+            }
+        }
     }
 
     fn evict_for(
@@ -2601,14 +2917,7 @@ impl Engine {
                     q.resident_candidates.insert(index);
                     continue;
                 }
-                if matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. }) {
-                    // Several tiles may become ready in one coalesced ingest. Their unit IDs
-                    // follow the manifest's center-out order, independent of TIFF byte offsets.
-                    let pos = q.ready_queue.partition_point(|queued| *queued < uid);
-                    q.ready_queue.insert(pos, uid);
-                } else {
-                    q.ready_queue.push_back(uid);
-                }
+                enqueue_ready(&mut q.ready_queue, uid, &q.target);
             }
         }
     }
@@ -2968,6 +3277,10 @@ impl Engine {
         // Unpin & decrement exact liveness. Completed blocks stay warm in the engine-wide LRU
         // cache when `cfg.retain_warm == true` (evicted only under arena pressure by `evict_for`).
         for key in deps_keys {
+            if let Some(f) = self.query.as_mut().and_then(|q| q.frontier.as_mut()) {
+                let uses = f.uses.get_mut(&key).unwrap();
+                *uses = uses.saturating_sub(1);
+            }
             let mut drop_now = false;
             if let Some(cb) = self.blocks.get_mut(&key) {
                 cb.pins = cb.pins.saturating_sub(1);
@@ -3022,6 +3335,20 @@ impl Engine {
         let token = self.alloc_frag_token();
         self.unreleased_frags.insert(token, out_size);
         if let (Some(tile), Some(data)) = (tile, strip) {
+            let q = self.query.as_mut()?;
+            if let (Some(f), Some(plan)) = (&mut q.frontier, &q.plan) {
+                let t = tile.tile_id as usize;
+                let skipped = f.observe(t, out_rect, &data, plan);
+                if let (Some((scene, spec, invalid)), Target::Mosaic { scenes, .. }, Some(program)) =
+                    (f.completed(t), &q.target, q.program.scalar())
+                {
+                    let key = (spec.primary_ifd, spec.tx, spec.ty);
+                    self.validity.insert(&scenes[scene].inputs, program, key, invalid);
+                }
+                if !skipped.is_empty() {
+                    self.skip_units(skipped);
+                }
+            }
             self.native_stats.strips += 1;
             self.native_stats.rows += u64::from(out_rect.height());
             return Some(Action::NativeStrip {

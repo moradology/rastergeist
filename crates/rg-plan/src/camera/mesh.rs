@@ -48,6 +48,39 @@ pub struct TileMesh {
 }
 
 impl TileMesh {
+    /// Explicit geometry for tests and tools outside the planner. `bounds` are
+    /// recomputed from the vertex offsets.
+    #[doc(hidden)]
+    pub fn from_parts(
+        tile: NativeTileSpec,
+        level: MeshLevel,
+        origin: Point,
+        vertices: Vec<MeshVertex>,
+        indices: Vec<u16>,
+    ) -> Self {
+        let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for v in &vertices {
+            for (axis, hi) in v.off_hi.into_iter().enumerate() {
+                let d = v.offset()[axis];
+                bounds[axis] = bounds[axis].min(if f64::from(hi) > d { hi.next_down() } else { hi });
+                bounds[axis + 2] =
+                    bounds[axis + 2].max(if f64::from(hi) < d { hi.next_up() } else { hi });
+            }
+        }
+        Self {
+            tile,
+            level,
+            cells: 1,
+            origin,
+            bounds,
+            vertices,
+            indices,
+            error: 0.,
+            refinement_error: 0.,
+            covers_tile: true,
+        }
+    }
+
     /// The f64 Mercator position the df64 vertex shader reconstructs.
     pub fn position(&self, v: MeshVertex) -> [f64; 2] {
         let [dx, dy] = v.offset();
