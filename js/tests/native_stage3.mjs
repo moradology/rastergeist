@@ -30,10 +30,18 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     }
   }
   const send = (type, payload = {}) => worker.postMessage({ type, ...payload });
+  // The bilinear oracle assumes full quality. Under load the mobile governor may
+  // shed taps (maxTaps 1 disables bilinear) or resolution, so wait for it to
+  // recover on the paused stream before comparing. Older workers report no level.
   async function pixels() {
-    const frame = await receive("pixels", () => send("readPixels"));
-    assert(frame.glError === 0, `Native draw/readPixels GL error ${frame.glError}`); // gl.NO_ERROR
-    return frame;
+    for (let i = 0; ; i++) {
+      const frame = await receive("pixels", () => send("readPixels"));
+      assert(frame.glError === 0, `Native draw/readPixels GL error ${frame.glError}`); // gl.NO_ERROR
+      const taps = frame.counters?.maxTaps;
+      if ((taps === undefined || taps === 24) && frame.width === W) return frame;
+      assert(i < 100, `Renderer did not recover full quality (maxTaps ${taps}, width ${frame.width})`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
   const W = 256;
   const sources = [base + "/fixtures/seam_3857.tif"];
