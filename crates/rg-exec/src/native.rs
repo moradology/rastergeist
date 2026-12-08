@@ -1,6 +1,6 @@
 use rg_core::{PixelFormat, SourceId};
 use rg_expr::Program;
-use rg_kernel::Histogram;
+use rg_kernel::{DdSketch, Histogram};
 use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -66,12 +66,27 @@ fn tile_key(t: NativeTileSpec) -> TileKey {
     (t.primary_ifd, t.ty, t.tx)
 }
 
+#[derive(Clone, Default)]
+pub(super) struct TileAnalytics {
+    pub histogram: Option<Histogram>,
+    pub sketch: DdSketch,
+}
+
+impl TileAnalytics {
+    fn merge(&mut self, other: &Self) {
+        if let (Some(dst), Some(src)) = (&mut self.histogram, &other.histogram) {
+            dst.merge(src);
+        }
+        self.sketch.merge(&other.sketch);
+    }
+}
+
 // Source IDs scope immutable source revisions, as for the decoded block cache.
 // Include strip height because it sets the grouping of floating-point additions.
 struct HistogramLayer {
     inputs: Vec<InputBinding>,
     program: Program,
-    bins: (u32, u32, usize),
+    bins: Option<(u32, u32, usize)>,
     band_rows: u32,
 }
 
@@ -82,7 +97,7 @@ const HISTOGRAM_CACHE_BYTES: usize = 4 << 20;
 pub(super) struct HistogramCache {
     // A layer ID is the clock tick at which its query signature was first seen.
     layers: BTreeMap<u64, HistogramLayer>,
-    tiles: BTreeMap<CacheKey, (Arc<Histogram>, u64)>,
+    tiles: BTreeMap<CacheKey, (Arc<TileAnalytics>, u64)>,
     lru: BTreeMap<u64, CacheKey>,
     clock: u64,
     bytes: usize,
@@ -102,10 +117,10 @@ impl HistogramCache {
         &mut self,
         inputs: &[InputBinding],
         program: &Program,
-        (min, max, n): (f32, f32, usize),
+        bins: Option<(f32, f32, usize)>,
         band_rows: u32,
     ) -> u64 {
-        let bins = (min.to_bits(), max.to_bits(), n);
+        let bins = bins.map(|(min, max, n)| (min.to_bits(), max.to_bits(), n));
         if let Some((&id, _)) = self.layers.iter().find(|(_, l)| {
             l.bins == bins
                 && l.band_rows == band_rows
@@ -142,12 +157,17 @@ impl HistogramCache {
         id
     }
 
-    fn cost(h: &Histogram) -> usize {
+    fn cost(h: &TileAnalytics) -> usize {
         // Include both tree entries and reference-counted allocation overhead.
-        size_of::<Histogram>() + 192 + h.bins.capacity() * size_of::<u64>()
+        size_of::<TileAnalytics>()
+            + 192
+            + h.sketch.heap_bytes()
+            + h.histogram
+                .as_ref()
+                .map_or(0, |hist| hist.bins.capacity() * size_of::<u64>())
     }
 
-    fn lookup(&mut self, key: CacheKey) -> Option<Arc<Histogram>> {
+    fn lookup(&mut self, key: CacheKey) -> Option<Arc<TileAnalytics>> {
         let (hist, age) = self.tiles.get_mut(&key)?;
         self.lru.remove(age);
         self.clock += 1;
@@ -156,7 +176,7 @@ impl HistogramCache {
         Some(Arc::clone(hist))
     }
 
-    fn insert(&mut self, key: CacheKey, hist: Arc<Histogram>) {
+    fn insert(&mut self, key: CacheKey, hist: Arc<TileAnalytics>) {
         if !self.layers.contains_key(&key.0) || Self::cost(&hist) > HISTOGRAM_CACHE_BYTES {
             return;
         }
@@ -207,14 +227,14 @@ impl HistogramCache {
 
 #[derive(Default)]
 struct TileReduction {
-    hist: Option<Arc<Histogram>>,
+    hist: Option<Arc<TileAnalytics>>,
     next_y: u32,
-    pending: BTreeMap<u32, (u32, Histogram)>,
+    pending: BTreeMap<u32, (u32, TileAnalytics)>,
     cache_full: bool,
 }
 
 impl TileReduction {
-    fn append(&mut self, end: u32, strip: Histogram) {
+    fn append(&mut self, end: u32, strip: TileAnalytics) {
         if let Some(total) = &mut self.hist {
             Arc::make_mut(total).merge(&strip);
         } else {
@@ -257,7 +277,13 @@ impl NativeHistogram {
         Self { masks, sums, layer }
     }
 
-    pub(super) fn add_strip(&mut self, tile: NativeTileSpec, y0: u32, y1: u32, partial: Histogram) {
+    pub(super) fn add_strip(
+        &mut self,
+        tile: NativeTileSpec,
+        y0: u32,
+        y1: u32,
+        partial: TileAnalytics,
+    ) {
         let sum = self
             .sums
             .entry(tile_key(tile))
@@ -275,7 +301,7 @@ impl NativeHistogram {
         }
     }
 
-    pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut Histogram) {
+    pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut TileAnalytics) {
         for (key, tile) in self.sums {
             debug_assert!(tile.pending.is_empty());
             let hist = tile.hist.expect("tile has a complete row sequence");
@@ -309,11 +335,22 @@ mod tests {
         for (y, v) in [(3, 1.), (2, -1e25), (0, 1e25), (1, 1.)] {
             let mut h = Histogram::new(0., 1., 1);
             h.sum = v;
-            native.add_strip(t, y, y + 1, h);
+            native.add_strip(
+                t,
+                y,
+                y + 1,
+                TileAnalytics {
+                    histogram: Some(h),
+                    ..Default::default()
+                },
+            );
         }
-        let mut h = Histogram::new(0., 1., 1);
+        let mut h = TileAnalytics {
+            histogram: Some(Histogram::new(0., 1., 1)),
+            ..Default::default()
+        };
         native.finish(&mut cache, &mut h);
-        assert_eq!(h.sum.to_bits(), 1f64.to_bits());
+        assert_eq!(h.histogram.unwrap().sum.to_bits(), 1f64.to_bits());
     }
 
     #[test]
@@ -325,12 +362,15 @@ mod tests {
             cache.select(
                 &[InputBinding::auto(SourceId(id), 0)],
                 &program,
-                (0., 1., n),
+                Some((0., 1., n)),
                 16,
             )
         };
         let a = layer(&mut cache, 1);
-        let h = Arc::new(Histogram::new(0., 1., n));
+        let h = Arc::new(TileAnalytics {
+            histogram: Some(Histogram::new(0., 1., n)),
+            ..Default::default()
+        });
         let k1 = (a, (0, 0, 0));
         let k2 = (a, (0, 0, 1));
         cache.insert(k1, h.clone());

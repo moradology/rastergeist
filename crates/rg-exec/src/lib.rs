@@ -11,7 +11,9 @@ use rg_core::{
 };
 use rg_expr::Program;
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
-use rg_kernel::{ColorRamp, Frame, Histogram, ResampleMode, RowView, SourceWindow, decode_sample_f64};
+use rg_kernel::{
+    ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RowView, SourceWindow, decode_sample_f64,
+};
 use rg_plan::{
     ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode, Plan,
     PlanError, ReprojTarget, coalesce_block_ranges, optimize_block_ranges,
@@ -22,7 +24,7 @@ mod first_paint;
 use first_paint::SplitBlock;
 
 mod native;
-use native::{HistogramCache, NativeHistogram};
+use native::{HistogramCache, NativeHistogram, TileAnalytics};
 mod network;
 mod retention;
 pub use native::{NativeQuerySpec, NativeStats, StripData};
@@ -131,6 +133,7 @@ pub struct QueryStats {
     pub min_sim: Option<MinSimReport>,
     /// Final histogram reduced in unit order for windows or physical tile/row order for cameras.
     pub histogram: Option<Histogram>,
+    pub sketch: Option<DdSketch>,
 }
 
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
@@ -309,6 +312,7 @@ impl FetchKind {
 
 enum Target {
     Camera {
+        analytics: bool,
         camera: Camera3857,
         have: Vec<(u16, u32, u32)>,
     },
@@ -658,12 +662,42 @@ impl Engine {
         program: Program,
         have: Vec<(u16, u32, u32)>,
     ) -> QueryId {
-        self.submit_native_camera_with_histogram(inputs, camera, program, have, None)
+        self.start_query(
+            inputs,
+            program,
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Camera {
+                camera,
+                have,
+                analytics: false,
+            },
+        )
     }
 
     /// Optionally count expression results at visible native pixel centers of the resolved IFD.
     /// Resident tiles contribute analytics without emitting display strips.
     pub fn submit_native_camera_with_histogram(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<(u16, u32, u32)>,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        if histogram.is_some() {
+            self.submit_native_camera_with_sketch(inputs, camera, program, have, histogram)
+        } else {
+            self.submit_native_camera(inputs, camera, program, have)
+        }
+    }
+
+    /// Enable the viewport sketch independently of optional exact fixed bins.
+    pub fn submit_native_camera_with_sketch(
         &mut self,
         inputs: Vec<InputBinding>,
         camera: Camera3857,
@@ -680,7 +714,11 @@ impl Engine {
                 histogram,
             },
             ResampleMode::Nearest,
-            Target::Camera { camera, have },
+            Target::Camera {
+                camera,
+                have,
+                analytics: true,
+            },
         )
     }
 
@@ -1148,7 +1186,11 @@ impl Engine {
         q.prioritize_levels = matches!(q.target, Target::Camera { .. })
             || adaptive && matches!(q.target, Target::Native { .. });
         let plan_res = match &mut q.target {
-            Target::Camera { camera, have } => rg_plan::plan_native_view_with_residency(
+            Target::Camera {
+                camera,
+                have,
+                analytics,
+            } => rg_plan::plan_native_view_with_residency(
                 &self.sources,
                 &q.inputs,
                 *camera,
@@ -1166,14 +1208,14 @@ impl Engine {
                     .sum();
                 self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
                 let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                if let Some(bins) = q.output.histogram {
+                if *analytics {
                     // Underlay tiles get empty masks, so coarse units never count.
                     let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
                     let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
                         self.histogram_cache.select(
                             &q.inputs,
                             &q.program,
-                            bins,
+                            q.output.histogram,
                             self.cfg.streaming_band_rows,
                         )
                     });
@@ -1513,14 +1555,21 @@ impl Engine {
         {
             let mut q = self.query.take().unwrap();
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
-            if let Some((hmin, hmax, hbins)) = q.output.histogram {
-                let mut merged = Histogram::new(hmin, hmax, hbins);
-                if let Some(native) = q.native_hist {
-                    native.finish(&mut self.histogram_cache, &mut merged);
-                } else {
-                    for partial in q.hist_partials.values() {
-                        merged.merge(partial);
-                    }
+            let histogram = q
+                .output
+                .histogram
+                .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
+            if let Some(native) = q.native_hist {
+                let mut merged = TileAnalytics {
+                    histogram,
+                    ..Default::default()
+                };
+                native.finish(&mut self.histogram_cache, &mut merged);
+                q.stats.histogram = merged.histogram;
+                q.stats.sketch = Some(merged.sketch);
+            } else if let Some(mut merged) = histogram {
+                for partial in q.hist_partials.values() {
+                    merged.merge(partial);
                 }
                 q.stats.histogram = Some(merged);
             }
@@ -2118,7 +2167,7 @@ impl Engine {
         self.arena_peak = self.arena_peak.max(self.arena_used);
         let q = self.query.as_mut()?;
         q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
-        let (qid, out_rect, format, deps_keys, unit_hist) = {
+        let (qid, out_rect, format, deps_keys, unit_hist, unit_sketch) = {
             let q = self.query.as_ref()?;
             let plan = q.plan.as_ref()?;
             let unit = &plan.units[unit_id.0 as usize];
@@ -2131,6 +2180,9 @@ impl Engine {
                 .then(|| q.output.ramp.unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0)));
             let clip =
                 tile.and_then(|t| q.native_hist.as_ref().map(|h| &h.masks[t.tile_id as usize]));
+            let mut unit_sketch = clip
+                .filter(|m| !matches!(m, ClipMask::Empty))
+                .map(|_| DdSketch::new());
             let mut unit_hist = q
                 .output
                 .histogram
@@ -2141,13 +2193,15 @@ impl Engine {
             // VM would display. The fused path serves display-only R32UI strips.
             let r32ui_only = q.output.format == PixelFormat::R32ui
                 && unit_hist.is_none()
+                && unit_sketch.is_none()
                 && !histogram_only;
             let fused = if r32ui_only {
                 rg_kernel::R32uiPlan::compile(&q.program)
             } else {
                 None
             };
-            let camera_hist = clip.is_some() && unit_hist.is_some();
+            // A sketch exists exactly for camera units with a non-empty clip mask.
+            let camera_hist = unit_sketch.is_some();
             debug_assert!(!histogram_only || camera_hist);
             let mut evaluate = |views: &[RowView<'_>], x0: usize, row: &mut [u8]| {
                 if fused.as_ref().is_some_and(|p| p.write_row(views, x0, row)) {
@@ -2277,12 +2331,14 @@ impl Engine {
                     evaluate(&row_views, 0, &mut out[local_y * w * bpp..(local_y + 1) * w * bpp]);
                 }
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
-                let hist = unit_hist.as_mut().expect("camera histogram unit");
-                // Native camera histogram: count only the clip mask's visible pixel
-                // centres, one row at a time in left-to-right order, so the f64 sum of
-                // each strip is independent of how its bytes arrived.
+                let sketch = unit_sketch.as_mut().expect("camera analytics unit");
+                // Native camera analytics: count only the clip mask's visible pixel
+                // centres, one row at a time in left-to-right order, so each strip's
+                // fixed-bin f64 sum is independent of how its bytes arrived. The
+                // sketch and its moments are integer accumulators and need no order.
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
-                let mut strip_hist = rg_kernel::HistogramStrip::new(hist);
+                let mut strip_hist =
+                    rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
                 let mut row_views = vec![RowView::Invalid; q.inputs.len()];
                 for local_y in 0..h {
                     let full = [0..w as u32];
@@ -2403,6 +2459,7 @@ impl Engine {
                 q.output.format,
                 deps_keys,
                 unit_hist,
+                unit_sketch,
             )
         };
 
@@ -2438,12 +2495,18 @@ impl Engine {
             q.completed_units.insert(unit_id);
             q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
-            if let Some(h) = unit_hist {
-                if let (Some(native), Some(t)) = (&mut q.native_hist, tile) {
-                    native.add_strip(t, out_rect.y0, out_rect.y1, h);
-                } else {
-                    q.hist_partials.insert(unit_id, h);
-                }
+            if let (Some(native), Some(t), Some(sketch)) = (&mut q.native_hist, tile, unit_sketch) {
+                native.add_strip(
+                    t,
+                    out_rect.y0,
+                    out_rect.y1,
+                    TileAnalytics {
+                        histogram: unit_hist,
+                        sketch,
+                    },
+                );
+            } else if let Some(h) = unit_hist {
+                q.hist_partials.insert(unit_id, h);
             }
             if !histogram_only && q.stats.first_emit_at_block_bytes.is_none() {
                 q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);

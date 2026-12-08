@@ -254,8 +254,31 @@ export interface RunStats {
   peakArenaBytes: number;
   [key: string]: number;
 }
+/** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
+export interface ViewportSketch {
+  /** Finite visible pixels and masked, nodata or non-finite visible pixels. */
+  valid: number;
+  invalid: number;
+  /** Exact extrema and moments. NaN when `valid` is 0. */
+  min: number;
+  max: number;
+  mean: number;
+  stddev: number;
+  /** DDSketch percentiles (at most 0.39% relative error). */
+  p2: number;
+  p50: number;
+  p98: number;
+  /** 64 counts re-binned over the current `[vmin, vmax]` stretch. */
+  bins: number[];
+}
 export interface DoneMessage {
   type: "done";
+  /** `RastergeistClient.renderId` of the render this completes. */
+  viewportId?: number;
+  /** Native renders only; null for patches or before WASM produced a sketch. */
+  sketch?: ViewportSketch | null;
+  /** 64 CSS colours sampled from the active ramp, one per sketch bin. */
+  rampColors?: string[];
   stats: RunStats;
   firstEmitMs: number | null;
   elapsedMs: number;
@@ -269,7 +292,24 @@ export interface FallbackMessage { type: "fallback"; reason: string; }
 export interface ErrorMessage { type: "error"; message: string; error?: unknown; }
 export interface TileLabel { key: string; x: number; y: number; rows: number; h: number; [key: string]: unknown; }
 export interface ManifestLabelsMessage { type: "manifestLabels"; labels: TileLabel[]; }
-export interface StyledMessage { type: "nativeStyled"; rows: number; uploads: number; gets: number; }
+export interface StyledMessage {
+  type: "nativeStyled";
+  rows: number;
+  uploads: number;
+  gets: number;
+  viewportId?: number;
+  /** The completed sketch re-binned over the new stretch, without SIMD rows or GETs. */
+  bins?: number[] | null;
+  rampColors?: string[];
+  styleMs?: number;
+}
+/** Latest render's sketch, emitted on completion and again after each restyle re-bin. */
+export interface SketchEvent {
+  viewportId: number;
+  reason: "done" | "styled";
+  sketch: ViewportSketch;
+  rampColors: string[];
+}
 export interface ViewMessage { type: "nativeView"; rowStreaming: boolean; proof?: ProofCounters; }
 export interface CancelledMessage { type: "cancelled"; }
 export interface PixelsMessage {
@@ -296,6 +336,7 @@ export interface RastergeistEventMap {
   styled: [StyledMessage];
   view: [ViewMessage];
   cancelled: [CancelledMessage];
+  sketch: [SketchEvent];
 }
 export type RastergeistEvent = keyof RastergeistEventMap;
 
@@ -308,6 +349,10 @@ export declare class RastergeistClient {
   /** Last options passed to `render` (without forceReplay/coldReload), with style merged in. */
   lastRenderOpts: RenderOptions | null;
   lastStyle: NormalizedStyle;
+  /** Incremented by each `render`; sent to the worker as `viewportId`. */
+  readonly renderId: number;
+  /** Latest completed native viewport sketch (null until one completes, reset by `render`). */
+  readonly sketch: ViewportSketch | null;
 
   /** Transfers control of `canvas` to the worker; resolves on the worker's `ready`. */
   init(canvas: HTMLCanvasElement | OffscreenCanvas, opts?: InitOptions): Promise<{ renderer: "webgl2" | "2d" }>;
@@ -328,6 +373,8 @@ export declare class RastergeistClient {
   cancelPendingRender(): void;
   /** Live restyle: zero-GET GPU update in native mode, re-render in patches mode. Returns the merged style. */
   setStyle(style: StyleOptions): NormalizedStyle | null;
+  /** `setStyle` to the latest sketch's P2–P98. Null if there is no non-empty sketch. */
+  autoStretch(): NormalizedStyle | null;
   setMeshOverlay(enabled: boolean): boolean;
   /** Releases one network chunk in Slow-Mo `"step"` mode. */
   step(): boolean;
