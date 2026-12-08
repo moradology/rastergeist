@@ -217,7 +217,7 @@ impl BlockState {
         match self {
             Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
             Self::Complete { spec, buf, .. } => {
-                let stride = spec.row_stride_bytes();
+                let stride = buf.len().checked_div(spec.height as usize).unwrap_or(0);
                 &buf[rows.start as usize * stride..rows.end as usize * stride]
             }
         }
@@ -1084,14 +1084,17 @@ impl Engine {
                     self.cfg.arena_bytes,
                 ),
             };
+            let plan_res = plan_res.and_then(|plan| {
+                let sim = plan.simulate_min(self.cfg.arena_bytes)?;
+                Ok((plan, sim))
+            });
             match plan_res {
-                Ok(plan) => {
+                Ok((plan, sim)) => {
                     self.native_stats.tiles_scheduled = plan
                         .units
                         .iter()
                         .filter(|u| u.native_tile.is_some() && u.output_rect.y0 == 0)
                         .count() as u64;
-                    let sim = plan.simulate_min(self.cfg.arena_bytes);
                     q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
                     q.stats.min_sim = Some(sim);
                     q.stats.resolved_ifd = plan
@@ -1233,8 +1236,10 @@ impl Engine {
                 let plan = self.query.as_ref().unwrap().plan.as_ref().unwrap();
                 missing_blocks
                     .iter()
-                    .map(|k| plan.blocks[k].spec.total_decoded_bytes())
-                    .sum()
+                    .try_fold(0usize, |sum, k| {
+                        sum.checked_add(plan.blocks[k].spec.total_decoded_bytes()?)
+                            .ok_or(FormatError::BlockTooLarge)
+                    })?
             };
             // Execution is serial: reserving every future strip here would starve unrelated
             // tiles of fetch capacity. Allow one output alongside all pinned physical blocks.
@@ -1256,7 +1261,7 @@ impl Engine {
                     let rem = (pb.use_positions.len() - pos) as u32;
                     (pb.offset, pb.compressed_len, pb.spec, rem)
                 };
-                let alloc_bytes = pb_spec.total_decoded_bytes();
+                let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
                 let decoder = StreamBlockDecoder::with_buffer(pb_spec, buf)?;
                 self.tick += 1;

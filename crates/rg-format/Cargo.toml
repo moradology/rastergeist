@@ -12,3 +12,9 @@ cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
 flate2.workspace = true
 thiserror.workspace = true
+ruzstd.workspace = true
+twox-hash.workspace = true
+
+[dev-dependencies]
+weezl = "0.1"
+zstd = { version = "0.13", default-features = false }
