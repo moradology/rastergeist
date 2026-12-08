@@ -182,3 +182,28 @@ export function gpu(fault = {}) {
   state.gl = new Proxy(gl, { get: (obj, k) => obj[k] ?? (k === k.toUpperCase() ? k : () => {}) });
   return state;
 }
+
+// Mosaic manifest v2: [magic, version] + the single-view header, then 84 B records
+// whose last word is the painter scene. Positions equal pixel coordinates.
+export function mosaicManifest(records, size = 4) {
+  const nv = 4, ni = 6, vertices = 32 + 84*records.length;
+  const bytes = new Uint8Array(vertices + records.length*(nv*24+ni*2));
+  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
+  word(0, 0x52474d32); word(4, 2); word(8, records.length); word(12, 1); word(28, records.length*nv);
+  records.forEach(({ scene, tx = 0, level = 0, corners }, i) => {
+    const p = 32+84*i;
+    word(p, i); word(p+8, tx); word(p+16, size); word(p+20, size);
+    word(p+40, i*nv); word(p+44, nv); word(p+48, i*ni); word(p+52, ni);
+    const uv = [[0,0],[size,0],[0,size],[size,size]];
+    const positions = corners ?? uv;
+    const xs = positions.map(([x]) => x), ys = positions.map(([,y]) => y);
+    [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].forEach((v, j) => dv.setFloat32(p+56+4*j, v, true));
+    word(p+72, level); word(p+76, 1); word(p+80, scene);
+    positions.forEach(([x, y], k) => {
+      const v = vertices + 24*(i*nv+k);
+      dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
+      dv.setFloat32(v+16, uv[k][0], true); dv.setFloat32(v+20, uv[k][1], true);
+    });
+  });
+  return bytes;
+}

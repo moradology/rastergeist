@@ -116,6 +116,9 @@ const activeControllers = new Map();
 let native = null;
 let nativeMode = false;
 let lastQuery = null;
+// During a nearest -> bilinear repair, keep drawing the last seamless nearest
+// frame until the missing neighbouring texels have been validated and uploaded.
+let waitingForFilterDonors = false;
 let sketchReady = false;
 let rampColors = [];
 let contextState = "active", hidden = false, generation = 0;
@@ -430,12 +433,15 @@ function liveCounters() {
     warpPx: s[1],
     visible: s[3],
     strips: s[5],
-    rows: s[6],
+    rows: s[6] + (native?.retainedRows ?? 0),
+    retainedRows: native?.retainedRows ?? 0,
     verts: s[7],
     error: s[9] / 1e6,
     firstBytes: s[10],
     blockLen: s[11],
     resident: native?.tiles.size ?? 0,
+    residentCoveredTilesSkipped: wasm.rg_resident_tiles_skipped(handle),
+    residentHiddenTiles: wasm.rg_resident_hidden_tiles(handle),
     gpuBytes: ledger.bytes, peakGpuBytes: ledger.peak, gpuBudgetBytes: byteCap,
     generation, ...quality(),
     lookupBytes: native?.cpuBytes ?? 0,
@@ -758,6 +764,7 @@ function retireRun() {
 
 function abortActive() {
   retireRun();
+  native?.abandonPartialRows();
   for (const ctrl of activeControllers.values()) ctrl.abort();
   activeControllers.clear();
   if (wasm && handle) {
@@ -765,7 +772,7 @@ function abortActive() {
   }
 }
 
-function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
+function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   let ptr = 0;
   try {
     if (rgbIrBytes) {
@@ -859,7 +866,7 @@ function exactAt(x, y) {
 // readout. Pure reads: no draw is requested and no query is touched.
 function inspectAt(x, y) {
   const gpu = nativeMode && native && contextState === "active" ? native.lookup(x, y) : null;
-  return { gpu, exact: exactAt(x, y) };
+  return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
 }
 
 // Header-only probe: parse each source's TIFF header (no pixel blocks) and report its
@@ -945,7 +952,17 @@ async function probe(msg) {
   }
 }
 
-async function submit(msg) {
+function refreshMosaicFilter() {
+  if (lastQuery?.type !== "nativeMosaic3857" || !native?.bilinear || !wasm.rg_resident_filter_refresh(handle)) {
+    return false;
+  }
+  // Reuse the current render id, formula, textures, and engine cache. A style
+  // edit must never replay a cold-load demonstration or discard a partial tile.
+  void submit({ ...lastQuery, coldReload: false, forceReplay: false }, true);
+  return true;
+}
+
+async function submit(msg, filterUpgrade = false) {
   lastQuery = msg;
   if (contextState === "failed") {
     restorePending = true;
@@ -958,7 +975,7 @@ async function submit(msg) {
     if (msg !== lastQuery || epoch !== generation || hidden) return;
     if (NATIVE_TYPES.includes(msg.type) && capabilities.reason) {
       fallback(msg, capabilities.reason);
-    } else runQuery(msg);
+    } else runQuery(msg, filterUpgrade);
   } catch (err) {
     if (msg !== lastQuery || epoch !== generation || hidden) return;
     abortActive();
@@ -1210,11 +1227,12 @@ self.onmessage = async (ev) => {
       if (native && contextState === "active" && !hidden && nativeMode) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
-        updateStyle(lastQuery);
+        updateStyle(waitingForFilterDonors ? { ...lastQuery, resample: 0 } : lastQuery);
         const bins = sketchReady ? sketchBins(lastQuery) : null;
         const styleMs = performance.now() - start;
         self.postMessage({ type: "nativeStyled", bins, rampColors, styleMs, viewportId: lastQuery.viewportId, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets });
+        refreshMosaicFilter();
       }
     }
     return;
@@ -1329,7 +1347,8 @@ function configureTransport(url, sourceId, fetchId) {
   if (fetchId !== undefined) wasm.rg_set_fetch_transport(handle, fetchId, kind === "h2");
 }
 
-function runQuery(msg) {
+function runQuery(msg, filterUpgrade = false) {
+  waitingForFilterDonors = filterUpgrade;
   const slowMo = msg.slowMo ?? "off";
   const cold = Boolean(msg.coldReload);
   const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
@@ -1417,6 +1436,7 @@ function runQuery(msg) {
       return fallback(msg, error.message);
     }
     native.byteCap = byteCap;
+    native.retainedRows = 0;
     native.maxTaps = tapLevels[level];
     meshOverlay = msg.mesh ?? true;
     if (capabilities.tier !== "desktop") {
@@ -1574,7 +1594,10 @@ function runQuery(msg) {
 
     try {
       if (mosaic) {
-        const have = native.have();
+        const have = native.have(true);
+        // have() encoded the requested filter for planning. Keep sampling with
+        // nearest until every donor in the replacement manifest is ready.
+        if (filterUpgrade) native.bilinear = false;
         wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
         qid = withWasmArray(Uint32Array, bindings, (bindingPtr) =>
           withWasmArray(Uint32Array, mosaic.counts, (countPtr) =>
@@ -1734,6 +1757,21 @@ function runQuery(msg) {
       }
       if (step.done) {
         manifestJob = null;
+        const frontiers = [];
+        for (let id = 0; id < native.visible.length; id++) {
+          const t = native.visible[id];
+          if (!t?.genRows || (t.complete && !t.values)) continue;
+          frontiers.push(id, t.genRows);
+          // The final row of an unvalidated block retains its decoder dependency.
+          if (!t.complete) native.retainedRows += Math.min(t.genRows, t.h - 1);
+        }
+        if (frontiers.length && !withWasmArray(Uint32Array, frontiers,
+          ptr => wasm.rg_native_row_frontiers(handle, qid, ptr, frontiers.length / 2))) {
+          throw Error("Invalid native manifest row frontiers");
+        }
+        // A restyle may have arrived before this nearest plan published its
+        // footprint. Only now can the planner tell us whether it omitted a donor.
+        if (mosaic && refreshMosaicFilter()) return false;
         labelsDue = 0;
         requestDraw();
         self.postMessage({ type: "nativeView", viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
@@ -1830,6 +1868,27 @@ function runQuery(msg) {
           dispatchOnly();
           break;
         }
+      } else if (code === 8) {
+        slice.measure(() => {
+          if (!wasm.rg_resident_analytics_request(handle, rectPtr)) throw Error("Missing resident analytics request");
+          const [id, y, rows, w] = new Uint32Array(memory.buffer, rectPtr, 4);
+          const tile = native.visible[id];
+          if (!tile?.complete || !tile.values || tile.w !== w || y + rows > tile.h) {
+            throw Error("Resident analytics differ from committed texture");
+          }
+          const words = tile.values.subarray(y * w, (y + rows) * w);
+          const supply = ptr => wasm.rg_supply_resident_analytics(handle, qid, id, y, ptr, words.length);
+          // Network ingest and polling run synchronously between event loop turns.
+          // Use the existing slab, with a temporary buffer only for a very wide row.
+          let accepted;
+          if (words.byteLength <= INGEST_SLAB_BYTES) {
+            new Uint32Array(memory.buffer, ingestPtr, words.length).set(words);
+            accepted = supply(ingestPtr);
+          } else {
+            accepted = withWasmArray(Uint32Array, words, supply);
+          }
+          if (!accepted) throw Error("Stale resident analytics strip");
+        });
       } else if (code === 7) {
         const token = wasm.rg_last_native_strip(handle, rectPtr);
         try {
@@ -1842,6 +1901,7 @@ function runQuery(msg) {
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
           const start = performance.now();
+          const frontier = native.visible[desc[1]]?.genRows ?? 0;
           const uploaded = native.upload(desc, pixels);
           const work = performance.now() - start;
           slice.charge(work);
@@ -1854,8 +1914,9 @@ function runQuery(msg) {
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
           }
           totals.stripUploads++;
-          totals.rows += desc[6];
-          stripBytes += len;
+          const rows = native.visible[desc[1]].genRows - frontier;
+          totals.rows += rows;
+          stripBytes += rows * desc[7] * 4;
         } finally {
           wasm.rg_release_frag(handle, token);
         }
@@ -1889,9 +1950,12 @@ function runQuery(msg) {
         if (nativeMode) {
           // Settled: commit and reserve the pan cache ring once at the actual drawable size.
           native.commit(canvas.width, canvas.height);
+          if (waitingForFilterDonors) {
+            waitingForFilterDonors = false;
+            updateStyle(lastQuery);
+          }
           requestDraw();
-        }
-        else if (isMap && gl && backBounds) {
+        } else if (isMap && gl && backBounds) {
           // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
           const tmp = frontTex;
           frontTex = backTex;
@@ -1916,6 +1980,8 @@ function runQuery(msg) {
           httpBlockFetches: Number(sv.getBigUint64(48, true)),
           peakArenaBytes: Number(sv.getBigUint64(56, true)),
           resolvedIfd: wasm.rg_last_resolved_ifd(handle),
+          residentCoveredTilesSkipped: wasm.rg_resident_tiles_skipped(handle),
+          residentHiddenTiles: wasm.rg_resident_hidden_tiles(handle),
         };
         // Row-horizon early stop: blocks settled short of their height, rows never
         // inflated, and HTTP ranges cancelled once every block they carried was done.
@@ -2029,7 +2095,7 @@ function runQuery(msg) {
       done = true;
       abortActive();
       if (err instanceof NativeBudgetError) {
-        if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - bufferBytes) });
+        if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - bufferBytes) }, filterUpgrade);
         return fallback(msg, err.message);
       }
       if (viewSeen) {

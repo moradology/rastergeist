@@ -188,6 +188,31 @@ describe("preview first, latest values after await", () => {
     assert.equal(h.calls[0].body.query["eo:cloud_cover"].lte, 50);
   });
 
+  test("build options and dynamic sticky/rank settings are read for the current build", async () => {
+    const net = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl: net.fetchImpl, padFraction: 0 });
+    let sticky = true, revision = 1;
+    const draws = [];
+    const controller = new StacViewportController({ catalog, getBounds: () => VIEW_A,
+      getFilter: () => ({}), sticky: () => sticky, getRankKey: () => revision,
+      render: result => draws.push(result) });
+    catalog.addItems([ITEM_A]);
+    const refresh = controller.refresh();
+    assert.equal(draws.length, 1);
+    revision++;
+    const cleaner = makeItem("clean", ITEM_A.bbox, 0);
+    net.calls[0].respond([cleaner, ITEM_A]);
+    await refresh;
+    assert.equal(draws.at(-1).scenes.at(-1).id, "clean", "post-search build read the new rank key");
+    assert.equal(draws.at(-1).stack.reason, "rank-change");
+    assert.equal(controller.build().stack.kept, 2);
+    sticky = false;
+    assert.equal(controller.build().stack.mode, "ranked");
+    assert.equal(controller.build(undefined, { sticky: true }).stack.kept, 2);
+    assert.equal(controller.build(undefined, false).stack.mode, "ranked", "legacy flag");
+    assert.equal(controller.build(VIEW_A, { rankKey: "season" }).stack.reason, "rank-change");
+  });
+
   test("an empty, uncovered viewport is not rendered empty while its search runs", async () => {
     const h = harness();
     const p = h.controller.refresh();

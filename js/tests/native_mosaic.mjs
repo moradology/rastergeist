@@ -29,8 +29,8 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
     for (let i = 0; ; i++) {
       const f = await request("pixels", { type: "readPixels" });
       const taps = f.counters?.maxTaps;
-      if ((taps === undefined || taps === 24) && f.width === query.width) return f.pixels;
-      if (i >= 100) throw Error(`Renderer did not recover full quality (maxTaps ${taps}, width ${f.width})`);
+      if ((taps === undefined || taps === 24) && f.width === query.width && f.height === query.height) return f.pixels;
+      if (i >= 100) throw Error(`Renderer did not recover full quality (maxTaps ${taps}, ${f.width}×${f.height})`);
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   };
@@ -70,11 +70,14 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   const before = await frame();
   const bottom = { ...scenes[0], url: scenes[0].url + "?inserted=1" };
   const inserted = await request("done", { ...panned, scenes: [bottom, ...scenes] });
-  // The copy lies beneath identical valid data in resident textures, so
-  // dynamic coverage may cancel any of its tiles before they are fetched.
-  if (inserted.fragsEmitted > bottomUploads || inserted.fetchedUrls.length !== 1 ||
+  // Its fine tiles coincide with the opaque resident bottom painter. Only
+  // uncullable border/overview work may upload. Compare with the single-layer
+  // control and still verify every framebuffer byte below.
+  if (inserted.fragsEmitted >= bottomUploads ||
+      inserted.proof.residentCoveredTilesSkipped <= warmPan.proof.residentCoveredTilesSkipped ||
+      inserted.fetchedUrls.length !== 1 ||
       inserted.fetchedUrls[0] !== bottom.url) {
-    throw Error("Insertion should fetch and upload only the new source");
+    throw Error("Insertion failed to reuse resident coverage or fetched an existing source");
   }
   const after = await frame();
   if (!after.every((v, i) => v === before[i])) throw Error("Insertion changed existing painters");

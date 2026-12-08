@@ -113,8 +113,10 @@ export interface MosaicSceneSpec {
   inputs: MosaicInputSpec[];
   /** EPSG:3857 envelope `[minX, minY, maxX, maxY]` used by the engine for off-screen scene culling. */
   bounds3857?: [number, number, number, number];
-  /** STAC item identifier. */
+  /** STAC item identifier, unique within its collection. */
   id: string;
+  /** STAC collection identifier, when supplied by the item. */
+  collection?: string;
   /** Native CRS EPSG code (e.g. `32610`, `32611`), if declared on the STAC item. */
   epsg: number | null;
   /** Cloud cover percentage from `eo:cloud_cover`, if present. */
@@ -539,10 +541,35 @@ export function filterAndOrderStacItems(
   return orderStacItems(items, filter, perCallMeta());
 }
 
+/** STAC ids are unique inside a collection. Prefix its length to keep the pair unambiguous. */
+function itemKey(item: { id: string; collection?: string }): string {
+  const collection = item.collection ?? "";
+  return `${collection.length}:${collection}${item.id}`;
+}
+
+function comparePriority(a: StacItem, b: StacItem, sortBy: StacMosaicFilter["sortBy"], metaOf: MetaLookup): number {
+  const metaA = metaOf(a);
+  const metaB = metaOf(b);
+  const cloudA = metaA.cloud ?? Number.POSITIVE_INFINITY;
+  const cloudB = metaB.cloud ?? Number.POSITIVE_INFINITY;
+  const tsA = metaA.timestamp ?? Number.NEGATIVE_INFINITY;
+  const tsB = metaB.timestamp ?? Number.NEGATIVE_INFINITY;
+
+  if (sortBy === "newest") {
+    if (tsA !== tsB) return tsB - tsA;
+    if (cloudA !== cloudB) return cloudA - cloudB;
+  } else {
+    if (cloudA !== cloudB) return cloudA - cloudB;
+    if (tsA !== tsB) return tsB - tsA;
+  }
+  return a.id.localeCompare(b.id) || (a.collection ?? "").localeCompare(b.collection ?? "");
+}
+
 function orderStacItems(
   items: readonly StacItem[],
   filter: StacMosaicFilter,
   metaOf: MetaLookup,
+  pins?: ReadonlyMap<string, number>,
 ): StacItem[] {
   const {
     maxCloudCover,
@@ -588,21 +615,11 @@ function orderStacItems(
   // Sort best-first (highest priority at index 0) so deduplication and maxScenes
   // keep the highest-priority candidates deterministically.
   const bestFirst = [...filtered].sort((a, b) => {
-    const metaA = metaOf(a);
-    const metaB = metaOf(b);
-    const cloudA = metaA.cloud ?? Number.POSITIVE_INFINITY;
-    const cloudB = metaB.cloud ?? Number.POSITIVE_INFINITY;
-    const tsA = metaA.timestamp ?? Number.NEGATIVE_INFINITY;
-    const tsB = metaB.timestamp ?? Number.NEGATIVE_INFINITY;
-
-    if (sortBy === "newest") {
-      if (tsA !== tsB) return tsB - tsA;
-      if (cloudA !== cloudB) return cloudA - cloudB;
-    } else {
-      if (cloudA !== cloudB) return cloudA - cloudB;
-      if (tsA !== tsB) return tsB - tsA;
-    }
-    return a.id.localeCompare(b.id);
+    // Pins precede both grid-code deduplication and the scene cap.
+    const pinA = pins?.get(itemKey(a)) ?? -1;
+    const pinB = pins?.get(itemKey(b)) ?? -1;
+    if (pinA !== pinB) return pinB - pinA;
+    return comparePriority(a, b, sortBy, metaOf);
   });
 
   let selected: StacItem[];
@@ -656,6 +673,7 @@ function buildMosaicWithMeta(
   items: readonly StacItem[],
   opts: BuildMosaicOptions,
   metaOf: MetaLookup,
+  pins?: ReadonlyMap<string, number>,
 ): BuiltMosaic {
   const assetKeys = opts.assets && opts.assets.length > 0 ? [...opts.assets] : ["red", "nir"];
   if (assetKeys.length > MAX_SCENE_INPUTS) {
@@ -673,8 +691,11 @@ function buildMosaicWithMeta(
             : assetKeys,
         },
         metaOf,
+        pins,
       )
-    : [...items];
+    : pins?.size
+      ? [...items].sort((a, b) => (pins.get(itemKey(a)) ?? -1) - (pins.get(itemKey(b)) ?? -1))
+      : [...items];
 
   const excluded: ExcludedScene[] = [];
   type Candidate = Omit<MosaicSceneSpec, "painterOrder">;
@@ -718,6 +739,7 @@ function buildMosaicWithMeta(
       inputs,
       ...(bounds3857 ? { bounds3857 } : {}),
       id: item.id,
+      ...(item.collection ? { collection: item.collection } : {}),
       epsg: extractEpsg(item),
       cloudCover: meta.cloud,
       datetime: item.properties?.datetime ?? null,
@@ -811,13 +833,13 @@ export interface LazyStacCatalogOptions {
   limit?: number;
   query?: Record<string, Record<string, unknown>>;
   datetime?: string;
-  /** Fractional padding added to each queried EPSG:3857 viewport (default: 0.25). */
+  /** Prefetch margin for an uncovered viewport (default: 0.25). Covered cells never trigger padding-only queries. */
   padFraction?: number;
   fetchImpl?: typeof fetch;
   /**
    * Maximum cached items (default: 2000). Beyond it the least-recently-used items (inserted,
-   * re-fetched or returned by `visibleItems` least recently) are evicted, and every covered
-   * region whose search returned an evicted item stops counting as covered.
+   * re-fetched or returned by `visibleItems` least recently) are evicted. An evicted
+   * footprint invalidates its cells in every search that returned the item.
    */
   maxItems?: number;
   /**
@@ -860,11 +882,54 @@ export interface EnsureCoverageOptions extends CoverageQuery {
 }
 
 export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
+  /** Pin visible scenes above newcomers (default: false for direct builds, true in the viewport controller). */
+  sticky?: boolean;
+  /** Formula identity; changing it resets scene pins. */
+  formula?: string;
+  /** Additional caller identity for a ranking configuration or formula. */
+  rankKey?: string | number;
   /** Restrict the cached items to those matching these search parameters (see `visibleItems`). */
   query?: CoverageQuery;
 }
 
-export interface EnsureCoverageResult {
+export interface SceneStackInfo {
+  mode: "sticky" | "ranked";
+  reason: "initial" | "pan" | "rank-change" | "rerank" | "ranked";
+  /** Number of active scenes retained in their previous priority order. */
+  kept: number;
+  /** Alias of kept for telemetry. */
+  pinned: number;
+  /** Displayed scenes without a retained pin in this build. */
+  appended: number;
+  /** Previously displayed scenes absent from this build. */
+  dropped: number;
+  /** Displayed scenes below at least one worse-ranked displayed scene. */
+  outranked: number;
+  pinnedIds: string[];
+  appendedIds: string[];
+  /** Painter indices are unambiguous even when two collections share a STAC item id. */
+  pinnedOrders: number[];
+  appendedOrders: number[];
+}
+
+export interface BuiltVisibleMosaic extends BuiltMosaic {
+  stack: SceneStackInfo;
+}
+
+/** Counts use the grid of the request. A zoom-out can count child cells when
+ * combining cached coverage from different levels (up to two levels deeper). */
+export interface StacCellDelta {
+  /** Cells served from cache or an existing search. */
+  cellsSaved: number;
+  /** Cells already covered by cached search results. */
+  cellsHit: number;
+  /** Newly requested cells (adjacent cells may share a POST). */
+  cellsQueried: number;
+  /** Cells served by an existing in-flight request. */
+  cellsShared: number;
+}
+
+export interface EnsureCoverageResult extends StacCellDelta {
   fetched: boolean;
   /** True when this call joined a search another caller had already started. */
   shared: boolean;
@@ -885,9 +950,119 @@ interface SearchParams {
   request: Omit<StacSearchRequest, "bbox">;
 }
 
+type Rect = [number, number, number, number];
+
+/** Finest discovery grid: 2^14 cells per side, each approximately 2.45 km wide. */
+export const MAX_STAC_GRID_LEVEL = 14;
+
+function clippedView(view: readonly number[]): Rect | undefined {
+  if (!view.every(Number.isFinite) || view[0]! > view[2]! || view[1]! > view[3]!) {
+    throw new RangeError("Expected finite, ordered viewport bounds in EPSG:3857");
+  }
+  const bounds: Rect = [Math.max(-ORIGIN_SHIFT, view[0]!), Math.max(-ORIGIN_SHIFT, view[1]!),
+    Math.min(ORIGIN_SHIFT, view[2]!), Math.min(ORIGIN_SHIFT, view[3]!)];
+  return bounds[0] < bounds[2] && bounds[1] < bounds[3] ? bounds : undefined;
+}
+
+function gridLevel(view: Rect): number {
+  const extent = Math.max(view[2] - view[0], view[3] - view[1]);
+  // An unpadded viewport intersects at most two cells per axis.
+  return Math.min(MAX_STAC_GRID_LEVEL, Math.max(0, Math.floor(Math.log2(2 * ORIGIN_SHIFT / extent))));
+}
+
+function cellBounds(cells: Rect, level: number): Rect {
+  const count = 2 ** level, size = 2 * ORIGIN_SHIFT / count;
+  const meters = (i: number) => (i - count / 2) * size;
+  return [meters(cells[0]), meters(cells[1]), meters(cells[2]), meters(cells[3])];
+}
+
+function cellRect(bounds: readonly number[], level: number, contained = false): Rect {
+  const count = 2 ** level, size = 2 * ORIGIN_SHIFT / count;
+  const edge = (meters: number, ceil: boolean) => {
+    // Verify candidate edges in world coordinates. Adding count/2 to a float
+    // can otherwise erase tiny remainders immediately west of a grid line.
+    let i = Math.floor(meters / size + count / 2);
+    if ((i - count / 2) * size > meters) i--;
+    if ((i + 1 - count / 2) * size <= meters) i++;
+    if (ceil && (i - count / 2) * size < meters) i++;
+    return Math.max(0, Math.min(count, i));
+  };
+  return [edge(bounds[0]!, contained), edge(bounds[1]!, contained),
+    edge(bounds[2]!, !contained), edge(bounds[3]!, !contained)];
+}
+
+/** Move a dyadic rectangle between levels, retaining only complete cells on coarsening. */
+function atLevel(rect: Rect, from: number, to: number): Rect {
+  const scale = 2 ** (to - from);
+  return [Math.ceil(rect[0] * scale), Math.ceil(rect[1] * scale),
+    Math.floor(rect[2] * scale), Math.floor(rect[3] * scale)];
+}
+
+function cellCount(rectangles: Rect[]): number {
+  return rectangles.reduce((sum, [w, s, e, n]) => sum + Math.max(0, e - w) * Math.max(0, n - s), 0);
+}
+
+/** Disjoint horizontal strips above/below the overlap and side strips alongside it. */
+function subtractCells(rectangles: Rect[], covered: Rect): Rect[] {
+  const remaining: Rect[] = [];
+  for (const rect of rectangles) {
+    const [w, s, e, n] = rect;
+    const left = Math.max(w, covered[0]), right = Math.min(e, covered[2]);
+    const bottom = Math.max(s, covered[1]), top = Math.min(n, covered[3]);
+    if (left >= right || bottom >= top) {
+      remaining.push(rect);
+      continue;
+    }
+    if (s < bottom) remaining.push([w, s, e, bottom]);
+    if (top < n) remaining.push([w, top, e, n]);
+    if (w < left) remaining.push([w, bottom, left, top]);
+    if (right < e) remaining.push([right, bottom, e, top]);
+  }
+  return remaining;
+}
+
+/** Merge each row's adjacent runs, then extend matching runs into the next row.
+ * Sweep only the y edges where membership changes, even on a world-wide query. */
+function rowRuns(rects: Rect[]): Rect[] {
+  if (rects.length < 2) return rects;
+  const cuts = [...new Set(rects.flatMap(r => [r[1], r[3]]))].sort((a, b) => a - b);
+  const out: Rect[] = [];
+  let previous = new Map<string, Rect>();
+  for (let i = 1; i < cuts.length; i++) {
+    const south = cuts[i - 1]!, north = cuts[i]!;
+    const intervals = rects.filter(r => r[1] <= south && r[3] >= north).sort((a, b) => a[0] - b[0]);
+    const current = new Map<string, Rect>();
+    for (let j = 0; j < intervals.length;) {
+      const first = intervals[j++]!;
+      const west = first[0];
+      let east = first[2];
+      while (j < intervals.length && intervals[j]![0] <= east) east = Math.max(east, intervals[j++]![2]);
+      const key = west + "/" + east;
+      const run = previous.get(key);
+      if (run) {
+        run[3] = north;
+        current.set(key, run);
+      } else {
+        const next: Rect = [west, south, east, north];
+        out.push(next);
+        current.set(key, next);
+      }
+    }
+    previous = current;
+  }
+  return out;
+}
+
+function emptyDelta(): StacCellDelta {
+  return { cellsHit: 0, cellsQueried: 0, cellsShared: 0, cellsSaved: 0 };
+}
+
 interface CoveredRegion {
+  level?: number;
+  /** Remaining covered grid rectangles. Absent for caller-seeded, exact bounds. */
+  cells?: Rect[];
   bounds: [number, number, number, number];
-  /** Ids the region's search returned; evicting any of them invalidates the region. */
+  /** Ids the region's search returned; eviction invalidates the item's overlapping cells. */
   itemIds: Set<string>;
   params: SearchParams;
   /** The search returned every match (not truncated by its `limit`). */
@@ -901,20 +1076,21 @@ interface CachedItem {
 }
 
 interface InFlightSearch {
+  level: number;
   /** Request parameters other than the bbox; only identical searches (`params.key`) are shared. */
   params: SearchParams;
-  /** Padded EPSG:3857 bounds the search covers. */
-  bounds: [number, number, number, number];
+  /** Half-open integer cell rectangle reserved by this request. */
+  cells: Rect;
   controller: AbortController;
   waiters: number;
   settled: boolean;
-  promise: Promise<EnsureCoverageResult>;
+  promise: Promise<number>;
 }
 
 /**
- * In-memory spatial cache of discovered `StacItem`s keyed by `id` for lazy global
- * pan/zoom coverage. Tracks queried EPSG:3857 regions so panning within already-covered
- * bounds makes 0 STAC API calls, and strictly pre-filters items by bbox intersection
+ * In-memory spatial cache of discovered `StacItem`s keyed by collection and id for lazy global
+ * pan/zoom coverage. Subtracts previously searched Web Mercator cells from the viewport
+ * before making STAC API calls, and strictly pre-filters items by bbox intersection
  * before building `render({ mosaic })` payloads so the engine never probes off-screen COGs.
  *
  * Invariants:
@@ -925,9 +1101,9 @@ interface InFlightSearch {
  *   only if it was searched with exactly the same parameters, or if its search was complete (not
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
- *   also counts only while every item its search returned is still cached; evicting one drops it.
- * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
- *   in-flight search's padded bounds (exactly the same search parameters) share it.
+ *   covers a cell only while the matching items returned there remain cached.
+ * - Concurrent `ensureCoverage` calls with identical parameters join searches for overlapping
+ *   cells. The uncovered cells become disjoint rectangular POSTs.
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
  *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
@@ -936,7 +1112,7 @@ interface InFlightSearch {
  */
 export class LazyStacCatalog {
   private readonly endpoint: string;
-  private readonly collections: string[];
+  private collections: string[];
   private readonly limit: number;
   private readonly baseQuery?: Record<string, Record<string, unknown>>;
   private readonly baseDatetime?: string;
@@ -952,19 +1128,32 @@ export class LazyStacCatalog {
   private fetchedRegions: CoveredRegion[] = [];
   private readonly inFlight = new Set<InFlightSearch>();
   private readonly metaOf: MetaLookup = (item) => {
-    const entry = this.itemsById.get(item.id);
+    const entry = this.itemsById.get(itemKey(item));
     return entry && entry.item === item ? entry.meta : computeItemMeta(item);
   };
-  public stacQueries = 0;
-  public cacheHits = 0;
+  private pins = new Map<string, number>();
+  private pinKey = "";
+  private rerankRequested = false;
+  private recentDelta = emptyDelta();
+  private totalDelta = emptyDelta();
+  /** Cell counts for the most recently started ensureCoverage call. */
+  get lastDelta(): Readonly<StacCellDelta> { return { ...this.recentDelta }; }
+  /** Cumulative cell counts since the last clear(). */
+  get deltaStats(): Readonly<StacCellDelta> { return { ...this.totalDelta }; }
+  private requestsMade = 0;
+  private cacheOnlyCalls = 0;
+  private sharedCalls = 0;
+  private evictionCount = 0;
+  get stacQueries(): number { return this.requestsMade; }
+  get cacheHits(): number { return this.cacheOnlyCalls; }
   /** `ensureCoverage` calls that joined an in-flight search instead of issuing a POST. */
-  public sharedRequests = 0;
+  get sharedRequests(): number { return this.sharedCalls; }
   /** Items evicted by the `maxItems` bound. */
-  public evictedItems = 0;
+  get evictedItems(): number { return this.evictionCount; }
 
   constructor(opts: LazyStacCatalogOptions = {}) {
     this.endpoint = opts.endpoint ?? EARTH_SEARCH_V1_ENDPOINT;
-    this.collections = opts.collections ?? ["sentinel-2-l2a"];
+    this.collections = [...new Set(opts.collections ?? ["sentinel-2-l2a"])].sort();
     this.limit = opts.limit ?? 40;
     this.baseQuery = opts.query;
     this.baseDatetime = opts.datetime;
@@ -997,15 +1186,27 @@ export class LazyStacCatalog {
     return Array.from(this.itemsById.values(), (entry) => entry.item);
   }
 
+  /** Switch the discovery collections, dropping old coverage, cached scenes and sticky priority. */
+  setCollections(collections: readonly string[]): void {
+    const next = [...new Set(collections)].sort();
+    if (next.length === this.collections.length && next.every((id, i) => id === this.collections[i])) return;
+    this.clear();
+    this.collections = next;
+  }
+
   /** Aborts every in-flight search (waiters reject with an `AbortError`) and empties the cache. */
   clear(): void {
     this.abort();
+    this.rerank();
+    this.rerankRequested = false;
+    this.recentDelta = emptyDelta();
+    this.totalDelta = emptyDelta();
     this.itemsById.clear();
     this.fetchedRegions = [];
-    this.stacQueries = 0;
-    this.cacheHits = 0;
-    this.sharedRequests = 0;
-    this.evictedItems = 0;
+    this.requestsMade = 0;
+    this.cacheOnlyCalls = 0;
+    this.sharedCalls = 0;
+    this.evictionCount = 0;
   }
 
   /** Aborts every in-flight search; all of their waiters reject with an `AbortError`. */
@@ -1017,32 +1218,57 @@ export class LazyStacCatalog {
   }
 
   /**
-   * True when a remembered region contains the viewport and was searched with parameters that
-   * cover `query` (see the class invariants). Pass the same `query` as to `ensureCoverage`.
+   * True when every viewport cell has cached coverage for these search parameters, or the
+   * caller explicitly seeded coverage of the viewport using `addItems`.
    */
   isCovered(
     viewportBounds3857: readonly [number, number, number, number],
     query: CoverageQuery = {},
   ): boolean {
-    return this.coveredBy(viewportBounds3857, this.searchParams(query));
+    const view = clippedView(viewportBounds3857);
+    return !!view && !this.coverage(view, gridLevel(view), this.searchParams(query)).missing.length;
   }
 
-  private coveredBy(
-    viewportBounds3857: readonly [number, number, number, number],
-    params: SearchParams,
-  ): boolean {
-    const regions = this.fetchedRegions;
-    for (let i = regions.length - 1; i >= 0; i--) {
-      const region = regions[i]!;
-      if (bboxContains(region.bounds, viewportBounds3857) && regionCovers(region, params)) {
-        if (i !== regions.length - 1) {
-          regions.splice(i, 1);
-          regions.push(region);
-        }
-        return true;
+  private coverage(view: Rect, target: number, params: SearchParams, force = false) {
+    const targetCells = cellRect(view, target);
+    const envelope = cellBounds(targetCells, target);
+    // Compare mixed-scale claims on one integer lattice. Descend at most two
+    // generations on zoom-out; complete ancestors always satisfy descendants.
+    const limit = Math.min(MAX_STAC_GRID_LEVEL, target + 2);
+    let level = target;
+    for (const r of this.fetchedRegions) {
+      if (regionCovers(r, params) && bboxesIntersect(envelope, r.bounds)) {
+        // Exact addItems seeds may cover only some children of the target cell.
+        const stored = r.level ?? (bboxContains(r.bounds, view) ? target : limit);
+        level = Math.max(level, Math.min(limit, stored));
       }
     }
-    return false;
+    for (const s of this.inFlight) {
+      if (s.params.key === params.key && bboxesIntersect(envelope, cellBounds(s.cells, s.level))) {
+        level = Math.max(level, Math.min(limit, s.level));
+      }
+    }
+    const cells = atLevel(targetCells, target, level);
+    let missing = [cells];
+    if (force) return { cells, missing, level };
+    const touched = new Set<CoveredRegion>();
+    for (let i = this.fetchedRegions.length - 1; i >= 0 && missing.length; i--) {
+      const r = this.fetchedRegions[i]!;
+      if (!regionCovers(r, params) || !bboxesIntersect(envelope, r.bounds)) continue;
+      const before = cellCount(missing);
+      if (r.level === undefined && bboxContains(r.bounds, view)) {
+        missing = []; // addItems() may explicitly seed an exact sub-cell viewport.
+      } else if (r.cells && r.level !== undefined) {
+        for (const covered of r.cells) missing = subtractCells(missing, atLevel(covered, r.level, level));
+      } else {
+        missing = subtractCells(missing, cellRect(r.bounds, level, true));
+      }
+      if (cellCount(missing) < before) touched.add(r);
+    }
+    if (touched.size) {
+      this.fetchedRegions = [...this.fetchedRegions.filter((r) => !touched.has(r)), ...Array.from(touched).reverse()];
+    }
+    return { cells, missing, level };
   }
 
   /**
@@ -1073,17 +1299,22 @@ export class LazyStacCatalog {
     let added = 0;
     for (const item of items) {
       if (!item || typeof item.id !== "string" || !item.id) continue;
-      const prev = this.itemsById.get(item.id);
-      if (prev) this.itemsById.delete(item.id);
-      else added++;
+      const key = itemKey(item);
+      const prev = this.itemsById.get(key);
+      const meta = prev && prev.item === item ? prev.meta : computeItemMeta(item);
+      if (prev) {
+        if (prev.meta.bounds3857?.some((v, i) => v !== meta.bounds3857?.[i]) ||
+            (!prev.meta.bounds3857 && meta.bounds3857)) this.invalidateItem(prev);
+        this.itemsById.delete(key);
+      } else added++;
       const entry: CachedItem = {
         item,
-        meta: prev && prev.item === item ? prev.meta : computeItemMeta(item),
+        meta,
         regions: prev ? prev.regions : new Set<CoveredRegion>(),
       };
-      this.itemsById.set(item.id, entry);
+      this.itemsById.set(key, entry);
       if (region) {
-        region.itemIds.add(item.id);
+        region.itemIds.add(key);
         entry.regions.add(region);
       }
     }
@@ -1098,30 +1329,51 @@ export class LazyStacCatalog {
   ): Promise<EnsureCoverageResult> {
     if (opts.signal?.aborted) throw abortReason(opts.signal);
     const params = this.searchParams(opts);
-    if (!opts.force && this.coveredBy(viewportBounds3857, params)) {
-      this.cacheHits++;
-      return this.result(false, false, 0);
+    const view = clippedView(viewportBounds3857);
+    const delta = emptyDelta();
+    if (!view) {
+      this.recentDelta = delta;
+      return this.result(false, false, 0, delta);
     }
-
-    const spanX = viewportBounds3857[2] - viewportBounds3857[0];
-    const spanY = viewportBounds3857[3] - viewportBounds3857[1];
-    const padX = spanX * this.padFraction;
-    const padY = spanY * this.padFraction;
-    const paddedBounds: [number, number, number, number] = [
-      Math.max(-ORIGIN_SHIFT, viewportBounds3857[0] - padX),
-      Math.max(-ORIGIN_SHIFT, viewportBounds3857[1] - padY),
-      Math.min(ORIGIN_SHIFT, viewportBounds3857[2] + padX),
-      Math.min(ORIGIN_SHIFT, viewportBounds3857[3] + padY),
-    ];
-
+    const targetLevel = gridLevel(view);
+    let grid = this.coverage(view, targetLevel, params, opts.force);
+    if (this.padFraction && grid.missing.length) {
+      const dx = (view[2] - view[0]) * this.padFraction, dy = (view[3] - view[1]) * this.padFraction;
+      const ring = clippedView([Math.max(-ORIGIN_SHIFT, view[0] - dx), Math.max(-ORIGIN_SHIFT, view[1] - dy),
+        Math.min(ORIGIN_SHIFT, view[2] + dx), Math.min(ORIGIN_SHIFT, view[3] + dy)])!;
+      grid = this.coverage(ring, targetLevel, params, opts.force);
+    }
+    let missing = grid.missing;
+    delta.cellsHit = cellCount([grid.cells]) - cellCount(missing);
+    const waits: Promise<number>[] = [];
     for (const search of this.inFlight) {
-      if (search.params.key === params.key && bboxContains(search.bounds, viewportBounds3857)) {
-        this.sharedRequests++;
-        return this.wait(search, opts.signal, true);
-      }
+      if (!missing.length) break;
+      if (search.params.key !== params.key) continue;
+      const rest = subtractCells(missing, atLevel(search.cells, search.level, grid.level));
+      const shared = cellCount(missing) - cellCount(rest);
+      if (!shared) continue;
+      delta.cellsShared += shared;
+      waits.push(this.wait(search, opts.signal));
+      missing = rest;
     }
-    const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
-    return this.wait(this.startSearch(params, paddedBounds, timeoutMs), opts.signal, false);
+    if (delta.cellsShared) this.sharedCalls++;
+    delta.cellsQueried = cellCount(missing);
+    delta.cellsSaved = delta.cellsHit + delta.cellsShared;
+    this.recentDelta = delta;
+    this.totalDelta.cellsHit += delta.cellsHit;
+    this.totalDelta.cellsQueried += delta.cellsQueried;
+    this.totalDelta.cellsShared += delta.cellsShared;
+    this.totalDelta.cellsSaved += delta.cellsSaved;
+    if (!missing.length && !waits.length) {
+      this.cacheOnlyCalls++;
+      return this.result(false, false, 0, delta);
+    }
+    for (const cells of rowRuns(missing)) {
+      const search = this.startSearch(params, cells, grid.level, opts.timeoutMs ?? this.timeoutMs);
+      waits.push(this.wait(search, opts.signal));
+    }
+    const added = await Promise.all(waits);
+    return this.result(true, delta.cellsShared > 0, added.reduce((sum, n) => sum + n, 0), delta);
   }
 
   /**
@@ -1155,8 +1407,9 @@ export class LazyStacCatalog {
     }
     // LRU touch after the scan: re-inserting during iteration would revisit entries.
     for (const entry of hits) {
-      this.itemsById.delete(entry.item.id);
-      this.itemsById.set(entry.item.id, entry);
+      const key = itemKey(entry.item);
+      this.itemsById.delete(key);
+      this.itemsById.set(key, entry);
     }
     return hits.map((entry) => entry.item);
   }
@@ -1164,9 +1417,66 @@ export class LazyStacCatalog {
   buildVisibleMosaic(
     viewportBounds3857: readonly [number, number, number, number],
     opts: BuildVisibleMosaicOptions = {},
-  ): BuiltMosaic {
+  ): BuiltVisibleMosaic {
     const visible = this.visibleItems(viewportBounds3857, opts.query);
-    return buildMosaicWithMeta(visible, opts, this.metaOf);
+    const filter = opts.filter;
+    const key = JSON.stringify([filter, opts.query, opts.assets, opts.bandNames, opts.formula, opts.rankKey], (_, value: unknown) => {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
+      }
+      return value;
+    });
+    const sticky = opts.sticky === true;
+    const sameRank = this.pinKey === key;
+    const pins = sticky && sameRank ? this.pins : undefined;
+    const built = buildMosaicWithMeta(visible, opts, this.metaOf, pins);
+    const reason = this.rerankRequested ? "rerank" : !this.pinKey ? "initial" :
+      !sameRank ? "rank-change" : sticky ? "pan" : "ranked";
+    const stack: SceneStackInfo = { mode: sticky ? "sticky" : "ranked", reason,
+      kept: 0, pinned: 0, appended: 0, dropped: 0, outranked: 0,
+      pinnedIds: [], appendedIds: [], pinnedOrders: [], appendedOrders: [] };
+    const next = new Map<string, number>();
+    // With no filter, input order is the caller's painter priority. Explicit
+    // filter:{} selects the default cloud ranking, including grid deduplication.
+    const inputOrder = filter ? null : new Map(visible.map((item, index) => [itemKey(item), index]));
+    let worstAbove: StacItem | undefined;
+    // Inspect the final, drawable stack, after caps, grid dedup and scale
+    // exclusions. A scene remains outranked on repeated builds if still buried.
+    for (let i = built.scenes.length - 1; i >= 0; i--) {
+      const scene = built.scenes[i]!;
+      const id = itemKey(scene);
+      const item = this.itemsById.get(id)!.item;
+      next.set(id, scene.painterOrder);
+      if (pins?.has(id)) {
+        stack.pinnedIds.push(scene.id);
+        stack.pinnedOrders.push(scene.painterOrder);
+      } else {
+        stack.appendedIds.push(scene.id);
+        stack.appendedOrders.push(scene.painterOrder);
+      }
+      const better = worstAbove && (inputOrder
+        ? inputOrder.get(id)! > inputOrder.get(itemKey(worstAbove))!
+        : comparePriority(item, worstAbove, filter?.sortBy, this.metaOf) < 0);
+      if (better) stack.outranked++;
+      else worstAbove = item;
+    }
+    stack.kept = stack.pinned = stack.pinnedIds.length;
+    if (!stack.pinned) stack.mode = "ranked";
+    stack.appended = stack.appendedIds.length;
+    for (const id of this.pins.keys()) if (!next.has(id)) stack.dropped++;
+    if (next.size || this.pins.size) {
+      this.pinKey = key;
+      this.rerankRequested = false;
+    }
+    this.pins = next;
+    return { ...built, stack };
+  }
+
+  /** Discard the previous stack. The next build uses the current ranking from scratch. */
+  rerank(): void {
+    this.pins.clear();
+    this.pinKey = "";
+    this.rerankRequested = true;
   }
 
   /** Resolve `query` against the catalog's collections, limit, datetime and base query. */
@@ -1200,8 +1510,9 @@ export class LazyStacCatalog {
     };
   }
 
-  private result(fetched: boolean, shared: boolean, added: number): EnsureCoverageResult {
+  private result(fetched: boolean, shared: boolean, added: number, delta: StacCellDelta): EnsureCoverageResult {
     return {
+      ...delta,
       fetched,
       shared,
       added,
@@ -1213,9 +1524,11 @@ export class LazyStacCatalog {
 
   private startSearch(
     params: SearchParams,
-    bounds: [number, number, number, number],
+    cells: Rect,
+    level: number,
     timeoutMs: number,
   ): InFlightSearch {
+    const bounds = cellBounds(cells, level);
     const req: StacSearchRequest = { ...params.request, bbox: bounds3857ToBbox4326(bounds) };
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1233,21 +1546,25 @@ export class LazyStacCatalog {
     response.catch(() => undefined);
     const search: InFlightSearch = {
       params,
-      bounds,
+      cells,
+      level,
       controller,
       waiters: 0,
       settled: false,
       promise: Promise.race([response, aborted])
         .then((collection) => {
-          this.stacQueries++;
+          if (controller.signal.aborted) throw abortReason(controller.signal);
+          this.requestsMade++;
           const returned = collection.features.length;
           const matched = collection.numberMatched ?? collection.context?.matched;
           const complete =
             typeof matched === "number" && Number.isFinite(matched)
               ? matched <= returned
               : returned < (req.limit ?? Number.POSITIVE_INFINITY);
-          const added = this.cacheItems(collection.features, this.newRegion(bounds, params, complete));
-          return this.result(true, false, added);
+          const region = this.newRegion(bounds, params, complete);
+          region.cells = [cells];
+          region.level = level;
+          return this.cacheItems(collection.features, region);
         })
         .finally(() => {
           search.settled = true;
@@ -1263,12 +1580,10 @@ export class LazyStacCatalog {
   private wait(
     search: InFlightSearch,
     signal: AbortSignal | undefined,
-    shared: boolean,
-  ): Promise<EnsureCoverageResult> {
+  ): Promise<number> {
     search.waiters++;
-    const shape = (r: EnsureCoverageResult): EnsureCoverageResult => (shared ? { ...r, shared: true } : r);
-    if (!signal) return search.promise.then(shape);
-    return new Promise<EnsureCoverageResult>((resolve, reject) => {
+    if (!signal) return search.promise;
+    return new Promise<number>((resolve, reject) => {
       let done = false;
       const onAbort = () => {
         if (done) return;
@@ -1282,7 +1597,7 @@ export class LazyStacCatalog {
           if (done) return;
           done = true;
           signal.removeEventListener("abort", onAbort);
-          resolve(shape(r));
+          resolve(r);
         },
         (err: unknown) => {
           if (done) return;
@@ -1328,18 +1643,34 @@ export class LazyStacCatalog {
     for (const id of region.itemIds) this.itemsById.get(id)?.regions.delete(region);
   }
 
-  private evictItems(): void {
-    if (this.itemsById.size <= this.maxItems) return;
+  private invalidateItem(entry: CachedItem): void {
     const invalid = new Set<CoveredRegion>();
-    for (const [id, entry] of this.itemsById) {
-      if (this.itemsById.size <= this.maxItems) break;
-      this.itemsById.delete(id);
-      this.evictedItems++;
-      for (const region of entry.regions) invalid.add(region);
+    const bounds = entry.meta.bounds3857;
+    for (const region of entry.regions) {
+      region.itemIds.delete(itemKey(entry.item));
+      if (region.cells && region.level !== undefined && bounds) {
+        // Invalidate the original cell(s), including a shared boundary if the
+        // item ends exactly on a grid line. Other cells in the POST remain valid.
+        const contained = cellRect(bounds, region.level, true);
+        const touched: Rect = [contained[0] - 1, contained[1] - 1, contained[2] + 1, contained[3] + 1];
+        region.cells = subtractCells(region.cells, touched);
+        if (region.cells.length) continue;
+      }
+      invalid.add(region);
     }
+    entry.regions.clear();
     if (!invalid.size) return;
     this.fetchedRegions = this.fetchedRegions.filter((region) => !invalid.has(region));
     for (const region of invalid) this.detachRegion(region);
+  }
+
+  private evictItems(): void {
+    for (const [id, entry] of this.itemsById) {
+      if (this.itemsById.size <= this.maxItems) break;
+      this.invalidateItem(entry);
+      this.itemsById.delete(id);
+      this.evictionCount++;
+    }
   }
 }
 

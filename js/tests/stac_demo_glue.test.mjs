@@ -299,6 +299,91 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(p.$("mTime").textContent, "12 / 80 ms");
   });
 
+  test("sticky holds the cleaner scene below across two pans and Re-rank applies the sort locally", async () => {
+    const p = await boot();
+    const status = p.$("stackStatus"), button = p.$("rerankBtn"), list = p.$("sceneList");
+    assert.equal(p.$("stickyStack").checked, true);
+    assert.equal(button.disabled, true, "the current order already matches the sort");
+    assert.equal(status.getAttribute("aria-live"), "polite");
+    assert.equal(button.getAttribute("aria-describedby"), status.id);
+    p.$("queryBtn").dispatch("click");
+    p.net.calls[1].respond([...TAHOE_ITEMS, item("T4.9", TAHOE_BOX, 4.9)]);
+    await flush();
+    assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["T4.9", "T20", "T5"]);
+    assert.equal(status.textContent, "Sticky · 2 kept · 1 new beneath · 1 better-ranked held below");
+    assert.equal(button.disabled, false);
+    assert.ok(button.classList.contains("suggested"));
+    assert.equal((list.innerHTML.match(/>pinned</g) ?? []).length, 2);
+    assert.match(list.innerHTML, />new</);
+
+    const wrap = p.$("mapWrap");
+    for (let i = 0; i < 2; i++) {
+      const before = p.client.lastRenderOpts.bounds;
+      wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 650, clientY: 270 });
+      wrap.dispatch("pointermove", { pointerId: 1, clientX: 647, clientY: 270 });
+      wrap.dispatch("pointerup", { pointerId: 1 });
+      p.frame();
+      await new Promise(resolve => setTimeout(resolve, 5));
+      await flush();
+      assert.notDeepEqual(p.client.lastRenderOpts.bounds, before);
+      assert.equal(status.textContent, "Sticky · 3 kept · 1 better-ranked held below");
+      assert.equal((list.innerHTML.match(/>pinned</g) ?? []).length, 3);
+      assert.equal(button.disabled, false);
+      assert.ok(button.classList.contains("suggested"));
+    }
+    button.dispatch("click");
+    await flush();
+    assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["T20", "T5", "T4.9"]);
+    assert.equal(status.textContent, "Ranked");
+    assert.equal(button.disabled, true);
+    assert.equal(button.classList.contains("suggested"), false);
+    assert.equal(p.net.calls.length, 2);
+    assert.match(p.$("mCells").textContent, /^[1-9]\d* reused · 0 queried$/);
+    assert.match(p.$("mCellsTotal").textContent, /^Session · [1-9]\d* saved$/);
+  });
+
+  test("switching sticky off releases the stack and disables Re-rank", async () => {
+    const p = await boot();
+    const toggle = p.$("stickyStack"), button = p.$("rerankBtn");
+    p.$("queryBtn").dispatch("click");
+    p.net.calls[1].respond([...TAHOE_ITEMS, item("T4", TAHOE_BOX, 4)]);
+    await flush();
+    assert.equal(button.disabled, false);
+    toggle.checked = false;
+    toggle.dispatch("change");
+    await flush();
+    assert.deepEqual(sceneUrls(p.worker.renders().at(-1)), ["T20", "T5", "T4"]);
+    assert.equal(button.disabled, true);
+    assert.equal(p.$("stackStatus").textContent, "Ranked");
+    assert.doesNotMatch(p.$("sceneList").innerHTML, /stack-marker/);
+    toggle.checked = true;
+    toggle.dispatch("change");
+    await flush();
+    assert.equal(button.disabled, true, "turning sticky back on preserves the freshly ranked order");
+    p.set("maxCloud", 4);
+    p.frame();
+    await flush();
+    assert.equal(button.disabled, true, "one scene has no alternative order");
+  });
+
+  test("tile cards distinguish exact reuse from hidden tiles and count each viewport once", async () => {
+    const p = await boot();
+    const proof = { visible: 9, resident: 12, gpuBytes: 1024, residentCoveredTilesSkipped: 6, residentHiddenTiles: 2 };
+    const view = (viewportId, counts) => p.worker.emit({ type: "nativeView", viewportId, proof: counts });
+    view(p.client.renderId, proof);
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, proof, stats: {
+      httpBlockFetches: 0, bytesBlocks: 0, blocksFetched: 0, unitsEmitted: 0 }, elapsedMs: 12 });
+    view(p.client.renderId - 1, { ...proof, residentCoveredTilesSkipped: 20 });
+    assert.equal(p.$("mSkipped").textContent, "4 reused · 2 hidden");
+    assert.equal(p.$("mSkippedTotal").textContent, "Session · 6 skipped");
+    p.set("maxCloud", 10);
+    p.frame();
+    await flush();
+    view(p.client.renderId, { ...proof, residentCoveredTilesSkipped: 5, residentHiddenTiles: 1 });
+    assert.equal(p.$("mSkipped").textContent, "4 reused · 1 hidden");
+    assert.equal(p.$("mSkippedTotal").textContent, "Session · 11 skipped");
+  });
+
   test("slider changes coalesce to one render per frame, latest wins", async () => {
     const p = await boot();
     for (const v of [10, 30, 8]) p.set("maxCloud", v);
