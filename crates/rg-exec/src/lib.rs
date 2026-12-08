@@ -215,12 +215,16 @@ impl BlockState {
 
     #[inline]
     fn row_bytes(&self, row: u32) -> &[u8] {
+        self.rows_bytes(row..row + 1)
+    }
+
+    #[inline]
+    fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
         match self {
-            Self::Decoding { decoder, .. } => decoder.row_bytes(row),
+            Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
             Self::Complete { spec, buf, .. } => {
-                let stride = spec.row_stride_bytes();
-                let start = (row as usize) * stride;
-                &buf[start..start + stride]
+                let stride = buf.len().checked_div(spec.height as usize).unwrap_or(0);
+                &buf[rows.start as usize * stride..rows.end as usize * stride]
             }
         }
     }
@@ -458,7 +462,13 @@ impl Engine {
     }
 
     /// Submit a query, superseding prior output and reusing its in-flight physical blocks.
-    pub fn submit(&mut self, spec: QuerySpec) -> QueryId {
+    pub fn submit(&mut self, mut spec: QuerySpec) -> QueryId {
+        if spec.output.ramp.as_ref().is_some_and(|r| r.discrete) {
+            spec.resample = ResampleMode::Nearest;
+            if let Some(reproj) = spec.reproj.as_mut() {
+                reproj.resample_halo = 0;
+            }
+        }
         self.start_query(
             spec.inputs,
             spec.program,
@@ -500,7 +510,7 @@ impl Engine {
             inputs,
             program,
             OutputSpec {
-                format: PixelFormat::Rg32f,
+                format: PixelFormat::R32ui,
                 ramp: None,
                 histogram: None,
             },
@@ -991,8 +1001,12 @@ impl Engine {
                 self.cfg.arena_bytes,
             ),
         };
-        let plan = match plan_res {
-            Ok(plan) => plan,
+        let plan_res = plan_res.and_then(|plan| {
+            let sim = plan.simulate_min(self.cfg.arena_bytes)?;
+            Ok((plan, sim))
+        });
+        let (plan, sim) = match plan_res {
+            Ok(planned) => planned,
             Err(e) => {
                 q.failed = Some(e.into());
                 return;
@@ -1003,7 +1017,6 @@ impl Engine {
             .iter()
             .filter(|u| u.native_tile.is_some() && u.output_rect.y0 == 0)
             .count() as u64;
-        let sim = plan.simulate_min(self.cfg.arena_bytes);
         q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
         q.stats.resolved_ifd = plan
@@ -1224,8 +1237,10 @@ impl Engine {
                 let plan = self.query.as_ref().unwrap().plan.as_ref().unwrap();
                 missing_blocks
                     .iter()
-                    .map(|k| plan.blocks[k].spec.total_decoded_bytes())
-                    .sum()
+                    .try_fold(0usize, |sum, k| {
+                        sum.checked_add(plan.blocks[k].spec.total_decoded_bytes()?)
+                            .ok_or(FormatError::BlockTooLarge)
+                    })?
             };
             // Execution is serial: reserving every future strip here would starve unrelated
             // tiles of fetch capacity. Allow one output alongside all pinned physical blocks.
@@ -1247,7 +1262,7 @@ impl Engine {
                     let rem = (pb.use_positions.len() - pos) as u32;
                     (pb.offset, pb.compressed_len, pb.spec, rem)
                 };
-                let alloc_bytes = pb_spec.total_decoded_bytes();
+                let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
                 let decoder = StreamBlockDecoder::with_buffer(pb_spec, buf)?;
                 self.tick += 1;
@@ -1518,14 +1533,37 @@ impl Engine {
             let h = unit.output_rect.height() as usize;
             let bpp = q.output.format.bytes_per_pixel();
 
-            let ramp = q
-                .output
-                .ramp
-                .unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0));
+            debug_assert_eq!(out.len(), h * w * bpp);
+            let ramp = (q.output.format == PixelFormat::Rgba8)
+                .then(|| q.output.ramp.unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0)));
             let mut unit_hist = q
                 .output
                 .histogram
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
+
+            let r32ui_only = q.output.format == PixelFormat::R32ui && unit_hist.is_none();
+            let fused = if r32ui_only {
+                rg_kernel::R32uiPlan::compile(&q.program)
+            } else {
+                None
+            };
+            let mut evaluate = |views: &[RowView<'_>], x0: usize, row: &mut [u8]| {
+                if fused.as_ref().is_some_and(|p| p.write_row(views, x0, row)) {
+                    return;
+                }
+                for (chunk, dst) in row.chunks_mut(LANES * bpp).enumerate() {
+                    let len = dst.len() / bpp;
+                    let reg = self.frame.eval_chunk(&q.program, views, x0 + chunk * LANES, len);
+                    if let Some(hist) = &mut unit_hist {
+                        self.frame.accumulate_histogram(reg, len, hist);
+                    }
+                    match q.output.format {
+                        PixelFormat::Rgba8 => self.frame.pack_rgba8(reg, len, ramp.as_ref().unwrap(), dst),
+                        PixelFormat::R32ui => self.frame.pack_r32ui(reg, len, dst),
+                        PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
+                    }
+                }
+            };
 
             if let Some(ref warps) = unit.warps {
                 // Reprojected path: assemble halo-padded SourceWindow per input, compute
@@ -1665,37 +1703,26 @@ impl Engine {
                         })
                         .collect();
 
-                    let mut x = 0usize;
-                    let row_out_base = local_y * w * bpp;
-                    while x < w {
-                        let chunk_len = (w - x).min(LANES);
-                        let out_reg = self.frame.eval_chunk(&q.program, &row_views, x, chunk_len);
-                        if let Some(ref mut hist) = unit_hist {
-                            self.frame.accumulate_histogram(out_reg, chunk_len, hist);
-                        }
-                        let dst_slice =
-                            &mut out[row_out_base + x * bpp..row_out_base + (x + chunk_len) * bpp];
-                        match q.output.format {
-                            PixelFormat::Rgba8 => {
-                                self.frame.pack_rgba8(out_reg, chunk_len, &ramp, dst_slice);
-                            }
-                            PixelFormat::Rg32f => {
-                                self.frame.pack_rg32f(out_reg, chunk_len, dst_slice)
-                            }
-                            PixelFormat::F32 => {
-                                self.frame.pack_f32(out_reg, chunk_len, dst_slice);
-                            }
-                        }
-                        x += chunk_len;
-                    }
+                    evaluate(&row_views, 0, &mut out[local_y * w * bpp..(local_y + 1) * w * bpp]);
                 }
             } else {
+                let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
                 let mut row_views = vec![RowView::Invalid; q.inputs.len()];
-                for local_y in 0..h {
+                // A full-width strip has no gaps between source rows. Bind and evaluate
+                // its contiguous pixels once. Cropped tiles still advance by source stride.
+                let full_width = fused.is_some()
+                    && unit.deps.iter().all(|dep| {
+                        dep.tile_x_off == 0
+                            && self.blocks[&dep.block].state.spec().width as usize == w
+                    });
+                let rows = if full_width { h } else { 1 };
+                for y in (0..h).step_by(rows.max(1)) {
+                    let dst = &mut out[y * w * bpp..(y + rows) * w * bpp];
                     for dep in &unit.deps {
                         let cb = &self.blocks[&dep.block];
                         let spec = cb.state.spec();
-                        let bytes = cb.state.row_bytes(dep.row_start + (local_y as u32));
+                        let first = dep.row_start + y as u32;
+                        let bytes = cb.state.rows_bytes(first..first + rows as u32);
                         row_views[dep.input_idx as usize] = RowView::Raw {
                             bytes,
                             sample_type: spec.sample_type,
@@ -1706,33 +1733,7 @@ impl Engine {
                         };
                     }
 
-                    let mut x = 0usize;
-                    let row_out_base = local_y * w * bpp;
-                    while x < w {
-                        let chunk_len = (w - x).min(LANES);
-                        let tile_x0 =
-                            unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize) + x;
-                        let out_reg = self
-                            .frame
-                            .eval_chunk(&q.program, &row_views, tile_x0, chunk_len);
-                        if let Some(ref mut hist) = unit_hist {
-                            self.frame.accumulate_histogram(out_reg, chunk_len, hist);
-                        }
-                        let dst_slice =
-                            &mut out[row_out_base + x * bpp..row_out_base + (x + chunk_len) * bpp];
-                        match q.output.format {
-                            PixelFormat::Rgba8 => {
-                                self.frame.pack_rgba8(out_reg, chunk_len, &ramp, dst_slice);
-                            }
-                            PixelFormat::Rg32f => {
-                                self.frame.pack_rg32f(out_reg, chunk_len, dst_slice)
-                            }
-                            PixelFormat::F32 => {
-                                self.frame.pack_f32(out_reg, chunk_len, dst_slice);
-                            }
-                        }
-                        x += chunk_len;
-                    }
+                    evaluate(&row_views, tile_x, dst);
                 }
             }
 
