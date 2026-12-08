@@ -12,9 +12,12 @@ use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 
+mod coalescing;
+pub use coalescing::{NetworkCost, Transport, optimize_block_ranges};
+
 mod camera;
 pub use camera::{
-    Camera3857, DEFAULT_GPU_BYTES, MeshLevel, NativeView, TileMesh, plan_native_view,
+    Camera3857, DEFAULT_GPU_BYTES, MeshLevel, MeshVertex, NativeView, TileMesh, plan_native_view,
     plan_native_view_with_budget, plan_native_view_with_residency,
 };
 mod native;
@@ -204,7 +207,8 @@ pub struct CoalescedRange {
 }
 
 /// Coalesce nearby byte ranges per source (mirrored from `cogzilla-io::coalesce_ranges`
-/// without async/`wasm-bindgen` dependencies).
+/// without async/`wasm-bindgen` dependencies). A compressed block is indivisible, so a
+/// block larger than the cap can serve contained blocks without extending the range.
 pub fn coalesce_block_ranges(
     mut reqs: Vec<CoalescedBlock>,
     gap_threshold: u64,
@@ -213,7 +217,8 @@ pub fn coalesce_block_ranges(
     if reqs.is_empty() {
         return Vec::new();
     }
-    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset));
+    // Process the outer block first even when a shorter alias has the smaller key.
+    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset, std::cmp::Reverse(r.len), r.key));
 
     let mut spans: Vec<CoalescedRange> = Vec::with_capacity(reqs.len());
     for r in reqs {
@@ -222,10 +227,9 @@ pub fn coalesce_block_ranges(
             if last.source == r.key.source {
                 let new_end = last.end.max(r_end);
                 let contained = r.offset >= last.start && r_end <= last.end;
-                if contained
-                    || (r.offset <= last.end.saturating_add(gap_threshold)
-                        && new_end.saturating_sub(last.start) <= max_span_bytes)
-                {
+                let extends_within_cap = r.offset <= last.end.saturating_add(gap_threshold)
+                    && new_end.saturating_sub(last.start) <= max_span_bytes;
+                if contained || extends_within_cap {
                     last.end = new_end;
                     last.blocks.push(r);
                     continue;

@@ -176,19 +176,13 @@
   </div>
 
   <script type="module">
-    import { wheelSubmitDelay } from "./host/wheel.js";
-    import { compileFormula } from "./host/expr.js";
+    import {
+      RastergeistClient, ORIGIN_SHIFT, WORLD_SPAN, lonLatTo3857, resolutionToZoom, viewportBounds,
+      panCamera, zoomCameraAt, parseHashState, formatHashState, isDiscreteRamp, wheelSubmitDelay,
+    } from "./rastergeist.js";
 
-    const ORIGIN_SHIFT = 20037508.342789244;
-    const WORLD_SPAN = ORIGIN_SHIFT * 2;
     const S2_BASE = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/S/EG/2026/11/S2A_10SEG_20261111_0_L2A";
     const PGC_BASE = "https://pgc-opendata-dems.s3.us-west-2.amazonaws.com";
-
-    function lonLatTo3857(lon, lat) {
-      const x = (lon * ORIGIN_SHIFT) / 180.0;
-      const y = (Math.log(Math.tan(((90.0 + lat) * Math.PI) / 360.0)) / (Math.PI / 180.0)) * (ORIGIN_SHIFT / 180.0);
-      return [x, y];
-    }
 
     const SCENES = {
       tilted: {
@@ -255,10 +249,10 @@
       },
     };
 
-    const hash = new URLSearchParams(location.hash.slice(1));
-    const sceneKey = Object.hasOwn(SCENES, hash.get("scene")) ? hash.get("scene") : "tilted";
+    const hash = parseHashState(location.hash);
+    const sceneKey = Object.hasOwn(SCENES, hash.scene ?? "") ? hash.scene : "tilted";
     let activeScene = SCENES[sceneKey];
-    let mode = hash.get("mode") === "patches" ? "patches" : "native";
+    let mode = hash.mode;
     let labels = [];
     let panPending = false, panQuery = false;
     const testHooks = new URLSearchParams(location.search).get("test") === "1";
@@ -274,31 +268,24 @@
 
     $("scene").value = sceneKey;
     $("exprLabel").textContent = activeScene.label;
-    $("exprInput").value = hash.get("expr") ?? activeScene.expr;
-    $("showGrid").checked = hash.get("grid") === "1";
-    $("mesh").checked = hash.get("mesh") !== "0";
-    if (["off", "net1", "net02", "paced", "step"].includes(hash.get("slow"))) {
-      $("slow").value = hash.get("slow");
+    $("exprInput").value = hash.expr ?? activeScene.expr;
+    $("showGrid").checked = hash.grid;
+    $("mesh").checked = hash.mesh;
+    if (hash.slow !== null) $("slow").value = hash.slow;
+    if (hash.resample !== null) $("resample").value = String(hash.resample);
+    if (Array.from($("arena").options).some((o) => o.value === String(hash.arena))) {
+      $("arena").value = String(hash.arena);
     }
-    if (hash.has("resample")) $("resample").value = hash.get("resample") === "0" ? "0" : "1";
-    if (Array.from($("arena").options).some((o) => o.value === hash.get("arena"))) {
-      $("arena").value = hash.get("arena");
-    }
-    const camera = hash.get("camera")?.split(",").map(Number);
-    if (camera?.length === 3 && camera.every(Number.isFinite) && camera[2] >= 2 && camera[2] <= 5000) {
-      [cam.cx, cam.cy, cam.res] = camera;
-    }
+    if (hash.camera) Object.assign(cam, hash.camera);
 
     const priorMetrics = { native: {}, patches: {} };
     const metricIds = ["mZoom", "mTime", "mGets", "mArena"];
     for (const id of metricIds) $(id).after(document.createElement("small"));
     let continuousResample = $("resample").value;
-    function isDiscreteRamp(k = Number($("ramp").value)) {
-      return k === 4 || k === 5;
-    }
+    const discreteUi = () => isDiscreteRamp(Number($("ramp").value));
     function syncDiscreteUi() {
       const rgb = Boolean(activeScene.rgb);
-      const disc = !rgb && isDiscreteRamp();
+      const disc = !rgb && discreteUi();
       $("ramp").disabled = rgb;
       $("vmin").disabled = disc;
       $("vmax").disabled = disc;
@@ -315,11 +302,8 @@
       $("vmax").value = max;
       syncDiscreteUi();
     }
-    const savedMin = Number(hash.get("vmin")), savedMax = Number(hash.get("vmax"));
-    const validRange = hash.has("vmin") && hash.has("vmax") && Number.isFinite(savedMin) &&
-      Number.isFinite(savedMax) && savedMin < savedMax;
-    setStyle(/^[0-5]$/.test(hash.get("ramp")) ? hash.get("ramp") : activeScene.rampKind,
-      validRange ? savedMin : activeScene.vmin, validRange ? savedMax : activeScene.vmax);
+    setStyle(hash.ramp ?? activeScene.rampKind,
+      hash.vmin !== null ? hash.vmin : activeScene.vmin, hash.vmax !== null ? hash.vmax : activeScene.vmax);
 
     function currentStyle() {
       const rampKind = Number($("ramp").value);
@@ -356,18 +340,17 @@
     }
     modeControls();
     function saveHash() {
-      const params = new URLSearchParams({
+      history.replaceState(null, "", formatHashState({
         scene: $("scene").value,
         mode,
-        mesh: +$("mesh").checked,
+        mesh: $("mesh").checked,
         slow: $("slow").value,
-        grid: +$("showGrid").checked,
+        grid: $("showGrid").checked,
         expr: $("exprInput").value,
         arena: $("arena").value,
         resample: continuousResample, ramp: $("ramp").value, vmin: $("vmin").value, vmax: $("vmax").value,
-        camera: [cam.cx, cam.cy, cam.res].join(","),
-      });
-      history.replaceState(null, "", "#" + params);
+        camera: cam,
+      }));
     }
 
     function selectScene(key, resetCamera = true) {
@@ -394,13 +377,11 @@
 
     function getBounds() {
       const [w, h] = getViewSize();
-      const hw = (w * cam.res) / 2;
-      const hh = (h * cam.res) / 2;
-      return [cam.cx - hw, cam.cy - hh, cam.cx + hw, cam.cy + hh];
+      return viewportBounds(cam.cx, cam.cy, cam.res, w, h);
     }
 
     function currentZoom() {
-      return Math.log2(156543.03392804097 / cam.res);
+      return resolutionToZoom(cam.res);
     }
 
     function drawTileGrid() {
@@ -454,10 +435,7 @@
       }
     }
 
-    const offscreen = mapCanvas.transferControlToOffscreen();
-    const worker = new Worker("./host/worker.js", { type: "module" });
-    let workerReady = false;
-    let submitTimer = null;
+    const client = new RastergeistClient({ testHooks });
 
     function fmtBytes(b) {
       if (b >= 1048576) return (b / 1048576).toFixed(2) + " MiB";
@@ -472,64 +450,40 @@
       $("stepBtn").hidden = !(on && v === "step");
     }
 
-    function splitTopLevelCommas(expr) {
-      const parts = [];
-      let depth = 0, start = 0;
-      for (let i = 0; i < expr.length; i++) {
-        const ch = expr[i];
-        if (ch === "(") depth++;
-        else if (ch === ")") depth--;
-        else if (ch === "," && depth === 0) {
-          parts.push(expr.slice(start, i).trim());
-          start = i + 1;
-        }
-      }
-      parts.push(expr.slice(start).trim());
-      return parts;
-    }
-
     function submitViewport(forceReplay = false, coldReload = false) {
-      if (!workerReady || !validStyle()) return;
+      if (!client.ready || !validStyle()) return;
       saveHash();
       syncSlowUi();
       panQuery=panPending; panPending=false;
       const formula = $("exprInput").value.trim() || activeScene.expr;
-      let irBytes = null;
-      let rgbIrBytes = null;
+      const [w, h] = getViewSize();
       try {
-        if (activeScene.rgb) {
-          const parts = splitTopLevelCommas(formula);
-          if (parts.length !== 3 || parts.some((p) => !p)) {
-            throw new Error("RGB scene expects 3 comma-separated channel expressions (e.g. r, g, b)");
-          }
-          rgbIrBytes = parts.map((p) => compileFormula(p, activeScene.env));
-        } else {
-          irBytes = compileFormula(formula, activeScene.env);
-        }
+        // RGB scenes take three comma-separated channel formulas (e.g. "r, g, b"); the client
+        // splits and compiles them and streams a 3-band True-Color RGBA8 layer.
+        const expr = activeScene.rgb
+          ? { rgb: formula, gamma: activeScene.gamma ?? 1.0 }
+          : { formula };
+        client.render({
+          mode,
+          mesh: $("mesh").checked, slowMo: mode === "native" ? $("slow").value : "off",
+          forceReplay: Boolean(forceReplay),
+          coldReload: Boolean(coldReload),
+          sources: activeScene.sources,
+          ...expr,
+          env: activeScene.env,
+          bounds: getBounds(),
+          width: w,
+          height: h,
+          ...currentStyle(),
+          arenaBytes: Number($("arena").value),
+        });
       } catch (e) {
         $("status").textContent = "Formula error: " + e.message;
         return;
       }
-      const [w, h] = getViewSize();
-      const bounds = getBounds();
       drawTileGrid();
       $("mZoom").textContent = `z=${currentZoom().toFixed(2)} / …`;
       $("status").textContent = `Streaming EPSG:3857 viewport (${w}×${h})…`;
-      worker.postMessage({
-        type: mode==="native" ? "nativeTiles3857" : "viewport3857",
-        mesh:$("mesh").checked,slowMo:mode==="native" ? $("slow").value : "off",
-        forceReplay: Boolean(forceReplay),
-        coldReload: Boolean(coldReload),
-        sources: activeScene.sources,
-        irBytes,
-        rgbIrBytes,
-        gamma: activeScene.gamma ?? 1.0,
-        bounds,
-        width: w,
-        height: h,
-        ...currentStyle(),
-        arenaBytes: Number($("arena").value),
-      });
     }
 
     let lastCameraMotion = -Infinity;
@@ -539,12 +493,8 @@
       panPending=true;
       lastCameraMotion = performance.now();
       const [width,height]=getViewSize();
-      worker.postMessage({ type: "camera", bounds: getBounds(),width,height, reverseWheel });
-      if (submitTimer) clearTimeout(submitTimer);
-      submitTimer = setTimeout(() => {
-        submitTimer = null;
-        submitViewport(false);
-      }, delayMs);
+      client.setCamera(getBounds(), width, height, { reverseWheel });
+      client.scheduleRender(() => { submitViewport(false); return null; }, delayMs);
     }
 
     // Drag-to-pan (tracks single activePointerId so multi-touch never jumps)
@@ -568,19 +518,14 @@
       if (dx === 0 && dy === 0) return;
       lastX = e.clientX;
       lastY = e.clientY;
-      cam.cx -= dx * cam.res;
-      cam.cy += dy * cam.res;
+      Object.assign(cam, panCamera(cam, dx, dy));
       scheduleSubmit(90);
     });
     const endDrag = (e) => {
       if (e.pointerId !== activePointerId) return;
       activePointerId = null;
       wrap.classList.remove("dragging");
-      if (submitTimer) {
-        clearTimeout(submitTimer);
-        submitTimer = null;
-        submitViewport(false);
-      }
+      client.flushPendingRender();
     };
     wrap.addEventListener("pointerup", endDrag);
     wrap.addEventListener("pointercancel", endDrag);
@@ -595,11 +540,7 @@
       const rect = wrap.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
-      const worldX = cam.cx + (px - w / 2) * cam.res;
-      const worldY = cam.cy - (py - h / 2) * cam.res;
-      cam.res = nextRes;
-      cam.cx = worldX - (px - w / 2) * cam.res;
-      cam.cy = worldY + (py - h / 2) * cam.res;
+      Object.assign(cam, zoomCameraAt(cam, Math.pow(1.0018, e.deltaY), px, py, w, h));
       const gap = performance.now() - lastCameraMotion;
       const direction = Math.sign(e.deltaY);
       const delay = wheelSubmitDelay(gap);
@@ -620,17 +561,16 @@
     $("applyBtn").onclick = () => submitViewport(false);
     $("clearCacheBtn").onclick = () => submitViewport(true, true);
     $("replayBtn").onclick = () => submitViewport(true);
-    $("stepBtn").onclick = () => worker.postMessage({ type: "netStep" });
+    $("stepBtn").onclick = () => client.step();
     function styleChanged(recomputeRgb = false) {
-      if (!isDiscreteRamp()) continuousResample = $("resample").value;
+      if (!discreteUi()) continuousResample = $("resample").value;
       syncDiscreteUi();
       if (!validStyle()) return;
       saveHash();
-      if (mode === "native" && !(activeScene.rgb && recomputeRgb)) {
-        worker.postMessage({ type: "nativeStyle", style: currentStyle() });
-      } else {
-        submitViewport();
-      }
+      // RGB stretch (vmin/vmax) is baked into the RGBA8 strips, so it re-submits with the
+      // current camera instead of a zero-GET GPU restyle.
+      if (mode === "native" && !(activeScene.rgb && recomputeRgb)) client.setStyle(currentStyle());
+      else submitViewport();
     }
     $("ramp").onchange = () => styleChanged(false);
     $("resample").onchange = () => styleChanged(false);
@@ -650,7 +590,7 @@
     $("mesh").onchange = () => {
       saveHash();
       drawTileGrid();
-      worker.postMessage({ type: "mesh", enabled: $("mesh").checked });
+      client.setMeshOverlay($("mesh").checked);
     };
     $("slow").onchange = () => { $("slow").blur(); syncSlowUi(); submitViewport(true); };
     window.addEventListener("keydown", (e) => {
@@ -664,100 +604,92 @@
         submitViewport(true);
       }
       if (e.key === "." && mode === "native" && $("slow").value === "step") {
-        worker.postMessage({ type: "netStep" });
+        client.step();
       }
     });
 
-    $("arena").onchange = submitViewport;
+    $("arena").onchange = () => submitViewport(true);
     $("showGrid").onchange = () => { saveHash(); drawTileGrid(); };
     window.addEventListener("resize", () => scheduleSubmit(120));
 
-    worker.onmessage = (ev) => {
-      const m = ev.data;
-      if (m.proof) {
-        const p = m.proof;
-        $("cpu").textContent = p.wasmCpuMs.toFixed(1) + " ms";
-        $("warp").textContent = p.warpPx.toLocaleString() + " px · " + p.warpCalls + " calls";
-        if (mode === "native") {
-          $("tiles").textContent = p.visible + " visible · " + p.resident + " resident · " +
-            fmtBytes(p.gpuBytes);
-          $("geometry").textContent = p.verts + " · " + p.cells + "×" + p.cells + " · " + p.error.toFixed(3) +
-            " px";
-          $("uploads").textContent = p.strips + " · " + fmtBytes(m.stripBytes ?? 0);
-          $("firstStrip").textContent = p.blockLen ? (100 * p.firstBytes / p.blockLen).toFixed(1) + "%" : "—";
-        }
-        if (panQuery && m.type === "done") {
-          $("pan").textContent = m.httpGets + " GET · " + (mode === "native"
-            ? p.strips + " strips · " + p.drawMs.toFixed(1) + " ms draw"
-            : p.warpPx + " warp px");
-        }
+    function showProof(m) {
+      const p = m.proof;
+      if (!p) return;
+      $("cpu").textContent = p.wasmCpuMs.toFixed(1) + " ms";
+      $("warp").textContent = p.warpPx.toLocaleString() + " px · " + p.warpCalls + " calls";
+      if (mode === "native") {
+        $("tiles").textContent = p.visible + " visible · " + p.resident + " resident · " +
+          fmtBytes(p.gpuBytes);
+        $("geometry").textContent = p.verts + " · " + p.cells + "×" + p.cells + " · " + p.error.toFixed(3) +
+          " px";
+        $("uploads").textContent = p.strips + " · " + fmtBytes(m.stripBytes ?? 0);
+        $("firstStrip").textContent = p.blockLen ? (100 * p.firstBytes / p.blockLen).toFixed(1) + "%" : "—";
       }
-      if (m.type === "fallback") {
-        mode = "patches";
-        modeControls();
-        $("fallback").textContent = "Screen Patches · Source bands use different native grids";
-        $("fallback").title = m.reason;
-        $("fallback").hidden = false;
-        drawTileGrid();
-        saveHash();
+      if (panQuery && m.type === "done") {
+        $("pan").textContent = m.httpGets + " GET · " + (mode === "native"
+          ? p.strips + " strips · " + p.drawMs.toFixed(1) + " ms draw"
+          : p.warpPx + " warp px");
       }
-      if (m.type === "nativeStyled") {
-        $("status").textContent = `Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
-      }
-      if (m.type === "manifestLabels") {
-        labels = m.labels;
-        drawTileGrid();
-      }
-      if (m.type === "nativeView") {
-        const deflate = ["tilted", "s2-sf", "s2-sf-rgb", "nlcd-5070"].includes($("scene").value);
-        $("codec").textContent = (deflate ? "Deflate" : "LZW") +
-          (activeScene.rgb ? " · RGB" : "") + " · " +
-          (m.rowStreaming ? "row-streaming" : "block-at-once");
-      }
-      if (m.type === "ready") {
-        workerReady = true;
-        submitViewport($("slow").value !== "off");
-      } else if (m.type === "progress") {
-        const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
-        $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
-        $("mArena").textContent = fmtBytes(m.arenaPeak);
-        $("status").textContent = `Streaming… ${m.fragsEmitted} ${mode==="native" ? "strips" : "patches"} (${fmtBytes(m.bytesIn)})`;
-      } else if (m.type === "done") {
-        const s = m.stats;
-        const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted>0;
-        $("mZoom").textContent = `z=${currentZoom().toFixed(2)} / IFD ${s.resolvedIfd}`;
-        $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
-        $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} / ${s.blocksFetched} blks`;
-        $("mArena").textContent = fmtBytes(s.peakArenaBytes);
-        $("status").textContent = isWarm
-          ? `Done — WARM CACHE HIT (0 HTTP GETs, IFD ${s.resolvedIfd}), ${s.unitsEmitted} ${mode==="native" ? "strips" : "patches"}`
-          : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks, IFD ${s.resolvedIfd})`;
-        for (const id of metricIds) priorMetrics[mode][id]=$(id).textContent;
-      } else if (m.type === "error") {
-        $("status").textContent = "Error: " + m.message;
-      }
-    };
+    }
+
+    client.on("fallback", (m) => {
+      mode = client.mode;
+      modeControls();
+      $("fallback").textContent = "Screen Patches · Source bands use different native grids";
+      $("fallback").title = m.reason;
+      $("fallback").hidden = false;
+      drawTileGrid();
+      saveHash();
+    });
+    client.on("styled", (m) => {
+      $("status").textContent = `Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
+    });
+    client.on("labels", (next) => {
+      labels = next;
+      drawTileGrid();
+    });
+    client.on("view", (m) => {
+      showProof(m);
+      const deflate = ["tilted", "s2-sf", "s2-sf-rgb", "nlcd-5070"].includes($("scene").value);
+      $("codec").textContent = (deflate ? "Deflate" : "LZW") +
+        (activeScene.rgb ? " · RGB" : "") + " · " +
+        (m.rowStreaming ? "row-streaming" : "block-at-once");
+    });
+    client.on("ready", () => submitViewport($("slow").value !== "off"));
+    client.on("progress", (m) => {
+      showProof(m);
+      const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
+      $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
+      $("mArena").textContent = fmtBytes(m.arenaPeak);
+      $("status").textContent = `Streaming… ${m.fragsEmitted} ${mode==="native" ? "strips" : "patches"} (${fmtBytes(m.bytesIn)})`;
+    });
+    client.on("done", (m) => {
+      showProof(m);
+      const s = m.stats;
+      const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted>0;
+      $("mZoom").textContent = `z=${currentZoom().toFixed(2)} / IFD ${s.resolvedIfd}`;
+      $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
+      $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} / ${s.blocksFetched} blks`;
+      $("mArena").textContent = fmtBytes(s.peakArenaBytes);
+      $("status").textContent = isWarm
+        ? `Done — WARM CACHE HIT (0 HTTP GETs, IFD ${s.resolvedIfd}), ${s.unitsEmitted} ${mode==="native" ? "strips" : "patches"}`
+        : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks, IFD ${s.resolvedIfd})`;
+      for (const id of metricIds) priorMetrics[mode][id]=$(id).textContent;
+    });
+    client.on("error", (m) => {
+      $("status").textContent = (m.error !== undefined ? "Worker error: " : "Error: ") + m.message;
+    });
 
     if (testHooks) {
       window.nativeTest = {
-        netStep: () => worker.postMessage({ type: "netStep" }),
-        readPixels: () =>
-          new Promise((resolve) => {
-            const receive = ({ data }) => {
-              if (data.type !== "pixels") return;
-              worker.removeEventListener("message", receive);
-              resolve(data);
-            };
-            worker.addEventListener("message", receive);
-            worker.postMessage({ type: "readPixels" });
-          }),
+        netStep: () => client.step(),
+        readPixels: () => client.readPixels(),
       };
     }
-    worker.onerror = (e) => {
-      $("status").textContent = "Worker error: " + e.message;
-    };
 
-    worker.postMessage({ type: "init", canvas: offscreen,testHooks }, [offscreen]);
+    client.init(mapCanvas).catch(() => {
+      // Reported through the "error" listener above.
+    });
   </script>
 </body>
 </html>

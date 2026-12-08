@@ -1,0 +1,29 @@
+{
+  "name": "rastergeist",
+  "version": "0.1.0",
+  "description": "Browser-first streaming COG raster engine (Rust/WASM) with a zero-dependency embeddable ES module client.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./rastergeist.js",
+  "types": "./rastergeist.d.ts",
+  "exports": {
+    ".": {
+      "types": "./rastergeist.d.ts",
+      "import": "./rastergeist.js",
+      "default": "./rastergeist.js"
+    },
+    "./expr": "./host/expr.js",
+    "./worker": "./host/worker.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "rastergeist.js",
+    "rastergeist.d.ts",
+    "host/worker.js",
+    "host/expr.js",
+    "host/gl_native.js",
+    "host/wheel.js"
+  ],
+  "sideEffects": false,
+  "dependencies": {}
+}

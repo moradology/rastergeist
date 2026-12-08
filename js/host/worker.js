@@ -4,7 +4,9 @@
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
 import { NativeRenderer } from "./gl_native.js";
+import { networkSample, timingTracker } from "./fetch_timing.mjs";
 
+const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
 const MAX_INPUTS = 16;
 
@@ -589,9 +591,9 @@ function parseContentRangeStart(header) {
   return m ? BigInt(m[1]) : null;
 }
 
-// Protocol-aware adaptive coalescing: HTTP/1.1 (e.g. direct S3) coalesces aggressively
-// to avoid 6-connection head-of-line stalls; HTTP/2+ multiplexed origins use tighter gaps.
-const originProto = new Map(); // origin -> "h1" | "h2"
+// Revisions and distinct source URLs can share a browser connection pool.
+const originIds = new Map();
+const originProto = new Map();
 function originOf(url) {
   try { return new URL(url, self.location.href).origin; } catch { return ""; }
 }
@@ -604,26 +606,28 @@ function guessProto(url) {
   } catch {}
   return "h2";
 }
-function observeProto(url) {
-  if (typeof performance?.getEntriesByName !== "function") return null;
-  const entries = performance.getEntriesByName(url, "resource");
-  const proto = entries?.length ? entries[entries.length - 1].nextHopProtocol : "";
+function observeProto(url, entry) {
+  const proto = entry?.nextHopProtocol;
   if (!proto) return null;
   const kind = proto === "h2" || proto === "h3" || proto.startsWith("h3-") ? "h2" : "h1";
   originProto.set(originOf(url), kind);
   return kind;
 }
-function applyCoalescing(url, fetchId) {
-  if (!wasm?.rg_set_coalescing || !handle) return;
+// The browser exposes no protocol before a response. A previous same-URL entry
+// still identifies the origin's pool for a GET whose headers just arrived.
+function latestEntry(url) {
+  const entries = performance.getEntriesByName?.(url, "resource");
+  return entries?.length ? entries[entries.length - 1] : null;
+}
+// The origin's transport drives the engine's cost model and per-origin connection
+// limit. With a fetch ID, it also sets that physical GET's cancellation tail budget.
+function configureTransport(url, sourceId, fetchId) {
+  if (!wasm || !handle) return;
+  const origin = originOf(url);
+  if (!originIds.has(origin)) originIds.set(origin, originIds.size + 1);
   const kind = guessProto(url);
+  wasm.rg_set_transport(handle, sourceId, originIds.get(origin), kind === "h1" ? 6 : 0);
   if (fetchId !== undefined) wasm.rg_set_fetch_transport(handle, fetchId, kind === "h2");
-  if (kind === "h1") {
-    // HTTP/1.1: 256 KiB gap, 4 MiB span, 6 concurrent fetches, 128 KiB header probe
-    wasm.rg_set_coalescing(handle, 262144n, 4194304n, 6, 131072n);
-  } else {
-    // HTTP/2 / HTTP/3: 64 KiB gap, 2 MiB span, 8 concurrent fetches, 64 KiB header probe
-    wasm.rg_set_coalescing(handle, 65536n, 2097152n, 8, 65536n);
-  }
 }
 
 function runQuery(msg) {
@@ -722,7 +726,7 @@ function runQuery(msg) {
   }
 
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
-  if (sources.length) applyCoalescing(sources[0]);
+  sources.forEach((url, i) => configureTransport(url, srcIds[i]));
 
   new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
@@ -940,7 +944,7 @@ function runQuery(msg) {
         const len = dv.getBigUint64(24, true);
         httpGets++;
         totals.httpGets++;
-        void startFetch(fetchId, sourceIdToUrl.get(sourceId), offset, len, cold);
+        void startFetch(fetchId, sourceId, offset, len, cold, slowMo === "off" && !(throttleMbps > 0));
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
         const r = new Uint32Array(memory.buffer, rectPtr, 4);
@@ -1126,6 +1130,7 @@ function runQuery(msg) {
   currentRun = {
     pump,
     waitForSlice,
+    measureNetwork: slowMo === "off" && !(throttleMbps > 0),
     onBytes(n) { totalBytesIn += n; },
     get bytesPerMs() { return viewSeen ? bytesPerMs : 0; },
     get maxSlice() {
@@ -1140,25 +1145,36 @@ function runQuery(msg) {
 
 // Fetch IDs belong to the engine, while rendering and pacing belong to the current
 // query. Hard cancellation aborts every signal before an engine handle can be reused.
-async function startFetch(fetchId, url, offset, len, noStore) {
+// Only unpaced transfers measure the network. A later paced run can still own the body.
+async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork) {
+  const url = sourceIdToUrl.get(sourceId);
   const ctrl = new AbortController();
   activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
+  let ticket;
+  let measure = measureNetwork;
   try {
-    const resp = await fetch(url, {
+    const href = new URL(url, self.location.href);
+    href.hash = "";
+    const started = performance.now();
+    const pending = fetch(href, {
       headers: { Range: `bytes=${offset}-${offset + len - 1n}` },
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
+    ticket = timings.track(href.href, started, performance.now());
+    const resp = await pending;
     if (ctrl.signal.aborted) return;
+    const headersAt = performance.now();
     ctrl.receivedHeaders = true;
-    observeProto(url);
-    applyCoalescing(url, fetchId);
+    observeProto(url, latestEntry(href.href));
+    configureTransport(url, sourceId, fetchId);
     const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
     if (wasm.rg_response_begin(handle, fetchId, resp.status, crStart !== null ? 1 : 0, crStart ?? 0n) !== 0) {
       throw Error("Range response rejected");
     }
 
+    currentRun?.pump(); // Headers can release sibling ranges while the first body streams.
     const reader = resp.body.getReader();
     while (!ctrl.signal.aborted) {
       const { value, done } = await reader.read();
@@ -1170,6 +1186,7 @@ async function startFetch(fetchId, url, offset, len, noStore) {
         const available = Math.min(INGEST_SLAB_BYTES, value.byteLength - pos);
         const owned = wasm.rg_foreground_bytes(handle, fetchId, available);
         const run = owned ? currentRun : null;
+        if (run && !run.measureNetwork) measure = false;
         if (run) {
           await run.waitForSlice();
           if (ctrl.signal.aborted) return;
@@ -1193,7 +1210,13 @@ async function startFetch(fetchId, url, offset, len, noStore) {
     }
 
     if (ctrl.signal.aborted) return;
-    if (observeProto(url)) applyCoalescing(url);
+    const entry = timings.entry(ticket);
+    if (observeProto(url, entry ?? latestEntry(href.href))) configureTransport(url, sourceId);
+    const sample = measure && networkSample(entry, href.origin === self.location.origin,
+      started, headersAt, performance.now(), noStore);
+    if (sample && sample.rtt > 0 && sample.end > sample.start) {
+      wasm.rg_observe_fetch(handle, fetchId, sample.rtt, BigInt(sample.start), BigInt(sample.end));
+    }
     wasm.rg_fetch_end(handle, fetchId, 1);
     currentRun?.pump();
   } catch {
@@ -1202,6 +1225,7 @@ async function startFetch(fetchId, url, offset, len, noStore) {
     wasm.rg_fetch_end(handle, fetchId, 0);
     currentRun?.pump();
   } finally {
+    if (ticket) timings.release(ticket);
     // A replacement engine may already have issued this numeric ID again.
     if (activeControllers.get(fetchId) === ctrl) activeControllers.delete(fetchId);
   }
