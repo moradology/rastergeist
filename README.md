@@ -138,6 +138,10 @@ Run `cargo run --release -p rg-sim --example mosaic_bench` to compare sequential
 
 Mosaics with viewport analytics stay responsive at high scene counts. Planning is staged across bounded polls: scene layouts are fitted one step at a time and published as geometry only (`NativeView`), then exact occlusion masks are built a few tiles per poll, at a cost that grows with footprint edge length rather than overlap area. No single poll grows with the scene count. The worker bounds every synchronous stretch to one frame slice, upload backpressure always has a release path, and network waits have deadlines. The client deduplicates (`requestRender`) and coalesces (`scheduleRender`) render submissions. [docs/responsiveness.md](docs/responsiveness.md) describes these invariants and how a new integration inherits them. `node js/tests/bench_mosaic_first_paint.mjs` measures first paint against the audit scenarios.
 
+## GPU pan cache
+
+Standalone native rendering keeps the last view in an `RGBA8` ring-buffer FBO. A pure pan at the same zoom moves the ring by whole pixels. Only the newly exposed edge strips are shaded, under `SCISSOR_TEST`, and one full-screen quad presents the result. Shifts are measured from an f64 anchor every frame and snapped to whole pixels while the camera moves, so pixels are never resampled and the offset stays under half a pixel. One exact frame re-anchors the view 100 ms after motion stops. The ring is accounted in `GpuLedger`, gives way to tiles under budget pressure, and is reported in `proof` (`panBlits`, `fullDraws`, `panSavedRatio`, `panCacheBytes`, `panInvalidations`, `panBudgetEvictions`, `panSubpixelSnaps`). See [docs/pan-cache.md](docs/pan-cache.md).
+
 ## Local Development
 
 ```bash

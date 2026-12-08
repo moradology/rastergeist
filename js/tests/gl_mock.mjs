@@ -1,14 +1,28 @@
 // Deterministic WebGL2 mock shared by the worker tests: a GL allocation ledger,
 // a frame clock (`now`) that draws and strip uploads advance, and an
-// independent decoder for the native R32UI tile word.
+// independent decoder for the native R32UI tile word. Draw cost and `shaded`
+// count the pixels a draw can touch (viewport ∩ scissor). Set `state.log = []`
+// to record clears, data-pass draws and pan-cache presents with their target,
+// viewport and scissor box.
 import assert from "node:assert/strict";
 
 export function gpu(fault = {}) {
   const live = new Set(), formats = new Map(), bindings = new Map();
   const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, errors: 0,
     now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
-    uploadCost: 0, frame: 0, uploadFrames: [] };
+    uploadCost: 0, frame: 0, uploadFrames: [], shaded: 0, presents: 0, log: null };
   let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
+  let box = [0, 0, 0, 0];
+  // Pixels of the bound framebuffer a draw or clear can write: viewport ∩ scissor.
+  function region() {
+    const [vx, vy, vw, vh] = viewport;
+    if (!enabled.has("SCISSOR_TEST")) return [vx, vy, vw, vh];
+    const x0 = Math.max(vx, box[0]), y0 = Math.max(vy, box[1]);
+    const x1 = Math.min(vx + vw, box[0] + box[2]), y1 = Math.min(vy + vh, box[1] + box[3]);
+    return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
+  }
+  const record = (op, extra = {}) => state.log?.push({ op, fb: fb ?? null, viewport: [...viewport],
+    scissor: enabled.has("SCISSOR_TEST") ? [...box] : null, region: region(), ...extra });
   const enabled = new Set();
   const uniforms = new Map();
   function valid(obj) {
@@ -31,9 +45,9 @@ export function gpu(fault = {}) {
         ACTIVE_TEXTURE: unit, TEXTURE_BINDING_2D: bindings.get(unit), VERTEX_ARRAY_BINDING: vao,
         ARRAY_BUFFER_BINDING: formats.get("ARRAY_BUFFER"), TRANSFORM_FEEDBACK_BINDING: tf,
         TRANSFORM_FEEDBACK_BUFFER_BINDING: formats.get("TRANSFORM_FEEDBACK_BUFFER"),
-        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb })[key] ?? null;
+        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb, SAMPLES: fault.samples ?? 0 })[key] ?? null;
     },
-    isContextLost: () => false,
+    isContextLost: () => Boolean(fault.lost),
     getExtension: name => fault.timer && name === "EXT_disjoint_timer_query_webgl2"
       ? { TIME_ELAPSED_EXT: "elapsed", GPU_DISJOINT_EXT: "disjoint" } : null,
     beginQuery(_, q) { assert.ok(!query); query = valid(q); queryStart = state.drawCost; },
@@ -65,8 +79,11 @@ export function gpu(fault = {}) {
     useProgram(p) { prog = valid(p); },
     uniform1i(name, x) { uniforms.set(name, x); if (name === "u_max_taps") state.taps = x; },
     uniform2f(name, x, y) { uniforms.set(name, [x, y]); },
+    uniform2i(name, x, y) { uniforms.set(name, [x, y]); },
+    scissor(x, y, w, h) { box = [x, y, w, h]; },
+    clear() { record("clear"); },
     activeTexture(u) { unit = u; },
-    bindTexture(_, t) { bindings.set(unit, valid(t)); },
+    bindTexture(_, t) { bindings.set(unit, valid(t)); state.log?.push({ op: "bindTexture", unit, tex: t }); },
     texStorage2D(_, levels, fmt, w, h) {
       const tex = bindings.get(unit);
       allocate(tex, w * h * (fmt === "R8" ? 1 : 4));
@@ -98,12 +115,18 @@ export function gpu(fault = {}) {
       (valid(vao).attributes ??= [])[index] = valid(formats.get("ARRAY_BUFFER"));
     },
     bufferData(target, data) { allocate(formats.get(target), data.byteLength ?? data); },
-    bindVertexArray(o) { vao = valid(o); },
+    bindVertexArray(o) { vao = valid(o); state.log?.push({ op: "bindVertexArray", vao: o }); },
     bindFramebuffer(_, f) { fb = valid(f); },
     framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
-    checkFramebufferStatus: () => "FRAMEBUFFER_COMPLETE",
+    checkFramebufferStatus: () => fault.incomplete ? "FRAMEBUFFER_INCOMPLETE_ATTACHMENT" : "FRAMEBUFFER_COMPLETE",
     viewport(x, y, w, h) { viewport = [x,y,w,h]; },
     drawArrays(mode) {
+      if (prog?.uniforms.includes("u_ring")) {
+        // Pan-cache present: one quad fetching the ring bound to TEXTURE0.
+        state.presents++;
+        record("present", { ring: valid(bindings.get("TEXTURE0")), origin: uniforms.get("u_ring_origin") });
+        return;
+      }
       if (mode === "POINTS" || !fb) return;
       // Independently decode the word and look up the uploaded palette entry.
       assert.match(prog.src.join(" "), /uintBitsToFloat\(word \^ 0x7f800000u\)/);
@@ -129,7 +152,10 @@ export function gpu(fault = {}) {
       if (!prog.uniforms.includes("u_max_taps")) return;
       // Measure submitted pixels and the actual bound tap uniform. Preserve a
       // decoded interior texel as an independent nearest-sample control.
-      const cost = state.load * viewport[2]*viewport[3] / (192*192) * (0.6 + 0.4*state.taps/24);
+      const [, , w, h] = region();
+      state.shaded += w * h;
+      record("draw", { tile: tex });
+      const cost = state.load * w * h / (192*192) * (0.6 + 0.4*state.taps/24);
       if (state.measureWork) state.now += cost;
       state.drawCost += cost;
       if (tex.image) state.sample = new Float32Array(Uint32Array.of(tex.image[tex.w+1] ^ 0x7f800000).buffer)[0];
