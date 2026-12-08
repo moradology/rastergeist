@@ -5,13 +5,15 @@ cd "$(dirname "$0")/.."
 ./scripts/build-wasm.sh
 
 rm -rf dist
-mkdir -p dist/host dist/wasm dist/fixtures
+mkdir -p dist/host dist/stac dist/wasm dist/fixtures
 
 cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
+cp js/demo/stac-mosaic.html dist/stac-mosaic.html
 cp js/host/worker.js dist/host/worker.js
 cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs dist/host/
+cp js/stac/mosaic.js js/stac/mosaic.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
 
@@ -20,9 +22,9 @@ python3 - "$VER" <<'PY'
 import sys
 from pathlib import Path
 v = sys.argv[1]
-for p in [Path("dist/index.html"), Path("dist/stream.html")]:
+for p in [Path("dist/index.html"), Path("dist/stream.html"), Path("dist/stac-mosaic.html")]:
     s = p.read_text()
-    for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./rastergeist.js"]:
+    for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./rastergeist.js", "./stac/mosaic.js"]:
         s = s.replace(f'"{a}"', f'"{a}?v={v}"')
     p.write_text(s)
 r = Path("dist/rastergeist.js")
@@ -32,6 +34,9 @@ for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js"]:
     rs = rs.replace(f'"{a}"', f'"{a}?v={v}"')
 r.write_text(rs)
 assert f'"./rastergeist.js?v={v}"' in Path("dist/index.html").read_text()
+sm = Path("dist/stac-mosaic.html").read_text()
+assert f'"./rastergeist.js?v={v}"' in sm and f'"./stac/mosaic.js?v={v}"' in sm, "stac-mosaic imports"
+assert "new Worker(" not in sm, "stac-mosaic must drive the worker through rastergeist.js"
 w = Path("dist/host/worker.js")
 ws = w.read_text()
 for module in ["gl_native.js", "fetch_timing.mjs"]:
@@ -41,4 +46,4 @@ w.write_text(ws)
 PY
 
 echo "Built static GitHub Pages bundle in dist/ (v=${VER}):"
-ls -lh dist dist/host dist/wasm
+ls -lh dist dist/host dist/stac dist/wasm

@@ -1,0 +1,402 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  LazyStacCatalog,
+  MAX_MOSAIC_SCENES as STAC_MAX_MOSAIC_SCENES,
+  MAX_SCENE_INPUTS,
+  bboxTo3857,
+  buildRastergeistMosaic,
+  filterAndOrderStacItems,
+  lonLatTo3857,
+  searchStac,
+  selectVisibleItems,
+} from "../stac/mosaic.js";
+import { compileFormula } from "../host/expr.js";
+import { MAX_MOSAIC_SCENES, MAX_SOURCES, RastergeistClient, normalizeMosaic } from "../rastergeist.js";
+
+function makeItem({
+  id,
+  cloud = 5,
+  datetime = "2026-10-15T18:50:00Z",
+  gridCode = "MGRS-10SGH",
+  epsg = 32610,
+  bbox = [-120.7, 38.5, -119.9, 39.4],
+  redHref = `https://sentinel-cogs.s3.us-west-2.amazonaws.com/${id}/B04.tif`,
+  nirHref = `https://sentinel-cogs.s3.us-west-2.amazonaws.com/${id}/B08.tif`,
+  redType = "image/tiff; application=geotiff; profile=cloud-optimized",
+  nirType = "image/tiff; application=geotiff; profile=cloud-optimized",
+  includeNir = true,
+  includeCloud = true,
+}) {
+  const properties = {
+    datetime,
+    "grid:code": gridCode,
+    "proj:epsg": epsg,
+  };
+  if (includeCloud) properties["eo:cloud_cover"] = cloud;
+
+  const assets = {};
+  if (redHref) {
+    assets.red = {
+      href: redHref,
+      type: redType,
+      "raster:bands": [{ scale: 0.0001, offset: -0.1, nodata: 0, data_type: "uint16" }],
+    };
+  }
+  if (includeNir && nirHref) {
+    assets.nir = {
+      href: nirHref,
+      type: nirType,
+      "raster:bands": [{ scale: 0.0001, offset: -0.1, nodata: 0, data_type: "uint16" }],
+    };
+  }
+  return { id, type: "Feature", bbox, properties, assets };
+}
+
+test("filters by maxCloudCover and rejects items missing cloud metadata", () => {
+  const items = [
+    makeItem({ id: "clear", cloud: 2.5, gridCode: "MGRS-10SGH" }),
+    makeItem({ id: "edge", cloud: 20.0, gridCode: "MGRS-10SGJ" }),
+    makeItem({ id: "cloudy", cloud: 20.1, gridCode: "MGRS-11SKC" }),
+    makeItem({ id: "unknown", includeCloud: false, gridCode: "MGRS-11SKD" }),
+  ];
+
+  const out = filterAndOrderStacItems(items, {
+    maxCloudCover: 20,
+    requiredAssets: ["red", "nir"],
+  });
+
+  assert.deepEqual(
+    out.map((i) => i.id),
+    ["edge", "clear"], // painter's order: worst -> best (clear on top)
+  );
+});
+
+test("filters by inclusive dateRange", () => {
+  const items = [
+    makeItem({ id: "too-old", datetime: "2026-08-31T23:59:59Z", gridCode: "G1" }),
+    makeItem({ id: "in-1", datetime: "2026-09-01T00:00:00Z", cloud: 10, gridCode: "G2" }),
+    makeItem({ id: "in-2", datetime: "2026-09-30T23:59:59Z", cloud: 4, gridCode: "G3" }),
+    makeItem({ id: "too-new", datetime: "2026-10-01T00:00:01Z", gridCode: "G4" }),
+  ];
+
+  const out = filterAndOrderStacItems(items, {
+    dateRange: { start: "2026-09-01T00:00:00Z", end: "2026-09-30T23:59:59Z" },
+    requiredAssets: ["red", "nir"],
+  });
+
+  assert.deepEqual(
+    out.map((i) => i.id),
+    ["in-1", "in-2"],
+  );
+});
+
+test("deduplicates by grid:code keeping highest-priority item per MGRS tile", () => {
+  const items = [
+    makeItem({ id: "10SGH-cloudy", gridCode: "MGRS-10SGH", cloud: 18, datetime: "2026-11-20T00:00:00Z" }),
+    makeItem({ id: "10SGH-clear", gridCode: "MGRS-10SGH", cloud: 1.2, datetime: "2026-11-01T00:00:00Z" }),
+    makeItem({ id: "11SKC-clear", gridCode: "MGRS-11SKC", cloud: 3.4, datetime: "2026-11-10T00:00:00Z", epsg: 32611 }),
+    makeItem({ id: "11SKC-cloudy", gridCode: "MGRS-11SKC", cloud: 12.0, datetime: "2026-11-25T00:00:00Z", epsg: 32611 }),
+  ];
+
+  const dedupedCloud = filterAndOrderStacItems(items, {
+    sortBy: "cloud",
+    dedupeByGridCode: true,
+  });
+  assert.deepEqual(
+    dedupedCloud.map((i) => i.id),
+    ["11SKC-clear", "10SGH-clear"], // 10SGH-clear (1.2%) on top
+  );
+
+  const dedupedNewest = filterAndOrderStacItems(items, {
+    sortBy: "newest",
+    dedupeByGridCode: true,
+  });
+  assert.deepEqual(
+    dedupedNewest.map((i) => i.id),
+    ["10SGH-cloudy", "11SKC-cloudy"], // 11SKC-cloudy (Nov 25) on top
+  );
+
+  const notDeduped = filterAndOrderStacItems(items, {
+    sortBy: "cloud",
+    dedupeByGridCode: false,
+    maxScenes: 3,
+  });
+  assert.equal(notDeduped.length, 3);
+  assert.equal(notDeduped[2].id, "10SGH-clear");
+});
+
+test("rejects missing required assets, non-HTTPS URLs, and non-COG MIME types", () => {
+  const items = [
+    makeItem({ id: "ok", gridCode: "G1" }),
+    makeItem({ id: "no-nir", includeNir: false, gridCode: "G2" }),
+    makeItem({ id: "http-only", redHref: "http://example.com/B04.tif", gridCode: "G3" }),
+    makeItem({ id: "jpeg-asset", redType: "image/jpeg", gridCode: "G4" }),
+  ];
+
+  const strict = filterAndOrderStacItems(items, {
+    requiredAssets: ["red", "nir"],
+    requireCogHttps: true,
+  });
+  assert.deepEqual(
+    strict.map((i) => i.id),
+    ["ok"],
+  );
+});
+
+test("buildRastergeistMosaic extracts cross-UTM 32610 + 32611 payload and formulaEnv", () => {
+  const tahoeWest = makeItem({
+    id: "S2A_10SGH_20261105",
+    epsg: 32610,
+    gridCode: "MGRS-10SGH",
+    cloud: 4.5,
+    bbox: [-120.75, 38.7, -119.95, 39.5],
+  });
+  const tahoeEast = makeItem({
+    id: "S2B_11SKC_20261108",
+    epsg: 32611,
+    gridCode: "MGRS-11SKC",
+    cloud: 1.5,
+    bbox: [-120.1, 38.7, -119.25, 39.5],
+  });
+
+  const mosaic = buildRastergeistMosaic([tahoeWest, tahoeEast], {
+    assets: ["red", "nir"],
+    filter: { maxCloudCover: 25, sortBy: "cloud", dedupeByGridCode: true },
+  });
+
+  assert.equal(mosaic.scenes.length, 2);
+  assert.deepEqual(mosaic.epsgCodes, [32610, 32611]);
+  // Painter's order: 4.5% cloud at index 0 (bottom), 1.5% cloud at index 1 (top)
+  assert.equal(mosaic.scenes[0].id, "S2A_10SGH_20261105");
+  assert.equal(mosaic.scenes[0].painterOrder, 0);
+  assert.equal(mosaic.scenes[1].id, "S2B_11SKC_20261108");
+  assert.equal(mosaic.scenes[1].painterOrder, 1);
+
+  // Verify exact PR #19 nativeMosaic3857 scene contract
+  for (const scene of mosaic.scenes) {
+    assert.equal(scene.inputs.length, 2);
+    assert.equal(scene.inputs[0].band, 0);
+    assert.equal(scene.inputs[0].scale, 0.0001);
+    assert.equal(scene.inputs[0].addOffset, -1000);
+    assert.equal(scene.bounds3857?.length, 4);
+    assert.ok(scene.bounds3857[0] < scene.bounds3857[2]);
+    assert.ok(scene.bounds3857[1] < scene.bounds3857[3]);
+  }
+
+  // Verify union bounds and compileFormula compatibility
+  assert.ok(mosaic.bounds3857 !== null);
+  const irBytes = compileFormula("(nir - red) / (nir + red)", mosaic.formulaEnv);
+  assert.ok(irBytes instanceof Uint8Array && irBytes.byteLength > 0);
+});
+
+test("searchStac posts request body and surfaces HTTP errors", async () => {
+  let capturedUrl = "";
+  let capturedBody = "";
+  const mockFetch = async (url, init) => {
+    capturedUrl = String(url);
+    capturedBody = String(init.body);
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async json() {
+        return { type: "FeatureCollection", features: [makeItem({ id: "fetched-1" })] };
+      },
+    };
+  };
+
+  const fc = await searchStac(
+    "https://example.test/v1/search",
+    { collections: ["sentinel-2-l2a"], bbox: [-120.5, 38.8, -119.5, 39.4], limit: 5 },
+    mockFetch,
+  );
+  assert.equal(capturedUrl, "https://example.test/v1/search");
+  assert.deepEqual(JSON.parse(capturedBody).collections, ["sentinel-2-l2a"]);
+  assert.equal(fc.features.length, 1);
+
+  await assert.rejects(
+    () =>
+      searchStac(
+        "https://example.test/v1/search",
+        { collections: ["sentinel-2-l2a"] },
+        async () => ({
+          ok: false,
+          status: 503,
+          statusText: "Service Unavailable",
+          async text() {
+            return "upstream busy";
+          },
+        }),
+      ),
+    /503 Service Unavailable/,
+  );
+});
+
+test("LazyStacCatalog avoids duplicate STAC calls on covered pans and culls off-screen items", async () => {
+  const tahoeItem = makeItem({
+    id: "S2A_TAHOE_10SGH",
+    epsg: 32610,
+    gridCode: "MGRS-10SGH",
+    bbox: [-120.6, 38.7, -119.7, 39.4],
+  });
+  const alpsItem = makeItem({
+    id: "S2B_ALPS_32TLR",
+    epsg: 32632,
+    gridCode: "MGRS-32TLR",
+    bbox: [5.8, 45.9, 6.8, 46.6],
+  });
+
+  const requestedBboxes = [];
+  const mockFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    requestedBboxes.push(body.bbox);
+    const west = body.bbox[0];
+    const features = west < 0 ? [tahoeItem] : [alpsItem];
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async json() {
+        return { type: "FeatureCollection", features };
+      },
+    };
+  };
+
+  const catalog = new LazyStacCatalog({
+    endpoint: "https://example.test/v1/search",
+    padFraction: 0.3,
+    fetchImpl: mockFetch,
+  });
+
+  const [tx0, ty0] = lonLatTo3857(-120.3, 38.9);
+  const [tx1, ty1] = lonLatTo3857(-119.9, 39.2);
+  const tahoeView = [tx0, ty0, tx1, ty1];
+
+  // First query fetches Lake Tahoe from STAC
+  const r1 = await catalog.ensureCoverage(tahoeView);
+  assert.equal(r1.fetched, true);
+  assert.equal(r1.added, 1);
+  assert.equal(catalog.stacQueries, 1);
+  assert.equal(catalog.cacheHits, 0);
+
+  // Small pan inside the padded region must be a 100% cache hit (0 STAC calls!)
+  const smallPan = [tx0 + 5000, ty0 + 5000, tx1 + 5000, ty1 + 5000];
+  const r2 = await catalog.ensureCoverage(smallPan);
+  assert.equal(r2.fetched, false);
+  assert.equal(catalog.stacQueries, 1);
+  assert.equal(catalog.cacheHits, 1);
+
+  // Jump to Swiss Alps lazily queries STAC for Europe
+  const alpsView = bboxTo3857([6.0, 46.0, 6.5, 46.4]);
+  assert.ok(alpsView);
+  const r3 = await catalog.ensureCoverage(alpsView);
+  assert.equal(r3.fetched, true);
+  assert.equal(r3.added, 1);
+  assert.equal(catalog.stacQueries, 2);
+  assert.equal(catalog.size, 2);
+
+  // Strict bbox culling: viewing Swiss Alps MUST exclude off-screen Lake Tahoe item
+  const visibleInAlps = selectVisibleItems(catalog.allItems(), alpsView);
+  assert.deepEqual(
+    visibleInAlps.map((i) => i.id),
+    ["S2B_ALPS_32TLR"],
+  );
+
+  const alpsMosaic = catalog.buildVisibleMosaic(alpsView, {
+    assets: ["red", "nir"],
+    filter: { maxCloudCover: 30 },
+  });
+  assert.deepEqual(
+    alpsMosaic.scenes.map((s) => s.id),
+    ["S2B_ALPS_32TLR"],
+  );
+  assert.deepEqual(alpsMosaic.epsgCodes, [32632]);
+  assert.equal(requestedBboxes.length, 2);
+});
+
+function tahoePair() {
+  return [
+    makeItem({ id: "S2A_10SGH_20261105", epsg: 32610, gridCode: "MGRS-10SGH", cloud: 4.5,
+      bbox: [-120.75, 38.7, -119.95, 39.5] }),
+    makeItem({ id: "S2B_11SKC_20261108", epsg: 32611, gridCode: "MGRS-11SKC", cloud: 1.5,
+      bbox: [-120.1, 38.7, -119.25, 39.5] }),
+  ];
+}
+
+test("builder limits mirror the client's mosaic contract", () => {
+  assert.equal(STAC_MAX_MOSAIC_SCENES, MAX_MOSAIC_SCENES);
+  assert.equal(MAX_SCENE_INPUTS, MAX_SOURCES);
+  assert.throws(
+    () => buildRastergeistMosaic([], { assets: Array.from({ length: MAX_SOURCES + 1 }, (_, i) => `a${i}`) }),
+    RangeError,
+  );
+});
+
+test("buildRastergeistMosaic output passes normalizeMosaic unchanged in meaning", () => {
+  const built = buildRastergeistMosaic(tahoePair(), { assets: ["red", "nir"], filter: { maxCloudCover: 25 } });
+  // `mosaic` is already in the normalized shape: normalizing is the identity.
+  const normalized = normalizeMosaic(built.mosaic);
+  assert.deepEqual(normalized, built.mosaic);
+  // Painter order (bottom first), URLs, bands and envelopes match the scene metadata.
+  assert.deepEqual(normalized.map((s) => s.inputs.map((i) => i.url)),
+    built.scenes.map((s) => s.inputs.map((i) => i.url)));
+  assert.deepEqual(normalized.map((s) => s.bounds3857), built.scenes.map((s) => s.bounds3857));
+  assert.ok(normalized.every((s) => s.inputs.every((i) => i.band === 0)));
+  // The metadata-rich `scenes` are accepted too; every extra field is ignored.
+  assert.deepEqual(normalizeMosaic(built.scenes), normalized);
+
+  // End to end through the client: the worker receives exactly these scenes.
+  const posted = [];
+  const client = new RastergeistClient({ workerFactory: () => ({
+    postMessage: (m) => posted.push(m), terminate() {}, onmessage: null, onerror: null,
+  }) });
+  client.init({});
+  client._onMessage({ type: "ready", renderer: "webgl2" });
+  client.render({ mosaic: built.mosaic, formula: "(nir - red) / (nir + red)", env: built.formulaEnv,
+    bounds: built.bounds3857, width: 64, height: 64, ramp: "ndvi", vmin: -0.25, vmax: 0.75 });
+  const msg = posted.find((m) => m.type === "nativeMosaic3857");
+  assert.deepEqual(msg.scenes, normalized);
+  assert.deepEqual(msg.irBytes, compileFormula("(nir - red) / (nir + red)", built.formulaEnv));
+  assert.deepEqual(msg.sources, normalized.flatMap((s) => s.inputs.map((i) => i.url)));
+  client.dispose();
+});
+
+test("scenes with different raster:bands scaling than the top scene are excluded", () => {
+  const [west, east] = tahoePair();
+  // Pre-2022 processing baseline: no -0.1 offset. One shared env cannot scale both.
+  const old = makeItem({ id: "S2A_10SGJ_20211001", gridCode: "MGRS-10SGJ", cloud: 9 });
+  for (const key of ["red", "nir"]) old.assets[key]["raster:bands"][0].offset = 0;
+  const built = buildRastergeistMosaic([old, west, east]);
+  assert.deepEqual(built.scenes.map((s) => s.id), [west.id, east.id]);
+  assert.deepEqual(built.excluded, [{ id: old.id, reason: "band-scaling" }]);
+  assert.deepEqual(built.scenes.map((s) => s.painterOrder), [0, 1]);
+  assert.equal(built.formulaEnv.red.addOffset, -1000);
+});
+
+test("caps at MAX_MOSAIC_SCENES keeping the top-most scenes", () => {
+  const items = Array.from({ length: MAX_MOSAIC_SCENES + 4 }, (_, i) =>
+    makeItem({ id: `S${String(i).padStart(3, "0")}`, gridCode: `G${i}` }));
+  const built = buildRastergeistMosaic(items);
+  assert.equal(built.mosaic.length, MAX_MOSAIC_SCENES);
+  assert.equal(built.scenes[0].id, "S004");
+  assert.equal(built.scenes.at(-1).id, items.at(-1).id);
+  assert.deepEqual(built.excluded.map((e) => e.reason), Array(4).fill("scene-cap"));
+  assert.doesNotThrow(() => normalizeMosaic(built.mosaic));
+});
+
+test("3D bboxes project; unusable bboxes omit bounds3857 but stay valid scenes", () => {
+  assert.deepEqual(bboxTo3857([-120, 38, 0, -119, 39, 100]), bboxTo3857([-120, 38, -119, 39]));
+  const antimeridian = makeItem({ id: "X", bbox: [179.5, 60, -179.5, 61] });
+  const missing = makeItem({ id: "Y", gridCode: "G2" });
+  delete missing.bbox;
+  const built = buildRastergeistMosaic([antimeridian, missing]);
+  assert.equal(built.mosaic.length, 2);
+  assert.ok(built.mosaic.every((s) => !("bounds3857" in s)));
+  assert.equal(built.bounds3857, null);
+  assert.deepEqual(normalizeMosaic(built.mosaic), built.mosaic);
+  // Missing assets are reported, not silently dropped.
+  const noNir = makeItem({ id: "Z", includeNir: false });
+  assert.deepEqual(buildRastergeistMosaic([noNir]).excluded, [{ id: "Z", reason: "missing-asset" }]);
+});
