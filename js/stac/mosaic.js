@@ -879,10 +879,17 @@ export class LazyStacCatalog {
      * region then counts as covered for `query` and any stricter cloud cap.
      */
     addItems(items, coveredBounds3857, query = {}) {
-        const region = coveredBounds3857
-            ? this.newRegion(coveredBounds3857, this.searchParams(query), true)
-            : undefined;
-        return this.cacheItems(items, region);
+        if (!coveredBounds3857)
+            return this.cacheItems(items, undefined);
+        const params = this.searchParams(query);
+        const pieces = clippedViews(coveredBounds3857);
+        if (!pieces.length)
+            return this.cacheItems(items, undefined);
+        let added = 0;
+        for (const bounds of pieces) {
+            added += this.cacheItems(items, this.newRegion(bounds, params, true));
+        }
+        return added;
     }
     newRegion(bounds, params, complete) {
         return { bounds: [bounds[0], bounds[1], bounds[2], bounds[3]], itemIds: new Set(), params, complete };
@@ -1283,7 +1290,7 @@ export class LazyStacCatalog {
         const parts = entry.meta.boundsParts3857;
         for (const region of entry.regions) {
             region.itemIds.delete(itemKey(entry.item));
-            if (region.cells && region.level !== undefined && parts.length) {
+            if (region.complete && region.cells && region.level !== undefined && parts.length) {
                 // Invalidate the original cell(s), including a shared boundary if the
                 // item ends exactly on a grid line. Other cells in the POST remain valid.
                 for (const bounds of parts) {

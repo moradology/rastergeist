@@ -685,6 +685,21 @@ test("antimeridian-crossing viewports and items split across both hemispheres co
   const westOfEq = makeItem("south", [0, -1, 1, 0]);
   catalog.addItems([westOfEq]);
   assert.ok(catalog.visibleItems([0, 0, 100000, 100000]).some((i) => i.id === "south"));
+  // Caller-seeded coverage splits crossing and adjacent-world viewports identically to lookup.
+  const seeded = new LazyStacCatalog({
+    padFraction: 0,
+    fetchImpl: () => { throw Error("unexpected POST for seeded wrapped viewport"); },
+  });
+  seeded.addItems([crossingItem], crossingView);
+  assert.equal(seeded.isCovered(crossingView), true);
+  assert.equal((await seeded.ensureCoverage(crossingView)).fetched, false);
+  const adjacentSeeded = new LazyStacCatalog({
+    padFraction: 0,
+    fetchImpl: () => { throw Error("unexpected POST for seeded adjacent viewport"); },
+  });
+  adjacentSeeded.addItems([], adjacent);
+  assert.equal(adjacentSeeded.isCovered(adjacent), true);
+  assert.equal((await adjacentSeeded.ensureCoverage(adjacent)).fetched, false);
 });
 
 test("truncated pages (limit=1 or next link) never satisfy child viewports, even via in-flight sharing", async () => {
@@ -755,6 +770,31 @@ test("truncated pages (limit=1 or next link) never satisfy child viewports, even
   await Promise.all([pWorld, pEast]);
   assert.equal(raceCalls, 2, "child waiter must issue its own POST once parent turns out truncated");
   assert.deepEqual(racing.visibleItems(eastView).map((i) => i.id), ["east"]);
+
+  // Evicting an item from a truncated multi-cell search invalidates the entire truncated region
+  // rather than shrinking it to falsely exact-match a child cell.
+  let evictCalls = 0;
+  const evicting = new LazyStacCatalog({
+    limit: 1,
+    maxItems: 1,
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      evictCalls++;
+      const [w] = JSON.parse(init.body).bbox;
+      if (w < 0) return ok([west], { numberMatched: 2 });
+      return ok([east], { numberMatched: 1 });
+    },
+  });
+  const twoCells = grid(-10, 10, 10, 20);
+  await evicting.ensureCoverage(twoCells);
+  assert.equal(evictCalls, 1);
+  // Insert an unrelated item to evict `west` under maxItems=1.
+  evicting.addItems([makeItem("evictor", [-5, -5, -4, -4])]);
+  const eastHalf = grid(1, 10, 9, 20);
+  assert.equal(evicting.isCovered(eastHalf), false);
+  const afterEvict = await evicting.ensureCoverage(eastHalf);
+  assert.equal(afterEvict.fetched, true);
+  assert.equal(evictCalls, 2);
 });
 
 test("direct catalog builds remain ranked by default, with unfiltered painter order distinct from filter:{}", () => {

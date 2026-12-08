@@ -223,9 +223,15 @@ impl SceneView {
     /// upper hides either level; a coarse upper only a coarse lower). Equal
     /// footprints may still be tessellated differently (paired underlay
     /// perimeters), so compare registration rather than packed vertices.
-    fn occludes(&self, tile: &TileMesh, same_grid: bool, camera: Camera3857) -> bool {
+    fn occludes(
+        &self,
+        tile: &TileMesh,
+        same_grid: bool,
+        camera: Camera3857,
+        analytics: bool,
+    ) -> bool {
         self.coverage.as_ref().is_some_and(|c| {
-            c.covers(&self.view, camera::footprint_bounds(tile, camera))
+            (!analytics && c.covers(&self.view, camera::footprint_bounds(tile, camera)))
                 || (same_grid
                     && self.view.tiles.iter().any(|upper| {
                         // Settled frames draw no underlays: a coarse upper
@@ -343,7 +349,7 @@ impl camera::MeshOcclusion for UpperViews<'_> {
         self.upper
             .iter()
             .zip(&self.same)
-            .any(|(s, &same)| s.occludes(tile, same, self.camera))
+            .any(|(s, &same)| s.occludes(tile, same, self.camera, self.analytics))
             .then_some(camera::Occlusion::Planned)
     }
 
@@ -1329,33 +1335,38 @@ mod tests {
             opaque: have.clone(),
             bilinear: false,
         };
-        let mut fit = MosaicFit::new(&scenes, camera, 1 << 30, false)
-            .unwrap()
-            .with_analytics(true);
-        while !fit
-            .advance_with_resident_pixels(&sources, &scenes, &have, &pixels)
-            .unwrap()
-        {}
-        let mut layout = fit.finish();
-        assert!(
-            layout.scene_ids.contains(&0),
-            "analytics must retain the lower tile on a touching seam"
-        );
-        let masks = layout.clip_masks(camera, &sources, &scenes).unwrap();
-        let lower_idx = layout.scene_ids.iter().position(|&id| id == 0).unwrap();
-        let active = match &masks[lower_idx] {
-            ClipMask::Full => 15,
-            ClipMask::Empty => 0,
-            ClipMask::Rows(rows) => (0..5)
-                .map(|y| {
-                    rows.row(y)
-                        .iter()
-                        .map(|r| (r.end - r.start) as usize)
-                        .sum::<usize>()
-                })
-                .sum(),
-        };
-        assert_eq!(active, 5, "all 5 lower centers at x=4, y=2..6 must survive");
+        for identity_band in [false, true] {
+            let mut fit = MosaicFit::new(&scenes, camera, 1 << 30, identity_band)
+                .unwrap()
+                .with_analytics(true);
+            while !fit
+                .advance_with_resident_pixels(&sources, &scenes, &have, &pixels)
+                .unwrap()
+            {}
+            let mut layout = fit.finish();
+            assert!(
+                layout.scene_ids.contains(&0),
+                "analytics must retain the lower tile on a touching seam (identity_band={identity_band})"
+            );
+            let masks = layout.clip_masks(camera, &sources, &scenes).unwrap();
+            let lower_idx = layout.scene_ids.iter().position(|&id| id == 0).unwrap();
+            let active = match &masks[lower_idx] {
+                ClipMask::Full => 15,
+                ClipMask::Empty => 0,
+                ClipMask::Rows(rows) => (0..5)
+                    .map(|y| {
+                        rows.row(y)
+                            .iter()
+                            .map(|r| (r.end - r.start) as usize)
+                            .sum::<usize>()
+                    })
+                    .sum(),
+            };
+            assert_eq!(
+                active, 5,
+                "all 5 lower centers at x=4, y=2..6 must survive (identity_band={identity_band})"
+            );
+        }
     }
 
     #[test]
