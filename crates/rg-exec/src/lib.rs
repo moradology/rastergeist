@@ -191,11 +191,19 @@ pub struct Timeline {
 
 /// Bidirectional interning table mapping logical [`ObjectRef`]s (`SourceId` + relative path)
 /// to compact [`ObjectId`] handles used by coalescing and fetch scheduling.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ObjectTable {
     by_ref: BTreeMap<ObjectRef, ObjectId>,
     by_id: BTreeMap<ObjectId, ObjectRef>,
-    next_dynamic_id: u32,
+    next_dynamic_id: Option<u32>,
+}
+
+const DYNAMIC_OBJECT_BASE: u32 = 0x8000_0000;
+
+impl Default for ObjectTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ObjectTable {
@@ -203,33 +211,52 @@ impl ObjectTable {
         Self {
             by_ref: BTreeMap::new(),
             by_id: BTreeMap::new(),
-            // Reserve low IDs for single-file root objects (`ObjectId(source.0)`).
-            next_dynamic_id: 0x8000_0000,
+            // Reserve low IDs (< 0x8000_0000) for single-file root objects (`ObjectId(source.0)`).
+            next_dynamic_id: Some(DYNAMIC_OBJECT_BASE),
         }
     }
 
-    /// Ensure the single-file root object for `source` is interned at `ObjectId(source.0)`.
+    /// Ensure the single-file root object for `source` is interned.
+    /// Sources with `source.0 < 0x8000_0000` receive `ObjectId(source.0)`; higher IDs
+    /// allocate from the disjoint dynamic pool so root and child handles never collide.
     pub fn intern_root(&mut self, source: SourceId) -> ObjectId {
-        let id = ObjectId(source.0);
         let obj = ObjectRef::root(source);
-        self.by_ref.entry(obj.clone()).or_insert(id);
-        self.by_id.entry(id).or_insert(obj);
+        if let Some(&id) = self.by_ref.get(&obj) {
+            return id;
+        }
+        let id = if source.0 < DYNAMIC_OBJECT_BASE {
+            ObjectId(source.0)
+        } else {
+            self.alloc_dynamic()
+                .expect("ObjectTable dynamic ObjectId space exhausted")
+        };
+        self.by_ref.insert(obj.clone(), id);
+        self.by_id.insert(id, obj);
         id
     }
 
     /// Intern a child object (e.g. a Zarr v2 chunk key or Zarr v3 shard key).
-    pub fn intern(&mut self, obj: ObjectRef) -> ObjectId {
-        if obj.path.is_empty() {
-            return self.intern_root(obj.root);
-        }
+    /// Returns `None` only if the 2^31 dynamic ID space is exhausted.
+    pub fn intern(&mut self, obj: ObjectRef) -> Option<ObjectId> {
         if let Some(&id) = self.by_ref.get(&obj) {
-            return id;
+            return Some(id);
         }
-        let id = ObjectId(self.next_dynamic_id);
-        self.next_dynamic_id = self.next_dynamic_id.wrapping_add(1).max(0x8000_0000);
+        if obj.path.is_empty() && obj.root.0 < DYNAMIC_OBJECT_BASE {
+            let id = ObjectId(obj.root.0);
+            self.by_ref.insert(obj.clone(), id);
+            self.by_id.insert(id, obj);
+            return Some(id);
+        }
+        let id = self.alloc_dynamic()?;
         self.by_ref.insert(obj.clone(), id);
         self.by_id.insert(id, obj);
-        id
+        Some(id)
+    }
+
+    fn alloc_dynamic(&mut self) -> Option<ObjectId> {
+        let raw = self.next_dynamic_id?;
+        self.next_dynamic_id = raw.checked_add(1);
+        Some(ObjectId(raw))
     }
 
     #[inline]
@@ -330,12 +357,15 @@ impl BlockState {
     }
 
     #[inline]
+    fn dep_row_base(&self, dep: &rg_plan::BlockDep) -> Option<u32> {
+        dep.slice.checked_mul(self.spec().height)
+    }
+
+    #[inline]
     fn dep_ready(&self, dep: &rg_plan::BlockDep) -> bool {
-        let needed = dep
-            .slice
-            .saturating_mul(self.spec().height)
-            .saturating_add(dep.row_end);
-        self.watermark() >= needed
+        self.dep_row_base(dep)
+            .and_then(|base| base.checked_add(dep.row_end))
+            .is_some_and(|needed| self.watermark() >= needed)
     }
 
     #[inline]
@@ -366,10 +396,16 @@ impl BlockState {
                 ..
             } => {
                 assert!(rows.end <= *have, "read past a settled block's horizon");
-                let stride = buf.len().checked_div(spec.height as usize).unwrap_or(0);
+                let stride = spec.row_stride_bytes().unwrap_or(0);
                 &buf[rows.start as usize * stride..rows.end as usize * stride]
             }
         }
+    }
+
+    #[inline]
+    fn dep_rows_bytes(&self, dep: &rg_plan::BlockDep, rows: std::ops::Range<u32>) -> &[u8] {
+        let base = self.dep_row_base(dep).expect("dep slice overflow");
+        self.rows_bytes((base + rows.start)..(base + rows.end))
     }
 
     #[inline]
@@ -3746,7 +3782,7 @@ impl Engine {
                         let spec = cb.state.spec();
                         let row = dep.row_start + local_y as u32;
                         row_views[dep.input_idx as usize] = RowView::Raw {
-                            bytes: cb.state.row_bytes(row),
+                            bytes: cb.state.dep_rows_bytes(dep, row..row + 1),
                             sample_type: spec.sample_type,
                             byte_order: spec.byte_order,
                             samples_per_pixel: spec.samples_per_pixel,
@@ -3827,7 +3863,7 @@ impl Engine {
                         let cb = &self.blocks[&dep.block];
                         let spec = cb.state.spec();
                         let first = dep.row_start + y as u32;
-                        let bytes = cb.state.rows_bytes(first..first + rows as u32);
+                        let bytes = cb.state.dep_rows_bytes(dep, first..first + rows as u32);
                         row_views[dep.input_idx as usize] = RowView::Raw {
                             bytes,
                             sample_type: spec.sample_type,
@@ -3985,15 +4021,19 @@ mod object_table_tests {
 
     #[test]
     fn object_table_interns_root_and_distinct_children() {
-        let mut table = ObjectTable::new();
+        let mut table = ObjectTable::default();
         let root = table.intern_root(SourceId(3));
         assert_eq!(root, ObjectId(3));
-        assert_eq!(table.intern(ObjectRef::root(SourceId(3))), ObjectId(3));
-        let c0 = table.intern(ObjectRef::child(SourceId(3), "0/0/0"));
-        let c1 = table.intern(ObjectRef::child(SourceId(3), "0/0/1"));
+        assert_eq!(table.intern(ObjectRef::root(SourceId(3))), Some(ObjectId(3)));
+        let c0 = table.intern(ObjectRef::child(SourceId(3), "0/0/0")).unwrap();
+        let c1 = table.intern(ObjectRef::child(SourceId(3), "0/0/1")).unwrap();
+        let high_root = table.intern_root(SourceId(0x8000_0000));
         assert_ne!(c0, root);
         assert_ne!(c0, c1);
-        assert_eq!(table.intern(ObjectRef::child(SourceId(3), "0/0/0")), c0);
+        assert_ne!(high_root, c0);
+        assert_ne!(high_root, c1);
+        assert_eq!(table.intern(ObjectRef::child(SourceId(3), "0/0/0")), Some(c0));
         assert_eq!(table.resolve(c1).unwrap().path, "0/0/1");
+        assert_eq!(table.resolve(high_root).unwrap().root, SourceId(0x8000_0000));
     }
 }

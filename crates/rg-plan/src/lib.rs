@@ -292,6 +292,7 @@ pub struct Plan {
 pub fn decoded_bytes(spec: BlockSpec) -> u128 {
     u128::from(spec.width)
         * u128::from(spec.height)
+        * u128::from(spec.depth.max(1))
         * u128::from(spec.samples_per_pixel)
         * spec.bytes_per_sample() as u128
 }
@@ -361,6 +362,11 @@ impl Plan {
             .ok_or(PlanError::InvalidIfd(primary.source, primary.ifd))?;
 
         for binding in inputs {
+            if binding.plane != 0 {
+                return Err(PlanError::InvalidNativeTile(
+                    "non-zero plane on single-plane COG",
+                ));
+            }
             let cog = sources
                 .get(&binding.source)
                 .ok_or(PlanError::MissingSource(binding.source))?;

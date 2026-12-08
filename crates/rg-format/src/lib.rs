@@ -212,13 +212,15 @@ impl StreamBlockDecoder {
                 .map_err(|_| FormatError::BlockTooLarge)?;
             scratch.resize(stride, 0);
         }
+        let total_rows = spec.total_rows().ok_or(FormatError::BlockTooLarge)?;
         let output = BlockOutput {
             stride,
+            total_rows,
             spec,
             buf,
             written: 0,
             watermark: 0,
-            stop_row: spec.height,
+            stop_row: total_rows,
             limit: total,
             failed: false,
             scratch,
@@ -233,7 +235,8 @@ impl StreamBlockDecoder {
             Compression::Zstd => Ok(Self::Zstd(ZstdDecoder::new(output))),
             Compression::Lzw => Ok(Self::Lzw(LzwBlockDecoder::new(output))),
             Compression::Jpeg => {
-                if spec.sample_type != SampleType::Uint8
+                if spec.depth > 1
+                    || spec.sample_type != SampleType::Uint8
                     || !matches!(spec.samples_per_pixel, 1 | 3 | 4)
                 {
                     return Err(FormatError::UnsupportedCodec {
@@ -278,7 +281,7 @@ impl StreamBlockDecoder {
     /// again. Never lowers the horizon.
     pub fn extend_stop_row(&mut self, stop_row: Option<u32>) -> bool {
         let out = self.output_mut();
-        let wanted = stop_row.map_or(out.spec.height, |r| r.min(out.spec.height));
+        let wanted = stop_row.map_or(out.total_rows, |r| r.min(out.total_rows));
         if wanted <= out.stop_row {
             return true;
         }
@@ -289,7 +292,7 @@ impl StreamBlockDecoder {
         true
     }
 
-    /// Effective row horizon, clamped to `spec.height`.
+    /// Effective row horizon, clamped to `height * depth`.
     #[inline]
     pub fn stop_row(&self) -> u32 {
         self.output().stop_row
@@ -508,11 +511,13 @@ impl JpegBlockDecoder {
 
 struct BlockOutput {
     stride: usize,
+    /// `height * depth`: rows across every Z slice of the block.
+    total_rows: u32,
     spec: BlockSpec,
     buf: Vec<u8>,
     written: usize,
     watermark: u32,
-    /// Row horizon, `<= spec.height`. Rows at or past it are never published.
+    /// Row horizon, `<= total_rows`. Rows at or past it are never published.
     stop_row: u32,
     /// `stop_row * stride`: codecs never need to produce output past this byte.
     limit: usize,
@@ -573,7 +578,7 @@ impl DeflateDecoder {
         }
         // For full-height blocks, continue consuming the zlib trailer (Adler-32)
         // regardless of chunk boundaries; reject any extra decompressed output.
-        if self.output.stop_row >= self.output.spec.height
+        if self.output.stop_row >= self.output.total_rows
             && self.output.written == self.output.limit
             && !self.stream_end
         {
@@ -621,7 +626,7 @@ impl DeflateDecoder {
                 self.stream_end = true;
             }
         }
-        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+        if self.output.stop_row >= self.output.total_rows && !self.stream_end {
             let before_out = self.decompressor.total_out();
             let mut probe = [0u8; 1];
             let status = self
@@ -638,7 +643,7 @@ impl DeflateDecoder {
             }
         }
         let rows = self.output.finish()?;
-        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+        if self.output.stop_row >= self.output.total_rows && !self.stream_end {
             return Err(FormatError::DeflateStream(
                 "truncated DEFLATE stream (missing trailer before EOF)",
             ));
@@ -649,21 +654,21 @@ impl DeflateDecoder {
 
 impl BlockOutput {
     fn set_stop_row(&mut self, stop_row: Option<u32>) {
-        self.stop_row = stop_row.map_or(self.spec.height, |r| r.min(self.spec.height));
-        // stop_row <= height, so this never exceeds the checked total size.
+        self.stop_row = stop_row.map_or(self.total_rows, |r| r.min(self.total_rows));
+        // stop_row <= total_rows, so this never exceeds the checked total size.
         self.limit = self.stop_row as usize * self.stride;
     }
 
     #[inline]
     fn is_stopped(&self) -> bool {
-        self.stop_row < self.spec.height && self.watermark >= self.stop_row
+        self.stop_row < self.total_rows && self.watermark >= self.stop_row
     }
 
     /// True once a codec has produced every byte a short horizon needs. Codecs check
     /// this before decoding more input; a whole-block horizon must still read its trailer.
     #[inline]
     pub(crate) fn past_horizon(&self) -> bool {
-        self.stop_row < self.spec.height && self.written >= self.limit
+        self.stop_row < self.total_rows && self.written >= self.limit
     }
 
     fn finish(&self) -> Result<u32, FormatError> {
