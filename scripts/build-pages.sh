@@ -11,7 +11,7 @@ cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
 cp js/host/worker.js dist/host/worker.js
 cp js/rastergeist.js js/rastergeist.d.ts dist/
-cp js/host/wheel.js js/host/expr.js js/host/gl_native.js dist/host/
+cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs dist/host/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
 
@@ -34,7 +34,8 @@ r.write_text(rs)
 assert f'"./rastergeist.js?v={v}"' in Path("dist/index.html").read_text()
 w = Path("dist/host/worker.js")
 ws = w.read_text()
-ws = ws.replace('"./gl_native.js"', f'"./gl_native.js?v={v}"')
+for module in ["gl_native.js", "fetch_timing.mjs"]:
+    ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
 w.write_text(ws)
 PY

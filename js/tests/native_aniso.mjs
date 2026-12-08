@@ -31,9 +31,11 @@ export async function verifyAniso(base) {
 
   // A regular manifest with four vertices and six shared indices per tile.
   // Every quad uses the same global affine map, including its corner gutters.
+  // Vertices are 24 B: offset high.xy, offset low.xy, pixel.xy (rg_plan::MeshVertex).
+  const VERTEX_BYTES = 24, VERTEX_FLOATS = VERTEX_BYTES / 4;
   function manifest([a, b, c, d], side, [u, v]) {
     const det = a * d - b * c, cols = size / side, count = cols * cols;
-    const vertexBase = 24 + 80 * count, indexBase = vertexBase + 64 * count;
+    const vertexBase = 24 + 80 * count, indexBase = vertexBase + 4 * VERTEX_BYTES * count;
     const bytes = new Uint8Array(indexBase + 12 * count), view = new DataView(bytes.buffer);
     const word = (offset, value) => view.setUint32(offset, value, true);
     word(0, count);
@@ -52,7 +54,7 @@ export async function verifyAniso(base) {
       word(p + 48, id * 6);
       word(p + 52, 6);
       word(p + 76, 1);
-      const verts = new Float32Array(bytes.buffer, vertexBase + id * 64, 16);
+      const verts = new Float32Array(bytes.buffer, vertexBase + id * 4 * VERTEX_BYTES, 4 * VERTEX_FLOATS);
       const xs = [], ys = [];
       for (let k = 0; k < 4; k++) {
         const x = (k % 2) * side, y = (k >> 1) * side;
@@ -60,7 +62,8 @@ export async function verifyAniso(base) {
         const wx = (d * du - b * dv) / det, wy = (a * dv - c * du) / det;
         xs.push(wx);
         ys.push(wy);
-        verts.set([wx, wy, x, y], k * 4);
+        const hx = Math.fround(wx), hy = Math.fround(wy);
+        verts.set([hx, hy, wx - hx, wy - hy, x, y], k * VERTEX_FLOATS);
       }
       const box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
       box.forEach((n, i) => view.setFloat32(p + 56 + 4 * i, n, true));
@@ -178,7 +181,7 @@ export async function verifyAniso(base) {
       const tileBytes = renderer.visible.length * 4 * (side + 2) ** 2;
       const overheadPct = 100 * (textureBytes - lut.byteLength - tileBytes) / tileBytes;
       assert(
-        overheadPct === 0 && renderer.bytes === tileBytes + 64 * renderer.visible.length,
+        overheadPct === 0 && renderer.bytes === tileBytes + 4 * VERTEX_BYTES * renderer.visible.length,
         `unexpected allocation: ${textureBytes} texture bytes, ${renderer.bytes} resident bytes`,
       );
       const bounds = [offset - half, offset - half, offset + half, offset + half];

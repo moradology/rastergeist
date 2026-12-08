@@ -17,6 +17,7 @@ const { NativeRenderer } = await import(new URL(rendererPath, workerUrl));
 const first = 418, tileBytes = 32 * 32 * 2;
 const topPair = [1004, 1976, 1056, 1992], left = [1004, 1976, 1024, 1992];
 const right = [1040, 1976, 1056, 1992], bottom = [1040, 1944, 1056, 1960];
+const all = [1004, 1944, 1056, 1992];
 const coarse = [1000, 1936, 1064, 2000];
 
 class RangeRequest {
@@ -241,16 +242,21 @@ test("zoom reversal before headers aborts immediately and the replacement comple
 });
 
 for (const mode of ["h2", "net1", "net02", "step", "paced"]) {
-  test(`${mode} cancels the unneeded 2 KiB after the shared prefix`, async t => {
+  test(`${mode} cancels the unneeded tail after the shared prefix`, async t => {
     const h = await setup(t, mode === "h2" ? { protocol: "h2" } : { slowMo: mode });
-    await h.view(topPair);
-    const range = h.onlyRequest(first, 2 * tileBytes);
+    // On a multiplexed origin the first visible tile gets its own first-paint
+    // streams, so the shared GET is the coalesced run of the other three tiles.
+    const [initial, start, length, replacement] = mode === "h2"
+      ? [all, first + tileBytes, 3 * tileBytes, right]
+      : [topPair, first, 2 * tileBytes, left];
+    await h.view(initial);
+    const range = h.onlyRequest(start, length);
     range.open();
     range.push(tileBytes / 2);
     const uploads = h.renderCounts().upload;
     await h.until(() => h.renderCounts().upload > uploads);
     const frames = h.done().length;
-    await h.view(left);
+    await h.view(replacement);
     assert.ok(!range.signal.aborted);
     range.push(tileBytes / 2);
     await h.until(() => h.done().length > frames);
