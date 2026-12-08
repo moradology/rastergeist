@@ -78,7 +78,6 @@ fn opaque(cog: &CogIndex) -> bool {
         })
 }
 
-type Point = [f64; 2];
 type Bounds = [f64; 4];
 
 fn mesh_bounds(mesh: &TileMesh) -> Bounds {
@@ -1072,8 +1071,7 @@ impl MosaicMasks {
             proj_points: 0,
         };
         let range = self.tile..(self.tile + MASK_TILES_PER_STEP).min(view.tiles.len());
-        let step = view
-            .clip_masks_range(self.camera, cog, range.clone())
+        let step = camera::clip_masks_range(&mut view, self.camera, cog, range.clone())
             .and_then(|scene| {
                 scene
                     .into_iter()

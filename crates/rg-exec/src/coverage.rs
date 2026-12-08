@@ -1,8 +1,8 @@
 //! Per-query mosaic frontier and validity from the emitted R32UI strips.
 use rg_core::{BlockKey, Rect, SourceId, r32ui};
 use rg_expr::Program;
-use rg_plan::InputBinding;
-use rg_plan::{MeshLevel, OverlapDag, Plan, ScreenMask};
+use rg_geo::{OverlapDag, ScreenMask};
+use rg_plan::{InputBinding, MeshLevel, Plan};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
@@ -492,9 +492,8 @@ impl MosaicFrontier {
 mod tests {
     use super::*;
     use rg_core::UnitId;
-    use rg_plan::{
-        Camera3857, MeshLevel, MeshVertex, NativeTileSpec, NativeView, PlannedUnit, TileMesh,
-    };
+    use rg_geo::Camera3857;
+    use rg_plan::{MeshLevel, MeshVertex, NativeTileSpec, NativeView, PlannedUnit, TileMesh};
 
     const VALID: [u8; 4] = r32ui::encode(0.).to_le_bytes();
 
@@ -543,7 +542,6 @@ mod tests {
             units: vec![],
             blocks: BTreeMap::new(),
             block_to_units: BTreeMap::new(),
-            reproj_meta: None,
         };
         for (id, [x, y, right, top]) in rects.into_iter().enumerate() {
             let (w, h) = (right - x, top - y);

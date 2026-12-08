@@ -2,7 +2,8 @@ use super::*;
 use cogzilla_raster::{BandIndex, SampleValue};
 use cogzilla_tiff::geotiff::*;
 use rg_kernel::Histogram;
-use rg_plan::{ClipMask, MeshLevel};
+use rg_geo::ClipMask;
+use rg_plan::MeshLevel;
 use std::collections::BTreeSet;
 
 type Key = (u16, u32, u32);
@@ -93,7 +94,7 @@ impl Scene {
         let mut view = plan_native_view(&sources, &self.inputs(), camera).unwrap();
         let cog = &self.sources[0].0;
         let baseline = view.proj_points;
-        let masks = view.clip_masks(camera, cog).unwrap();
+        let masks = rg_geo::clip_masks(&mut view, camera, cog).unwrap();
         // Bound extra forward projections by tile perimeter on these fixtures.
         // A pixel-by-pixel planning fallback would fail even on the 512-wide tiles.
         let perimeter: u64 = view

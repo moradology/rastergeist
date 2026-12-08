@@ -16,9 +16,10 @@ use rg_kernel::{
     ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
     decode_sample_f64, pack_rgb_rgba8,
 };
+use rg_geo::{ClipMask, OverlapDag, ReprojPlanMeta, ReprojTarget};
 use rg_plan::{
-    ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode,
-    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where, optimize_block_ranges,
+    CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode, Plan, PlanError,
+    coalesce_block_ranges_where, optimize_block_ranges,
 };
 use thiserror::Error;
 
@@ -39,9 +40,8 @@ mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::RangeUse;
-pub use rg_plan::{
-    Camera3857, MosaicResidency, MosaicScene, NativeTileSpec, NetworkCost, Transport,
-};
+pub use rg_geo::{Camera3857, MosaicResidency, MosaicScene};
+pub use rg_plan::{NativeTileSpec, NetworkCost, Transport};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -392,7 +392,7 @@ enum Target {
         camera: Camera3857,
         scenes: Vec<MosaicScene>,
         have: MosaicResidency,
-        pixels: rg_plan::ResidentPixels,
+        pixels: rg_geo::ResidentPixels,
     },
     Camera {
         analytics: bool,
@@ -450,24 +450,24 @@ impl QueryProgram {
 /// because the masks are built from the identical published layout.
 ///
 /// Mosaic planning is additionally incremental: each poll performs at most
-/// one scene fit ([`rg_plan::MosaicFit`]) or a couple of tiles of masks
-/// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
+/// one scene fit ([`rg_geo::MosaicFit`]) or a couple of tiles of masks
+/// ([`rg_geo::MosaicMasks`]), returning `Action::Yield` in between, so no
 /// single poll grows with the number of overlapping scenes.
 /// A fitted mosaic layout, optional finished analytics masks, and optional overlap DAG.
 type MosaicReady = (
-    rg_plan::MosaicLayout,
+    rg_geo::MosaicLayout,
     Option<Vec<ClipMask>>,
     Option<OverlapDag>,
 );
 
 enum StagedView {
-    MosaicFit(rg_plan::MosaicFit),
-    MosaicLayout(rg_plan::MosaicLayout),
-    MosaicMasks(rg_plan::MosaicMasks),
+    MosaicFit(rg_geo::MosaicFit),
+    MosaicLayout(rg_geo::MosaicLayout),
+    MosaicMasks(rg_geo::MosaicMasks),
     MosaicOverlap {
-        layout: rg_plan::MosaicLayout,
+        layout: rg_geo::MosaicLayout,
         masks: Option<Vec<ClipMask>>,
-        builder: rg_plan::OverlapDagBuilder,
+        builder: rg_geo::OverlapDagBuilder,
     },
     Camera(rg_plan::NativeView),
 }
@@ -489,6 +489,7 @@ struct ActiveQuery {
     /// group drains. Tokens held by the caller are charged separately in arena_used.
     largest_admitted_output: usize,
     plan: Option<Plan>,
+    reproj_meta: Option<ReprojPlanMeta>,
     pending_view: Option<Vec<u8>>,
     /// Geometry already published as `NativeView` whose analytics masks and
     /// schedule are built on the following poll (two-phase planning).
@@ -1044,7 +1045,7 @@ impl Engine {
 
     /// Mosaic analytics count each visible fine pixel center once, for the
     /// topmost scene whose raster footprint contains it (see
-    /// [`rg_plan::MosaicLayout::clip_masks`]), reduced in painter order.
+    /// [`rg_geo::MosaicLayout::clip_masks`]), reduced in painter order.
     pub fn submit_native_mosaic_with_sketch(
         &mut self,
         scenes: Vec<MosaicScene>,
@@ -1059,7 +1060,7 @@ impl Engine {
             camera,
             program,
             have,
-            rg_plan::ResidentPixels::default(),
+            rg_geo::ResidentPixels::default(),
             analytics,
             histogram,
         )
@@ -1073,7 +1074,7 @@ impl Engine {
         camera: Camera3857,
         program: Program,
         have: MosaicResidency,
-        pixels: rg_plan::ResidentPixels,
+        pixels: rg_geo::ResidentPixels,
         analytics: bool,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
@@ -1299,6 +1300,7 @@ impl Engine {
             frontier: None,
             largest_admitted_output: 0,
             plan: None,
+            reproj_meta: None,
             pending_view: None,
             staged: None,
             retained_rows: BTreeMap::new(),
@@ -1895,7 +1897,7 @@ impl Engine {
                                 Ok(true) => {
                                     let (layout, masks) = job.finish();
                                     if q.output.format == PixelFormat::R32ui {
-                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
+                                        if let Some(builder) = rg_geo::OverlapDagBuilder::new(
                                             &layout.view,
                                             &layout.scene_ids,
                                             *camera,
@@ -1915,7 +1917,7 @@ impl Engine {
                         staged => {
                             let mut fit = match staged {
                                 Some(StagedView::MosaicFit(fit)) => fit,
-                                _ => match rg_plan::MosaicFit::new(
+                                _ => match rg_geo::MosaicFit::new(
                                     scenes,
                                     *camera,
                                     self.native_gpu_bytes,
@@ -1962,7 +1964,7 @@ impl Engine {
                                         Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
                                     if *analytics {
                                         // Publish the geometry now; masks follow in later polls.
-                                        rg_plan::MosaicMasks::new(
+                                        rg_geo::MosaicMasks::new(
                                             layout,
                                             *camera,
                                             &self.sources,
@@ -1975,7 +1977,7 @@ impl Engine {
                                     } else if q.output.format == PixelFormat::R32ui {
                                         self.native_stats.tiles_scheduled =
                                             (layout.view.tiles.len() - exact) as u64;
-                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
+                                        if let Some(builder) = rg_geo::OverlapDagBuilder::new(
                                             &layout.view,
                                             &layout.scene_ids,
                                             *camera,
@@ -2108,7 +2110,7 @@ impl Engine {
             } => {
                 let staged = match q.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
-                    _ => rg_plan::plan_native_view_with_residency(
+                    _ => rg_geo::plan_native_view_with_residency(
                         &self.sources,
                         &q.inputs,
                         *camera,
@@ -2138,7 +2140,11 @@ impl Engine {
                     let resident: BTreeSet<_> = have.iter().copied().collect();
                     if let (true, Some(program)) = (*analytics, q.program.scalar()) {
                         // Underlay tiles get empty masks, so coarse units never count.
-                        let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
+                        let masks = rg_geo::clip_masks(
+                            &mut view,
+                            *camera,
+                            &self.sources[&q.inputs[0].source],
+                        )?;
                         let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
                             self.histogram_cache.select(
                                 &q.inputs,
@@ -2156,7 +2162,7 @@ impl Engine {
                         q.native_hist = Some(hist);
                     }
                     self.native_stats.proj_points = view.proj_points;
-                    let plan = Plan::build_selected_native_rows(
+                    let plan = rg_geo::build_selected_native_rows(
                         &self.sources,
                         &q.inputs,
                         &tiles,
@@ -2206,7 +2212,7 @@ impl Engine {
                     });
                 }
                 self.native_stats.tiles_visible = tiles.len() as u64;
-                let plan = Plan::build_native_rows(
+                let plan = rg_geo::build_native_rows(
                     &self.sources,
                     &q.inputs,
                     tiles,
@@ -2232,27 +2238,33 @@ impl Engine {
             Target::Window {
                 reproj: Some(target),
                 ..
-            } => Plan::build_reprojected_with_format(
+            } => rg_geo::build_reprojected_with_format(
                 &self.sources,
                 &q.inputs,
                 target,
                 q.output.format,
                 self.cfg.arena_bytes,
             )
-            .map(Some),
+            .map(|(plan, meta)| {
+                q.reproj_meta = Some(meta);
+                Some(plan)
+            }),
             Target::Probe => Ok(Some(Plan::empty())),
             Target::Window {
                 window,
                 reproj: None,
-            } => Plan::build_with_format(
-                &self.sources,
-                &q.inputs,
-                *window,
-                self.cfg.streaming_band_rows,
-                q.output.format,
-                self.cfg.arena_bytes,
-            )
-            .map(Some),
+            } => rg_geo::validate_aligned_geo_grids(&self.sources, &q.inputs)
+                .and_then(|()| {
+                    Plan::build_with_format(
+                        &self.sources,
+                        &q.inputs,
+                        *window,
+                        self.cfg.streaming_band_rows,
+                        q.output.format,
+                        self.cfg.arena_bytes,
+                    )
+                })
+                .map(Some),
         };
         let plan_res = plan_res.and_then(|plan| {
             plan.map(|plan| {
@@ -2286,7 +2298,7 @@ impl Engine {
             .count() as u64;
         q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
-        q.stats.resolved_ifd = plan
+        q.stats.resolved_ifd = q
             .reproj_meta
             .as_ref()
             .and_then(|m| m.resolved_ifds.first().copied())
@@ -3537,7 +3549,7 @@ impl Engine {
                 // Reprojected path: assemble halo-padded SourceWindow per input, compute
                 // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
                 // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
-                let meta = plan
+                let meta = q
                     .reproj_meta
                     .as_ref()
                     .expect("reprojected plan must have reproj_meta");

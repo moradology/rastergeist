@@ -11,7 +11,8 @@ use rg_core::{BlockKey, F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r
 use rg_expr::{Expr, Program};
 use rg_format::tile_block_index;
 use rg_kernel::{Frame, ResampleMode, RowView, decode_sample_f64, pack_rgb_rgba8};
-use rg_plan::{IfdChoice, InputBinding, source_point_to_pixel};
+use rg_geo::source_point_to_pixel;
+use rg_plan::{IfdChoice, InputBinding};
 
 use crate::{CachedBlock, Engine, OutputSpec, QueryProgram, Target};
 

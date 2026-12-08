@@ -200,6 +200,7 @@ dependencies = [
  "rg-core",
  "rg-expr",
  "rg-format",
+ "rg-geo",
  "rg-kernel",
  "rg-plan",
  "thiserror",
@@ -230,6 +231,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rg-geo"
+version = "0.1.0"
+dependencies = [
+ "cogzilla-codec",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "rg-core",
+ "rg-format",
+ "rg-plan",
+ "thiserror",
+]
+
+[[package]]
 name = "rg-kernel"
 version = "0.1.0"
 dependencies = [
@@ -243,7 +258,6 @@ name = "rg-plan"
 version = "0.1.0"
 dependencies = [
  "cogzilla-codec",
- "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
  "rg-core",
@@ -262,6 +276,7 @@ dependencies = [
  "rg-exec",
  "rg-expr",
  "rg-format",
+ "rg-geo",
  "rg-kernel",
  "rg-plan",
  "rg-wasm",
@@ -276,6 +291,7 @@ dependencies = [
  "rg-core",
  "rg-exec",
  "rg-expr",
+ "rg-geo",
  "rg-kernel",
  "rg-plan",
 ]

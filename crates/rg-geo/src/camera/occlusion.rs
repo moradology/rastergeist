@@ -69,7 +69,8 @@ impl Occluder {
             .map_err(|_| PlanError::InvalidNativeTile("missing IFD0 grid for mosaic analytics"))?
             .clone();
         Ok(Some(Self {
-            src: CrsModel::from_geo_keys(&cog.geo_keys)?,
+            src: CrsModel::from_geo_keys(&cog.geo_keys)
+                .map_err(|e| PlanError::Proj(e.to_string()))?,
             grid,
             bbox,
         }))
@@ -457,7 +458,7 @@ pub(crate) fn exclude_occluded(
     let Some(extent) = mask_extent(&mask, w, h).filter(|_| !hit.is_empty()) else {
         return Ok(mask);
     };
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
+    let src = CrsModel::from_geo_keys(&cog.geo_keys).map_err(|e| PlanError::Proj(e.to_string()))?;
     let points = Cell::new(0);
     let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
     let grids = crate::grid::SourceGrids::new(cog);
@@ -518,7 +519,7 @@ pub(crate) fn exclude_occluded_reference(
     if hit.is_empty() || matches!(mask, ClipMask::Empty) {
         return Ok(mask);
     }
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
+    let src = CrsModel::from_geo_keys(&cog.geo_keys).map_err(|e| PlanError::Proj(e.to_string()))?;
     let points = Cell::new(0);
     let grids = crate::grid::SourceGrids::new(cog);
     let proj = Projection {

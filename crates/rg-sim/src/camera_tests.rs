@@ -4,7 +4,8 @@ use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, parse_cog};
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
-use rg_plan::{Camera3857, InputBinding, plan_native_view};
+use rg_geo::{Camera3857, plan_native_view};
+use rg_plan::InputBinding;
 
 const CAP: f64 = 20_037_508.342_789_244;
 const WORLD: f64 = 2. * CAP;
@@ -502,7 +503,7 @@ fn native_gpu_budget_and_one_texel_corner_support() {
     let sources = BTreeMap::from([(SourceId(1), parse_cog(GRADIENT).unwrap())]);
     // Camera is inside the top left tile, a quarter pixel short of its corner.
     let cam = view(1031.5, 1968.5, 4, 4, 0.125);
-    let plan = |bytes| rg_plan::plan_native_view_with_budget(&sources, &[binding()], cam, bytes);
+    let plan = |bytes| rg_geo::plan_native_view_with_budget(&sources, &[binding()], cam, bytes);
     let v = plan(1 << 20).unwrap();
     assert_eq!(v.tiles.len(), 5);
     assert_eq!(v.resolved_ifd, 0);
@@ -1067,7 +1068,7 @@ fn resident_underlay_requires_every_visible_tile_and_preserves_fine_geometry() {
         .collect();
     let sources = BTreeMap::from([(SourceId(1), cog)]);
     let plan = |have: &[_]| {
-        rg_plan::plan_native_view_with_residency(
+        rg_geo::plan_native_view_with_residency(
             &sources,
             &[binding()],
             view(0., 0., 1024, 1024, 1.),

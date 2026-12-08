@@ -11,7 +11,8 @@ use rg_exec::{
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
 use rg_kernel::ResampleMode;
-use rg_plan::{Camera3857, InputBinding};
+use rg_geo::Camera3857;
+use rg_plan::InputBinding;
 
 const SIZE: u32 = 512;
 const WORLD: f64 = 2.0 * MERCATOR_CAP;
