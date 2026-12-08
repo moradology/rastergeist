@@ -261,9 +261,22 @@ export async function runBrowser(verify, helpers = []) {
         }
       }, base),
     );
+    const pageErrors = [];
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+    page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });
     await page.goto(base + "/map#scene=tilted&mode=native");
     const auto = page.getByRole("button", { name: "Auto P2–P98" });
-    await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
+    try {
+      await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
+    } catch (err) {
+      const diag = await page.evaluate(() => ({
+        status: document.getElementById("status")?.textContent,
+        hist: document.getElementById("histogramStats")?.textContent,
+        fallback: !document.getElementById("fallback")?.hidden,
+        nativePressed: document.getElementById("native")?.getAttribute("aria-pressed"),
+      })).catch(() => null);
+      throw Error(`${err.message} | diag=${JSON.stringify(diag)} | errors=${JSON.stringify(pageErrors)}`);
+    }
     const spark = page.locator("#histogramSpark");
     const before = await spark.evaluate(canvas => canvas.toDataURL());
     await auto.click();
