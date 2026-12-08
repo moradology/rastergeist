@@ -115,6 +115,17 @@ pub(super) struct MosaicFrontier {
     pub skipped: BTreeSet<usize>,
     /// Recorded validity of resident textures that stream nothing.
     known: Vec<Option<Option<Rect>>>,
+    /// Every painter scene in the view.
+    scenes: BTreeSet<usize>,
+    /// Streamed coarse evidence of scenes whose every coarse tile streams.
+    overviews: BTreeMap<usize, Overview>,
+}
+
+#[derive(Default)]
+struct Overview {
+    left: usize,
+    footprint: ScreenMask,
+    nodata: ScreenMask,
 }
 
 impl MosaicFrontier {
@@ -225,6 +236,23 @@ impl MosaicFrontier {
             // Nothing waits on streamed coverage. Use the standard scheduler.
             return None;
         }
+        let scenes: BTreeSet<_> = dag.tiles.iter().map(|t| t.scene).collect();
+        let mut overviews = BTreeMap::<usize, Overview>::new();
+        let mut partial = BTreeSet::new();
+        for (tile, range) in dag.tiles.iter().zip(&units) {
+            if tile.level != MeshLevel::Underlay {
+                continue;
+            }
+            if range.is_empty() {
+                partial.insert(tile.scene);
+            }
+            let o = overviews.entry(tile.scene).or_default();
+            o.left += 1;
+            for (row, mask) in o.footprint.0.iter_mut().zip(&tile.cells.0) {
+                *row |= mask;
+            }
+        }
+        overviews.retain(|scene, _| !partial.contains(scene));
         let mut blocked = BTreeMap::<_, BTreeMap<_, _>>::new();
         let mut max_block_len = 0;
         for (&key, p) in &plan.blocks {
@@ -249,6 +277,8 @@ impl MosaicFrontier {
             skipped: BTreeSet::new(),
             uses,
             known,
+            scenes,
+            overviews,
         })
     }
 
@@ -368,11 +398,32 @@ impl MosaicFrontier {
         }
         self.strips_left[t] -= 1;
         let complete = self.strips_left[t] == 0;
+
         if let Some(layer) = layer {
             let bad = invalid
                 .map(|rect| tile.invalid_cells(rect))
                 .unwrap_or_default();
             layer.arrive(&tile.invalid_cells(r), &bad);
+        }
+        let tile = &self.dag.tiles[t];
+        let mut overview_done = false;
+        if let Some(o) = self
+            .overviews
+            .get_mut(&tile.scene)
+            .filter(|_| tile.level == MeshLevel::Underlay)
+        {
+            if let Some(rect) = invalid {
+                for (row, mask) in o.nodata.0.iter_mut().zip(tile.invalid_cells(rect).0) {
+                    *row |= mask;
+                }
+            }
+            if complete {
+                o.left -= 1;
+                overview_done = o.left == 0;
+            }
+        }
+        if overview_done {
+            self.release_predicted_failures(plan);
         }
         self.propagate(vec![(t, invalid.is_some() || complete, complete)], plan)
     }
@@ -385,7 +436,7 @@ impl MosaicFrontier {
     ) -> Vec<Range<usize>> {
         let mut skipped = Vec::new();
         while let Some((upper, exact_changed, complete)) = events.pop() {
-            for &l in &self.dag.successors[upper] {
+            for l in self.dag.successors[upper].clone() {
                 if self.dag.predecessors[l] == 0 || self.units[l].is_empty() {
                     continue;
                 }
@@ -413,23 +464,65 @@ impl MosaicFrontier {
                     self.invalid[l] = Some(Rect::new(0, 0, r.width(), r.height()));
                     events.push((l, true, true));
                 } else if self.dag.predecessors[l] == 0 {
-                    for pos in self.units[l].clone() {
-                        self.ready.insert(pos);
-                        for dep in &plan.units[pos].deps {
-                            let key = dep.block;
-                            let start = (key.source, plan.blocks[&key].offset);
-                            if let Some(aliases) = self.blocked.get_mut(&start) {
-                                aliases.remove(&key);
-                                if aliases.is_empty() {
-                                    self.blocked.remove(&start);
-                                }
-                            }
-                        }
-                    }
+                    self.release(l, plan);
                 }
             }
         }
         skipped
+    }
+
+    /// Admit every unit of a tile that no longer waits on coverage evidence.
+    fn release(&mut self, l: usize, plan: &Plan) {
+        self.dag.predecessors[l] = 0;
+        for pos in self.units[l].clone() {
+            self.ready.insert(pos);
+            for dep in &plan.units[pos].deps {
+                let key = dep.block;
+                let start = (key.source, plan.blocks[&key].offset);
+                if let Some(aliases) = self.blocked.get_mut(&start) {
+                    aliases.remove(&key);
+                    if aliases.is_empty() {
+                        self.blocked.remove(&start);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Coarse tiles stream before any fine tile. Once every scene above a
+    /// waiting fine tile has its overview, release the tile if, at some cell it
+    /// needs, every overview there is nodata. Its fine witness will then
+    /// almost surely fail, and waiting would only add a round trip. Releasing
+    /// is always sound; a misprediction costs only bytes.
+    fn release_predicted_failures(&mut self, plan: &Plan) {
+        for l in 0..self.dag.tiles.len() {
+            let lower = &self.dag.tiles[l];
+            if self.dag.predecessors[l] == 0
+                || self.units[l].is_empty()
+                || lower.level != MeshLevel::Fine
+            {
+                continue;
+            }
+            let mut any = ScreenMask::default();
+            let mut good = ScreenMask::default();
+            let mut known = true;
+            for &scene in self.scenes.range(lower.scene + 1..) {
+                match self.overviews.get(&scene) {
+                    Some(o) if o.left == 0 => {
+                        for y in 0..ScreenMask::SIDE {
+                            any.0[y] |= o.footprint.0[y];
+                            good.0[y] |= o.footprint.0[y] & !o.nodata.0[y];
+                        }
+                    }
+                    _ => known = false,
+                }
+            }
+            let fails =
+                (0..ScreenMask::SIDE).any(|y| lower.cells.0[y] & any.0[y] & !good.0[y] != 0);
+            if known && fails {
+                self.release(l, plan);
+            }
+        }
     }
 
     pub fn allows_gap(&self, source: SourceId, start: u64, end: u64) -> bool {
@@ -607,17 +700,20 @@ mod tests {
     }
 
     #[test]
-    fn underlay_only_certifies_lower_underlays() {
-        let coarse = MeshLevel::Underlay;
-        assert!(fixture(coarse, MeshLevel::Fine).0.is_none());
-        assert!(fixture(MeshLevel::Fine, coarse).0.is_none());
-        let (frontier, plan) = fixture(coarse, coarse);
-        assert_eq!(
-            finish_top(&mut frontier.unwrap(), &plan, false),
-            vec![0..1, 1..2]
-        );
-        assert!(make_fixture(coarse, MeshLevel::Fine, true).0.is_none());
-        assert!(make_fixture(MeshLevel::Fine, coarse, true).0.is_none());
+    fn coarse_tiles_never_certify_or_wait() {
+        // The host may drop any coarse tile, so none is a witness, and no
+        // coarse tile waits on a fine one.
+        let (coarse, fine) = (MeshLevel::Underlay, MeshLevel::Fine);
+        for (top, lower, congruent) in [
+            (coarse, fine, false),
+            (fine, coarse, false),
+            (coarse, coarse, false),
+            (coarse, coarse, true),
+            (coarse, fine, true),
+            (fine, coarse, true),
+        ] {
+            assert!(make_fixture(top, lower, congruent).0.is_none());
+        }
     }
 
     #[test]
@@ -800,6 +896,98 @@ mod tests {
         // The truncation check still applies to this GET.
         assert!(!engine.fetches[&id].is_background());
         assert!(engine.pending_actions.is_empty());
+    }
+
+    #[test]
+    fn an_upper_overview_hole_releases_a_waiting_tile_before_fine_data() {
+        let camera = Camera3857 {
+            bounds: [0., 0., 100., 100.],
+            width: 100,
+            height: 100,
+        };
+        // (level, scene, world rect, texture size) in painter order.
+        let tiles = [
+            (MeshLevel::Fine, 0, [28., 28., 38., 38.], 10.),
+            (MeshLevel::Underlay, 1, [20., 20., 84., 84.], 32.),
+            (MeshLevel::Fine, 1, [20., 20., 84., 84.], 64.),
+        ];
+        // Execution order: the coarse stage (the overview) first.
+        let order = [1, 0, 2];
+        let run = |hole: bool| {
+            let mut view = NativeView {
+                tiles: vec![],
+                mesh_cells: 1,
+                max_err_micro_px: 0,
+                row_streaming: true,
+                resolved_ifd: 0,
+                proj_points: 0,
+            };
+            let mut plan = Plan {
+                window: Rect::new(0, 0, 100, 100),
+                units: vec![],
+                blocks: BTreeMap::new(),
+                block_to_units: BTreeMap::new(),
+                reproj_meta: None,
+            };
+            for (id, (level, _, [x, y, r, t], n)) in tiles.into_iter().enumerate() {
+                let tile = NativeTileSpec {
+                    tile_id: id as u32,
+                    primary_ifd: u16::from(level == MeshLevel::Underlay),
+                    tx: 0,
+                    ty: 0,
+                    valid_rect: Rect::new(0, 0, n as u32, n as u32),
+                };
+                let vertex = |p: [f64; 2], px: [f64; 2]| MeshVertex {
+                    off_hi: p.map(|v| v as f32),
+                    off_lo: [0.; 2],
+                    px: px.map(|v| v as f32),
+                };
+                view.tiles.push(TileMesh::from_parts(
+                    tile,
+                    level,
+                    [0.; 2],
+                    vec![
+                        vertex([x, y], [0., 0.]),
+                        vertex([r, y], [n, 0.]),
+                        vertex([r, t], [n, n]),
+                        vertex([x, t], [0., n]),
+                    ],
+                    vec![0, 1, 2, 0, 2, 3],
+                ));
+            }
+            for (idx, &t) in order.iter().enumerate() {
+                let tile = view.tiles[t].tile;
+                plan.units.push(PlannedUnit {
+                    id: UnitId(idx as u32),
+                    order_idx: idx,
+                    output_rect: Rect::new(0, 0, tile.valid_rect.width(), tile.valid_rect.height()),
+                    deps: vec![],
+                    native_tile: Some(tile),
+                    histogram_only: false,
+                    warps: None,
+                });
+            }
+            let scenes = tiles.map(|t| t.1);
+            let dag = OverlapDag::build(&view, &scenes, camera).unwrap();
+            let mut f = MosaicFrontier::new(dag, &plan, |_| false, |_| None, 1).unwrap();
+            assert!(!f.ready.contains(&1));
+            let mut data = VALID.repeat(32 * 32);
+            if hole {
+                // Overview texels 3..6 cover world 26..40, around the lower tile.
+                for y in 3..6 {
+                    for x in 3..6 {
+                        data[(y * 32 + x) * 4..][..4].fill(0);
+                    }
+                }
+            }
+            assert!(
+                f.observe(1, Rect::new(0, 0, 32, 32), &data, &plan)
+                    .is_empty()
+            );
+            f.ready.contains(&1)
+        };
+        assert!(run(true));
+        assert!(!run(false));
     }
 
     #[test]

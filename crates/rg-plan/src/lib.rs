@@ -24,8 +24,8 @@ mod grid;
 pub use grid::source_point_to_pixel;
 mod mosaic;
 pub use mosaic::{
-    MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicResidency, MosaicScene, OverlapDag,
-    OverlapDagBuilder, ScreenMask,
+    MOSAIC_MIN_DRAW_FRACTION, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicResidency,
+    MosaicScene, OverlapDag, OverlapDagBuilder, ScreenMask,
 };
 mod warp;
 use grid::{GeoGrid, SourceGrids, source_grids};

@@ -669,7 +669,9 @@ export class NativeRenderer {
     }
     this.sceneKeys = next;
     this.sceneOrder = new Map();
-    this.sceneKeys?.forEach((key, i) => { if (!this.sceneOrder.has(key)) this.sceneOrder.set(key, i); });
+    // A repeated binding paints at its last index, as the planner keeps it there
+    // (A/B/A: the top A owns every valid A pixel and may certify B as hidden).
+    this.sceneKeys?.forEach((key, i) => this.sceneOrder.set(key, i));
     this.rebuildDrawTiles();
   }
 
@@ -921,8 +923,8 @@ export class NativeRenderer {
   }
 
   /** Install a manifest synchronously (see `manifestSteps`). */
-  manifest(bytes, fitFramebuffer) {
-    for (const _ of this.manifestSteps(bytes, fitFramebuffer));
+  manifest(bytes, fitFramebuffer, reserve = 0) {
+    for (const _ of this.manifestSteps(bytes, fitFramebuffer, reserve));
   }
 
   /**
@@ -932,17 +934,19 @@ export class NativeRenderer {
    * Until it completes, `installing` is true and `draw()` must not be called:
    * evicted tiles may still be referenced by the previous draw list. The
    * WebGL drawing buffer is preserved, so the last frame stays on screen.
+   * `reserve` bytes are charged on top of the current drawable, e.g. to grow
+   * it to a minimum size after installation. Offscreen tiles are evicted for them.
    */
-  *manifestSteps(bytes, fitFramebuffer) {
+  *manifestSteps(bytes, fitFramebuffer, reserve = 0) {
     this.installing = true;
     try {
-      yield* this._installManifest(bytes, fitFramebuffer);
+      yield* this._installManifest(bytes, fitFramebuffer, reserve);
     } finally {
       this.installing = false;
     }
   }
 
-  *_installManifest(bytes, fitFramebuffer) {
+  *_installManifest(bytes, fitFramebuffer, reserve = 0) {
     this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -966,7 +970,8 @@ export class NativeRenderer {
     // Start with the final allocation for each requested tile, plus retained neighbours.
     // Tile residency always wins over the pan cache: budget the tiles as if its ring
     // were already released, then keep the ring only if everything still fits.
-    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0) - (this.pan?.bytes ?? 0);
+    // `reserve` is charged on top (e.g. the drawable's coverage floor).
+    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0) - (this.pan?.bytes ?? 0) + reserve;
     const charge = (bytes, cells, sign) => {
       total += sign * bytes;
       if (!(cells & 0x80000000)) {

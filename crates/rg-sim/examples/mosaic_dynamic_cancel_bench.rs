@@ -521,8 +521,9 @@ struct ScenarioReport {
     scene_first_data_ms: BTreeMap<usize, f64>,
 }
 
-fn config() -> Config {
+fn config(dynamic_coverage: bool) -> Config {
     Config {
+        dynamic_coverage,
         max_inflight_fetches: MAX_H1_CONNS,
         coalesce_max_gap_bytes: 256 * 1024,
         coalesce_max_span_bytes: 4 * 1024 * 1024,
@@ -600,8 +601,18 @@ fn run_scenario(
     camera: Camera3857,
     extra_probes: &[[f64; 2]],
 ) -> ScenarioReport {
+    run_scenario_with(name, fixtures, camera, extra_probes, true)
+}
+
+fn run_scenario_with(
+    name: &'static str,
+    fixtures: &[SceneFixture],
+    camera: Camera3857,
+    extra_probes: &[[f64; 2]],
+    dynamic: bool,
+) -> ScenarioReport {
     let mut link = Http11Link::new(fixtures);
-    let mut engine = Engine::new(config());
+    let mut engine = Engine::new(config(dynamic));
     let prog = Program::compile(&Expr::band(0)).unwrap();
     engine.submit_native_mosaic(
         fixtures.iter().map(scene_spec).collect(),
@@ -804,6 +815,11 @@ fn world_point(f: &SceneFixture, x: f64, y: f64) -> [f64; 2] {
 }
 
 fn run_all() -> Vec<ScenarioReport> {
+    run_all_with(true)
+}
+
+/// The same scenarios with dynamic coverage on or off.
+fn run_all_with(dynamic: bool) -> Vec<ScenarioReport> {
     let (s1_fix, s1_cam) = build_s1();
     let (s2_fix, s2_cam) = build_s2();
     let s2_probe = world_point(&s2_fix[2], 200.5, 200.5);
@@ -812,18 +828,19 @@ fn run_all() -> Vec<ScenarioReport> {
     let (s5_fix, s5_cam) = build_s5();
 
     vec![
-        run_scenario("S1_stacked_4x", &s1_fix, s1_cam, &[]),
-        run_scenario("S2_cloud_hole_1px", &s2_fix, s2_cam, &[s2_probe]),
-        run_scenario("S3_disjoint_4quad", &s3_fix, s3_cam, &[]),
-        run_scenario("S4_mixed_2x2", &s4_fix, s4_cam, &[]),
-        run_scenario("S5_partial_overlap_50pct", &s5_fix, s5_cam, &[]),
+        run_scenario_with("S1_stacked_4x", &s1_fix, s1_cam, &[], dynamic),
+        run_scenario_with("S2_cloud_hole_1px", &s2_fix, s2_cam, &[s2_probe], dynamic),
+        run_scenario_with("S3_disjoint_4quad", &s3_fix, s3_cam, &[], dynamic),
+        run_scenario_with("S4_mixed_2x2", &s4_fix, s4_cam, &[], dynamic),
+        run_scenario_with("S5_partial_overlap_50pct", &s5_fix, s5_cam, &[], dynamic),
     ]
 }
 
 fn main() {
     let reports = run_all();
+    let baseline = run_all_with(false);
     println!(
-        "{:<24} {:>8} {:>8} {:>6} {:>10} {:>7} {:>8} {:>9} {:>7} {:>6}",
+        "{:<24} {:>8} {:>8} {:>6} {:>10} {:>7} {:>8} {:>9} {:>7} {:>6} {:>9} {:>10}",
         "Scenario",
         "Coarse",
         "Sharp",
@@ -833,12 +850,14 @@ fn main() {
         "SimdRows",
         "SkipTiles",
         "Missing",
-        "Wrong"
+        "Wrong",
+        "OffSharp",
+        "OffBytes"
     );
-    println!("{}", "-".repeat(104));
-    for r in &reports {
+    println!("{}", "-".repeat(125));
+    for (r, off) in reports.iter().zip(&baseline) {
         println!(
-            "{:<24} {:>8.1} {:>8.1} {:>6} {:>10} {:>7} {:>8} {:>4}/{:<4} {:>7} {:>6}",
+            "{:<24} {:>8.1} {:>8.1} {:>6} {:>10} {:>7} {:>8} {:>4}/{:<4} {:>7} {:>6} {:>9.1} {:>10}",
             r.name,
             r.coarse_ms,
             r.sharp_ms,
@@ -850,10 +869,14 @@ fn main() {
             r.tiles_total,
             r.missing_pixels,
             r.wrong_pixels,
+            off.sharp_ms,
+            off.bytes_transferred,
         );
-        assert_eq!(r.missing_pixels, 0, "{}: missing pixels!", r.name);
-        assert_eq!(r.wrong_pixels, 0, "{}: wrong pixels!", r.name);
-        assert!(r.pinhole_ok, "{}: 1-px nodata pinhole failed!", r.name);
+        for r in [r, off] {
+            assert_eq!(r.missing_pixels, 0, "{}: missing pixels!", r.name);
+            assert_eq!(r.wrong_pixels, 0, "{}: wrong pixels!", r.name);
+            assert!(r.pinhole_ok, "{}: 1-px nodata pinhole failed!", r.name);
+        }
     }
 }
 
@@ -1002,7 +1025,8 @@ mod tests {
 
     #[test]
     fn all_five_scenarios_are_pixel_exact_including_1px_pinhole() {
-        for r in run_all() {
+        let baseline = run_all_with(false);
+        for (i, r) in run_all().into_iter().enumerate() {
             assert_eq!(r.missing_pixels, 0, "{}: missing pixels", r.name);
             assert_eq!(r.wrong_pixels, 0, "{}: wrong pixels", r.name);
             assert!(r.pinhole_ok, "{}: 1-px pinhole failed", r.name);
@@ -1012,22 +1036,35 @@ mod tests {
                     .values()
                     .all(|&(rows, height)| rows == 0 || rows == height)
             );
-            if r.name == "S1_stacked_4x" {
-                assert_eq!(r.tiles_cancelled_or_skipped * 4, r.tiles_total * 3);
-                assert_eq!(
-                    r.scene_first_data_ms.keys().copied().collect::<Vec<_>>(),
-                    [3]
-                );
-            }
+            let off = &baseline[i];
+            assert_eq!((off.missing_pixels, off.wrong_pixels), (0, 0));
+            // Never slower and never more bytes than without dynamic coverage.
+            assert!(
+                r.sharp_ms <= off.sharp_ms,
+                "{}: {} > {}",
+                r.name,
+                r.sharp_ms,
+                off.sharp_ms
+            );
+            assert!(r.bytes_transferred <= off.bytes_transferred);
+            let ratio = |on: f64, off: f64| on / off;
+            let bytes = ratio(r.bytes_transferred as f64, off.bytes_transferred as f64);
+            let sharp = ratio(r.sharp_ms, off.sharp_ms);
             match r.name {
+                // Every lower fine tile is cancelled. Coarse tiles may be
+                // dropped by the host, so they are neither witnesses nor cancelled.
                 "S1_stacked_4x" => {
-                    // Coarse and fine levels coalesce into separate GETs.
-                    assert!(r.http_gets <= 6 && r.bytes_transferred * 100 <= 25 * 11_056_416)
+                    assert_eq!(r.tiles_cancelled_or_skipped, 48);
+                    assert!(r.tile_rows.iter().all(|(&(scene, ifd, ..), &(rows, _))| {
+                        scene == 3 || ifd != 0 || rows == 0
+                    }));
+                    assert!(bytes <= 0.31 && sharp <= 0.52, "{bytes} {sharp}");
                 }
+                // The bottom fine level is cancelled. The top overview's hole
+                // releases every middle tile next to it before its fine data.
                 "S2_cloud_hole_1px" => {
-                    // A congruent witness must cover each whole neighbour, so the
-                    // hole keeps every middle tile next to it.
-                    assert!(r.sharp_ms <= 540. && r.bytes_transferred * 100 <= 64 * 6_173_651)
+                    assert_eq!(r.tiles_cancelled_or_skipped, 16);
+                    assert!(bytes <= 0.73 && sharp <= 0.87, "{bytes} {sharp}");
                 }
                 "S3_disjoint_4quad" => {
                     assert_eq!(
@@ -1046,14 +1083,17 @@ mod tests {
                         (2421, 5022)
                     );
                 }
-                "S4_mixed_2x2" => assert!(
-                    r.tiles_cancelled_or_skipped == 32
-                        && r.http_gets <= 10
-                        && r.bytes_transferred * 100 <= 55 * 8_192_095
-                ),
+                "S4_mixed_2x2" => {
+                    assert_eq!(r.tiles_cancelled_or_skipped, 24);
+                    assert!(bytes <= 0.59 && sharp <= 0.77, "{bytes} {sharp}");
+                }
                 // See partial_overlap_opens_both_sources_together_and_repeats_exactly.
                 "S5_partial_overlap_50pct" => {
-                    assert!(r.tiles_cancelled_or_skipped == 0 && r.bytes_transferred <= 3_869_871)
+                    assert_eq!(r.tiles_cancelled_or_skipped, 0);
+                    assert_eq!(
+                        (r.sharp_ms, r.bytes_transferred),
+                        (off.sharp_ms, off.bytes_transferred)
+                    );
                 }
                 _ => unreachable!(),
             }

@@ -501,6 +501,18 @@ test("a partially uploaded native tile is never resident and the next pan re-str
   assert.equal(g.live.size, 0);
 });
 
+test("a repeated binding paints at its last painter index, as planned", () => {
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  r.layer("mosaic", "b0");
+  // A/B/A: the planner keeps A at index 2, so the top A may certify B hidden.
+  r.setScenes(["A", "B", "A"]);
+  r.manifest(mosaicManifest([{ scene: 1 }, { scene: 2 }]));
+  assert.deepEqual(r.drawTiles.map(t => t.key), ["B|0/0/0", "A|0/0/0"]);
+  r.dispose();
+  assert.equal(g.bytes, 0);
+});
+
 test("mosaic tiles share the ledger, key residency by scene and resolve the drawn painter", () => {
   const g = gpu(), gl = g.gl;
   const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
@@ -585,6 +597,55 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
   h.events.pop();
   h.lose();
   assert.equal(h.g.live.size, 0);
+});
+
+test("a budget-limited mosaic never draws below 1/8 of the planned camera", async t => {
+  // Coverage cancellation pads by one planned pixel. At <= 1/16 of that size,
+  // 4-bit vertex snapping could move an edge across a padded proof. A budget
+  // that only fits a smaller drawable fails the query instead.
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  for (const kb of [14.5, 16]) {
+    const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: kb * 1024 };
+    delete mosaic.sources;
+    const n = h.events.length;
+    await h.send(mosaic);
+    // until() rejects on any error event; this budget expects one.
+    await h.until(() => h.events.slice(n).some(e => e.type === "done" || e.type === "error"))
+      .catch(() => {});
+    if (!h.events.slice(n).some(e => e.type === "done")) {
+      // Expected: no planner budget leaves room for the floored drawable.
+      assert.match(h.events.findLast(e => e.type === "error").message, /budget/);
+      h.events.splice(n);
+      continue;
+    }
+    await h.send({ type: "readPixels" });
+    const { width, height } = h.events.at(-1);
+    // The mobile tier plans the 192 px, 3x DPR view at 64 CSS px.
+    assert.ok(width >= 8 && height >= 8, `${kb} KiB: drawable ${width}x${height}`);
+  }
+  assert.ok(h.count("done") >= 1);
+  h.lose();
+});
+
+test("zooming out a displayed mosaic raises the drawable floor with it", async t => {
+  // The proof's one-pixel pad is in planned pixels. Showing the same manifest
+  // over a 32x wider span needs 32x the drawable pixels, up to the GPU budget.
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 256 * 1024 };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+  const wide = [cx - 16 * (x1 - x0), cy - 16 * (y1 - y0), cx + 16 * (x1 - x0), cy + 16 * (y1 - y0)];
+  await h.send({ type: "camera", bounds: wide });
+  h.frame();
+  await h.send({ type: "readPixels" });
+  const { width, height } = h.events.at(-1);
+  // 64 CSS px planned / 8 x 32 = 256 px, capped by the budget (about 156 px
+  // here). The quality-fitted size alone would be 128 px.
+  assert.ok(width > 150 && height > 150, `drawable ${width}x${height}`);
+  h.lose();
 });
 
 test("a hidden restore defers its probe and a failed relink can be retried", async t => {
