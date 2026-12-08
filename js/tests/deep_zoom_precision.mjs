@@ -49,8 +49,9 @@ function submit(wasm, engine, scratch, fixture, ir, renderer, bounds, w, h) {
       case 7: {
         strips++;
         const token = wasm.rg_last_native_strip(engine, scratch);
+        // Native strips are R32UI words (finite f32 bits ^ 0x7f800000, 0 = nodata).
         renderer.upload(new Uint32Array(mem(), scratch, 10),
-          new Float32Array(mem(), wasm.rg_last_emit_ptr(engine), wasm.rg_last_emit_len(engine) / 4));
+          new Uint32Array(mem(), wasm.rg_last_emit_ptr(engine), wasm.rg_last_emit_len(engine) / 4));
         wasm.rg_release_frag(engine, token);
         break;
       }
