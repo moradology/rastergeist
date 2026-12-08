@@ -140,7 +140,7 @@ Mosaics with viewport analytics stay responsive at high scene counts. Planning i
 
 ## GPU pan cache
 
-Standalone native rendering keeps the last view in an `RGBA8` ring-buffer FBO. A pure pan at the same zoom moves the ring by whole pixels. Only the newly exposed edge strips are shaded, under `SCISSOR_TEST`, and one full-screen quad presents the result. Shifts are measured from an f64 anchor every frame, so fractional pans re-anchor rather than blur or drift. The ring is accounted in `GpuLedger`, gives way to tiles under budget pressure, and is reported in `proof` (`panBlits`, `fullDraws`, `panSavedRatio`, `panCacheBytes`). See [docs/pan-cache.md](docs/pan-cache.md).
+Standalone native rendering keeps the last view in an `RGBA8` ring-buffer FBO. A pure pan at the same zoom moves the ring by whole pixels. Only the newly exposed edge strips are shaded, under `SCISSOR_TEST`, and one full-screen quad presents the result. Shifts are measured from an f64 anchor every frame and snapped to whole pixels while the camera moves, so pixels are never resampled and the offset stays under half a pixel. One exact frame re-anchors the view 100 ms after motion stops. The ring is accounted in `GpuLedger`, gives way to tiles under budget pressure, and is reported in `proof` (`panBlits`, `fullDraws`, `panSavedRatio`, `panCacheBytes`, `panInvalidations`, `panBudgetEvictions`, `panSubpixelSnaps`). See [docs/pan-cache.md](docs/pan-cache.md).
 
 ## Local Development
 

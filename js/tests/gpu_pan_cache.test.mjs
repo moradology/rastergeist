@@ -28,7 +28,7 @@ const EPS = 2 ** -12;
 // manifest (one scene) whose every tile also has a level-1 underlay twin. Self-contained:
 // the browser oracle evaluates its source.
 function buildScene({ cols = 3, rows = 2, size = 16, cells = 2, pitch = 1, origin = [0, 0], warp = 0, holes = true,
-  mosaic = false }) {
+  mosaic = false, rgba = false, values: texels = true }) {
   const at = (gx, gy) => [
     origin[0] + pitch * (gx + warp * Math.sin(gy * 0.11) * 3),
     origin[1] - pitch * (gy + warp * Math.sin(gx * 0.07) * 2),
@@ -72,16 +72,18 @@ function buildScene({ cols = 3, rows = 2, size = 16, cells = 2, pitch = 1, origi
     word(p + 72, level);
     word(p + 76, cells);
     if (mosaic) word(p + 80, 0);
-    const values = new Uint32Array(size * size);
-    for (let y = 0; y < size; y++) {
+    const values = rgba ? new Uint8Array(4 * size * size) : new Uint32Array(size * size);
+    for (let y = 0; y < (texels ? size : 0); y++) {
       for (let x = 0; x < size; x++) {
         const gx = tx * size + x, gy = ty * size + y;
         // Smooth field + one-texel checker (any blur or half-pixel shift shows) + nodata holes.
         const v = 70 + 40 * Math.sin(gx * 0.31) * Math.cos(gy * 0.23) + ((gx + gy) & 1) * 18;
-        values[y * size + x] = holes && (gx * 7 + gy * 13) % 41 === 0 ? 0 : encode(v);
+        const hole = holes && (gx * 7 + gy * 13) % 41 === 0;
+        if (rgba) values.set(hole ? [0, 0, 0, 0] : [v, (v * 5) & 255, 255 - v, 255], 4 * (y * size + x));
+        else values[y * size + x] = hole ? 0 : encode(v);
       }
     }
-    strips.push([[0, id, level, tx, ty, 0, size, size, size, 3], values]);
+    strips.push([[0, id, level, tx, ty, 0, size, size, size, rgba ? 0 : 3], values]);
   }
   return { bytes, strips };
 }
@@ -107,10 +109,11 @@ function setup({ W = 64, H = 48, fault = {}, panCache = true, scene = {}, base =
   r.commit();
   const pw = (base[2] - base[0]) / W, ph = (base[3] - base[1]) / H;
   const at = (dx, dy) => [base[0] + dx * pw, base[1] + dy * ph, base[2] + dx * pw, base[3] + dy * ph];
-  const draw = (bounds, mesh = false) => {
+  const draw = (bounds, mesh = false, exact = false) => {
     g.log = [];
-    const f = r.draw(bounds, W, H, mesh);
-    return { kind: f.kind, miss: f.miss, shaded: f.shadedPx, bounds: [...f.bounds], log: g.log, flashing: f.flashing };
+    const f = r.draw(bounds, W, H, mesh, exact);
+    return { kind: f.kind, miss: f.miss, shaded: f.shadedPx, bounds: [...f.bounds], log: g.log, flashing: f.flashing,
+      snapped: f.snapped };
   };
   // The first frame draws directly (no ring yet), the first pan allocates and fills
   // the ring, the second pan is the first ring shift.
@@ -205,11 +208,14 @@ test("a pure pan shifts the ring and shades only the scissored edge strips", () 
   const diag = assertPanFrame(small, small.draw(small.at(5, 2)), 3, 2, 5, 2).area;
   assert.equal(diag, 3 * 48 + 2 * 61);
   assert.ok(1 - diag / (64 * 48) > 0.9);
-  const t = h.r.panTelemetry();
+  const t = h.r.panTelemetry(), stats = h.r.panStats;
   assert.equal(t.panBlits, steps.length + 1);
-  assert.equal(t.panShadedPx, 48 + shaded); // prime's 1-pixel pan (one column), then the steps
+  assert.equal(stats.panShadedPx, 48 + shaded); // prime's 1-pixel pan (one column), then the steps
   assert.equal(t.panCacheBytes, 64 * 48 * 4);
-  assert.ok(t.panSavedRatio > 0.5 && t.panSavedRatio < 1);
+  // All frames: one direct and one full draw (2 × 3072 px) plus the pans' strips.
+  assert.equal(t.panSavedRatio, 1 - (2 * 3072 + 48 + shaded) / (3072 * (steps.length + 3)));
+  assert.deepEqual(Object.keys(t).sort(), ["fullDraws", "panBlits", "panBudgetEvictions", "panCacheBytes",
+    "panInvalidations", "panSavedRatio", "panSubpixelSnaps"]);
   h.r.dispose();
   small.r.dispose();
   assert.equal(h.g.live.size, 0);
@@ -219,14 +225,14 @@ test("steady 2-4 px drags save 85-99% of fragment shading", () => {
   const h = setup({ W: 256, H: 192, base: [0, -32, 48, 4] });
   h.prime();
   let kx = 2, ky = 0;
-  const before = h.r.panTelemetry();
+  const before = { ...h.r.panStats };
   for (let i = 0; i < 40; i++) {
     const dx = [2, 3, -4, 1][i % 4], dy = [1, -2, 0, 3][i % 4];
     kx += dx;
     ky += dy;
     assertPanFrame(h, h.draw(h.at(kx, ky)), dx, dy, kx, ky);
   }
-  const t = h.r.panTelemetry();
+  const t = h.r.panStats;
   const saved = 1 - (t.panShadedPx - before.panShadedPx) / (t.panPx - before.panPx);
   assert.ok(saved >= 0.85 && saved <= 0.99, String(saved));
   assert.equal(t.panBlits - before.panBlits, 40);
@@ -234,50 +240,87 @@ test("steady 2-4 px drags save 85-99% of fragment shading", () => {
   h.r.dispose();
 });
 
-test("20 drags (fractional, diagonal, back-and-forth) never drift from the exact camera", () => {
+test("20 drags (fractional, diagonal, back-and-forth) snap to the anchor lattice and never drift", () => {
   const h = setup();
   h.prime();
   // Each request carries 1e-4 px of float noise in the same direction. Accumulating
   // shifts would drift 20 × 1e-4 px; the anchor lattice keeps every frame on the
-  // exact integer lattice and every request within its own residual.
+  // exact integer lattice, at most half a pixel from its own request.
   const noise = 1e-4;
   const steps = [[1, 0], [0, 1], [1, 1], [-1, -1], [2, -1], [-2, 1], [3, 3], [-3, -3], [1.3, 0], [2, 0],
     [-2, 0], [0.5, 0.5], [1, 1], [4, -2], [-4, 2], [0, -0.25], [0, 3], [5, 0], [-5, 0], [1, 2]];
   // prime() anchored the lattice at pixel (1, 0) without noise.
-  let x = 2, y = 0, anchor = { x: 1, y: 0, noise: 0 };
-  const kinds = [];
+  let x = 2, y = 0;
   for (const [dx, dy] of steps) {
     x += dx;
     y += dy;
     const req = h.at(x + noise, y + noise);
     const f = h.draw(req);
-    kinds.push(f.kind);
-    const whole = (v) => Math.abs(v - Math.round(v)) < 1e-9;
-    const integral = whole(x - anchor.x) && whole(y - anchor.y);
-    if (!integral) {
-      // A sub-pixel residual re-anchors with a full draw at the exact camera.
-      assert.equal(f.kind, "full");
-      assert.equal(f.miss, "subpixel");
-      assert.deepEqual(f.bounds, req);
-      anchor = { x, y, noise };
-      continue;
-    }
-    assert.equal(f.kind, "pan");
-    // The anchor camera shifted by whole pixels, not the request.
-    const kx = Math.round(x - anchor.x), ky = Math.round(y - anchor.y);
-    const lattice = h.at(anchor.x + anchor.noise + kx, anchor.y + anchor.noise + ky);
+    assert.equal(f.kind, "pan", `${dx},${dy}`);
+    // The anchor camera shifted by whole pixels: the request rounded onto the lattice.
+    const kx = Math.round(x + noise - 1), ky = Math.round(y + noise);
+    const lattice = h.at(1 + kx, ky);
+    const off = Math.max(Math.abs(x + noise - 1 - kx), Math.abs(y + noise - ky));
+    assert.equal(f.snapped, off > EPS);
     for (let i = 0; i < 4; i++) {
       assert.ok(Math.abs(f.bounds[i] - lattice[i]) <= 1e-12 * Math.max(1, Math.abs(lattice[i])));
-      assert.ok(Math.abs(f.bounds[i] - req[i]) / h.pw <= 1.01e-4, "residual stays one request's noise");
+      // The offset is this request's own rounding, never an accumulated one.
+      assert.ok(Math.abs(Math.abs(f.bounds[i] - req[i]) / h.pw - (i % 2 ? Math.abs(y + noise - ky) : Math.abs(x + noise - 1 - kx))) < 1e-9);
+      assert.ok(Math.abs(f.bounds[i] - req[i]) / h.pw <= 0.5);
     }
   }
-  assert.deepEqual(kinds.filter((k) => k === "full").length, 3);
-  // Back to the anchor itself: the frame shows exactly the anchor camera.
-  const camera = h.at(anchor.x + anchor.noise, anchor.y + anchor.noise);
-  const home = h.draw(camera);
-  assert.equal(home.kind, "pan");
-  assert.deepEqual(home.bounds, camera);
+  assert.equal(h.r.panStats.fullDraws, 2, "only prime's direct and full draws");
+  assert.ok(h.r.panStats.subpixelSnaps >= 10);
+  // Settling on the last (fractional) camera: one exact full draw re-anchors there.
+  const last = h.at(x + noise, y + noise), settled = h.draw(last, false, true);
+  assert.equal(settled.kind, "full");
+  assert.equal(settled.miss, "settle");
+  assert.deepEqual(settled.bounds, last);
+  assert.equal(settled.snapped, false);
+  // A settle request on a lattice camera needs no redraw.
+  const next = h.at(x + noise + 2, y + noise), exact = h.draw(next, false, true);
+  assert.equal(exact.kind, "pan");
+  assert.equal(exact.snapped, false);
   h.r.dispose();
+});
+
+test("1.3 px/frame and 2.7 px/frame diagonal drags: >= 95% ring blits, then one exact settle", () => {
+  for (const [vx, vy] of [[1.3, 0], [2.7, -2.7], [-0.4, 0.3]]) {
+    const h = setup({ W: 128, H: 96, base: [4, -30, 28, -12] });
+    h.prime();
+    const before = { ...h.r.panStats };
+    let x = 2, y = 0, frames = 0, worst = 0;
+    for (let i = 0; i < 25; i++) {
+      x += vx;
+      y += vy;
+      const req = h.at(x, y), f = h.draw(req);
+      frames++;
+      assert.equal(f.kind, "pan", `${vx},${vy} frame ${i}: ${f.miss}`);
+      // Whole-pixel offsets from the anchor (pixel 1, 0) only: the ring is never resampled.
+      const anchor = h.at(1, 0);
+      for (let k = 0; k < 4; k++) {
+        const px = (f.bounds[k] - anchor[k]) / (k % 2 ? h.ph : h.pw);
+        assert.ok(Math.abs(px - Math.round(px)) < 1e-6, String(px));
+      }
+      worst = Math.max(worst, ...f.bounds.map((v, k) => Math.abs(v - req[k]) / (k % 2 ? h.ph : h.pw)));
+    }
+    const t = h.r.panStats;
+    const hits = (t.panBlits - before.panBlits) / frames;
+    assert.ok(hits >= 0.95, `${vx},${vy}: ${hits}`);
+    assert.ok(worst <= 0.5 + 1e-9, String(worst));
+    assert.ok(t.subpixelSnaps - before.subpixelSnaps >= frames * 0.6);
+    const saved = 1 - (t.panShadedPx - before.panShadedPx) / (t.panPx - before.panPx);
+    assert.ok(saved > 0.9, String(saved));
+    // Motion stops: the settle frame draws the exact camera, and panning resumes from it.
+    const req = h.at(x, y), settled = h.draw(req, false, true);
+    assert.equal(settled.miss, "settle");
+    assert.deepEqual(settled.bounds, req);
+    // Even a sub-half-pixel move resumes on the ring (a cheap present), never a repaint.
+    const resume = h.draw(h.at(x + vx, y + vy));
+    assert.equal(resume.kind, "pan");
+    assert.equal(resume.shaded, Math.abs(vx) < 0.5 && Math.abs(vy) < 0.5 ? 0 : resume.shaded);
+    h.r.dispose();
+  }
 });
 
 test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer and resize changes invalidate", () => {
@@ -400,7 +443,7 @@ test("flashing strips, the legacy renderer and relay-style hosts bypass the ring
     assert.equal(frame.shaded, 64 * 48);
   }
   assert.equal(legacy.r.panCacheBytes, 0);
-  assert.equal(legacy.r.panTelemetry().panCache, 0);
+  assert.equal(legacy.r.panTelemetry().panBlits, 0);
   assert.equal([...legacy.g.live].filter((o) => o.kind === "Framebuffer").length, 0);
   legacy.r.dispose();
   const programsOff = new NativeRenderer(gpu().gl, () => null, { tested: true, gpuBudgetBytes: 1 << 25 },
@@ -427,6 +470,64 @@ test("mosaic painters pan through the ring; settling and a new view's underlays 
   assert.equal(h.draw(h.at(5, 0)).miss, "drawList");
   h.r.dispose();
   assert.equal(h.g.live.size, 0);
+});
+
+test("budget, scene keys, MSAA, flash culling and commit-time reservation", () => {
+  // draw() enforces the cap: a ring left over budget is dropped before shading.
+  const h = setup();
+  h.prime();
+  h.r.byteCap = h.r.gpuBytes - 1;
+  const f = h.draw(h.at(3, 0));
+  assert.equal(f.miss, "budget");
+  assert.equal(h.r.panCacheBytes, 0);
+  assert.equal(h.r.panStats.budgetEvictions, 1);
+  assert.ok(h.r.gpuBytes <= h.r.byteCap);
+  h.r.dispose();
+
+  // Scene keys compare element-wise: ["1,0"] and ["1", "0"] are different scene sets.
+  const m = setup({ scene: { mosaic: true } });
+  m.r.setScenes(["1,0"]);
+  m.r.manifest(m.s.bytes);
+  m.draw(m.at(0, 0));
+  m.draw(m.at(1, 0));
+  assert.equal(m.draw(m.at(2, 0)).kind, "pan");
+  m.r.setScenes(["1", "0"]);
+  assert.equal(m.draw(m.at(3, 0)).miss, "scenes");
+  m.r.dispose();
+
+  // A multisampled drawing buffer keeps the legacy path (the ring is single-sampled).
+  const ms = setup({ fault: { samples: 4 } });
+  for (let i = 0; i < 3; i++) assert.equal(ms.draw(ms.at(i, 0)).miss, "msaa");
+  assert.equal([...ms.g.live].filter((o) => o.kind === "Framebuffer").length, 0);
+  ms.r.dispose();
+
+  // Only a flashing tile inside the view bypasses the ring.
+  const w = setup({ scene: { cols: 6, rows: 2 } });
+  w.prime();
+  for (const t of w.r.tiles.values()) t.flash = -Infinity;
+  w.r.visible[5].flash = performance.now(); // x 80..96, right of the view
+  assert.equal(w.draw(w.at(3, 0), true).miss, "meshOverlay");
+  w.r.visible[0].flash = performance.now(); // inside the view
+  assert.equal(w.draw(w.at(4, 0), true).miss, "flashing");
+  w.r.dispose();
+
+  // A settled view reserves the ring at commit(), so the first pan frame is a blit.
+  const c = setup();
+  c.draw(c.at(0, 0));
+  assert.equal(c.r.panCacheBytes, 0);
+  c.r.commit();
+  assert.equal(c.r.panCacheBytes, 64 * 48 * 4);
+  assert.equal(c.draw(c.at(0, 0)).kind, "full");
+  assert.equal(c.draw(c.at(1, 0)).kind, "pan");
+  c.r.dispose();
+  // ...but never into budget the tiles need.
+  const tight = setup();
+  tight.draw(tight.at(0, 0));
+  tight.r.byteCap = tight.r.gpuBytes + 64 * 48 * 4 - 1;
+  tight.r.commit();
+  assert.equal(tight.r.panCacheBytes, 0);
+  tight.r.dispose();
+  assert.equal(tight.g.live.size, 0);
 });
 
 test("the display cap clips exposed strips: rows beyond ±CAP are cleared, never shaded", () => {
@@ -466,7 +567,7 @@ test("GpuLedger counts the ring and tiles always win under a 32 MiB mobile cap",
   assert.equal(h.r.gpuBytes, h.g.bytes, "ledger equals live GL bytes, ring included");
   assert.ok(h.g.peak <= cap);
   // Install 24 MiB of tiles: they fit only without the ring, so it goes first.
-  const big = buildScene({ cols: 6, rows: 1, size: 1022, cells: 1 });
+  const big = buildScene({ cols: 6, rows: 1, size: 1022, cells: 1, values: false });
   h.r.manifest(big.bytes);
   assert.equal(h.r.panCacheBytes, 0);
   assert.equal(h.r.panStats.budgetEvictions, 1);
@@ -485,7 +586,7 @@ test("GpuLedger counts the ring and tiles always win under a 32 MiB mobile cap",
   assert.equal(h.r.panCacheBytes, W * H * 4);
   assert.ok(h.g.peak <= cap);
   // Tiles that cannot fit even without the ring: the ring is freed before the error.
-  assert.throws(() => h.r.manifest(buildScene({ cols: 9, rows: 1, size: 1022, cells: 1 }).bytes), NativeBudgetError);
+  assert.throws(() => h.r.manifest(buildScene({ cols: 9, rows: 1, size: 1022, cells: 1, values: false }).bytes), NativeBudgetError);
   assert.equal(h.r.panCacheBytes, 0);
   assert.equal(h.r.gpuBytes, h.g.bytes);
   // Background trim releases the ring too.
@@ -543,13 +644,17 @@ const query = (compileFormula) => ({ type: "nativeTiles3857", sources: ["https:/
 async function worker(t) {
   const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
   const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
-  const g = gpu(), events = [], frames = new Map();
+  const g = gpu(), events = [], frames = new Map(), growths = [];
   let serial = 0;
   const scope = { location: workerUrl, postMessage: (e) => events.push(structuredClone(e)) };
   const canvas = new EventTarget();
   let w = 1, height = 1, drawable = 0;
+  const rings = () => [...g.live].filter((o) => o.kind === "Texture" && o.fmt === "RGBA8" && o.w > 1 && o.h > 1 &&
+    !(o.w === 256 && o.h === 1));
   const resized = () => {
     const next = 8 * w * height;
+    // Record whether a pan-cache ring is still alive whenever the drawing buffer grows.
+    if (next > drawable) growths.push({ w, h: height, rings: rings().length });
     g.bytes += next - drawable;
     drawable = next;
     g.peak = Math.max(g.peak, g.bytes);
@@ -606,8 +711,26 @@ async function worker(t) {
     return events.at(-1).counters;
   };
   await send({ type: "init", canvas, deviceProfile: { deviceMemory: 2, mobile: true }, testHooks: true });
-  return { g, events, send, frame, count, until, counters, lose,
+  return { g, events, send, frame, count, until, counters, lose, rings, growths,
     restore: () => canvas.dispatchEvent(new Event("webglcontextrestored")) };
+}
+
+// Camera pans by (dx, dy) world units per frame, one frame each.
+async function pan(h, q, steps) {
+  for (const [dx, dy] of steps) {
+    q.bounds = [q.bounds[0] + dx, q.bounds[1] + dy, q.bounds[2] + dx, q.bounds[3] + dy];
+    await h.send({ type: "camera", bounds: q.bounds });
+    h.frame();
+  }
+}
+// 0.5 world units = 3 drawable pixels at 6 px/unit; alternate directions.
+const drags = (n) => Array.from({ length: n }, (_, i) => [[0.5, 0], [0.5, 0.5], [-0.5, 0], [0.5, -1 / 3]][i % 4]);
+// Shading saved on ring frames, from the mock's own clear/present log: ring frames
+// clear exactly the pixels they shade.
+function loggedSavings(g, size) {
+  const shaded = g.log.filter((e) => e.op === "clear" && e.fb).reduce((n, e) => n + e.region[2] * e.region[3], 0);
+  const presents = g.log.filter((e) => e.op === "present").length;
+  return { presents, saved: 1 - shaded / (presents * size) };
 }
 
 test("worker proof counters: resident pans blit, save >85% shading; trim and 5 losses free the ring",
@@ -615,55 +738,55 @@ test("worker proof counters: resident pans blit, save >85% shading; trim and 5 l
     const { compileFormula } = await import(new URL("expr.js", workerUrl));
     const h = await worker(t);
     const q = query(compileFormula);
-    const ring = () => [...h.g.live].filter((o) => o.kind === "Texture" && o.fmt === "RGBA8" && o.w === 192);
-    const pan = async (n) => {
-      // 0.5 world units = 3 drawable pixels at 6 px/unit; alternate directions.
-      for (let i = 0; i < n; i++) {
-        const dx = [0.5, 0.5, -0.5, 0.5][i % 4], dy = [0, 0.5, 0, -1 / 3][i % 4];
-        q.bounds = [q.bounds[0] + dx, q.bounds[1] + dy, q.bounds[2] + dx, q.bounds[3] + dy];
-        await h.send({ type: "camera", bounds: q.bounds });
-        h.frame();
-      }
-    };
+    const ring = () => h.rings().filter((o) => o.w === 192);
     // A warm resubmission can finish synchronously: count completed runs before each trigger.
     let done = h.count("done");
     await h.send(q);
     for (let cycle = 0; cycle <= 5; cycle++) {
       await h.until(() => h.count("done") > done);
+      // The settled view reserved the ring at commit(): the first pan frame is a blit.
+      assert.equal(ring().length, 1);
       const before = await h.counters();
-      const shadedBefore = h.g.shaded;
-      await pan(24);
+      h.g.log = [];
+      await pan(h, q, drags(24));
       const p = await h.counters();
-      assert.equal(p.panCache, 1);
-      assert.ok(p.panBlits - before.panBlits >= 22, `pan blits ${p.panBlits - before.panBlits}`);
-      const saved = 1 - (p.panShadedPx - before.panShadedPx) / (p.panPx - before.panPx);
+      const { presents, saved } = loggedSavings(h.g, 192 * 192);
+      h.g.log = null;
+      assert.equal(p.panBlits - before.panBlits, 25, "24 pans and the stationary readback");
+      assert.equal(p.fullDraws, before.fullDraws);
+      assert.equal(presents, 25);
       assert.ok(saved > 0.85 && saved < 0.99, String(saved));
+      assert.ok(p.panSavedRatio > before.panSavedRatio, "the all-frames ratio rises while panning");
+      for (const key of ["panBlits", "fullDraws", "panSavedRatio", "panCacheBytes", "panInvalidations",
+        "panBudgetEvictions", "panSubpixelSnaps"]) assert.equal(typeof p[key], "number", key);
       assert.equal(p.panCacheBytes, 192 * 192 * 4);
       assert.equal(p.gpuBytes, h.g.bytes, "the worker ledger includes the ring");
-      assert.equal(ring().length, 1);
-      // The mock's independent per-draw coverage agrees: far less than 24 full views.
-      assert.ok(h.g.shaded - shadedBefore < 0.5 * 24 * 192 * 192, String(h.g.shaded - shadedBefore));
+      assert.ok(p.peakGpuBytes <= p.gpuBudgetBytes);
       if (cycle === 0) {
-        t.diagnostic(`worker: ${p.panBlits} pan blits, ${p.fullDraws} full draws, ` +
-          `panSavedRatio ${saved.toFixed(4)}, ring ${p.panCacheBytes} B`);
+        t.diagnostic(`worker: ${p.panBlits} pan blits, ${p.fullDraws} full draws, ring frames saved ` +
+          `${saved.toFixed(4)}, all-frames panSavedRatio ${p.panSavedRatio.toFixed(4)}, ring ${p.panCacheBytes} B`);
         // Background trim releases the ring with the offscreen tiles.
         await h.send({ type: "visibility", hidden: true });
         assert.equal(ring().length, 0);
         done = h.count("done");
         await h.send({ type: "visibility", hidden: false });
         await h.until(() => h.count("done") > done);
-        assert.equal((await h.counters()).panCacheBytes, 0, "the ring waits for the next pan");
-        await pan(4);
-        assert.equal(ring().length, 1);
+        assert.equal(ring().length, 1, "reserved again once the resubmitted view settled");
         // The mesh overlay toggle invalidates; the ring serves pans again afterwards.
         const blits = (await h.counters()).panBlits;
         await h.send({ type: "mesh", enabled: true });
         h.frame();
-        await pan(3);
+        await pan(h, q, drags(3));
         await h.send({ type: "mesh", enabled: false });
         h.frame();
-        await pan(3);
+        await pan(h, q, drags(3));
         assert.ok((await h.counters()).panBlits > blits);
+        // cancel({ clear: true }) blanks the view and frees the ring's VRAM immediately.
+        await h.send({ type: "cancel", clear: true });
+        assert.equal(ring().length, 0);
+        done = h.count("done");
+        await h.send(q);
+        await h.until(() => h.count("done") > done);
       }
       if (cycle === 5) break;
       done = h.count("done");
@@ -673,6 +796,83 @@ test("worker proof counters: resident pans blit, save >85% shading; trim and 5 l
       h.restore();
       assert.equal(h.count("restored"), cycle + 1);
     }
+  });
+
+test("worker: 1.3 px/frame drags snap onto the ring, then one exact settle frame 100 ms after motion",
+  { skip: !haveDist && "run scripts/build-pages.sh first" }, async (t) => {
+    const { compileFormula } = await import(new URL("expr.js", workerUrl));
+    const h = await worker(t);
+    const q = query(compileFormula);
+    await h.send(q);
+    await h.until(() => h.count("done") === 1);
+    await pan(h, q, [[0.5, 0]]);
+    const before = await h.counters();
+    // 1.3 px = 1.3 / 6 world units at 6 px/unit, plus a 2.7 px diagonal drag.
+    await pan(h, q, [...Array(25).fill([1.3 / 6, 0]), ...Array(25).fill([2.7 / 6, -2.7 / 6])]);
+    const moving = await h.counters();
+    // The readback hook draws the exact camera: the snapped view settles for it.
+    const blits = moving.panBlits - before.panBlits;
+    assert.ok(blits >= 0.95 * 50 && blits <= 51, `ring frames ${blits}/50`);
+    assert.ok(moving.panSubpixelSnaps - before.panSubpixelSnaps >= 40);
+    assert.ok(moving.fullDraws - before.fullDraws <= 1, "no full frame while moving");
+    // One more sub-pixel frame, then motion stops: 100 ms later the worker draws one
+    // exact full frame by itself, then goes idle.
+    h.g.log = [];
+    await pan(h, q, [[1.3 / 6, 0]]);
+    assert.equal(h.g.log.filter((e) => e.op === "present").length, 1);
+    assert.equal(h.g.log.filter((e) => e.op === "clear" && e.region[2] === 192 && e.region[3] === 192).length, 0);
+    h.g.log = [];
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    h.frame();
+    const settle = h.g.log.filter((e) => e.op === "clear" && e.fb && e.region[2] === 192 && e.region[3] === 192);
+    assert.equal(settle.length, 1, "one exact full frame into the ring");
+    const settled = await h.counters();
+    assert.equal(settled.fullDraws, moving.fullDraws + 1, "the readback presents the settled ring");
+    h.g.log = [];
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    h.frame();
+    assert.equal(h.g.log.filter((e) => e.op === "clear").length, 0, "settling happens once");
+    h.g.log = null;
+  });
+
+test("worker: cheap ring frames never raise quality; full frames do; the ring is freed before the drawable grows",
+  { skip: !haveDist && "run scripts/build-pages.sh first" }, async (t) => {
+    const { compileFormula } = await import(new URL("expr.js", workerUrl));
+    const h = await worker(t);
+    const q = query(compileFormula);
+    await h.send(q);
+    await h.until(() => h.count("done") === 1);
+    // A slow GPU: stationary full frames step quality down to 1 tap at 0.55× resolution.
+    h.g.load = 30;
+    for (let i = 0; i < 12; i++) { await h.send({ type: "camera", bounds: q.bounds }); h.frame(); }
+    const quality = () => h.events.filter((e) => e.type === "quality");
+    assert.deepEqual(quality().map((e) => e.maxTaps), [12, 6, 1]);
+    // Fast again. 120 cheap pan frames must not upgrade quality...
+    h.g.load = 0;
+    await pan(h, q, drags(120));
+    assert.equal(quality().length, 3, "ring blits never count toward an upgrade");
+    // ...but fast full frames (zooming) do.
+    for (let i = 0; i < 100 && quality().length === 3; i++) {
+      const s = i % 2 ? 0.25 : -0.25;
+      await h.send({ type: "camera", bounds: [q.bounds[0] - s, q.bounds[1] - s, q.bounds[2] + s, q.bounds[3] + s] });
+      h.frame();
+    }
+    assert.equal(quality().length, 4);
+    assert.equal(quality().at(-1).maxTaps, 6);
+
+    // Grow the drawable after a pan: the ring is released first, so the peak never holds both.
+    await h.send({ type: "camera", bounds: q.bounds, width: 192, height: 192 });
+    h.frame();
+    await pan(h, q, drags(4));
+    assert.ok(h.rings().length >= 1);
+    h.growths.length = 0;
+    await h.send({ type: "camera", bounds: [1016, 1952, 1080, 2000], width: 1600, height: 1200 });
+    for (let i = 0; i < 4; i++) h.frame();
+    assert.ok(h.growths.length >= 1);
+    assert.ok(h.growths.every((e) => e.rings === 0), JSON.stringify(h.growths));
+    const p = await h.counters();
+    assert.ok(p.peakGpuBytes <= p.gpuBudgetBytes, `${p.peakGpuBytes} > ${p.gpuBudgetBytes}`);
+    assert.equal(p.peakGpuBytes, h.g.peak);
   });
 
 // ---------------------------------------------------------------------------
@@ -686,13 +886,20 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false,
     preserveDrawingBuffer: true });
   const tex = (f, w, h) => createTexture(gl, f, w, h);
-  const make = (panCache, scene) => {
-    const r = new NativeRenderer(gl, tex, undefined, undefined, { panCache });
-    r.layer("src", "b0");
+  // One cached and one cold renderer serve every scenario (software shader compiles are
+  // slow): each scenario replaces the layer and installs its own scene.
+  const cachedRenderer = new NativeRenderer(gl, tex, undefined, undefined, { panCache: true });
+  const coldRenderer = new NativeRenderer(gl, tex, cachedRenderer.capabilities);
+  let serial = 0;
+  const load = (r, scene, { rgba = false, mosaic = false, commit = true } = {}) => {
+    r.clear();
+    r.layer("scenario" + serial, "b0", rgba);
+    r.setScenes(mosaic ? ["scene"] : null);
     r.style(0, 140, true, rampLut(), false);
     r.manifest(scene.bytes);
     for (const [desc, values] of scene.strips) r.upload(desc, values);
-    r.commit();
+    // An uncommitted mosaic keeps its underlays: they show through the fine level's holes.
+    if (commit) r.commit();
     return r;
   };
   const read = (W, H) => {
@@ -700,34 +907,62 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
     gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
     return px;
   };
-  const report = { frames: 0, pans: 0, full: 0, direct: 0, compared: 0, mismatched: 0, errors: 0, coldVariance: 0,
-    maxDiff: 0, scenarios: {} };
-  async function scenario(name, { scene, W, H, base, pw, ph, steps, mesh = false, wait = 0 }) {
+  const report = { frames: 0, pans: 0, full: 0, direct: 0, snapped: 0, settles: 0, compared: 0, mismatched: 0,
+    errors: 0, coldVariance: 0, maxDiff: 0, scenarios: {}, ms: {} };
+  const t0 = performance.now();
+  const fail = (entry) => { if ((report.errorDetail ??= []).length < 8) report.errorDetail.push(entry); };
+  // `steps`: camera moves in drawable pixels; "settle" draws the current camera exactly.
+  async function scenario(name, { scene, W, H, base, pw, ph, steps, mesh = false, wait = 0, options }) {
     canvas.width = W;
     canvas.height = H;
-    const cached = make(true, scene), cold = make(false, scene);
+    serial++;
+    const cached = load(cachedRenderer, scene, options), cold = load(coldRenderer, scene, options);
+    const start = { ...cached.panStats };
     if (wait) await new Promise((r) => setTimeout(r, wait));
     const at = (x, y) => [base[0] + x * pw, base[1] + y * ph, base[0] + W * pw + x * pw, base[1] + H * ph + y * ph];
     let x = 0, y = 0, prev = null;
-    const stats = { frames: 0, pans: 0, mismatched: 0, errors: 0, coldVariance: 0, maxDiff: 0, nonBg: 0 };
-    for (const [dx, dy] of [[0, 0], ...steps]) {
-      x += dx;
-      y += dy;
+    const stats = { frames: 0, pans: 0, snapped: 0, settles: 0, dragFrames: 0, dragPans: 0, mismatched: 0, errors: 0,
+      coldVariance: 0, maxDiff: 0, nonBg: 0, worstOffsetPx: 0 };
+    for (const step of [[0, 0], ...steps]) {
+      const settle = step === "settle";
+      if (!settle) {
+        x += step[0];
+        y += step[1];
+      }
       const bounds = at(x, y);
-      const f = cached.draw(bounds, W, H, mesh);
-      const kind = f.kind;
+      const f = cached.draw(bounds, W, H, mesh, settle);
+      const kind = f.kind, shown = [...f.bounds];
       const a = read(W, H);
-      cold.draw(bounds, W, H, mesh);
+      // The reference: a cold legacy draw at the camera this frame shows. That is the
+      // request itself unless the frame snapped a moving camera to whole pixels.
+      cold.draw(shown, W, H, mesh);
       const b = read(W, H);
       stats.frames++;
       if (kind === "pan") stats.pans++;
+      if (f.snapped) stats.snapped++;
+      if (stats.frames > 2 && !settle) {
+        stats.dragFrames++;
+        if (kind === "pan") stats.dragPans++;
+      }
       report[kind === "pan" ? "pans" : kind === "full" ? "full" : "direct"]++;
+      stats.worstOffsetPx = Math.max(stats.worstOffsetPx, Math.abs(shown[0] - bounds[0]) / pw,
+        Math.abs(shown[1] - bounds[1]) / ph);
+      if (settle) {
+        // Settled: exactly the requested camera, shaded in full.
+        stats.settles++;
+        if (kind === "pan" ? f.snapped : shown.some((v, k) => v !== bounds[k])) {
+          stats.errors++;
+          fail([name, stats.frames, kind, "settle-camera"]);
+        }
+      }
       // Exactness, frame by frame. Full frames equal the cold draw. Pan frames copy every
-      // retained pixel bit for bit from the previous frame shifted by the whole-pixel
-      // step, and shade every exposed pixel exactly as the cold draw at this camera. By
-      // induction each cached pixel equals a cold draw at the camera that shaded it,
-      // moved by whole pixels: no resampling (blur) and no position error (drift).
+      // retained pixel bit for bit from the previous frame shifted by the ring's
+      // whole-pixel shift, and shade every exposed pixel exactly as the cold draw at the
+      // shown camera. By induction each cached pixel equals a cold draw at the camera
+      // that shaded it, moved by whole pixels: no resampling (blur), no position error (drift).
       const pan = kind === "pan" && prev;
+      const dx = pan ? Math.round((shown[0] - prev.shown[0]) / pw) : 0;
+      const dy = pan ? Math.round((shown[1] - prev.shown[1]) / ph) : 0;
       const fresh = (i, j) => !pan || i + dx < 0 || i + dx >= W || j + dy < 0 || j + dy >= H;
       for (let j = 0; j < H; j++) {
         for (let i = 0; i < W; i++) {
@@ -736,64 +971,74 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
           stats.maxDiff = Math.max(stats.maxDiff, d);
           if (d) stats.mismatched++;
           if (b[p] !== 11 || b[p + 1] !== 15 || b[p + 2] !== 23) stats.nonBg++;
-          const where = [name, stats.frames, kind, i, j];
           if (fresh(i, j)) {
             // Shaded this frame: identical to the cold draw. (Overlay frames blend the
             // mesh over the ring, so they compare whole frames against the cold draw.)
-            if (d) { stats.errors++; (report.errorDetail ??= []).push([...where, "shaded"]); }
+            if (d) { stats.errors++; fail([name, stats.frames, kind, i, j, "shaded"]); }
             continue;
           }
           const q = 4 * ((j + dy) * W + i + dx);
           if (!mesh && (a[p] !== prev.a[q] || a[p + 1] !== prev.a[q + 1] || a[p + 2] !== prev.a[q + 2])) {
             stats.errors++;
-            (report.errorDetail ??= []).push([...where, "copy"]);
+            fail([name, stats.frames, kind, i, j, "copy"]);
           }
-          if (mesh && d) { stats.errors++; (report.errorDetail ??= []).push([...where, "overlay"]); }
+          if (mesh && d) { stats.errors++; fail([name, stats.frames, kind, i, j, "overlay"]); }
           // Control: the legacy renderer itself under the same whole-pixel translation.
           if (b[p] !== prev.b[q] || b[p + 1] !== prev.b[q + 1] || b[p + 2] !== prev.b[q + 2]) stats.coldVariance++;
         }
       }
-      prev = { a, b };
+      prev = { a, b, shown };
       report.compared += W * H;
     }
     if (gl.getError() !== gl.NO_ERROR) throw Error(name + ": GL error");
-    stats.savedRatio = cached.panTelemetry().panSavedRatio;
-    report.frames += stats.frames;
-    report.mismatched += stats.mismatched;
-    report.errors += stats.errors;
-    report.coldVariance += stats.coldVariance;
+    // Shading saved on ring frames, and over all frames (as the proof counter counts it).
+    const ps = cached.panStats;
+    stats.panFrameSaved = 1 - (ps.panShadedPx - start.panShadedPx) / (ps.panPx - start.panPx);
+    stats.savedRatio = 1 - (ps.shadedPx - start.shadedPx) / (ps.viewPx - start.viewPx);
+    for (const key of ["frames", "snapped", "settles", "mismatched", "errors", "coldVariance"]) report[key] += stats[key];
     report.maxDiff = Math.max(report.maxDiff, stats.maxDiff);
     report.scenarios[name] = stats;
-    cached.dispose();
-    cold.dispose();
   }
   // Integer, diagonal, back-and-forth, sub-pixel and jump drags.
   const drags = [[1, 0], [3, 0], [0, 2], [-5, 4], [7, 0], [-7, 0], [1, -1], [-1, 1], [1.3, 0], [2, 0],
     [0.5, 0.5], [-3, -2], [4, 4], [0, -0.25], [2, 3], [-2, -3], [9, -6], [200, 0], [-4, 1], [3, 3],
-    [1, 1], [1, 1], [1, 1], [1, 1], [1, 1], [-1, -1], [-1, -1], [-1, -1], [-1, -1], [-1, -1]];
+    [1, 1], [1, 1], [1, 1], [1, 1], [1, 1], [-1, -1], [-1, -1], [-1, -1], [-1, -1], [-1, -1], "settle"];
   const warped = buildScene({ cols: 4, rows: 3, size: 32, cells: 4, pitch: 1, origin: [1000, 2000], warp: 1 });
   // Minified footprints (anisotropic integral) and magnified ones (centre bilinear).
   await scenario("minified", { scene: warped, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags });
   await scenario("magnified", { scene: warped, W: 160, H: 120, base: [1030, 1960], pw: 0.29, ph: 0.29, steps: drags });
+  // Steady fractional drags (DPR 1.25/1.5, trackpads, governor-scaled drawables).
+  const repeat = (step, n) => Array.from({ length: n }, () => step);
+  await scenario("fractional1.3", { scene: warped, W: 160, H: 120, base: [1004, 1925], pw: 0.43, ph: 0.43,
+    steps: [...repeat([1.3, 0], 25), "settle", ...repeat([-1.3, 0], 10), "settle"] });
+  await scenario("diagonal2.7", { scene: warped, W: 160, H: 120, base: [1004, 1960], pw: 0.43, ph: 0.43,
+    steps: [...repeat([2.7, -2.7], 25), "settle"] });
   // The view straddles the north cap edge; vertical drags cross it both ways.
   const polar = buildScene({ cols: 4, rows: 3, size: 32, cells: 4, pitch: 0.75, origin: [0, CAP], warp: 0.5 });
   await scenario("cap", { scene: polar, W: 128, H: 96, base: [5, CAP - 40], pw: 0.6, ph: 0.6,
-    steps: [[0, 3], [0, 5], [0, -9], [0, 12], [2, -4], [0, 30], [0, -40], [1.5, 0], [0, 6], [-3, -3]] });
+    steps: [[0, 3], [0, 5], [0, -9], [0, 12], [2, -4], [0, 30], [0, -40], [1.5, 0], [0, 6], [-3, -3], "settle"] });
   // Tiles at the west edge of the world, seen through their +1 world copy east of x = CAP.
   const seam = buildScene({ cols: 4, rows: 2, size: 32, cells: 4, pitch: 0.8, origin: [-CAP, 100], warp: 0.5 });
   await scenario("antimeridian", { scene: seam, W: 128, H: 96, base: [CAP - 60, 40], pw: 0.7, ph: 0.5,
-    steps: [[4, 0], [6, 0], [8, 1], [-5, 0], [10, -2], [0.75, 0], [12, 0], [-30, 0], [3, 3], [20, 0]] });
+    steps: [[4, 0], [6, 0], [8, 1], [-5, 0], [10, -2], [0.75, 0], [12, 0], [-30, 0], [3, 3], [20, 0], "settle"] });
+  // True-colour RGBA8 tiles and a mosaic whose coarse underlays show through the holes.
+  await scenario("rgba", { scene: buildScene({ cols: 4, rows: 3, size: 32, cells: 4, origin: [1000, 2000], warp: 1, rgba: true }),
+    W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags, options: { rgba: true } });
+  await scenario("mosaic", { scene: buildScene({ cols: 4, rows: 3, size: 32, cells: 4, origin: [1000, 2000], warp: 1, mosaic: true }),
+    W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags, options: { mosaic: true, commit: false } });
   // The mesh overlay over the ring, once the strip flash has faded.
   await scenario("overlay", { scene: warped, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, mesh: true,
-    wait: 350, steps: drags.slice(0, 10) });
+    wait: 350, steps: [...drags.slice(0, 10), "settle"] });
 
+  report.ms.scenarios = Math.round(performance.now() - t0);
   // Frame time, synchronised with a 1-pixel readback: ring pans vs cold full draws.
-  const W = 960, H = 720;
+  const W = 640, H = 480;
   canvas.width = W;
   canvas.height = H;
   const big = buildScene({ cols: 6, rows: 4, size: 32, cells: 8, pitch: 1, origin: [1000, 2000], warp: 1 });
-  const cached = make(true, big), cold = make(false, big);
-  const pixel = new Uint8Array(4), pw = 0.2;
+  serial++;
+  const cached = load(cachedRenderer, big), cold = load(coldRenderer, big);
+  const pixel = new Uint8Array(4), pw = 0.3;
   const at = (x) => [1000 + x * pw, 1870, 1000 + (W + x) * pw, 1870 + H * pw];
   const time = (fn) => {
     const t0 = performance.now();
@@ -804,7 +1049,7 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   const panMs = [], fullMs = [];
   cached.draw(at(0), W, H, false);
   cached.draw(at(1), W, H, false);
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 8; i++) {
     panMs.push(time(() => cached.draw(at(2 + 3 * i), W, H, false)));
     fullMs.push(time(() => cold.draw(at(2 + 3 * i), W, H, false)));
   }
@@ -814,6 +1059,71 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   cached.dispose();
   cold.dispose();
   return report;
+}
+
+// Five WEBGL_lose_context / webglcontextrestored cycles on a settled pan cache. Every
+// WebGL object is counted at create/delete: dispose() after a loss must leave none, and
+// each restored context must settle to the same pixels as a cold draw.
+async function lossOracle(glNativeUrl, buildScene, rampLut) {
+  const { NativeRenderer, createTexture } = await import(glNativeUrl);
+  // An OffscreenCanvas, like the worker's: Chrome restores it after WEBGL_lose_context.
+  const W = 96, H = 72, canvas = new OffscreenCanvas(W, H);
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false,
+    preserveDrawingBuffer: true });
+  const live = new Set();
+  for (const kind of ["Texture", "Framebuffer", "Buffer", "VertexArray", "Program", "Shader", "Query", "TransformFeedback"]) {
+    const create = gl["create" + kind].bind(gl), remove = gl["delete" + kind].bind(gl);
+    gl["create" + kind] = (...args) => { const o = create(...args); if (o) live.add(o); return o; };
+    gl["delete" + kind] = (o) => { if (o) live.delete(o); return remove(o); };
+  }
+  canvas.addEventListener("webglcontextlost", (e) => e.preventDefault());
+  const ext = gl.getExtension("WEBGL_lose_context");
+  const scene = buildScene({ cols: 3, rows: 2, size: 32, cells: 4, origin: [1000, 2000], warp: 1 });
+  let caps;
+  const make = (panCache) => {
+    const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), caps, undefined, { panCache });
+    caps ??= r.capabilities;
+    r.layer("src", "b0");
+    r.style(0, 140, true, rampLut(), false);
+    r.manifest(scene.bytes);
+    for (const [desc, values] of scene.strips) r.upload(desc, values);
+    r.commit();
+    return r;
+  };
+  const read = () => {
+    const px = new Uint8Array(W * H * 4);
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return px;
+  };
+  const diff = (a, b) => a.reduce((n, v, i) => n + (v !== b[i]), 0);
+  const at = (x) => [1005 + x * 0.6, 1950, 1005 + (W + x) * 0.6, 1950 + H * 0.6];
+  const cycles = [];
+  let first = null;
+  for (let cycle = 1; cycle <= 5; cycle++) {
+    const cached = make(true), cold = make(false);
+    let pans = 0;
+    for (const x of [0, 1.3, 2.6, 4, 5.5, 7]) pans += cached.draw(at(x), W, H, false).kind === "pan";
+    cached.draw(at(7), W, H, false, true);
+    const settled = read();
+    cold.draw(at(7), W, H, false);
+    const reference = read();
+    first ??= settled;
+    const ringBytes = cached.panCacheBytes;
+    const lost = new Promise((resolve) => canvas.addEventListener("webglcontextlost", resolve, { once: true }));
+    ext.loseContext();
+    await lost;
+    const lostMiss = cached.draw(at(8), W, H, false).miss;
+    const ringAfterLoss = cached.panCacheBytes;
+    cached.dispose();
+    cold.dispose();
+    cycles.push({ cycle, pans, ringBytes, lostMiss, ringAfterLoss, leaked: live.size,
+      settledDiff: diff(settled, reference), firstCycleDiff: diff(settled, first) });
+    const restored = new Promise((resolve) => canvas.addEventListener("webglcontextrestored", resolve, { once: true }));
+    // Restore from a later task, as a real host would (the loss event must finish first).
+    setTimeout(() => ext.restoreContext(), 10);
+    await restored;
+  }
+  return cycles;
 }
 
 test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strips bit-identical to a cold draw",
@@ -835,8 +1145,12 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
     const page = join(dir, "pan.html");
     await writeFile(page, `<script type="module">
       try {
-        const report = await (${panOracle.toString()})(${JSON.stringify(new URL("../host/gl_native.js", import.meta.url).href)},
-          ${buildScene.toString()}, ${rampLut.toString()});
+        const args = [${JSON.stringify(new URL("../host/gl_native.js", import.meta.url).href)},
+          ${buildScene.toString()}, ${rampLut.toString()}];
+        const report = await (${panOracle.toString()})(...args);
+        const lossStart = performance.now();
+        report.loss = await (${lossOracle.toString()})(...args);
+        report.ms.loss = Math.round(performance.now() - lossStart);
         console.log("RG_PAN_RESULT " + JSON.stringify(report));
       } catch (err) {
         console.log("RG_PAN_RESULT " + JSON.stringify({ error: String(err.stack ?? err) }));
@@ -853,7 +1167,7 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
       if (!match) continue;
       const r = JSON.parse(match[1]);
       assert.ok(!r.error, r.error);
-      t.diagnostic("SwiftShader pan oracle " + JSON.stringify(r));
+      t.diagnostic("SwiftShader pan oracle " + JSON.stringify({ ...r, errorDetail: undefined }));
       // Zero blur, zero drift: exact copies, exact strips, exact full frames.
       assert.equal(r.errors, 0, JSON.stringify(r.errorDetail?.slice(0, 8)));
       // Against a cold draw at the final camera, a carried pixel can differ only where
@@ -864,9 +1178,26 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
       for (const [name, s] of Object.entries(r.scenarios)) {
         assert.ok(s.nonBg > s.frames * 100, name + " drew imagery");
         assert.ok(s.pans >= s.frames / 2, `${name}: ${s.pans} of ${s.frames} frames used the ring`);
-        assert.ok(s.savedRatio > 0.85, `${name}: saved ${s.savedRatio}`);
+        assert.ok(s.panFrameSaved > 0.85, `${name}: ring frames saved ${s.panFrameSaved}`);
+        assert.ok(s.settles >= 1 && s.worstOffsetPx <= 0.5 + 1e-6, `${name}: offset ${s.worstOffsetPx}`);
+      }
+      // Steady sub-pixel drags stay on the ring (snapped), and settle exactly.
+      for (const name of ["fractional1.3", "diagonal2.7"]) {
+        const s = r.scenarios[name];
+        assert.ok(s.dragPans >= 0.95 * s.dragFrames, `${name}: ${s.dragPans}/${s.dragFrames} ring frames`);
+        assert.ok(s.snapped >= s.dragFrames / 2, `${name}: ${s.snapped} snapped`);
       }
       assert.ok(r.timing.panMs < r.timing.fullMs, JSON.stringify(r.timing));
+      // Five WEBGL_lose_context cycles on a settled pan cache.
+      assert.equal(r.loss.length, 5);
+      for (const c of r.loss) {
+        assert.ok(c.ringBytes > 0 && c.pans > 0, JSON.stringify(c));
+        assert.equal(c.lostMiss, "contextLost");
+        assert.equal(c.ringAfterLoss, 0);
+        assert.equal(c.leaked, 0, "live WebGL objects after dispose: " + JSON.stringify(c));
+        assert.equal(c.settledDiff, 0, "settled frame vs cold draw");
+        assert.equal(c.firstCycleDiff, 0, "settled frame vs the first cycle");
+      }
       return;
     }
     assert.fail("Chrome exited before reporting the pan-cache pixel comparison");

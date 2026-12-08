@@ -45,7 +45,7 @@ export function gpu(fault = {}) {
         ACTIVE_TEXTURE: unit, TEXTURE_BINDING_2D: bindings.get(unit), VERTEX_ARRAY_BINDING: vao,
         ARRAY_BUFFER_BINDING: formats.get("ARRAY_BUFFER"), TRANSFORM_FEEDBACK_BINDING: tf,
         TRANSFORM_FEEDBACK_BUFFER_BINDING: formats.get("TRANSFORM_FEEDBACK_BUFFER"),
-        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb })[key] ?? null;
+        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb, SAMPLES: fault.samples ?? 0 })[key] ?? null;
     },
     isContextLost: () => Boolean(fault.lost),
     getExtension: name => fault.timer && name === "EXT_disjoint_timer_query_webgl2"
