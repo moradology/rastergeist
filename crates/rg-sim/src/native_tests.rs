@@ -734,3 +734,341 @@ fn tiles_progress_independently_while_each_row_sequence_is_contiguous() {
         Action::Done { .. }
     ));
 }
+
+#[test]
+fn superseded_ranges_feed_only_the_new_strip_and_fragment_programs() {
+    let files = [single(128, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let cfg = Config {
+        arena_bytes: 2 * 64 * 64 * 2 + 64 * 16 * 8,
+        ..Default::default()
+    };
+    let mut engine = register(&files, cfg);
+    let native = query(&cog, &[(0, 0), (1, 0)], vec![binding(0, 0)], Expr::band(0));
+    engine.submit_native(native);
+    let (id, source, range) = fetch(&mut engine);
+    // One GET owns both tiles. Its first decoder is already producing rows.
+    assert_eq!(range.len(), 2 * 64 * 64 * 2);
+    let cursor = range.start + 32 * 64 * 2;
+    engine
+        .ingest_bytes(id, &files[0][range.start..cursor])
+        .unwrap();
+
+    let replacement = query(
+        &cog,
+        &[(0, 0)],
+        vec![binding(0, 0)],
+        Expr::add(Expr::band(0), Expr::constant(100.0)),
+    );
+    let second = engine.submit_native(replacement);
+    let Action::NativeStrip {
+        query,
+        row_start,
+        data,
+        token,
+        ..
+    } = engine.poll(WorkBudget::UNLIMITED)
+    else {
+        panic!("the new program must run immediately on the old watermark")
+    };
+    assert_eq!((query, row_start), (second, 0));
+    assert_eq!(f32::from_le_bytes(data[..4].try_into().unwrap()), 156.0);
+    engine.release(token);
+
+    // Switch output port while another native strip is ready. Only the as-yet
+    // untouched second decoder is needed by this window.
+    let window = QuerySpec {
+        inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
+        program: Program::compile(&Expr::sub(Expr::band(0), Expr::constant(13.0))).unwrap(),
+        window: Rect::new(64, 0, 128, 64),
+        output: rg_exec::OutputSpec {
+            format: PixelFormat::F32,
+            ramp: None,
+            histogram: None,
+        },
+        reproj: None,
+        resample: rg_kernel::ResampleMode::Nearest,
+    };
+    let mut net = SimNet::new(41, 27, 513);
+    net.add_source(source, files[0].clone(), "v1");
+    net.inflight.insert(
+        id,
+        InflightStream {
+            source,
+            offset: range.start as u64,
+            cursor: cursor as u64,
+            end: range.end as u64,
+            headers_sent: true,
+        },
+    );
+    let (pixels, stats) = net.run_query(&mut engine, window.clone()).unwrap();
+    assert_eq!((stats.http_block_fetches, stats.blocks_fetched), (0, 0));
+    assert_eq!(stats.bytes_ingested_blocks, (range.end - cursor) as u64);
+    assert!(net.inflight.is_empty());
+    assert!(engine.arena_peak() <= cfg.arena_bytes);
+
+    let (expected, cold) = net.run_query(&mut register(&files, cfg), window).unwrap();
+    assert_eq!(cold.http_block_fetches, 1);
+    assert_eq!(pixels, expected);
+}
+
+#[test]
+fn near_complete_range_warms_cache_after_foreground_done() {
+    let files = [single(128, 64, 7, Compression::Deflate)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let cfg = Config {
+        arena_bytes: 2 * 64 * 64 * 2 + 64 * 16 * 8,
+        ..Default::default()
+    };
+    let mut engine = register(&files, cfg);
+    let spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
+    engine.submit_native(spec.clone());
+    let (id, _, range) = fetch(&mut engine);
+    let cursor = range.start + range.len().div_ceil(2);
+    engine
+        .ingest_bytes(id, &files[0][range.start..cursor])
+        .unwrap();
+
+    let mut resident = spec.clone();
+    resident.have = vec![(0, 0, 0)];
+    let second = engine.submit_native(resident);
+    assert!(
+        matches!(engine.poll(WorkBudget::UNLIMITED), Action::Done { query, .. } if query == second)
+    );
+    engine
+        .ingest_bytes(id, &files[0][cursor..range.end])
+        .unwrap();
+    engine.fetch_end(id, Ok(()));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+
+    let reversal = engine.submit_native(spec);
+    let mut rows = 0;
+    // With no network source, an accidental GET cannot succeed.
+    let stats = SimNet::new(1, 5, 20)
+        .drive(&mut engine, |engine, action| {
+            let Action::NativeStrip {
+                query,
+                row_start,
+                row_count,
+                token,
+                ..
+            } = action
+            else {
+                panic!("unexpected {action:?}")
+            };
+            assert_eq!((query, row_start), (reversal, rows));
+            rows += row_count;
+            engine.release(token);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows, 64);
+    assert_eq!(
+        (stats.http_block_fetches, stats.bytes_ingested_blocks),
+        (0, 0)
+    );
+    assert!(engine.arena_peak() <= cfg.arena_bytes);
+}
+
+#[test]
+fn only_bounded_cheap_tails_survive_and_hard_cancel_aborts_them_after_done() {
+    let files = [single(512, 256, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let cfg = Config {
+        coalesce_max_span_bytes: 1,
+        arena_bytes: 4 * 256 * 256 * 2 + 256 * 16 * 8,
+        ..Default::default()
+    };
+    let mut engine = register(&files, cfg);
+    let mut spec = query(
+        &cog,
+        &[(0, 0), (1, 0), (0, 1), (1, 1)],
+        vec![binding(0, 0)],
+        Expr::band(0),
+    );
+    engine.submit_native(spec.clone());
+    let mut ids = Vec::new();
+    for numerator in [0, 4, 7, 7] {
+        let (id, _, r) = fetch(&mut engine);
+        let n = (r.len() * numerator / 8).max(1);
+        engine
+            .ingest_bytes(id, &files[0][r.start..r.start + n])
+            .unwrap();
+        ids.push(id);
+    }
+    engine.supersede_active();
+    spec.tiles.clear();
+    engine.submit_native(spec);
+    let mut cancelled = Vec::new();
+    loop {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Cancel { id } => cancelled.push(id),
+            Action::Done { .. } => break,
+            action => panic!("unexpected {action:?}"),
+        }
+    }
+    cancelled.sort();
+    // Equal tails retain the lower FetchId.
+    assert_eq!(cancelled, [ids[0], ids[1], ids[3]]);
+    assert_eq!(engine.arena_used(), 256 * 256 * 2);
+
+    engine.cancel_active();
+    let last = ids[2];
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id } if id == last));
+    engine.ingest_bytes(last, &[0; 37]).unwrap();
+    engine.fetch_end(last, Err("late reset".into()));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    assert_eq!(engine.arena_used(), 0);
+    assert!(engine.arena_peak() <= cfg.arena_bytes);
+}
+
+#[test]
+fn failed_or_over_budget_background_decoders_are_reclaimed() {
+    let files = [single(128, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    for shrink in [false, true] {
+        let mut engine = register(&files, Config::default());
+        engine.submit_native(query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0)));
+        let (old, _, r) = fetch(&mut engine);
+        engine
+            .ingest_bytes(old, &files[0][r.start..r.end - 1])
+            .unwrap();
+        engine.supersede_active();
+        if shrink {
+            engine.set_budget(1024, 16);
+            assert_eq!(engine.arena_used(), 0);
+            assert!(
+                matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id } if id == old)
+            );
+        }
+        let budget = 2 * 64 * 64 * 2 + 64 * 16 * 8;
+        engine.set_budget(budget, 16);
+        let next = engine.submit_native(query(&cog, &[(1, 0)], vec![binding(0, 0)], Expr::band(0)));
+        let (new, _, r) = fetch(&mut engine);
+        assert_eq!(engine.foreground_bytes(old, 1), 0);
+        assert_eq!(engine.foreground_bytes(new, r.len()), r.len());
+        engine.fetch_end(old, Ok(())); // truncated drain, or a late completion after budget cancellation
+        engine.ingest_bytes(new, &files[0][r]).unwrap();
+        engine.fetch_end(new, Ok(()));
+        let stats = SimNet::new(1, 5, 20)
+            .drive(&mut engine, |engine, a| {
+                let Action::NativeStrip { query, token, .. } = a else {
+                    panic!("{a:?}")
+                };
+                assert_eq!(query, next);
+                engine.release(token);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stats.native.rows, 64);
+        assert_eq!(engine.arena_used(), 64 * 64 * 2);
+        assert!(stats.peak_arena_bytes <= budget);
+    }
+}
+
+#[test]
+fn reused_prefix_does_not_commit_the_rest_of_a_large_coalesced_range() {
+    let files = [single(512, 256, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut engine = register(&files, Config::default());
+    engine.submit_native(query(
+        &cog,
+        &[(0, 0), (1, 0), (0, 1), (1, 1)],
+        vec![binding(0, 0)],
+        Expr::band(0),
+    ));
+    let (id, _, r) = fetch(&mut engine);
+    let tile_len = 256 * 256 * 2;
+    assert_eq!(r.len(), 4 * tile_len);
+    engine
+        .ingest_bytes(id, &files[0][r.start..r.start + 37])
+        .unwrap();
+    let replacement =
+        engine.submit_native(query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0)));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    assert_eq!(engine.foreground_bytes(id, tile_len), tile_len - 37);
+    engine
+        .ingest_bytes(id, &files[0][r.start + 37..r.start + tile_len + 19])
+        .unwrap();
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id: old } if old == id));
+    assert_eq!(engine.arena_used(), tile_len);
+    let stats = SimNet::new(1, 5, 20)
+        .drive(&mut engine, |engine, a| {
+            let Action::NativeStrip { query, token, .. } = a else {
+                panic!("{a:?}")
+            };
+            assert_eq!(query, replacement);
+            engine.release(token);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(stats.native.rows, 256);
+    assert_eq!(stats.bytes_ingested_blocks, (tile_len - 37) as u64);
+    assert_eq!(stats.http_block_fetches, 0);
+}
+
+#[test]
+fn foreground_admission_reclaims_a_speculative_decoder_at_exact_budget() {
+    let files = [single(128, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let budget = 64 * 64 * 2 + 64 * 16 * 8;
+    let mut engine = register(
+        &files,
+        Config {
+            arena_bytes: budget,
+            ..Default::default()
+        },
+    );
+    engine.submit_native(query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0)));
+    let (old, _, r) = fetch(&mut engine);
+    engine
+        .ingest_bytes(old, &files[0][r.start..r.end - 1])
+        .unwrap();
+    engine.submit_native(query(&cog, &[(1, 0)], vec![binding(0, 0)], Expr::band(0)));
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id } if id == old));
+    let (id, _, r) = fetch(&mut engine);
+    engine.ingest_bytes(id, &files[0][r]).unwrap();
+    engine.fetch_end(id, Ok(()));
+    let Action::NativeStrip { token, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!("expected new tile")
+    };
+    engine.supersede_active();
+    engine.release(token);
+    engine.set_budget(1024, 16);
+    assert!(engine.arena_used() <= 1024);
+    assert!(engine.arena_peak() > 1024);
+}
+
+#[test]
+fn detached_tail_is_excluded_from_live_query_bytes() {
+    let files = [single(128, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut engine = register(&files, Config::default());
+    let spec = |x| query(&cog, &[(x, 0)], vec![binding(0, 0)], Expr::band(0));
+    engine.submit_native(spec(0));
+    let (old, _, first) = fetch(&mut engine);
+    engine
+        .ingest_bytes(old, &files[0][first.start..first.end - 7])
+        .unwrap();
+    engine.submit_native(spec(1));
+    let (new, _, second) = fetch(&mut engine);
+    assert_eq!(engine.foreground_bytes(old, 7), 0);
+    engine
+        .ingest_bytes(old, &files[0][first.end - 7..first.end])
+        .unwrap();
+    engine.fetch_end(old, Ok(()));
+    let len = second.len();
+    engine.ingest_bytes(new, &files[0][second]).unwrap();
+    engine.fetch_end(new, Ok(()));
+    let stats = SimNet::new(1, 5, 20)
+        .drive(&mut engine, |engine, action| {
+            let Action::NativeStrip { token, .. } = action else {
+                panic!("{action:?}")
+            };
+            engine.release(token);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(stats.bytes_ingested_blocks, len as u64);
+    assert_eq!(stats.native.rows, 64);
+}

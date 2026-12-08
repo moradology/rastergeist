@@ -172,6 +172,7 @@
   </div>
 
   <script type="module">
+    import { wheelSubmitDelay } from "./host/wheel.js";
     import { compileFormula } from "./host/expr.js";
 
     const ORIGIN_SHIFT = 20037508.342789244;
@@ -452,11 +453,14 @@
       });
     }
 
-    function scheduleSubmit(delayMs = 80) {
+    let lastCameraMotion = -Infinity;
+    let lastWheelDirection = 0;
+    function scheduleSubmit(delayMs = 80, reverseWheel = false) {
       drawTileGrid();
       panPending=true;
+      lastCameraMotion = performance.now();
       const [width,height]=getViewSize();
-      worker.postMessage({ type: "camera", bounds: getBounds(),width,height });
+      worker.postMessage({ type: "camera", bounds: getBounds(),width,height, reverseWheel });
       if (submitTimer) clearTimeout(submitTimer);
       submitTimer = setTimeout(() => {
         submitTimer = null;
@@ -471,6 +475,7 @@
     wrap.addEventListener("pointerdown", (e) => {
       if (activePointerId !== null) return;
       if (e.target.closest(".hud") || e.target.closest(".zoom-ctrl")) return;
+      lastWheelDirection = 0;
       activePointerId = e.pointerId;
       lastX = e.clientX;
       lastY = e.clientY;
@@ -481,6 +486,7 @@
       if (e.pointerId !== activePointerId) return;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
+      if (dx === 0 && dy === 0) return;
       lastX = e.clientX;
       lastY = e.clientY;
       cam.cx -= dx * cam.res;
@@ -491,8 +497,11 @@
       if (e.pointerId !== activePointerId) return;
       activePointerId = null;
       wrap.classList.remove("dragging");
-      if (submitTimer) { clearTimeout(submitTimer); submitTimer = null; }
-      submitViewport(false);
+      if (submitTimer) {
+        clearTimeout(submitTimer);
+        submitTimer = null;
+        submitViewport(false);
+      }
     };
     wrap.addEventListener("pointerup", endDrag);
     wrap.addEventListener("pointercancel", endDrag);
@@ -501,17 +510,22 @@
     wrap.addEventListener("wheel", (e) => {
       if (e.target.closest(".hud")) return;
       e.preventDefault();
+      const nextRes = Math.max(2.0, Math.min(5000.0, cam.res * Math.pow(1.0018, e.deltaY)));
+      if (nextRes === cam.res) return;
       const [w, h] = getViewSize();
       const rect = wrap.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
       const worldX = cam.cx + (px - w / 2) * cam.res;
       const worldY = cam.cy - (py - h / 2) * cam.res;
-      const factor = Math.pow(1.0018, e.deltaY);
-      cam.res = Math.max(2.0, Math.min(5000.0, cam.res * factor));
+      cam.res = nextRes;
       cam.cx = worldX - (px - w / 2) * cam.res;
       cam.cy = worldY + (py - h / 2) * cam.res;
-      scheduleSubmit(110);
+      const gap = performance.now() - lastCameraMotion;
+      const direction = Math.sign(e.deltaY);
+      const delay = wheelSubmitDelay(gap);
+      scheduleSubmit(delay, delay > 110 && direction * lastWheelDirection < 0);
+      lastWheelDirection = direction;
     }, { passive: false });
 
     $("zoomIn").onclick = () => { cam.res = Math.max(2.0, cam.res / 1.6); scheduleSubmit(60); };

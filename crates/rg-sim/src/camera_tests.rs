@@ -498,3 +498,58 @@ fn native_camera_grid_mismatch_propagates_typed_poll_code_before_block_io() {
     };
     assert_eq!(err.poll_code(), -2);
 }
+
+#[test]
+fn resident_underlay_requires_every_visible_tile_and_preserves_fine_geometry() {
+    let mut cog = grid(3857, [0., 0.], 1024.);
+    cog.ifds = [1, 2, 4]
+        .into_iter()
+        .map(|decimation| {
+            let mut d = cog.ifds[0].clone();
+            d.width /= decimation;
+            d.height /= decimation;
+            d.tile_width = 128;
+            d.tile_height = 128;
+            d.tiles_across = d.width.div_ceil(d.tile_width);
+            d.tiles_down = d.height.div_ceil(d.tile_height);
+            d.pixel_to_crs.a *= f64::from(decimation);
+            d.pixel_to_crs.e *= f64::from(decimation);
+            d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+            d
+        })
+        .collect();
+    let sources = BTreeMap::from([(SourceId(1), cog)]);
+    let plan = |have: &[_]| {
+        rg_plan::plan_native_view_with_residency(
+            &sources,
+            &[binding()],
+            view(0., 0., 1024, 1024, 1.),
+            rg_plan::DEFAULT_GPU_BYTES,
+            have,
+        )
+        .unwrap()
+    };
+    let cold = plan(&[]);
+    let available = [(2, 0, 0), (2, 0, 1), (2, 1, 0), (2, 1, 1)];
+    let incomplete = plan(&available[..3]);
+    let resident = plan(&available);
+    let keys = |v: &rg_plan::NativeView, role| {
+        v.tiles
+            .iter()
+            .filter(|m| m.level == role)
+            .map(|m| (m.tile.primary_ifd, m.tile.tx, m.tile.ty))
+            .collect::<Vec<_>>()
+    };
+    let underlay = rg_plan::MeshLevel::Underlay;
+    let fine = rg_plan::MeshLevel::Fine;
+    assert_eq!(keys(&incomplete, underlay), keys(&cold, underlay));
+    assert!(keys(&cold, underlay).iter().all(|k| k.0 == 1));
+    let mut chosen = keys(&resident, underlay);
+    chosen.sort();
+    assert_eq!(chosen, available);
+    assert_eq!(keys(&resident, fine), keys(&cold, fine));
+    assert_eq!(
+        (resident.resolved_ifd, resident.mesh_cells),
+        (cold.resolved_ifd, cold.mesh_cells)
+    );
+}

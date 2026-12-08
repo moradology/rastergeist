@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, TileCoord, tile_bounds_3857};
 use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, WorkBudget};
-use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta, StripData};
+use rg_exec::{Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta, StripData};
 use rg_expr::{Expr, Program};
 use rg_kernel::{ColorRamp, ResampleMode};
 use rg_plan::{InputBinding, ReprojTarget};
@@ -119,6 +119,14 @@ pub extern "C" fn rg_cancel_active(handle: *mut EngineHandle) {
     h.engine.cancel_active();
 }
 
+/// Detach query output and apply the engine-wide speculative drain limit.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_supersede_active(handle: *mut EngineHandle) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.supersede_active();
+    }
+}
+
 fn pick_ramp(ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
     match ramp_kind {
         1 => ColorRamp::ndvi(vmin, vmax),
@@ -157,6 +165,27 @@ pub extern "C" fn rg_set_coalescing(
         max_inflight as usize,
         header_probe_bytes,
     );
+}
+
+/// Select the tail budget for a physical GET once its transport is known.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_fetch_transport(handle: *mut EngineHandle, id: u64, multiplexed: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        let policy = if multiplexed {
+            DrainPolicy::MULTIPLEXED
+        } else {
+            DrainPolicy::default()
+        };
+        h.engine.set_fetch_drain_policy(FetchId(id), policy);
+    }
+}
+
+/// Enable or disable speculative background reads for the whole engine.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_draining_enabled(handle: *mut EngineHandle, enabled: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.set_draining_enabled(enabled);
+    }
 }
 
 /// Submit a single-band streaming query (`ramp_kind`: 0=Gray, 1=RdYlGn, 2=Viridis, 3=Magma).
@@ -711,6 +740,12 @@ pub extern "C" fn rg_ingest_bytes(
             -1
         }
     }
+}
+
+/// Number of bytes at the current fetch cursor attributable to the active query.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_foreground_bytes(handle: *const EngineHandle, id: u64, len: usize) -> usize {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.engine.foreground_bytes(FetchId(id), len))
 }
 
 /// Signal fetch completion (`ok != 0`) or failure (`ok == 0`).

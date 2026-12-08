@@ -1,0 +1,275 @@
+// Drive the Pages worker and its real WASM engine with a byte-addressable TIFF.
+// Tests choose when a 206 receives headers, a body chunk, EOF, or a read error.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
+import { compileFormula } from "../../dist/host/expr.js";
+
+const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
+const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
+const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+// The Pages build versions this import. Spy on the same renderer used by the worker.
+const [, rendererPath] = (await readFile(workerUrl, "utf8")).match(/import \{ NativeRenderer \} from "([^"]+)"/);
+const { NativeRenderer } = await import(new URL(rendererPath, workerUrl));
+
+// seam_3857.tif has four contiguous 32x32 uint16 tiles starting at byte 418.
+const first = 418, tileBytes = 32 * 32 * 2;
+const topPair = [1004, 1976, 1056, 1992], left = [1004, 1976, 1024, 1992];
+const right = [1040, 1976, 1056, 1992], bottom = [1040, 1944, 1056, 1960];
+const coarse = [1000, 1936, 1064, 2000];
+
+class RangeRequest {
+  constructor(start, end, signal) {
+    this.start = this.cursor = start;
+    this.end = end;
+    this.signal = signal;
+    this.headers = Promise.withResolvers();
+    const body = new ReadableStream({ start: controller => { this.writer = controller; } });
+    this.response = new Response(body, {
+      status: 206,
+      headers: { "Content-Range": `bytes ${start}-${end - 1}/${tiff.length}` },
+    });
+    signal.addEventListener("abort", () => {
+      this.headers.reject(signal.reason);
+      this.writer.error(signal.reason);
+    }, { once: true });
+  }
+
+  open() {
+    this.headers.resolve(this.response);
+  }
+
+  push(bytes) {
+    assert.ok(this.cursor + bytes <= this.end);
+    this.writer.enqueue(tiff.subarray(this.cursor, this.cursor + bytes));
+    this.cursor += bytes;
+  }
+
+  finish() {
+    this.open();
+    if (this.cursor < this.end) this.push(this.end - this.cursor);
+    this.writer.close();
+    this.closed = true;
+  }
+}
+
+function mockGl() {
+  // Execute the real manifest, strip upload, and commit paths with inert GPU calls.
+  return new Proxy({
+    getShaderParameter: () => true,
+    getProgramParameter: (_, param) => param === "LINK_STATUS",
+  }, {
+    get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})),
+  });
+}
+
+async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
+  const requests = [], events = [];
+  let auto = true;
+  const counts = {};
+  for (const name of ["upload", "commit", "clear"]) {
+    counts[name] = t.mock.method(NativeRenderer.prototype, name).mock;
+  }
+  t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: protocol }]);
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (url instanceof URL && url.pathname.endsWith(".wasm")) {
+      return Promise.resolve(new Response(wasm, { headers: { "Content-Type": "application/wasm" } }));
+    }
+    const [, start, last] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
+    const req = new RangeRequest(Number(start), Math.min(Number(last) + 1, tiff.length), options.signal);
+    requests.push(req);
+    if (auto || start === 0) req.finish();
+    return req.headers.promise;
+  });
+  const scope = { location: workerUrl, postMessage: msg => events.push(msg) };
+  globalThis.self = scope;
+  const frames = [];
+  globalThis.requestAnimationFrame = fn => frames.push(fn);
+  t.after(() => {
+    delete globalThis.self;
+    delete globalThis.requestAnimationFrame;
+  });
+  await import(`${workerUrl}?test=${encodeURIComponent(t.name)}`);
+  const send = msg => scope.onmessage({ data: msg });
+  const canvas = { getContext: mockGl, addEventListener() {} };
+  await send({ type: "init", canvas, testHooks: true });
+  const view = (bounds, extra) => send({
+    type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
+    irBytes: compileFormula("b0", { b0: 0 }), bounds, width: 128, height: 128,
+    arenaBytes: 1 << 24, bandRows: 16, vmin: 0, vmax: 256, rampKind: 0,
+    slowMo, ...extra,
+  });
+  const done = () => events.filter(e => e.type === "done");
+  // Step and paced playback need credits and animation frames. Network modes
+  // use the worker's real throttle timers. Finish as soon as the event arrives.
+  async function until(predicate) {
+    const deadline = performance.now() + 3000;
+    while (!predicate()) {
+      assert.ok(performance.now() < deadline, JSON.stringify(events));
+      if (slowMo === "step") await send({ type: "netStep" });
+      for (const frame of frames.splice(0)) frame();
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+  }
+  await view(coarse, { width: 16, height: 16 });
+  await until(() => done().length);
+  assert.equal(done().at(-1)?.stats.resolvedIfd, 1, JSON.stringify(events));
+  auto = false;
+
+  function active() {
+    return requests.filter(r => !r.closed && !r.signal.aborted);
+  }
+  function onlyRequest(start, length) {
+    const matches = active().filter(r => r.start === start && r.end === start + length);
+    assert.equal(matches.length, 1, JSON.stringify(active().map(r => [r.start, r.end])));
+    return matches[0];
+  }
+  async function settle() {
+    auto = true;
+    for (const req of active()) req.finish();
+    await flush();
+  }
+  async function checkIdle() {
+    assert.deepEqual(active(), []);
+    await send({ type: "readPixels" });
+    assert.equal(events.at(-1).type, "pixels");
+    assert.equal(events.at(-1).activeControllers, 0);
+    assert.deepEqual(events.filter(e => e.type === "error"), []);
+  }
+  const renderCounts = () => Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, v.callCount()]));
+  return { view, send, events, requests, done, active, onlyRequest, settle, checkIdle, renderCounts, until };
+}
+
+async function sharedTail(h) {
+  await h.view(topPair);
+  const range = h.onlyRequest(first, 2 * tileBytes);
+  range.open();
+  range.push(tileBytes / 2);
+  await flush();
+  const previous = h.done().length, gets = h.requests.length;
+  const views = h.events.filter(e => e.type === "nativeView").length;
+  const replacement = h.view(left);
+  assert.equal(h.events.filter(e => e.type === "nativeView").length, views + 1,
+    "initialized replacement must submit before yielding to queued body reads");
+  await replacement;
+  assert.equal(h.done().length, previous);
+  assert.equal(h.requests.length, gets);
+  range.push(tileBytes / 2);
+  await flush();
+  assert.equal(h.done().length, previous + 1);
+  const frame = h.done().at(-1);
+  assert.equal(frame.totalBytesIn, tileBytes / 2);
+  assert.equal(frame.stats.bytesBlocks, tileBytes / 2);
+  assert.equal(frame.httpGets, 0);
+  assert.equal(frame.proof.rows, 32);
+  assert.deepEqual(h.active(), [range]);
+  return range;
+}
+
+test("SharedUntil finishes the replacement at the prefix and warms the next tile", async t => {
+  const h = await setup(t);
+  const tail = await sharedTail(h);
+  const before = h.renderCounts();
+  tail.finish();
+  await flush();
+  assert.deepEqual(h.renderCounts(), before);
+  await h.view(right);
+  const frame = h.done().at(-1);
+  assert.equal(frame.httpGets, 0);
+  assert.equal(frame.proof.rows, 32);
+  assert.ok(h.renderCounts().commit > before.commit);
+  await h.checkIdle();
+});
+
+for (const reset of ["cancel", "coldReload"]) {
+  test(`${reset} aborts both a draining tail and the new foreground GET`, async t => {
+    const h = await setup(t);
+    const tail = await sharedTail(h);
+    await h.view(bottom);
+    const foreground = h.onlyRequest(first + 3 * tileBytes, tileBytes);
+    assert.deepEqual(h.active(), [tail, foreground]);
+    const before = h.done().length;
+    if (reset === "cancel") await h.send({ type: "cancel" });
+    else await h.view(bottom, { coldReload: true });
+    assert.ok(tail.signal.aborted && foreground.signal.aborted);
+    if (reset === "cancel") await h.view(bottom);
+    await h.settle();
+    assert.equal(h.done().length, before + 1);
+    await h.checkIdle();
+  });
+}
+
+test("late failure of a superseded body cannot clear, upload, or commit the newer frame", async t => {
+  const h = await setup(t);
+  const tail = await sharedTail(h);
+  await h.view(bottom);
+  const foreground = h.onlyRequest(first + 3 * tileBytes, tileBytes);
+  const uploads = h.renderCounts().upload;
+  foreground.open();
+  foreground.push(tileBytes / 2);
+  await flush();
+  const before = h.renderCounts(), frames = h.done().length;
+  assert.ok(before.upload > uploads, "replacement has already uploaded its first strip");
+  tail.writer.error(Error("late connection reset"));
+  await flush();
+  assert.deepEqual(h.renderCounts(), before);
+  assert.equal(h.done().length, frames);
+  assert.deepEqual(h.active(), [foreground]);
+  foreground.finish();
+  await flush();
+  assert.equal(h.done().length, frames + 1);
+  assert.equal(h.renderCounts().commit, before.commit + 1);
+  await h.checkIdle();
+});
+
+test("zoom reversal before headers aborts immediately and the replacement completes", async t => {
+  const h = await setup(t);
+  await h.view(topPair);
+  const pending = h.onlyRequest(first, 2 * tileBytes);
+  const frames = h.done().length;
+  await h.send({ type: "camera", bounds: coarse, reverseWheel: true });
+  assert.ok(pending.signal.aborted);
+  await h.view(coarse, { width: 16, height: 16 });
+  await flush();
+  assert.equal(h.done().length, frames + 1);
+  assert.equal(h.done().at(-1).stats.resolvedIfd, 1);
+  await h.checkIdle();
+});
+
+for (const mode of ["h2", "net1", "net02", "step", "paced"]) {
+  test(`${mode} cancels the unneeded 2 KiB after the shared prefix`, async t => {
+    const h = await setup(t, mode === "h2" ? { protocol: "h2" } : { slowMo: mode });
+    await h.view(topPair);
+    const range = h.onlyRequest(first, 2 * tileBytes);
+    range.open();
+    range.push(tileBytes / 2);
+    const uploads = h.renderCounts().upload;
+    await h.until(() => h.renderCounts().upload > uploads);
+    const frames = h.done().length;
+    await h.view(left);
+    assert.ok(!range.signal.aborted);
+    range.push(tileBytes / 2);
+    await h.until(() => h.done().length > frames);
+    assert.ok(range.signal.aborted);
+    assert.equal(h.done().at(-1).totalBytesIn, tileBytes / 2);
+    await h.checkIdle();
+  });
+}
+
+test("an HTTP/1.1 tail keeps its own budget when the replacement uses HTTP/2", async t => {
+  const h = await setup(t);
+  const tail = await sharedTail(h);
+  t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "h2" }]);
+  await h.view(coarse, { sources: ["https://other.test/seam.tif"], width: 16, height: 16 });
+  await flush();
+  assert.ok(!tail.signal.aborted);
+  assert.equal(h.active().length, 2);
+  const previous = h.done().length;
+  await h.settle();
+  assert.equal(h.done().length, previous + 1);
+  await h.view(right);
+  assert.equal(h.done().length, previous + 2);
+  assert.equal(h.done().at(-1).httpGets, 0);
+  await h.checkIdle();
+});
