@@ -1,11 +1,14 @@
-//! 256-lane SIMD128 bytecode VM, 3-state validity algebra, and typed output ports.
-//!
-//! All hot arithmetic loops are fixed-length `[f32; LANES]` loops without relaxed-SIMD
-//! so LLVM auto-vectorizes cleanly to `wasm32 +simd128` and native SIMD while remaining
-//! bit-identical across platforms.
+//! The 256-lane bytecode VM evaluates expressions with three-state validity.
+//! Band transforms, weighted two-band sums, and ratios with a difference
+//! numerator can stream directly to R32UI words using four-lane vectors. Both paths
+//! share ordered clamp and finite-value packing, with SIMD128 on Wasm, NEON
+//! on ARM64, and portable lanes elsewhere.
+
+mod quad;
+pub use quad::R32uiPlan;
 
 use cogzilla_codec::ByteOrder;
-use rg_core::{F32Reg, LANES, Mask, SampleType, Summary, r32ui};
+use rg_core::{F32Reg, LANES, Mask, SampleType, Summary};
 use rg_expr::{Insn, MAX_REGS, Program};
 
 /// Deterministic streaming histogram + scalar statistics accumulator (dual output port).
@@ -460,57 +463,7 @@ impl Frame {
                 }
                 Insn::Div { dst, a, b } => {
                     let (d, a, b) = (dst as usize, a as usize, b as usize);
-                    let (sa, sb) = (self.s[a], self.s[b]);
-                    let sum = sa.and(sb);
-                    if sum == Summary::NoneValid {
-                        self.s[d] = Summary::NoneValid;
-                        continue;
-                    }
-                    // Snapshot numerator/denominator into stack locals so LLVM sees non-aliasing
-                    // arrays and emits WASM f32x4.div + f32x4.ne cleanly.
-                    let fa = self.f[a].0;
-                    let fb = self.f[b].0;
-                    let mut zero_mask = [0u8; LANES];
-                    for i in 0..LANES {
-                        let denom = fb[i];
-                        let is_nz = denom != 0.0;
-                        self.f[d].0[i] = if is_nz { fa[i] / denom } else { 0.0 };
-                        zero_mask[i] = (is_nz as u8).wrapping_neg();
-                    }
-                    // Reduce only active prefix [..len] so stale 0.0 tail lanes don't defeat AllValid!
-                    let mut any_zero = 0u8;
-                    for &m in &zero_mask[..len] {
-                        any_zero |= !m;
-                    }
-                    if sum == Summary::AllValid && any_zero == 0 {
-                        self.s[d] = Summary::AllValid;
-                    } else {
-                        match (sa, sb) {
-                            (Summary::AllValid, Summary::AllValid) => {
-                                self.m[d].0 = zero_mask;
-                            }
-                            (Summary::AllValid, Summary::Mixed) => {
-                                let mb = self.m[b].0;
-                                for i in 0..LANES {
-                                    self.m[d].0[i] = mb[i] & zero_mask[i];
-                                }
-                            }
-                            (Summary::Mixed, Summary::AllValid) => {
-                                let ma = self.m[a].0;
-                                for i in 0..LANES {
-                                    self.m[d].0[i] = ma[i] & zero_mask[i];
-                                }
-                            }
-                            _ => {
-                                let ma = self.m[a].0;
-                                let mb = self.m[b].0;
-                                for i in 0..LANES {
-                                    self.m[d].0[i] = ma[i] & mb[i] & zero_mask[i];
-                                }
-                            }
-                        }
-                        self.s[d] = Summary::from_mask(&self.m[d], len);
-                    }
+                    quad::frame_div(self, d, a, b, len);
                 }
                 Insn::Abs { dst, a } => {
                     let (d, a) = (dst as usize, a as usize);
@@ -584,16 +537,7 @@ impl Frame {
                     if d != a && self.s[d] == Summary::Mixed {
                         self.m[d] = self.m[a];
                     }
-                    for i in 0..LANES {
-                        let v = self.f[a].0[i];
-                        self.f[d].0[i] = if v < lo {
-                            lo
-                        } else if v > hi {
-                            hi
-                        } else {
-                            v
-                        };
-                    }
+                    quad::frame_clamp(self, d, a, lo, hi);
                 }
                 Insn::CmpGt { dst, a, b } => {
                     let (d, a, b) = (dst as usize, a as usize, b as usize);
@@ -807,20 +751,9 @@ impl Frame {
 
     /// Pack one little-endian R32UI texel per lane, including unaligned fragments.
     /// Only +infinity could XOR to zero, and all nonfinite lanes are invalid.
+    /// Shares the four-lane SIMD store with the fused [`R32uiPlan`] rows.
     pub fn pack_r32ui(&self, reg: usize, len: usize, out: &mut [u8]) {
-        for (i, dst) in out[..len * 4].chunks_exact_mut(4).enumerate() {
-            let valid = match self.s[reg] {
-                Summary::AllValid => true,
-                Summary::NoneValid => false,
-                Summary::Mixed => self.m[reg].0[i] != 0,
-            };
-            let word = if valid {
-                r32ui::encode(self.f[reg].0[i])
-            } else {
-                r32ui::NODATA
-            };
-            dst.copy_from_slice(&word.to_le_bytes());
-        }
+        quad::pack_frame(self, reg, len, out);
     }
 
     /// Write `len` raw little-endian f32 values from `reg` into `out` (invalid pixels written as `f32::NAN`).
@@ -858,6 +791,13 @@ fn combine_and_mask(
             }
         }
     }
+}
+
+// A rounded f64 sentinel can accidentally match a different, valid f32 sample.
+#[inline]
+fn exact_f32(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    (f64::from(narrowed) == value).then_some(narrowed)
 }
 
 fn load_band_chunk(
@@ -953,8 +893,8 @@ fn load_band_values(
                     SampleType::Float32 => {
                         let base = x0 * 4;
                         let slice = &bytes[base..base + len * 4];
-                        match nodata {
-                            Some(nd) if nd.is_nan() => {
+                        match (nodata.is_some_and(f64::is_nan), nodata.and_then(exact_f32)) {
+                            (true, _) => {
                                 let mut valid_cnt = 0usize;
                                 for ((quad, dst_f), dst_m) in slice
                                     .chunks_exact(4)
@@ -969,8 +909,7 @@ fn load_band_values(
                                 }
                                 return summary_from_counts(valid_cnt, len);
                             }
-                            Some(nd) if f64::from(nd as f32) == nd => {
-                                let nd_f32 = nd as f32;
+                            (false, Some(nd_f32)) => {
                                 let mut valid_cnt = 0usize;
                                 for ((quad, dst_f), dst_m) in slice
                                     .chunks_exact(4)
@@ -1020,57 +959,10 @@ fn load_band_values(
                             return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
                         }
                     }
-                    _ => {
-                        let bps = sample_type.bytes_per_sample();
-                        for i in 0..len {
-                            let byte_off = (x0 + i) * bps;
-                            let raw_f64 = read_sample_f64(
-                                &bytes[byte_off..byte_off + bps],
-                                sample_type,
-                                byte_order,
-                            );
-                            let is_nd = match nodata {
-                                Some(nd) if nd.is_nan() => raw_f64.is_nan(),
-                                Some(nd) => raw_f64 == nd,
-                                None => false,
-                            };
-                            if is_nd {
-                                out_f[i] = 0.0;
-                                out_m[i] = 0x00;
-                                any_invalid = true;
-                            } else {
-                                out_f[i] = transform(raw_f64 as f32);
-                                out_m[i] = 0xFF;
-                                any_valid = true;
-                            }
-                        }
-                    }
-                }
-            } else {
-                let spp = samples_per_pixel as usize;
-                let boff = band_offset as usize;
-                let bps = sample_type.bytes_per_sample();
-                for i in 0..len {
-                    let sample_idx = (x0 + i) * spp + boff;
-                    let byte_off = sample_idx * bps;
-                    let raw_f64 =
-                        read_sample_f64(&bytes[byte_off..byte_off + bps], sample_type, byte_order);
-                    let is_nd = match nodata {
-                        Some(nd) if nd.is_nan() => raw_f64.is_nan(),
-                        Some(nd) => raw_f64 == nd,
-                        None => false,
-                    };
-                    if is_nd {
-                        out_f[i] = 0.0;
-                        out_m[i] = 0x00;
-                        any_invalid = true;
-                    } else {
-                        out_f[i] = transform(raw_f64 as f32);
-                        out_m[i] = 0xFF;
-                        any_valid = true;
-                    }
+                    _ => {}
                 }
             }
+            return load_strided(view, x0, len, &transform, out_f, out_m);
         }
     }
 
@@ -1081,6 +973,39 @@ fn load_band_values(
     } else {
         Summary::Mixed
     }
+}
+
+#[cold]
+fn load_strided(
+    view: RowView<'_>,
+    x0: usize,
+    len: usize,
+    transform: &impl Fn(f32) -> f32,
+    values: &mut [f32; LANES],
+    mask: &mut [u8; LANES],
+) -> Summary {
+    let RowView::Raw {
+        bytes,
+        sample_type,
+        byte_order,
+        samples_per_pixel,
+        band_offset,
+        nodata,
+    } = view
+    else {
+        unreachable!()
+    };
+    let bps = sample_type.bytes_per_sample();
+    let mut valid = 0;
+    for i in 0..len {
+        let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
+        let raw = read_sample_f64(&bytes[start..start + bps], sample_type, byte_order);
+        let missing = nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan());
+        mask[i] = u8::from(!missing).wrapping_neg();
+        values[i] = if missing { 0. } else { transform(raw as f32) };
+        valid += usize::from(!missing);
+    }
+    summary_from_counts(valid, len)
 }
 
 #[inline]
@@ -1384,6 +1309,7 @@ fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+    use rg_core::r32ui;
 
     #[test]
     fn exported_lut_and_index_match_display_bytes() {
@@ -1481,3 +1407,6 @@ mod pack_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod r32ui_tests;
