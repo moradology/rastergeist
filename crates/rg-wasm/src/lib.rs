@@ -947,6 +947,7 @@ pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut 
 }
 
 /// Write [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format].
+/// Native Mesh format 3 (R32UI) carries one aligned little-endian u32 per texel.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u32) -> u64 {
     if handle.is_null() || out.is_null() {

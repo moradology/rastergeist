@@ -94,6 +94,13 @@ export async function verifyAniso(base) {
     }
     return data;
   }
+  // R32UI strip ABI: a valid texel is its binary32 bits XOR 0x7f800000, nodata is 0.
+  const bits = new Uint32Array(new Float32Array([0]).buffer);
+  const word = (value, valid) => {
+    if (!valid) return 0;
+    new Float32Array(bits.buffer)[0] = value;
+    return (bits[0] ^ 0x7f800000) >>> 0;
+  };
   const wave = field(chirp), checker = field((x, y) => (x + y) % 2 ? 230 : 25);
   const coast = field((x, y) => {
     const dx = x - half, dy = y - half;
@@ -137,8 +144,8 @@ export async function verifyAniso(base) {
         };
       }
       renderer = new NativeRenderer(gl, (format, w, h) => {
-        assert(format === gl.RGBA8 || format === gl.RG32F, "unexpected texture format");
-        textureBytes += w * h * (format === gl.RGBA8 ? 4 : 8);
+        assert(format === gl.RGBA8 || format === gl.R32UI, "unexpected texture format");
+        textureBytes += w * h * 4;
         return texture(format, w, h);
       });
     } finally {
@@ -152,25 +159,23 @@ export async function verifyAniso(base) {
       for (const t of renderer.visible) {
         const rows = Math.max(0, Math.min(side, ready - t.ty * side));
         if (!rows) continue;
-        const strip = new Float32Array(rows * side * 2);
+        const strip = new Uint32Array(rows * side);
         for (let y = 0; y < rows; y++) {
-          const start = 2 * ((y + t.ty * side) * size + t.tx * side);
-          strip.set(data.subarray(start, start + 2 * side), y * 2 * side);
+          for (let x = 0; x < side; x++) {
+            const i = 2 * ((y + t.ty * side) * size + t.tx * side + x);
+            strip[y * side + x] = word(data[i], data[i + 1]);
+          }
         }
         const id = t.ty * (size / side) + t.tx;
-        renderer.upload([0, id, 0, t.tx, t.ty, 0, rows, side, side, 2], strip);
+        renderer.upload([0, id, 0, t.tx, t.ty, 0, rows, side, side, 3], strip);
         if (poison !== undefined && rows < side) {
-          const tail = new Float32Array(2 * side * (side - rows));
-          for (let i = 0; i < tail.length; i += 2) {
-            tail[i] = poison;
-            tail[i + 1] = 1;
-          }
+          const tail = new Uint32Array(side * (side - rows)).fill(word(poison, true));
           gl.bindTexture(gl.TEXTURE_2D, t.tex);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, rows + 1, side, side - rows, gl.RG, gl.FLOAT, tail);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, rows + 1, side, side - rows, gl.RED_INTEGER, gl.UNSIGNED_INT, tail);
         }
       }
       if (ready === size) renderer.commit();
-      const tileBytes = renderer.visible.length * 8 * (side + 2) ** 2;
+      const tileBytes = renderer.visible.length * 4 * (side + 2) ** 2;
       const overheadPct = 100 * (textureBytes - lut.byteLength - tileBytes) / tileBytes;
       assert(
         overheadPct === 0 && renderer.bytes === tileBytes + 64 * renderer.visible.length,

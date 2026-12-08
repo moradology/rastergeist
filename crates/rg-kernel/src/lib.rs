@@ -5,7 +5,7 @@
 //! bit-identical across platforms.
 
 use cogzilla_codec::ByteOrder;
-use rg_core::{F32Reg, LANES, Mask, SampleType, Summary};
+use rg_core::{F32Reg, LANES, Mask, SampleType, Summary, r32ui};
 use rg_expr::{Insn, MAX_REGS, Program};
 
 /// Deterministic streaming histogram + scalar statistics accumulator (dual output port).
@@ -805,22 +805,21 @@ impl Frame {
         }
     }
 
-    /// Write little-endian (value, validity) pairs. Native StripData provides f32 alignment
-    /// for GPU uploads. Window fragments may use arbitrary byte storage.
-    pub fn pack_rg32f(&self, reg: usize, len: usize, out: &mut [u8]) {
-        for (i, pair) in out[..len * 8].chunks_exact_mut(8).enumerate() {
-            let v = self.f[reg].0[i];
+    /// Pack one little-endian R32UI texel per lane, including unaligned fragments.
+    /// Only +infinity could XOR to zero, and all nonfinite lanes are invalid.
+    pub fn pack_r32ui(&self, reg: usize, len: usize, out: &mut [u8]) {
+        for (i, dst) in out[..len * 4].chunks_exact_mut(4).enumerate() {
             let valid = match self.s[reg] {
                 Summary::AllValid => true,
                 Summary::NoneValid => false,
                 Summary::Mixed => self.m[reg].0[i] != 0,
             };
-            if valid && v.is_finite() {
-                pair[..4].copy_from_slice(&v.to_le_bytes());
-                pair[4..].copy_from_slice(&1f32.to_le_bytes());
+            let word = if valid {
+                r32ui::encode(self.f[reg].0[i])
             } else {
-                pair.fill(0);
-            }
+                r32ui::NODATA
+            };
+            dst.copy_from_slice(&word.to_le_bytes());
         }
     }
 
@@ -870,6 +869,23 @@ fn load_band_chunk(
     out_f: &mut [f32; LANES],
     out_m: &mut [u8; LANES],
 ) -> Summary {
+    // Choose the transform once per chunk. The identity specialization contains no
+    // floating-point arithmetic, so a valid -0.0 survives the load unchanged.
+    if scale == 1.0 && add_offset == 0.0 {
+        load_band_values(view, x0, len, out_f, out_m, |v| v)
+    } else {
+        load_band_values(view, x0, len, out_f, out_m, |v| (v + add_offset) * scale)
+    }
+}
+
+fn load_band_values(
+    view: RowView<'_>,
+    x0: usize,
+    len: usize,
+    out_f: &mut [f32; LANES],
+    out_m: &mut [u8; LANES],
+    transform: impl Fn(f32) -> f32,
+) -> Summary {
     let mut any_invalid = false;
     let mut any_valid = false;
 
@@ -887,7 +903,7 @@ fn load_band_chunk(
                     out_m[i] = 0x00;
                     any_invalid = true;
                 } else {
-                    out_f[i] = (values[idx] + add_offset) * scale;
+                    out_f[i] = transform(values[idx]);
                     out_m[i] = 0xFF;
                     any_valid = true;
                 }
@@ -922,14 +938,14 @@ fn load_band_chunk(
                                 let raw = u16::from_le_bytes([pair[0], pair[1]]);
                                 let ok = (raw != nd_u16) as u8;
                                 *dst_m = ok.wrapping_neg();
-                                *dst_f = if ok != 0 { ((raw as f32) + add_offset) * scale } else { 0.0 };
+                                *dst_f = if ok != 0 { transform(raw as f32) } else { 0.0 };
                                 valid_cnt += ok as usize;
                             }
                             return summary_from_counts(valid_cnt, len);
                         } else {
                             for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut()) {
                                 let raw = u16::from_le_bytes([pair[0], pair[1]]);
-                                *dst_f = ((raw as f32) + add_offset) * scale;
+                                *dst_f = transform(raw as f32);
                             }
                             return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
                         }
@@ -948,7 +964,7 @@ fn load_band_chunk(
                                     let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (!raw.is_nan()) as u8;
                                     *dst_m = ok.wrapping_neg();
-                                    *dst_f = if ok != 0 { (raw + add_offset) * scale } else { 0.0 };
+                                    *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
                                     valid_cnt += ok as usize;
                                 }
                                 return summary_from_counts(valid_cnt, len);
@@ -964,7 +980,7 @@ fn load_band_chunk(
                                     let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (raw != nd_f32) as u8;
                                     *dst_m = ok.wrapping_neg();
-                                    *dst_f = if ok != 0 { (raw + add_offset) * scale } else { 0.0 };
+                                    *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
                                     valid_cnt += ok as usize;
                                 }
                                 return summary_from_counts(valid_cnt, len);
@@ -973,7 +989,7 @@ fn load_band_chunk(
                                 // Unrepresentable f64 sentinel can never equal any f32 sample.
                                 for (quad, dst_f) in slice.chunks_exact(4).zip(out_f[..len].iter_mut()) {
                                     let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
-                                    *dst_f = (raw + add_offset) * scale;
+                                    *dst_f = transform(raw);
                                 }
                                 return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
                             }
@@ -993,13 +1009,13 @@ fn load_band_chunk(
                             {
                                 let ok = (raw != nd_u8) as u8;
                                 *dst_m = ok.wrapping_neg();
-                                *dst_f = if ok != 0 { ((raw as f32) + add_offset) * scale } else { 0.0 };
+                                *dst_f = if ok != 0 { transform(raw as f32) } else { 0.0 };
                                 valid_cnt += ok as usize;
                             }
                             return summary_from_counts(valid_cnt, len);
                         } else {
                             for (&raw, dst_f) in slice.iter().zip(out_f[..len].iter_mut()) {
-                                *dst_f = ((raw as f32) + add_offset) * scale;
+                                *dst_f = transform(raw as f32);
                             }
                             return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
                         }
@@ -1023,7 +1039,7 @@ fn load_band_chunk(
                                 out_m[i] = 0x00;
                                 any_invalid = true;
                             } else {
-                                out_f[i] = ((raw_f64 as f32) + add_offset) * scale;
+                                out_f[i] = transform(raw_f64 as f32);
                                 out_m[i] = 0xFF;
                                 any_valid = true;
                             }
@@ -1049,7 +1065,7 @@ fn load_band_chunk(
                         out_m[i] = 0x00;
                         any_invalid = true;
                     } else {
-                        out_f[i] = ((raw_f64 as f32) + add_offset) * scale;
+                        out_f[i] = transform(raw_f64 as f32);
                         out_m[i] = 0xFF;
                         any_valid = true;
                     }
@@ -1409,10 +1425,10 @@ mod pack_tests {
     }
 
     #[test]
-    fn rg32f_canonical_pairs_for_arbitrary_float_bits_and_masks() {
+    fn r32ui_round_trips_finite_bits_and_reserves_zero_for_invalid_lanes() {
         #[repr(align(4))]
-        struct Buffer([u8; 8 * LANES]);
-        let mut out = Buffer([255; 8 * LANES]);
+        struct Buffer([u8; 4 * LANES]);
+        let mut out = Buffer([255; 4 * LANES]);
         assert_eq!(out.0.as_ptr().align_offset(4), 0);
         let mut frame = Frame::new();
         let mut bits = 42u32;
@@ -1424,27 +1440,41 @@ mod pack_tests {
                     frame.f[0].0[i] = f32::from_bits(bits);
                     frame.m[0].0[i] = if i % 3 == 1 { 0 } else { 255 };
                 }
-                frame.f[0].0[..5].copy_from_slice(&[
+                let cases = [
                     f32::NAN,
                     -0.,
                     0.,
                     f32::INFINITY,
                     f32::NEG_INFINITY,
-                ]);
-                frame.pack_rg32f(0, LANES, &mut out.0);
-                let mut fragment = Buffer([0; 8 * LANES]);
-                frame.pack_rg32f(0, 1, &mut fragment.0[1..9]);
-                assert_eq!(&fragment.0[1..9], &out.0[..8]);
-                for (i, pair) in out.0.chunks_exact(8).enumerate() {
+                    f32::from_bits(0xff80_0001), // negative signaling NaN
+                    4000.,
+                    1234.125,
+                    -1.,
+                    1.,
+                    -0.1765,
+                    f32::from_bits(1),
+                    f32::from_bits(0x807f_ffff),
+                    f32::MIN_POSITIVE,
+                    f32::MAX,
+                    f32::MIN,
+                ];
+                frame.f[0].0[..cases.len()].copy_from_slice(&cases);
+                frame.pack_r32ui(0, LANES, &mut out.0);
+                let mut fragment = Buffer([0xa5; 4 * LANES]);
+                let end = 1 + 4 * cases.len();
+                frame.pack_r32ui(0, cases.len(), &mut fragment.0[1..end]);
+                assert_eq!(&fragment.0[1..end], &out.0[..end - 1]);
+                assert_eq!((fragment.0[0], fragment.0[end]), (0xa5, 0xa5));
+                for (i, bytes) in out.0.chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes(bytes.try_into().unwrap());
                     let v = frame.f[0].0[i];
                     if v.is_finite()
                         && (summary == Summary::AllValid
                             || summary == Summary::Mixed && frame.m[0].0[i] != 0)
                     {
-                        assert_eq!(&pair[..4], &v.to_le_bytes());
-                        assert_eq!(&pair[4..], &1f32.to_le_bytes());
+                        assert_eq!(r32ui::decode(word).map(f32::to_bits), Some(v.to_bits()));
                     } else {
-                        assert_eq!(pair, [0; 8]);
+                        assert_eq!(word, r32ui::NODATA);
                     }
                 }
             }

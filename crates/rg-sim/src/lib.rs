@@ -198,7 +198,7 @@ mod tests {
     use cogzilla_raster::{Affine2D, BandIndex, SampleValue, TileCoord, tile_bounds_3857};
     use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, encode_geotiff_f32_with_options};
     use cogzilla_tiff::parse_cog;
-    use rg_core::{PixelFormat, Rect};
+    use rg_core::{PixelFormat, Rect, r32ui};
     use rg_exec::{Config, OutputSpec};
     use rg_expr::{Expr, Program};
     use rg_kernel::{ColorRamp, ResampleMode};
@@ -445,7 +445,9 @@ mod tests {
                 },
             };
 
-            let (out, stats) = net.run_query(&mut engine, query).expect("reprojected query");
+            let (out, stats) = net
+                .run_query(&mut engine, query.clone())
+                .expect("reprojected query");
             assert!(
                 stats.peak_arena_bytes <= cfg.arena_bytes,
                 "peak arena {} > {}",
@@ -461,6 +463,19 @@ mod tests {
                 assert_eq!(&out, exp_out, "reprojected output diverged on seed {seed}");
                 assert_eq!(&hist, exp_hist, "reprojected histogram diverged on seed {seed}");
             } else {
+                // Exercise the warped R32UI fragment path against the raw f32 output.
+                let mut compact = query;
+                compact.output.format = PixelFormat::R32ui;
+                let (packed, _) = net.run_query(&mut engine, compact).unwrap();
+                assert_eq!(packed.len(), out.len());
+                for (word, raw) in packed.chunks_exact(4).zip(out.chunks_exact(4)) {
+                    let word = u32::from_le_bytes(word.try_into().unwrap());
+                    let value = f32::from_le_bytes(raw.try_into().unwrap());
+                    assert_eq!(
+                        r32ui::decode(word).map(f32::to_bits),
+                        value.is_finite().then_some(value.to_bits())
+                    );
+                }
                 first_out = Some((out, hist));
             }
         }

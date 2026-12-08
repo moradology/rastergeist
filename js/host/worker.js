@@ -550,6 +550,7 @@ self.onmessage = async (ev) => {
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     self.postMessage({
       type: "pixels",
+      glError: gl.getError(),
       pixels,
       width: canvas.width,
       height: canvas.height,
@@ -898,7 +899,11 @@ async function runQuery(msg) {
           const desc = new Uint32Array(memory.buffer, rectPtr, 10);
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = wasm.rg_last_emit_len(handle);
-          native.upload(desc, new Float32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          native.upload(desc, new Uint32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          if (testHooks) {
+            const error = gl.getError();
+            if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
+          }
           totals.stripUploads++;
           totals.rows += desc[6];
           stripBytes += len;
