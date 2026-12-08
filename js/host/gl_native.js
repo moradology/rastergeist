@@ -245,11 +245,14 @@ function verifyDf64Guard(gl, pass) {
     return clip[0] === 3 / 256 && clip[1] === 1 + 2 ** -23 && clip[3] === 1;
   } finally {
     if (!discard) gl.disable(gl.RASTERIZER_DISCARD);
-    gl.useProgram(current);
-    gl.bindVertexArray(vao);
-    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf);
-    gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, output);
-    gl.bindBuffer(gl.ARRAY_BUFFER, array);
+    // A disposed renderer on this context can leave deleted objects bound.
+    // Rebinding a deleted object is INVALID_OPERATION, so restore live ones only.
+    const live = (object, test) => (object && test.call(gl, object) ? object : null);
+    gl.useProgram(live(current, gl.isProgram));
+    gl.bindVertexArray(live(vao, gl.isVertexArray));
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, live(tf, gl.isTransformFeedback));
+    gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, live(output, gl.isBuffer));
+    gl.bindBuffer(gl.ARRAY_BUFFER, live(array, gl.isBuffer));
     gl.deleteTransformFeedback(probeTf);
     gl.deleteVertexArray(probeVao);
     gl.deleteBuffer(input);
