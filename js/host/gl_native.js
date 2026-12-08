@@ -354,10 +354,14 @@ export class NativeRenderer {
     if (!row) t.edges.top.set(values.subarray(0, stride));
     if (row + rows === h) t.edges.bottom.set(values.subarray(-stride));
     this.neighbours(t, (other, dx, dy) => this.copyEdge(t, other, dx, dy, row, row + rows));
-    t.genRows = row + rows;
-    t.readyRows = Math.max(t.readyRows, t.genRows);
-    t.row = row;
-    t.flash = performance.now();
+    const end = row + rows;
+    t.genRows = end;
+    if (end > t.readyRows) {
+      t.row = Math.max(row, t.readyRows);
+      t.stripEnd = end;
+      t.readyRows = end;
+      t.flash = performance.now();
+    }
   }
 
   draw(bounds, width, height, showMesh) {
@@ -407,7 +411,7 @@ export class NativeRenderer {
           const glow = Math.max(0, 1 - (now - t.flash) / 300);
           flashing ||= glow > 0;
           gl.uniform1f(pass.u_cells, t.cells);
-          gl.uniform3f(pass.u_strip, t.row ?? 0, t.genRows, glow);
+          gl.uniform3f(pass.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
         }
         const last = Math.floor((x1 - ox - left) / WORLD);
         for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= last; k++) {
