@@ -2,9 +2,17 @@
 //! the actual f32 vertex offsets consumed by GL against a fresh f64 projection.
 use super::*;
 
+mod adaptive;
+mod ring;
+pub(super) use ring::polar_mercator;
+
+// Leave headroom below 0.25 px for f32 UVs and off-probe extrema.
+pub(super) const TARGET_ERROR_PX: f64 = 0.19;
+
 pub struct TileMesh {
     pub tile: NativeTileSpec,
     pub level: MeshLevel,
+    /// Shared grid dimension, or a high-bit content key for explicitly indexed geometry.
     pub cells: u32,
     pub origin: Point,
     pub bounds: [f32; 4],
@@ -14,6 +22,22 @@ pub struct TileMesh {
 }
 
 impl TileMesh {
+    fn geometry_key(&self) -> u32 {
+        // FNV-1a over the wire representation. The high bit reserves 8/16/32 for grids.
+        let mut hash = 0x811c9dc5u32;
+        for byte in self
+            .origin
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .chain((self.vertices.len() as u32).to_le_bytes())
+            .chain(self.vertices.iter().flatten().flat_map(|v| v.to_le_bytes()))
+            .chain(self.indices.iter().flat_map(|i| i.to_le_bytes()))
+        {
+            hash = (hash ^ u32::from(byte)).wrapping_mul(0x01000193);
+        }
+        hash | 0x8000_0000
+    }
+
     // Conservative for regular grids whose index buffer is shared in WebGL.
     pub(super) fn gpu_bytes(&self) -> u64 {
         let r = self.tile.valid_rect;
@@ -37,24 +61,48 @@ struct Builder<'a, 'b> {
     resolution: Point,
     pieces: &'a [Bounds],
     visible: bool,
+    rebase_caps: bool,
 }
 
 impl Builder<'_, '_> {
+    fn finish(mut self) -> Option<TileMesh> {
+        if !self.visible {
+            return None;
+        }
+        if self.mesh.cells == 0 {
+            self.mesh.cells = self.mesh.geometry_key();
+        }
+        Some(self.mesh)
+    }
+
+    fn project(proj: &Projection, tile: NativeTileSpec, uv: Point) -> Sample {
+        let r = tile.valid_rect;
+        Sample {
+            uv,
+            world: proj.forward([f64::from(r.x0) + uv[0], f64::from(r.y0) + uv[1]]),
+        }
+    }
+
     fn sample(&mut self, uv: Point) -> Sample {
-        let r = self.mesh.tile.valid_rect;
         *self
             .samples
             .entry((uv[0].to_bits(), uv[1].to_bits()))
-            .or_insert_with(|| Sample {
-                uv,
-                world: self
-                    .proj
-                    .forward([f64::from(r.x0) + uv[0], f64::from(r.y0) + uv[1]]),
-            })
+            .or_insert_with(|| Self::project(self.proj, self.mesh.tile, uv))
     }
     fn middle(&mut self, a: Sample, b: Sample) -> Sample {
-        self.sample(mix(a.uv, b.uv, 0.5))
+        self.sample([(a.uv[0] + b.uv[0]) * 0.5, (a.uv[1] + b.uv[1]) * 0.5])
     }
+    fn centroid(&mut self, [a, b, c]: [Sample; 3]) -> Sample {
+        Self::project(
+            self.proj,
+            self.mesh.tile,
+            [
+                (a.uv[0] + b.uv[0] + c.uv[0]) / 3.,
+                (a.uv[1] + b.uv[1] + c.uv[1]) / 3.,
+            ],
+        )
+    }
+
     fn vertex(&mut self, p: Sample, reference: f64) -> Result<u16, PlanError> {
         let [x, y] = p.world.unwrap();
         let k = ((reference - x) / WORLD).round() as i32;
@@ -65,7 +113,16 @@ impl Builder<'_, '_> {
         let i = u16::try_from(self.mesh.vertices.len()).map_err(|_| PlanError::GeometryLimit)?;
         self.vertices.insert(key, i);
         let dx = (x + f64::from(k) * WORLD - self.mesh.origin[0]) as f32;
-        let dy = (y - self.mesh.origin[1]) as f32;
+        let oy = self.mesh.origin[1];
+        let mut dy = (y - oy) as f32;
+        if oy + f64::from(dy) > CAP {
+            dy = dy.next_down();
+        } else if oy + f64::from(dy) < -CAP {
+            dy = dy.next_up();
+        }
+        if y.abs() == CAP && (oy + f64::from(dy) - y).abs() > 1e-3 {
+            self.rebase_caps = true;
+        }
         self.mesh
             .vertices
             .push([dx, dy, p.uv[0] as f32, p.uv[1] as f32]);
@@ -76,37 +133,66 @@ impl Builder<'_, '_> {
         b[3] = b[3].max(dy);
         Ok(i)
     }
-    fn triangle(&mut self, t: [Sample; 3], depth: u8) -> Result<(), PlanError> {
+    fn triangle(&mut self, t: [Sample; 3]) -> Result<(), PlanError> {
+        // Measure the interpolant on the UVs actually consumed by WebGL.
+        let packed = t.map(|p| {
+            let uv = p.uv.map(|x| f64::from(x as f32));
+            if p.uv == uv && !p.world.is_some_and(|q| q[1].abs() == CAP) {
+                p
+            } else {
+                self.sample(uv)
+            }
+        });
+        // Keep the solved cap ordinate through UV packing. The error oracle
+        // below still uses the actual projection at the rounded UV.
+        let t = std::array::from_fn(|i| {
+            let mut p = packed[i];
+            if let (Some([_, y]), Some(q)) = (t[i].world, &mut p.world) {
+                if y.abs() == CAP {
+                    q[1] = y;
+                }
+            }
+            p
+        });
         let [a, b, c] = t;
+        if (b.uv[0] - a.uv[0]) * (c.uv[1] - a.uv[1]) <= (b.uv[1] - a.uv[1]) * (c.uv[0] - a.uv[0]) {
+            return Ok(());
+        }
         let mid = [self.middle(a, b), self.middle(b, c), self.middle(c, a)];
-        let center = self.sample([
-            (a.uv[0] + b.uv[0] + c.uv[0]) / 3.,
-            (a.uv[1] + b.uv[1] + c.uv[1]) / 3.,
-        ]);
+        let center = self.centroid(t);
         let probes = t.into_iter().chain(mid).chain([center]);
+        if self.mesh.cells != 0 {
+            // A shared grid cannot discard, wrap or clip individual triangles.
+            // Classify all seven probes before publishing any part of this tile.
+            let mut raw = EMPTY;
+            for s in probes.clone() {
+                let Some(p) = s.world else {
+                    return Err(PlanError::GeometryLimit);
+                };
+                extend(&mut raw, p);
+                if p[1].abs() > CAP || (p[0] - self.mesh.origin[0]).abs() >= CAP {
+                    return Err(PlanError::GeometryLimit);
+                }
+            }
+            if raw[2] - raw[0] >= CAP
+                || ((raw[0] + CAP) / WORLD).floor() != ((raw[2] + CAP) / WORLD).floor()
+            {
+                return Err(PlanError::GeometryLimit);
+            }
+        }
         if beyond_cap(probes.clone()) {
             return Ok(());
         }
-        let ref_x = t
-            .iter()
-            .find_map(|v| v.world)
-            .map_or(self.mesh.origin[0], |p| {
-                near(p[0], self.mesh.origin[0], WORLD)
-            });
+        let ref_x = center.world.map_or(self.mesh.origin[0], |p| {
+            near(p[0], self.mesh.origin[0], WORLD)
+        });
         let valid = probes.clone().all(|p| p.world.is_some());
         let mut bounds = EMPTY;
         for p in probes.filter_map(|s| s.world) {
             extend(&mut bounds, [near(p[0], ref_x, WORLD), p[1]]);
         }
         if !valid || bounds[2] - bounds[0] >= CAP {
-            if depth >= 8 {
-                return Err(PlanError::GeometryLimit);
-            }
-            let [ab, bc, ca] = mid;
-            for sub in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
-                self.triangle(sub, depth + 1)?;
-            }
-            return Ok(());
+            return Err(PlanError::GeometryLimit);
         }
         let idx = [
             self.vertex(a, ref_x)?,
@@ -122,9 +208,9 @@ impl Builder<'_, '_> {
         });
         let mut error = 0f64;
         for (s, w) in [
-            (a, [1., 0., 0.]),
-            (b, [0., 1., 0.]),
-            (c, [0., 0., 1.]),
+            (packed[0], [1., 0., 0.]),
+            (packed[1], [0., 1., 0.]),
+            (packed[2], [0., 0., 1.]),
             (mid[0], [0.5, 0.5, 0.]),
             (mid[1], [0., 0.5, 0.5]),
             (mid[2], [0.5, 0., 0.5]),
@@ -213,25 +299,86 @@ fn triangle_intersects(t: [Point; 3], b: Bounds) -> bool {
     true
 }
 
+pub(super) enum Domain {
+    Regular,
+    Seam(Point),
+    Ring(ring::PolarRing),
+}
+
+impl Domain {
+    pub(super) fn for_ifd(proj: &Projection) -> Self {
+        let [_, _, w, h] = proj.rect();
+        // A common origin makes the packed offsets of shared vertices identical
+        // across tile boundaries on each unwrapped chart.
+        if let Some(ring) = ring::PolarRing::for_ifd(proj) {
+            return Self::Ring(ring);
+        }
+        let [x, y] = proj.forward([w * 0.5, h * 0.5]).unwrap_or([0., 0.]);
+        let center = seam_origin([x, y]);
+        // Choose one mode for the IFD so both sides of a TIFF tile boundary
+        // use the same edge rule, including partial-width/height tiles.
+        let mut previous_copy = None;
+        let mut span = EMPTY;
+        for j in 0..=2 {
+            for i in 0..=2 {
+                let Some(p) = proj.forward([w * f64::from(i) / 2., h * f64::from(j) / 2.]) else {
+                    return Self::Seam(center);
+                };
+                let copy = ((p[0] + CAP) / WORLD).floor();
+                extend(&mut span, p);
+                if p[1].abs() >= CAP
+                    || previous_copy.is_some_and(|k| k != copy)
+                    || span[2] - span[0] >= CAP
+                {
+                    return Self::Seam(center);
+                }
+                previous_copy = Some(copy);
+            }
+        }
+        Self::Regular
+    }
+}
+
+// Keep offsets local while making the nearer cap exactly representable in f32.
+fn seam_origin([x, y]: Point) -> Point {
+    let cap = CAP.copysign(y);
+    [x, cap - f64::from((cap - y.clamp(-CAP, CAP)) as f32)]
+}
+
+// With this origin the distant cap uses an exactly representable world-sized
+// f32 offset, and the nearby cap needs only a sub-metre offset.
+fn two_cap_origin(y: f64) -> f64 {
+    (f64::from(WORLD as f32) - CAP).copysign(y)
+}
+
 pub(super) fn build(
     proj: &Projection,
     tile: NativeTileSpec,
+    domain: &Domain,
     n: u32,
     camera: Camera3857,
     pieces: &[Bounds],
 ) -> Result<Option<TileMesh>, PlanError> {
     let r = tile.valid_rect;
     let (w, h) = (f64::from(r.width()), f64::from(r.height()));
-    let origin = [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
-        .into_iter()
-        .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
-        .unwrap_or([0., 0.]);
+    let origin = match domain {
+        Domain::Seam(origin) => *origin,
+        Domain::Ring(ring) => [0., two_cap_origin(ring.cap_y)],
+        Domain::Regular => [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
+            .into_iter()
+            .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
+            .unwrap_or([0., 0.]),
+    };
     let mut b = Builder {
         proj,
         mesh: TileMesh {
             tile,
             level: MeshLevel::Fine,
-            cells: n,
+            cells: if matches!(domain, Domain::Regular) {
+                n
+            } else {
+                0
+            },
             origin,
             bounds: EMPTY.map(|x| x as f32),
             vertices: vec![],
@@ -243,7 +390,12 @@ pub(super) fn build(
         resolution: camera.resolution(),
         pieces,
         visible: false,
+        rebase_caps: false,
     };
+    if let Domain::Ring(ring) = domain {
+        ring.build(&mut b, n)?;
+        return Ok(b.finish());
+    }
     let mut grid = vec![];
     for y in 0..=n {
         for x in 0..=n {
@@ -252,7 +404,7 @@ pub(super) fn build(
                 h * f64::from(y) / f64::from(n),
             ]);
             // Preseed ordinary grids in row-major order to share a GL index buffer.
-            if side(p) == 0 {
+            if matches!(domain, Domain::Regular) && side(p) == 0 {
                 b.vertex(p, origin[0])?;
             }
             grid.push(p);
@@ -263,34 +415,30 @@ pub(super) fn build(
         for x in 0..n as usize {
             let i = y * stride + x;
             let c = [grid[i], grid[i + 1], grid[i + stride + 1], grid[i + stride]];
-            let center = b.middle(c[0], c[2]);
-            let mids = [
-                b.middle(c[0], c[1]),
-                b.middle(c[1], c[2]),
-                b.middle(c[2], c[3]),
-                b.middle(c[3], c[0]),
-            ];
-            let probes = c.into_iter().chain(mids).chain([center]);
-            if beyond_cap(probes.clone()) {
-                continue;
-            }
-            if probes.clone().all(|p| side(p) == 0) {
-                b.triangle([c[0], c[1], c[2]], 0)?;
-                b.triangle([c[0], c[2], c[3]], 0)?;
-            } else {
-                // Subdivide straddlers about the center. Split a shared edge only on
-                // evidence from that edge, so the neighbour makes the same decision.
-                for j in 0..4 {
-                    let (a, d, m) = (c[j], c[(j + 1) % 4], mids[j]);
-                    if side(a) != side(d) || side(a) != side(m) {
-                        b.triangle([a, m, center], 0)?;
-                        b.triangle([m, d, center], 0)?;
-                    } else {
-                        b.triangle([a, d, center], 0)?;
-                    }
+            for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
+                if matches!(domain, Domain::Seam(_)) {
+                    b.adaptive(t, 0)?;
+                } else if let Err(err) = b.triangle(t) {
+                    // A regular grid fits in u16 even at n=32. Its only geometry
+                    // limit here is a chart discontinuity found by the probes.
+                    return match err {
+                        PlanError::GeometryLimit => build(
+                            proj,
+                            tile,
+                            &Domain::Seam(seam_origin(origin)),
+                            n,
+                            camera,
+                            pieces,
+                        ),
+                        other => Err(other),
+                    };
                 }
             }
         }
     }
-    Ok(b.visible.then_some(b.mesh))
+    if b.rebase_caps {
+        let origin = [origin[0], two_cap_origin(origin[1])];
+        return build(proj, tile, &Domain::Seam(origin), n, camera, pieces);
+    }
+    Ok(b.finish())
 }
