@@ -11,6 +11,7 @@ pub struct TileMesh {
     pub vertices: Vec<[f32; 4]>,
     pub indices: Vec<u16>,
     pub error: f64,
+    pub(super) covers_tile: bool,
 }
 
 impl TileMesh {
@@ -85,6 +86,7 @@ impl Builder<'_, '_> {
         ]);
         let probes = t.into_iter().chain(mid).chain([center]);
         if beyond_cap(probes.clone()) {
+            self.mesh.covers_tile = false;
             return Ok(());
         }
         let ref_x = t
@@ -237,6 +239,7 @@ pub(super) fn build(
             vertices: vec![],
             indices: vec![],
             error: 0.,
+            covers_tile: true,
         },
         vertices: BTreeMap::new(),
         samples: BTreeMap::new(),
@@ -272,6 +275,7 @@ pub(super) fn build(
             ];
             let probes = c.into_iter().chain(mids).chain([center]);
             if beyond_cap(probes.clone()) {
+                b.mesh.covers_tile = false;
                 continue;
             }
             if probes.clone().all(|p| side(p) == 0) {

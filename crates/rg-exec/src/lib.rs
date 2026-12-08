@@ -14,12 +14,13 @@ use rg_expr::Program;
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{ColorRamp, Frame, Histogram, ResampleMode, RowView, SourceWindow, decode_sample_f64};
 use rg_plan::{
-    CoalescedBlock, InputBinding, MinSimReport, Plan, PlanError, ReprojTarget,
-    coalesce_block_ranges,
+    ClipMask, CoalescedBlock, InputBinding, MinSimReport, NativeTileMode, Plan, PlanError,
+    ReprojTarget, coalesce_block_ranges,
 };
 use thiserror::Error;
 
 mod native;
+use native::{HistogramCache, NativeHistogram};
 pub use native::{NativeQuerySpec, NativeStats, StripData};
 pub use rg_plan::{Camera3857, NativeTileSpec};
 
@@ -27,6 +28,8 @@ pub use rg_plan::{Camera3857, NativeTileSpec};
 pub enum ExecError {
     #[error("expression input count does not match the supplied bindings")]
     InvalidInputs,
+    #[error("source {0:?} was replaced during the query")]
+    SourceReplaced(SourceId),
     #[error("format error: {0}")]
     Format(#[from] FormatError),
     #[error("plan error: {0}")]
@@ -117,7 +120,7 @@ pub struct QueryStats {
     pub peak_arena_bytes: usize,
     pub resolved_ifd: u16,
     pub min_sim: Option<MinSimReport>,
-    /// Final deterministically merged histogram (unit-index order) if requested.
+    /// Final histogram reduced in unit order for windows or physical tile/row order for cameras.
     pub histogram: Option<Histogram>,
 }
 
@@ -291,6 +294,7 @@ struct ActiveQuery {
     underlay_units: usize,
     completed_units: BTreeSet<UnitId>,
     ready_queue: VecDeque<UnitId>,
+    native_hist: Option<NativeHistogram>,
     hist_partials: BTreeMap<UnitId, Histogram>,
     stats: QueryStats,
     failed: Option<ExecError>,
@@ -327,6 +331,7 @@ pub struct Engine {
     /// Active query.
     query: Option<ActiveQuery>,
     native_stats: NativeStats,
+    histogram_cache: HistogramCache,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -358,6 +363,7 @@ impl Engine {
             pending_actions: VecDeque::new(),
             query: None,
             native_stats: NativeStats::default(),
+            histogram_cache: HistogramCache::default(),
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -365,7 +371,27 @@ impl Engine {
     }
 
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
-        self.sources.insert(source, index);
+        if self.sources.insert(source, index).is_some() {
+            if let Some(q) = &self.query
+                && q.inputs.iter().any(|i| i.source == source)
+            {
+                let query = q.id;
+                self.teardown_active_query();
+                self.pending_actions.push_back(Action::Failed {
+                    query,
+                    err: ExecError::SourceReplaced(source),
+                });
+            }
+            self.histogram_cache.invalidate(source);
+            self.validators.remove(&source);
+            self.blocks.retain(|key, block| {
+                if key.source != source {
+                    return true;
+                }
+                self.arena_used -= block.state.allocated_bytes();
+                false
+            });
+        }
     }
 
     pub fn arena_used(&self) -> usize {
@@ -453,13 +479,26 @@ impl Engine {
         program: Program,
         have: Vec<(u16, u32, u32)>,
     ) -> QueryId {
+        self.submit_native_camera_with_histogram(inputs, camera, program, have, None)
+    }
+
+    /// Optionally count expression results at visible native pixel centers of the resolved IFD.
+    /// Resident tiles contribute analytics without emitting display strips.
+    pub fn submit_native_camera_with_histogram(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<(u16, u32, u32)>,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
         self.start_query(
             inputs,
             program,
             OutputSpec {
                 format: PixelFormat::Rg32f,
                 ramp: None,
-                histogram: None,
+                histogram,
             },
             ResampleMode::Nearest,
             Target::Camera { camera, have },
@@ -475,7 +514,8 @@ impl Engine {
             .flat_map(|q| {
                 q.plan.iter().flat_map(|plan| &plan.units).filter_map(|u| {
                     let t = u.native_tile?;
-                    (u.output_rect.y1 == t.valid_rect.height()
+                    (!u.histogram_only
+                        && u.output_rect.y1 == t.valid_rect.height()
                         && q.completed_units.contains(&u.id)
                         && u.deps.iter().all(|d| {
                             self.blocks
@@ -546,6 +586,7 @@ impl Engine {
             underlay_units: 0,
             completed_units: BTreeSet::new(),
             ready_queue: VecDeque::new(),
+            native_hist: None,
             hist_partials: BTreeMap::new(),
             stats,
             failed,
@@ -1004,7 +1045,7 @@ impl Engine {
                     *camera,
                     self.native_gpu_bytes,
                 )
-                .and_then(|view| {
+                .and_then(|mut view| {
                     self.native_stats.tiles_visible = view.tiles.len() as u64;
                     self.native_stats.mesh_verts =
                         view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
@@ -1014,16 +1055,38 @@ impl Engine {
                         .map(|t| (t.indices.len() / 3) as u64)
                         .sum();
                     self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
-                    self.native_stats.proj_points = view.proj_points;
                     let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                    let plan = Plan::build_native_rows(
+                    if let Some(bins) = q.output.histogram {
+                        let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
+                        let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
+                            self.histogram_cache.select(
+                                &q.inputs, &q.program, bins, self.cfg.streaming_band_rows,
+                            )
+                        });
+                        q.native_hist = Some(NativeHistogram::new(
+                            masks, &tiles, &mut self.histogram_cache, layer,
+                        ));
+                    }
+                    self.native_stats.proj_points = view.proj_points;
+                    let resident: BTreeSet<_> = have.iter().copied().collect();
+                    let plan = Plan::build_selected_native_rows(
                         &self.sources,
                         &q.inputs,
                         &tiles,
-                        have,
                         self.cfg.streaming_band_rows,
                         q.output.format,
                         self.cfg.arena_bytes,
+                        |t| {
+                            if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
+                                NativeTileMode::Display
+                            } else if q.native_hist.as_ref().is_some_and(|h| {
+                                !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
+                            }) {
+                                NativeTileMode::HistogramOnly
+                            } else {
+                                NativeTileMode::Skip
+                            }
+                        },
                     )?;
                     q.underlay_units = plan
                         .units
@@ -1111,30 +1174,40 @@ impl Engine {
             }
         }
 
-        // Phase 3: Atomic consumer-side admission + streaming range coalescing.
-        if let Err(err) = self.admit_units() {
-            let query = self.query.as_ref().unwrap().id;
-            self.teardown_active_query();
-            return Action::Failed { query, err };
-        }
-        if let Some(act) = self.pending_actions.pop_front() {
-            return act;
+        let mut remaining = budget.0;
+        loop {
+            // Phase 3: Atomic consumer-side admission + streaming range coalescing.
+            if let Err(err) = self.admit_units() {
+                let query = self.query.as_ref().unwrap().id;
+                self.teardown_active_query();
+                return Action::Failed { query, err };
+            }
+            if let Some(act) = self.pending_actions.pop_front() {
+                return act;
+            }
+
+            // Phase 4: Execute next ready unit.
+            if remaining == 0 {
+                let has_ready = self
+                    .query
+                    .as_ref()
+                    .is_some_and(|q| !q.ready_queue.is_empty());
+                if has_ready {
+                    return Action::Yield;
+                }
+                break;
+            }
+
+            match self.execute_next_ready_unit(&mut remaining) {
+                // A histogram-only unit consumed budget without emitting an
+                // output. Admission and completion still run on this poll.
+                Some(Action::Yield) => continue,
+                Some(action) => return action,
+                None => break,
+            }
         }
 
-        // Phase 4: Execute next ready unit.
-        if budget.0 == 0 {
-            let has_ready = self
-                .query
-                .as_ref()
-                .is_some_and(|q| !q.ready_queue.is_empty());
-            return if has_ready { Action::Yield } else { Action::Idle };
-        }
-
-        if let Some(emit_action) = self.execute_next_ready_unit() {
-            return emit_action;
-        }
-
-        // Phase 5: Completion + deterministic unit-index histogram merge.
+        // Phase 5: Completion and deterministic histogram reduction.
         let is_done = self.query.as_ref().is_some_and(|q| {
             q.plan
                 .as_ref()
@@ -1145,8 +1218,12 @@ impl Engine {
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let Some((hmin, hmax, hbins)) = q.output.histogram {
                 let mut merged = Histogram::new(hmin, hmax, hbins);
-                for partial in q.hist_partials.values() {
-                    merged.merge(partial);
+                if let Some(native) = q.native_hist {
+                    native.finish(&mut self.histogram_cache, &mut merged);
+                } else {
+                    for partial in q.hist_partials.values() {
+                        merged.merge(partial);
+                    }
                 }
                 q.stats.histogram = Some(merged);
             }
@@ -1211,8 +1288,7 @@ impl Engine {
                     .filter(|key| !self.blocks.contains_key(key))
                     .copied()
                     .collect::<Vec<_>>();
-                let frag_bytes =
-                    (unit.output_rect.area() as usize) * q.output.format.bytes_per_pixel();
+                let frag_bytes = unit.output_bytes(q.output.format);
                 (unit.id, unit.order_idx, missing, frag_bytes, all_deps)
             };
 
@@ -1463,13 +1539,13 @@ impl Engine {
         }
     }
 
-    fn execute_next_ready_unit(&mut self) -> Option<Action> {
+    fn execute_next_ready_unit(&mut self, remaining: &mut u64) -> Option<Action> {
         let unit_id = *self.query.as_ref()?.ready_queue.front()?;
         let out_size = {
             let q = self.query.as_ref()?;
             let plan = q.plan.as_ref()?;
             let unit = &plan.units[unit_id.0 as usize];
-            (unit.output_rect.area() as usize) * q.output.format.bytes_per_pixel()
+            unit.output_bytes(q.output.format)
         };
         // Held tokens can occupy the output headroom between polls. Keep the unit queued
         // while waiting for release, and reclaim only unpinned blocks and idle pooled buffers.
@@ -1478,11 +1554,16 @@ impl Engine {
         }
         let q = self.query.as_mut()?;
         q.ready_queue.pop_front();
-        let tile = q.plan.as_ref()?.units[unit_id.0 as usize].native_tile;
-        let mut strip = tile.map(|_| StripData::new(out_size));
+        let unit = &q.plan.as_ref()?.units[unit_id.0 as usize];
+        let tile = unit.native_tile;
+        let histogram_only = unit.histogram_only;
+        let mut strip = tile
+            .filter(|_| !histogram_only)
+            .map(|_| StripData::new(out_size));
         let mut fragment = Vec::new();
         let out = match strip.as_mut() {
             Some(data) => data.bytes_mut(),
+            None if histogram_only => &mut [][..],
             None => {
                 fragment = self.take_frag_buf(out_size);
                 fragment.as_mut_slice()
@@ -1504,9 +1585,12 @@ impl Engine {
                 .output
                 .ramp
                 .unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0));
+            let clip =
+                tile.and_then(|t| q.native_hist.as_ref().map(|h| &h.masks[t.tile_id as usize]));
             let mut unit_hist = q
                 .output
                 .histogram
+                .filter(|_| !matches!(clip, Some(ClipMask::Empty)))
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
 
             if let Some(ref warps) = unit.warps {
@@ -1628,6 +1712,7 @@ impl Engine {
                 let mut resampled_f: Vec<Vec<f32>> = vec![vec![0.0; w]; warps.len()];
                 let mut resampled_m: Vec<Vec<u8>> = vec![vec![0; w]; warps.len()];
 
+                let mut strip_hist = unit_hist.as_mut().map(rg_kernel::HistogramStrip::new);
                 for local_y in 0..h {
                     let row_off = local_y * w;
                     for i in 0..warps.len() {
@@ -1652,8 +1737,8 @@ impl Engine {
                     while x < w {
                         let chunk_len = (w - x).min(LANES);
                         let out_reg = self.frame.eval_chunk(&q.program, &row_views, x, chunk_len);
-                        if let Some(ref mut hist) = unit_hist {
-                            self.frame.accumulate_histogram(out_reg, chunk_len, hist);
+                        if let Some(hist) = &mut strip_hist {
+                            hist.accumulate_non_camera(&self.frame, out_reg, 0, chunk_len);
                         }
                         let dst_slice =
                             &mut out[row_out_base + x * bpp..row_out_base + (x + chunk_len) * bpp];
@@ -1672,8 +1757,20 @@ impl Engine {
                     }
                 }
             } else {
+                let mut strip_hist = unit_hist.as_mut().map(rg_kernel::HistogramStrip::new);
                 let mut row_views = vec![RowView::Invalid; q.inputs.len()];
                 for local_y in 0..h {
+                    let full = [0..w as u32];
+                    let mut spans = match clip {
+                        Some(ClipMask::Rows(rows)) => {
+                            rows.row(unit.output_rect.y0 as usize + local_y)
+                        }
+                        Some(ClipMask::Empty) => &[],
+                        _ => &full[..],
+                    };
+                    if histogram_only && spans.is_empty() {
+                        continue;
+                    }
                     for dep in &unit.deps {
                         let cb = &self.blocks[&dep.block];
                         let spec = cb.state.spec();
@@ -1692,13 +1789,45 @@ impl Engine {
                     let row_out_base = local_y * w * bpp;
                     while x < w {
                         let chunk_len = (w - x).min(LANES);
+                        let end = x + chunk_len;
+                        while spans.first().is_some_and(|s| s.end as usize <= x) {
+                            spans = &spans[1..];
+                        }
+                        if histogram_only && spans.first().is_none_or(|s| s.start as usize >= end) {
+                            x = end;
+                            continue;
+                        }
                         let tile_x0 =
                             unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize) + x;
                         let out_reg = self
                             .frame
                             .eval_chunk(&q.program, &row_views, tile_x0, chunk_len);
-                        if let Some(ref mut hist) = unit_hist {
-                            self.frame.accumulate_histogram(out_reg, chunk_len, hist);
+                        if let Some(hist) = &mut strip_hist {
+                            if clip.is_none() {
+                                hist.accumulate_non_camera(&self.frame, out_reg, 0, chunk_len);
+                            } else {
+                                let ranges = spans.iter()
+                                    .take_while(|s| (s.start as usize) < end)
+                                    .map(|s| (s.start as usize).saturating_sub(x)..(s.end as usize).min(end) - x);
+                                if !histogram_only && q.output.format == PixelFormat::Rg32f {
+                                    hist.pack_rg32f(
+                                        &self.frame,
+                                        out_reg,
+                                        chunk_len,
+                                        ranges,
+                                        &mut out[row_out_base + x * 8..row_out_base + end * 8],
+                                    );
+                                    x = end;
+                                    continue;
+                                }
+                                for span in ranges {
+                                    hist.accumulate(&self.frame, out_reg, span.start, span.end);
+                                }
+                            }
+                        }
+                        if histogram_only {
+                            x = end;
+                            continue;
                         }
                         let dst_slice =
                             &mut out[row_out_base + x * bpp..row_out_base + (x + chunk_len) * bpp];
@@ -1718,7 +1847,7 @@ impl Engine {
                 }
             }
 
-            if tile.is_some() && self.native_stats.first_strip_block_len == 0 {
+            if !histogram_only && tile.is_some() && self.native_stats.first_strip_block_len == 0 {
                 if let Some(dep) = unit
                     .deps
                     .iter()
@@ -1764,25 +1893,32 @@ impl Engine {
             }
         }
 
-        let token = self.alloc_frag_token();
-        self.unreleased_frags.insert(token, out_size);
-
         if let Some(q) = self.query.as_mut() {
             q.admitted_units.remove(&unit_id);
             if q.admitted_units.is_empty() {
                 q.largest_admitted_output = 0;
             }
             q.completed_units.insert(unit_id);
-            q.stats.units_emitted += 1;
+            q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let Some(h) = unit_hist {
-                q.hist_partials.insert(unit_id, h);
+                if let (Some(native), Some(t)) = (&mut q.native_hist, tile) {
+                    native.add_strip(t, out_rect.y0, out_rect.y1, h);
+                } else {
+                    q.hist_partials.insert(unit_id, h);
+                }
             }
-            if q.stats.first_emit_at_block_bytes.is_none() {
+            if !histogram_only && q.stats.first_emit_at_block_bytes.is_none() {
                 q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
             }
         }
 
+        if histogram_only {
+            *remaining = remaining.saturating_sub(out_rect.area());
+            return Some(Action::Yield);
+        }
+        let token = self.alloc_frag_token();
+        self.unreleased_frags.insert(token, out_size);
         if let (Some(tile), Some(data)) = (tile, strip) {
             self.native_stats.strips += 1;
             self.native_stats.rows += u64::from(out_rect.height());

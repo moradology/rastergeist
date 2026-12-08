@@ -3,6 +3,9 @@ use super::*;
 use cogzilla_tiff::IfdMeta;
 use std::cell::Cell;
 
+mod clip;
+mod polar_clip;
+pub use clip::{ClipMask, ClipRows};
 mod mesh;
 pub use mesh::TileMesh;
 
@@ -44,7 +47,16 @@ impl Camera3857 {
         if x1 - x0 >= WORLD {
             return Ok(vec![[-CAP, lo, CAP, hi]]);
         }
-        let x = (x0 + CAP).rem_euclid(WORLD) - CAP;
+        // Reduce before shifting. Adding CAP to a distant world copy can
+        // round a boundary past a pixel center that lay exactly on the edge.
+        let x = x0 % WORLD;
+        let x = if x >= CAP {
+            x - WORLD
+        } else if x < -CAP {
+            x + WORLD
+        } else {
+            x
+        };
         let end = x + (x1 - x0);
         let mut out = vec![[x, lo, end.min(CAP), hi]];
         if end > CAP {

@@ -687,6 +687,7 @@ async function runQuery(msg) {
       try {
         if (size && !ptr) throw Error("Failed to allocate native resident list");
         if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+        wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
         qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
           irPtr, irBytes.byteLength, ptr, have.length / 3);
       } finally {
