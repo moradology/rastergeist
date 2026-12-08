@@ -368,4 +368,42 @@ describe("demo helpers", () => {
     batch.request();
     assert.equal(frames.length, 1);
   });
+
+  test("a mid-flight pan superseding rerank() preserves sticky:false until the next completed render", async () => {
+    const stickyFlags = [];
+    let releaseFirst;
+    let calls = 0;
+    const catalog = {
+      rerank() {},
+      isCovered() { return false; },
+      async ensureCoverage(_bounds, opts) {
+        calls++;
+        if (calls === 1) {
+          await new Promise((r) => { releaseFirst = r; });
+          if (opts.signal?.aborted) throw opts.signal.reason;
+        }
+        return { fetched: true };
+      },
+      buildVisibleMosaic(_bounds, opts) {
+        stickyFlags.push(opts.sticky);
+        return { scenes: [{ id: "a" }] };
+      },
+    };
+    const ctrl = new StacViewportController({
+      catalog,
+      getBounds: () => [0, 0, 100, 100],
+      getFilter: () => ({ maxCloudCover: 20 }),
+      render: () => {},
+      sticky: true,
+    });
+    const pRerank = ctrl.rerank();
+    const pPan = ctrl.refresh(); // supersedes rerank() mid-flight without explicit sticky:false
+    releaseFirst();
+    await Promise.all([pRerank, pPan]);
+    // Both preview and final of the superseding pan must have observed sticky:false.
+    assert.deepEqual(stickyFlags, [false, false, false]);
+    // Subsequent refresh after completion returns to sticky:true.
+    await ctrl.refresh();
+    assert.equal(stickyFlags.at(-1), true);
+  });
 });

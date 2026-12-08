@@ -7,9 +7,9 @@ mod clip;
 mod occlusion;
 mod polar_clip;
 pub use clip::{ClipMask, ClipRows};
-pub(crate) use occlusion::{Occluder, exclude_occluded, footprint_bounds};
 #[cfg(test)]
 pub(crate) use occlusion::exclude_occluded_reference;
+pub(crate) use occlusion::{Occluder, exclude_occluded, footprint_bounds};
 mod mesh;
 pub use mesh::{MeshVertex, TileMesh};
 

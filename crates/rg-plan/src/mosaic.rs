@@ -292,6 +292,7 @@ struct UpperViews<'a> {
     lower_grids: SourceGrids<'a>,
     camera: Camera3857,
     bilinear: bool,
+    analytics: bool,
 }
 
 impl camera::MeshOcclusion for UpperViews<'_> {
@@ -301,7 +302,8 @@ impl camera::MeshOcclusion for UpperViews<'_> {
         if self.has_resident
             && let Ok(grid) = self.lower_grids.get(tile.tile.primary_ifd)
         {
-            let mut proof = RectangleProof::new(tile, self.lower_grids.cog, grid, self.camera);
+            let mut proof = (!self.analytics)
+                .then(|| RectangleProof::new(tile, self.lower_grids.cog, grid, self.camera));
             let lower_step = std::cell::OnceCell::new();
             for (i, scene) in self.upper.iter().enumerate() {
                 let Some(footprint) = &scene.resident else {
@@ -316,18 +318,25 @@ impl camera::MeshOcclusion for UpperViews<'_> {
                         continue;
                     }
                 }
-                if (self.common_crs[i] && footprint.coincides(&scene.view, tile, grid))
-                    || footprint.interior_covers(&scene.view, proof.footprint)
-                {
+                if self.common_crs[i] && footprint.coincides(&scene.view, tile, grid) {
                     return Some(camera::Occlusion::Resident);
                 }
-                for rect in &footprint.rectangles {
-                    if proof.add(rect) {
+                // Analytics requires exact native-center ownership (half-open
+                // native predicates and exact forward projections). Never drop
+                // analytics work based on closed-rectangle unions or sampled
+                // mesh.error curved footprints.
+                if let Some(proof) = &mut proof {
+                    if footprint.interior_covers(&scene.view, proof.footprint) {
                         return Some(camera::Occlusion::Resident);
+                    }
+                    for rect in &footprint.rectangles {
+                        if proof.add(rect) {
+                            return Some(camera::Occlusion::Resident);
+                        }
                     }
                 }
             }
-            if proof.complete() {
+            if proof.is_some_and(|p| p.complete()) {
                 return Some(camera::Occlusion::Resident);
             }
         }
@@ -406,6 +415,7 @@ fn build_scene(
     camera: Camera3857,
     gpu: u64,
     identity_band: bool,
+    analytics: bool,
     have: &MosaicResidency,
     pixels: &ResidentPixels,
     bottom: usize,
@@ -426,6 +436,7 @@ fn build_scene(
             .map(|s| s.resident.is_some() && native::equivalent_crs(primary(id), primary(s.id)))
             .collect(),
         bilinear: pixels.bilinear,
+        analytics,
         same: upper
             .iter()
             .map(|s| same_grid(primary(s.id), primary(id)))
@@ -510,6 +521,7 @@ pub struct MosaicFit {
     camera: Camera3857,
     gpu: u64,
     identity_band: bool,
+    analytics: bool,
     /// Visible physical layers in painter order (last occurrence of equal bindings).
     visible_ids: Vec<usize>,
     views: Vec<SceneView>,
@@ -558,12 +570,21 @@ impl MosaicFit {
             camera,
             gpu,
             identity_band,
+            analytics: false,
             visible_ids,
             views: Vec::new(),
             stage,
             steps: 0,
             last_cost: 0,
         })
+    }
+
+    /// When viewport analytics are active, retain any lower tile whose exact
+    /// native-center clip mask has not been proved empty (never drop analytics
+    /// work via display-only rectangle unions or sampled curved envelopes).
+    pub fn with_analytics(mut self, analytics: bool) -> Self {
+        self.analytics = analytics;
+        self
     }
 
     /// Work units (native pixels of the planned tiles) of the last step, so a
@@ -596,11 +617,13 @@ impl MosaicFit {
         have: &MosaicResidency,
         pixels: &ResidentPixels,
     ) -> Result<bool, PlanError> {
-        let (camera, gpu, identity) = (self.camera, self.gpu, self.identity_band);
+        let (camera, gpu, identity, analytics) =
+            (self.camera, self.gpu, self.identity_band, self.analytics);
         let bottom = self.visible_ids.first().copied().unwrap_or(usize::MAX);
         let build = |id: usize, ranks: (usize, usize), upper: &[SceneView]| {
             build_scene(
-                sources, scenes, camera, gpu, identity, have, pixels, bottom, id, ranks, upper,
+                sources, scenes, camera, gpu, identity, analytics, have, pixels, bottom, id, ranks,
+                upper,
             )
         };
         self.last_cost = 1;
@@ -1208,20 +1231,19 @@ mod tests {
     }
 
     #[test]
-    fn near_coincident_edges_require_guarded_pixel_centers_in_each_world_copy() {
-        // The world-space upper rectangle encloses the lower by roughly .01m.
-        // A camera with centers exactly on those edges leaves ownership within
-        // rasterization uncertainty. Translating the camera half a pixel
-        // places its nearest centers safely inside/outside.
+    fn near_coincident_edges_require_phase_invariant_margin_for_display_skips() {
+        // An upper rectangle enclosing the lower by only 0.01m is unsafe under
+        // ±0.5 px pan-cache snap or governor scaling, so it must never skip at
+        // any camera phase. A ≥2 px margin is safe at every phase.
         let [x, y] = project(3857, -120., 37.);
-        let run = |epsg, dx, dy, size| {
+        let run = |epsg, pad_m, dx, dy, size| {
             let lower = scene(3857, [x, y + 16.], 16, 16, [1., 1.]);
             let crs = CrsModel::from_epsg(epsg).unwrap();
             let (west, north) = CrsModel::Epsg3857
-                .transform_point(&crs, x - 0.01, y + 16.01)
+                .transform_point(&crs, x - pad_m, y + 16. + pad_m)
                 .unwrap();
             let (east, south) = CrsModel::Epsg3857
-                .transform_point(&crs, x + 16.01, y - 0.01)
+                .transform_point(&crs, x + 16. + pad_m, y - pad_m)
                 .unwrap();
             let upper = scene(
                 epsg,
@@ -1243,11 +1265,97 @@ mod tests {
             resident_layout([lower, upper], camera, BTreeSet::from([(0, 0, 0)])).resident_skipped
         };
         for epsg in [3857, 4326] {
-            assert_eq!(run(epsg, -0.5, -0.5, 17), 0);
-            assert_eq!(run(epsg, -1., -1., 18), 1);
-            // A wrapped origin has a full-pixel error allowance.
-            assert_eq!(run(epsg, 2. * camera::CAP - 1., -1., 18), 0);
+            // 0.01m margin is never skipped regardless of camera phase.
+            assert_eq!(run(epsg, 0.01, -0.5, -0.5, 17), 0);
+            assert_eq!(run(epsg, 0.01, -1., -1., 18), 0);
+            assert_eq!(run(epsg, 0.01, 2. * camera::CAP - 1., -1., 18), 0);
+            // 2.0m (2 px) margin is phase-invariant and skipped across phases.
+            assert_eq!(run(epsg, 2., -0.5, -0.5, 22), 1);
+            assert_eq!(run(epsg, 2., -1., -1., 22), 1);
         }
+    }
+
+    #[test]
+    fn touching_seam_analytics_retains_lower_tile_for_exact_clip_mask() {
+        // Astra's x=4 touching-seam counterexample:
+        // Left upper scene over [0,4]×[0,8] with u=x; right upper scene over
+        // [4,8]×[0,8] with u=8-x (flipped X). At x=4, both upper half-open
+        // native predicates exclude u=4, so the 5 lower native centers at x=4,
+        // y=2..6 must survive in analytics.
+        let camera = Camera3857 {
+            bounds: [0., 0., 8., 8.],
+            width: 8,
+            height: 8,
+        };
+        let rect_scene = |corner: [f64; 2], w: u32, h: u32, res: [f64; 2]| {
+            let ifd = IfdMetaBuilder::new(w, h)
+                .tile_size(w, h)
+                .bands(2)
+                .sample_type(cogzilla_raster::SampleType::Uint16)
+                .pixel_to_crs(Affine2D {
+                    a: res[0],
+                    b: 0.,
+                    c: corner[0],
+                    d: 0.,
+                    e: -res[1],
+                    f: corner[1],
+                })
+                .build();
+            CogIndexBuilder::from_ifd(ifd).epsg(3857).build()
+        };
+        let lower = rect_scene([2.5, 6.5], 3, 5, [1., 1.]);
+        let left_upper = rect_scene([0., 8.], 4, 8, [1., 1.]);
+        // Flipped-X right upper scene: origin at (8, 8) with pixel scale (-1, 1)
+        // maps native u in [0,4) to x in (4,8], excluding x=4 (where u=4).
+        let right_upper = rect_scene([8., 8.], 4, 8, [-1., 1.]);
+        let sources = BTreeMap::from([
+            (SourceId(0), lower),
+            (SourceId(1), left_upper),
+            (SourceId(2), right_upper),
+        ]);
+        let scenes: Vec<_> = sources
+            .keys()
+            .map(|&source| MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            })
+            .collect();
+        let keys = BTreeSet::from([(0, 0, 0)]);
+        let have = MosaicResidency::from([
+            (scenes[1].inputs.clone(), keys.clone()),
+            (scenes[2].inputs.clone(), keys),
+        ]);
+        let pixels = ResidentPixels {
+            opaque: have.clone(),
+            bilinear: false,
+        };
+        let mut fit = MosaicFit::new(&scenes, camera, 1 << 30, false)
+            .unwrap()
+            .with_analytics(true);
+        while !fit
+            .advance_with_resident_pixels(&sources, &scenes, &have, &pixels)
+            .unwrap()
+        {}
+        let mut layout = fit.finish();
+        assert!(
+            layout.scene_ids.contains(&0),
+            "analytics must retain the lower tile on a touching seam"
+        );
+        let masks = layout.clip_masks(camera, &sources, &scenes).unwrap();
+        let lower_idx = layout.scene_ids.iter().position(|&id| id == 0).unwrap();
+        let active = match &masks[lower_idx] {
+            ClipMask::Full => 15,
+            ClipMask::Empty => 0,
+            ClipMask::Rows(rows) => (0..5)
+                .map(|y| {
+                    rows.row(y)
+                        .iter()
+                        .map(|r| (r.end - r.start) as usize)
+                        .sum::<usize>()
+                })
+                .sum(),
+        };
+        assert_eq!(active, 5, "all 5 lower centers at x=4, y=2..6 must survive");
     }
 
     #[test]

@@ -45,6 +45,11 @@ export interface StacItem {
 export interface StacFeatureCollection {
     type: "FeatureCollection";
     features: StacItem[];
+    links?: Array<{
+        rel?: string;
+        href?: string;
+        [key: string]: unknown;
+    }>;
     context?: {
         matched?: number;
         returned?: number;

@@ -654,13 +654,22 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
             inputs = tail;
         }
         let mut resident = rg_plan::MosaicResidency::new();
-        let mut pixels = rg_plan::ResidentPixels { bilinear: false, ..Default::default() };
+        let mut pixels = rg_plan::ResidentPixels {
+            bilinear: false,
+            ..Default::default()
+        };
         for key in unsafe { ffi_bytes(have.cast(), n_have as usize, 16) }?.chunks_exact(16) {
             let id = u32::from_le_bytes(key[..4].try_into().unwrap());
-            let scene = scenes.get((id & 0x3fff_ffff) as usize).ok_or("invalid resident scene")?;
+            let scene = scenes
+                .get((id & 0x3fff_ffff) as usize)
+                .ok_or("invalid resident scene")?;
             let tile = tile_key(&key[4..])?;
             if id & (1 << 31) != 0 {
-                pixels.opaque.entry(scene.inputs.clone()).or_default().insert(tile);
+                pixels
+                    .opaque
+                    .entry(scene.inputs.clone())
+                    .or_default()
+                    .insert(tile);
             }
             pixels.bilinear |= id & (1 << 30) != 0;
             resident
@@ -929,35 +938,66 @@ pub extern "C" fn rg_submit_viewport_3857_rgb(
 /// Complete R32UI entries opt into clipped analytics using the host's word mirror.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_native_row_frontiers(
-    handle: *mut EngineHandle, query: u32, entries: *const u32, count: u32,
+    handle: *mut EngineHandle,
+    query: u32,
+    entries: *const u32,
+    count: u32,
 ) -> bool {
-    let Some(h) = (unsafe { handle.as_mut() }) else { return false };
-    let Ok(bytes) = (unsafe { ffi_bytes(entries.cast(), count as usize, 8) }) else { return false };
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    let Ok(bytes) = (unsafe { ffi_bytes(entries.cast(), count as usize, 8) }) else {
+        return false;
+    };
     bytes.chunks_exact(8).all(|pair| {
         let mut w = words(pair);
-        h.engine.resume_native_rows(rg_core::QueryId(query), w.next().unwrap(), w.next().unwrap())
+        h.engine.resume_native_rows(
+            rg_core::QueryId(query),
+            w.next().unwrap(),
+            w.next().unwrap(),
+        )
     })
 }
 
 /// Write [tile, first row, row count, width] after rg_poll returns 8.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_resident_analytics_request(handle: *const EngineHandle, out: *mut u32) -> bool {
-    let Some(h) = (unsafe { handle.as_ref() }) else { return false };
-    let Some(request) = h.engine.resident_analytics_request() else { return false };
-    if out.is_null() { return false; }
+pub extern "C" fn rg_resident_analytics_request(
+    handle: *const EngineHandle,
+    out: *mut u32,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let Some(request) = h.engine.resident_analytics_request() else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
     unsafe { out.cast::<[u32; 4]>().write_unaligned(request) };
     true
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_supply_resident_analytics(
-    handle: *mut EngineHandle, query: u32, tile: u32, y: u32, data: *const u32, count: u32,
+    handle: *mut EngineHandle,
+    query: u32,
+    tile: u32,
+    y: u32,
+    data: *const u32,
+    count: u32,
 ) -> bool {
-    let Some(h) = (unsafe { handle.as_mut() }) else { return false };
-    let Ok(bytes) = (unsafe { ffi_bytes(data.cast(), count as usize, 4) }) else { return false };
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    let Ok(bytes) = (unsafe { ffi_bytes(data.cast(), count as usize, 4) }) else {
+        return false;
+    };
     let (prefix, words, suffix) = unsafe { bytes.align_to::<u32>() };
-    prefix.is_empty() && suffix.is_empty() &&
-        h.engine.supply_resident_analytics(rg_core::QueryId(query), tile, y, words)
+    prefix.is_empty()
+        && suffix.is_empty()
+        && h.engine
+            .supply_resident_analytics(rg_core::QueryId(query), tile, y, words)
 }
 
 /// Query-local tile IDs safe to retain when interrupting a partial generation.
@@ -1646,7 +1686,10 @@ pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u3
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_resident_tiles_skipped(handle: *const EngineHandle) -> u32 {
     unsafe { handle.as_ref() }.map_or(0, |h| {
-        h.engine.native_stats().resident_tiles_skipped.min(u64::from(u32::MAX)) as u32
+        h.engine
+            .native_stats()
+            .resident_tiles_skipped
+            .min(u64::from(u32::MAX)) as u32
     })
 }
 

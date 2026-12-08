@@ -36,7 +36,7 @@ test("a cleaner newcomer entering on the east costs one COG block and one STAC c
     const { bbox } = JSON.parse(init.body);
     queries.push(bbox);
     const scene = bbox[2] > scenes[0].item.bbox[2] + 1e-8 ? scenes[1] : scenes[0];
-    return Response.json({ features: [scene.item] });
+    return Response.json({ features: [scene.item], numberMatched: 1 });
   } });
 
   const gl = gpu(), events = [], ranges = [];

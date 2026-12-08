@@ -573,15 +573,22 @@ fn camera_tile_mode(
     retained_rows: &BTreeMap<u32, u32>,
     histogram: Option<&NativeHistogram>,
 ) -> NativeTileMode {
-    let analytics = histogram.is_some_and(|h| !matches!(h.masks[tile.tile_id as usize], ClipMask::Empty));
+    let analytics =
+        histogram.is_some_and(|h| !matches!(h.masks[tile.tile_id as usize], ClipMask::Empty));
     if complete {
         if analytics && retained_rows.get(&tile.tile_id) != Some(&tile.valid_rect.height()) {
             NativeTileMode::HistogramOnly
         } else {
             NativeTileMode::Skip
         }
-    } else if let Some(&rows) = retained_rows.get(&tile.tile_id) {
-        NativeTileMode::Resume { rows, histogram_prefix: analytics }
+    } else if let Some(&rows) = retained_rows.get(&tile.tile_id)
+        && rows > 0
+        && tile.valid_rect.height() > 1
+    {
+        NativeTileMode::Resume {
+            rows,
+            histogram_prefix: analytics,
+        }
     } else {
         NativeTileMode::Display
     }
@@ -1046,7 +1053,13 @@ impl Engine {
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
         self.submit_native_mosaic_with_pixels(
-            scenes, camera, program, have, rg_plan::ResidentPixels::default(), analytics, histogram,
+            scenes,
+            camera,
+            program,
+            have,
+            rg_plan::ResidentPixels::default(),
+            analytics,
+            histogram,
         )
     }
 
@@ -1147,8 +1160,14 @@ impl Engine {
     /// For a complete resident tile the host also promises to supply its displayed
     /// R32UI values on request for viewport analytics.
     pub fn resume_native_rows(&mut self, query: QueryId, tile: u32, rows: u32) -> bool {
-        let Some(q) = self.query.as_mut() else { return false };
-        if q.id != query || q.plan.is_some() || u64::from(tile) >= self.native_stats.tiles_visible {
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        if q.id != query
+            || q.plan.is_some()
+            || rows == 0
+            || u64::from(tile) >= self.native_stats.tiles_visible
+        {
             return false;
         }
         q.retained_rows.insert(tile, rows);
@@ -1157,14 +1176,33 @@ impl Engine {
 
     /// Next resident R32UI strip needed for viewport analytics, if any.
     pub fn resident_analytics_request(&self) -> Option<[u32; 4]> {
-        self.query.as_ref()?.native_hist.as_ref()?.shadow_request(self.cfg.streaming_band_rows.max(1))
+        self.query
+            .as_ref()?
+            .native_hist
+            .as_ref()?
+            .shadow_request(self.cfg.streaming_band_rows.max(1))
     }
 
-    pub fn supply_resident_analytics(&mut self, query: QueryId, tile: u32, y: u32, words: &[u32]) -> bool {
-        let Some(q) = self.query.as_mut() else { return false };
-        q.id == query && q.native_hist.as_mut().is_some_and(|hist| {
-            hist.supply_shadow(self.cfg.streaming_band_rows.max(1), q.output.histogram, tile, y, words)
-        })
+    pub fn supply_resident_analytics(
+        &mut self,
+        query: QueryId,
+        tile: u32,
+        y: u32,
+        words: &[u32],
+    ) -> bool {
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        q.id == query
+            && q.native_hist.as_mut().is_some_and(|hist| {
+                hist.supply_shadow(
+                    self.cfg.streaming_band_rows.max(1),
+                    q.output.histogram,
+                    tile,
+                    y,
+                    words,
+                )
+            })
     }
 
     /// Live counters, retained through completion and reset at the next submission.
@@ -1875,11 +1913,16 @@ impl Engine {
                                     self.native_gpu_bytes,
                                     identity,
                                 ) {
-                                    Ok(fit) => fit,
+                                    Ok(fit) => fit.with_analytics(*analytics),
                                     Err(e) => break 'step Err(e),
                                 },
                             };
-                            let advanced = fit.advance_with_resident_pixels(&self.sources, scenes, have, pixels);
+                            let advanced = fit.advance_with_resident_pixels(
+                                &self.sources,
+                                scenes,
+                                have,
+                                pixels,
+                            );
                             step_cost = fit.last_step_cost();
                             match advanced {
                                 Err(e) => Err(e),
@@ -1890,8 +1933,12 @@ impl Engine {
                                 Ok(true) => {
                                     let layout = fit.finish();
                                     self.native_stats.observe_view(&layout.view);
-                                    self.native_stats.filter_donors_omitted = layout.filter_donors_omitted;
-                                    let exact = layout.scene_ids.iter().zip(&layout.view.tiles)
+                                    self.native_stats.filter_donors_omitted =
+                                        layout.filter_donors_omitted;
+                                    let exact = layout
+                                        .scene_ids
+                                        .iter()
+                                        .zip(&layout.view.tiles)
                                         .filter(|(id, m)| {
                                             let t = m.tile;
                                             have.get(&scenes[**id].inputs).is_some_and(|keys| {
@@ -1980,7 +2027,8 @@ impl Engine {
                         hist.queue_shadows(&tiles, |t| {
                             let id = layout.scene_ids[t.tile_id as usize];
                             q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
-                                && have.get(&scenes[id].inputs)
+                                && have
+                                    .get(&scenes[id].inputs)
                                     .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
                         });
                         q.native_hist = Some(hist);
@@ -1996,7 +2044,12 @@ impl Engine {
                         self.cfg.streaming_band_rows,
                         q.output.format,
                         |id, t| {
-                            camera_tile_mode(t, resident(id, t), &q.retained_rows, q.native_hist.as_ref())
+                            camera_tile_mode(
+                                t,
+                                resident(id, t),
+                                &q.retained_rows,
+                                q.native_hist.as_ref(),
+                            )
                         },
                     )?;
                     q.underlay_units = coarse_units;
@@ -2006,7 +2059,7 @@ impl Engine {
                         let validity = &self.validity;
                         let tiles = &layout.view.tiles;
                         let ids = &layout.scene_ids;
-                        q.frontier = MosaicFrontier::new(
+                        q.frontier = MosaicFrontier::new_with_resumed(
                             dag,
                             &plan,
                             // Footprint-precedence analytics still count
@@ -2023,6 +2076,12 @@ impl Engine {
                                         )
                                     })
                                     .flatten()
+                            },
+                            |t| {
+                                let s = tiles[t].tile;
+                                !resident(ids[t], &s)
+                                    && s.valid_rect.height() > 1
+                                    && q.retained_rows.get(&s.tile_id).is_some_and(|&r| r > 0)
                             },
                             coarse_units,
                         );
@@ -2080,7 +2139,8 @@ impl Engine {
                                 self.cfg.streaming_band_rows,
                             )
                         });
-                        let mut hist = NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
+                        let mut hist =
+                            NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
                         hist.queue_shadows(&tiles, |t| {
                             q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
                                 && resident.contains(&(t.primary_ifd, t.tx, t.ty))
@@ -2097,8 +2157,10 @@ impl Engine {
                         self.cfg.arena_bytes,
                         |t| {
                             camera_tile_mode(
-                                t, resident.contains(&(t.primary_ifd, t.tx, t.ty)),
-                                &q.retained_rows, q.native_hist.as_ref(),
+                                t,
+                                resident.contains(&(t.primary_ifd, t.tx, t.ty)),
+                                &q.retained_rows,
+                                q.native_hist.as_ref(),
                             )
                         },
                     )?;
@@ -2209,7 +2271,10 @@ impl Engine {
         self.native_stats.tiles_scheduled = plan
             .units
             .iter()
-            .filter(|u| u.native_tile.is_some_and(|t| u.output_rect.y1 == t.valid_rect.height()))
+            .filter(|u| {
+                u.native_tile
+                    .is_some_and(|t| u.output_rect.y1 == t.valid_rect.height())
+            })
             .count() as u64;
         q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
@@ -2990,7 +3055,7 @@ impl Engine {
         // A gap between eastern-margin blocks can contain the very columns
         // already painted. On a resident delta, merge only contiguous ranges.
         if self.native_stats.resident_tiles_skipped != 0 {
-            return coalesce_block_ranges(blocks, 0, cap);
+            return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
         }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.

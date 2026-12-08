@@ -332,8 +332,11 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
     resample: (h) => { h.r.style(0, 140, false, null, false); },
     discrete: (h) => { h.r.style(0, 140, true, null, true); },
     upload: (h) => {
-      h.r.manifest(h.s.bytes); // a resident re-manifest restarts the row sequence
       const [desc, values] = h.s.strips[1];
+      const tile = h.r.visible[desc[1]];
+      tile.complete = false;
+      h.r.abandonPartialRows();
+      h.r.manifest(h.s.bytes);
       h.r.upload(desc, values);
     },
     clear: (h) => { h.r.clear(); },
@@ -372,6 +375,8 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
   const h = setup();
   h.prime();
   const [desc, values] = h.s.strips[0];
+  h.r.visible[desc[1]].complete = false;
+  h.r.abandonPartialRows();
   h.r.manifest(h.s.bytes);
   h.r.upload(desc, values);
   assert.equal(h.draw(h.at(3, 0)).miss, "upload");
@@ -422,6 +427,8 @@ test("flashing strips, the legacy renderer and relay-style hosts bypass the ring
   h.prime();
   // A fresh strip flashes the mesh overlay for 300 ms: draw it the legacy way.
   const [desc, values] = h.s.strips[0];
+  h.r.visible[desc[1]].complete = false;
+  h.r.abandonPartialRows();
   h.r.manifest(h.s.bytes);
   h.r.upload(desc, values);
   const f = h.draw(h.at(3, 0), true);

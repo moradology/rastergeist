@@ -104,7 +104,10 @@ pub enum NativeTileMode {
     Display,
     HistogramOnly,
     /// A replacement camera already owns the initial display rows of this tile.
-    Resume { rows: u32, histogram_prefix: bool },
+    Resume {
+        rows: u32,
+        histogram_prefix: bool,
+    },
 }
 
 impl Plan {
@@ -121,19 +124,33 @@ impl Plan {
         let rect = tile.valid_rect;
         let mut append = |y0, y1, output| {
             self.append_tile_rows(
-                sources, inputs, tile.tx, tile.ty,
-                Rect::new(rect.x0, y0, rect.x1, y1), (rect.x0, rect.y0),
-                band_rows.max(1), output, arena, Some(tile),
+                sources,
+                inputs,
+                tile.tx,
+                tile.ty,
+                Rect::new(rect.x0, y0, rect.x1, y1),
+                (rect.x0, rect.y0),
+                band_rows.max(1),
+                output,
+                arena,
+                Some(tile),
             )
         };
         match mode {
             NativeTileMode::Skip => Ok(()),
             NativeTileMode::Display => append(rect.y0, rect.y1, Some(format)),
             NativeTileMode::HistogramOnly => append(rect.y0, rect.y1, None),
-            NativeTileMode::Resume { rows, histogram_prefix } => {
+            NativeTileMode::Resume {
+                rows,
+                histogram_prefix,
+            } => {
                 // Rows at the end may have arrived before compressed padding was
                 // validated. Always keep a physical dependency for incomplete tiles.
-                let split = rect.y0 + rows.min(rect.height() - 1);
+                let height = rect.height();
+                if rows == 0 || height <= 1 {
+                    return append(rect.y0, rect.y1, Some(format));
+                }
+                let split = rect.y0 + rows.min(height - 1);
                 if histogram_prefix {
                     append(rect.y0, split, None)?;
                 }
@@ -224,7 +241,13 @@ impl Plan {
                 ));
             }
             plan.append_native_tile(
-                sources, &level.bindings, tile, band_rows, mode, format, arena_budget,
+                sources,
+                &level.bindings,
+                tile,
+                band_rows,
+                mode,
+                format,
+                arena_budget,
             )?;
         }
         Ok(plan)

@@ -2,7 +2,10 @@ use rg_core::{PixelFormat, SourceId};
 use rg_expr::Program;
 use rg_kernel::{DdSketch, Histogram, RgbStretch};
 use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
-use std::{collections::{BTreeMap, VecDeque}, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 /// Explicit tile request. Resident keys are scoped to the caller's expression and sources.
 #[derive(Clone, Debug)]
@@ -325,7 +328,9 @@ impl NativeHistogram {
     }
 
     pub(super) fn queue_shadows(
-        &mut self, tiles: &[NativeTileSpec], is_resident: impl Fn(&NativeTileSpec) -> bool,
+        &mut self,
+        tiles: &[NativeTileSpec],
+        is_resident: impl Fn(&NativeTileSpec) -> bool,
     ) {
         self.shadows.extend(tiles.iter().copied().filter(|t| {
             !matches!(self.masks[t.tile_id as usize], ClipMask::Empty) && is_resident(t)
@@ -338,14 +343,23 @@ impl NativeHistogram {
         let t = self.shadows.front()?;
         let w = t.valid_rect.width();
         let y = self.shadow_row;
-        let rows = (band - y % band).min(t.valid_rect.height() - y).min((16384 / w).max(1));
+        let rows = (band - y % band)
+            .min(t.valid_rect.height() - y)
+            .min((16384 / w.max(1)).max(1));
         Some([t.tile_id, y, rows, w])
     }
 
     pub(super) fn supply_shadow(
-        &mut self, band: u32, bins: Option<(f32, f32, usize)>, id: u32, y: u32, words: &[u32],
+        &mut self,
+        band: u32,
+        bins: Option<(f32, f32, usize)>,
+        id: u32,
+        y: u32,
+        words: &[u32],
     ) -> bool {
-        let Some([tile, first, rows, width]) = self.shadow_request(band) else { return false };
+        let Some([tile, first, rows, width]) = self.shadow_request(band) else {
+            return false;
+        };
         if id != tile || y != first || words.len() != (rows as usize * width as usize) {
             return false;
         }
@@ -355,7 +369,10 @@ impl NativeHistogram {
             ..Default::default()
         });
         {
-            let mut strip = rg_kernel::HistogramStrip::with_sketch(&mut partial.sketch, partial.histogram.as_mut());
+            let mut strip = rg_kernel::HistogramStrip::with_sketch(
+                &mut partial.sketch,
+                partial.histogram.as_mut(),
+            );
             for (i, row) in words.chunks_exact(width as usize).enumerate() {
                 match &self.masks[id as usize] {
                     ClipMask::Full => strip.accumulate_r32ui(row),

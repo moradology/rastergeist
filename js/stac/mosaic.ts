@@ -56,6 +56,7 @@ export interface StacItem {
 export interface StacFeatureCollection {
   type: "FeatureCollection";
   features: StacItem[];
+  links?: Array<{ rel?: string; href?: string; [key: string]: unknown }>;
   context?: {
     matched?: number;
     returned?: number;
@@ -202,10 +203,12 @@ export interface BuiltMosaic {
 }
 
 export function lonLatTo3857(lon: number, lat: number): [number, number] {
-  const clampedLat = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
   const x = (lon * ORIGIN_SHIFT) / 180.0;
+  if (lat === 0) return [x, 0];
+  if (lat >= MAX_MERCATOR_LAT) return [x, ORIGIN_SHIFT];
+  if (lat <= -MAX_MERCATOR_LAT) return [x, -ORIGIN_SHIFT];
   const y =
-    (Math.log(Math.tan(((90.0 + clampedLat) * Math.PI) / 360.0)) /
+    (Math.log(Math.tan(((90.0 + lat) * Math.PI) / 360.0)) /
       (Math.PI / 180.0)) *
     (ORIGIN_SHIFT / 180.0);
   return [x, y];
@@ -258,16 +261,16 @@ export function selectVisibleItems(
   items: readonly StacItem[],
   viewportBounds3857: readonly [number, number, number, number],
 ): StacItem[] {
+  const views = clippedViews(viewportBounds3857);
+  if (!views.length) return [];
   return items.filter((item) => {
-    const b = bboxTo3857(item.bbox);
-    return b !== undefined && bboxesIntersect(b, viewportBounds3857);
+    const parts = bboxPartsTo3857(item.bbox);
+    return parts.some((b) => views.some((v) => bboxesIntersect(b, v)));
   });
 }
 
-export function bboxTo3857(
-  bbox: readonly number[] | undefined,
-): [number, number, number, number] | undefined {
-  if (!bbox || (bbox.length !== 4 && bbox.length !== 6)) return undefined;
+function bboxPartsTo3857(bbox: readonly number[] | undefined): Rect[] {
+  if (!bbox || (bbox.length !== 4 && bbox.length !== 6)) return [];
   // A 3D STAC bbox is [west, south, minZ, east, north, maxZ].
   const three = bbox.length === 6;
   const west = bbox[0];
@@ -282,14 +285,34 @@ export function bboxTo3857(
     !Number.isFinite(west) ||
     !Number.isFinite(south) ||
     !Number.isFinite(east) ||
-    !Number.isFinite(north)
+    !Number.isFinite(north) ||
+    south >= north
   ) {
-    return undefined;
+    return [];
   }
-  const [minX, minY] = lonLatTo3857(west, south);
-  const [maxX, maxY] = lonLatTo3857(east, north);
-  if (minX >= maxX || minY >= maxY) return undefined;
-  return [minX, minY, maxX, maxY];
+  const [, minY] = lonLatTo3857(0, south);
+  const [, maxY] = lonLatTo3857(0, north);
+  if (minY >= maxY) return [];
+  if (west > east) {
+    // RFC 7946 / STAC antimeridian-crossing bbox: [west, south, 180, north] U [-180, south, east, north].
+    const parts: Rect[] = [];
+    const [wMinX] = lonLatTo3857(west, south);
+    if (wMinX < ORIGIN_SHIFT) parts.push(...clippedViews([wMinX, minY, ORIGIN_SHIFT, maxY]));
+    const [eMaxX] = lonLatTo3857(east, north);
+    if (eMaxX > -ORIGIN_SHIFT) parts.push(...clippedViews([-ORIGIN_SHIFT, minY, eMaxX, maxY]));
+    return parts;
+  }
+  const [minX] = lonLatTo3857(west, south);
+  const [maxX] = lonLatTo3857(east, north);
+  if (minX >= maxX) return [];
+  return clippedViews([minX, minY, maxX, maxY]);
+}
+
+export function bboxTo3857(
+  bbox: readonly number[] | undefined,
+): [number, number, number, number] | undefined {
+  const parts = bboxPartsTo3857(bbox);
+  return parts.length === 1 ? parts[0] : undefined;
 }
 
 export function extractEpsg(item: StacItem): number | null {
@@ -361,6 +384,7 @@ function getCloudCover(item: StacItem): number | null {
  */
 interface ItemMeta {
   bounds3857: [number, number, number, number] | undefined;
+  boundsParts3857: Rect[];
   timestamp: number | null;
   /** Acquisition interval (`datetime`, else `start_datetime`..`end_datetime`), or null. */
   timeStart: number | null;
@@ -374,8 +398,10 @@ function computeItemMeta(item: StacItem): ItemMeta {
   const instant = parseTimestamp(item.properties?.datetime);
   const start = instant ?? parseTimestamp(item.properties?.start_datetime);
   const end = instant ?? parseTimestamp(item.properties?.end_datetime);
+  const boundsParts3857 = bboxPartsTo3857(item.bbox);
   return {
-    bounds3857: bboxTo3857(item.bbox),
+    bounds3857: boundsParts3857.length === 1 ? boundsParts3857[0] : undefined,
+    boundsParts3857,
     timestamp: getItemTimestamp(item),
     timeStart: start ?? end,
     timeEnd: end ?? start,
@@ -524,6 +550,7 @@ async function postSearch(
   return {
     type: "FeatureCollection",
     features: payload.features,
+    links: Array.isArray(payload.links) ? payload.links : undefined,
     context: payload.context,
     numberMatched: payload.numberMatched,
     numberReturned: payload.numberReturned,
@@ -955,13 +982,39 @@ type Rect = [number, number, number, number];
 /** Finest discovery grid: 2^14 cells per side, each approximately 2.45 km wide. */
 export const MAX_STAC_GRID_LEVEL = 14;
 
-function clippedView(view: readonly number[]): Rect | undefined {
+function rectsEqual(a: readonly number[], b: readonly number[]): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
+function clippedViews(view: readonly number[]): Rect[] {
   if (!view.every(Number.isFinite) || view[0]! > view[2]! || view[1]! > view[3]!) {
     throw new RangeError("Expected finite, ordered viewport bounds in EPSG:3857");
   }
-  const bounds: Rect = [Math.max(-ORIGIN_SHIFT, view[0]!), Math.max(-ORIGIN_SHIFT, view[1]!),
-    Math.min(ORIGIN_SHIFT, view[2]!), Math.min(ORIGIN_SHIFT, view[3]!)];
-  return bounds[0] < bounds[2] && bounds[1] < bounds[3] ? bounds : undefined;
+  const y0 = Math.max(-ORIGIN_SHIFT, view[1]!);
+  const y1 = Math.min(ORIGIN_SHIFT, view[3]!);
+  if (y0 >= y1 || view[0]! >= view[2]!) return [];
+  const WORLD = 2 * ORIGIN_SHIFT;
+  if (view[2]! - view[0]! >= WORLD) {
+    return [[-ORIGIN_SHIFT, y0, ORIGIN_SHIFT, y1]];
+  }
+  const shift = Math.floor((view[0]! + ORIGIN_SHIFT) / WORLD) * WORLD;
+  let x0 = view[0]! - shift;
+  let x1 = view[2]! - shift;
+  if (x0 >= ORIGIN_SHIFT) {
+    x0 -= WORLD;
+    x1 -= WORLD;
+  } else if (x0 < -ORIGIN_SHIFT) {
+    x0 += WORLD;
+    x1 += WORLD;
+  }
+  if (x1 <= ORIGIN_SHIFT) {
+    return x0 < x1 ? [[x0, y0, x1, y1]] : [];
+  }
+  const out: Rect[] = [];
+  if (x0 < ORIGIN_SHIFT) out.push([x0, y0, ORIGIN_SHIFT, y1]);
+  const westEnd = Math.min(ORIGIN_SHIFT, x1 - WORLD);
+  if (westEnd > -ORIGIN_SHIFT) out.push([-ORIGIN_SHIFT, y0, westEnd, y1]);
+  return out;
 }
 
 function gridLevel(view: Rect): number {
@@ -1084,6 +1137,7 @@ interface InFlightSearch {
   controller: AbortController;
   waiters: number;
   settled: boolean;
+  complete: boolean;
   promise: Promise<number>;
 }
 
@@ -1225,8 +1279,10 @@ export class LazyStacCatalog {
     viewportBounds3857: readonly [number, number, number, number],
     query: CoverageQuery = {},
   ): boolean {
-    const view = clippedView(viewportBounds3857);
-    return !!view && !this.coverage(view, gridLevel(view), this.searchParams(query)).missing.length;
+    const views = clippedViews(viewportBounds3857);
+    if (!views.length) return false;
+    const params = this.searchParams(query);
+    return views.every((view) => !this.coverage(view, gridLevel(view), params).missing.length);
   }
 
   private coverage(view: Rect, target: number, params: SearchParams, force = false) {
@@ -1234,10 +1290,12 @@ export class LazyStacCatalog {
     const envelope = cellBounds(targetCells, target);
     // Compare mixed-scale claims on one integer lattice. Descend at most two
     // generations on zoom-out; complete ancestors always satisfy descendants.
+    // Truncated (complete === false) regions may only satisfy their exact
+    // identical search bbox and params, never spatial containment or subdivision.
     const limit = Math.min(MAX_STAC_GRID_LEVEL, target + 2);
     let level = target;
     for (const r of this.fetchedRegions) {
-      if (regionCovers(r, params) && bboxesIntersect(envelope, r.bounds)) {
+      if (r.complete && regionCovers(r, params) && bboxesIntersect(envelope, r.bounds)) {
         // Exact addItems seeds may cover only some children of the target cell.
         const stored = r.level ?? (bboxContains(r.bounds, view) ? target : limit);
         level = Math.max(level, Math.min(limit, stored));
@@ -1254,6 +1312,18 @@ export class LazyStacCatalog {
     const touched = new Set<CoveredRegion>();
     for (let i = this.fetchedRegions.length - 1; i >= 0 && missing.length; i--) {
       const r = this.fetchedRegions[i]!;
+      if (!r.complete) {
+        const exactMatch =
+          r.params.key === params.key &&
+          (r.level === undefined
+            ? rectsEqual(r.bounds, view)
+            : r.level === level && r.cells?.length === 1 && rectsEqual(r.cells[0]!, cells));
+        if (exactMatch) {
+          missing = [];
+          touched.add(r);
+        }
+        continue;
+      }
       if (!regionCovers(r, params) || !bboxesIntersect(envelope, r.bounds)) continue;
       const before = cellCount(missing);
       if (r.level === undefined && bboxContains(r.bounds, view)) {
@@ -1303,8 +1373,14 @@ export class LazyStacCatalog {
       const prev = this.itemsById.get(key);
       const meta = prev && prev.item === item ? prev.meta : computeItemMeta(item);
       if (prev) {
-        if (prev.meta.bounds3857?.some((v, i) => v !== meta.bounds3857?.[i]) ||
-            (!prev.meta.bounds3857 && meta.bounds3857)) this.invalidateItem(prev);
+        const prevParts = prev.meta.boundsParts3857;
+        const nextParts = meta.boundsParts3857;
+        if (
+          prevParts.length !== nextParts.length ||
+          prevParts.some((p, i) => !rectsEqual(p, nextParts[i]!))
+        ) {
+          this.invalidateItem(prev);
+        }
         this.itemsById.delete(key);
       } else added++;
       const entry: CachedItem = {
@@ -1329,51 +1405,95 @@ export class LazyStacCatalog {
   ): Promise<EnsureCoverageResult> {
     if (opts.signal?.aborted) throw abortReason(opts.signal);
     const params = this.searchParams(opts);
-    const view = clippedView(viewportBounds3857);
+    const views = clippedViews(viewportBounds3857);
     const delta = emptyDelta();
-    if (!view) {
+    if (!views.length) {
       this.recentDelta = delta;
       return this.result(false, false, 0, delta);
     }
-    const targetLevel = gridLevel(view);
-    let grid = this.coverage(view, targetLevel, params, opts.force);
-    if (this.padFraction && grid.missing.length) {
-      const dx = (view[2] - view[0]) * this.padFraction, dy = (view[3] - view[1]) * this.padFraction;
-      const ring = clippedView([Math.max(-ORIGIN_SHIFT, view[0] - dx), Math.max(-ORIGIN_SHIFT, view[1] - dy),
-        Math.min(ORIGIN_SHIFT, view[2] + dx), Math.min(ORIGIN_SHIFT, view[3] + dy)])!;
-      grid = this.coverage(ring, targetLevel, params, opts.force);
-    }
-    let missing = grid.missing;
-    delta.cellsHit = cellCount([grid.cells]) - cellCount(missing);
-    const waits: Promise<number>[] = [];
-    for (const search of this.inFlight) {
-      if (!missing.length) break;
-      if (search.params.key !== params.key) continue;
-      const rest = subtractCells(missing, atLevel(search.cells, search.level, grid.level));
-      const shared = cellCount(missing) - cellCount(rest);
-      if (!shared) continue;
-      delta.cellsShared += shared;
-      waits.push(this.wait(search, opts.signal));
-      missing = rest;
-    }
+    const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
+    const planPieces = (force: boolean) => {
+      const waits: Promise<number>[] = [];
+      const sharedNonExact: InFlightSearch[] = [];
+      const toStart: Array<{ cells: Rect; level: number }> = [];
+      for (const view of views) {
+        const targetLevel = gridLevel(view);
+        let grid = this.coverage(view, targetLevel, params, force);
+        if (this.padFraction && grid.missing.length) {
+          const dx = (view[2] - view[0]) * this.padFraction;
+          const dy = (view[3] - view[1]) * this.padFraction;
+          const ring: Rect = [
+            Math.max(-ORIGIN_SHIFT, view[0] - dx),
+            Math.max(-ORIGIN_SHIFT, view[1] - dy),
+            Math.min(ORIGIN_SHIFT, view[2] + dx),
+            Math.min(ORIGIN_SHIFT, view[3] + dy),
+          ];
+          grid = this.coverage(ring, targetLevel, params, force);
+        }
+        let missing = grid.missing;
+        delta.cellsHit += cellCount([grid.cells]) - cellCount(missing);
+        for (const search of this.inFlight) {
+          if (!missing.length) break;
+          if (search.params.key !== params.key) continue;
+          const isExact = search.level === grid.level && rectsEqual(search.cells, grid.cells);
+          const rest = subtractCells(missing, atLevel(search.cells, search.level, grid.level));
+          const shared = cellCount(missing) - cellCount(rest);
+          if (!shared) continue;
+          delta.cellsShared += shared;
+          if (!isExact) sharedNonExact.push(search);
+          waits.push(this.wait(search, opts.signal));
+          missing = rest;
+        }
+        delta.cellsQueried += cellCount(missing);
+        for (const cells of rowRuns(missing)) {
+          toStart.push({ cells, level: grid.level });
+        }
+      }
+      return { waits, sharedNonExact, toStart };
+    };
+
+    const first = planPieces(Boolean(opts.force));
     if (delta.cellsShared) this.sharedCalls++;
-    delta.cellsQueried = cellCount(missing);
     delta.cellsSaved = delta.cellsHit + delta.cellsShared;
     this.recentDelta = delta;
     this.totalDelta.cellsHit += delta.cellsHit;
     this.totalDelta.cellsQueried += delta.cellsQueried;
     this.totalDelta.cellsShared += delta.cellsShared;
     this.totalDelta.cellsSaved += delta.cellsSaved;
-    if (!missing.length && !waits.length) {
+    if (!first.toStart.length && !first.waits.length) {
       this.cacheOnlyCalls++;
       return this.result(false, false, 0, delta);
     }
-    for (const cells of rowRuns(missing)) {
-      const search = this.startSearch(params, cells, grid.level, opts.timeoutMs ?? this.timeoutMs);
-      waits.push(this.wait(search, opts.signal));
+    for (const { cells, level } of first.toStart) {
+      const search = this.startSearch(params, cells, level, timeoutMs);
+      first.waits.push(this.wait(search, opts.signal));
     }
-    const added = await Promise.all(waits);
-    return this.result(true, delta.cellsShared > 0, added.reduce((sum, n) => sum + n, 0), delta);
+    let added = (await Promise.all(first.waits)).reduce((sum, n) => sum + n, 0);
+
+    // If we joined a broader in-flight search that turned out to be truncated,
+    // re-evaluate coverage now that its completeness is known and query any gaps.
+    if (first.sharedNonExact.some((s) => !s.complete)) {
+      if (opts.signal?.aborted) throw abortReason(opts.signal);
+      const followWaits: Promise<number>[] = [];
+      let followQueried = 0;
+      for (const view of views) {
+        const targetLevel = gridLevel(view);
+        const grid = this.coverage(view, targetLevel, params, false);
+        if (!grid.missing.length) continue;
+        followQueried += cellCount(grid.missing);
+        for (const cells of rowRuns(grid.missing)) {
+          const search = this.startSearch(params, cells, grid.level, timeoutMs);
+          followWaits.push(this.wait(search, opts.signal));
+        }
+      }
+      if (followWaits.length) {
+        delta.cellsQueried += followQueried;
+        this.recentDelta = { ...delta };
+        this.totalDelta.cellsQueried += followQueried;
+        added += (await Promise.all(followWaits)).reduce((sum, n) => sum + n, 0);
+      }
+    }
+    return this.result(true, delta.cellsShared > 0, added, delta);
   }
 
   /**
@@ -1386,6 +1506,8 @@ export class LazyStacCatalog {
     viewportBounds3857: readonly [number, number, number, number],
     query: CoverageQuery = {},
   ): StacItem[] {
+    const views = clippedViews(viewportBounds3857);
+    if (!views.length) return [];
     const cap =
       typeof query.maxCloudCover === "number" && Number.isFinite(query.maxCloudCover)
         ? query.maxCloudCover
@@ -1393,8 +1515,8 @@ export class LazyStacCatalog {
     const interval = query.datetime !== undefined ? parseDatetimeInterval(query.datetime) : null;
     const hits: CachedItem[] = [];
     for (const entry of this.itemsById.values()) {
-      const b = entry.meta.bounds3857;
-      if (b === undefined || !bboxesIntersect(b, viewportBounds3857)) continue;
+      const parts = entry.meta.boundsParts3857;
+      if (!parts.length || !parts.some((b) => views.some((v) => bboxesIntersect(b, v)))) continue;
       const meta = entry.meta;
       if (cap !== undefined && (meta.cloud === null || meta.cloud > cap)) continue;
       if (
@@ -1551,16 +1673,22 @@ export class LazyStacCatalog {
       controller,
       waiters: 0,
       settled: false,
+      complete: false,
       promise: Promise.race([response, aborted])
         .then((collection) => {
           if (controller.signal.aborted) throw abortReason(controller.signal);
           this.requestsMade++;
           const returned = collection.features.length;
           const matched = collection.numberMatched ?? collection.context?.matched;
+          const hasNext =
+            Array.isArray(collection.links) &&
+            collection.links.some((link) => link && link.rel === "next");
           const complete =
-            typeof matched === "number" && Number.isFinite(matched)
+            !hasNext &&
+            (typeof matched === "number" && Number.isFinite(matched)
               ? matched <= returned
-              : returned < (req.limit ?? Number.POSITIVE_INFINITY);
+              : returned < (req.limit ?? Number.POSITIVE_INFINITY));
+          search.complete = complete;
           const region = this.newRegion(bounds, params, complete);
           region.cells = [cells];
           region.level = level;
@@ -1620,7 +1748,7 @@ export class LazyStacCatalog {
   private addRegion(region: CoveredRegion): void {
     const kept: CoveredRegion[] = [];
     for (const r of this.fetchedRegions) {
-      if (!bboxContains(region.bounds, r.bounds) || !regionCovers(region, r.params)) {
+      if (!region.complete || !bboxContains(region.bounds, r.bounds) || !regionCovers(region, r.params)) {
         kept.push(r);
         continue;
       }
@@ -1645,15 +1773,17 @@ export class LazyStacCatalog {
 
   private invalidateItem(entry: CachedItem): void {
     const invalid = new Set<CoveredRegion>();
-    const bounds = entry.meta.bounds3857;
+    const parts = entry.meta.boundsParts3857;
     for (const region of entry.regions) {
       region.itemIds.delete(itemKey(entry.item));
-      if (region.cells && region.level !== undefined && bounds) {
+      if (region.cells && region.level !== undefined && parts.length) {
         // Invalidate the original cell(s), including a shared boundary if the
         // item ends exactly on a grid line. Other cells in the POST remain valid.
-        const contained = cellRect(bounds, region.level, true);
-        const touched: Rect = [contained[0] - 1, contained[1] - 1, contained[2] + 1, contained[3] + 1];
-        region.cells = subtractCells(region.cells, touched);
+        for (const bounds of parts) {
+          const contained = cellRect(bounds, region.level, true);
+          const touched: Rect = [contained[0] - 1, contained[1] - 1, contained[2] + 1, contained[3] + 1];
+          region.cells = subtractCells(region.cells, touched);
+        }
         if (region.cells.length) continue;
       }
       invalid.add(region);
@@ -1675,12 +1805,13 @@ export class LazyStacCatalog {
 }
 
 /**
- * True when `region`'s search answers a search with `params`: identical parameters, or a
- * complete (untruncated) search of the same family whose cloud cap is at least as loose.
+ * True when a complete `region`'s search answers a search with `params`: identical parameters,
+ * or a complete (untruncated) search of the same family whose cloud cap is at least as loose.
  */
 function regionCovers(region: CoveredRegion, params: SearchParams): boolean {
+  if (!region.complete) return false;
   if (region.params.key === params.key) return true;
-  return region.complete && region.params.familyKey === params.familyKey && region.params.cloud >= params.cloud;
+  return region.params.familyKey === params.familyKey && region.params.cloud >= params.cloud;
 }
 
 function positiveInteger(value: number | undefined, fallback: number): number {

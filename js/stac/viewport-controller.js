@@ -135,6 +135,7 @@ export class StacViewportController {
     this._seq = 0;
     this._inflight = 0;
     this._wait = null;
+    this._rerankPending = false;
   }
 
   /** Number of STAC searches this controller is waiting on. */
@@ -167,6 +168,7 @@ export class StacViewportController {
   /** Apply the current sort to the whole viewport, including items found by a pending search. */
   rerank() {
     this.catalog.rerank?.();
+    this._rerankPending = true;
     return this.refresh({ sticky: false });
   }
 
@@ -179,6 +181,7 @@ export class StacViewportController {
     const seq = ++this._seq;
     const previous = this._wait;
     this._wait = null;
+    const effectiveOpts = this._rerankPending ? { ...buildOpts, sticky: false } : buildOpts;
     const bounds = this.getBounds();
     const query = this.stacQuery();
     const covered = this.catalog.isCovered(bounds, query);
@@ -186,8 +189,9 @@ export class StacViewportController {
 
     // Record the covered-cell delta before notifying a cache-only render.
     const hit = !shouldFetch && covered ? this.catalog.ensureCoverage(bounds, query) : null;
-    const preview = this.build(bounds, buildOpts);
+    const preview = this.build(bounds, effectiveOpts);
     if (!shouldFetch || preview.scenes.length) {
+      if (!shouldFetch) this._rerankPending = false;
       this.renderMosaic(preview, { phase: shouldFetch ? "preview" : "final", seq, searched: false });
     }
     if (!shouldFetch) {
@@ -211,8 +215,9 @@ export class StacViewportController {
       const result = await pending;
       if (seq !== this._seq) return { fetched: result.fetched, superseded: true };
       if (this._wait === wait) this._wait = null;
+      this._rerankPending = false;
       // Re-read viewport and filter: they may have changed while the search was in flight.
-      this.renderMosaic(this.build(this.getBounds(), buildOpts), { phase: "final", seq, searched: true });
+      this.renderMosaic(this.build(this.getBounds(), effectiveOpts), { phase: "final", seq, searched: true });
       this.onDiscovery({ state: "settled", seq });
       return { fetched: result.fetched };
     } catch (error) {

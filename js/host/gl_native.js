@@ -733,11 +733,19 @@ export class NativeRenderer {
     }
     this.sceneKeys = next;
     this.sceneOrder = new Map();
-    this.sceneKeys?.forEach((key, i) => { if (!this.sceneOrder.has(key)) this.sceneOrder.set(key, i); });
+    // Default to the last occurrence of duplicate keys; the manifest updates
+    // each active key with the planner's actual resolved painter index.
+    this.sceneKeys?.forEach((key, i) => { this.sceneOrder.set(key, i); });
+    for (const t of this.tiles.values()) t.scene = undefined;
     this.pendingView = mosaic;
     if (mosaic) this.captureFallback(t => this.drawable(t));
-    // Keep a dropped scene just above its preceding surviving painter. If that
-    // painter later drops too, their historical order is still known.
+    this.updateSceneHistory();
+    this.rebuildDrawTiles();
+  }
+
+  // Keep each dropped scene just above its preceding surviving painter, ordered
+  // by the resolved painter indices in `this.sceneOrder`.
+  updateSceneHistory() {
     const after = new Map(), retained = new Set(this.fallbackTiles.map(t => t.prefix));
     let anchor = null;
     for (const key of this.sceneHistory) {
@@ -747,9 +755,9 @@ export class NativeRenderer {
         after.get(anchor).push(key);
       }
     }
+    const ordered = [...this.sceneOrder.entries()].sort((a, b) => a[1] - b[1]).map(([key]) => key);
     this.sceneHistory = after.get(null) ?? [];
-    for (const key of this.sceneOrder.keys()) this.sceneHistory.push(key, ...(after.get(key) ?? []));
-    this.rebuildDrawTiles();
+    for (const key of ordered) this.sceneHistory.push(key, ...(after.get(key) ?? []));
   }
 
   tileKey(prefix, ifd, tx, ty) {
@@ -968,13 +976,12 @@ export class NativeRenderer {
 
   rebuildDrawTiles() {
     const out = this.drawTiles ??= [];
-    const before = this.pan?.valid ? this.panSignature(this.paintTiles ?? out) : null;
     out.length = 0;
     if (this.sceneKeys) {
       // Painter order: scenes bottom to top, each scene's coarse underlay before its fine level.
       for (const t of this.tiles.values()) if (this.drawable(t)) out.push(t);
       const order = this.sceneOrder;
-      out.sort((a, b) => order.get(a.prefix) - order.get(b.prefix) || b.level - a.level);
+      out.sort((a, b) => (a.scene ?? order.get(a.prefix)) - (b.scene ?? order.get(b.prefix)) || b.level - a.level);
       this.fallbackTiles = this.fallbackTiles.filter(t => t.tex && !this.drawable(t));
       const history = new Map(this.sceneHistory.map((key, i) => [key, i]));
       this.fallbackTiles.sort((a, b) => history.get(a.prefix) - history.get(b.prefix) ||
@@ -987,9 +994,9 @@ export class NativeRenderer {
       }
       for (const t of out) {
         if (!this.fallbackTiles.length) break;
-        this.pruneFallback(t);
+        this.pruneFallback(t, false);
       }
-      this.updatePaintOrder();
+      this.updatePaintOrder(false);
     } else {
       if (this.underlayIfd != null) {
         for (const t of this.tiles.values()) if (t.tex && t.ifd === this.underlayIfd) out.push(t);
@@ -997,7 +1004,9 @@ export class NativeRenderer {
       for (const t of this.tiles.values()) if (t.tex && t.ifd === this.ifd) out.push(t);
       this.paintTiles = out;
     }
-    if (before !== null && this.panSignature(this.paintTiles) !== before) this.invalidatePan("drawList");
+    if (this.pan?.valid && this.panSignature(this.paintTiles) !== this.pan.signature) {
+      this.invalidatePan("drawList");
+    }
   }
 
   // True when tile `t` paints pixels inside the cached view.
@@ -1029,16 +1038,19 @@ export class NativeRenderer {
     return signature;
   }
 
-  updatePaintOrder() {
+  updatePaintOrder(notify = true) {
     // Once settled, intentional holes belong to the requested scene set.
     // Retain uncovered history for the next pan without reporting it as current data.
     const preview = this.pendingView || !this.settled;
     this.paintTiles = preview && this.fallbackTiles.length
       ? this.fallbackTiles.concat(this.drawTiles)
       : this.drawTiles;
+    if (notify && this.pan?.valid && this.panSignature(this.paintTiles) !== this.pan.signature) {
+      this.invalidatePan("fallback");
+    }
   }
 
-  pruneFallback(t) {
+  pruneFallback(t, notify = true) {
     if (!this.fallbackTiles.length || t.level !== 0 || !t.opaque || t.genRows !== t.h) return;
     const rect = solidRectangle(t);
     const keep = this.fallbackTiles.filter(old => {
@@ -1047,7 +1059,7 @@ export class NativeRenderer {
     });
     if (keep.length !== this.fallbackTiles.length) {
       this.fallbackTiles = keep;
-      this.updatePaintOrder();
+      this.updatePaintOrder(notify);
     }
   }
 
@@ -1276,12 +1288,18 @@ export class NativeRenderer {
       }
       t.retainedRows = t.genRows;
       t.level = word(p + 72);
+      if (mosaic) {
+        const scene = word(p + 80);
+        t.scene = scene;
+        this.sceneOrder.set(prefix, scene);
+      }
       t.view = this.viewSerial;
       t.lastUse = ++this.useSerial;
       this.tiles.delete(key);
       this.tiles.set(key, t);
       this.visible[id] = t;
     }
+    if (mosaic) this.updateSceneHistory();
     // A warm standalone mosaic refresh whose fine tiles are all resident and complete
     // stays settled: its coarse underlays would otherwise flash in under the finished
     // view (and invalidate the pan cache twice) until commit(). Relay mirrors keep the
@@ -1464,7 +1482,8 @@ export class NativeRenderer {
     const value = decodeR32ui(t.values[row * t.w + col]);
     const hit = { value, valid: !Number.isNaN(value), ifd: t.ifd, tx: t.tx, ty: t.ty, col, row };
     if (this.sceneKeys) {
-      if (this.sceneOrder.has(t.prefix)) hit.scene = this.sceneOrder.get(t.prefix);
+      const scene = this.drawable(t) ? (t.scene ?? this.sceneOrder.get(t.prefix)) : this.sceneOrder.get(t.prefix);
+      if (scene !== undefined) hit.scene = scene;
       if (!this.drawable(t)) {
         hit.fallback = true;
         hit.sceneKey = t.prefix;
@@ -1680,6 +1699,11 @@ export class NativeRenderer {
     pan.valid = true;
     pan.reason = null;
     pan.last = miss ? "full" : "pan";
+    const painted = this.paintTiles ?? this.drawTiles;
+    for (const t of painted) {
+      if (t.readyRows && t.origin && intersects(t, view)) t.lastUse = ++this.useSerial;
+    }
+    pan.signature = this.panSignature(painted);
     stats.shadedPx += shaded;
     if (miss) {
       stats.fullDraws++;
@@ -1773,8 +1797,9 @@ export class NativeRenderer {
     const gl = this.gl;
     const x0 = cull[0], y0 = cull[1], x1 = cull[2], y1 = cull[3];
     let flashing = false;
-    for (let j = 0; j < this.drawTiles.length; j++) {
-      const t = this.drawTiles[j];
+    const tiles = pass === dataPass ? (this.paintTiles ?? this.drawTiles) : this.drawTiles;
+    for (let j = 0; j < tiles.length; j++) {
+      const t = tiles[j];
       const ox = t.origin[0], oy = t.origin[1];
       const left = t.bbox[0], bottom = t.bbox[1], right = t.bbox[2], top = t.bbox[3];
       if (oy + top < y0 || oy + bottom > y1) continue;
@@ -1782,6 +1807,7 @@ export class NativeRenderer {
       // The data pass skips tiles without a world copy in range before binding anything;
       // the overlay pass still visits them to report a flashing strip.
       if (pass === dataPass && first > last) continue;
+      if (pass === dataPass && t.readyRows) t.lastUse = ++this.useSerial;
       gl.bindVertexArray(t.vao);
       gl.uniform2f(pass.u_size, t.w, t.h);
       gl.uniform1f(pass.u_ready, t.readyRows);

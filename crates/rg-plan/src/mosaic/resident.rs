@@ -78,15 +78,17 @@ impl ResidentFootprint {
         })
     }
 
-    /// Compare pixel steps in the common native CRS. Parallel axes permit a
-    /// componentwise comparison even on rotated grids. Decline incomparable grids.
+    /// Compare pixel steps in the common native CRS for axis-aligned grids.
+    /// Rotated or sheared grids fall back to the singular-value check in Mercator.
     pub(super) fn at_least_as_fine(&self, grid: &GeoGrid) -> bool {
         let a = self.affine;
         let b = grid.pixel_to_crs;
-        let finer = |x: f64, y: f64, u: f64, v: f64| {
-            x * v == y * u && x.abs() <= u.abs() && y.abs() <= v.abs()
-        };
-        finer(a.a, a.d, b.a, b.d) && finer(a.b, a.e, b.b, b.e)
+        a.b == 0.
+            && a.d == 0.
+            && b.b == 0.
+            && b.d == 0.
+            && a.a.abs() <= b.a.abs()
+            && a.e.abs() <= b.e.abs()
     }
 }
 
@@ -122,7 +124,12 @@ pub(super) fn mesh_steps(m: &TileMesh) -> Option<(f64, f64)> {
         let (xu, xv) = derivative(0);
         let (yu, yv) = derivative(1);
         let s1 = ((xu + yv).hypot(yu - xv) + (xu - yv).hypot(yu + xv)) * 0.5;
-        let s2 = (xu * yv - xv * yu).abs() / s1;
+        let det_j = (xu * yv - xv * yu).abs();
+        let det_scale = xu.abs() * yv.abs() + xv.abs() * yu.abs();
+        if det_j <= 16. * f64::EPSILON * det_scale {
+            return None;
+        }
+        let s2 = det_j / s1;
         if !s1.is_finite() || !s2.is_finite() || s2 <= 0. {
             return None;
         }
@@ -184,16 +191,22 @@ fn join_runs(rects: &mut Vec<ResidentRect>, axis: usize) {
     });
 }
 
-/// Spatial coverage and framebuffer sample coverage are independent. Closing
-/// a subpixel gap by rounding to a framebuffer column cannot prove geographic
-/// containment. Conversely, ideal touching edges alone do not prove which
-/// fragments survive GPU rasterization at the submitted camera.
+/// Phase-invariant display coverage proof.
+///
+/// The renderer may shift the displayed camera by up to ±0.5 drawable pixels
+/// (GPU pan-cache snap) and the frame-time governor may scale drawable
+/// dimensions down to 0.5× (doubling world meters per drawable pixel). A
+/// resident display skip must therefore hold across *every* sample phase and
+/// allowed drawable scale: each non-coincident exterior edge of an upper
+/// rectangle is inset by at least 1.5 camera pixels (plus mesh error and
+/// rounding) before testing world-space union coverage.
 pub(super) struct RectangleProof {
     pub footprint: Bounds,
     curved: bool,
+    tile_error: f64,
     resolution: Point,
     world_rects: Vec<Bounds>,
-    samples: Vec<SampleGrid>,
+    valid: bool,
 }
 
 impl RectangleProof {
@@ -209,104 +222,50 @@ impl RectangleProof {
         let world = 2. * camera::CAP;
         let first = ((camera.bounds[0] - footprint[2]) / world).ceil();
         let last = ((camera.bounds[2] - footprint[0]) / world).floor();
-        let mut samples = Vec::new();
-        // On a many-world camera use the generic guarded geometry path. Never
-        // certify thousands of copies based on the rounding in a single copy.
-        if last - first <= 2. && first <= last {
-            for i in 0..=(last - first) as usize {
-                let copy = first + i as f64;
-                let margin = if copy != 0.
-                    || camera.bounds[0] < -camera::CAP
-                    || camera.bounds[2] > camera::CAP
-                {
-                    1.
-                } else {
-                    0.25
-                };
-                let mut sample = SampleGrid {
-                    origin: [camera.bounds[0] - copy * world, camera.bounds[1]],
-                    resolution,
-                    size: [f64::from(camera.width), f64::from(camera.height)],
-                    margin,
-                    target: [0.; 4],
-                    covered: Vec::new(),
-                };
-                sample.target = sample.centers(footprint, -margin - tile.error);
-                samples.push(sample);
-            }
-        }
+        // On a many-world camera use the generic guarded geometry path.
+        let valid = last - first <= 2. && first <= last;
         Self {
             footprint,
             curved: rect.is_none(),
+            tile_error: tile.error,
             resolution,
             world_rects: Vec::new(),
-            samples,
+            valid,
         }
     }
 
     pub fn add(&mut self, rect: &ResidentRect) -> bool {
-        if self.samples.is_empty() || !touches(rect.bounds, self.footprint) {
+        if !self.valid || !touches(rect.bounds, self.footprint) {
             return false;
         }
         let mut inner = rect.bounds;
-        if self.curved {
-            // Include uncertainty of both projections. The lower box is already
-            // padded by footprint_bounds. This shrink protects the upper edge.
-            let round =
-                4. * f64::from(f32::EPSILON) * (inner[2] - inner[0]).max(inner[3] - inner[1]);
-            for axis in 0..2 {
-                let pad = rect.error * self.resolution[axis] + round;
-                inner[axis] += pad;
-                inner[axis + 2] -= pad;
+        let round = 4. * f64::from(f32::EPSILON) * (inner[2] - inner[0]).max(inner[3] - inner[1]);
+        // 1.5 camera pixels covers ±0.5 drawable-pixel pan-cache snap at 0.5×
+        // governor scale (1.0 camera px) plus rasterization edge uncertainty.
+        let margin = 1.5;
+        for side in 0..4 {
+            // Bit-identical packed GPU edges on axis-aligned rasters are
+            // invariant under every camera phase and drawable scale.
+            if !self.curved && rect.bounds[side] == self.footprint[side] {
+                continue;
+            }
+            let axis = side % 2;
+            let pad = (margin + rect.error + self.tile_error) * self.resolution[axis] + round;
+            if side < 2 {
+                inner[side] += pad;
+            } else {
+                inner[side] -= pad;
             }
         }
         if empty(inner) {
             return false;
         }
         self.world_rects.push(inner);
-        let mut full = contains(inner, self.footprint);
-        for sample in &mut self.samples {
-            let b = sample.centers(rect.bounds, sample.margin + rect.error);
-            if !empty(b) {
-                sample.covered.push(b);
-            }
-            full &= empty(sample.target) || contains(b, sample.target);
-        }
-        full
+        contains(inner, self.footprint)
     }
 
     pub fn complete(&self) -> bool {
-        !self.samples.is_empty()
-            && union_covers(&self.world_rects, self.footprint)
-            && self
-                .samples
-                .iter()
-                .all(|s| empty(s.target) || union_covers(&s.covered, s.target))
-    }
-}
-
-/// Half-open integer ranges [i,j) describe *all* pixel centers, including
-/// subpixel guards. Adjacent upper tiles can jointly certify centers without
-/// requiring them to both own the no-sample interval between two centers.
-struct SampleGrid {
-    origin: Point,
-    resolution: Point,
-    size: Point,
-    margin: f64,
-    target: Bounds,
-    covered: Vec<Bounds>,
-}
-
-impl SampleGrid {
-    fn centers(&self, b: Bounds, inset: f64) -> Bounds {
-        let mut result = [0.; 4];
-        for i in 0..2 {
-            let lo = (b[i] - self.origin[i]) / self.resolution[i] - 0.5 + inset;
-            let hi = (b[i + 2] - self.origin[i]) / self.resolution[i] - 0.5 - inset;
-            result[i] = lo.ceil().clamp(0., self.size[i]);
-            result[i + 2] = (hi.floor() + 1.).clamp(0., self.size[i]);
-        }
-        result
+        self.valid && union_covers(&self.world_rects, self.footprint)
     }
 }
 

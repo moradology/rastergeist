@@ -204,13 +204,16 @@ fn curved_lower_under_resident_mercator_matches_every_pixel_and_sketch() {
         );
         assert_eq!(delta.stats.histogram, cold.stats.histogram);
         assert_eq!(delta.stats.sketch, cold.stats.sketch);
-        assert!(delta.stats.native.resident_hidden_tiles > 0);
-        assert!(delta.stats.bytes_ingested_blocks < cold.stats.bytes_ingested_blocks);
         if analytics {
+            // Analytics must never drop curved UTM tiles based on sampled mesh.error.
+            assert_eq!(delta.stats.native.resident_hidden_tiles, 0);
             assert!(delta.shadows > 0);
             assert!(delta.stats.sketch.as_ref().unwrap().valid_count > 0);
             assert!(delta.stats.sketch.as_ref().unwrap().invalid_count > 0);
+        } else {
+            assert!(delta.stats.native.resident_hidden_tiles > 0);
         }
+        assert!(delta.stats.bytes_ingested_blocks < cold.stats.bytes_ingested_blocks);
         eprintln!(
             "analytics={analytics} pixels={} spatial_skips={} valid={:?} bytes={} vs {}",
             delta.frame.len(),

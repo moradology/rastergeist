@@ -119,3 +119,90 @@ test("fallback uses a 64-tile display LRU inside the shared byte ledger", t => {
   assert.equal(r.tiles.size, 1);
   assert.ok(driver.bytes <= r.byteCap);
 });
+
+test("duplicate scene keys A/B/A follow the manifest resolved painter order", t => {
+  const { r, view, fill } = setup(t);
+  // Planner deduplicates A/B/A to its last visible occurrence: B at 1, A at 2.
+  view(["A", "B", "A"], [
+    { scene: 1, corners: rect(0, 4) },
+    { scene: 2, corners: rect(0, 4) },
+  ]);
+  fill(0, 1); // B = 1
+  fill(1, 2); // A = 2
+  r.commit();
+  assert.deepEqual(r.paintTiles.map(tile => tile.prefix), ["B", "A"]);
+  const hit = r.lookup(2, 2);
+  assert.equal(hit.value, 2);
+  assert.equal(hit.scene, 2);
+});
+
+test("pan-cache invalidates on warm Re-rank fallback commit and mosaic drawList changes", t => {
+  const driver = gpu(), gl = driver.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args), undefined, undefined, { panCache: true });
+  r.layer("mosaic", "b0");
+  t.after(() => {
+    r.dispose();
+    assert.equal(driver.live.size, 0);
+    assert.equal(driver.bytes, 0);
+  });
+  const view = (keys, records) => {
+    r.setScenes(keys);
+    r.manifest(mosaicManifest(records));
+  };
+  const fill = (id, value, y = 0, rows = 4) => {
+    const tile = r.visible[id];
+    const words = new Uint32Array(4 * rows).fill(value == null ? 0 : word(value));
+    r.upload([1, id, tile.ifd, tile.tx, 0, y, rows, 4, 4, 3], words);
+  };
+
+  // Seed scene A (opaque) and scene B (has nodata hole on row 3).
+  view(["A", "B"], [{ scene: 0, corners: rect(0, 4) }, { scene: 1, corners: rect(0, 4) }]);
+  fill(0, 10);
+  fill(1, 20, 0, 3);
+  fill(1, null, 3, 1);
+  r.commit(8, 8);
+  // Anchor the pan cache ring on the settled view.
+  const f0 = r.draw([0, 0, 4, 4], 8, 8, false);
+  assert.equal(f0.kind, "full");
+  assert.equal(r.pan.valid, true);
+
+  // Warm Re-rank drops A, leaving only B (already resident, zero uploads).
+  // While pendingView is true, A stays in paintTiles as fallback underneath B's nodata.
+  view(["B"], [{ scene: 0, corners: rect(0, 4) }]);
+  assert.equal(r.fallbackTiles.length, 1);
+  assert.deepEqual(r.paintTiles.map(tile => tile.prefix), ["A", "B"]);
+  // Draw preview into the ring (baking fallback A through B's nodata hole).
+  const fPreview = r.draw([0, 0, 4, 4], 8, 8, false);
+  assert.equal(fPreview.kind, "full");
+  assert.equal(r.pan.valid, true);
+
+  // Zero-upload commit settles the view and hides fallback A.
+  // The ring MUST invalidate so the next pan never shifts ghost pixels from A.
+  r.commit(8, 8);
+  assert.deepEqual(r.paintTiles.map(tile => tile.prefix), ["B"]);
+  assert.equal(r.pan.valid, false, "commit hiding fallback must invalidate pan cache");
+  const fAfter = r.draw([0.5, 0, 4.5, 4], 8, 8, false);
+  assert.equal(fAfter.kind, "full");
+  assert.equal(fAfter.miss, "drawList");
+
+  // Mosaic drawList invalidation: reorder scenes warm (both resident) and pan.
+  view(["A", "B"], [{ scene: 0, corners: rect(0, 4) }, { scene: 1, corners: rect(0, 4) }]);
+  r.commit(8, 8);
+  r.draw([0, 0, 4, 4], 8, 8, false);
+  assert.equal(r.pan.valid, true);
+  // Swap painter order B underneath A -> setScenes invalidates with "scenes".
+  view(["B", "A"], [{ scene: 0, corners: rect(0, 4) }, { scene: 1, corners: rect(0, 4) }]);
+  r.commit(8, 8);
+  assert.equal(r.pan.valid, false);
+  const fReorder = r.draw([0.5, 0, 4.5, 4], 8, 8, false);
+  assert.equal(fReorder.kind, "full");
+  assert.equal(fReorder.miss, "scenes");
+
+  // Mosaic drawList invalidation: same scenes, manifest changes drawn tiles -> "drawList".
+  assert.equal(r.pan.valid, true);
+  r.manifest(mosaicManifest([{ scene: 0, corners: rect(0, 4) }]));
+  assert.equal(r.pan.valid, false, "mosaic rebuildDrawTiles must invalidate pan cache");
+  const fDrawList = r.draw([1.0, 0, 5.0, 4], 8, 8, false);
+  assert.equal(fDrawList.kind, "full");
+  assert.equal(fDrawList.miss, "drawList");
+});

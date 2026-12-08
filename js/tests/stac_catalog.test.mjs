@@ -644,9 +644,9 @@ test("persistent prefetch ring extends on uncovered pans and stays quiet while t
   assert.deepEqual(boxes, [queryBbox(-4, -4, 8, 8), queryBbox(8, -4, 16, 8)]);
 });
 
-test("a viewport outside the Web Mercator world has no covered cells and issues no POST", async () => {
+test("a viewport outside the Web Mercator Y caps has no covered cells and issues no POST", async () => {
   const catalog = new LazyStacCatalog({ fetchImpl: () => { throw Error("unexpected STAC query"); } });
-  for (const view of [grid(8192, 10, 8200, 20), grid(-8300, 10, -8192, 20), grid(0, 8300, 5, 8310)]) {
+  for (const view of [grid(0, 8300, 5, 8310), grid(0, -8310, 5, -8300)]) {
     assert.equal(catalog.isCovered(view), false);
     for (const force of [false, true]) {
       const result = await catalog.ensureCoverage(view, { force });
@@ -655,6 +655,106 @@ test("a viewport outside the Web Mercator world has no covered cells and issues 
     }
   }
   assert.equal(catalog.cacheHits, 0);
+});
+
+test("antimeridian-crossing viewports and items split across both hemispheres consistently", async () => {
+  const CAP = 20037508.342789244;
+  const boxes = [];
+  const crossingItem = makeItem("anti", [179, -1, -179, 1], { cloud: 5 });
+  const catalog = new LazyStacCatalog({
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      const bbox = JSON.parse(init.body).bbox;
+      boxes.push(bbox);
+      return ok([crossingItem]);
+    },
+  });
+  const crossingView = [CAP - 1000, -500, CAP + 1000, 500];
+  const res = await catalog.ensureCoverage(crossingView);
+  assert.equal(res.fetched, true);
+  assert.equal(boxes.length, 2, "must query both eastern and western hemispheres");
+  assert.ok(boxes.some(([w, , e]) => w > 170 && e === 180), "queried eastern hemisphere");
+  assert.ok(boxes.some(([w, , e]) => w === -180 && e < -170), "queried western hemisphere");
+  assert.equal(catalog.isCovered(crossingView), true);
+  assert.deepEqual(catalog.visibleItems(crossingView).map((i) => i.id), ["anti"]);
+  // Adjacent world viewport wraps modulo 2*CAP into the canonical world.
+  const adjacent = [CAP + 100, -500, CAP + 900, 500];
+  assert.equal(catalog.isCovered(adjacent), true);
+  assert.deepEqual(catalog.visibleItems(adjacent).map((i) => i.id), ["anti"]);
+  // Exact equator conversion has zero floating-point drift.
+  const westOfEq = makeItem("south", [0, -1, 1, 0]);
+  catalog.addItems([westOfEq]);
+  assert.ok(catalog.visibleItems([0, 0, 100000, 100000]).some((i) => i.id === "south"));
+});
+
+test("truncated pages (limit=1 or next link) never satisfy child viewports, even via in-flight sharing", async () => {
+  const west = makeItem("west", [-130, 30, -110, 45], { cloud: 5 });
+  const east = makeItem("east", [10, 30, 30, 45], { cloud: 5 });
+  const world = [-20037508.342789244, -20037508.342789244, 20037508.342789244, 20037508.342789244];
+  const eastView = [1500000, 3800000, 2800000, 5200000];
+  let calls = 0;
+  const catalog = new LazyStacCatalog({
+    limit: 1,
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      calls++;
+      const [w] = JSON.parse(init.body).bbox;
+      if (w < 0) return ok([west], { numberMatched: 2 });
+      return ok([east], { numberMatched: 1 });
+    },
+  });
+  await catalog.ensureCoverage(world);
+  assert.equal(calls, 1);
+  // Exact identical world search reuses the truncated page.
+  assert.equal(catalog.isCovered(world), true);
+  // Child eastern viewport must NOT be considered covered by the truncated world search.
+  assert.equal(catalog.isCovered(eastView), false);
+  const child = await catalog.ensureCoverage(eastView);
+  assert.equal(child.fetched, true);
+  assert.equal(calls, 2);
+  assert.deepEqual(catalog.visibleItems(eastView).map((i) => i.id), ["east"]);
+
+  // Short page carrying a `next` link is also treated as truncated.
+  let nextCalls = 0;
+  const linked = new LazyStacCatalog({
+    limit: 10,
+    padFraction: 0,
+    fetchImpl: async () => {
+      nextCalls++;
+      return new Response(JSON.stringify({
+        type: "FeatureCollection",
+        features: [west],
+        links: [{ rel: "next", href: "https://example.test/next" }],
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  await linked.ensureCoverage(world);
+  assert.equal(linked.isCovered(eastView), false);
+  await linked.ensureCoverage(eastView);
+  assert.equal(nextCalls, 2);
+
+  // In-flight sharing with a truncated parent re-evaluates child waiter after parent settles.
+  let releaseParent;
+  let raceCalls = 0;
+  const racing = new LazyStacCatalog({
+    limit: 1,
+    padFraction: 0,
+    fetchImpl: async (_, init) => {
+      raceCalls++;
+      const [w] = JSON.parse(init.body).bbox;
+      if (w < 0) {
+        await new Promise((r) => { releaseParent = r; });
+        return ok([west], { numberMatched: 2 });
+      }
+      return ok([east], { numberMatched: 1 });
+    },
+  });
+  const pWorld = racing.ensureCoverage(world);
+  const pEast = racing.ensureCoverage(eastView);
+  releaseParent();
+  await Promise.all([pWorld, pEast]);
+  assert.equal(raceCalls, 2, "child waiter must issue its own POST once parent turns out truncated");
+  assert.deepEqual(racing.visibleItems(eastView).map((i) => i.id), ["east"]);
 });
 
 test("direct catalog builds remain ranked by default, with unfiltered painter order distinct from filter:{}", () => {
