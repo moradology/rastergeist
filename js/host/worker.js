@@ -375,7 +375,7 @@ function ensureWasm() {
       const rPtr = ex.rg_alloc(40);
       const sPtr = ex.rg_alloc(96);
       const hPtr = ex.rg_alloc(256);
-      const idPtr = ex.rg_alloc(MAX_SCENES * 8);
+      const idPtr = ex.rg_alloc(MAX_INPUTS * 8);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !eng) {
         throw new Error("WASM scratch allocation failed");
@@ -402,8 +402,7 @@ function abortActive() {
       try {
         const count = wasm.rg_native_completed_tiles(handle, ptr, capacity);
         for (const id of new Uint32Array(memory.buffer, ptr, count)) {
-          const t = native.visible[id];
-          if (t.genRows === t.h) t.complete = true;
+          native.commitTile(id);
         }
       } finally {
         wasm.rg_free(ptr, 4 * capacity);
@@ -536,7 +535,7 @@ self.onmessage = async (ev) => {
       height: canvas.height,
       bounds: curBounds,
       counters: liveCounters(), totals,
-      tiles: native.visible.map((t) => ({ key: t.key, rows: t.readyRows })),
+      tiles: native.visible.map((t) => ({ key: native.mosaic ? t.key : t.coord, rows: t.readyRows })),
     }, [pixels.buffer]);
     return;
   }
@@ -595,8 +594,6 @@ async function runQuery(msg) {
 
   const {
     type,
-    inputs = msg.scenes ?? msg.inputs,
-    sources = inputs?.map(i => i.url),
     irBytes,
     ifd = 0,
     x0 = 0,
@@ -619,11 +616,18 @@ async function runQuery(msg) {
   } = msg;
 
   const mosaic = type === "nativeMosaic3857";
-  const limit = mosaic ? MAX_SCENES : MAX_INPUTS;
-  if (sources.length > limit) {
-    self.postMessage({ type: "error", message: `Too many sources (${sources.length} > ${limit})` });
-    return;
+  const scenes = mosaic ? (msg.scenes ?? msg.inputs ?? msg.sources?.map(url => ({ url }))) : null;
+  if (mosaic && (!Array.isArray(scenes) || !scenes.length || scenes.length > MAX_SCENES)) {
+    throw Error("Invalid number of mosaic scenes");
   }
+  const groups = scenes?.map(scene => scene.inputs ?? [scene]);
+  if (groups?.some(g => !Array.isArray(g) || !g.length || g.length > MAX_INPUTS)) {
+    throw Error("Invalid number of inputs in a mosaic scene");
+  }
+  const inputs = groups ? groups.flat() : msg.inputs;
+  const sources = mosaic ? inputs.map(i => i.url) : (msg.sources ?? inputs?.map(i => i.url));
+  if (!Array.isArray(sources) || sources.some(url => typeof url !== "string" || !url) ||
+      (!mosaic && sources.length > MAX_INPUTS)) throw Error("Invalid source list");
 
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
@@ -642,7 +646,11 @@ async function runQuery(msg) {
   }
   lastSlow = slowMo;
   const srcIds = sources.map((url, i) => getOrAssignSourceId(url, inputs?.[i]?.revision ?? msg.sourceRevision));
-  const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i]?.band ?? 0]);
+  const bindings = srcIds.flatMap((id, i) => {
+    const band = inputs?.[i]?.band ?? 0;
+    if (!Number.isInteger(band) || band < 0 || band > 65535) throw Error("Invalid source band");
+    return [id, band];
+  });
   if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
     native ??= new NativeRenderer(gl, createTex);
@@ -650,7 +658,14 @@ async function runQuery(msg) {
     resize(width, height);
     curBounds = bounds;
     native.mosaic = mosaic;
-    native.layer(type + "/" + bindings.join(","), replay + "/" + irBytes.join(","));
+    let offset = 0;
+    const sceneBindings = groups ? groups.map(group => {
+      const end = offset + group.length * 2;
+      const identity = JSON.stringify(bindings.slice(offset, end));
+      offset = end;
+      return identity;
+    }) : [JSON.stringify(bindings)];
+    native.layer(type, JSON.stringify([replay, Array.from(irBytes)]), sceneBindings);
     if (cold || shouldReplay) requestDraw();
     updateStyle({vmin, vmax, rampKind, resample});
     native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
@@ -671,7 +686,7 @@ async function runQuery(msg) {
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
   if (sources.length) applyCoalescing(sources[0]);
 
-  new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
+  if (!nativeMode) new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
   const t0 = performance.now();
   wasmCpuMs = 0;
@@ -685,7 +700,6 @@ async function runQuery(msg) {
   let qid = 0;
   try {
     if (nativeMode) {
-      new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
       const have = native.have();
       const size = have.length * 4;
       const ptr = wasm.rg_alloc(size);
@@ -693,21 +707,29 @@ async function runQuery(msg) {
         if (size && !ptr) throw Error("Failed to allocate native resident list");
         if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
         if (mosaic) {
-          const bytes = srcIds.length * 32;
+          const boxBytes = scenes.length * 32;
+          const bytes = boxBytes + 4 * (scenes.length + bindings.length);
           const boxes = wasm.rg_alloc(bytes);
-          if (!boxes) throw Error("Failed to allocate scene envelopes");
+          if (!boxes) throw Error("Failed to allocate mosaic scene records");
           try {
-            const dst = new Float64Array(memory.buffer, boxes, srcIds.length * 4);
-            srcIds.forEach((_, i) => {
-              const b = inputs?.[i]?.bounds3857 ?? [NaN, NaN, NaN, NaN];
+            const counts = boxes + boxBytes;
+            const pairs = counts + scenes.length * 4;
+            const dst = new Float64Array(memory.buffer, boxes, scenes.length * 4);
+            scenes.forEach((scene, i) => {
+              const b = scene.bounds3857 ?? [NaN, NaN, NaN, NaN];
               if (b.length !== 4) throw Error("Invalid scene envelope");
               dst.set(b, 4 * i);
             });
-            qid = wasm.rg_submit_native_mosaic_3857(handle, srcIdsPtr, srcIds.length, boxes,
-              ...bounds, width, height, irPtr, irBytes.byteLength, ptr, have.length / 4);
+            new Uint32Array(memory.buffer, counts, scenes.length).set(groups.map(g => g.length));
+            new Uint32Array(memory.buffer, pairs, bindings.length).set(bindings);
+            qid = wasm.rg_submit_native_mosaic_3857_v2(handle, pairs, srcIds.length, counts,
+              scenes.length, boxes, ...bounds, width, height, irPtr, irBytes.byteLength, ptr, have.length / 4);
           } finally { wasm.rg_free(boxes, bytes); }
-        } else qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
-          irPtr, irBytes.byteLength, ptr, have.length / 3);
+        } else {
+          new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+          qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
+            irPtr, irBytes.byteLength, ptr, have.length / 3);
+        }
       } finally {
         wasm.rg_free(ptr, size);
       }
@@ -781,6 +803,7 @@ async function runQuery(msg) {
   let firstEmitMs = null;
   let totalBytesIn = 0;
   let httpGets = 0;
+  const fetchedUrls = testHooks ? new Set() : null;
   let fragsEmitted = 0;
   let lastProgressPost = 0;
   let done = false;
@@ -813,10 +836,12 @@ async function runQuery(msg) {
         const len = dv.getBigUint64(24, true);
         httpGets++;
         totals.httpGets++;
+        const url = sourceIdToUrl.get(sourceId);
+        fetchedUrls?.add(url);
         startFetch(
           runId,
           fetchId,
-          sourceIdToUrl.get(sourceId),
+          url,
           offset,
           len,
           viewSeen ? throttleMbps : 0,
@@ -938,6 +963,7 @@ async function runQuery(msg) {
         const histogram = Array.from(new Uint32Array(memory.buffer, histPtr, nbins));
         self.postMessage({
           type: "done",proof:liveCounters(),stripBytes,
+          ...(fetchedUrls && { fetchedUrls: [...fetchedUrls] }),
           elapsedMs,
           firstEmitMs,
           totalBytesIn,

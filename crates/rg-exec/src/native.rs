@@ -71,65 +71,184 @@ impl NativeStats {
     }
 }
 
-use super::{Action, FetchId, SourceId};
-use std::collections::{BTreeMap, VecDeque};
+use super::{Action, FetchId, FetchKind, SourceId};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// One cursor for metadata and tile GETs. Reservations last until fetch_end;
-/// queued spans never occupy an HTTP slot.
+/// The cursor breaks ties among waiting scenes with equally many active GETs.
+/// The engine's range table is authoritative across metadata, tile admission
+/// waves and transport reconfiguration.
 pub(super) struct SceneSlots {
-    order: Vec<SourceId>,
-    cursor: usize,
-    active: BTreeMap<FetchId, SourceId>,
-    cap: usize,
+    source_scene: BTreeMap<SourceId, usize>,
+    tile_scenes: Vec<usize>,
+    next_scene: usize,
 }
 
 impl SceneSlots {
-    pub fn new(sources: impl Iterator<Item = SourceId>, cap: usize) -> Self {
-        let mut order = vec![];
-        for source in sources {
-            if !order.contains(&source) {
-                order.push(source);
+    pub fn new<'a>(scenes: impl Iterator<Item = &'a rg_plan::MosaicScene>) -> Self {
+        let mut source_scene = BTreeMap::new();
+        for (scene, spec) in scenes.enumerate() {
+            for input in &spec.inputs {
+                // A shared physical source consumes just one slot per GET.
+                source_scene.entry(input.source).or_insert(scene);
             }
         }
         Self {
-            order,
-            cursor: 0,
-            active: BTreeMap::new(),
-            cap: cap.clamp(1, 6),
+            source_scene,
+            tile_scenes: Vec::new(),
+            next_scene: 0,
         }
     }
 
-    pub fn finish(&mut self, id: FetchId) {
-        self.active.remove(&id);
+    pub fn begin_tiles(&mut self, tile_scenes: Vec<usize>) {
+        self.tile_scenes = tile_scenes;
+        self.next_scene = 0;
     }
 
-    pub fn dispatch(&mut self, pending: &mut VecDeque<Action>) -> Option<Action> {
+    // A source can appear in multiple scenes with different bands or IFDs.
+    // Attribute a merged range once, to the first tile in execution order
+    // which needs any of its blocks.
+    pub fn scene_for_span(&self, plan: &rg_plan::Plan, span: &rg_plan::CoalescedRange) -> usize {
+        let first = span
+            .blocks
+            .iter()
+            .map(|b| plan.blocks[&b.key].use_positions[0])
+            .min()
+            .unwrap();
+        let tile = plan.units[first].native_tile.unwrap();
+        self.tile_scenes[tile.tile_id as usize]
+    }
+
+    fn owner(&self, range: &FetchKind) -> usize {
+        match range {
+            FetchKind::CoalescedBlocks {
+                scene: Some(scene), ..
+            } => *scene,
+            FetchKind::Metadata { source, .. } | FetchKind::CoalescedBlocks { source, .. } => {
+                self.source_scene.get(source).copied().unwrap_or(usize::MAX)
+            }
+        }
+    }
+
+    pub fn dispatch(
+        &mut self,
+        pending: &mut VecDeque<Action>,
+        ranges: &BTreeMap<FetchId, FetchKind>,
+        cap: usize,
+    ) -> Option<Action> {
         if !matches!(pending.front()?, Action::Fetch { .. }) {
             return pending.pop_front();
         }
-        if self.active.len() == self.cap {
+
+        // Join queued actions to the authoritative range table by ID. Anything
+        // still in the table and absent from the queue is with the host, even
+        // if its source wasn't selected for this scene roster.
+        let mut waiting = BTreeMap::new();
+        let mut queued_ids = BTreeSet::new();
+        let mut pos = 0;
+        pending.retain(|action| {
+            if let Action::Fetch { id, .. } = action {
+                let Some(range) = ranges.get(id) else {
+                    return false;
+                };
+                if !queued_ids.insert(*id) {
+                    return false;
+                }
+                waiting.entry(self.owner(range)).or_insert((0usize, pos));
+            }
+            pos += 1;
+            true
+        });
+        if !matches!(pending.front()?, Action::Fetch { .. }) {
+            return pending.pop_front();
+        }
+        if ranges.len() - queued_ids.len() >= cap {
             return None;
         }
-        let n = self.order.len();
-        let quota = self.cap.div_ceil(n.max(1));
-        for offset in 0..n {
-            let i = (self.cursor + offset) % n;
-            let scene = self.order[i];
-            if self.active.values().filter(|&&s| s == scene).count() >= quota {
+        for (id, range) in ranges {
+            if queued_ids.contains(id) {
                 continue;
             }
-            if let Some(pos) = pending
-                .iter()
-                .position(|a| matches!(a, Action::Fetch { source,.. } if *source == scene))
-            {
-                let action = pending.remove(pos)?;
-                if let Action::Fetch { id, .. } = action {
-                    self.active.insert(id, scene);
-                }
-                self.cursor = (i + 1) % n;
-                return Some(action);
+            if let Some((active, _)) = waiting.get_mut(&self.owner(range)) {
+                *active += 1;
             }
         }
-        None
+
+        // Max-min fair allocation: give the next free slot to the waiting scene
+        // with the fewest live requests. Once its queue drains, any unused
+        // share immediately goes to the remaining scenes.
+        let (&scene, &(_, pos)) = waiting
+            .iter()
+            .min_by_key(|&(&scene, &(active, _))| (active, scene < self.next_scene, scene))?;
+        self.next_scene = scene.wrapping_add(1);
+        pending.remove(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rg_plan::MosaicScene;
+
+    #[test]
+    fn fresh_cursor_counts_live_ranges_and_groups_bands_per_scene() {
+        let scenes = [[1, 2], [3, 3]].map(|ids| MosaicScene {
+            inputs: ids.map(|id| InputBinding::auto(SourceId(id), 0)).to_vec(),
+            bounds: None,
+        });
+        // Two requests for the first scene have already reached the host.
+        // Ranges three and four have been admitted but are still queued.
+        let mut ranges = BTreeMap::new();
+        let mut pending = VecDeque::new();
+        for (id, source) in [(1, 1), (2, 2), (3, 2), (4, 3)] {
+            let (id, source) = (FetchId(id), SourceId(source));
+            ranges.insert(
+                id,
+                FetchKind::Metadata {
+                    source,
+                    offset: 0,
+                    buf: vec![],
+                },
+            );
+            if id.0 >= 3 {
+                pending.push_back(Action::Fetch {
+                    id,
+                    source,
+                    offset: 0,
+                    len: 1,
+                });
+            }
+        }
+        // A late callback/cancel can leave an action for an obsolete ID.
+        pending.push_front(Action::Fetch {
+            id: FetchId(99),
+            source: SourceId(99),
+            offset: 0,
+            len: 1,
+        });
+        // Simulate a live orphan which doesn't belong to this roster. It
+        // consumes a global slot until its completion regardless of ownership.
+        ranges.insert(
+            FetchId(5),
+            FetchKind::Metadata {
+                source: SourceId(55),
+                offset: 0,
+                buf: vec![],
+            },
+        );
+        let mut slots = SceneSlots::new(scenes.iter());
+        assert!(slots.dispatch(&mut pending, &ranges, 3).is_none());
+        assert_eq!(pending.len(), 2);
+        ranges.remove(&FetchId(5));
+        assert!(slots.dispatch(&mut pending, &ranges, 2).is_none());
+        assert!(matches!(
+            slots.dispatch(&mut pending, &ranges, 3),
+            Some(Action::Fetch { id: FetchId(4), .. })
+        ));
+        assert!(slots.dispatch(&mut pending, &ranges, 3).is_none());
+        ranges.remove(&FetchId(4));
+        assert!(matches!(
+            slots.dispatch(&mut pending, &ranges, 3),
+            Some(Action::Fetch { id: FetchId(3), .. })
+        ));
     }
 }

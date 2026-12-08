@@ -18,7 +18,7 @@ pub use camera::{
     plan_native_view_with_budget,
 };
 mod mosaic;
-pub use mosaic::{MosaicPlan, MosaicScene};
+pub use mosaic::{MosaicPlan, MosaicResidency, MosaicScene};
 mod native;
 pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
 
@@ -57,14 +57,14 @@ pub enum PlanError {
 }
 
 /// How to select an overview IFD for an input source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IfdChoice {
     Fixed(u16),
     Auto,
 }
 
 /// Binding of one expression input slot (`0, 1, ...`) to a `(source, ifd, band)`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InputBinding {
     pub source: SourceId,
     pub ifd: u16,

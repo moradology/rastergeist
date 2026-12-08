@@ -4,23 +4,74 @@ const CAP = Math.PI * 6378137;
 const WORLD = 2 * CAP;
 const BG = [0.043, 0.059, 0.090];
 const vertex = `#version 300 es
-layout(location=0) in vec2 a_off;
-layout(location=1) in vec2 a_px;
-uniform vec2 u_origin, u_scale;
-out vec2 v_px;
+precision highp float;
+precision highp int;
+layout(location=0) in uvec3 a_triangle;
+layout(location=1) in float a_corner;
+uniform highp sampler2D u_vertices;
+uniform vec2 u_origin, u_originLow, u_scale, u_half;
+flat out vec4 v_a, v_b, v_c;
+vec4 vertexAt(uint i) {
+  uint w = uint(textureSize(u_vertices, 0).x);
+  vec4 v = texelFetch(u_vertices, ivec2(i % w, i / w), 0);
+  // Recover the roundoff from adding a tile-local f32 offset to the high
+  // part of its camera-relative f64 origin. Round the common endpoint once.
+  vec2 sum = u_origin + v.xy;
+  vec2 added = sum - u_origin;
+  vec2 residual = (u_origin - (sum - added)) + (v.xy - added);
+  vec2 relative = sum + (residual + u_originLow);
+  return vec4(relative * u_scale, v.zw);
+}
 void main() {
-  v_px = a_px;
-  gl_Position = vec4((u_origin + a_off) * u_scale, 0., 1.);
+  v_a = vertexAt(a_triangle.x);
+  v_b = vertexAt(a_triangle.y);
+  v_c = vertexAt(a_triangle.z);
+  // Rasterize a conservative box. The fragment shader owns the unsnapped
+  // triangle, so a hardware subpixel snap cannot lose a curved boundary pixel.
+  vec2 lo = min(v_a.xy, min(v_b.xy, v_c.xy)) - .5;
+  vec2 hi = max(v_a.xy, max(v_b.xy, v_c.xy)) + .5;
+  int corner = int(a_corner);
+  vec2 p = vec2((corner & 1) == 0 ? lo.x : hi.x,
+                (corner & 2) == 0 ? lo.y : hi.y);
+  gl_Position = vec4(p / u_half - 1., 0., 1.);
+}`;
+const ownership = `
+flat in vec4 v_a, v_b, v_c;
+uniform vec2 u_size;
+float det2(vec2 a, vec2 b) { return a.x*b.y - a.y*b.x; }
+// Use the same anchor when evaluating either orientation of a shared edge.
+float edge(vec2 a, vec2 b, vec2 p) {
+  bool forward = a.x < b.x || (a.x == b.x && a.y <= b.y);
+  return forward ? det2(b-a, p-a) : -det2(a-b, p-b);
+}
+bool inside(float side, vec4 a, vec4 b, float winding) {
+  if (side != 0.) return side * winding > 0.;
+  // TIFF rectangles are half open on their right and lower pixel edges.
+  if (a.z == b.z && (a.z == 0. || a.z == u_size.x)) return a.z == 0.;
+  if (a.w == b.w && (a.w == 0. || a.w == u_size.y)) return a.w == 0.;
+  vec2 d = (b.xy-a.xy) * winding;
+  return d.y > 0. || (d.y == 0. && d.x < 0.);
+}
+vec2 tilePixel() {
+  vec2 p = gl_FragCoord.xy;
+  float area = edge(v_a.xy, v_b.xy, v_c.xy);
+  float ab = edge(v_a.xy, v_b.xy, p);
+  float bc = edge(v_b.xy, v_c.xy, p);
+  float ca = edge(v_c.xy, v_a.xy, p);
+  float winding = sign(area);
+  if (area == 0. || !inside(ab, v_a, v_b, winding) ||
+      !inside(bc, v_b, v_c, winding) || !inside(ca, v_c, v_a, winding)) discard;
+  return v_a.zw + ((v_b.zw-v_a.zw)*ca + (v_c.zw-v_a.zw)*ab) / area;
 }`;
 const data = `#version 300 es
 precision highp float;
 precision highp sampler2D;
-in vec2 v_px;
+${ownership}
 uniform sampler2D u_tile, u_lut;
-uniform vec2 u_size, u_ramp;
+uniform vec2 u_ramp;
 uniform vec3 u_bg;
 uniform float u_ready;
-uniform bool u_bilinear, u_mosaic, u_coverage;
+uniform bool u_bilinear, u_revealLower, u_coverage;
 out vec4 color;
 vec2 tap(ivec2 at, float weight) {
   vec2 pair = texelFetch(u_tile, at + 1, 0).rg;
@@ -30,11 +81,12 @@ vec2 tap(ivec2 at, float weight) {
   return vec2(pair.r * weight, weight);
 }
 void main() {
+  vec2 v_px = tilePixel();
   ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
   if (float(own.y) >= u_ready) discard;
   if (u_coverage) { color = vec4(0.); return; }
   vec2 samplePair = texelFetch(u_tile, own+1, 0).rg;
-  if (samplePair.g < 0.5) { if (u_mosaic) discard; color = vec4(u_bg, 1.); return; }
+  if (samplePair.g < 0.5) { if (u_revealLower) discard; color = vec4(u_bg, 1.); return; }
   float value = samplePair.r;
   if (u_bilinear) {
     vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
@@ -50,13 +102,13 @@ void main() {
 }`;
 const overlay = `#version 300 es
 precision highp float;
-in vec2 v_px;
-uniform vec2 u_size;
+${ownership}
 uniform float u_cells, u_ready;
 uniform vec3 u_strip;
 out vec4 color;
 void over(vec3 rgb,float a) { color = vec4(rgb*a,a) + color*(1.-a); }
 void main() {
+  vec2 v_px = tilePixel();
   vec2 scale = 1. / max(vec2(length(vec2(dFdx(v_px.x),dFdy(v_px.x))),
                                length(vec2(dFdx(v_px.y),dFdy(v_px.y)))),vec2(1e-6));
   vec3 tint = vec3(.22,.74,.97), amber = vec3(.984,.749,.141);
@@ -107,8 +159,11 @@ export class NativeRenderer {
     this.data = program(gl, data);
     this.overlay = program(gl, overlay);
     this.lut = createTexture(gl.RGBA8, 256, 1);
+    this.mosaic = false;
+    this.layers = [];
     this.tiles = new Map();
     this.shared = new Map();
+    this.corners = buffer(gl, gl.ARRAY_BUFFER, Uint8Array.of(0, 1, 2, 3));
     this.visible = [];
     this.sceneLayers = [];
     this.bytes = 0;
@@ -116,17 +171,15 @@ export class NativeRenderer {
     this.byteCap = this.defaultByteCap;
   }
 
-  layer(sources, expr) {
-    if (expr !== this.expr || sources !== this.sources) {
+  layer(type, expr, bindings) {
+    const layers = bindings.map(binding => JSON.stringify([binding, expr]));
+    if (type !== this.type || layers.length !== this.layers.length ||
+        layers.some((layer, i) => layer !== this.layers[i])) {
       this.visible = [];
       this.sceneLayers = [];
-      for (const [key, t] of this.tiles) {
-        if (sources !== this.sources) this.evict(key, t);
-        else this.dropTexture(t);
-      }
     }
-    this.sources = sources;
-    this.expr = expr;
+    this.type = type;
+    this.layers = layers;
   }
 
   style(min, max, bilinear, lut) {
@@ -145,7 +198,7 @@ export class NativeRenderer {
     this.bytes -= t.textureBytes;
     t.tex = t.edges = null;
     t.complete = false;
-    t.genRows = t.readyRows = 0;
+    t.readyRows = 0;
     t.flash = -Infinity;
   }
 
@@ -153,23 +206,32 @@ export class NativeRenderer {
   // ranges finish successfully (edge-tile padding can still fail to decode).
   commit() {
     this.streaming = false;
-    for (const t of this.visible) {
-      if (t.genRows === t.h) t.complete = true;
-    }
+    for (const id of this.visible.keys()) this.commitTile(id);
   }
 
-  key(scene, ifd, tx, ty) {
-    return (this.mosaic ? [scene, ifd, tx, ty] : [ifd, tx, ty]).join("/");
+  commitTile(id) {
+    const t = this.visible[id];
+    if (t && this.streamRows[id] === t.h) t.complete = true;
+  }
+
+  key(layer, ifd, tx, ty) {
+    return layer + "/" + [ifd, tx, ty].join("/");
   }
 
   have() {
-    const keys = [];
+    const byLayer = new Map();
     for (const t of this.tiles.values()) {
-      if (t.complete) {
-        if (this.mosaic) keys.push(t.scene);
+      if (!t.complete) continue;
+      if (!byLayer.has(t.layer)) byLayer.set(t.layer, []);
+      byLayer.get(t.layer).push(t);
+    }
+    const keys = [];
+    this.layers.forEach((layer, scene) => {
+      for (const t of byLayer.get(layer) ?? []) {
+        if (this.mosaic) keys.push(scene);
         keys.push(t.ifd, t.tx, t.ty);
       }
-    }
+    });
     return keys;
   }
 
@@ -183,6 +245,7 @@ export class NativeRenderer {
   dispose() {
     this.clear();
     for (const g of this.shared.values()) this.gl.deleteBuffer(g.buffer);
+    this.gl.deleteBuffer(this.corners);
     this.gl.deleteTexture(this.lut);
     this.gl.deleteProgram(this.data.p);
     this.gl.deleteProgram(this.overlay.p);
@@ -190,7 +253,7 @@ export class NativeRenderer {
 
   dropGeometry(t) {
     const gl = this.gl;
-    gl.deleteBuffer(t.vbo ?? null);
+    gl.deleteTexture(t.vertices ?? null);
     gl.deleteBuffer(t.ebo ?? null);
     gl.deleteVertexArray(t.vao ?? null);
     if (t.grid && --t.grid.refs === 0) {
@@ -198,7 +261,7 @@ export class NativeRenderer {
       this.shared.delete(t.cells);
     }
     this.bytes -= t.geometryBytes;
-    t.grid = t.vao = t.vbo = t.ebo = t.cells = null;
+    t.grid = t.vao = t.vertices = t.ebo = t.cells = null;
     t.geometryBytes = 0;
   }
 
@@ -218,33 +281,48 @@ export class NativeRenderer {
         }
       }
       const words = Uint16Array.from(indices);
-      this.shared.set(n, { words, refs: 0, buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words) });
+      this.shared.set(n, { words, refs: 0, buffer: buffer(this.gl, this.gl.ARRAY_BUFFER, words) });
     }
     return this.shared.get(n);
   }
 
   manifest(bytes) {
-    this.streaming = true;
+    this.streaming = false;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
-    const count = word(0), vertexBase = 24 + 80 * count;
-    const indexBase = vertexBase + 16 * word(20);
+    const versioned = word(0) === 0x52474d32;
+    if (versioned !== this.mosaic || (versioned && word(4) !== 2)) {
+      throw Error("Unsupported native manifest version for this query");
+    }
+    const prefix = versioned ? 8 : 0, records = prefix + 24, stride = versioned ? 84 : 80;
+    const sceneAt = p => versioned ? word(p + 80) : 0;
+    const count = word(prefix), vertexBase = records + stride * count;
+    const indexBase = vertexBase + 16 * word(prefix + 20);
+    // At least 2048 texels per axis are guaranteed by WebGL2. Choose the
+    // minimum rectangle with that row count (matches TileMesh::gpu_bytes).
+    const vertexShape = nv => {
+      const rows = Math.ceil(nv / 2048);
+      return [Math.ceil(nv / rows), rows];
+    };
     // Reserve the new visible set before allocating. Evict offscreen results in
     // Map order so a pan never needs both full working sets at once.
-    const wanted = new Set();
+    const wanted = new Map();
     let required = 0;
     for (let i = 0; i < count; i++) {
-      const p = 24 + i * 80;
-      const key = this.key(word(p + 72) >>> 1, word(p + 4), word(p + 8), word(p + 12));
-      wanted.add(key);
-      const cached = this.tiles.get(key);
-      if (cached && cached.cells !== word(p + 76)) this.dropGeometry(cached);
-      required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + word(p + 44) * 16 + word(p + 52) * 2;
+      const p = records + i * stride;
+      const layer = this.layers[sceneAt(p)];
+      if (layer === undefined) throw Error("Unknown scene in native manifest");
+      const key = this.key(layer, word(p + 4), word(p + 8), word(p + 12));
+      if (wanted.has(key)) continue;
+      wanted.set(key, word(p + 76));
+      const [columns, rows] = vertexShape(word(p + 44));
+      required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + columns * rows * 16 + word(p + 52) * 2;
     }
     if (required > this.byteCap) throw Error("Visible native tiles exceed the GPU cache budget");
     let retained = required;
     for (const [key, t] of this.tiles) {
       if (!wanted.has(key)) retained += t.geometryBytes + (t.tex ? t.textureBytes : 0);
+      else if (wanted.get(key) !== t.cells) this.dropGeometry(t);
     }
     for (const [key, t] of this.tiles) {
       if (retained <= this.byteCap) break;
@@ -253,28 +331,29 @@ export class NativeRenderer {
         this.evict(key, t);
       }
     }
-    this.cells = word(4);
+    this.cells = word(prefix + 4);
     this.underlayIfd = null;
-    this.rowStreaming = !!word(12);
-    this.ifd = word(16);
+    this.rowStreaming = !!word(prefix + 12);
+    this.ifd = word(prefix + 16);
     this.visible = [];
     this.sceneLayers = [];
+    this.streamRows = Array(count).fill(0);
+    const sceneLayers = new Map();
     for (let i = 0; i < count; i++) {
-      const p = 24 + i * 80, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
-      const scene = word(p + 72) >>> 1, coarse = (word(p + 72) & 1) === 1;
-      const w = word(p + 16), h = word(p + 20), key = this.key(scene, ifd, tx, ty);
+      const p = records + i * stride, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
+      const scene = sceneAt(p), coarse = word(p + 72) === 1, layer = this.layers[scene];
+      const w = word(p + 16), h = word(p + 20), key = this.key(layer, ifd, tx, ty);
       const nv = word(p + 44), ni = word(p + 52), cells = word(p + 76);
       if (coarse) this.underlayIfd = ifd;
       let t = this.tiles.get(key);
       if (!t) {
         t = {
-          key, scene,
+          key, layer, coord: [ifd, tx, ty].join("/"),
           ifd,
           tx,
           ty,
           w,
           h,
-          genRows: 0,
           readyRows: 0,
           flash: -Infinity,
           geometryBytes: 0,
@@ -292,11 +371,15 @@ export class NativeRenderer {
         const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
         t.vao = gl.createVertexArray();
         gl.bindVertexArray(t.vao);
-        t.vbo = buffer(gl, gl.ARRAY_BUFFER, verts);
-        for (const a of [0, 1]) {
-          gl.enableVertexAttribArray(a);
-          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 16, 8 * a);
+        const [columns, rows] = vertexShape(nv);
+        t.vertices = this.texture(gl.RGBA32F, columns, rows);
+        let pixels = verts;
+        if (columns * rows !== nv) {
+          pixels = new Float32Array(columns * rows * 4);
+          pixels.set(verts);
         }
+        gl.bindTexture(gl.TEXTURE_2D, t.vertices);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, columns, rows, gl.RGBA, gl.FLOAT, pixels);
         const grid = ni === cells * cells * 6 ? this.grid(cells) : null;
         const regular = grid && idx.every((v, j) => v === grid.words[j]);
         if (regular) {
@@ -306,11 +389,17 @@ export class NativeRenderer {
           gl.deleteBuffer(grid.buffer);
           this.shared.delete(cells);
         }
-        t.ebo = regular ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
+        t.ebo = regular ? null : buffer(gl, gl.ARRAY_BUFFER, idx);
+        gl.bindBuffer(gl.ARRAY_BUFFER, t.ebo ?? grid.buffer);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribIPointer(0, 3, gl.UNSIGNED_SHORT, 6, 0);
+        gl.vertexAttribDivisor(0, 1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.corners);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 1, gl.UNSIGNED_BYTE, false, 0, 0);
         gl.bindVertexArray(null);
         // Charge a full index buffer per tile, as the Rust planner does.
-        t.geometryBytes = verts.byteLength + idx.byteLength;
+        t.geometryBytes = pixels.byteLength + idx.byteLength;
         this.bytes += t.geometryBytes;
         t.ni = ni;
         t.cells = cells;
@@ -326,27 +415,23 @@ export class NativeRenderer {
         this.neighbours(t, (other, dx, dy) => this.copyEdge(other, t, -dx, -dy, 0, other.readyRows));
         this.bytes += t.textureBytes;
       }
-      t.coarse = coarse;
-      t.genRows = 0;
       this.tiles.delete(key);
       this.tiles.set(key, t);
       this.visible[id] = t;
-    }
-    if (this.mosaic) {
-      const layers = new Map();
-      for (const t of this.visible) {
-        if (!layers.has(t.scene)) layers.set(t.scene, { coarse: [], fine: [] });
-        layers.get(t.scene)[t.coarse ? "coarse" : "fine"].push(t);
+      if (this.mosaic) {
+        if (!sceneLayers.has(scene)) sceneLayers.set(scene, { coarse: [], fine: [] });
+        sceneLayers.get(scene)[coarse ? "coarse" : "fine"].push(t);
       }
-      this.sceneLayers = [...layers.entries()].sort(([a], [b]) => a - b).map(([, layer]) => layer);
     }
+    this.sceneLayers = [...sceneLayers].sort(([a], [b]) => a - b).map(([, layer]) => layer);
+    this.streaming = true;
   }
 
   neighbours(t, visit) {
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         if (!dx && !dy) continue;
-        const other = this.tiles.get(this.key(t.scene, t.ifd, t.tx + dx, t.ty + dy));
+        const other = this.tiles.get(this.key(t.layer, t.ifd, t.tx + dx, t.ty + dy));
         if (other?.tex) visit(other, dx, dy);
       }
     }
@@ -372,8 +457,8 @@ export class NativeRenderer {
   upload(desc, values) {
     const [, id, ifd, tx, ty, row, rows, w, h, format] = desc, t = this.visible[id];
     if (
-      !t || t.key !== this.key(t.scene, ifd, tx, ty) || format !== 2 || w !== t.w || h !== t.h ||
-      row !== t.genRows || !rows || row + rows > h || values.length !== rows * w * 2
+      !t || t.ifd !== ifd || t.tx !== tx || t.ty !== ty || format !== 2 || w !== t.w || h !== t.h ||
+      row !== this.streamRows[id] || !rows || row + rows > h || values.length !== rows * w * 2
     ) {
       throw Error("Native strip differs from manifest or row sequence");
     }
@@ -393,7 +478,7 @@ export class NativeRenderer {
     if (row + rows === h) t.edges.bottom.set(values.subarray(-stride));
     this.neighbours(t, (other, dx, dy) => this.copyEdge(t, other, dx, dy, row, row + rows));
     const end = row + rows;
-    t.genRows = end;
+    this.streamRows[id] = end;
     if (end > t.readyRows) {
       t.row = Math.max(row, t.readyRows);
       t.stripEnd = end;
@@ -419,16 +504,18 @@ export class NativeRenderer {
     // Include cached neighbours for immediate camera redraw before the next manifest.
     const levels = this.underlayIfd == null ? [this.ifd] : [this.underlayIfd, this.ifd];
     const drawTiles = this.mosaic ? this.visible : levels.flatMap((ifd) =>
-      Array.from(this.tiles.values()).filter((t) => t.tex && t.ifd === ifd)
+      Array.from(this.tiles.values()).filter((t) => t.tex && t.ifd === ifd && t.layer === this.layers[0])
     );
     for (const pass of showMesh ? [this.data, this.overlay] : [this.data]) {
       gl.useProgram(pass.p);
-      gl.uniform2f(pass.u_scale, 2 / (x1 - x0), 2 / (y1 - y0));
+      gl.uniform2f(pass.u_scale, width / (x1 - x0), height / (y1 - y0));
+      gl.uniform2f(pass.u_half, width / 2, height / 2);
+      gl.uniform1i(pass.u_vertices, 2);
       if (pass === this.data) {
         gl.uniform2fv(pass.u_ramp, this.ramp);
         gl.uniform3fv(pass.u_bg, BG);
         gl.uniform1i(pass.u_bilinear, +this.bilinear);
-        gl.uniform1i(pass.u_mosaic, +!!this.mosaic);
+        gl.uniform1i(pass.u_revealLower, 0);
         gl.uniform1i(pass.u_coverage, 0);
         gl.uniform1i(pass.u_tile, 0);
         gl.uniform1i(pass.u_lut, 1);
@@ -442,6 +529,8 @@ export class NativeRenderer {
         const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
         if (oy + top < y0 || oy + bottom > y1) return;
         gl.bindVertexArray(t.vao);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, t.vertices);
         gl.uniform2f(pass.u_size, t.w, t.h);
         gl.uniform1f(pass.u_ready, t.readyRows);
         if (pass === this.data) {
@@ -456,16 +545,20 @@ export class NativeRenderer {
         const last = Math.floor((x1 - ox - left) / WORLD);
         for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= last; k++) {
           const x = ox + k * WORLD;
-          gl.uniform2f(pass.u_origin, x - (x0 + x1) / 2, oy - (y0 + y1) / 2);
-          gl.drawElements(gl.TRIANGLES, t.ni, gl.UNSIGNED_SHORT, 0);
-          if (pass === this.data && !coverage) labels.push({ key: t.key, x, y: oy, rows: t.readyRows, h: t.h });
+          const rx = x - x0, ry = oy - y0;
+          const hx = Math.fround(rx), hy = Math.fround(ry);
+          gl.uniform2f(pass.u_origin, hx, hy);
+          gl.uniform2f(pass.u_originLow, rx - hx, ry - hy);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, t.ni / 3);
+          if (pass === this.data && !coverage) labels.push({ key: t.coord, x, y: oy, rows: t.readyRows, h: t.h });
         }
       };
       if (this.mosaic && pass === this.data) {
         // Each scene owns its fine holes. Mask arrived fine geometry (including
         // nodata) out of its overview, then discard invalid fine fragments.
-        for (const scene of this.sceneLayers) {
-          if (scene.coarse.length) {
+        for (const [i, scene] of this.sceneLayers.entries()) {
+          gl.uniform1i(pass.u_revealLower, +(i > 0));
+          if (i > 0 && scene.coarse.length) {
             gl.enable(gl.STENCIL_TEST);
             gl.clearStencil(0);
             gl.clear(gl.STENCIL_BUFFER_BIT);
@@ -480,6 +573,8 @@ export class NativeRenderer {
             gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
             for (const t of scene.coarse) drawTile(t);
             gl.disable(gl.STENCIL_TEST);
+          } else {
+            for (const t of scene.coarse) drawTile(t);
           }
           for (const t of scene.fine) drawTile(t);
         }

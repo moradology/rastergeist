@@ -17,8 +17,12 @@ impl TileMesh {
     // Conservative for regular grids whose index buffer is shared in WebGL.
     pub fn gpu_bytes(&self) -> u64 {
         let r = self.tile.valid_rect;
+        // The renderer stores vertices in an RGBA32F texture. WebGL2 guarantees
+        // 2048 texels per row, even for irregular meshes near projection limits.
+        let vertices = self.vertices.len() as u64;
+        let rows = vertices.div_ceil(2048).max(1);
         (u64::from(r.width()) + 2) * (u64::from(r.height()) + 2) * 8
-            + self.vertices.len() as u64 * 16
+            + vertices.div_ceil(rows) * rows * 16
             + self.indices.len() as u64 * 2
     }
 }
@@ -34,6 +38,7 @@ struct Builder<'a, 'b> {
     mesh: TileMesh,
     vertices: BTreeMap<(u64, u64, i32), u16>,
     samples: BTreeMap<(u64, u64), Sample>,
+    origins: [[Option<Point>; 3]; 3],
     resolution: Point,
     pieces: &'a [Bounds],
     visible: bool,
@@ -55,6 +60,46 @@ impl Builder<'_, '_> {
     fn middle(&mut self, a: Sample, b: Sample) -> Sample {
         self.sample(mix(a.uv, b.uv, 0.5))
     }
+    /// On a TIFF tile edge all incident tiles choose the same world point.
+    /// Round only as far as necessary for the most distant incident origin,
+    /// including neighbours outside this viewport. Interior offsets stay local.
+    fn packed_offset(&self, world: Point, uv: Point) -> Result<[f32; 2], PlanError> {
+        let r = self.mesh.tile.valid_rect;
+        let edge = |v, size| {
+            if v == 0. {
+                -1
+            } else if v == f64::from(size) {
+                1
+            } else {
+                0
+            }
+        };
+        let (dx, dy) = (edge(uv[0], r.width()), edge(uv[1], r.height()));
+        let origin = self.mesh.origin;
+        if dx == 0 && dy == 0 {
+            return Ok([(world[0] - origin[0]) as f32, (world[1] - origin[1]) as f32]);
+        }
+        let mut span = [0f64; 2];
+        for j in 0.min(dy)..=0.max(dy) {
+            for i in 0.min(dx)..=0.max(dx) {
+                if let Some(mut o) = self.origins[(1 + j) as usize][(1 + i) as usize] {
+                    o[0] = near(o[0], world[0], WORLD);
+                    for axis in 0..2 {
+                        span[axis] = span[axis].max((world[axis] - o[axis]).abs());
+                    }
+                }
+            }
+        }
+        let mut result = [0.; 2];
+        for axis in 0..2 {
+            let value = snap(world[axis], span[axis], 23);
+            result[axis] = (value - origin[axis]) as f32;
+            if origin[axis] + f64::from(result[axis]) != value {
+                return Err(PlanError::GeometryLimit);
+            }
+        }
+        Ok(result)
+    }
     fn vertex(&mut self, p: Sample, reference: f64) -> Result<u16, PlanError> {
         let [x, y] = p.world.unwrap();
         let k = ((reference - x) / WORLD).round() as i32;
@@ -64,8 +109,7 @@ impl Builder<'_, '_> {
         }
         let i = u16::try_from(self.mesh.vertices.len()).map_err(|_| PlanError::GeometryLimit)?;
         self.vertices.insert(key, i);
-        let dx = (x + f64::from(k) * WORLD - self.mesh.origin[0]) as f32;
-        let dy = (y - self.mesh.origin[1]) as f32;
+        let [dx, dy] = self.packed_offset([x + f64::from(k) * WORLD, y], p.uv)?;
         self.mesh
             .vertices
             .push([dx, dy, p.uv[0] as f32, p.uv[1] as f32]);
@@ -213,6 +257,41 @@ fn triangle_intersects(t: [Point; 3], b: Bounds) -> bool {
     true
 }
 
+/// Dyadic spacing preserves exact sums when stored relative to different
+/// binary-aligned origins. The exponent depends on source geometry, never on a pan.
+fn snap(value: f64, span: f64, fraction_bits: i32) -> f64 {
+    if span == 0. {
+        return value;
+    }
+    let exponent = ((span.log2().ceil() as i32) - fraction_bits).clamp(-126, 127);
+    let step = 2f64.powi(exponent);
+    (value / step).round() * step
+}
+
+fn tile_origin(proj: &Projection, tx: u32, ty: u32, scene_x: f64) -> Point {
+    let ifd = proj.ifd;
+    let (x, y) = (tx * ifd.tile_width, ty * ifd.tile_height);
+    let (w, h) = (
+        f64::from(ifd.tile_width.min(ifd.width - x)),
+        f64::from(ifd.tile_height.min(ifd.height - y)),
+    );
+    let points = [[0.5 * w, 0.5 * h], [0., 0.], [w, 0.], [0., h], [w, h]].map(|p| {
+        proj.forward([f64::from(x) + p[0], f64::from(y) + p[1]])
+            .map(|q| [near(q[0], scene_x, WORLD), q[1]])
+    });
+    let center = points.iter().flatten().next().copied().unwrap_or([0., 0.]);
+    std::array::from_fn(|axis| {
+        let span = points
+            .iter()
+            .flatten()
+            .map(|p| (p[axis] - center[axis]).abs())
+            .fold(0., f64::max);
+        // Align the origin more coarsely than the offsets' f32 ULP. Even a
+        // strong change in scale within a tile leaves room for exact edge offsets.
+        snap(center[axis], span, 12)
+    })
+}
+
 pub(super) fn build(
     proj: &Projection,
     tile: NativeTileSpec,
@@ -222,10 +301,24 @@ pub(super) fn build(
 ) -> Result<Option<TileMesh>, PlanError> {
     let r = tile.valid_rect;
     let (w, h) = (f64::from(r.width()), f64::from(r.height()));
-    let origin = [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
-        .into_iter()
-        .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
-        .unwrap_or([0., 0.]);
+    // Choose a common periodic copy from the scene, including when its center
+    // lies near the antimeridian. Meshes with the same source and cell count
+    // therefore pack identically on every pan.
+    let scene_x = proj
+        .forward([
+            f64::from(proj.ifd.width) * 0.5,
+            f64::from(proj.ifd.height) * 0.5,
+        ])
+        .map_or(0., |p| p[0]);
+    let origins = std::array::from_fn(|j| {
+        std::array::from_fn(|i| {
+            let x = tile.tx.checked_add_signed(i as i32 - 1)?;
+            let y = tile.ty.checked_add_signed(j as i32 - 1)?;
+            (x < proj.ifd.tiles_across && y < proj.ifd.tiles_down)
+                .then(|| tile_origin(proj, x, y, scene_x))
+        })
+    });
+    let origin = origins[1][1].unwrap();
     let mut b = Builder {
         proj,
         mesh: TileMesh {
@@ -240,6 +333,7 @@ pub(super) fn build(
         },
         vertices: BTreeMap::new(),
         samples: BTreeMap::new(),
+        origins,
         resolution: camera.resolution(),
         pieces,
         visible: false,

@@ -184,7 +184,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   };
 }
 
-export async function runBrowser(verify) {
+export async function runBrowser(verify, helpers = []) {
   const { chromium } = await import("playwright");
   const base = process.argv[2] ?? "http://127.0.0.1:8787";
   const browser = await chromium.launch({
@@ -197,6 +197,9 @@ export async function runBrowser(verify) {
   try {
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");
+    for (const helper of helpers) {
+      await page.addScriptTag({ content: "window." + helper.name + " = " + helper.toString() });
+    }
     await page.addScriptTag({ content: "window.verifyNative = " + verify.toString() });
     console.log(
       await page.evaluate(async (base) => {

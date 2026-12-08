@@ -17,6 +17,7 @@ use rg_plan::{InputBinding, ReprojTarget};
 pub struct EngineHandle {
     engine: Engine,
     view: Vec<u8>,
+    legacy_mosaic_view: bool,
     last_fetch: Option<[u64; 4]>,
     emits: BTreeMap<u64, EmitBuf>,
     latest_emit: Option<u64>,
@@ -79,6 +80,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
     Box::into_raw(Box::new(EngineHandle {
         engine: Engine::new(cfg),
         view: Vec::new(),
+        legacy_mosaic_view: false,
         last_fetch: None,
         emits: BTreeMap::new(),
         latest_emit: None,
@@ -181,7 +183,11 @@ pub extern "C" fn rg_submit_single_band(
     let prog = Program::compile(&Expr::band(0)).unwrap();
     let ramp = pick_ramp(ramp_kind, vmin, vmax);
     let qid = h.engine.submit(QuerySpec {
-        inputs: vec![InputBinding::fixed(SourceId(source_id), ifd as u16, band as u16)],
+        inputs: vec![InputBinding::fixed(
+            SourceId(source_id),
+            ifd as u16,
+            band as u16,
+        )],
         window: Rect::new(x0, y0, x1, y1),
         reproj: None,
         resample: ResampleMode::Nearest,
@@ -218,7 +224,10 @@ pub extern "C" fn rg_submit_ir(
         return 0;
     }
     let h = unsafe { &mut *handle };
-    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    let Ok(ir_bytes) = (unsafe { ffi_bytes(ir_ptr, ir_len, 1) }) else {
+        h.last_error = "invalid IR buffer".into();
+        return 0;
+    };
     let prog = match Program::compile_ir(ir_bytes) {
         Ok(p) => p,
         Err(e) => {
@@ -227,14 +236,22 @@ pub extern "C" fn rg_submit_ir(
         }
     };
     let n_in = prog.num_inputs as usize;
+    if num_inputs > 256 {
+        h.last_error = "too many inputs".into();
+        return 0;
+    }
     let source_ids: Vec<u32> = if !source_ids_ptr.is_null() {
         if (num_inputs as usize) < n_in {
-            h.last_error = format!(
-                "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
-            );
+            h.last_error =
+                format!("IR requires {n_in} inputs but only {num_inputs} source IDs were supplied");
             return 0;
         }
-        unsafe { core::slice::from_raw_parts(source_ids_ptr, num_inputs as usize).to_vec() }
+        let Ok(bytes) = (unsafe { ffi_bytes(source_ids_ptr.cast(), num_inputs as usize, 4) })
+        else {
+            h.last_error = "invalid source IDs".into();
+            return 0;
+        };
+        words(bytes).collect()
     } else {
         (0..num_inputs.max(prog.num_inputs as u32)).collect()
     };
@@ -305,8 +322,62 @@ pub extern "C" fn rg_set_native_gpu_budget(handle: *mut EngineHandle, bytes: u32
     }
 }
 
-/// Submit native TIFF tiles for a Mercator camera. Bindings are (source,band)
-/// pairs. Resident keys are (primary IFD,tx,ty) triples scoped to this layer.
+// Callers supply initialized, readable allocations for the duration of the call.
+// Work in bytes so host records need no Rust alignment. Validate the entire
+// range before pointer arithmetic, including the wasm32 linear-memory limit.
+unsafe fn ffi_bytes<'a>(
+    ptr: *const u8,
+    count: usize,
+    stride: usize,
+) -> Result<&'a [u8], &'static str> {
+    let len = count.checked_mul(stride).ok_or("buffer size overflow")?;
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let end = (ptr as usize)
+        .checked_add(len)
+        .ok_or("buffer address overflow")?;
+    if ptr.is_null() || len > isize::MAX as usize {
+        return Err("invalid FFI buffer");
+    }
+    #[cfg(target_arch = "wasm32")]
+    if end as u64 > (core::arch::wasm32::memory_size(0) as u64) * 65536 {
+        return Err("buffer outside WASM memory");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = end;
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+unsafe fn read_bindings(ptr: *const u32, count: usize) -> Result<Vec<InputBinding>, &'static str> {
+    unsafe { ffi_bytes(ptr.cast(), count, 8) }?
+        .chunks_exact(8)
+        .map(|pair| {
+            let mut w = words(pair);
+            let source = SourceId(w.next().unwrap());
+            let band = u16::try_from(w.next().unwrap()).map_err(|_| "invalid band")?;
+            Ok(InputBinding::auto(source, band))
+        })
+        .collect()
+}
+
+fn tile_key(bytes: &[u8]) -> Result<(u16, u32, u32), &'static str> {
+    let mut w = words(bytes);
+    Ok((
+        u16::try_from(w.next().unwrap()).map_err(|_| "invalid resident IFD")?,
+        w.next().unwrap(),
+        w.next().unwrap(),
+    ))
+}
+
+/// Bindings are (source, band) pairs. Resident (IFD, tx, ty) triples belong
+/// to these ordered bindings and the supplied expression.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_submit_native_3857(
     handle: *mut EngineHandle,
@@ -323,68 +394,44 @@ pub extern "C" fn rg_submit_native_3857(
     have: *const u32,
     n_have: u32,
 ) -> u32 {
-    if handle.is_null() {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
         return 0;
-    }
-    let h = unsafe { &mut *handle };
-    if bindings.is_null()
-        || n == 0
-        || n > 256
-        || ir.is_null()
-        || ir_len == 0
-        || (n_have > 0 && have.is_null())
-        || n_have as usize > isize::MAX as usize / 12
-    {
-        h.last_error = "invalid native bindings, expression or resident list".into();
-        return 0;
-    }
-    let prog = match Program::compile_ir(unsafe { std::slice::from_raw_parts(ir, ir_len) }) {
-        Ok(p) if p.num_inputs as u32 <= n => p,
-        Ok(_) => {
-            h.last_error = "IR reads an unbound input".into();
-            return 0;
-        }
-        Err(e) => {
-            h.last_error = e.to_string();
-            return 0;
-        }
     };
-    let mut inputs = Vec::new();
-    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
-        let Ok(band) = u16::try_from(pair[1]) else {
-            h.last_error = "invalid band".into();
-            return 0;
-        };
-        inputs.push(InputBinding::auto(SourceId(pair[0]), band));
-    }
-    let mut keys = Vec::new();
-    if n_have > 0 {
-        for key in unsafe { std::slice::from_raw_parts(have, n_have as usize * 3) }.chunks_exact(3)
-        {
-            let Ok(ifd) = u16::try_from(key[0]) else {
-                h.last_error = "invalid IFD".into();
-                return 0;
-            };
-            keys.push((ifd, key[1], key[2]));
+    let result = (|| -> Result<_, String> {
+        if !(1..=256).contains(&n) {
+            return Err("invalid native binding count".into());
         }
-    }
-    h.engine
-        .submit_native_camera(
-            inputs,
-            rg_plan::Camera3857 {
-                bounds: [min_x, min_y, max_x, max_y],
-                width,
-                height,
-            },
-            prog,
-            keys,
-        )
-        .0
+        let program =
+            Program::compile_ir(unsafe { ffi_bytes(ir, ir_len, 1) }?).map_err(|e| e.to_string())?;
+        if u32::from(program.num_inputs) > n {
+            return Err("IR reads an unbound input".into());
+        }
+        let inputs = unsafe { read_bindings(bindings, n as usize) }?;
+        let keys = unsafe { ffi_bytes(have.cast(), n_have as usize, 12) }?
+            .chunks_exact(12)
+            .map(tile_key)
+            .collect::<Result<_, _>>()?;
+        Ok(h.engine
+            .submit_native_camera(
+                inputs,
+                rg_plan::Camera3857 {
+                    bounds: [min_x, min_y, max_x, max_y],
+                    width,
+                    height,
+                },
+                program,
+                keys,
+            )
+            .0)
+    })();
+    result.unwrap_or_else(|e| {
+        h.last_error = e;
+        0
+    })
 }
 
-/// Mosaic scene pairs are [source, band] in painter order. Each optional bounds
-/// record is four f64 Mercator coordinates (all NaNs means unknown). Resident
-/// records are [scene index, IFD, tile X, tile Y]. Every scene binds slot zero.
+/// Legacy mosaic ABI. Accepts one (source, band) per scene and returns the
+/// original unversioned manifest for clients built against this symbol.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_submit_native_mosaic_3857(
     handle: *mut EngineHandle,
@@ -402,60 +449,126 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
     have: *const u32,
     n_have: u32,
 ) -> u32 {
+    let query = rg_submit_native_mosaic_3857_v2(
+        handle,
+        bindings,
+        n,
+        std::ptr::null(),
+        n,
+        envelopes,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        width,
+        height,
+        ir,
+        ir_len,
+        have,
+        n_have,
+    );
+    if query != 0 {
+        unsafe {
+            (*handle).legacy_mosaic_view = true;
+        }
+    }
+    query
+}
+
+/// Flat (source, band) pairs grouped by each scene's input count. Null counts
+/// select one binding per scene. A null envelope pointer or a four-NaN record
+/// means unknown bounds. Resident records use query-local [scene, IFD, tx, ty].
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_native_mosaic_3857_v2(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n_bindings: u32,
+    counts: *const u32,
+    n_scenes: u32,
+    envelopes: *const f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    ir: *const u8,
+    ir_len: usize,
+    have: *const u32,
+    n_have: u32,
+) -> u32 {
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return 0;
     };
     let result = (|| -> Result<_, String> {
-        if bindings.is_null()
-            || n == 0
-            || n > 256
-            || ir.is_null()
-            || ir_len == 0
-            || (n_have != 0 && have.is_null())
-            || n_have as usize > isize::MAX as usize / 16
-        {
-            return Err("invalid mosaic bindings, expression or resident list".into());
+        if !(1..=256).contains(&n_scenes) || n_bindings > n_scenes * 256 {
+            return Err("invalid mosaic size".into());
         }
-        let program = Program::compile_ir(unsafe { std::slice::from_raw_parts(ir, ir_len) })
-            .map_err(|e| e.to_string())?;
-        let camera = rg_plan::Camera3857 {
-            bounds: [min_x, min_y, max_x, max_y],
-            width,
-            height,
+        let counts = if counts.is_null() {
+            vec![1; n_scenes as usize]
+        } else {
+            words(unsafe { ffi_bytes(counts.cast(), n_scenes as usize, 4) }?).collect()
         };
-        let mut scenes = vec![];
-        for (i, pair) in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }
-            .chunks_exact(2)
-            .enumerate()
+        let program =
+            Program::compile_ir(unsafe { ffi_bytes(ir, ir_len, 1) }?).map_err(|e| e.to_string())?;
+        if counts
+            .iter()
+            .any(|&n| !(1..=256).contains(&n) || n < u32::from(program.num_inputs))
+            || counts.iter().sum::<u32>() != n_bindings
         {
-            let band = u16::try_from(pair[1]).map_err(|_| "invalid mosaic band")?;
-            let bounds = if envelopes.is_null() {
-                None
-            } else {
-                let b = unsafe { envelopes.add(i * 4).cast::<[f64; 4]>().read() };
-                (!b.iter().all(|v| v.is_nan())).then_some(b)
-            };
-            scenes.push(rg_plan::MosaicScene {
-                input: InputBinding::auto(SourceId(pair[0]), band),
-                bounds,
-                have: Default::default(),
-            });
+            return Err("invalid input count or unbound expression slot in mosaic scene".into());
         }
-        if n_have != 0 {
-            for key in
-                unsafe { std::slice::from_raw_parts(have, n_have as usize * 4) }.chunks_exact(4)
-            {
-                let scene = scenes
-                    .get_mut(key[0] as usize)
-                    .ok_or("invalid resident scene")?;
-                scene.have.insert((
-                    u16::try_from(key[1]).map_err(|_| "invalid resident IFD")?,
-                    key[2],
-                    key[3],
-                ));
+        let inputs = unsafe { read_bindings(bindings, n_bindings as usize) }?;
+        let mut inputs = inputs.as_slice();
+        let boxes = if envelopes.is_null() {
+            &[]
+        } else {
+            unsafe { ffi_bytes(envelopes.cast(), n_scenes as usize, 32) }?
+        };
+        let mut boxes = boxes.chunks_exact(32);
+        let mut scenes = Vec::with_capacity(n_scenes as usize);
+        for count in counts {
+            let bounds = boxes.next().and_then(|bytes| {
+                let mut coords = bytes
+                    .chunks_exact(8)
+                    .map(|b| f64::from_le_bytes(b.try_into().unwrap()));
+                let bounds: [f64; 4] = std::array::from_fn(|_| coords.next().unwrap());
+                (!bounds.iter().all(|v| v.is_nan())).then_some(bounds)
+            });
+            let (group, tail) = inputs.split_at(count as usize);
+            scenes.push(rg_plan::MosaicScene {
+                inputs: group.to_vec(),
+                bounds,
+            });
+            inputs = tail;
+        }
+        let mut resident = rg_plan::MosaicResidency::new();
+        for key in unsafe { ffi_bytes(have.cast(), n_have as usize, 16) }?.chunks_exact(16) {
+            let id = u32::from_le_bytes(key[..4].try_into().unwrap());
+            let scene = scenes.get(id as usize).ok_or("invalid resident scene")?;
+            let tile = tile_key(&key[4..])?;
+            if let Some(keys) = resident.get_mut(&scene.inputs) {
+                keys.insert(tile);
+            } else {
+                resident
+                    .entry(scene.inputs.clone())
+                    .or_default()
+                    .insert(tile);
             }
         }
-        Ok(h.engine.submit_native_mosaic(scenes, camera, program).0)
+        h.legacy_mosaic_view = false;
+        Ok(h.engine
+            .submit_native_mosaic(
+                scenes,
+                rg_plan::Camera3857 {
+                    bounds: [min_x, min_y, max_x, max_y],
+                    width,
+                    height,
+                },
+                program,
+                resident,
+            )
+            .0)
     })();
     result.unwrap_or_else(|e| {
         h.last_error = e;
@@ -573,7 +686,10 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         h.last_error = "invalid EPSG:3857 viewport bounds or dimensions".to_string();
         return 0;
     }
-    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    let Ok(ir_bytes) = (unsafe { ffi_bytes(ir_ptr, ir_len, 1) }) else {
+        h.last_error = "invalid IR buffer".into();
+        return 0;
+    };
     let prog = match Program::compile_ir(ir_bytes) {
         Ok(p) => p,
         Err(e) => {
@@ -587,19 +703,28 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         return 0;
     }
     if (num_inputs as usize) < n_in {
-        h.last_error = format!(
-            "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
-        );
+        h.last_error =
+            format!("IR requires {n_in} inputs but only {num_inputs} source IDs were supplied");
         return 0;
     }
     let mut inputs = Vec::with_capacity(n_in);
-    for i in 0..n_in {
-        let source = SourceId(unsafe { *source_ids_ptr.add(i) });
-        let band = if bands_ptr.is_null() {
-            0
-        } else {
-            unsafe { *bands_ptr.add(i) }
+    let Ok(ids) = (unsafe { ffi_bytes(source_ids_ptr.cast(), n_in, 4) }) else {
+        h.last_error = "invalid source IDs".into();
+        return 0;
+    };
+    let bands = if bands_ptr.is_null() {
+        &[]
+    } else {
+        let Ok(bands) = (unsafe { ffi_bytes(bands_ptr.cast(), n_in, 4) }) else {
+            h.last_error = "invalid bands".into();
+            return 0;
         };
+        bands
+    };
+    let mut bands = words(bands);
+    for id in words(ids) {
+        let source = SourceId(id);
+        let band = bands.next().unwrap_or(0);
         let Ok(band) = u16::try_from(band) else {
             h.last_error = "invalid band".into();
             return 0;
@@ -730,7 +855,12 @@ pub extern "C" fn rg_last_resolved_ifd(handle: *const EngineHandle) -> u32 {
     if handle.is_null() {
         return 0;
     }
-    unsafe { (&*handle).last_stats.as_ref().map_or(0, |s| s.resolved_ifd as u32) }
+    unsafe {
+        (&*handle)
+            .last_stats
+            .as_ref()
+            .map_or(0, |s| s.resolved_ifd as u32)
+    }
 }
 
 /// Validate HTTP response headers (`status`, `range_start`, `has_range_start`).
@@ -780,10 +910,9 @@ pub extern "C" fn rg_ingest_bytes(
         return -1;
     }
     let h = unsafe { &mut *handle };
-    let slice = if len == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(ptr, len) }
+    let Ok(slice) = (unsafe { ffi_bytes(ptr, len, 1) }) else {
+        h.last_error = "invalid ingest buffer".into();
+        return -1;
     };
     match h.engine.ingest_bytes(FetchId(fetch_id), slice) {
         Ok(()) => 0,
@@ -827,6 +956,23 @@ pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
     }
 }
 
+// Only the old WASM export uses the retired wire format. Compact the engine's
+// trusted v2 manifest in place; vertex and index payloads remain byte-exact.
+fn downgrade_mosaic_manifest(blob: &mut Vec<u8>) {
+    let word = |b: &[u8], p| u32::from_le_bytes(b[p..p + 4].try_into().unwrap());
+    let count = word(blob, 8) as usize;
+    blob.copy_within(8..32, 0);
+    for i in 0..count {
+        let src = 32 + 84 * i;
+        let dst = 24 + 80 * i;
+        let legacy_role = (word(blob, src + 80) << 1) | word(blob, src + 72);
+        blob.copy_within(src..src + 80, dst);
+        blob[dst + 72..dst + 76].copy_from_slice(&legacy_role.to_le_bytes());
+    }
+    blob.copy_within(32 + 84 * count.., 24 + 80 * count);
+    blob.truncate(blob.len() - 8 - 4 * count);
+}
+
 /// Poll the engine by up to `work_budget` deterministic units.
 /// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `6 = NativeView`, `7 = NativeStrip`, `-1 = Failed`, `-2 = GridMismatch`.
 #[unsafe(no_mangle)]
@@ -836,7 +982,12 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     }
     let h = unsafe { &mut *handle };
     match h.engine.poll(WorkBudget(work_budget)) {
-        Action::NativeView(blob) => {
+        Action::NativeView(mut blob) => {
+            if std::mem::take(&mut h.legacy_mosaic_view)
+                && blob.starts_with(&0x5247_4d32_u32.to_le_bytes())
+            {
+                downgrade_mosaic_manifest(&mut blob);
+            }
             h.view = blob;
             6
         }
@@ -1114,4 +1265,83 @@ pub extern "C" fn rg_last_error_len(handle: *const EngineHandle) -> usize {
         return 0;
     }
     unsafe { (&*handle).last_error.len() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_mosaic_manifest_preserves_records_and_vertex_payload() {
+        let mut blob = vec![0; 32 + 2 * 84];
+        blob[..4].copy_from_slice(&0x5247_4d32_u32.to_le_bytes());
+        blob[4..8].copy_from_slice(&2u32.to_le_bytes());
+        blob[8..12].copy_from_slice(&2u32.to_le_bytes());
+        for (i, (level, scene)) in [(1u32, 2u32), (0, 4)].into_iter().enumerate() {
+            let p = 32 + i * 84;
+            blob[p..p + 4].copy_from_slice(&(i as u32).to_le_bytes());
+            blob[p + 72..p + 76].copy_from_slice(&level.to_le_bytes());
+            blob[p + 80..p + 84].copy_from_slice(&scene.to_le_bytes());
+        }
+        blob.extend_from_slice(&[5, 8, 13, 21]);
+        downgrade_mosaic_manifest(&mut blob);
+        assert_eq!(blob.len(), 24 + 2 * 80 + 4);
+        assert_eq!(
+            (blob[0], blob[24 + 72], blob[104], blob[104 + 72]),
+            (2, 5, 1, 8)
+        );
+        assert_eq!(blob[184..], [5, 8, 13, 21]);
+    }
+
+    #[test]
+    fn mosaic_records_accept_unaligned_host_memory_and_check_counts_before_reading() {
+        let handle = rg_engine_new(1 << 20, 16);
+        // Force all typed pointers off their natural alignment.
+        #[repr(align(8))]
+        struct Aligned([u8; 128]);
+        let mut storage = Aligned([0; 128]);
+        let bytes = &mut storage.0;
+        let pairs = 1;
+        let counts = 21;
+        let bounds = 29;
+        let have = 67;
+        let ir = 87;
+        bytes[pairs..pairs + 16].copy_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0]);
+        bytes[counts..counts + 4].copy_from_slice(&2u32.to_le_bytes());
+        for (i, v) in [10f64, 10., 20., 20.].into_iter().enumerate() {
+            bytes[bounds + 8 * i..bounds + 8 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        // IR loads input one. Scene envelope is offscreen.
+        bytes[ir..ir + 12].copy_from_slice(&[1, 0, 0, 1, 0, 0, 128, 63, 0, 0, 0, 0]);
+        let base = bytes.as_mut_ptr();
+        let submit = |n_bindings, count_ptr| {
+            rg_submit_native_mosaic_3857_v2(
+                handle,
+                base.wrapping_add(pairs).cast(),
+                n_bindings,
+                count_ptr,
+                1,
+                base.wrapping_add(bounds).cast(),
+                0.,
+                0.,
+                1.,
+                1.,
+                1,
+                1,
+                base.wrapping_add(ir),
+                12,
+                base.wrapping_add(have).cast(),
+                1,
+            )
+        };
+        let count_ptr = base.wrapping_add(counts).cast();
+        assert_ne!(submit(2, count_ptr), 0);
+        assert_eq!(rg_poll(handle, u64::MAX), 6); // empty manifest without metadata GET
+        assert_eq!(submit(1, count_ptr), 0);
+        assert_eq!(submit(2, std::ptr::null()), 0);
+        unsafe { base.add(have).write(1) }; // refers to a scene beyond the end
+        assert_eq!(submit(2, count_ptr), 0);
+        assert!(unsafe { ffi_bytes(base, usize::MAX, 4) }.is_err());
+        rg_engine_free(handle);
+    }
 }

@@ -281,6 +281,26 @@ pub fn plan_native_view_with_budget(
     camera: Camera3857,
     gpu_bytes: u64,
 ) -> Result<NativeView, PlanError> {
+    plan_native_view_from_rank(sources, inputs, camera, gpu_bytes, 0, usize::MAX, None)
+        .map(|(view, _, _)| view)
+}
+
+pub(super) trait MeshOcclusion {
+    fn hidden(&self, tile: &TileMesh) -> bool;
+    fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool;
+}
+
+// Ranks index compatible IFDs. Return their actual decimation factors so a
+// fixed IFD or missing intermediate overview keeps its physical scale.
+pub(super) fn plan_native_view_from_rank(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    gpu_bytes: u64,
+    minimum_rank: usize,
+    maximum_rank: usize,
+    occlusion: Option<&dyn MeshOcclusion>,
+) -> Result<(NativeView, usize, Vec<f64>), PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cog = sources
@@ -324,7 +344,8 @@ pub fn plan_native_view_with_budget(
         .iter()
         .rposition(|l| l.0 <= ratio * 1.15)
         .unwrap_or(0);
-    'target: for i in target..levels.len() {
+    let last = maximum_rank.min(levels.len() - 1);
+    'target: for i in target.min(last).max(minimum_rank)..=last {
         let (_, idx, level) = &levels[i];
         let mut tiles = vec![];
         let mut remaining = gpu_bytes;
@@ -335,8 +356,16 @@ pub fn plan_native_view_with_budget(
         ] {
             let Some((_, ifd, _)) = entry else { continue };
             let proj = projection(&cog.ifds[usize::from(*ifd)]);
-            let Some((mut meshes, cells)) =
-                level_meshes(&proj, *ifd, camera, &pieces, &footprints, role, remaining)?
+            let Some((mut meshes, cells)) = level_meshes(
+                &proj,
+                *ifd,
+                camera,
+                &pieces,
+                &footprints,
+                role,
+                remaining,
+                occlusion,
+            )?
             else {
                 continue 'target;
             };
@@ -350,14 +379,18 @@ pub fn plan_native_view_with_budget(
             mesh.tile.tile_id = id as u32;
         }
         let err = tiles.iter().map(|m| m.error).fold(0., f64::max);
-        return Ok(NativeView {
-            tiles,
-            mesh_cells: fine_cells,
-            max_err_micro_px: (err * 1e6).ceil() as u32,
-            row_streaming: level.row_streaming,
-            resolved_ifd: *idx,
-            proj_points: points.get(),
-        });
+        return Ok((
+            NativeView {
+                tiles,
+                mesh_cells: fine_cells,
+                max_err_micro_px: (err * 1e6).ceil() as u32,
+                row_streaming: level.row_streaming,
+                resolved_ifd: *idx,
+                proj_points: points.get(),
+            },
+            i,
+            levels.iter().map(|l| l.0).collect(),
+        ));
     }
     Err(PlanError::GpuBudget)
 }
@@ -370,6 +403,7 @@ fn level_meshes(
     footprints: &[Footprint],
     role: MeshLevel,
     budget: u64,
+    occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
     let ifd = proj.ifd;
     let mut regions = Vec::with_capacity(pieces.len());
@@ -406,11 +440,11 @@ fn level_meshes(
         let mut tiles = vec![];
         let mut err = 0f64;
         let mut bytes = 0;
-        for (ty, tx) in candidates.clone() {
+        let build = |tx: u32, ty: u32| {
             let x = tx * ifd.tile_width;
             let y = ty * ifd.tile_height;
             let tile = NativeTileSpec {
-                tile_id: tiles.len() as u32,
+                tile_id: 0, // assigned after sorting the retained meshes
                 primary_ifd: idx,
                 tx,
                 ty,
@@ -421,14 +455,61 @@ fn level_meshes(
                     y.saturating_add(ifd.tile_height).min(ifd.height),
                 ),
             };
-            if let Some(mut m) = mesh::build(proj, tile, cells, camera, pieces)? {
+            mesh::build(proj, tile, cells, camera, pieces)
+        };
+        for (ty, tx) in candidates.clone() {
+            if let Some(mut m) = build(tx, ty)? {
                 m.level = role;
+                // Cull and charge only after accounting for the projection
+                // tolerance of this tessellation, including hidden tiles.
+                err = err.max(m.error);
+                if occlusion.is_some_and(|c| c.hidden(&m)) {
+                    continue;
+                }
                 bytes += m.gpu_bytes();
                 if bytes > budget {
                     return Ok(None);
                 }
-                err = err.max(m.error);
                 tiles.push(m);
+            }
+        }
+
+        // Only neighbours of visible tiles can contribute bilinear taps.
+        // Rebuild those on demand instead of storing all hidden geometry.
+        if let Some(c) = occlusion {
+            let mut kept: BTreeSet<_> = tiles.iter().map(|t| (t.tile.tx, t.tile.ty)).collect();
+            let mut gutters = BTreeSet::new();
+            for t in &tiles {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (Some(x), Some(y)) = (
+                            t.tile.tx.checked_add_signed(dx),
+                            t.tile.ty.checked_add_signed(dy),
+                        ) else {
+                            continue;
+                        };
+                        if !kept.contains(&(x, y))
+                            && regions
+                                .iter()
+                                .any(|(xs, ys)| xs.contains(&x) && ys.contains(&y))
+                            && c.needs_gutter(t, dx, dy)
+                        {
+                            kept.insert((x, y));
+                            gutters.insert((x, y));
+                        }
+                    }
+                }
+            }
+            for (x, y) in gutters {
+                if let Some(mut m) = build(x, y)? {
+                    m.level = role;
+                    bytes += m.gpu_bytes();
+                    if bytes > budget {
+                        return Ok(None);
+                    }
+                    err = err.max(m.error);
+                    tiles.push(m);
+                }
             }
         }
         if err <= 0.25 {
@@ -452,13 +533,22 @@ impl NativeView {
     /// Little endian. Six u32 header words (last = total vertex count), 80-byte
     /// records, vec4 f32 vertices, tile-local u16 indices. Bounds are origin-relative.
     pub fn pack(&self) -> Vec<u8> {
-        self.pack_scenes(&[])
+        self.pack_records(None)
     }
 
-    /// In mosaic manifests the high bits of the level word identify the scene.
+    /// Mosaic v2 prepends a magic and version to the legacy header and appends
+    /// a scene index to each tile record. The level word has the same meaning in both formats.
     pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
-        assert!(scenes.is_empty() || scenes.len() == self.tiles.len());
+        assert_eq!(scenes.len(), self.tiles.len());
+        self.pack_records(Some(scenes))
+    }
+
+    fn pack_records(&self, scenes: Option<&[usize]>) -> Vec<u8> {
         let mut out = vec![];
+        if scenes.is_some() {
+            out.extend(0x5247_4d32_u32.to_le_bytes());
+            out.extend(2_u32.to_le_bytes());
+        }
         let mut vert_start = 0;
         let mut idx_start = 0;
         for v in [
@@ -471,7 +561,7 @@ impl NativeView {
         ] {
             out.extend(v.to_le_bytes());
         }
-        for m in &self.tiles {
+        for (i, m) in self.tiles.iter().enumerate() {
             let t = m.tile;
             for v in [
                 t.tile_id,
@@ -497,9 +587,11 @@ impl NativeView {
             for v in m.bounds {
                 out.extend(v.to_le_bytes());
             }
-            let scene = scenes.get(t.tile_id as usize).copied().unwrap_or(0) as u32;
-            out.extend(((scene << 1) | m.level as u32).to_le_bytes());
+            out.extend((m.level as u32).to_le_bytes());
             out.extend(m.cells.to_le_bytes());
+            if let Some(ids) = scenes {
+                out.extend((ids[i] as u32).to_le_bytes());
+            }
             vert_start += m.vertices.len() as u32;
             idx_start += m.indices.len() as u32;
         }

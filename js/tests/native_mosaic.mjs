@@ -27,9 +27,10 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   // Independent framebuffer oracle: read four separate native layers, then
   // select the highest valid pixel. The grayscale LUT cannot produce the blue background.
   const expected = new Uint8Array(query.width * query.height * 4);
-  let overlap = 0;
+  let overlap = 0, bottomUploads;
   for (const [idx, scene] of scenes.slice(0, 4).entries()) {
-    await request("done", { ...query, type: "nativeTiles3857", sources: [scene.url] });
+    const single = await request("done", { ...query, type: "nativeTiles3857", sources: [scene.url] });
+    if (idx === 0) bottomUploads = single.fragsEmitted;
     const rgba = await frame();
     for (let i = 0; i < rgba.length; i += 4) {
       if (idx && rgba[i] === rgba[i + 2] && expected[i] === expected[i + 2]) overlap++;
@@ -50,10 +51,43 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   const resident = await request("done", message);
   if (resident.httpGets || resident.fragsEmitted) throw Error("Resident mosaic refetched or reuploaded");
   await check();
+  // Insert a distinct visible source with identical bytes beneath the old bottom
+  // scene. The small pan preserves the set of intersecting TIFF tiles.
+  const moved = query.bounds.map((v, i) => v + (i % 2 === 0 ? 0.01 : 0));
+  const panned = { ...message, bounds: moved };
+  const warmPan = await request("done", panned);
+  if (warmPan.httpGets || warmPan.fragsEmitted) throw Error("Expected resident pan control");
+  const before = await frame();
+  const bottom = { ...scenes[0], url: scenes[0].url + "?inserted=1" };
+  const inserted = await request("done", { ...panned, scenes: [bottom, ...scenes] });
+  if (inserted.fragsEmitted !== bottomUploads || inserted.fetchedUrls.length !== 1 ||
+      inserted.fetchedUrls[0] !== bottom.url) {
+    throw Error("Insertion should fetch and upload only the new source");
+  }
+  const after = await frame();
+  if (!after.every((v, i) => v === before[i])) throw Error("Insertion changed existing painters");
+  const back = await request("done", panned);
+  if (back.httpGets || back.fragsEmitted) throw Error("Existing sources lost residency after insertion");
   const gpuBytes = 8 << 20;
   const limited = await request("done", { ...message, gpuBytes });
   if (limited.proof.gpuBytes > gpuBytes || limited.proof.visible >= resident.proof.visible) {
     throw Error("Shared GPU budget failed to downgrade the visible mosaic");
+  }
+  // Each scene binds two distinct URLs on the same physical grid. Equal bands
+  // produce NDVI zero at every valid pixel, with the original validity mask.
+  const ndviScenes = scenes.map(({ url, bounds3857 }) => ({
+    inputs: [{ url }, { url: url + "?nir=1" }], bounds3857,
+  }));
+  const ndviQuery = { ...message, scenes: ndviScenes, vmin: 0, vmax: 1,
+    irBytes: compileFormula("(nir-red)/(nir+red)", { red: 0, nir: 1 }) };
+  await request("done", ndviQuery);
+  const ndvi = await frame();
+  for (let i = 0; i < ndvi.length; i += 4) {
+    const valid = expected[i] === expected[i + 2];
+    if (ndvi[i] !== (valid ? 0 : expected[i]) || ndvi[i+1] !== (valid ? 0 : expected[i+1]) ||
+        ndvi[i+2] !== (valid ? 0 : expected[i+2]) || ndvi[i+3] !== 255) {
+      throw Error("NDVI or validity mismatch at pixel " + (i >>> 2));
+    }
   }
   return { pixels: expected.length / 4, validOverlap: overlap, mismatches: 0,
     limitedGpuBytes: limited.proof.gpuBytes };

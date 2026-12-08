@@ -123,22 +123,59 @@ fn fixture_value(scene_id: usize, x: u32, y: u32, nodata_in_overlap: bool) -> u1
 pub fn build_mosaic_fixtures() -> (Vec<MosaicFixture>, Camera3857) {
     let fixtures = vec![
         // SW: EPSG:32610 (extends east past 120°W into UTM 11N)
-        make_scene(0, "sw_32610", 32610, [742_000.0, 4_302_000.0, 762_480.0, 4_322_480.0], false),
+        make_scene(
+            0,
+            "sw_32610",
+            32610,
+            [742_000.0, 4_302_000.0, 762_480.0, 4_322_480.0],
+            false,
+        ),
         // NW: EPSG:32610 (overlaps SW in Y, extends east past 120°W)
-        make_scene(1, "nw_32610", 32610, [742_000.0, 4_318_000.0, 762_480.0, 4_338_480.0], false),
+        make_scene(
+            1,
+            "nw_32610",
+            32610,
+            [742_000.0, 4_318_000.0, 762_480.0, 4_338_480.0],
+            false,
+        ),
         // SE: EPSG:32611 (extends west past 120°W, overlaps SW with nodata windows)
-        make_scene(2, "se_32611", 32611, [237_500.0, 4_302_000.0, 257_980.0, 4_322_480.0], true),
+        make_scene(
+            2,
+            "se_32611",
+            32611,
+            [237_500.0, 4_302_000.0, 257_980.0, 4_322_480.0],
+            true,
+        ),
         // NE: EPSG:32611 (overlaps NW across UTM seam and SE in Y, with nodata windows)
-        make_scene(3, "ne_32611", 32611, [237_500.0, 4_318_000.0, 257_980.0, 4_338_480.0], true),
+        make_scene(
+            3,
+            "ne_32611",
+            32611,
+            [237_500.0, 4_318_000.0, 257_980.0, 4_338_480.0],
+            true,
+        ),
         // Offscreen: EPSG:32610 (~250 km south-west, completely outside viewport)
-        make_scene(4, "offscreen_32610", 32610, [500_000.0, 4_100_000.0, 520_480.0, 4_120_480.0], false),
+        make_scene(
+            4,
+            "offscreen_32610",
+            32610,
+            [500_000.0, 4_100_000.0, 520_480.0, 4_120_480.0],
+            false,
+        ),
     ];
 
     let geo = CrsModel::from_epsg(4326).unwrap();
-    let (cx, cy) = geo.transform_point(&CrsModel::Epsg3857, -120.0, 39.0).unwrap();
+    let (cx, cy) = geo
+        .transform_point(&CrsModel::Epsg3857, -120.0, 39.0)
+        .unwrap();
     let half_span = 16_000.0; // 32 km x 32 km in EPSG:3857
     let camera = Camera3857 {
-        bounds: [cx - half_span, cy - half_span, cx + half_span, cy + half_span],
+        bounds: [
+            cx - half_span,
+            cy - half_span,
+            cx + half_span,
+            cy + half_span,
+        ],
         width: 1024,
         height: 1024,
     };
@@ -309,6 +346,8 @@ struct Metrics {
     gpu: u64,
     offscreen: u64,
     seam: (usize, usize, usize),
+    mesh_error_texels: f64,
+    sharp_meshes: Vec<PackedMesh>,
     scenes: BTreeSet<usize>,
     peak_slots: usize,
     peak_scene_slots: usize,
@@ -322,15 +361,92 @@ impl Metrics {
         println!("Time to full coarse (ms):   {:.2}", self.coarse_ms);
         println!("Time to sharp mosaic (ms):  {:.2}", self.sharp_ms);
         println!("HTTP GETs:                  {}", self.gets);
+        println!(
+            "Peak outstanding GETs:      {} (single scene peak {})",
+            self.peak_slots, self.peak_scene_slots
+        );
         println!("Bytes fetched:              {}", self.bytes);
         println!("Useful tile bytes:          {}", self.useful);
         println!("Wasted bytes:               {}", self.bytes - self.useful);
         println!("Peak arena (bytes):         {}", self.arena);
         println!("Peak GPU VRAM (bytes):      {}", self.gpu);
+        println!(
+            "Max inverse UV error (texels): {:.6}",
+            self.mesh_error_texels
+        );
         println!("Overlap seam samples:       {}", self.seam.0);
         println!("Seam nodata overwrites:     {}", self.seam.1);
         println!("Seam value mismatches:      {}", self.seam.2);
         println!("Offscreen scene fetches:    {}", self.offscreen);
+    }
+}
+
+/// Final sharp geometry decoded from the byte stream consumed by WebGL.
+#[derive(Debug)]
+struct PackedMesh {
+    key: Key,
+    size: [u32; 2],
+    origin: [f64; 2],
+    bounds: [f64; 4],
+    vertices: Vec<[f64; 4]>,
+    indices: Vec<u16>,
+}
+
+impl PackedMesh {
+    fn sample(&self, world: [f64; 2]) -> Option<[f64; 2]> {
+        let p = [world[0] - self.origin[0], world[1] - self.origin[1]];
+        if p[0] < self.bounds[0]
+            || p[1] < self.bounds[1]
+            || p[0] > self.bounds[2]
+            || p[1] > self.bounds[3]
+        {
+            return None;
+        }
+        for tri in self.indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| self.vertices[usize::from(i)]);
+            let cross = |x, y, u, v| x * v - y * u;
+            let det = cross(b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]);
+            if det == 0. {
+                continue;
+            }
+            let wb = cross(p[0] - a[0], p[1] - a[1], c[0] - a[0], c[1] - a[1]) / det;
+            let wc = cross(b[0] - a[0], b[1] - a[1], p[0] - a[0], p[1] - a[1]) / det;
+            if wb < 0. || wc < 0. || wb + wc > 1. {
+                continue;
+            }
+            let uv = [2, 3].map(|i| a[i] + wb * (b[i] - a[i]) + wc * (c[i] - a[i]));
+            if (0.0..f64::from(self.size[0])).contains(&uv[0])
+                && (0.0..f64::from(self.size[1])).contains(&uv[1])
+            {
+                return Some(uv);
+            }
+        }
+        None
+    }
+}
+
+// The fixture writer downsamples its 1024-square U16 pyramid by rounded
+// 2x2 means, excluding nodata. This computes the reference at the selected IFD
+// directly from the source function without reading a decoded strip.
+fn reference_value(f: &MosaicFixture, ifd: u16, x: u32, y: u32) -> u16 {
+    if ifd == 0 {
+        return fixture_value(f.scene_id, x, y, matches!(f.scene_id, 2 | 3));
+    }
+    let mut sum = 0u32;
+    let mut n = 0;
+    for dy in 0..2 {
+        for dx in 0..2 {
+            let v = reference_value(f, ifd - 1, 2 * x + dx, 2 * y + dy);
+            if v != NODATA_U16 {
+                sum += u32::from(v);
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        NODATA_U16
+    } else {
+        ((sum + n / 2) / n) as u16
     }
 }
 
@@ -339,12 +455,15 @@ fn seam(
     camera: Camera3857,
     pixels: &Pixels,
     mosaic: bool,
-) -> (usize, usize, usize) {
+    meshes: &[PackedMesh],
+) -> ((usize, usize, usize), f64) {
     let crs: Vec<_> = fixtures
         .iter()
         .map(|f| CrsModel::from_geo_keys(&f.cog.geo_keys).unwrap())
         .collect();
+    let sharp_ifds: BTreeMap<_, _> = meshes.iter().map(|m| (m.key.0, m.key.1)).collect();
     let [x0, y0, x1, y1] = camera.bounds;
+    let mut error = 0f64;
     let (mut samples, mut holes, mut wrong) = (0, 0, 0);
     for gy in 0..64 {
         for gx in 0..64 {
@@ -353,7 +472,8 @@ fn seam(
             let (mut covering, mut expected, mut rendered) = (0, None, None);
             for (f, src) in fixtures.iter().zip(&crs) {
                 let (sx, sy) = CrsModel::Epsg3857.transform_point(src, x, y).unwrap();
-                let m = &f.cog.ifds[0];
+                let ifd = sharp_ifds.get(&f.scene_id).copied().unwrap_or(0);
+                let m = &f.cog.ifds[usize::from(ifd)];
                 let (px, py) = m.crs_to_pixel.forward(sx, sy);
                 if !(0.0..f64::from(m.width)).contains(&px)
                     || !(0.0..f64::from(m.height)).contains(&py)
@@ -362,19 +482,31 @@ fn seam(
                 }
                 covering += 1;
                 let (ix, iy) = (px as u32, py as u32);
-                let v = fixture_value(f.scene_id, ix, iy, matches!(f.scene_id, 2 | 3));
+                let v = reference_value(f, ifd, ix, iy);
                 if v != NODATA_U16 {
                     expected = Some(f32::from(v));
                 }
-                if let Some((width, rg)) =
-                    pixels.get(&(f.scene_id, 0, ix / m.tile_width, iy / m.tile_height))
-                {
-                    let i = (((iy % m.tile_height) * width + ix % m.tile_width) * 2) as usize;
-                    if rg[i + 1] >= 0.5 {
-                        rendered = Some(rg[i]);
-                    } else if !mosaic {
-                        rendered = None;
-                    }
+            }
+            // Rasterize independently: ownership, texture address and sampled value
+            // come exclusively from indexed triangles and decoded RG32F strips.
+            for mesh in meshes {
+                let Some(uv) = mesh.sample([x, y]) else {
+                    continue;
+                };
+                let (sid, ifd, tx, ty) = mesh.key;
+                let m = &fixtures[sid].cog.ifds[usize::from(ifd)];
+                let (sx, sy) = CrsModel::Epsg3857.transform_point(&crs[sid], x, y).unwrap();
+                let (px, py) = m.crs_to_pixel.forward(sx, sy);
+                error = error.max(
+                    (f64::from(tx * m.tile_width) + uv[0] - px)
+                        .hypot(f64::from(ty * m.tile_height) + uv[1] - py),
+                );
+                let (width, rg) = &pixels[&mesh.key];
+                let i = ((uv[1] as u32 * width + uv[0] as u32) * 2) as usize;
+                if rg[i + 1] >= 0.5 {
+                    rendered = Some(rg[i]);
+                } else if !mosaic {
+                    rendered = None;
                 }
             }
             if covering >= 2 {
@@ -387,10 +519,10 @@ fn seam(
             }
         }
     }
-    (samples, holes, wrong)
+    ((samples, holes, wrong), error)
 }
 
-fn scene(f: &MosaicFixture, pixels: &Pixels) -> rg_exec::MosaicScene {
+fn scene(f: &MosaicFixture) -> rg_exec::MosaicScene {
     // Catalog envelopes for these small UTM fixtures. Expand the transformed
     // corners by 1 km to enclose curved edges as well.
     let src = CrsModel::from_epsg(f.epsg).unwrap();
@@ -410,13 +542,8 @@ fn scene(f: &MosaicFixture, pixels: &Pixels) -> rg_exec::MosaicScene {
         }
     }
     rg_exec::MosaicScene {
-        input: InputBinding::auto(f.source_id, 0),
+        inputs: vec![InputBinding::auto(f.source_id, 0)],
         bounds: Some(bounds),
-        have: pixels
-            .keys()
-            .filter(|k| k.0 == f.scene_id)
-            .map(|k| (k.1, k.2, k.3))
-            .collect(),
     }
 }
 
@@ -448,9 +575,22 @@ fn run(
     for batch in 0..if mosaic { 1 } else { 4 } {
         if mosaic {
             engine.submit_native_mosaic(
-                fixtures.iter().map(|f| scene(f, pixels)).collect(),
+                fixtures.iter().map(scene).collect(),
                 camera,
                 prog.clone(),
+                fixtures
+                    .iter()
+                    .map(|f| {
+                        (
+                            vec![InputBinding::auto(f.source_id, 0)],
+                            pixels
+                                .keys()
+                                .filter(|k| k.0 == f.scene_id)
+                                .map(|k| (k.1, k.2, k.3))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
             );
         } else {
             engine.submit_native_camera(
@@ -498,10 +638,20 @@ fn run(
                 Action::Cancel { id } => link.cancel(id),
                 Action::NativeView(blob) => {
                     let word = |p: usize| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap());
-                    for i in 0..word(0) as usize {
-                        let p = 24 + 80 * i;
+                    let (header, record) = if mosaic {
+                        assert_eq!((word(0), word(4)), (0x52474d32, 2));
+                        (32, 84)
+                    } else {
+                        (24, 80)
+                    };
+                    let count = word(header - 24) as usize;
+                    let vertex_start = header + record * count;
+                    let index_start = vertex_start + 16 * word(header - 4) as usize;
+                    for i in 0..count {
+                        let p = header + record * i;
                         let role = word(p + 72);
-                        let sid = if mosaic { (role >> 1) as usize } else { batch };
+                        assert!(role <= 1);
+                        let sid = if mosaic { word(p + 80) as usize } else { batch };
                         let (ifd, tx, ty, w, h) = (
                             word(p + 4) as u16,
                             word(p + 8),
@@ -509,6 +659,29 @@ fn run(
                             word(p + 16),
                             word(p + 20),
                         );
+                        if role == 0 {
+                            let vertex = vertex_start + 16 * word(p + 40) as usize;
+                            let index = index_start + 2 * word(p + 48) as usize;
+                            let float = |offset| f64::from(f32::from_bits(word(offset)));
+                            let double = |offset| {
+                                f64::from_le_bytes(blob[offset..offset + 8].try_into().unwrap())
+                            };
+                            metrics.sharp_meshes.push(PackedMesh {
+                                key: (sid, ifd, tx, ty),
+                                size: [w, h],
+                                origin: [double(p + 24), double(p + 32)],
+                                bounds: std::array::from_fn(|i| float(p + 56 + i * 4)),
+                                vertices: (0..word(p + 44) as usize)
+                                    .map(|j| {
+                                        std::array::from_fn(|i| float(vertex + 16 * j + 4 * i))
+                                    })
+                                    .collect(),
+                                indices: blob[index..index + word(p + 52) as usize * 2]
+                                    .chunks_exact(2)
+                                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+                                    .collect(),
+                            });
+                        }
                         let m = &fixtures[sid].cog.ifds[ifd as usize];
                         let resident = pixels.contains_key(&(sid, ifd, tx, ty));
                         if !resident {
@@ -590,7 +763,8 @@ fn run(
     metrics.bytes = link.bytes_fetched;
     metrics.gets = link.http_gets;
     metrics.offscreen = *link.gets.get(&fixtures[4].source_id).unwrap_or(&0);
-    metrics.seam = seam(fixtures, camera, pixels, mosaic);
+    (metrics.seam, metrics.mesh_error_texels) =
+        seam(fixtures, camera, pixels, mosaic, &metrics.sharp_meshes);
     metrics
 }
 
@@ -609,7 +783,7 @@ fn main() {
         for f in &fixtures {
             let name = format!("{}.tif", f.name);
             std::fs::write(dir.join(&name), &f.bytes).unwrap();
-            let b = scene(f, &Pixels::new()).bounds.unwrap();
+            let b = scene(f).bounds.unwrap();
             items.push(format!(r#"{{"file":"{name}","bounds3857":{b:?}}}"#));
         }
         let json = format!(
@@ -662,6 +836,52 @@ mod tests {
     }
 
     #[test]
+    fn utm_tile_boundary_packs_identical_vertices_across_pans() {
+        let sw = &fixtures().0[0];
+        let sources = BTreeMap::from([(sw.source_id, sw.cog.clone())]);
+        let inputs = [InputBinding::fixed(sw.source_id, 0, 0)];
+        let mut camera = Camera3857 {
+            width: 8,
+            height: 8,
+            bounds: [
+                -13361505.482018888,
+                4723114.054773314,
+                -13361249.482018888,
+                4723370.054773314,
+            ],
+        };
+        let edge = |camera| {
+            let view = rg_plan::plan_native_view(&sources, &inputs, camera).unwrap();
+            let bank = |tx: u32, u: f32| {
+                let m = view
+                    .tiles
+                    .iter()
+                    .find(|m| m.tile.tx == tx && m.tile.ty == 0)
+                    .unwrap();
+                m.vertices
+                    .iter()
+                    .filter(|v| v[2] == u)
+                    .map(|v| {
+                        (
+                            v[3].to_bits(),
+                            [m.origin[0] + f64::from(v[0]), m.origin[1] + f64::from(v[1])],
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let left = bank(2, 256.);
+            let right = bank(3, 0.);
+            assert_eq!(left.len(), view.mesh_cells as usize + 1);
+            assert_eq!(left, right);
+            left
+        };
+        let before = edge(camera);
+        camera.bounds[0] += 32.;
+        camera.bounds[2] += 32.;
+        assert_eq!(before, edge(camera));
+    }
+
+    #[test]
     fn cross_zone_seams_coarse_latency_and_http_slot_bounds() {
         let (files, camera) = fixtures();
         let baseline = run(
@@ -672,12 +892,13 @@ mod tests {
             &mut Pixels::new(),
             0,
         );
-        let mosaic = run(
+        let mut pixels = Pixels::new();
+        let mut mosaic = run(
             files,
             *camera,
             true,
             &mut Engine::new(config()),
-            &mut Pixels::new(),
+            &mut pixels,
             0,
         );
         assert_eq!(mosaic.scenes, BTreeSet::from([0, 1, 2, 3]));
@@ -687,11 +908,19 @@ mod tests {
         assert!(mosaic.coarse_ms * 2.5 < baseline.coarse_ms, "{mosaic:?}");
         assert!(mosaic.sharp_ms < baseline.sharp_ms);
         assert!((4..=6).contains(&mosaic.peak_slots));
-        assert!((1..=2).contains(&mosaic.peak_scene_slots));
+        assert!(mosaic.mesh_error_texels < 0.01);
+        // Negative control: altering only packed UVs must break the oracle.
+        for mesh in &mut mosaic.sharp_meshes {
+            for vertex in &mut mesh.vertices {
+                vertex[2] += 1.;
+            }
+        }
+        let ((_, _, bad), error) = seam(files, *camera, &pixels, true, &mosaic.sharp_meshes);
+        assert!(bad > 1000 && error > 0.99);
     }
 
     #[test]
-    fn discontiguous_ranges_observe_round_robin_and_two_slot_quota() {
+    fn discontiguous_ranges_observe_round_robin_and_transport_limit() {
         let (files, camera) = fixtures();
         let mut engine = Engine::new(Config {
             max_inflight_fetches: 12,
@@ -701,8 +930,90 @@ mod tests {
         });
         let m = run(files, *camera, true, &mut engine, &mut Pixels::new(), 123);
         assert_eq!(&m.block_order[..6], &[0, 1, 2, 3, 0, 1]);
-        assert_eq!((m.peak_slots, m.peak_scene_slots), (6, 2));
+        assert_eq!(m.peak_slots, 12);
         assert_eq!(m.seam, (1458, 0, 0));
+    }
+
+    #[test]
+    fn large_scene_and_three_edge_slivers_keep_all_connections_busy() {
+        // The three adjacent sheets barely enter different corners of the
+        // viewport. Removing their overviews isolates one dispatchable stage.
+        let camera = Camera3857 {
+            bounds: [0., 0., 1024., 1024.],
+            width: 1024,
+            height: 1024,
+        };
+        let files = [
+            make_scene(0, "large", 3857, camera.bounds, false),
+            make_scene(1, "nw", 3857, [-1016., 1016., 8., 2040.], false),
+            make_scene(2, "ne", 3857, [1016., 1016., 2040., 2040.], false),
+            make_scene(3, "sw", 3857, [-1016., -1016., 8., 8.], false),
+        ];
+        const CAP: usize = 9;
+        let mut engine = Engine::new(Config {
+            max_inflight_fetches: CAP,
+            coalesce_max_gap_bytes: 0,
+            coalesce_max_span_bytes: 1,
+            ..config()
+        });
+        let scenes = files
+            .iter()
+            .map(|f| {
+                let mut index = f.cog.clone();
+                index.ifds = index.ifds[..1].into();
+                engine.register_source_index(f.source_id, index);
+                rg_exec::MosaicScene {
+                    inputs: vec![InputBinding::auto(f.source_id, 0)],
+                    bounds: Some(f.bbox),
+                }
+            })
+            .collect();
+        engine.submit_native_mosaic(
+            scenes,
+            camera,
+            Program::compile(&Expr::band(0)).unwrap(),
+            Default::default(),
+        );
+
+        let mut live = BTreeMap::new();
+        let mut finished = 0;
+        let mut starts = Vec::new();
+        let mut large_alone_at_capacity = false;
+        loop {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id,
+                    source,
+                    offset,
+                    len,
+                } => {
+                    assert!(live.insert(id, (source, offset, len)).is_none());
+                    assert!(live.len() <= CAP);
+                    starts.push(source);
+                }
+                Action::NativeView(_) => assert_eq!(engine.native_stats().tiles_scheduled, 19),
+                Action::NativeStrip { token, .. } => engine.release(token),
+                Action::Idle => {
+                    assert_eq!(live.len(), CAP.min(19 - finished));
+                    large_alone_at_capacity |=
+                        live.len() == CAP && live.values().all(|v| v.0 == files[0].source_id);
+                    // Complete all slivers first, leaving the large scene alone.
+                    let (&id, _) = live.iter().max_by_key(|(_, v)| v.0).unwrap();
+                    let (source, offset, len) = live.remove(&id).unwrap();
+                    let f = files.iter().find(|f| f.source_id == source).unwrap();
+                    engine
+                        .ingest_bytes(id, &f.bytes[offset as usize..(offset + len) as usize])
+                        .unwrap();
+                    engine.fetch_end(id, Ok(()));
+                    finished += 1;
+                }
+                Action::Done { .. } => break,
+                other => panic!("unexpected action {other:?}"),
+            }
+        }
+        assert_eq!(finished, 19);
+        assert_eq!(&starts[..4], files.each_ref().map(|f| f.source_id));
+        assert!(large_alone_at_capacity);
     }
 
     #[test]
@@ -711,12 +1022,13 @@ mod tests {
         camera.bounds = [0., 0., 1000., 1000.];
         let mut engine = Engine::new(config());
         engine.submit_native_mosaic(
-            files.iter().map(|f| scene(f, &Pixels::new())).collect(),
+            files.iter().map(scene).collect(),
             camera,
             Program::compile(&Expr::band(0)).unwrap(),
+            Default::default(),
         );
         assert!(
-            matches!(engine.poll(WorkBudget::UNLIMITED),Action::NativeView(b) if b[0..4] == [0;4])
+            matches!(engine.poll(WorkBudget::UNLIMITED),Action::NativeView(b) if b[8..12] == [0;4])
         );
         assert!(
             matches!(engine.poll(WorkBudget::UNLIMITED),Action::Done {stats,..} if stats.bytes_ingested_metadata == 0 && stats.native.tiles_scheduled == 0)
@@ -726,15 +1038,15 @@ mod tests {
     #[test]
     fn opaque_overlap_prunes_and_nodata_keeps_lower_tiles() {
         let (files, camera) = fixtures();
-        let a = scene(&files[0], &Pixels::new());
+        let a = scene(&files[0]);
         let mut b = a.clone();
-        b.input = InputBinding::auto(SourceId(99), 0);
+        b.inputs[0] = InputBinding::auto(SourceId(99), 0);
         let scenes = [a, b];
         let mut upper = files[0].cog.clone();
         let plan = |index: CogIndex| {
             let sources = BTreeMap::from([
-                (scenes[0].input.source, files[0].cog.clone()),
-                (scenes[1].input.source, index),
+                (scenes[0].inputs[0].source, files[0].cog.clone()),
+                (scenes[1].inputs[0].source, index),
             ]);
             MosaicPlan::build(
                 &sources,
@@ -744,6 +1056,7 @@ mod tests {
                 config().arena_bytes,
                 16,
                 true,
+                &Default::default(),
             )
             .unwrap()
         };
@@ -762,16 +1075,16 @@ mod tests {
                 .plan
                 .blocks
                 .keys()
-                .all(|key| key.source == scenes[1].input.source)
+                .all(|key| key.source == scenes[1].inputs[0].source)
         );
     }
 
     #[test]
-    fn shifted_opaque_scene_culls_only_complete_footprints() {
+    fn aligned_vertex_rows_have_zero_false_culls_and_zero_raster_holes() {
         // A 1.5-tile X shift makes an interior lower tile straddle two upper tiles.
         let lower = make_scene(0, "lower", 3857, [0., 0., 1024., 1024.], false);
         let mut upper = make_scene(1, "upper", 3857, [384., 0., 1408., 1024.], false);
-        let scenes = [scene(&lower, &Pixels::new()), scene(&upper, &Pixels::new())];
+        let scenes = [scene(&lower), scene(&upper)];
         upper.cog.nodata = None;
         upper.cog.nodata_f64 = None;
         upper.cog.nodata_raw = None;
@@ -791,27 +1104,296 @@ mod tests {
             config().arena_bytes,
             16,
             true,
+            &Default::default(),
         )
         .unwrap();
         let lower_fine: BTreeSet<_> = m
             .view
             .tiles
             .iter()
-            .zip(m.scene_ids)
+            .zip(m.scene_ids.iter().copied())
             .filter(|(t, id)| *id == 0 && t.level == MeshLevel::Fine)
             .map(|(t, _)| (t.tile.tx, t.tile.ty))
             .collect();
         assert!(lower_fine.contains(&(0, 1)) && lower_fine.contains(&(1, 1)));
         assert!(!lower_fine.contains(&(2, 1)));
+        for ty in 0..4 {
+            for tx in 0..4 {
+                if !lower_fine.contains(&(tx, ty)) {
+                    assert!(tx * 256 >= 384, "falsely culled lower ({tx},{ty})");
+                }
+            }
+        }
+        // Rasterize every retained sharp triangle. The analytic painter result
+        // for this aligned scene pair is lower left of x=384, upper to its right.
+        let mut painted = vec![None; 1408 * 1024];
+        for (mesh, &scene) in m.view.tiles.iter().zip(&m.scene_ids) {
+            if mesh.level != MeshLevel::Fine {
+                continue;
+            }
+            for tri in mesh.indices.chunks_exact(3) {
+                let v = [tri[0], tri[1], tri[2]].map(|idx| {
+                    let v = mesh.vertices[usize::from(idx)];
+                    [
+                        mesh.origin[0] + f64::from(v[0]),
+                        mesh.origin[1] + f64::from(v[1]),
+                    ]
+                });
+                let range = |d: usize| {
+                    let lo = v.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min);
+                    let hi = v.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max);
+                    lo.floor() as usize..hi.ceil() as usize
+                };
+                for y in range(1) {
+                    for x in range(0) {
+                        let s = [0, 1, 2].map(|i| {
+                            let a = v[i];
+                            let b = v[(i + 1) % 3];
+                            (b[0] - a[0]) * (y as f64 + 0.5 - a[1])
+                                - (b[1] - a[1]) * (x as f64 + 0.5 - a[0])
+                        });
+                        if s.iter().all(|&n| n <= 0.) || s.iter().all(|&n| n >= 0.) {
+                            painted[y * 1408 + x] = Some(scene);
+                        }
+                    }
+                }
+            }
+        }
+        for (pixel, scene) in painted.into_iter().enumerate() {
+            assert_eq!(
+                scene,
+                Some(usize::from(pixel % 1408 >= 384)),
+                "pixel {pixel}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_occluder_keeps_lower_bilinear_edge_and_corner_taps() {
+        // Both grids have one-metre texels. The opaque sheet covers exactly
+        // the north-east quadrant of the lower one on whole tile boundaries.
+        let lower = make_scene(0, "lower", 3857, [0., 0., 1024., 1024.], false);
+        let mut upper = make_scene(1, "upper", 3857, [512., 512., 1536., 1536.], false);
+        upper.cog.nodata = None;
+        upper.cog.nodata_f64 = None;
+        upper.cog.nodata_raw = None;
+        upper.cog.nodata_i64 = None;
+        upper.cog.nodata_u64 = None;
+        let scenes = [scene(&lower), scene(&upper)];
+        let src = BTreeMap::from([(lower.source_id, lower.cog), (upper.source_id, upper.cog)]);
+        let camera = Camera3857 {
+            bounds: [0., 0., 1536., 1536.],
+            width: 1536,
+            height: 1536,
+        };
+        let m = MosaicPlan::build(
+            &src,
+            &scenes,
+            camera,
+            rg_plan::DEFAULT_GPU_BYTES,
+            config().arena_bytes,
+            16,
+            true,
+            &Default::default(),
+        )
+        .unwrap();
+        let available: BTreeSet<_> = m
+            .view
+            .tiles
+            .iter()
+            .zip(&m.scene_ids)
+            .filter(|(t, id)| **id == 0 && t.level == MeshLevel::Fine)
+            .map(|(t, _)| (t.tile.tx, t.tile.ty))
+            .collect();
+        // Native rows increase southward: the upper sheet owns x>=512 and y<512.
+        // The selected points remain lower, but one or more taps cross onto it.
+        for [x, y] in [[511.75_f64, 128.5], [511.75, 512.25], [768.5, 512.25]] {
+            let (u, v) = (x - 0.5, y - 0.5);
+            let (mut expected, mut actual, mut weights) = (0., 0., 0.);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let (sx, sy) = (u.floor() as u32 + dx, v.floor() as u32 + dy);
+                    let w = (1. - (f64::from(dx) - u.fract()).abs())
+                        * (1. - (f64::from(dy) - v.fract()).abs());
+                    let value = f64::from(fixture_value(0, sx, sy, false));
+                    expected += value * w;
+                    if available.contains(&(sx / 256, sy / 256)) {
+                        actual += value * w;
+                        weights += w;
+                    }
+                }
+            }
+            assert_eq!(weights, 1., "missing lower bilinear tap at {x},{y}");
+            assert_eq!(actual, expected);
+        }
+        assert!(
+            !available.contains(&(3, 0)),
+            "fully hidden interior needs no gutters"
+        );
+    }
+
+    #[test]
+    fn exact_gpu_budget_charges_only_retained_tiles_with_opaque_overlap() {
+        fn source(size: u32, bbox: [f64; 4]) -> CogIndex {
+            let spec = GeoTiffSpec {
+                width: size,
+                height: size,
+                sample: GeoTiffSample::U16,
+                bands: 1,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                sample_format_tag: true,
+                nodata: None,
+                bbox,
+                epsg: 3857,
+            };
+            let options = GeoTiffWriteOptions {
+                tile_size: Some(256),
+                overviews: false,
+                ..Default::default()
+            };
+            let bytes = write_geotiff_with_options(&spec, options, |buf| {
+                buf.resize(2 * size as usize * size as usize, 25);
+            });
+            parse_cog(&bytes).unwrap()
+        }
+        let camera = Camera3857 {
+            bounds: [0., 0., 1024., 1024.],
+            width: 1024,
+            height: 1024,
+        };
+        let scenes = [1, 2].map(|id| rg_exec::MosaicScene {
+            inputs: vec![InputBinding::auto(SourceId(id), 0)],
+            bounds: None,
+        });
+        for right in [1280., 900.] {
+            let sources = BTreeMap::from([
+                (SourceId(1), source(1024, camera.bounds)),
+                (SourceId(2), source(256, [-256., -256., right, 1280.])),
+            ]);
+            let build = |gpu| {
+                MosaicPlan::build(
+                    &sources,
+                    &scenes,
+                    camera,
+                    gpu,
+                    config().arena_bytes,
+                    16,
+                    true,
+                    &Default::default(),
+                )
+            };
+            let full = build(rg_plan::DEFAULT_GPU_BYTES).unwrap();
+            let lower = full.scene_ids.iter().filter(|&&id| id == 0).count();
+            if right == 1280. {
+                assert_eq!(full.scene_ids, [1]);
+            } else {
+                assert!(lower > 0 && lower < 16);
+            }
+            let cost: u64 = full.view.tiles.iter().map(|m| m.gpu_bytes()).sum();
+            let exact = build(cost).unwrap();
+            assert_eq!(
+                exact.view.pack_scenes(&exact.scene_ids),
+                full.view.pack_scenes(&full.scene_ids)
+            );
+            assert!(matches!(
+                build(cost - 1),
+                Err(rg_plan::PlanError::GpuBudget)
+            ));
+        }
+    }
+
+    #[test]
+    fn peripheral_scene_downgrades_first_and_overlapping_neighbours_track_it() {
+        let center = make_scene(0, "center", 3857, [0., 0., 1024., 1024.], false);
+        let edge = make_scene(1, "edge", 3857, [900., 0., 1924., 1024.], false);
+        let scenes = [scene(&center), scene(&edge)];
+        let src = BTreeMap::from([(center.source_id, center.cog), (edge.source_id, edge.cog)]);
+        let camera = Camera3857 {
+            bounds: [0., 0., 1200., 1024.],
+            width: 1200,
+            height: 1024,
+        };
+        let build = |gpu| {
+            MosaicPlan::build(
+                &src,
+                &scenes,
+                camera,
+                gpu,
+                config().arena_bytes,
+                16,
+                true,
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        let levels = |m: &MosaicPlan| {
+            [0, 1].map(|sid| {
+                m.view
+                    .tiles
+                    .iter()
+                    .zip(&m.scene_ids)
+                    .find(|(t, id)| t.level == MeshLevel::Fine && **id == sid)
+                    .unwrap()
+                    .0
+                    .tile
+                    .primary_ifd
+            })
+        };
+        let bytes = |m: &MosaicPlan| m.view.tiles.iter().map(|t| t.gpu_bytes()).sum::<u64>();
+        let full = build(rg_plan::DEFAULT_GPU_BYTES);
+        assert_eq!(levels(&full), [0, 0]);
+        let first = build(bytes(&full) - 1);
+        assert_eq!(levels(&first), [0, 1]);
+        let next = build(bytes(&first) - 1);
+        assert_eq!(levels(&next), [1, 1]);
+        let tight = build(bytes(&next) - 1);
+        assert_eq!(levels(&tight), [1, 2]);
+        let mut pinned = scenes.clone();
+        pinned[1].inputs[0] = InputBinding::fixed(edge.source_id, 2, 0);
+        let build_pinned = |scenes: &[rg_plan::MosaicScene], camera| {
+            MosaicPlan::build(
+                &src,
+                scenes,
+                camera,
+                rg_plan::DEFAULT_GPU_BYTES,
+                config().arena_bytes,
+                16,
+                true,
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(levels(&build_pinned(&pinned, camera)), [1, 2]);
+        pinned[1].inputs[0] = InputBinding::fixed(edge.source_id, 0, 0);
+        // Even when camera resolution naturally selects level 2, a fixed fine
+        // neighbour permits a maximum one-level difference.
+        let coarse_camera = Camera3857 {
+            width: 300,
+            height: 256,
+            ..camera
+        };
+        assert_eq!(levels(&build_pinned(&pinned, coarse_camera)), [1, 0]);
     }
 
     #[test]
     fn shared_gpu_downgrade_and_strict_arena() {
         let (files, camera) = fixtures();
         let sources = files.iter().map(|f| (f.source_id, f.cog.clone())).collect();
-        let scenes: Vec<_> = files.iter().map(|f| scene(f, &Pixels::new())).collect();
-        let build =
-            |budget| MosaicPlan::build(&sources, &scenes, *camera, budget, 300_000, 16, true);
+        let scenes: Vec<_> = files.iter().map(scene).collect();
+        let build = |budget| {
+            MosaicPlan::build(
+                &sources,
+                &scenes,
+                *camera,
+                budget,
+                300_000,
+                16,
+                true,
+                &Default::default(),
+            )
+        };
         let full = build(rg_plan::DEFAULT_GPU_BYTES).unwrap();
         let budget = 8 << 20;
         let reduced = build(budget).unwrap();
@@ -837,6 +1419,7 @@ mod tests {
         let m = run(files, *camera, true, &mut engine, &mut Pixels::new(), 3);
         assert!(m.arena > 131_072 && m.arena <= 300_000);
         assert_eq!(m.gpu, bytes(&reduced));
+        assert_eq!(m.seam, (1458, 0, 0));
     }
 
     #[test]

@@ -21,7 +21,7 @@ use thiserror::Error;
 
 mod native;
 pub use native::{NativeQuerySpec, NativeStats, StripData};
-pub use rg_plan::{Camera3857, MosaicScene, NativeTileSpec};
+pub use rg_plan::{Camera3857, MosaicResidency, MosaicScene, NativeTileSpec};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -251,6 +251,7 @@ enum FetchKind {
     /// are discarded in O(1) without ever being buffered.
     CoalescedBlocks {
         source: SourceId,
+        scene: Option<usize>,
         start: u64,
         cursor: u64,
         expected_end: u64,
@@ -263,6 +264,7 @@ enum Target {
     Mosaic {
         camera: Camera3857,
         scenes: Vec<MosaicScene>,
+        have: MosaicResidency,
     },
     Camera {
         camera: Camera3857,
@@ -471,17 +473,18 @@ impl Engine {
         )
     }
 
-    /// Scene order is painter order. Each scene binds its own band to expression slot zero.
+    /// Scene order is painter order. Each scene binds the expression slots independently.
     pub fn submit_native_mosaic(
         &mut self,
         scenes: Vec<MosaicScene>,
         camera: Camera3857,
         program: Program,
+        have: MosaicResidency,
     ) -> QueryId {
         let inputs = scenes
             .iter()
             .filter(|s| s.intersects(camera).unwrap_or(true))
-            .map(|s| s.input)
+            .flat_map(|s| s.inputs.iter().copied())
             .collect();
         self.start_query(
             inputs,
@@ -492,7 +495,11 @@ impl Engine {
                 histogram: None,
             },
             ResampleMode::Nearest,
-            Target::Mosaic { camera, scenes },
+            Target::Mosaic {
+                camera,
+                scenes,
+                have,
+            },
         )
     }
 
@@ -560,14 +567,20 @@ impl Engine {
         stats.peak_arena_bytes = self.arena_used;
 
         self.native_stats = NativeStats::default();
-        let mosaic_slots = matches!(target, Target::Mosaic { .. }).then(|| {
-            native::SceneSlots::new(
-                inputs.iter().map(|i| i.source),
-                self.cfg.max_inflight_fetches,
-            )
-        });
-        let invalid = if mosaic_slots.is_some() {
-            program.num_inputs > 1
+        let mosaic_slots = match &target {
+            Target::Mosaic { scenes, camera, .. } => Some(native::SceneSlots::new(
+                scenes
+                    .iter()
+                    .filter(|scene| scene.intersects(*camera).unwrap_or(true)),
+            )),
+            _ => None,
+        };
+        let invalid = if let Target::Mosaic { scenes, .. } = &target {
+            scenes.iter().any(|s| {
+                s.inputs.is_empty()
+                    || s.inputs.len() > 256
+                    || s.inputs.len() < usize::from(program.num_inputs)
+            })
         } else {
             inputs.len() < program.num_inputs as usize || inputs.len() > 256
         };
@@ -820,9 +833,6 @@ impl Engine {
 
     /// Signal completion (or failure) of an in-flight fetch.
     pub fn fetch_end(&mut self, id: FetchId, result: Result<(), String>) {
-        if let Some(slots) = self.query.as_mut().and_then(|q| q.mosaic_slots.as_mut()) {
-            slots.finish(id);
-        }
         let Some(kind) = self.fetches.remove(&id) else {
             return;
         };
@@ -833,15 +843,19 @@ impl Engine {
             return;
         }
         match kind {
-            FetchKind::Metadata { source, offset, buf } => {
+            FetchKind::Metadata {
+                source,
+                offset,
+                buf,
+            } => {
                 if let Some(parser) = self.meta_parsers.get_mut(&source) {
                     parser.push_chunk(offset, buf);
-                    // A sparse parser can request multiple ranges in one batch.
-                    // Wait for its siblings before asking it for more ranges.
-                    if !self
-                        .fetches
-                        .values()
-                        .any(|f| matches!(f, FetchKind::Metadata { source: s, .. } if *s == source))
+                    // Mosaic metadata is queued across scenes. Wait for siblings
+                    // from this batch so a slow range isn't requested twice.
+                    if self.query.as_ref().is_none_or(|q| q.mosaic_slots.is_none())
+                        || !self.fetches.values().any(
+                            |f| matches!(f, FetchKind::Metadata { source: s, .. } if *s == source),
+                        )
                     {
                         self.pending_meta_sources.insert(source);
                     }
@@ -966,7 +980,11 @@ impl Engine {
 
     fn next_action(&mut self) -> Option<Action> {
         match self.query.as_mut().and_then(|q| q.mosaic_slots.as_mut()) {
-            Some(slots) => slots.dispatch(&mut self.pending_actions),
+            Some(slots) => slots.dispatch(
+                &mut self.pending_actions,
+                &self.fetches,
+                self.cfg.max_inflight_fetches,
+            ),
             None => self.pending_actions.pop_front(),
         }
     }
@@ -980,8 +998,17 @@ impl Engine {
                 return Action::Failed { query: qid, err };
             }
         }
-        if let Some(act) = self.next_action() {
-            return act;
+        // Discover newly eligible metadata ranges before choosing a scene.
+        let gather_metadata = self
+            .query
+            .as_ref()
+            .is_some_and(|q| q.mosaic_slots.is_some())
+            && !self.pending_meta_sources.is_empty()
+            && !matches!(self.pending_actions.front(), Some(Action::Cancel { .. }));
+        if !gather_metadata {
+            if let Some(act) = self.next_action() {
+                return act;
+            }
         }
         if self.query.is_none() {
             return Action::Idle;
@@ -1027,8 +1054,10 @@ impl Engine {
                                 len,
                             });
                         }
-                        if let Some(act) = self.next_action() {
-                            return act;
+                        if !gather_metadata {
+                            if let Some(act) = self.next_action() {
+                                return act;
+                            }
                         }
                     }
                     Err(e) => {
@@ -1048,7 +1077,7 @@ impl Engine {
             .values()
             .any(|f| matches!(f, FetchKind::Metadata { .. }))
         {
-            return Action::Idle;
+            return self.next_action().unwrap_or(Action::Idle);
         }
 
         // Phase 2: Build static bipartite Plan (aligned or reprojected).
@@ -1057,7 +1086,11 @@ impl Engine {
             let q = self.query.as_mut().unwrap();
             let mut manifest = None;
             let plan_res = match &q.target {
-                Target::Mosaic { camera, scenes } => {
+                Target::Mosaic {
+                    camera,
+                    scenes,
+                    have,
+                } => {
                     let identity = matches!(
                         q.program.insns.as_slice(),
                         [rg_expr::Insn::LoadBand {
@@ -1074,19 +1107,13 @@ impl Engine {
                         self.cfg.arena_bytes,
                         self.cfg.streaming_band_rows,
                         identity,
+                        have,
                     )
                     .map(|m| {
-                        let needed: BTreeSet<_> = m.plan.blocks.keys().map(|k| k.source).collect();
-                        q.mosaic_slots = Some(native::SceneSlots::new(
-                            q.inputs
-                                .iter()
-                                .map(|i| i.source)
-                                .filter(|s| needed.contains(s)),
-                            self.cfg.max_inflight_fetches,
-                        ));
                         q.underlay_units = m.coarse_units;
                         self.native_stats.observe_view(&m.view);
                         manifest = Some((0, m.view.pack_scenes(&m.scene_ids)));
+                        q.mosaic_slots.as_mut().unwrap().begin_tiles(m.scene_ids);
                         m.plan
                     })
                 }
@@ -1263,18 +1290,12 @@ impl Engine {
 
     fn admit_units(&mut self) -> Result<(), ExecError> {
         let mut to_fetch: Vec<CoalescedBlock> = Vec::new();
-        let mosaic = self
-            .query
-            .as_ref()
-            .is_some_and(|q| q.mosaic_slots.is_some());
-        let cap = if mosaic {
-            self.cfg.max_inflight_fetches.clamp(1, 6)
-        } else {
-            self.cfg.max_inflight_fetches
-        };
-        // Bounded lookahead for physical range coalescing. SceneSlots separately
-        // limits actual requests, since a wave can produce discontiguous spans.
-        let max_blocks_this_wave = cap.saturating_sub(self.fetches.len()) * 8;
+        // Keep a bounded coalescing window even for multiplexed transports.
+        let max_blocks_this_wave = self
+            .cfg
+            .max_inflight_fetches
+            .saturating_sub(self.fetches.len())
+            .saturating_mul(8);
         loop {
             let (unit_id, order_idx, missing_blocks, frag_bytes, all_deps) = {
                 let Some(q) = self.query.as_ref() else {
@@ -1416,6 +1437,10 @@ impl Engine {
                 });
             }
             for span in spans {
+                let q = self.query.as_ref().unwrap();
+                let scene = q.mosaic_slots.as_ref().map(|slots| {
+                    slots.scene_for_span(q.plan.as_ref().unwrap(), &span)
+                });
                 let fid = self.alloc_fetch_id();
                 let len = span.end - span.start;
                 let n = span.blocks.len();
@@ -1423,6 +1448,7 @@ impl Engine {
                     fid,
                     FetchKind::CoalescedBlocks {
                         source: span.source,
+                        scene,
                         start: span.start,
                         cursor: span.start,
                         expected_end: span.end,
@@ -1760,20 +1786,18 @@ impl Engine {
                     }
                 }
             } else {
-                let mut row_views = vec![
-                    RowView::Invalid;
-                    if q.mosaic_slots.is_some() {
-                        1
-                    } else {
-                        q.inputs.len()
-                    }
-                ];
+                let mut row_views = vec![RowView::Invalid; usize::from(q.program.num_inputs)];
                 for local_y in 0..h {
                     for dep in &unit.deps {
+                        // The caller can bind extra bands. Sparse physical tiles leave
+                        // their expression slot invalid, including holes before a live slot.
+                        let Some(view) = row_views.get_mut(usize::from(dep.input_idx)) else {
+                            continue;
+                        };
                         let cb = &self.blocks[&dep.block];
                         let spec = cb.state.spec();
                         let bytes = cb.state.row_bytes(dep.row_start + (local_y as u32));
-                        row_views[dep.input_idx as usize] = RowView::Raw {
+                        *view = RowView::Raw {
                             bytes,
                             sample_type: spec.sample_type,
                             byte_order: spec.byte_order,
