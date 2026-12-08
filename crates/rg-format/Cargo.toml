@@ -1,0 +1,14 @@
+[package]
+name = "rg-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rg-core.workspace = true
+cogzilla-raster.workspace = true
+cogzilla-tiff.workspace = true
+cogzilla-codec.workspace = true
+flate2.workspace = true
+thiserror.workspace = true

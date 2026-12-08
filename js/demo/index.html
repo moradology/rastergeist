@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rastergeist — Streaming Rust/WASM Raster Engine</title>
+  <style>
+    :root {
+      --bg: #070a10;
+      --panel: #101622;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: 340px 1fr;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      overflow-y: auto;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-size: 0.7rem;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .sub { margin: 4px 0 0; font-size: 0.8rem; color: var(--muted); line-height: 1.4; }
+    label { display: block; font-size: 0.75rem; color: var(--muted); margin-bottom: 5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    select, button, input {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0b101b;
+      color: var(--text);
+      font-size: 0.86rem;
+    }
+    input.mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+    }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .actions { display: flex; gap: 8px; }
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary:hover { filter: brightness(1.08); }
+    button.secondary { cursor: pointer; background: #161f30; }
+    .metrics {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .card {
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .card .k { font-size: 0.68rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .card .v { font-size: 1.08rem; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    .card .v.green { color: var(--green); }
+    .card .v.accent { color: var(--accent); }
+    .card .v.amber { color: var(--amber); }
+    .hist-box {
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    #histCanvas { width: 100%; height: 84px; display: block; margin-top: 6px; }
+    main {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      gap: 12px;
+      position: relative;
+    }
+    .stage-wrap {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #05070c;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+      max-width: min(88vh, 100%);
+      max-height: 88vh;
+    }
+    #viewport {
+      display: block;
+      width: min(680px, 78vh, calc(100vw - 400px));
+      height: min(680px, 78vh, calc(100vw - 400px));
+      image-rendering: pixelated;
+    }
+    .status-bar {
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <div>
+      <h1>Rastergeist <span class="badge">WASM SIMD128</span></h1>
+      <p class="sub">Sans-IO streaming raster engine. Push-incremental DEFLATE/Zstd + 256-lane SIMD VM + Belady MIN arena. Zero <code>wasm-bindgen</code>.</p>
+    </div>
+
+    <div>
+      <label for="dataset">Dataset</label>
+      <select id="dataset">
+        <option value="s2_sf_ndvi">LIVE S3: San Francisco Bay Sentinel-2 (B04+B08, 1373²)</option>
+        <option value="s2_sf_ndvi_10m">LIVE S3: SF Bay 10m Full-Res Sentinel-2 (B04+B08, 1024²)</option>
+        <option value="s2_sf_nir">LIVE S3: San Francisco Bay Sentinel-2 NIR (B08, 1373²)</option>
+        <option value="s2_sf_red">LIVE S3: San Francisco Bay Sentinel-2 Red (B04, 1373²)</option>
+        <option value="sar_vv">Local Fixture: OPERA SAR VV — DEFLATE+P3 (1024²)</option>
+        <option value="coastal">Local Fixture: Coastal Sparse 4K — Zstd+P3 (1024²)</option>
+      </select>
+    </div>
+
+    <div>
+      <label for="exprInput">Expression (Primitive IR + CSE)</label>
+      <input id="exprInput" class="mono" type="text" value="(nir - red) / (nir + red)" spellcheck="false" />
+    </div>
+
+    <div class="row">
+      <div>
+        <label for="throttle">Link Throttle</label>
+        <select id="throttle">
+          <option value="0" selected>Full Speed (Live S3)</option>
+          <option value="20">20 Mbps (Watch Stream)</option>
+          <option value="4">4 Mbps (Slow Motion)</option>
+          <option value="1">1 Mbps (Sub-Tile View)</option>
+        </select>
+      </div>
+      <div>
+        <label for="arena">Arena Cap</label>
+        <select id="arena">
+          <option value="8388608" selected>8 MiB</option>
+          <option value="16777216">16 MiB</option>
+          <option value="4194304">4 MiB</option>
+        </select>
+      </div>
+    </div>
+
+    <div>
+      <label for="bandRows">Streaming Row Band Height</label>
+      <select id="bandRows">
+        <option value="16" selected>16 rows / emit (ultra-low TTFP)</option>
+        <option value="32">32 rows / emit</option>
+        <option value="64">64 rows / emit</option>
+      </select>
+    </div>
+
+    <div class="actions">
+      <button id="runBtn" class="primary">Stream Query</button>
+      <button id="cancelBtn" class="secondary">Cancel</button>
+    </div>
+
+    <div class="metrics">
+      <div class="card">
+        <div class="k">Time to 1st Pixel</div>
+        <div class="v green" id="mTtfp">—</div>
+      </div>
+      <div class="card">
+        <div class="k">1st Emit @ Bytes</div>
+        <div class="v accent" id="mFirstPct">—</div>
+      </div>
+      <div class="card">
+        <div class="k">Total Elapsed</div>
+        <div class="v" id="mElapsed">—</div>
+      </div>
+      <div class="card">
+        <div class="k">Peak WASM Arena</div>
+        <div class="v amber" id="mArena">—</div>
+      </div>
+      <div class="card">
+        <div class="k">Coalesced GETs</div>
+        <div class="v" id="mGets">—</div>
+      </div>
+      <div class="card">
+        <div class="k">Fragments Emitted</div>
+        <div class="v" id="mFrags">—</div>
+      </div>
+    </div>
+
+    <div class="hist-box">
+      <label>Dual-Port Streaming Histogram (32 bins)</label>
+      <canvas id="histCanvas" width="300" height="84"></canvas>
+    </div>
+  </aside>
+
+  <main>
+    <div class="stage-wrap">
+      <canvas id="viewport" width="1024" height="1024"></canvas>
+    </div>
+    <div class="status-bar" id="status">Initializing Web Worker &amp; rg_wasm.wasm…</div>
+  </main>
+
+  <script type="module">
+    import { compileFormula } from "./host/expr.js";
+
+    const S2_BASE = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/S/EG/2026/11/S2A_10SEG_20261111_0_L2A";
+    const PRESETS = {
+      s2_sf_ndvi: {
+        sources: [`${S2_BASE}/B04.tif`, `${S2_BASE}/B08.tif`],
+        env: { red: { idx: 0, addOffset: -1000 }, nir: { idx: 1, addOffset: -1000 } },
+        formula: "(nir - red) / (nir + red)",
+        ifd: 3,
+        x0: 0,
+        y0: 0,
+        width: 1373,
+        height: 1373,
+        vmin: -0.25,
+        vmax: 0.75,
+        rampKind: 1, // RdYlGn NDVI
+      },
+      s2_sf_ndvi_10m: {
+        sources: [`${S2_BASE}/B04.tif`, `${S2_BASE}/B08.tif`],
+        env: { red: { idx: 0, addOffset: -1000 }, nir: { idx: 1, addOffset: -1000 } },
+        formula: "(nir - red) / (nir + red)",
+        ifd: 0,
+        x0: 4096,
+        y0: 2048,
+        width: 1024,
+        height: 1024,
+        vmin: -0.25,
+        vmax: 0.75,
+        rampKind: 1,
+      },
+      s2_sf_nir: {
+        sources: [`${S2_BASE}/B08.tif`],
+        env: { nir: { idx: 0, addOffset: -1000 } },
+        formula: "nir",
+        ifd: 3,
+        x0: 0,
+        y0: 0,
+        width: 1373,
+        height: 1373,
+        vmin: 0,
+        vmax: 3500,
+        rampKind: 2, // Viridis
+      },
+      s2_sf_red: {
+        sources: [`${S2_BASE}/B04.tif`],
+        env: { red: { idx: 0, addOffset: -1000 } },
+        formula: "red",
+        ifd: 3,
+        x0: 0,
+        y0: 0,
+        width: 1373,
+        height: 1373,
+        vmin: 0,
+        vmax: 2500,
+        rampKind: 3, // Magma
+      },
+      sar_vv: {
+        sources: ["/fixtures/opera_rtc_s1_VV.tif"],
+        env: { vv: { idx: 0 } },
+        formula: "10 * log10(vv)",
+        ifd: 1,
+        x0: 0,
+        y0: 0,
+        width: 1024,
+        height: 1024,
+        vmin: -14,
+        vmax: -3,
+        rampKind: 3,
+      },
+      coastal: {
+        sources: ["/fixtures/coastal_sparse_4k_zstd_p3.tif"],
+        env: { z: { idx: 0 } },
+        formula: "z",
+        ifd: 2,
+        x0: 0,
+        y0: 0,
+        width: 1024,
+        height: 1024,
+        vmin: 480,
+        vmax: 920,
+        rampKind: 2,
+      },
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const canvas = $("viewport");
+    const offscreen = canvas.transferControlToOffscreen();
+    const worker = new Worker("./host/worker.js", { type: "module" });
+
+    function fmtBytes(b) {
+      if (b >= 1048576) return (b / 1048576).toFixed(2) + " MiB";
+      if (b >= 1024) return (b / 1024).toFixed(1) + " KiB";
+      return b + " B";
+    }
+
+    function drawHistogram(bins) {
+      const hc = $("histCanvas");
+      const hctx = hc.getContext("2d");
+      hctx.clearRect(0, 0, hc.width, hc.height);
+      if (!bins || bins.length === 0) return;
+      const max = Math.max(1, ...bins);
+      const bw = hc.width / bins.length;
+      for (let i = 0; i < bins.length; i++) {
+        const h = (bins[i] / max) * (hc.height - 6);
+        hctx.fillStyle = "#38bdf8";
+        hctx.fillRect(i * bw + 1, hc.height - h, Math.max(1, bw - 2), h);
+      }
+    }
+
+    function runSelected() {
+      const preset = PRESETS[$("dataset").value];
+      const formula = $("exprInput").value.trim() || preset.formula;
+      let irBytes;
+      try {
+        irBytes = compileFormula(formula, preset.env);
+      } catch (e) {
+        $("status").textContent = "Formula error: " + e.message;
+        return;
+      }
+      const throttleMbps = Number($("throttle").value);
+      const arenaBytes = Number($("arena").value);
+      const bandRows = Number($("bandRows").value);
+      $("status").textContent = `Compiled "${formula}" (${irBytes.byteLength}B IR) — streaming HTTP 206…`;
+      $("mTtfp").textContent = "…";
+      $("mFirstPct").textContent = "…";
+      $("mElapsed").textContent = "…";
+      drawHistogram([]);
+      worker.postMessage({
+        type: "run",
+        ...preset,
+        irBytes,
+        throttleMbps,
+        arenaBytes,
+        bandRows,
+      });
+    }
+
+    $("dataset").onchange = () => {
+      const preset = PRESETS[$("dataset").value];
+      $("exprInput").value = preset.formula;
+    };
+
+    let activeRenderer = "…";
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.type === "ready") {
+        activeRenderer = m.renderer || "2d";
+        $("status").textContent = `Worker ready (${activeRenderer.toUpperCase()}). Auto-launching live S3 NDVI…`;
+        runSelected();
+      } else if (m.type === "progress") {
+        if (m.firstEmitMs !== null) $("mTtfp").textContent = m.firstEmitMs.toFixed(1) + " ms";
+        $("mElapsed").textContent = m.elapsedMs.toFixed(0) + " ms";
+        $("mArena").textContent = fmtBytes(m.arenaPeak);
+        $("mGets").textContent = `${m.httpGets} GETs`;
+        $("mFrags").textContent = String(m.fragsEmitted);
+        $("status").textContent = `Streaming… ${fmtBytes(m.bytesIn)} received, ${m.fragsEmitted} row-band fragments painted`;
+      } else if (m.type === "done") {
+        const s = m.stats;
+        const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
+        const pct = isWarm
+          ? "WARM (0 B)"
+          : s.totalPlannedBytes > 0
+            ? ((s.firstEmitBlockBytes / s.totalPlannedBytes) * 100).toFixed(1) + "%"
+            : "0%";
+        $("mTtfp").textContent = (m.firstEmitMs ?? 0).toFixed(1) + " ms";
+        $("mFirstPct").textContent = pct;
+        $("mElapsed").textContent = m.elapsedMs.toFixed(1) + " ms";
+        $("mArena").textContent = fmtBytes(s.peakArenaBytes);
+        $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} / ${s.blocksFetched} blks`;
+        $("mFrags").textContent = String(s.unitsEmitted);
+        drawHistogram(m.histogram);
+        $("status").textContent = isWarm
+          ? `Done [${activeRenderer.toUpperCase()}] — WARM CACHE HIT (0 HTTP GETs, 0 B network), peak arena ${fmtBytes(s.peakArenaBytes)}`
+          : `Done [${activeRenderer.toUpperCase()}] — ${fmtBytes(s.bytesBlocks)} blocks (${s.httpBlockFetches} coalesced GETs for ${s.blocksFetched} blocks), peak arena ${fmtBytes(s.peakArenaBytes)}`;
+      } else if (m.type === "cancelled") {
+        $("status").textContent = "Cancelled — in-flight HTTP ranges aborted.";
+      } else if (m.type === "error") {
+        $("status").textContent = "Error: " + m.message;
+      }
+    };
+
+    $("runBtn").onclick = runSelected;
+    $("cancelBtn").onclick = () => worker.postMessage({ type: "cancel" });
+    worker.postMessage({ type: "init", canvas: offscreen }, [offscreen]);
+  </script>
+</body>
+</html>

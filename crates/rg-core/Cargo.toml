@@ -1,0 +1,10 @@
+[package]
+name = "rg-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cogzilla-raster.workspace = true
+thiserror.workspace = true

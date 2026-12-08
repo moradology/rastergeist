@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rg-core",
+    "crates/rg-format",
+    "crates/rg-expr",
+    "crates/rg-kernel",
+    "crates/rg-plan",
+    "crates/rg-exec",
+    "crates/rg-wasm",
+    "crates/rg-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+rg-core = { path = "crates/rg-core" }
+rg-format = { path = "crates/rg-format" }
+rg-expr = { path = "crates/rg-expr" }
+rg-kernel = { path = "crates/rg-kernel" }
+rg-plan = { path = "crates/rg-plan" }
+rg-exec = { path = "crates/rg-exec" }
+
+# Reused pure-Rust leaf crates from cogzilla (WASM-clean, zero-unsafe, MIT)
+cogzilla-raster = "0.15"
+cogzilla-proj = "0.15"
+cogzilla-tiff = { version = "0.15", default-features = false }
+cogzilla-codec = { version = "0.15", default-features = false, features = ["deflate", "zstd"] }
+
+# Minimal external deps
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

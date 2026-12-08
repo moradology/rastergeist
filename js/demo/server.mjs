@@ -1,0 +1,103 @@
+// Zero-dependency Node HTTP server with full HTTP 206 Partial Content + Content-Range + ETag
+// support for streaming local COG fixtures into the Rastergeist WASM browser demo.
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "../..");
+const FIXTURES = path.resolve(ROOT, "../cogzilla/benches/fixtures");
+const WASM_PATH = path.resolve(ROOT, "target/wasm32-unknown-unknown/release/rg_wasm.wasm");
+const PORT = Number(process.env.PORT || 8787);
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".tif": "image/tiff",
+  ".json": "application/json",
+};
+
+function serveFile(req, res, filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    res.writeHead(404);
+    res.end("Not found");
+    return;
+  }
+  const ext = path.extname(filePath);
+  const contentType = MIME[ext] || "application/octet-stream";
+  const etag = `"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+
+  const commonHeaders = {
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "ETag": etag,
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "Content-Range, ETag, Content-Length",
+    "Cache-Control": "no-store",
+  };
+
+  const range = req.headers.range;
+  if (range) {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+    if (!m) {
+      res.writeHead(416, { "Content-Range": `bytes */${stat.size}` });
+      res.end();
+      return;
+    }
+    const start = Number(m[1]);
+    const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+    if (start > end || start >= stat.size) {
+      res.writeHead(416, { "Content-Range": `bytes */${stat.size}` });
+      res.end();
+      return;
+    }
+    const chunkLen = end - start + 1;
+    res.writeHead(206, {
+      ...commonHeaders,
+      "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+      "Content-Length": String(chunkLen),
+    });
+    fs.createReadStream(filePath, { start, end, highWaterMark: 16 * 1024 }).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, {
+    ...commonHeaders,
+    "Content-Length": String(stat.size),
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+const server = http.createServer((req, res) => {
+  const urlPath = new URL(req.url, `http://localhost:${PORT}`).pathname;
+  if (urlPath === "/" || urlPath === "/index.html") {
+    return serveFile(req, res, path.join(__dirname, "index.html"));
+  }
+  if (urlPath === "/map" || urlPath === "/map.html") {
+    return serveFile(req, res, path.join(__dirname, "map.html"));
+  }
+  if (urlPath.startsWith("/host/")) {
+    const name = path.basename(urlPath);
+    return serveFile(req, res, path.join(ROOT, "js/host", name));
+  }
+  if (urlPath === "/wasm/rg_wasm.wasm") {
+    return serveFile(req, res, WASM_PATH);
+  }
+  if (urlPath.startsWith("/fixtures/")) {
+    const name = path.basename(urlPath);
+    return serveFile(req, res, path.join(FIXTURES, name));
+  }
+  res.writeHead(404);
+  res.end("Not found");
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`Rastergeist demo server listening at http://127.0.0.1:${PORT}`);
+});

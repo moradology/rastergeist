@@ -1,0 +1,64 @@
+name: CI & Deploy Demo
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & deterministic simulation tests
+        run: cargo test --workspace
+
+      - name: Install binaryen (wasm-opt)
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+
+      - name: Build optimized WASM & static demo bundle
+        run: ./scripts/build-pages.sh
+
+      - name: Verify SIMD128 opcodes survived wasm-opt
+        run: |
+          python3 -c '
+          data = open("dist/wasm/rg_wasm.wasm", "rb").read()
+          assert data.count(b"\xfd\xe7\x01") >= 1, "missing f32x4.div"
+          assert data.count(b"\xfd\x52") >= 1, "missing v128.bitselect"
+          print("SIMD128 verified:", len(data), "bytes raw")
+          '
+
+      - name: Upload Pages artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: test-and-build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

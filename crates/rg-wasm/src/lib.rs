@@ -1,0 +1,735 @@
+//! Thin `cdylib` WASM boundary for Rastergeist: raw `extern "C"` exports, no `wasm-bindgen`,
+//! no async runtime. JS Worker drives `Fetch` (`ReadableStream`) and `OffscreenCanvas`
+//! while WASM owns the deterministic sans-IO state machine and SIMD128 compute.
+
+use std::alloc::{Layout, alloc, dealloc};
+use std::collections::BTreeMap;
+
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::{Affine2D, TileCoord, tile_bounds_3857};
+use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, WorkBudget};
+use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta};
+use rg_expr::{Expr, Program};
+use rg_kernel::{ColorRamp, ResampleMode};
+use rg_plan::{InputBinding, ReprojTarget};
+
+/// Opaque handle to a Rastergeist `Engine` instance inside WASM linear memory.
+pub struct EngineHandle {
+    engine: Engine,
+    last_fetch: Option<[u64; 4]>,
+    emits: BTreeMap<u64, EmitBuf>,
+    latest_emit: Option<u64>,
+    last_stats: Option<QueryStats>,
+    last_error: String,
+}
+
+struct EmitBuf {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    token: u64,
+    data: Vec<u8>,
+}
+
+/// Allocate `len` bytes in WASM linear memory for JS chunk ingest (`HEAPU8.set(chunk, ptr)`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return core::ptr::null_mut();
+    }
+    let layout = Layout::from_size_align(len, 16).unwrap();
+    unsafe { alloc(layout) }
+}
+
+/// Free a buffer previously allocated by `rg_alloc`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let layout = Layout::from_size_align(len, 16).unwrap();
+    unsafe { dealloc(ptr, layout) };
+}
+
+/// Create a new `Engine` with the specified `arena_bytes` ceiling and `streaming_band_rows`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) -> *mut EngineHandle {
+    let cfg = Config {
+        arena_bytes,
+        streaming_band_rows: streaming_band_rows.max(1),
+        ..Config::default()
+    };
+    Box::into_raw(Box::new(EngineHandle {
+        engine: Engine::new(cfg),
+        last_fetch: None,
+        emits: BTreeMap::new(),
+        latest_emit: None,
+        last_stats: None,
+        last_error: String::new(),
+    }))
+}
+
+/// Destroy an `Engine` handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_engine_free(handle: *mut EngineHandle) {
+    if !handle.is_null() {
+        unsafe { drop(Box::from_raw(handle)) };
+    }
+}
+
+/// Update the arena budget and streaming row-band height on a persistent `Engine`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_budget(
+    handle: *mut EngineHandle,
+    arena_bytes: usize,
+    streaming_band_rows: u32,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *handle };
+    h.engine.set_budget(arena_bytes, streaming_band_rows);
+}
+
+/// Cancel the active query on a persistent `Engine`, keeping completed blocks warm in cache.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_cancel_active(handle: *mut EngineHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *handle };
+    h.engine.cancel_active();
+}
+
+fn pick_ramp(ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
+    match ramp_kind {
+        1 => ColorRamp::ndvi(vmin, vmax),
+        2 => ColorRamp::viridis(vmin, vmax),
+        3 => ColorRamp::magma(vmin, vmax),
+        _ => ColorRamp::grayscale(vmin, vmax),
+    }
+}
+
+/// Submit a single-band streaming query (`ramp_kind`: 0=Gray, 1=RdYlGn, 2=Viridis, 3=Magma).
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_single_band(
+    handle: *mut EngineHandle,
+    source_id: u32,
+    ifd: u32,
+    band: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    vmin: f32,
+    vmax: f32,
+    ramp_kind: u32,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let ramp = pick_ramp(ramp_kind, vmin, vmax);
+    let qid = h.engine.submit(QuerySpec {
+        inputs: vec![InputBinding::fixed(SourceId(source_id), ifd as u16, band as u16)],
+        window: Rect::new(x0, y0, x1, y1),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: prog,
+        output: OutputSpec {
+            format: PixelFormat::Rgba8,
+            ramp: Some(ramp),
+            histogram: Some((vmin, vmax, 32)),
+        },
+    });
+    qid.0
+}
+
+/// Submit an arbitrary expression compiled from compact binary IR (`rg_expr::Program::compile_ir`).
+/// `source_ids_ptr` points to `num_inputs` `u32` stable `SourceId`s (if null, falls back to `0..num_inputs`).
+/// Returns `QueryId` (`> 0`) on success, or `0` on compile error (inspectable via `rg_last_error_*`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_ir(
+    handle: *mut EngineHandle,
+    source_ids_ptr: *const u32,
+    num_inputs: u32,
+    ifd: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    vmin: f32,
+    vmax: f32,
+    ramp_kind: u32,
+    ir_ptr: *const u8,
+    ir_len: usize,
+) -> u32 {
+    if handle.is_null() || ir_ptr.is_null() || ir_len == 0 {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    let prog = match Program::compile_ir(ir_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = format!("IR compile error: {e}");
+            return 0;
+        }
+    };
+    let n_in = prog.num_inputs as usize;
+    let source_ids: Vec<u32> = if !source_ids_ptr.is_null() {
+        if (num_inputs as usize) < n_in {
+            h.last_error = format!(
+                "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
+            );
+            return 0;
+        }
+        unsafe { core::slice::from_raw_parts(source_ids_ptr, num_inputs as usize).to_vec() }
+    } else {
+        (0..num_inputs.max(prog.num_inputs as u32)).collect()
+    };
+    let inputs: Vec<InputBinding> = source_ids
+        .into_iter()
+        .map(|sid| InputBinding::fixed(SourceId(sid), ifd as u16, 0))
+        .collect();
+    let ramp = pick_ramp(ramp_kind, vmin, vmax);
+    let qid = h.engine.submit(QuerySpec {
+        inputs,
+        window: Rect::new(x0, y0, x1, y1),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: prog,
+        output: OutputSpec {
+            format: PixelFormat::Rgba8,
+            ramp: Some(ramp),
+            histogram: Some((vmin, vmax, 32)),
+        },
+    });
+    qid.0
+}
+
+/// Submit a 2-band separate-COG normalized difference query: `(b1 - b0) / (b1 + b0)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_ndvi(
+    handle: *mut EngineHandle,
+    src_a: u32,
+    src_b: u32,
+    ifd: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    vmin: f32,
+    vmax: f32,
+    ramp_kind: u32,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    let expr = Expr::clamp(Expr::norm_diff(Expr::band(1), Expr::band(0)), -1.0, 1.0);
+    let prog = Program::compile(&expr).unwrap();
+    let ramp = pick_ramp(ramp_kind, vmin, vmax);
+    let qid = h.engine.submit(QuerySpec {
+        inputs: vec![
+            InputBinding::fixed(SourceId(src_a), ifd as u16, 0),
+            InputBinding::fixed(SourceId(src_b), ifd as u16, 0),
+        ],
+        window: Rect::new(x0, y0, x1, y1),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program: prog,
+        output: OutputSpec {
+            format: PixelFormat::Rgba8,
+            ramp: Some(ramp),
+            histogram: Some((vmin, vmax, 32)),
+        },
+    });
+    qid.0
+}
+
+/// Submit a continuous Web Mercator (`EPSG:3857`) reprojected viewport query with automatic
+/// cross-CRS overview selection (`IfdChoice::Auto`) and binary IR expression.
+/// `resample_mode`: `0 = Nearest`, `1 = Bilinear`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_viewport_3857(
+    handle: *mut EngineHandle,
+    source_ids_ptr: *const u32,
+    num_inputs: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    resample_mode: u32,
+    vmin: f32,
+    vmax: f32,
+    ramp_kind: u32,
+    ir_ptr: *const u8,
+    ir_len: usize,
+) -> u32 {
+    if handle.is_null() || ir_ptr.is_null() || ir_len == 0 {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if width == 0
+        || height == 0
+        || !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || max_x <= min_x
+        || max_y <= min_y
+    {
+        h.last_error = "invalid EPSG:3857 viewport bounds or dimensions".to_string();
+        return 0;
+    }
+    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    let prog = match Program::compile_ir(ir_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            h.last_error = format!("IR compile error: {e}");
+            return 0;
+        }
+    };
+    let n_in = prog.num_inputs as usize;
+    if source_ids_ptr.is_null() && n_in > 0 {
+        h.last_error = "source_ids_ptr must be non-null when IR reads inputs".to_string();
+        return 0;
+    }
+    if (num_inputs as usize) < n_in {
+        h.last_error = format!(
+            "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
+        );
+        return 0;
+    }
+    let source_ids: Vec<u32> = if n_in == 0 {
+        Vec::new()
+    } else {
+        unsafe { core::slice::from_raw_parts(source_ids_ptr, n_in).to_vec() }
+    };
+
+    let dst_crs = match CrsModel::from_epsg(3857) {
+        Ok(c) => c,
+        Err(e) => {
+            h.last_error = format!("EPSG:3857 init failed: {e}");
+            return 0;
+        }
+    };
+
+    // Keep exact unclamped bounds in dst_affine so partial polar viewports never stretch vertically!
+    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
+    if min_y >= ORIGIN_SHIFT || max_y <= -ORIGIN_SHIFT {
+        h.last_error = "viewport Y completely outside Web Mercator domain".to_string();
+        return 0;
+    }
+
+    let dst_affine = Affine2D::from_gdal([
+        min_x,
+        (max_x - min_x) / (width as f64),
+        0.0,
+        max_y,
+        0.0,
+        -(max_y - min_y) / (height as f64),
+    ]);
+    let (resample, halo) = if resample_mode == 1 {
+        (ResampleMode::Bilinear, 1)
+    } else {
+        (ResampleMode::Nearest, 0)
+    };
+    let target = ReprojTarget {
+        dst_crs,
+        dst_pixel_to_crs: dst_affine,
+        width,
+        height,
+        patch_size: 64,
+        resample_halo: halo,
+    };
+
+    let inputs: Vec<InputBinding> = source_ids
+        .into_iter()
+        .map(|sid| InputBinding::auto(SourceId(sid), 0))
+        .collect();
+    let ramp = pick_ramp(ramp_kind, vmin, vmax);
+    let qid = h.engine.submit(QuerySpec {
+        inputs,
+        window: Rect::new(0, 0, width, height),
+        reproj: Some(target),
+        resample,
+        program: prog,
+        output: OutputSpec {
+            format: PixelFormat::Rgba8,
+            ramp: Some(ramp),
+            histogram: Some((vmin, vmax, 32)),
+        },
+    });
+    qid.0
+}
+
+/// Submit a standard Web Mercator XYZ/TMS tile (`z/x/y`, `tms_flip = 1` for bottom-origin TMS).
+/// Thin wrapper over `cogzilla_raster::tile_bounds_3857` + `rg_submit_viewport_3857`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_xyz_tile(
+    handle: *mut EngineHandle,
+    source_ids_ptr: *const u32,
+    num_inputs: u32,
+    z: u32,
+    x: u32,
+    y: u32,
+    tms_flip: u32,
+    tile_size: u32,
+    resample_mode: u32,
+    vmin: f32,
+    vmax: f32,
+    ramp_kind: u32,
+    ir_ptr: *const u8,
+    ir_len: usize,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    if z > 30 || tile_size == 0 {
+        unsafe {
+            (*handle).last_error = format!("invalid XYZ tile z={z}, tile_size={tile_size}");
+        }
+        return 0;
+    }
+    let max_coord = 1u64 << z;
+    if (x as u64) >= max_coord || (y as u64) >= max_coord {
+        unsafe {
+            (*handle).last_error = format!("tile ({z}/{x}/{y}) out of range");
+        }
+        return 0;
+    }
+    let y_xyz = if tms_flip != 0 {
+        ((max_coord - 1) - (y as u64)) as u32
+    } else {
+        y
+    };
+    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord {
+        z: z as u8,
+        x,
+        y: y_xyz,
+    });
+    rg_submit_viewport_3857(
+        handle,
+        source_ids_ptr,
+        num_inputs,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        tile_size,
+        tile_size,
+        resample_mode,
+        vmin,
+        vmax,
+        ramp_kind,
+        ir_ptr,
+        ir_len,
+    )
+}
+
+/// Read the resolved IFD index chosen by the planner for the last completed query.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_resolved_ifd(handle: *const EngineHandle) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { (&*handle).last_stats.as_ref().map_or(0, |s| s.resolved_ifd as u32) }
+}
+
+/// Validate HTTP response headers (`status`, `range_start`, `has_range_start`).
+/// Returns `0` if accepted, `-1` if rejected.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_response_begin(
+    handle: *mut EngineHandle,
+    fetch_id: u64,
+    status: u32,
+    has_range_start: u32,
+    range_start: u64,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = unsafe { &mut *handle };
+    let meta = ResponseMeta {
+        status: status as u16,
+        content_range_start: if has_range_start != 0 {
+            Some(range_start)
+        } else {
+            None
+        },
+        content_range_end_inclusive: None,
+        content_length: None,
+        validator: None,
+    };
+    match h.engine.response_begin(FetchId(fetch_id), &meta) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.last_error = e.to_string();
+            -1
+        }
+    }
+}
+
+/// Ingest a chunk of bytes from a `ReadableStream` directly into the engine's streaming decoder.
+/// Returns `0` on success, `-1` on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_ingest_bytes(
+    handle: *mut EngineHandle,
+    fetch_id: u64,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || (ptr.is_null() && len > 0) {
+        return -1;
+    }
+    let h = unsafe { &mut *handle };
+    let slice = if len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(ptr, len) }
+    };
+    match h.engine.ingest_bytes(FetchId(fetch_id), slice) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.last_error = e.to_string();
+            -1
+        }
+    }
+}
+
+/// Signal fetch completion (`ok != 0`) or failure (`ok == 0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_fetch_end(handle: *mut EngineHandle, fetch_id: u64, ok: u32) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *handle };
+    let res = if ok != 0 {
+        Ok(())
+    } else {
+        Err("host fetch failed".to_string())
+    };
+    h.engine.fetch_end(FetchId(fetch_id), res);
+}
+
+/// Release an emitted fragment buffer after rendering completes, recycling its backing Vec
+/// back into the engine's fragment buffer pool.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *handle };
+    if h.latest_emit == Some(token) {
+        h.latest_emit = None;
+    }
+    if let Some(emit) = h.emits.remove(&token) {
+        h.engine.release_with_buf(FragToken(token), emit.data);
+    } else {
+        h.engine.release(FragToken(token));
+    }
+}
+
+/// Poll the engine by up to `work_budget` deterministic units.
+/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `-1 = Failed`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = unsafe { &mut *handle };
+    match h.engine.poll(WorkBudget(work_budget)) {
+        Action::Idle => 0,
+        Action::Fetch {
+            id,
+            source,
+            offset,
+            len,
+        } => {
+            h.last_fetch = Some([id.0, source.0 as u64, offset, len]);
+            1
+        }
+        Action::Emit {
+            rect, data, token, ..
+        } => {
+            h.emits.insert(
+                token.0,
+                EmitBuf {
+                    x: rect.x0,
+                    y: rect.y0,
+                    w: rect.width(),
+                    h: rect.height(),
+                    token: token.0,
+                    data,
+                },
+            );
+            h.latest_emit = Some(token.0);
+            2
+        }
+        Action::Done { stats, .. } => {
+            h.last_stats = Some(stats);
+            3
+        }
+        Action::Yield => 4,
+        Action::Cancel { id } => {
+            h.last_fetch = Some([id.0, 0, 0, 0]);
+            5
+        }
+        Action::Failed { err, .. } => {
+            h.last_error = err.to_string();
+            -1
+        }
+    }
+}
+
+/// Read the last `Fetch` (or `Cancel`) descriptor into `out_u64_4`: `[fetch_id, source_id, offset, len]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_fetch_info(handle: *const EngineHandle, out_u64_4: *mut u64) -> u32 {
+    if handle.is_null() || out_u64_4.is_null() {
+        return 0;
+    }
+    let h = unsafe { &*handle };
+    let Some(info) = h.last_fetch else {
+        return 0;
+    };
+    unsafe {
+        for i in 0..4 {
+            *out_u64_4.add(i) = info[i];
+        }
+    }
+    1
+}
+
+/// Zero-copy pointer into WASM linear memory for the last emitted fragment's pixel bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_emit_ptr(handle: *const EngineHandle) -> *const u8 {
+    if handle.is_null() {
+        return core::ptr::null();
+    }
+    let h = unsafe { &*handle };
+    h.latest_emit
+        .and_then(|t| h.emits.get(&t))
+        .map_or(core::ptr::null(), |e| e.data.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_emit_len(handle: *const EngineHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &*handle };
+    h.latest_emit
+        .and_then(|t| h.emits.get(&t))
+        .map_or(0, |e| e.data.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut u32) -> u64 {
+    if handle.is_null() || out_xywh.is_null() {
+        return 0;
+    }
+    let h = unsafe { &*handle };
+    let Some(e) = h.latest_emit.and_then(|t| h.emits.get(&t)) else {
+        return 0;
+    };
+    unsafe {
+        *out_xywh.add(0) = e.x;
+        *out_xywh.add(1) = e.y;
+        *out_xywh.add(2) = e.w;
+        *out_xywh.add(3) = e.h;
+    }
+    e.token
+}
+
+/// Read completion stats into `out_u64_8`:
+/// `[bytes_meta, bytes_blocks, total_planned_bytes, first_emit_bytes, units_emitted, blocks_fetched, http_fetches, peak_arena_bytes]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_stats(handle: *const EngineHandle, out_u64_8: *mut u64) -> u32 {
+    if handle.is_null() || out_u64_8.is_null() {
+        return 0;
+    }
+    let h = unsafe { &*handle };
+    let Some(ref s) = h.last_stats else {
+        return 0;
+    };
+    let vals = [
+        s.bytes_ingested_metadata,
+        s.bytes_ingested_blocks,
+        s.total_planned_block_bytes,
+        s.first_emit_at_block_bytes.unwrap_or(0),
+        s.units_emitted as u64,
+        s.blocks_fetched as u64,
+        s.http_block_fetches as u64,
+        s.peak_arena_bytes as u64,
+    ];
+    unsafe {
+        for (i, &v) in vals.iter().enumerate() {
+            *out_u64_8.add(i) = v;
+        }
+    }
+    1
+}
+
+/// Copy final histogram bin counts (`u32`) into `out_bins` (up to `max_bins`). Returns number of bins written.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_histogram(
+    handle: *const EngineHandle,
+    out_bins: *mut u32,
+    max_bins: usize,
+) -> usize {
+    if handle.is_null() || out_bins.is_null() {
+        return 0;
+    }
+    let h = unsafe { &*handle };
+    let Some(ref s) = h.last_stats else {
+        return 0;
+    };
+    let Some(ref hist) = s.histogram else {
+        return 0;
+    };
+    let n = hist.bins.len().min(max_bins);
+    unsafe {
+        for i in 0..n {
+            *out_bins.add(i) = hist.bins[i].min(u32::MAX as u64) as u32;
+        }
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_arena_used(handle: *const EngineHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { (&*handle).engine.arena_used() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_arena_peak(handle: *const EngineHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { (&*handle).engine.arena_peak() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_error_ptr(handle: *const EngineHandle) -> *const u8 {
+    if handle.is_null() {
+        return core::ptr::null();
+    }
+    unsafe { (&*handle).last_error.as_ptr() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_error_len(handle: *const EngineHandle) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { (&*handle).last_error.len() }
+}

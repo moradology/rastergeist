@@ -1,0 +1,18 @@
+[package]
+name = "rg-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rg-core.workspace = true
+rg-expr.workspace = true
+rg-kernel.workspace = true
+rg-exec.workspace = true
+rg-plan.workspace = true
+cogzilla-raster.workspace = true
+cogzilla-proj.workspace = true

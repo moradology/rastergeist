@@ -1,0 +1,17 @@
+[package]
+name = "rg-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rg-core.workspace = true
+rg-format.workspace = true
+rg-expr.workspace = true
+rg-kernel.workspace = true
+rg-plan.workspace = true
+rg-exec.workspace = true
+cogzilla-tiff.workspace = true
+cogzilla-raster.workspace = true
+cogzilla-proj.workspace = true
