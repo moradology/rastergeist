@@ -803,13 +803,13 @@ export class NativeRenderer {
   *manifestSteps(bytes, fitFramebuffer) {
     this.installing = true;
     try {
-      yield* this.#installManifest(bytes, fitFramebuffer);
+      yield* this._installManifest(bytes, fitFramebuffer);
     } finally {
       this.installing = false;
     }
   }
 
-  *#installManifest(bytes, fitFramebuffer) {
+  *_installManifest(bytes, fitFramebuffer) {
     this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
