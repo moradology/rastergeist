@@ -22,6 +22,7 @@ pub struct EngineHandle {
     latest_emit: Option<u64>,
     last_stats: Option<QueryStats>,
     last_error: String,
+    custom_palette: Option<ColorRamp>,
 }
 
 struct EmitBuf {
@@ -84,6 +85,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
         latest_emit: None,
         last_stats: None,
         last_error: String::new(),
+        custom_palette: None,
     }))
 }
 
@@ -124,14 +126,56 @@ fn pick_ramp(ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
         1 => ColorRamp::ndvi(vmin, vmax),
         2 => ColorRamp::viridis(vmin, vmax),
         3 => ColorRamp::magma(vmin, vmax),
+        4 => ColorRamp::nlcd(),
+        5 => ColorRamp::worldcover(),
         _ => ColorRamp::grayscale(vmin, vmax),
     }
 }
 
-/// Write the 256 RGBA8 LUT entries for gray, NDVI, Viridis or Magma (kinds 0..=3).
+fn pick_ramp_for(h: &EngineHandle, ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
+    if ramp_kind == 6 {
+        if let Some(custom) = h.custom_palette {
+            return custom;
+        }
+    }
+    pick_ramp(ramp_kind, vmin, vmax)
+}
+
+/// Install a custom 256×4 RGBA8 discrete palette on `handle` (selected via `ramp_kind = 6`).
+/// Passing null or `len != 1024` clears the custom palette and returns `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_custom_palette(
+    handle: *mut EngineHandle,
+    ptr: *const u8,
+    len: usize,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if ptr.is_null() || len != 1024 {
+        h.custom_palette = None;
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, 1024) };
+    let mut lut = [[0u8; 4]; 256];
+    for (i, px) in bytes.chunks_exact(4).enumerate() {
+        lut[i] = [px[0], px[1], px[2], px[3]];
+    }
+    h.custom_palette = Some(ColorRamp {
+        min: 0.0,
+        max: 255.0,
+        discrete: true,
+        lut,
+    });
+    1024
+}
+
+/// Write the 256 RGBA8 LUT entries for continuous ramps (0=Gray, 1=NDVI, 2=Viridis, 3=Magma)
+/// or discrete categorical palettes (4=NLCD, 5=ESA WorldCover).
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
-    if kind > 3 || out_ptr.is_null() {
+    if kind > 5 || out_ptr.is_null() {
         return 0;
     }
     pick_ramp(kind, 0.0, 1.0).fill_lut(unsafe { &mut *out_ptr.cast::<[u8; 1024]>() });
@@ -549,7 +593,8 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         0.0,
         -(max_y - min_y) / (height as f64),
     ]);
-    let (resample, halo) = if resample_mode == 1 {
+    let ramp = pick_ramp_for(h, ramp_kind, vmin, vmax);
+    let (resample, halo) = if resample_mode == 1 && !ramp.discrete {
         (ResampleMode::Bilinear, 1)
     } else {
         (ResampleMode::Nearest, 0)
@@ -563,7 +608,6 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         resample_halo: halo,
     };
 
-    let ramp = pick_ramp(ramp_kind, vmin, vmax);
     let qid = h.engine.submit(QuerySpec {
         inputs,
         window: Rect::new(0, 0, width, height),
@@ -903,6 +947,7 @@ pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut 
 }
 
 /// Write [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format].
+/// Native Mesh format 3 (R32UI) carries one aligned little-endian u32 per texel.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u32) -> u64 {
     if handle.is_null() || out.is_null() {

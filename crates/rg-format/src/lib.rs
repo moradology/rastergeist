@@ -252,10 +252,15 @@ impl StreamBlockDecoder {
     /// Borrow decoded, predictor-reversed bytes for `row` (`row < watermark()`).
     #[inline]
     pub fn row_bytes(&self, row: u32) -> &[u8] {
-        debug_assert!(row < self.watermark());
-        let stride = self.output().stride;
-        let start = (row as usize) * stride;
-        &self.output().buf[start..start + stride]
+        self.rows_bytes(row..row + 1)
+    }
+
+    /// Borrow consecutive complete rows from a partially decoded block.
+    #[inline]
+    pub fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
+        assert!(rows.end <= self.watermark());
+        let out = self.output();
+        &out.buf[rows.start as usize * out.stride..rows.end as usize * out.stride]
     }
 
     /// Consume the decoder and take ownership of the decoded byte buffer.
