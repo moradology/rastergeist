@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, TileCoord, tile_bounds_3857};
 use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, WorkBudget};
-use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta, StripData};
+use rg_exec::{
+    Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta,
+    StripData, Transport,
+};
 use rg_expr::{Expr, Program};
 use rg_kernel::{ColorRamp, ResampleMode};
 use rg_plan::{InputBinding, ReprojTarget};
@@ -23,6 +26,7 @@ pub struct EngineHandle {
     latest_emit: Option<u64>,
     last_stats: Option<QueryStats>,
     last_error: String,
+    custom_palette: Option<ColorRamp>,
 }
 
 struct EmitBuf {
@@ -74,6 +78,8 @@ pub extern "C" fn rg_free(ptr: *mut u8, len: usize) {
 pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) -> *mut EngineHandle {
     let cfg = Config {
         arena_bytes,
+        // Multiplexed origins can use more streams than an HTTP/1.1 pool.
+        max_inflight_fetches: 8,
         streaming_band_rows: streaming_band_rows.max(1),
         ..Config::default()
     };
@@ -86,6 +92,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
         latest_emit: None,
         last_stats: None,
         last_error: String::new(),
+        custom_palette: None,
     }))
 }
 
@@ -121,23 +128,121 @@ pub extern "C" fn rg_cancel_active(handle: *mut EngineHandle) {
     h.engine.cancel_active();
 }
 
+/// Detach query output and apply the engine-wide speculative drain limit.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_supersede_active(handle: *mut EngineHandle) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.supersede_active();
+    }
+}
+
 fn pick_ramp(ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
     match ramp_kind {
         1 => ColorRamp::ndvi(vmin, vmax),
         2 => ColorRamp::viridis(vmin, vmax),
         3 => ColorRamp::magma(vmin, vmax),
+        4 => ColorRamp::nlcd(),
+        5 => ColorRamp::worldcover(),
         _ => ColorRamp::grayscale(vmin, vmax),
     }
 }
 
-/// Write the 256 RGBA8 LUT entries for gray, NDVI, Viridis or Magma (kinds 0..=3).
+fn pick_ramp_for(h: &EngineHandle, ramp_kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
+    if ramp_kind == 6 {
+        if let Some(custom) = h.custom_palette {
+            return custom;
+        }
+    }
+    pick_ramp(ramp_kind, vmin, vmax)
+}
+
+/// Install a custom 256×4 RGBA8 discrete palette on `handle` (selected via `ramp_kind = 6`).
+/// Passing null or `len != 1024` clears the custom palette and returns `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_custom_palette(
+    handle: *mut EngineHandle,
+    ptr: *const u8,
+    len: usize,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if ptr.is_null() || len != 1024 {
+        h.custom_palette = None;
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, 1024) };
+    let mut lut = [[0u8; 4]; 256];
+    for (i, px) in bytes.chunks_exact(4).enumerate() {
+        lut[i] = [px[0], px[1], px[2], px[3]];
+    }
+    h.custom_palette = Some(ColorRamp {
+        min: 0.0,
+        max: 255.0,
+        discrete: true,
+        lut,
+    });
+    1024
+}
+
+/// Write the 256 RGBA8 LUT entries for continuous ramps (0=Gray, 1=NDVI, 2=Viridis, 3=Magma)
+/// or discrete categorical palettes (4=NLCD, 5=ESA WorldCover).
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
-    if kind > 3 || out_ptr.is_null() {
+    if kind > 5 || out_ptr.is_null() {
         return 0;
     }
     pick_ramp(kind, 0.0, 1.0).fill_lut(unsafe { &mut *out_ptr.cast::<[u8; 1024]>() });
     1024
+}
+
+fn transport(connections: u32) -> Transport {
+    match connections {
+        0 => Transport::Multiplexed,
+        n => Transport::Http1 {
+            connections: n as usize,
+        },
+    }
+}
+
+/// Associate a source with an origin and update the shared pool's transport.
+/// `connections = 0` selects multiplexed HTTP/2+. Positive values set the HTTP/1
+/// connection limit. The current manual or adaptive coalescing policy is preserved.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_transport(
+    handle: *mut EngineHandle,
+    source: u32,
+    origin: u32,
+    connections: u32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine
+            .set_transport(SourceId(source), origin, transport(connections));
+    }
+}
+
+/// Submit RTT and monotonic body timestamps (integer milliseconds) for a network response.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_observe_fetch(
+    handle: *mut EngineHandle,
+    fetch_id: u64,
+    rtt_ms: u32,
+    start_ms: u64,
+    end_ms: u64,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine
+            .observe_fetch(FetchId(fetch_id), rtt_ms, start_ms, end_ms);
+    }
+}
+
+/// Resume adaptive coalescing using the registered transports and learned timings.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_use_adaptive_coalescing(handle: *mut EngineHandle) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.use_adaptive_coalescing();
+    }
 }
 
 /// Tune range coalescing, concurrency, and header probe size for HTTP/1.1 vs HTTP/2+ transports.
@@ -159,6 +264,27 @@ pub extern "C" fn rg_set_coalescing(
         max_inflight as usize,
         header_probe_bytes,
     );
+}
+
+/// Select the tail budget for a physical GET once its transport is known.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_fetch_transport(handle: *mut EngineHandle, id: u64, multiplexed: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        let policy = if multiplexed {
+            DrainPolicy::MULTIPLEXED
+        } else {
+            DrainPolicy::default()
+        };
+        h.engine.set_fetch_drain_policy(FetchId(id), policy);
+    }
+}
+
+/// Enable or disable speculative background reads for the whole engine.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_draining_enabled(handle: *mut EngineHandle, enabled: bool) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.set_draining_enabled(enabled);
+    }
 }
 
 /// Submit a single-band streaming query (`ramp_kind`: 0=Gray, 1=RdYlGn, 2=Viridis, 3=Magma).
@@ -565,7 +691,8 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         0.0,
         -(max_y - min_y) / (height as f64),
     ]);
-    let (resample, halo) = if resample_mode == 1 {
+    let ramp = pick_ramp_for(h, ramp_kind, vmin, vmax);
+    let (resample, halo) = if resample_mode == 1 && !ramp.discrete {
         (ResampleMode::Bilinear, 1)
     } else {
         (ResampleMode::Nearest, 0)
@@ -579,7 +706,6 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         resample_halo: halo,
     };
 
-    let ramp = pick_ramp(ramp_kind, vmin, vmax);
     let qid = h.engine.submit(QuerySpec {
         inputs,
         window: Rect::new(0, 0, width, height),
@@ -727,6 +853,12 @@ pub extern "C" fn rg_ingest_bytes(
             -1
         }
     }
+}
+
+/// Number of bytes at the current fetch cursor attributable to the active query.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_foreground_bytes(handle: *const EngineHandle, id: u64, len: usize) -> usize {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.engine.foreground_bytes(FetchId(id), len))
 }
 
 /// Signal fetch completion (`ok != 0`) or failure (`ok == 0`).
@@ -919,6 +1051,7 @@ pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut 
 }
 
 /// Write [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format].
+/// Native Mesh format 3 (R32UI) carries one aligned little-endian u32 per texel.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u32) -> u64 {
     if handle.is_null() || out.is_null() {

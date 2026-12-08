@@ -1,0 +1,505 @@
+// Rastergeist — standalone, zero-dependency embeddable ES module.
+//
+// Wraps the raw-WASM Web Worker (`host/worker.js`) behind a small event-driven client
+// (`RastergeistClient`) and exports pure Web Mercator / camera / URL-hash helpers.
+
+import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
+import { wheelSubmitDelay } from "./host/wheel.js";
+
+export { compileFormula, ExprBuilder, ExprRef, wheelSubmitDelay };
+
+// ---------------------------------------------------------------------------------------------
+// Web Mercator, ramps & resampling
+// ---------------------------------------------------------------------------------------------
+
+export const ORIGIN_SHIFT = 20037508.342789244;
+export const WORLD_SPAN = ORIGIN_SHIFT * 2;
+const Z0_RESOLUTION = 156543.03392804097;
+
+export const RAMP = Object.freeze({ grayscale: 0, ndvi: 1, viridis: 2, magma: 3, nlcd: 4, worldcover: 5 });
+export const RESAMPLE = Object.freeze({ nearest: 0, bilinear: 1 });
+
+const hasOwn = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+
+/** Normalize a ramp id (0..5) or case-insensitive name from `RAMP`; throws on invalid input. */
+export function normalizeRamp(ramp) {
+  if (typeof ramp === "number") {
+    if (Number.isInteger(ramp) && ramp >= 0 && ramp <= 5) return ramp;
+  } else if (typeof ramp === "string") {
+    const key = ramp.trim().toLowerCase();
+    if (hasOwn(RAMP, key)) return RAMP[key];
+    if (/^[0-5]$/.test(key)) return Number(key);
+  }
+  throw new RangeError(`Invalid ramp ${JSON.stringify(ramp)} (expected 0..5 or one of ${Object.keys(RAMP).join(", ")})`);
+}
+
+/** Normalize a resampling mode (0/1 or "nearest"/"bilinear"); throws on invalid input. */
+export function normalizeResample(resample) {
+  if (resample === 0 || resample === 1) return resample;
+  if (typeof resample === "string") {
+    const key = resample.trim().toLowerCase();
+    if (hasOwn(RESAMPLE, key)) return RESAMPLE[key];
+    if (key === "0" || key === "1") return Number(key);
+  }
+  throw new RangeError(`Invalid resample ${JSON.stringify(resample)} (expected 0, 1, "nearest" or "bilinear")`);
+}
+
+/** True for discrete categorical palettes (NLCD = 4, ESA WorldCover = 5). */
+export function isDiscreteRamp(ramp) {
+  try {
+    const k = normalizeRamp(ramp);
+    return k === 4 || k === 5;
+  } catch {
+    return false;
+  }
+}
+
+export function lonLatTo3857(lon, lat) {
+  const x = (lon * ORIGIN_SHIFT) / 180.0;
+  const y = (Math.log(Math.tan(((90.0 + lat) * Math.PI) / 360.0)) / (Math.PI / 180.0)) * (ORIGIN_SHIFT / 180.0);
+  return [x, y];
+}
+
+export function mercator3857ToLonLat(x, y) {
+  const lon = (x / ORIGIN_SHIFT) * 180.0;
+  const lat = (Math.atan(Math.exp((y / ORIGIN_SHIFT) * Math.PI)) * 360.0) / Math.PI - 90.0;
+  return [lon, lat];
+}
+
+export function zoomToResolution(zoom) {
+  return Z0_RESOLUTION / Math.pow(2, zoom);
+}
+
+export function resolutionToZoom(res) {
+  return Math.log2(Z0_RESOLUTION / res);
+}
+
+export function viewportBounds(cx, cy, res, width, height) {
+  const hw = (width * res) / 2;
+  const hh = (height * res) / 2;
+  return [cx - hw, cy - hh, cx + hw, cy + hh];
+}
+
+/** Drag-pan by screen pixels (dx right, dy down). Returns a new camera. */
+export function panCamera(cam, dxPx, dyPx) {
+  return { cx: cam.cx - dxPx * cam.res, cy: cam.cy + dyPx * cam.res, res: cam.res };
+}
+
+/** Zoom by `factor` (res multiplier) keeping the world point under pixel (px, py) fixed. */
+export function zoomCameraAt(cam, factor, px, py, width, height, minRes = 2.0, maxRes = 5000.0) {
+  const ox = px - width / 2;
+  const oy = py - height / 2;
+  const worldX = cam.cx + ox * cam.res;
+  const worldY = cam.cy - oy * cam.res;
+  const res = Math.max(minRes, Math.min(maxRes, cam.res * factor));
+  return { cx: worldX - ox * res, cy: worldY + oy * res, res };
+}
+
+// ---------------------------------------------------------------------------------------------
+// URL hash state
+// ---------------------------------------------------------------------------------------------
+
+const SLOW_MODES = ["off", "net1", "net02", "paced", "step"];
+
+/**
+ * Parse `#scene=…&mode=…` hash params. Every field is validated; invalid or missing values
+ * become `null` (or the documented default for `mode`/`mesh`/`grid`).
+ */
+export function parseHashState(hashString = "") {
+  const raw = String(hashString ?? "");
+  const p = new URLSearchParams(raw.startsWith("#") ? raw.slice(1) : raw);
+  const num = (k) => {
+    if (!p.has(k) || p.get(k).trim() === "") return null;
+    const v = Number(p.get(k));
+    return Number.isFinite(v) ? v : null;
+  };
+  const arena = num("arena");
+  const slow = p.get("slow");
+  let ramp = null;
+  if (p.has("ramp")) {
+    try { ramp = normalizeRamp(p.get("ramp")); } catch { ramp = null; }
+  }
+  let resample = null;
+  if (p.has("resample")) resample = p.get("resample") === "0" ? 0 : 1;
+  let vmin = num("vmin"), vmax = num("vmax");
+  if (vmin === null || vmax === null || !(vmin < vmax)) vmin = vmax = null;
+  let camera = null;
+  const parts = p.get("camera")?.split(",").map((s) => (s.trim() === "" ? NaN : Number(s)));
+  if (parts?.length === 3 && parts.every(Number.isFinite) && parts[2] >= 2 && parts[2] <= 5000) {
+    camera = { cx: parts[0], cy: parts[1], res: parts[2] };
+  }
+  return {
+    scene: p.get("scene") || null,
+    mode: p.get("mode") === "patches" ? "patches" : "native",
+    mesh: p.get("mesh") !== "0",
+    slow: SLOW_MODES.includes(slow) ? slow : null,
+    grid: p.get("grid") === "1",
+    expr: p.has("expr") ? p.get("expr") : null,
+    arena: arena !== null && Number.isInteger(arena) && arena > 0 ? arena : null,
+    resample,
+    ramp,
+    vmin,
+    vmax,
+    camera,
+  };
+}
+
+/** Inverse of `parseHashState`; `null`/`undefined` fields are omitted. */
+export function formatHashState(state = {}) {
+  const params = new URLSearchParams();
+  const put = (k, v) => {
+    if (v === null || v === undefined) return;
+    params.set(k, typeof v === "boolean" ? (v ? "1" : "0") : String(v));
+  };
+  put("scene", state.scene);
+  put("mode", state.mode);
+  put("mesh", state.mesh);
+  put("slow", state.slow);
+  put("grid", state.grid);
+  put("expr", state.expr);
+  put("arena", state.arena);
+  put("resample", state.resample);
+  put("ramp", state.ramp);
+  put("vmin", state.vmin);
+  put("vmax", state.vmax);
+  const c = state.camera;
+  if (Array.isArray(c)) put("camera", c.join(","));
+  else if (c) put("camera", [c.cx, c.cy, c.res].join(","));
+  return "#" + params.toString();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------------------------
+
+const EVENTS = ["ready", "progress", "done", "fallback", "error", "labels", "styled", "view", "cancelled"];
+const WORKER_EVENT = {
+  ready: "ready",
+  progress: "progress",
+  done: "done",
+  fallback: "fallback",
+  error: "error",
+  manifestLabels: "labels",
+  nativeStyled: "styled",
+  nativeView: "view",
+  cancelled: "cancelled",
+};
+const RENDER_TYPES = ["nativeTiles3857", "viewport3857", "xyzTile", "run"];
+const PASSTHROUGH = ["inputs", "paletteBytes", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
+  "tmsFlip", "throttleMbps"];
+const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete"];
+
+/** Normalize a partial style object. Output uses `rampKind` (never `ramp`). */
+function normalizeStyle(style) {
+  const out = {};
+  const rampIn = hasOwn(style, "ramp") ? style.ramp : style.rampKind;
+  const hasRamp = rampIn !== undefined && rampIn !== null;
+  if (hasRamp) out.rampKind = normalizeRamp(rampIn);
+  if (style.vmin !== undefined) out.vmin = style.vmin;
+  if (style.vmax !== undefined) out.vmax = style.vmax;
+  if (style.resample !== undefined && style.resample !== null) out.resample = normalizeResample(style.resample);
+  if (style.paletteBytes !== undefined) out.paletteBytes = style.paletteBytes;
+  if (style.discrete !== undefined && style.discrete !== null) out.discrete = Boolean(style.discrete);
+  else if (hasRamp) out.discrete = isDiscreteRamp(out.rampKind);
+  return out;
+}
+
+/** Merge a normalized style patch over a base style (a new ramp drops a stale custom palette). */
+function mergeStyle(base, patch) {
+  const merged = { ...base, ...patch };
+  if (hasOwn(patch, "rampKind") && !hasOwn(patch, "paletteBytes")) delete merged.paletteBytes;
+  if (merged.discrete) merged.resample = 0;
+  return merged;
+}
+
+export class RastergeistClient {
+  constructor(options = {}) {
+    this._workerUrl = options.workerUrl ?? new URL("./host/worker.js", import.meta.url);
+    this._workerFactory = options.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
+    this._testHooks = Boolean(options.testHooks);
+    this._debounceMs = options.debounceMs ?? 80;
+    this._worker = null;
+    this._ready = false;
+    this._disposed = false;
+    this._mode = "native";
+    this._renderer = null;
+    this._listeners = new Map();
+    this._timer = null;
+    this._timerTask = null;
+    this._initWaiter = null;
+    this._pixelWaiters = [];
+    this._queued = null;
+    this.lastRenderOpts = null;
+    this.lastStyle = {};
+  }
+
+  get ready() { return this._ready; }
+  get disposed() { return this._disposed; }
+  get mode() { return this._mode; }
+  get renderer() { return this._renderer; }
+
+  init(canvas, opts = {}) {
+    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this._worker) return Promise.reject(new Error("RastergeistClient is already initialized"));
+    let offscreen = canvas;
+    try {
+      if (canvas && typeof canvas.transferControlToOffscreen === "function") {
+        offscreen = canvas.transferControlToOffscreen();
+      }
+      if (!offscreen) throw new TypeError("init(canvas) requires an HTMLCanvasElement or OffscreenCanvas");
+      this._worker = this._workerFactory(this._workerUrl);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    const testHooks = opts.testHooks ?? this._testHooks;
+    this._testHooks = Boolean(testHooks);
+    const promise = new Promise((resolve, reject) => { this._initWaiter = { resolve, reject }; });
+    this._worker.onmessage = (ev) => this._onMessage(ev.data);
+    this._worker.onerror = (e) => this._onWorkerError(e);
+    this._worker.postMessage({ type: "init", canvas: offscreen, testHooks: this._testHooks }, [offscreen]);
+    return promise;
+  }
+
+  on(event, handler) {
+    if (!EVENTS.includes(event)) throw new RangeError(`Unknown event "${event}"`);
+    if (typeof handler !== "function") throw new TypeError("handler must be a function");
+    if (!this._listeners.has(event)) this._listeners.set(event, new Set());
+    this._listeners.get(event).add(handler);
+    return () => this.off(event, handler);
+  }
+
+  off(event, handler) {
+    this._listeners.get(event)?.delete(handler);
+  }
+
+  _emit(event, ...args) {
+    const set = this._listeners.get(event);
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        fn(...args);
+      } catch (e) {
+        // Listener faults must not break the worker message pump.
+        setTimeout(() => { throw e; }, 0);
+      }
+    }
+  }
+
+  _post(msg, transfer) {
+    if (this._disposed || !this._worker) return false;
+    if (transfer) this._worker.postMessage(msg, transfer);
+    else this._worker.postMessage(msg);
+    return true;
+  }
+
+  _onMessage(m) {
+    if (this._disposed || !m || typeof m !== "object") return;
+    if (m.type === "ready") {
+      this._ready = true;
+      this._renderer = m.renderer ?? null;
+      const w = this._initWaiter;
+      this._initWaiter = null;
+      w?.resolve({ renderer: this._renderer });
+      this._emit("ready", m);
+      if (this._queued && !this._disposed) {
+        const q = this._queued;
+        this._queued = null;
+        this._post(q);
+      }
+      return;
+    }
+    if (m.type === "pixels") {
+      this._pixelWaiters.shift()?.resolve(m);
+      return;
+    }
+    if (m.type === "fallback") this._mode = "patches";
+    if (m.type === "error") {
+      const err = new Error(m.message);
+      if (this._initWaiter) {
+        const w = this._initWaiter;
+        this._initWaiter = null;
+        w.reject(err);
+      }
+      for (const w of this._pixelWaiters.splice(0)) w.reject(err);
+    }
+    const event = WORKER_EVENT[m.type];
+    if (!event) return;
+    if (event === "labels") this._emit("labels", m.labels, m);
+    else this._emit(event, m);
+  }
+
+  _onWorkerError(e) {
+    if (this._disposed) return;
+    const message = e?.message ?? String(e);
+    const err = new Error("Worker error: " + message);
+    if (this._initWaiter) {
+      const w = this._initWaiter;
+      this._initWaiter = null;
+      w.reject(err);
+    }
+    for (const w of this._pixelWaiters.splice(0)) w.reject(err);
+    this._emit("error", { type: "error", message, error: e });
+  }
+
+  setCamera(bounds, width, height, opts) {
+    if (!this._ready) return false;
+    const msg = { type: "camera", bounds, width, height };
+    if (opts && hasOwn(opts, "reverseWheel")) msg.reverseWheel = Boolean(opts.reverseWheel);
+    return this._post(msg);
+  }
+
+  /** Build the worker message for `opts` (pure apart from reading current state; may throw). */
+  _buildRenderMessage(opts) {
+    let type = opts.type;
+    if (type !== undefined && !RENDER_TYPES.includes(type)) throw new RangeError(`Unknown render type "${type}"`);
+    const mode = opts.mode ?? (type === "nativeTiles3857" ? "native" : type === "viewport3857" ? "patches" : this._mode);
+    if (mode !== "native" && mode !== "patches") throw new RangeError(`Invalid mode "${mode}"`);
+    type ??= mode === "native" ? "nativeTiles3857" : "viewport3857";
+
+    let irBytes = opts.irBytes;
+    if (opts.formula !== undefined && opts.formula !== null) irBytes = compileFormula(String(opts.formula), opts.env ?? {});
+    if (!irBytes) throw new TypeError("render() requires `formula` (+ `env`) or `irBytes`");
+    const sources = opts.sources ?? opts.inputs?.map((i) => i.url);
+    if (!Array.isArray(sources) || sources.length === 0) throw new TypeError("render() requires `sources` or `inputs`");
+
+    const style = mergeStyle(this.lastStyle, normalizeStyle(opts));
+    const msg = {
+      type,
+      sources,
+      irBytes,
+      bounds: opts.bounds ?? null,
+      width: opts.width,
+      height: opts.height,
+      ...style,
+      arenaBytes: opts.arenaBytes ?? 33554432,
+      bandRows: opts.bandRows ?? 16,
+      mesh: opts.mesh ?? true,
+      slowMo: type === "nativeTiles3857" ? (opts.slowMo ?? "off") : "off",
+      forceReplay: Boolean(opts.forceReplay),
+      coldReload: Boolean(opts.coldReload),
+    };
+    for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k)) msg[k] = opts[k];
+    return { msg, mode, style };
+  }
+
+  render(opts = {}) {
+    this.cancelPendingRender();
+    if (this._disposed) return false;
+    const { msg, mode, style } = this._buildRenderMessage(opts); // throws synchronously on formula errors
+    this._mode = mode;
+    this.lastStyle = style;
+    const saved = { ...opts, mode };
+    delete saved.forceReplay;
+    delete saved.coldReload;
+    delete saved.type;
+    if (opts.type === "xyzTile" || opts.type === "run") saved.type = opts.type;
+    this.lastRenderOpts = saved;
+    if (!this._ready) {
+      this._queued = msg;
+      return false;
+    }
+    return this._post(msg);
+  }
+
+  scheduleRender(optsOrFactory, delayMs = this._debounceMs) {
+    if (this._disposed) return;
+    this.cancelPendingRender();
+    this._timerTask = () => {
+      const opts = typeof optsOrFactory === "function" ? optsOrFactory() : optsOrFactory;
+      if (opts) this.render(opts);
+    };
+    this._timer = setTimeout(() => {
+      const task = this._timerTask;
+      this._timer = null;
+      this._timerTask = null;
+      task?.();
+    }, delayMs);
+  }
+
+  flushPendingRender() {
+    if (!this._timer) return false;
+    const task = this._timerTask;
+    this.cancelPendingRender();
+    task?.();
+    return true;
+  }
+
+  cancelPendingRender() {
+    if (this._timer) clearTimeout(this._timer);
+    this._timer = null;
+    this._timerTask = null;
+  }
+
+  setStyle(style = {}) {
+    if (this._disposed) return null;
+    const patch = normalizeStyle(style);
+    const merged = mergeStyle(this.lastStyle, patch);
+    this.lastStyle = merged;
+    if (this.lastRenderOpts) {
+      const next = { ...this.lastRenderOpts };
+      for (const k of STYLE_KEYS) delete next[k];
+      Object.assign(next, merged);
+      this.lastRenderOpts = next;
+    }
+    if (this._mode === "native") {
+      if (this._ready) this._post({ type: "nativeStyle", style: { ...merged } });
+    } else if (this.lastRenderOpts) {
+      this.render(this.lastRenderOpts);
+    }
+    return merged;
+  }
+
+  setMeshOverlay(enabled) {
+    if (this.lastRenderOpts) this.lastRenderOpts.mesh = Boolean(enabled);
+    return this._post({ type: "mesh", enabled: Boolean(enabled) });
+  }
+
+  step() {
+    return this._post({ type: "netStep" });
+  }
+
+  clearCache(opts = {}) {
+    const force = { forceReplay: true, coldReload: true };
+    if (this.lastRenderOpts) return this.render({ ...this.lastRenderOpts, ...opts, ...force });
+    if (opts.sources || opts.inputs) return this.render({ ...opts, ...force });
+    return false;
+  }
+
+  cancel() {
+    this.cancelPendingRender();
+    this._queued = null;
+    return this._post({ type: "cancel" });
+  }
+
+  readPixels() {
+    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (!this._worker) return Promise.reject(new Error("RastergeistClient is not initialized"));
+    if (!this._testHooks) return Promise.reject(new Error("readPixels() requires testHooks: true"));
+    return new Promise((resolve, reject) => {
+      this._pixelWaiters.push({ resolve, reject });
+      this._post({ type: "readPixels" });
+    });
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._ready = false;
+    this.cancelPendingRender();
+    this._queued = null;
+    const err = new Error("RastergeistClient disposed");
+    if (this._initWaiter) {
+      const w = this._initWaiter;
+      this._initWaiter = null;
+      w.reject(err);
+    }
+    for (const w of this._pixelWaiters.splice(0)) w.reject(err);
+    this._listeners.clear();
+    if (this._worker) {
+      this._worker.onmessage = null;
+      this._worker.onerror = null;
+      this._worker.terminate();
+      this._worker = null;
+    }
+  }
+}

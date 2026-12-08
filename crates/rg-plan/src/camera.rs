@@ -7,7 +7,7 @@ mod clip;
 mod polar_clip;
 pub use clip::{ClipMask, ClipRows};
 mod mesh;
-pub use mesh::TileMesh;
+pub use mesh::{MeshVertex, TileMesh};
 
 pub const CAP: f64 = 20_037_508.342_789_244;
 const WORLD: f64 = 2.0 * CAP;
@@ -78,10 +78,157 @@ impl Projection<'_> {
     fn forward(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
         let (x, y) = self.ifd.pixel_to_crs.forward(p[0], p[1]);
+        if let CrsModel::PolarStereographic(ps) = self.src {
+            if let Some(world) = mesh::polar_mercator(ps, x, y) {
+                return Some(world);
+            }
+        }
         self.src
             .transform_point(&CrsModel::Epsg3857, x, y)
             .map(|(x, y)| [x, y])
     }
+    /// The general checked transform, without the display-band polar
+    /// shortcut. Histogram clip masks classify pixel centers with it so their
+    /// exact edge ties do not depend on the mesh's faster approximation.
+    fn forward_exact(&self, p: Point) -> Option<Point> {
+        self.points.set(self.points.get() + 1);
+        let (x, y) = self.ifd.pixel_to_crs.forward(p[0], p[1]);
+        self.src
+            .transform_point(&CrsModel::Epsg3857, x, y)
+            .map(|(x, y)| [x, y])
+    }
+    fn rect(&self) -> Bounds {
+        [
+            0.,
+            0.,
+            f64::from(self.ifd.width),
+            f64::from(self.ifd.height),
+        ]
+    }
+
+    fn concentric_polar_cap(&self) -> Option<(Point, f64)> {
+        let CrsModel::PolarStereographic(ps) = self.src.unshifted() else {
+            return None;
+        };
+        // A translated datum moves the WGS84 cap off the source pole.
+        if matches!(self.src, CrsModel::DatumShifted { .. }) {
+            return None;
+        }
+        Some((
+            [ps.false_easting, ps.false_northing],
+            if ps.south { -CAP } else { CAP },
+        ))
+    }
+
+    // Symmetric one-source-pixel stencil on a single world copy. Overview
+    // selection limits the stencil to the visible Mercator domain.
+    fn jacobian(&self, p: Point, q: Point, y_limit: f64) -> Option<[Point; 2]> {
+        if q[1].abs() > y_limit {
+            return None;
+        }
+        let column = |axis: usize| {
+            let mut left = p;
+            let mut right = p;
+            left[axis] -= 0.5;
+            right[axis] += 0.5;
+            let lo = self.forward(left)?;
+            let hi = self.forward(right)?;
+            (lo[1].abs() <= y_limit && hi[1].abs() <= y_limit).then(|| {
+                [
+                    near(hi[0], q[0], WORLD) - near(lo[0], q[0], WORLD),
+                    hi[1] - lo[1],
+                ]
+            })
+        };
+        Some([column(0)?, column(1)?])
+    }
+
+    // Enclose the entire TM raster, including texel support, before asking the
+    // inverse to trace screen edges. Interval bounds on the Krüger series avoid
+    // mistaking the extrema of a sparse forward sample for a conservative box.
+    fn tm_envelope(&self) -> Option<Bounds> {
+        let CrsModel::TransverseMercator(tm) = self.src.unshifted() else {
+            return None;
+        };
+        let [_, _, w, h] = self.rect();
+        let mut b = EMPTY;
+        for [u, v] in corners([-2., -2., w + 2., h + 2.]) {
+            let (x, y) = self.ifd.pixel_to_crs.forward(u, v);
+            let scale = tm.k0 * tm.rect_a;
+            extend(
+                &mut b,
+                [
+                    ((x - tm.false_easting) * tm.unit) / scale,
+                    ((y - tm.false_northing) * tm.unit + tm.m0) / scale,
+                ],
+            );
+        }
+        let eta = b[0].abs().max(b[2].abs());
+        let mut de = 0.;
+        let mut dx = 0.;
+        for (i, beta) in tm.beta.iter().enumerate() {
+            let phase = (2 * (i + 1)) as f64 * eta;
+            de += beta.abs() * phase.sinh();
+            dx += beta.abs() * phase.cosh();
+        }
+        let xi = [b[1] - dx, b[3] + dx];
+        let max_xi = xi[0].abs().max(xi[1].abs());
+        if max_xi >= std::f64::consts::FRAC_PI_2 || !de.is_finite() {
+            return None;
+        }
+        let eta = [b[0] - de, b[2] + de];
+        let mut geo = EMPTY;
+        // lon = lon0 + atan2(sinh(eta'), cos(xi')),
+        // sin(chi) = sin(xi') / cosh(eta').  Each denominator is positive.
+        for e in eta {
+            for divisor in [1., max_xi.cos()] {
+                let lon = tm.lon0 + e.sinh().atan2(divisor);
+                geo[0] = geo[0].min(lon);
+                geo[2] = geo[2].max(lon);
+            }
+        }
+        let correction: f64 = tm.delta.iter().map(|d| d.abs()).sum();
+        for x in xi {
+            for divisor in [1., eta[0].abs().max(eta[1].abs()).cosh()] {
+                let chi = (x.sin() / divisor).asin();
+                geo[1] = geo[1].min(chi - correction);
+                geo[3] = geo[3].max(chi + correction);
+            }
+        }
+        let radius = WORLD / std::f64::consts::TAU;
+        let max_lat = cogzilla_raster::mercator::WEB_MERCATOR_MAX_LAT.to_radians();
+        if let CrsModel::DatumShifted { helmert, .. } = self.src {
+            // Longitude is also the ECEF azimuth. Bound its change by the
+            // Helmert translation and rotation relative to the smallest
+            // horizontal radius in the TM latitude interval.
+            let ellip = helmert.local_ellip;
+            let lat = geo[1].abs().max(geo[3].abs());
+            if lat >= std::f64::consts::FRAC_PI_2 {
+                return None;
+            }
+            let radius_xy = helmert.scale * ellip.a * lat.cos();
+            let rotation = helmert.rx.hypot(helmert.ry).hypot(helmert.rz);
+            let movement = helmert.dx.hypot(helmert.dy) + helmert.scale * ellip.a * rotation;
+            if movement >= radius_xy {
+                return None;
+            }
+            let pad = (movement / radius_xy).asin();
+            geo[0] -= pad;
+            geo[2] += pad;
+            // The TM latitude interval is on the local ellipsoid. Trace the
+            // full display latitude range within the bounded longitude strip.
+            geo[1] = -max_lat;
+            geo[3] = max_lat;
+        }
+        let northing = |phi: f64| radius * phi.clamp(-max_lat, max_lat).tan().asinh();
+        Some([
+            geo[0] * radius,
+            northing(geo[1]),
+            geo[2] * radius,
+            northing(geo[3]),
+        ])
+    }
+
     fn inverse(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
         let (mut x, y) = CrsModel::Epsg3857.transform_point(self.src, p[0], p[1])?;
@@ -100,7 +247,28 @@ impl Projection<'_> {
             x = near(x, cx, period);
         }
         let (x, y) = self.ifd.crs_to_pixel.forward(x, y);
-        (x.is_finite() && y.is_finite()).then_some([x, y])
+        let uv = [x, y];
+        if !uv.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if matches!(self.src.unshifted(), CrsModel::TransverseMercator(_)) {
+            let q = self.forward(uv)?;
+            // Accept the local TM chart only if it closes in display space and
+            // preserves the orientation of the raster affine.
+            if (near(q[0], p[0], WORLD) - p[0]).hypot(q[1] - p[1]) > 0.01 {
+                return None;
+            }
+            let [a, b] = self.jacobian(uv, q, f64::INFINITY)?;
+            let t = self.ifd.pixel_to_crs;
+            let determinant = a[0] * b[1] - a[1] * b[0];
+            if !determinant.is_finite()
+                || determinant == 0.
+                || determinant.signum() != (t.a * t.e - t.b * t.d).signum()
+            {
+                return None;
+            }
+        }
+        Some(uv)
     }
 }
 fn mix(a: Point, b: Point, t: f64) -> Point {
@@ -161,72 +329,118 @@ impl Footprint {
     ) {
         let mid = mix(screen[0], screen[1], 0.5);
         let pm = proj.inverse(mid);
-        let [Some(a), Some(b), Some(m)] = [pixels[0], pixels[1], pm] else {
+        let limit = match (pixels[0], pm, pixels[1]) {
+            (Some(a), Some(m), Some(b)) => {
+                let linear = mix(a, b, 0.5);
+                let bend = (linear[0] - m[0]).hypot(linear[1] - m[1]);
+                // On a continuous branch the two half-edge tangents converge
+                // to the same direction. Never clip a chord across a reversal.
+                let continuous =
+                    (m[0] - a[0]) * (b[0] - m[0]) + (m[1] - a[1]) * (b[1] - m[1]) >= 0.;
+                if depth >= 2 && continuous && bend <= 0.5 {
+                    for p in [a, m, b] {
+                        extend(&mut self.bounds, p);
+                    }
+                    if let Some(clipped) = clip_segment(a, b, rect) {
+                        self.covered.extend(clipped);
+                        self.covered.push(mix(clipped[0], clipped[1], 0.5));
+                    }
+                    return;
+                }
+                12 // Resolve continuous curved edges to half a source pixel.
+            }
+            _ => {
+                // A missing chart cannot bound a native tile search. Let the
+                // forward mesh decide visibility, while isolating valid branches
+                // to recover scale samples at crossings.
+                self.uncertain = true;
+                if pixels == [None, None] && pm.is_none() {
+                    return;
+                }
+                8 // Limit work isolating a missing projection branch.
+            }
+        };
+        if depth >= limit {
             self.uncertain = true;
             return;
-        };
-        let linear = mix(a, b, 0.5);
-        if depth < 2 || (linear[0] - m[0]).hypot(linear[1] - m[1]) > 0.5 {
-            if depth == 12 {
-                self.uncertain = true;
-                return;
-            }
-            self.edge(proj, [screen[0], mid], [Some(a), pm], depth + 1, rect);
-            self.edge(proj, [mid, screen[1]], [pm, Some(b)], depth + 1, rect);
-        } else {
-            for p in [a, m, b] {
-                extend(&mut self.bounds, p);
-            }
-            if let Some(clipped) = clip_segment(a, b, rect) {
-                self.covered.extend(clipped);
-            }
         }
+        self.edge(proj, [screen[0], mid], [pixels[0], pm], depth + 1, rect);
+        self.edge(proj, [mid, screen[1]], [pm, pixels[1]], depth + 1, rect);
     }
+
     fn new(proj: &Projection, view: Bounds) -> Self {
         let mut f = Self {
             bounds: EMPTY,
             covered: vec![],
             uncertain: false,
         };
-        let rect = [
-            0.,
-            0.,
-            f64::from(proj.ifd.width),
-            f64::from(proj.ifd.height),
-        ];
-        let c = corners(view);
-        for i in 0..4 {
-            let edge = [c[i], c[(i + 1) % 4]];
-            f.edge(proj, edge, edge.map(|p| proj.inverse(p)), 0, rect);
+        let rect = proj.rect();
+        let cx = (view[0] + view[2]) * 0.5;
+        if let Some(([px, py], cap)) = proj.concentric_polar_cap() {
+            // In this chart the hidden polar cap is a convex disk. The
+            // affine raster lies in it iff all four corners lie in it.
+            if corners(rect).iter().all(|&p| match proj.forward(p) {
+                Some(q) => cap.signum() * q[1] > CAP,
+                None => proj.ifd.pixel_to_crs.forward(p[0], p[1]) == (px, py),
+            }) {
+                return f;
+            }
         }
-        for i in 0..5 {
-            for j in 0..5 {
-                let p = [
-                    view[0] + (view[2] - view[0]) * f64::from(i) / 4.,
-                    view[1] + (view[3] - view[1]) * f64::from(j) / 4.,
-                ];
-                if let Some(q) = proj.inverse(p) {
-                    extend(&mut f.bounds, q);
-                    if contains(rect, q) {
-                        f.covered.push(q);
+        let mut screen_bounds = EMPTY;
+        let mut count = 0;
+        for row in 0..5 {
+            for col in 0..5 {
+                let p = [rect[2] * f64::from(col) / 4., rect[3] * f64::from(row) / 4.];
+                if let Some([x, y]) = proj.forward(p) {
+                    let q = [near(x, cx, WORLD), y];
+                    extend(&mut screen_bounds, q);
+                    count += 1;
+                    if contains(view, q) {
+                        f.covered.push(p);
+                        extend(&mut f.bounds, p);
                     }
-                } else {
-                    f.uncertain = true;
                 }
             }
         }
-        // Includes a small source entirely between the screen probes.
-        for p in corners(rect)
-            .into_iter()
-            .chain([mix([0., 0.], [rect[2], rect[3]], 0.5)])
-        {
-            if let Some(mut q) = proj.forward(p) {
-                q[0] = near(q[0], (view[0] + view[2]) * 0.5, WORLD);
-                if contains(view, q) {
-                    f.covered.push(p);
-                    extend(&mut f.bounds, p);
+        if count == 25 && corners(screen_bounds).iter().all(|&p| contains(view, p)) {
+            // Sample the centers between forward probes for overview selection.
+            for j in [1., 3., 5., 7.] {
+                for i in [1., 3., 5., 7.] {
+                    let p = [rect[2] * i / 8., rect[3] * j / 8.];
+                    if proj
+                        .forward(p)
+                        .is_some_and(|[x, y]| contains(view, [near(x, cx, WORLD), y]))
+                    {
+                        f.covered.push(p);
+                    }
                 }
             }
+            f.bounds = rect;
+            return f;
+        }
+        let mut trace = |window| {
+            let c = corners(window);
+            let pixels = c.map(|p| proj.inverse(p));
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                f.edge(proj, [c[i], c[j]], [pixels[i], pixels[j]], 0, rect);
+            }
+        };
+        if let Some([x0, y0, x1, y1]) = proj.tm_envelope() {
+            let k = ((cx - (x0 + x1) * 0.5) / WORLD).round();
+            for copy in [k - 1., k, k + 1.] {
+                let window = [
+                    view[0].max(x0 + copy * WORLD),
+                    view[1].max(y0),
+                    view[2].min(x1 + copy * WORLD),
+                    view[3].min(y1),
+                ];
+                if window[0] <= window[2] && window[1] <= window[3] {
+                    trace(window);
+                }
+            }
+        } else {
+            trace(view);
         }
         if f.uncertain {
             f.bounds = rect;
@@ -235,17 +449,13 @@ impl Footprint {
     }
 }
 
-// Sample the inverse Jacobian at covered points, including footprint intersections.
+// The smallest inverse singular value is the reciprocal of the largest
+// forward singular value. All probes stay local even for a world-wide view.
 fn scale_at(proj: &Projection, p: Point, res: Point) -> Option<f64> {
-    let [x, y] = proj.forward(p)?;
-    let left = proj.inverse([x - res[0] * 0.5, y])?;
-    let right = proj.inverse([x + res[0] * 0.5, y])?;
-    let bottom = proj.inverse([x, y - res[1] * 0.5])?;
-    let top = proj.inverse([x, y + res[1] * 0.5])?;
-    let sigma = smallest_singular_value(
-        [right[0] - left[0], right[1] - left[1]],
-        [top[0] - bottom[0], top[1] - bottom[1]],
-    );
+    let [a, b] = proj.jacobian(p, proj.forward(p)?, CAP)?;
+    let [a, c] = [a[0] / res[0], a[1] / res[1]];
+    let [b, d] = [b[0] / res[0], b[1] / res[1]];
+    let sigma = 2. / ((a + d).hypot(c - b) + (a - d).hypot(c + b));
     sigma.is_finite().then_some(sigma)
 }
 
@@ -280,6 +490,17 @@ pub fn plan_native_view_with_budget(
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
+) -> Result<NativeView, PlanError> {
+    plan_native_view_with_residency(sources, inputs, camera, gpu_bytes, &[])
+}
+
+/// Prefer an already rendered underlay covering this camera when the adjacent level needs I/O.
+pub fn plan_native_view_with_residency(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    gpu_bytes: u64,
+    have: &[(u16, u32, u32)],
 ) -> Result<NativeView, PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
@@ -324,6 +545,7 @@ pub fn plan_native_view_with_budget(
         .iter()
         .rposition(|l| l.0 <= ratio * 1.15)
         .unwrap_or(0);
+    let resident: BTreeSet<_> = have.iter().copied().collect();
     'target: for i in target..levels.len() {
         let (_, idx, level) = &levels[i];
         let mut tiles = vec![];
@@ -345,6 +567,42 @@ pub fn plan_native_view_with_budget(
                 fine_cells = cells;
             }
             tiles.append(&mut meshes);
+        }
+        // Preserve the fine plan and its GPU reservation. If the normal underlay
+        // would need I/O, a complete resident overview can cover it immediately.
+        let underlay_len = tiles.partition_point(|m| m.level == MeshLevel::Underlay);
+        let resident_tile =
+            |m: &TileMesh| resident.contains(&(m.tile.primary_ifd, m.tile.tx, m.tile.ty));
+        if !resident.is_empty() && tiles[..underlay_len].iter().any(|m| !resident_tile(m)) {
+            let underlay_budget = remaining
+                + tiles[..underlay_len]
+                    .iter()
+                    .map(TileMesh::gpu_bytes)
+                    .sum::<u64>();
+            for (_, id, _) in levels.iter().skip(i + 2) {
+                if resident
+                    .range((*id, 0, 0)..=(*id, u32::MAX, u32::MAX))
+                    .next()
+                    .is_none()
+                {
+                    continue;
+                }
+                let proj = projection(&cog.ifds[usize::from(*id)]);
+                if let Ok(Some((cached, _))) = level_meshes(
+                    &proj,
+                    *id,
+                    camera,
+                    &pieces,
+                    &footprints,
+                    MeshLevel::Underlay,
+                    underlay_budget,
+                ) && !cached.is_empty()
+                    && cached.iter().all(resident_tile)
+                {
+                    tiles.splice(..underlay_len, cached);
+                    break;
+                }
+            }
         }
         for (id, mesh) in tiles.iter_mut().enumerate() {
             mesh.tile.tile_id = id as u32;
@@ -402,6 +660,13 @@ fn level_meshes(
             })
         })
     });
+    if regions
+        .iter()
+        .all(|(xs, ys)| xs.is_empty() || ys.is_empty())
+    {
+        return Ok(Some((vec![], 8)));
+    }
+    let domain = mesh::Domain::for_ifd(proj);
     for cells in [8, 16, 32] {
         let mut tiles = vec![];
         let mut err = 0f64;
@@ -421,7 +686,7 @@ fn level_meshes(
                     y.saturating_add(ifd.tile_height).min(ifd.height),
                 ),
             };
-            if let Some(mut m) = mesh::build(proj, tile, cells, camera, pieces)? {
+            if let Some(mut m) = mesh::build(proj, tile, &domain, cells, camera, pieces)? {
                 m.level = role;
                 bytes += m.gpu_bytes();
                 if bytes > budget {
@@ -431,7 +696,9 @@ fn level_meshes(
                 tiles.push(m);
             }
         }
-        if err <= 0.25 {
+        // Prefer the tighter refinement target while preserving the public
+        // quarter-pixel contract at the finest supported shared grid.
+        if err <= mesh::TARGET_ERROR_PX || (cells == 32 && err <= 0.25) {
             let [cx, cy] = mix(
                 [camera.bounds[0], camera.bounds[1]],
                 [camera.bounds[2], camera.bounds[3]],
@@ -439,7 +706,13 @@ fn level_meshes(
             );
             let [rx, ry] = camera.resolution();
             let distance = |m: &TileMesh| {
-                ((near(m.origin[0], cx, WORLD) - cx) / rx).hypot((m.origin[1] - cy) / ry)
+                let mut center = m.origin;
+                if m.cells & 0x8000_0000 != 0 {
+                    for (i, coordinate) in center.iter_mut().enumerate() {
+                        *coordinate += (f64::from(m.bounds[i]) + f64::from(m.bounds[i + 2])) * 0.5;
+                    }
+                }
+                ((near(center[0], cx, WORLD) - cx) / rx).hypot((center[1] - cy) / ry)
             };
             tiles.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
             return Ok(Some((tiles, cells)));
@@ -450,7 +723,9 @@ fn level_meshes(
 
 impl NativeView {
     /// Little endian. Six u32 header words (last = total vertex count), 80-byte
-    /// records, vec4 f32 vertices, tile-local u16 indices. Bounds are origin-relative.
+    /// records, 24-byte vertices (offset hi.xy, offset lo.xy, pixel.xy) and
+    /// tile-local u16 indices. Record offsets count vertices and indices
+    /// respectively. Bounds are relative to the f64 tile origin.
     pub fn pack(&self) -> Vec<u8> {
         let mut out = vec![];
         let mut vert_start = 0;
@@ -497,8 +772,10 @@ impl NativeView {
             idx_start += m.indices.len() as u32;
         }
         for m in &self.tiles {
-            for v in m.vertices.iter().flatten() {
-                out.extend(v.to_le_bytes());
+            for v in &m.vertices {
+                for word in v.off_hi.into_iter().chain(v.off_lo).chain(v.px) {
+                    out.extend(word.to_le_bytes());
+                }
             }
         }
         for m in &self.tiles {
@@ -507,5 +784,78 @@ impl NativeView {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_polar_mercator_matches_checked_projection_on_display_band() {
+        for epsg in [3031, 3413] {
+            let CrsModel::PolarStereographic(mut ps) = CrsModel::from_epsg(epsg).unwrap() else {
+                unreachable!()
+            };
+            ps.false_easting = 48_000.;
+            ps.false_northing = -31_000.;
+            ps.unit = 0.3048;
+            let src = CrsModel::PolarStereographic(ps);
+            for j in -50i32..=50 {
+                let t = 2f64.powf(f64::from(j) / 10.);
+                let r = t * ps.scale_factor / ps.unit;
+                for i in 0..32 {
+                    let (s, c) = (f64::from(i) * std::f64::consts::TAU / 32.).sin_cos();
+                    let (x, y) = (ps.false_easting + r * c, ps.false_northing + r * s);
+                    let Some(q) = mesh::polar_mercator(&ps, x, y) else {
+                        assert_eq!(j.abs(), 50);
+                        continue;
+                    };
+                    let (ex, ey) = src.transform_point(&CrsModel::Epsg3857, x, y).unwrap();
+                    assert!((near(q[0], ex, WORLD) - ex).hypot(q[1] - ey) < 1e-6);
+                }
+            }
+            assert!(mesh::polar_mercator(&ps, ps.false_easting, ps.false_northing).is_none());
+        }
+    }
+    #[test]
+    fn continuous_footprint_edge_resolves_beyond_eight_bisections() {
+        let bytes = include_bytes!("../../../js/demo/fixtures/svalbard_deflate_3413.tif");
+        let mut ifd = cogzilla_tiff::parse_cog(bytes).unwrap().ifds[0].clone();
+        // A continuous Mercator meridian sampled in a high-resolution
+        // geographic image. At depth eight its chord still misses by pixels.
+        ifd.pixel_to_crs = Affine2D::from_gdal([0., 1e-5, 0., 60., 0., -1e-5]);
+        ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
+        let points = Cell::new(0);
+        let proj = Projection {
+            src: &CrsModel::Geographic,
+            ifd: &ifd,
+            points: &points,
+        };
+        let screen = [[0., 0.], [0., CAP]];
+        let start = mix(screen[0], screen[1], 64. / 256.);
+        let end = mix(screen[0], screen[1], 65. / 256.);
+        let chord = mix(
+            proj.inverse(start).unwrap(),
+            proj.inverse(end).unwrap(),
+            0.5,
+        );
+        let actual = proj.inverse(mix(start, end, 0.5)).unwrap();
+        assert!((actual[1] - chord[1]).abs() > 0.5);
+
+        let mut footprint = Footprint {
+            bounds: EMPTY,
+            covered: vec![],
+            uncertain: false,
+        };
+        footprint.edge(
+            &proj,
+            screen,
+            screen.map(|p| proj.inverse(p)),
+            0,
+            proj.rect(),
+        );
+        assert!(!footprint.uncertain);
+        assert!(!footprint.covered.is_empty());
     }
 }

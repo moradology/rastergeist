@@ -34,7 +34,7 @@ pub struct NativeStats {
     pub first_strip_block_len: u64,
 }
 
-/// Word storage guarantees a four-byte-aligned pointer for zero-copy texture uploads.
+/// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.
 #[derive(Debug)]
 pub struct StripData(Box<[u32]>);
 

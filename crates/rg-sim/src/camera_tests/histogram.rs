@@ -544,10 +544,10 @@ fn nonfinite_and_division_by_zero_match_native_display_and_histogram() {
         let stats = net
             .drive(&mut e, |e, act| {
                 if let Action::NativeStrip { data, token, .. } = act {
-                    for (pair, v) in data.chunks_exact(8).zip(expected) {
-                        let valid = v.is_finite();
-                        assert_eq!(pair[4..], (u8::from(valid) as f32).to_le_bytes());
-                        assert_eq!(pair[..4], (if valid { v } else { 0. }).to_le_bytes());
+                    for (texel, v) in data.chunks_exact(4).zip(expected) {
+                        let word = u32::from_le_bytes(texel.try_into().unwrap());
+                        let shown = rg_core::r32ui::decode(word).map(f32::to_bits);
+                        assert_eq!(shown, v.is_finite().then_some(v.to_bits()));
                         pixels += 1;
                     }
                     e.release(token);
@@ -677,4 +677,138 @@ fn source_replacement_recomputes_histograms_from_new_block_bytes() {
     let fresh = b.run(&mut engine, &mut net, cam, &have);
     assert!(fresh.http_block_fetches > 0);
     assert_hist(&fresh, &expected);
+}
+
+// Drive fetches by hand so a GET can outlive the query that issued it.
+fn drive_manually(
+    engine: &mut Engine,
+    file: &[u8],
+    inflight: &mut Vec<(FetchId, usize, usize)>,
+    chunk: usize,
+) -> QueryStats {
+    loop {
+        match engine.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch { id, offset, len, .. } => {
+                inflight.push((id, offset as usize, (offset + len) as usize));
+            }
+            Action::Cancel { id } => inflight.retain(|f| f.0 != id),
+            Action::NativeStrip { token, .. } => engine.release(token),
+            Action::NativeView(_) | Action::Yield => {}
+            Action::Done { stats, .. } => return stats,
+            Action::Idle => {
+                // Feed the newest GET first so arrival order differs from issue order.
+                let (id, at, end) = inflight.pop().expect("idle with no network work");
+                let next = (at + chunk).min(end);
+                engine.ingest_bytes(id, &file[at..next]).unwrap();
+                if next == end {
+                    engine.fetch_end(id, Ok(()));
+                } else {
+                    inflight.insert(0, (id, next, end));
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
+    // A four-tile uncompressed level lets HTTP/2 isolate and split the first
+    // visible tile. GRADIENT adds a coarse underlay whose units must not count.
+    let raw: Vec<_> = (0..64 * 64)
+        .flat_map(|i| (((i * 37) % 900) as f32 + 0.25).to_le_bytes())
+        .collect();
+    let flat = encode_geotiff_f32_with_options(
+        64,
+        64,
+        &raw,
+        [1000., 1000., 1640., 1640.],
+        3857,
+        false,
+        GeoTiffWriteOptions {
+            tile_size: Some(32),
+            ..Default::default()
+        },
+    )
+    .to_vec();
+    let cases = [
+        (
+            GRADIENT.to_vec(),
+            [1004.5, 1950.5, 1052.5, 1983.5],
+            BTreeSet::from([0, 1]),
+        ),
+        (flat, [1001., 1003., 1637., 1631.], BTreeSet::from([0])),
+    ];
+    let cfg = Config::default();
+    for (file, bounds, levels) in cases {
+        let scene = Scene::single(parse_cog(&file).unwrap(), &file);
+        let cam = Camera3857 {
+            bounds,
+            width: 100,
+            height: 100,
+        };
+        let (oracle, keys) = scene.oracle(cam, cfg.streaming_band_rows);
+        assert_eq!(keys.iter().map(|k| k.0).collect::<BTreeSet<_>>(), levels);
+        assert!(oracle.valid_count > 0);
+        let transports = [
+            None,
+            Some(rg_exec::Transport::Http1 { connections: 6 }),
+            Some(rg_exec::Transport::Multiplexed),
+        ];
+        for transport in transports {
+            let engine = || {
+                let mut e = Engine::new(cfg);
+                e.register_source_index(SourceId(0), scene.sources[0].0.clone());
+                if let Some(t) = transport {
+                    e.set_transport(SourceId(0), 1, t);
+                }
+                e
+            };
+            let submit = |e: &mut Engine| {
+                e.submit_native_camera_with_histogram(
+                    scene.inputs(),
+                    cam,
+                    scene.program.clone(),
+                    vec![],
+                    Some(scene.bins),
+                )
+            };
+            for chunk in [7, 333, 1 << 20] {
+                // Cold. On HTTP/2 the first tile arrives over two split GETs.
+                let mut e = engine();
+                submit(&mut e);
+                let cold = drive_manually(&mut e, &file, &mut Vec::new(), chunk);
+                assert_hist(&cold, &oracle);
+                if levels.len() == 1 && transport == Some(rg_exec::Transport::Multiplexed) {
+                    assert!(cold.http_block_fetches >= 3, "first paint split expected");
+                }
+
+                // Supersede mid-body. The replacement reattaches the retained GETs.
+                let mut e = engine();
+                submit(&mut e);
+                let mut inflight = Vec::new();
+                loop {
+                    match e.poll(WorkBudget::UNLIMITED) {
+                        Action::Fetch { id, offset, len, .. } => {
+                            inflight.push((id, offset as usize, (offset + len) as usize))
+                        }
+                        Action::NativeView(_) => {}
+                        Action::Idle => break,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                for f in &mut inflight {
+                    let half = f.1 + (f.2 - f.1) / 2;
+                    e.ingest_bytes(f.0, &file[f.1..half]).unwrap();
+                    f.1 = half;
+                }
+                let issued = inflight.len() as u32;
+                submit(&mut e);
+                let retained = drive_manually(&mut e, &file, &mut inflight, chunk);
+                assert_hist(&retained, &oracle);
+                assert!(retained.http_block_fetches + issued <= cold.http_block_fetches + 1);
+                assert!(retained.bytes_ingested_blocks < cold.bytes_ingested_blocks);
+            }
+        }
+    }
 }

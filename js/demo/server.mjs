@@ -19,6 +19,7 @@ const MIME = {
   ".wasm": "application/wasm",
   ".tif": "image/tiff",
   ".json": "application/json",
+  ".ts": "application/typescript; charset=utf-8",
 };
 
 function serveFile(req, res, filePath) {
@@ -82,6 +83,9 @@ const server = http.createServer((req, res) => {
   }
   if (urlPath === "/map" || urlPath === "/map.html") {
     return serveFile(req, res, path.join(__dirname, "map.html"));
+  }
+  if (urlPath === "/rastergeist.js" || urlPath === "/rastergeist.d.ts") {
+    return serveFile(req, res, path.join(ROOT, "js", path.basename(urlPath)));
   }
   if (urlPath.startsWith("/host/")) {
     const name = path.basename(urlPath);

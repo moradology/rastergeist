@@ -267,7 +267,7 @@ fn tile_mask(
     let [x0, y0, x1, y1] = camera.bounds;
     let mid = (x0 + x1) * 0.5;
     let included = |p| {
-        proj.forward(p).is_some_and(|[x, y]| {
+        proj.forward_exact(p).is_some_and(|[x, y]| {
             y.abs() <= CAP
                 && y0 <= y
                 && y <= y1
@@ -380,8 +380,10 @@ fn tile_mask(
     scratch.inner.reset(h);
     for idx in mesh.indices.chunks_exact(3) {
         let t = [idx[0], idx[1], idx[2]].map(|i| {
-            let v = mesh.vertices[usize::from(i)].map(f64::from);
-            [mesh.origin[0] + v[0], mesh.origin[1] + v[1], v[2], v[3]]
+            // The same two-word offset the df64 vertex shader reconstructs.
+            let v = mesh.vertices[usize::from(i)];
+            let [dx, dy] = v.offset();
+            [mesh.origin[0] + dx, mesh.origin[1] + dy, f64::from(v.px[0]), f64::from(v.px[1])]
         });
         let mut extent = EMPTY;
         for p in t {
@@ -478,7 +480,7 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     let cuts = |y: u32, a: [u32; 4], b: [u32; 4]| {
         let world = |i| {
             let p = proj
-                .forward([f64::from(r.x0 + i) + 0.5, f64::from(r.y0 + y) + 0.5])?;
+                .forward_exact([f64::from(r.x0 + i) + 0.5, f64::from(r.y0 + y) + 0.5])?;
             Some([near(p[0], mid, WORLD), p[1]])
         };
         let first = world(0)?;

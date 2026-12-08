@@ -1,47 +1,152 @@
-// The packed manifest is little endian. Only vertex attributes and texture values
-// cross into f32. World-copy selection and camera-relative origins use JS doubles.
+// The packed manifest is little endian. World-copy selection and camera-relative
+// origins use JS doubles. Native texels stay integer words through upload and fetch.
 const CAP = Math.PI * 6378137;
 const WORLD = 2 * CAP;
+// Low words cost 8 B/vertex: 648 B for an 8-cell grid, ~0.06% of a 512² R32UI texture.
+const VERTEX_BYTES = 24; // vec2 offset high, vec2 offset low, vec2 pixel
 const BG = [0.043, 0.059, 0.090];
+const R32UI_FORMAT = 3; // rg_core::PixelFormat strip ABI
+const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
 const vertex = `#version 300 es
-layout(location=0) in vec2 a_off;
-layout(location=1) in vec2 a_px;
-uniform vec2 u_origin, u_scale;
+precision highp float;
+precision highp int;
+layout(location=0) in vec2 a_off_hi;
+layout(location=1) in vec2 a_off_lo;
+layout(location=2) in vec2 a_px;
+uniform vec2 u_origin_hi, u_origin_lo, u_scale;
+invariant gl_Position;
 out vec2 v_px;
+
+// All uniforms start at zero on link. XOR with this runtime zero makes the
+// rounded IEEE bits observable between operations, even under fast-math on
+// drivers without GLSL 'precise'. Leave the mask at its initial value.
+uniform uint u_round_mask;
+vec2 rounded(vec2 v) {
+  return uintBitsToFloat(floatBitsToUint(v) ^ uvec2(u_round_mask));
+}
+vec2 relativePosition() {
+  // Knuth TwoSum of the high words, followed by the two input residuals.
+  vec2 sum = rounded(u_origin_hi + a_off_hi);
+  vec2 b = rounded(sum - u_origin_hi);
+  vec2 a = rounded(sum - b);
+  vec2 error = rounded(rounded(u_origin_hi - a) + rounded(a_off_hi - b));
+  vec2 low = rounded(u_origin_lo + a_off_lo);
+  return rounded(sum + rounded(error + low));
+}
 void main() {
   v_px = a_px;
-  gl_Position = vec4((u_origin + a_off) * u_scale, 0., 1.);
+  gl_Position = vec4(relativePosition() * u_scale, 0., 1.);
 }`;
 const data = `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2D;
 in vec2 v_px;
-uniform sampler2D u_tile, u_lut;
+uniform highp usampler2D u_tile;
+uniform sampler2D u_lut;
 uniform vec2 u_size, u_ramp;
 uniform vec3 u_bg;
 uniform float u_ready;
-uniform bool u_bilinear;
+uniform bool u_bilinear, u_discrete;
 out vec4 color;
+// The highp integer fetch and XOR recover every finite binary32 bit pattern.
+// GLSL ES permits subnormal flushing once these bits enter the float pipeline.
+float decode(uint word) {
+  return uintBitsToFloat(word ^ 0x7f800000u);
+}
 vec2 tap(ivec2 at, float weight) {
-  vec2 pair = texelFetch(u_tile, at + 1, 0).rg;
+  uint word = texelFetch(u_tile, at + 1, 0).r;
   // Gutter validity comes from the neighbour's own arrived strip.
   bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
-  if (pair.g < 0.5 || (interior && float(at.y) >= u_ready)) return vec2(0.);
-  return vec2(pair.r * weight, weight);
+  if (word == 0u || (interior && float(at.y) >= u_ready)) return vec2(0.);
+  return vec2(decode(word) * weight, weight);
+}
+vec2 bilinear(ivec2 i, vec2 f) {
+  return tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
+       + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
+}
+
+float centerValue() {
+  vec2 q = clamp(v_px, vec2(0.), u_size) - .5;
+  ivec2 i = ivec2(floor(q));
+  vec2 sum = bilinear(i, fract(q));
+  return sum.x/sum.y;
+}
+
+// Integrate the projected screen pixel in strips perpendicular to its major
+// singular axis. Clipping each strip to the screen square preserves its
+// parallelogram footprint even when the Jacobian columns are nearly parallel.
+float footprint(vec2 dx, vec2 dy, float xx, float yy, float xy, float fallback) {
+  if (xx < yy) {
+    vec2 tmp = dx; dx = dy; dy = tmp;
+  }
+  if (xy < 0.) dy = -dy;
+  // After swapping/reflection, the major eigenvector of J^T J is (a,b),
+  // with a >= b >= 0. Use a screen-aligned grid for numerically equal axes.
+  float gap = abs(xx - yy), spread = length(vec2(gap, 2.*xy));
+  vec2 axis = vec2(gap + spread, 2.*abs(xy));
+  axis = axis.x > 1.e-5*(xx+yy) ? normalize(axis) : vec2(1.,0.);
+  float a = axis.x, b = axis.y, span = a+b;
+  vec2 major = a*dx + b*dy, minor = -b*dx + a*dy;
+
+  // ES 3.0 permits dynamic loop bounds. Spend at most 24 bilinear samples.
+  float width = length(minor)/a;
+  int ny = int(clamp(ceil(1.6*width), 1., 4.));
+  float sigma = sqrt(.5*(xx+yy+spread)), extent = span*sigma;
+  // Alternate single and paired samples on long thin footprints (16 x 1.5).
+  bool alternate = ny == 2 && width < 1.2 && extent >= 8.;
+  int nx = alternate ? 16 : int(clamp(ceil(2.*extent), 1., float(min(16, 24/ny))));
+  float ds = span/float(nx);
+  float invB = 1./max(b, 1.e-8);
+  vec2 total = vec2(0.);
+  for (int x = 0; x < nx; ++x) {
+    float s = (float(x)+.5)*ds-.5*span;
+    // Screen coordinates (a*s-b*t, b*s+a*t) must lie in [-.5,.5]^2.
+    float lo = max((a*s-.5)*invB, (-.5-b*s)/a);
+    float hi = min((a*s+.5)*invB, ( .5-b*s)/a);
+    int rows = alternate ? 1 + (x & 1) : ny;
+    float area = (hi-lo)/float(rows);
+    // Spread midpoint nodes slightly to reduce box-integration bias. In
+    // alternating strips, the pair at +/-1/sqrt(6) preserves the box variance.
+    float stepT = area * (alternate ? 1.63299316 : 1.+.32/float(rows*rows));
+    for (int y = 0; y < rows; ++y) {
+      float t = .5*(lo+hi) + (float(y)+.5-.5*float(rows))*stepT;
+      vec2 q = v_px + s*major + t*minor - .5;
+      // Only one neighbour texel is resident. Truncate wider footprints at
+      // the outside edge of the gutter and clamp both bilinear fetch corners.
+      if (any(lessThan(q, vec2(-1.5))) || any(greaterThan(q, u_size+.5))) continue;
+      q = clamp(q, vec2(-1.), u_size);
+      ivec2 i = min(ivec2(floor(q)), ivec2(u_size)-1);
+      vec2 sum = bilinear(i, q-vec2(i));
+      // Reconstruct from valid texels first, then average by strip area.
+      if (sum.y > 0.) total += vec2(sum.x/sum.y, 1.)*area;
+    }
+  }
+  float value = total.y > 0. ? total.x/total.y : fallback;
+  if (sigma < 1.15) value = mix(centerValue(), value, clamp((sigma-1.)/.15, 0., 1.));
+  return value;
 }
 void main() {
+  // Derivatives must be evaluated before the non-uniform ownership exits.
+  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
   if (float(own.y) >= u_ready) discard;
-  vec2 samplePair = texelFetch(u_tile, own+1, 0).rg;
-  if (samplePair.g < 0.5) { color = vec4(u_bg, 1.); return; }
-  float value = samplePair.r;
+  uint word = texelFetch(u_tile, own+1, 0).r;
+  if (word == 0u) { color = vec4(u_bg, 1.); return; }
+  float value = decode(word);
+  if (u_discrete) {
+    float r = floor(value + 0.5);
+    if (r < 0. || r > 255.) { color = vec4(u_bg, 1.); return; }
+    vec4 c = texelFetch(u_lut, ivec2(int(r), 0), 0);
+    color = vec4(mix(u_bg, c.rgb, c.a), 1.);
+    return;
+  }
   if (u_bilinear) {
-    vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
-    ivec2 i = ivec2(floor(q));
-    vec2 f = fract(q);
-    vec2 sum = tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
-             + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
-    value = sum.x / sum.y;
+    float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
+    // I - J^T J is positive semidefinite exactly when sigma_max <= 1.
+    vec2 margin = 1. - vec2(xx,yy);
+    if (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy) value = centerValue();
+    else value = footprint(dx, dy, xx, yy, xy, value);
   }
   int index = int(clamp((value-u_ramp.x)*u_ramp.y, 0., 255.));
   vec4 c = texelFetch(u_lut, ivec2(index,0), 0);
@@ -72,7 +177,7 @@ void main() {
   if (color.a < .004) discard;
 }`;
 
-function program(gl, fragment) {
+function program(gl, fragment, feedback = false) {
   const p = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
     const s = gl.createShader(type);
@@ -82,6 +187,7 @@ function program(gl, fragment) {
     gl.attachShader(p, s);
     gl.deleteShader(s);
   }
+  if (feedback) gl.transformFeedbackVaryings(p, ["gl_Position"], gl.INTERLEAVED_ATTRIBS);
   gl.linkProgram(p);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
   const uniforms = {};
@@ -99,12 +205,68 @@ function buffer(gl, target, bytes) {
   return buf;
 }
 
+// Probe the freshly linked overlay program before its first draw. X cancels the
+// high words exactly. Y needs TwoSum's lost half-ULP to round up by one ULP.
+function verifyDf64Guard(gl, pass) {
+  if (gl.isContextLost() || gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE)) return false;
+  const current = gl.getParameter(gl.CURRENT_PROGRAM);
+  const array = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+  const vao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+  const tf = gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING);
+  const output = gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING);
+  const discard = gl.isEnabled(gl.RASTERIZER_DISCARD);
+  const probeVao = gl.createVertexArray(), probeTf = gl.createTransformFeedback();
+  const input = gl.createBuffer(), result = gl.createBuffer();
+  try {
+    if (!probeVao || !probeTf || !input || !result) return false;
+    gl.bindVertexArray(probeVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, input);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([500000, 2 ** -24, 1 / 256, 0]), gl.STATIC_DRAW);
+    for (let i = 0; i < 2; i++) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, 2, gl.FLOAT, false, 16, 8 * i);
+    }
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, probeTf);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, result);
+    gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 16, gl.STREAM_READ);
+    gl.useProgram(pass.p);
+    gl.uniform2f(pass.u_origin_hi, -500000, 1);
+    gl.uniform2f(pass.u_origin_lo, 1 / 128, 2 ** -25);
+    gl.uniform2f(pass.u_scale, 1, 1);
+    gl.enable(gl.RASTERIZER_DISCARD);
+    gl.beginTransformFeedback(gl.POINTS);
+    try {
+      gl.drawArrays(gl.POINTS, 0, 1);
+    } finally {
+      gl.endTransformFeedback();
+    }
+    const clip = new Float32Array(4);
+    gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, clip);
+    return clip[0] === 3 / 256 && clip[1] === 1 + 2 ** -23 && clip[3] === 1;
+  } finally {
+    if (!discard) gl.disable(gl.RASTERIZER_DISCARD);
+    // A disposed renderer on this context can leave deleted objects bound.
+    // Rebinding a deleted object is INVALID_OPERATION, so restore live ones only.
+    const live = (object, test) => (object && test.call(gl, object) ? object : null);
+    gl.useProgram(live(current, gl.isProgram));
+    gl.bindVertexArray(live(vao, gl.isVertexArray));
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, live(tf, gl.isTransformFeedback));
+    gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, live(output, gl.isBuffer));
+    gl.bindBuffer(gl.ARRAY_BUFFER, live(array, gl.isBuffer));
+    gl.deleteTransformFeedback(probeTf);
+    gl.deleteVertexArray(probeVao);
+    gl.deleteBuffer(input);
+    gl.deleteBuffer(result);
+  }
+}
+
 export class NativeRenderer {
   constructor(gl, createTexture) {
     this.gl = gl;
     this.texture = createTexture;
     this.data = program(gl, data);
-    this.overlay = program(gl, overlay);
+    this.overlay = program(gl, overlay, true);
+    this.df64Verified = verifyDf64Guard(gl, this.overlay);
     this.lut = createTexture(gl.RGBA8, 256, 1);
     this.tiles = new Map();
     this.shared = new Map();
@@ -126,9 +288,10 @@ export class NativeRenderer {
     this.expr = expr;
   }
 
-  style(min, max, bilinear, lut) {
+  style(min, max, bilinear, lut, discrete = false) {
     const gl = this.gl;
-    this.bilinear = bilinear;
+    this.discrete = Boolean(discrete);
+    this.bilinear = Boolean(bilinear) && !this.discrete;
     const lo = Math.fround(min), hi = Math.fround(max);
     this.ramp = [lo, hi > lo ? Math.fround(255 / Math.fround(hi - lo)) : 0];
     if (!lut) return;
@@ -179,11 +342,11 @@ export class NativeRenderer {
 
   evict(key, t) {
     const gl = this.gl;
-    gl.deleteTexture(t.tex);
+    this.dropTexture(t);
     gl.deleteBuffer(t.vbo);
     gl.deleteBuffer(t.ebo);
     gl.deleteVertexArray(t.vao);
-    this.bytes -= t.geometryBytes + (t.tex ? t.textureBytes : 0);
+    this.bytes -= t.geometryBytes;
     this.tiles.delete(key);
   }
 
@@ -197,7 +360,7 @@ export class NativeRenderer {
         }
       }
       const words = Uint16Array.from(indices);
-      this.shared.set(n, { words, buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words) });
+      this.shared.set(n, { buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words) });
     }
     return this.shared.get(n);
   }
@@ -207,7 +370,7 @@ export class NativeRenderer {
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
     const count = word(0), vertexBase = 24 + 80 * count;
-    const indexBase = vertexBase + 16 * word(20);
+    const indexBase = vertexBase + VERTEX_BYTES * word(20);
     // Reserve the new visible set before allocating. Evict offscreen results in
     // Map order so a pan never needs both full working sets at once.
     const wanted = new Set();
@@ -216,7 +379,7 @@ export class NativeRenderer {
       const p = 24 + i * 80;
       const key = [word(p + 4), word(p + 8), word(p + 12)].join("/");
       wanted.add(key);
-      required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + word(p + 44) * 16 + word(p + 52) * 2;
+      required += textureBytes(word(p + 16), word(p + 20)) + word(p + 44) * VERTEX_BYTES + word(p + 52) * 2;
     }
     if (required > this.byteCap) throw Error("Visible native tiles exceed the GPU cache budget");
     let retained = required;
@@ -253,9 +416,10 @@ export class NativeRenderer {
           readyRows: 0,
           flash: -Infinity,
           geometryBytes: 0,
-          textureBytes: (w + 2) * (h + 2) * 8,
+          textureBytes: textureBytes(w, h),
         };
       }
+      // Indexed meshes carry a content key. A resident pan reuses both buffers.
       if (t.cells !== cells) {
         gl.deleteVertexArray(t.vao ?? null);
         gl.deleteBuffer(t.vbo ?? null);
@@ -265,34 +429,36 @@ export class NativeRenderer {
         t.bbox = Array.from({ length: 4 }, (_, j) => dv.getFloat32(p + 56 + j * 4, true));
         const verts = new Float32Array(
           bytes.buffer,
-          bytes.byteOffset + vertexBase + 16 * word(p + 40),
-          nv * 4,
+          bytes.byteOffset + vertexBase + VERTEX_BYTES * word(p + 40),
+          nv * VERTEX_BYTES / Float32Array.BYTES_PER_ELEMENT,
         );
         const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
         t.vao = gl.createVertexArray();
         gl.bindVertexArray(t.vao);
         t.vbo = buffer(gl, gl.ARRAY_BUFFER, verts);
-        for (const a of [0, 1]) {
+        for (const a of [0, 1, 2]) {
           gl.enableVertexAttribArray(a);
-          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 16, 8 * a);
+          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, VERTEX_BYTES, 8 * a);
         }
-        const grid = this.grid(cells);
-        const regular = ni === grid.words.length && idx.every((v, j) => v === grid.words[j]);
-        t.ebo = regular ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
+        const grid = (cells & 0x80000000) ? null : this.grid(cells);
+        t.ebo = grid ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
         gl.bindVertexArray(null);
-        t.geometryBytes = verts.byteLength + (regular ? 0 : idx.byteLength);
+        t.geometryBytes = verts.byteLength + (grid ? 0 : idx.byteLength);
         this.bytes += t.geometryBytes;
         t.ni = ni;
         t.cells = cells;
       }
       if (!t.tex) {
-        t.tex = this.texture(gl.RG32F, w + 2, h + 2);
+        // worker.createTex uses texStorage2D with one mip level and NEAREST for
+        // both filters. LINEAR would make this integer texture incomplete.
+        // Zero-initialized gutters remain nodata until a neighbour arrives.
+        t.tex = this.texture(gl.R32UI, w + 2, h + 2);
         t.edges = {
-          left: new Float32Array(2 * h),
-          right: new Float32Array(2 * h),
-          top: new Float32Array(2 * w),
-          bottom: new Float32Array(2 * w),
+          left: new Uint32Array(h),
+          right: new Uint32Array(h),
+          top: new Uint32Array(w),
+          bottom: new Uint32Array(w),
         };
         this.neighbours(t, (other, dx, dy) => this.copyEdge(other, t, -dx, -dy, 0, other.readyRows));
         this.bytes += t.textureBytes;
@@ -323,36 +489,32 @@ export class NativeRenderer {
     let bytes;
     if (dy) {
       bytes = dy < 0 ? src.edges.top : src.edges.bottom;
-      if (dx) bytes = dx < 0 ? bytes.subarray(0, 2) : bytes.subarray(-2);
+      if (dx) bytes = dx < 0 ? bytes.subarray(0, 1) : bytes.subarray(-1);
     } else {
-      bytes = (dx < 0 ? src.edges.left : src.edges.right).subarray(2 * row, 2 * end);
+      bytes = (dx < 0 ? src.edges.left : src.edges.right).subarray(row, end);
     }
     gl.bindTexture(gl.TEXTURE_2D, dst.tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, dx ? 1 : src.w, dy ? 1 : end - row, gl.RG, gl.FLOAT, bytes);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, dx ? 1 : src.w, dy ? 1 : end - row, gl.RED_INTEGER, gl.UNSIGNED_INT, bytes);
   }
 
   upload(desc, values) {
     const [, id, ifd, tx, ty, row, rows, w, h, format] = desc, t = this.visible[id];
     if (
-      !t || t.key !== [ifd, tx, ty].join("/") || format !== 2 || w !== t.w || h !== t.h ||
-      row !== t.genRows || !rows || row + rows > h || values.length !== rows * w * 2
+      !t || t.key !== [ifd, tx, ty].join("/") || format !== R32UI_FORMAT || w !== t.w || h !== t.h ||
+      row !== t.genRows || !rows || row + rows > h || values.length !== rows * w
     ) {
       throw Error("Native strip differs from manifest or row sequence");
     }
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, t.tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, row + 1, w, rows, gl.RG, gl.FLOAT, values);
-    const stride = w * 2;
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, row + 1, w, rows, gl.RED_INTEGER, gl.UNSIGNED_INT, values);
     for (let i = 0; i < rows; i++) {
-      const dst = 2 * (i + row), first = i * stride, last = first + stride - 2;
-      t.edges.left[dst] = values[first];
-      t.edges.left[dst + 1] = values[first + 1];
-      t.edges.right[dst] = values[last];
-      t.edges.right[dst + 1] = values[last + 1];
+      t.edges.left[row + i] = values[i * w];
+      t.edges.right[row + i] = values[(i + 1) * w - 1];
     }
-    if (!row) t.edges.top.set(values.subarray(0, stride));
-    if (row + rows === h) t.edges.bottom.set(values.subarray(-stride));
+    if (!row) t.edges.top.set(values.subarray(0, w));
+    if (row + rows === h) t.edges.bottom.set(values.subarray(-w));
     this.neighbours(t, (other, dx, dy) => this.copyEdge(t, other, dx, dy, row, row + rows));
     const end = row + rows;
     t.genRows = end;
@@ -390,6 +552,7 @@ export class NativeRenderer {
         gl.uniform2fv(pass.u_ramp, this.ramp);
         gl.uniform3fv(pass.u_bg, BG);
         gl.uniform1i(pass.u_bilinear, +this.bilinear);
+        gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
         gl.uniform1i(pass.u_tile, 0);
         gl.uniform1i(pass.u_lut, 1);
         gl.activeTexture(gl.TEXTURE1);
@@ -410,13 +573,16 @@ export class NativeRenderer {
         } else {
           const glow = Math.max(0, 1 - (now - t.flash) / 300);
           flashing ||= glow > 0;
-          gl.uniform1f(pass.u_cells, t.cells);
+          gl.uniform1f(pass.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
           gl.uniform3f(pass.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
         }
         const last = Math.floor((x1 - ox - left) / WORLD);
         for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= last; k++) {
           const x = ox + k * WORLD;
-          gl.uniform2f(pass.u_origin, x - (x0 + x1) / 2, oy - (y0 + y1) / 2);
+          const dx = x - (x0 + x1) / 2, dy = oy - (y0 + y1) / 2;
+          const hx = Math.fround(dx), hy = Math.fround(dy);
+          gl.uniform2f(pass.u_origin_hi, hx, hy);
+          gl.uniform2f(pass.u_origin_lo, Math.fround(dx - hx), Math.fround(dy - hy));
           gl.drawElements(gl.TRIANGLES, t.ni, gl.UNSIGNED_SHORT, 0);
           if (pass === this.data) labels.push({ key: t.key, x, y: oy, rows: t.readyRows, h: t.h });
         }
