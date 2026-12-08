@@ -253,9 +253,12 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "progress", "done", "fallback", "error", "labels", "styled", "view", "cancelled", "sketch"];
+const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "labels", "styled", "view", "cancelled", "sketch"];
 const WORKER_EVENT = {
   ready: "ready",
+  restored: "restored",
+  quality: "quality",
+  context: "context",
   progress: "progress",
   done: "done",
   fallback: "fallback",
@@ -266,7 +269,7 @@ const WORKER_EVENT = {
   cancelled: "cancelled",
 };
 const RENDER_TYPES = ["nativeTiles3857", "viewport3857", "xyzTile", "run"];
-const PASSTHROUGH = ["inputs", "paletteBytes", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
+const PASSTHROUGH = ["inputs", "paletteBytes", "dpr", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
   "tmsFlip", "throttleMbps"];
 const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
 // RGB stretch parameters are baked into the RGBA8 strips on the CPU, so changing them re-renders.
@@ -413,7 +416,15 @@ export class RastergeistClient {
     const promise = new Promise((resolve, reject) => { this._initWaiter = { resolve, reject }; });
     this._worker.onmessage = (ev) => this._onMessage(ev.data);
     this._worker.onerror = (e) => this._onWorkerError(e);
-    this._worker.postMessage({ type: "init", canvas: offscreen, testHooks: this._testHooks }, [offscreen]);
+    const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
+    if (globalThis.document) {
+      init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
+        mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };
+      this._visibility = () => this._post({ type: "visibility", hidden: document.hidden });
+      document.addEventListener("visibilitychange", this._visibility);
+    }
+    this._worker.postMessage(init, [offscreen]);
+    if (globalThis.document?.hidden) this._visibility();
     return promise;
   }
 
@@ -465,6 +476,11 @@ export class RastergeistClient {
       }
       return;
     }
+    if (m.type === "pixelsUnavailable") {
+      this._pixelWaiters.shift()?.reject(new Error(m.reason));
+      return;
+    }
+    if (m.type === "nativeView") this._mode = "native";
     if (m.type === "pixels") {
       this._pixelWaiters.shift()?.resolve(m);
       return;
@@ -547,6 +563,7 @@ export class RastergeistClient {
   setCamera(bounds, width, height, opts) {
     if (!this._ready) return false;
     const msg = { type: "camera", bounds, width, height };
+    if (opts?.dpr) msg.dpr = opts.dpr;
     if (opts && hasOwn(opts, "reverseWheel")) msg.reverseWheel = Boolean(opts.reverseWheel);
     return this._post(msg);
   }
@@ -758,6 +775,7 @@ export class RastergeistClient {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
     this._ready = false;
     this.cancelPendingRender();
     this._queued = null;
