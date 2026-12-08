@@ -20,7 +20,7 @@ uniform sampler2D u_tile, u_lut;
 uniform vec2 u_size, u_ramp;
 uniform vec3 u_bg;
 uniform float u_ready;
-uniform bool u_bilinear;
+uniform bool u_bilinear, u_discrete;
 out vec4 color;
 vec2 tap(ivec2 at, float weight) {
   vec2 pair = texelFetch(u_tile, at + 1, 0).rg;
@@ -35,6 +35,13 @@ void main() {
   vec2 samplePair = texelFetch(u_tile, own+1, 0).rg;
   if (samplePair.g < 0.5) { color = vec4(u_bg, 1.); return; }
   float value = samplePair.r;
+  if (u_discrete) {
+    float r = floor(value + 0.5);
+    if (r < 0. || r > 255.) { color = vec4(u_bg, 1.); return; }
+    vec4 c = texelFetch(u_lut, ivec2(int(r), 0), 0);
+    color = vec4(mix(u_bg, c.rgb, c.a), 1.);
+    return;
+  }
   if (u_bilinear) {
     vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
     ivec2 i = ivec2(floor(q));
@@ -126,9 +133,10 @@ export class NativeRenderer {
     this.expr = expr;
   }
 
-  style(min, max, bilinear, lut) {
+  style(min, max, bilinear, lut, discrete = false) {
     const gl = this.gl;
-    this.bilinear = bilinear;
+    this.discrete = Boolean(discrete);
+    this.bilinear = Boolean(bilinear) && !this.discrete;
     const lo = Math.fround(min), hi = Math.fround(max);
     this.ramp = [lo, hi > lo ? Math.fround(255 / Math.fround(hi - lo)) : 0];
     if (!lut) return;
@@ -390,6 +398,7 @@ export class NativeRenderer {
         gl.uniform2fv(pass.u_ramp, this.ramp);
         gl.uniform3fv(pass.u_bg, BG);
         gl.uniform1i(pass.u_bilinear, +this.bilinear);
+        gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
         gl.uniform1i(pass.u_tile, 0);
         gl.uniform1i(pass.u_lut, 1);
         gl.activeTexture(gl.TEXTURE1);
