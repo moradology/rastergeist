@@ -109,12 +109,20 @@ export class FrameSlice {
   }
 }
 
+const defaultSetTimer = (fn, ms) => setTimeout(fn, ms);
+const defaultClearTimer = (id) => clearTimeout(id);
+
 /**
  * Backpressure between strip uploads and display frames. `close()` parks
  * producers until `open()`; a watchdog guarantees progress if no frame comes.
  */
 export class PaceGate {
-  constructor({ watchdogMs = DEFAULT_WATCHDOG_MS, onWatchdog = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  constructor({
+    watchdogMs = DEFAULT_WATCHDOG_MS,
+    onWatchdog = () => {},
+    setTimer = defaultSetTimer,
+    clearTimer = defaultClearTimer,
+  } = {}) {
     this.watchdogMs = watchdogMs;
     this.onWatchdog = onWatchdog;
     this.setTimer = setTimer;
@@ -175,7 +183,7 @@ export class FetchTimeoutError extends Error {
  * example to abort the request) and rejects with a FetchTimeoutError.
  * `ms <= 0` or non-finite disables the deadline.
  */
-export function deadline(promise, ms, phase, url, onExpire = () => {}, setTimer = setTimeout, clearTimer = clearTimeout) {
+export function deadline(promise, ms, phase, url, onExpire = () => {}, setTimer = defaultSetTimer, clearTimer = defaultClearTimer) {
   if (!(ms > 0 && Number.isFinite(ms))) return promise;
   let timer;
   const expiry = new Promise((_, reject) => {
