@@ -79,12 +79,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # Worker, wheel and fetch-timing tests drive the built dist/ bundle and real WASM
-      # under node:test. The native_*.mjs WebGL2 suites need a browser (Playwright),
-      # so they are excluded here.
+      # Every node:test suite (worker, wheel, fetch timing, geometry cache) drives the
+      # built dist/ bundle and real WASM. Suites without a node:test import are WebGL2
+      # page scripts for Playwright, so they are left out.
       - name: Run Node tests against the built bundle
         run: |
-          tests=$(find js -name '*.mjs' \( -name '*.test.mjs' -o -name 'wheel.mjs' \) -not -name 'native_*' | sort)
+          tests=$(grep -rlE --include='*.mjs' "from ['\"]node:test['\"]" js | sort)
           echo "node --test" $tests
           node --test $tests
 
