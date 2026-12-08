@@ -331,10 +331,22 @@ fn sparse_strips_do_not_mask_the_first_physical_dependency() {
                     assert_eq!(u32::from_le_bytes(blob[..4].try_into().unwrap()), 4);
                     got_view = true;
                 }
-                Action::NativeStrip { tx, ty, token, .. } => {
+                Action::NativeStrip {
+                    tx,
+                    ty,
+                    token,
+                    format,
+                    tile_w,
+                    row_count,
+                    data,
+                    ..
+                } => {
+                    assert_eq!(format, rg_core::PixelFormat::R32ui);
+                    assert_eq!(data.len(), (tile_w * row_count * 4) as usize);
                     assert!(got_view);
                     if tx == 0 && ty == 0 {
                         assert_eq!(engine.native_stats().first_strip_block_len, 0);
+                        assert!(data.iter().all(|&byte| byte == 0));
                         got_sparse = true;
                     } else {
                         first_count.get_or_insert(counts[(ty * 2 + tx) as usize]);
@@ -470,8 +482,8 @@ fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
                 if tile_id != 0 {
                     let expected = 11 + tx * 32 + 2 * (ty * 32 + row_start);
                     assert_eq!(
-                        f32::from_le_bytes(data[..4].try_into().unwrap()),
-                        expected as f32
+                        u32::from_le_bytes(data[..4].try_into().unwrap()),
+                        rg_core::r32ui::encode(expected as f32)
                     );
                 }
                 e.release(token);
@@ -492,9 +504,20 @@ fn native_gpu_budget_and_one_texel_corner_support() {
     let v = plan(1 << 20).unwrap();
     assert_eq!(v.tiles.len(), 5);
     assert_eq!(v.resolved_ifd, 0);
-    let coarse = plan(16_384).unwrap();
+    let mesh_bytes = |m: &rg_plan::TileMesh| {
+        let r = m.tile.valid_rect;
+        u64::from(r.width() + 2) * u64::from(r.height() + 2) * 4
+            + m.vertices.len() as u64 * 16
+            + m.indices.len() as u64 * 2
+    };
+    let all = v.tiles.iter().map(mesh_bytes).sum();
+    assert_eq!(plan(all).unwrap().resolved_ifd, 0);
+    let coarse = plan(all - 1).unwrap();
     assert_eq!((coarse.resolved_ifd, coarse.tiles.len()), (1, 1));
-    assert!(matches!(plan(512), Err(rg_plan::PlanError::GpuBudget)));
+    assert!(matches!(
+        plan(mesh_bytes(&coarse.tiles[0]) - 1),
+        Err(rg_plan::PlanError::GpuBudget)
+    ));
 }
 
 #[test]
@@ -764,4 +787,59 @@ fn one_web_mercator_tile_can_pack_both_caps() {
             );
         }
     }
+}
+
+#[test]
+fn resident_underlay_requires_every_visible_tile_and_preserves_fine_geometry() {
+    let mut cog = grid(3857, [0., 0.], 1024.);
+    cog.ifds = [1, 2, 4]
+        .into_iter()
+        .map(|decimation| {
+            let mut d = cog.ifds[0].clone();
+            d.width /= decimation;
+            d.height /= decimation;
+            d.tile_width = 128;
+            d.tile_height = 128;
+            d.tiles_across = d.width.div_ceil(d.tile_width);
+            d.tiles_down = d.height.div_ceil(d.tile_height);
+            d.pixel_to_crs.a *= f64::from(decimation);
+            d.pixel_to_crs.e *= f64::from(decimation);
+            d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+            d
+        })
+        .collect();
+    let sources = BTreeMap::from([(SourceId(1), cog)]);
+    let plan = |have: &[_]| {
+        rg_plan::plan_native_view_with_residency(
+            &sources,
+            &[binding()],
+            view(0., 0., 1024, 1024, 1.),
+            rg_plan::DEFAULT_GPU_BYTES,
+            have,
+        )
+        .unwrap()
+    };
+    let cold = plan(&[]);
+    let available = [(2, 0, 0), (2, 0, 1), (2, 1, 0), (2, 1, 1)];
+    let incomplete = plan(&available[..3]);
+    let resident = plan(&available);
+    let keys = |v: &rg_plan::NativeView, role| {
+        v.tiles
+            .iter()
+            .filter(|m| m.level == role)
+            .map(|m| (m.tile.primary_ifd, m.tile.tx, m.tile.ty))
+            .collect::<Vec<_>>()
+    };
+    let underlay = rg_plan::MeshLevel::Underlay;
+    let fine = rg_plan::MeshLevel::Fine;
+    assert_eq!(keys(&incomplete, underlay), keys(&cold, underlay));
+    assert!(keys(&cold, underlay).iter().all(|k| k.0 == 1));
+    let mut chosen = keys(&resident, underlay);
+    chosen.sort();
+    assert_eq!(chosen, available);
+    assert_eq!(keys(&resident, fine), keys(&cold, fine));
+    assert_eq!(
+        (resident.resolved_ifd, resident.mesh_cells),
+        (cold.resolved_ifd, cold.mesh_cells)
+    );
 }

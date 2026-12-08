@@ -86,6 +86,7 @@
         <label for="scene">Scene</label>
         <select id="scene">
           <option value="tilted" selected>Svalbard Tilted Deflate (EPSG:3413, row-streaming)</option>
+          <option value="nlcd-5070">CONUS Albers Land Cover (EPSG:5070, Discrete NLCD)</option>
           <option value="s2-sf">SF Bay — Sentinel-2 NDVI (EPSG:32610 UTM 10N)</option>
           <option value="arctic-svalbard">Svalbard — ArcticDEM 10m (EPSG:3413 Polar N, ~58° rot)</option>
           <option value="rema-peninsula">Antarctic Peninsula — REMA 10m (EPSG:3031 Polar S, ~63° rot)</option>
@@ -117,9 +118,11 @@
       </div>
 
       <div>
-        <label for="ramp">Ramp</label>
+        <label for="ramp">Ramp / Palette</label>
         <select id="ramp"><option value="1">NDVI</option><option value="2">Viridis</option>
-          <option value="3">Magma</option><option value="0">Grayscale</option></select>
+          <option value="3">Magma</option><option value="0">Grayscale</option>
+          <option value="4">NLCD Land Cover (Discrete · Nearest)</option>
+          <option value="5">ESA WorldCover (Discrete · Nearest)</option></select>
       </div>
       <div class="row">
         <div><label for="vmin">vmin</label><input type="number" id="vmin" step="any" required></div>
@@ -172,6 +175,7 @@
   </div>
 
   <script type="module">
+    import { wheelSubmitDelay } from "./host/wheel.js";
     import { compileFormula } from "./host/expr.js";
 
     const ORIGIN_SHIFT = 20037508.342789244;
@@ -191,6 +195,12 @@
         sources: [new URL("./fixtures/svalbard_deflate_3413.tif",location.href).href],
         env: {elev:0,b0:0}, expr:"elev", lon:13.224009,lat:78.622254,res:95,
         vmin:0,vmax:925,rampKind:2,
+      },
+      "nlcd-5070": {
+        label: "Categorical NLCD Land Cover (EPSG:5070 Albers · Discrete Nearest)",
+        sources: [new URL("./fixtures/landcover_nlcd_5070.tif",location.href).href],
+        env: {cls:0,b0:0}, expr:"cls", lon:-121.812221,lat:45.639507,res:180,
+        vmin:0,vmax:255,rampKind:4,
       },
       "s2-sf": {
         label: "Live Primitive Expression (S3 SF Bay B04+B08)",
@@ -263,23 +273,45 @@
     const priorMetrics = { native: {}, patches: {} };
     const metricIds = ["mZoom", "mTime", "mGets", "mArena"];
     for (const id of metricIds) $(id).after(document.createElement("small"));
+    let continuousResample = $("resample").value;
+    function isDiscreteRamp(k = Number($("ramp").value)) {
+      return k === 4 || k === 5;
+    }
+    function syncDiscreteUi() {
+      const disc = isDiscreteRamp();
+      $("vmin").disabled = disc;
+      $("vmax").disabled = disc;
+      if (disc) {
+        $("resample").value = "0";
+      } else {
+        $("resample").value = continuousResample;
+      }
+      $("resample").disabled = disc;
+    }
     function setStyle(ramp, min, max) {
       $("ramp").value = ramp;
       $("vmin").value = min;
       $("vmax").value = max;
+      syncDiscreteUi();
     }
     const savedMin = Number(hash.get("vmin")), savedMax = Number(hash.get("vmax"));
     const validRange = hash.has("vmin") && hash.has("vmax") && Number.isFinite(savedMin) &&
       Number.isFinite(savedMax) && savedMin < savedMax;
-    setStyle(/^[0-3]$/.test(hash.get("ramp")) ? hash.get("ramp") : activeScene.rampKind,
+    setStyle(/^[0-5]$/.test(hash.get("ramp")) ? hash.get("ramp") : activeScene.rampKind,
       validRange ? savedMin : activeScene.vmin, validRange ? savedMax : activeScene.vmax);
 
     function currentStyle() {
-      return { rampKind: Number($("ramp").value), vmin: $("vmin").valueAsNumber,
-        vmax: $("vmax").valueAsNumber, resample: Number($("resample").value) };
+      const rampKind = Number($("ramp").value);
+      const discrete = isDiscreteRamp(rampKind);
+      return { rampKind, discrete, vmin: $("vmin").valueAsNumber,
+        vmax: $("vmax").valueAsNumber, resample: discrete ? 0 : Number($("resample").value) };
     }
     function validStyle() {
-      const {vmin, vmax} = currentStyle();
+      const {vmin, vmax, discrete} = currentStyle();
+      if (discrete) {
+        $("vmax").setCustomValidity("");
+        return true;
+      }
       const valid = Number.isFinite(vmin) && Number.isFinite(vmax) && vmin < vmax;
       $("vmax").setCustomValidity(valid ? "" : "vmax must be greater than vmin");
       return valid;
@@ -311,7 +343,7 @@
         grid: +$("showGrid").checked,
         expr: $("exprInput").value,
         arena: $("arena").value,
-        resample: $("resample").value, ramp: $("ramp").value, vmin: $("vmin").value, vmax: $("vmax").value,
+        resample: continuousResample, ramp: $("ramp").value, vmin: $("vmin").value, vmax: $("vmax").value,
         camera: [cam.cx, cam.cy, cam.res].join(","),
       });
       history.replaceState(null, "", "#" + params);
@@ -452,11 +484,14 @@
       });
     }
 
-    function scheduleSubmit(delayMs = 80) {
+    let lastCameraMotion = -Infinity;
+    let lastWheelDirection = 0;
+    function scheduleSubmit(delayMs = 80, reverseWheel = false) {
       drawTileGrid();
       panPending=true;
+      lastCameraMotion = performance.now();
       const [width,height]=getViewSize();
-      worker.postMessage({ type: "camera", bounds: getBounds(),width,height });
+      worker.postMessage({ type: "camera", bounds: getBounds(),width,height, reverseWheel });
       if (submitTimer) clearTimeout(submitTimer);
       submitTimer = setTimeout(() => {
         submitTimer = null;
@@ -471,6 +506,7 @@
     wrap.addEventListener("pointerdown", (e) => {
       if (activePointerId !== null) return;
       if (e.target.closest(".hud") || e.target.closest(".zoom-ctrl")) return;
+      lastWheelDirection = 0;
       activePointerId = e.pointerId;
       lastX = e.clientX;
       lastY = e.clientY;
@@ -481,6 +517,7 @@
       if (e.pointerId !== activePointerId) return;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
+      if (dx === 0 && dy === 0) return;
       lastX = e.clientX;
       lastY = e.clientY;
       cam.cx -= dx * cam.res;
@@ -491,8 +528,11 @@
       if (e.pointerId !== activePointerId) return;
       activePointerId = null;
       wrap.classList.remove("dragging");
-      if (submitTimer) { clearTimeout(submitTimer); submitTimer = null; }
-      submitViewport(false);
+      if (submitTimer) {
+        clearTimeout(submitTimer);
+        submitTimer = null;
+        submitViewport(false);
+      }
     };
     wrap.addEventListener("pointerup", endDrag);
     wrap.addEventListener("pointercancel", endDrag);
@@ -501,17 +541,22 @@
     wrap.addEventListener("wheel", (e) => {
       if (e.target.closest(".hud")) return;
       e.preventDefault();
+      const nextRes = Math.max(2.0, Math.min(5000.0, cam.res * Math.pow(1.0018, e.deltaY)));
+      if (nextRes === cam.res) return;
       const [w, h] = getViewSize();
       const rect = wrap.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
       const worldX = cam.cx + (px - w / 2) * cam.res;
       const worldY = cam.cy - (py - h / 2) * cam.res;
-      const factor = Math.pow(1.0018, e.deltaY);
-      cam.res = Math.max(2.0, Math.min(5000.0, cam.res * factor));
+      cam.res = nextRes;
       cam.cx = worldX - (px - w / 2) * cam.res;
       cam.cy = worldY + (py - h / 2) * cam.res;
-      scheduleSubmit(110);
+      const gap = performance.now() - lastCameraMotion;
+      const direction = Math.sign(e.deltaY);
+      const delay = wheelSubmitDelay(gap);
+      scheduleSubmit(delay, delay > 110 && direction * lastWheelDirection < 0);
+      lastWheelDirection = direction;
     }, { passive: false });
 
     $("zoomIn").onclick = () => { cam.res = Math.max(2.0, cam.res / 1.6); scheduleSubmit(60); };
@@ -529,6 +574,8 @@
     $("replayBtn").onclick = () => submitViewport(true);
     $("stepBtn").onclick = () => worker.postMessage({ type: "netStep" });
     function styleChanged() {
+      if (!isDiscreteRamp()) continuousResample = $("resample").value;
+      syncDiscreteUi();
       if (!validStyle()) return;
       saveHash();
       if (mode === "native") worker.postMessage({ type: "nativeStyle", style: currentStyle() });
@@ -610,7 +657,7 @@
         drawTileGrid();
       }
       if (m.type === "nativeView") {
-        const deflate = ["tilted", "s2-sf"].includes($("scene").value);
+        const deflate = ["tilted", "s2-sf", "nlcd-5070"].includes($("scene").value);
         $("codec").textContent = (deflate ? "Deflate" : "LZW") + " · " +
           (m.rowStreaming ? "row-streaming" : "block-at-once");
       }

@@ -15,7 +15,7 @@ use thiserror::Error;
 mod camera;
 pub use camera::{
     Camera3857, DEFAULT_GPU_BYTES, MeshLevel, NativeView, TileMesh, plan_native_view,
-    plan_native_view_with_budget,
+    plan_native_view_with_budget, plan_native_view_with_residency,
 };
 mod native;
 pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
@@ -912,7 +912,11 @@ impl Plan {
 
     /// Offline Belady's MIN simulation over `π`: predicts exact peak decoded bytes and refetches
     /// before issuing a single network request.
-    pub fn simulate_min(&self, budget_bytes: usize) -> MinSimReport {
+    pub fn simulate_min(&self, budget_bytes: usize) -> Result<MinSimReport, PlanError> {
+        let overflow = || PlanError::BudgetInfeasible {
+            needed: usize::MAX,
+            budget: budget_bytes,
+        };
         let mut resident: BTreeMap<BlockKey, usize> = BTreeMap::new();
         let mut resident_bytes = 0usize;
         let mut peak_decoded_bytes = 0usize;
@@ -925,7 +929,10 @@ impl Plan {
                 if resident.contains_key(&key) {
                     continue;
                 }
-                let size = self.blocks[&key].spec.total_decoded_bytes();
+                let size = self.blocks[&key]
+                    .spec
+                    .total_decoded_bytes()
+                    .map_err(|_| overflow())?;
                 while size > budget_bytes.saturating_sub(resident_bytes) {
                     let victim = resident
                         .keys()
@@ -940,7 +947,7 @@ impl Plan {
                     }
                 }
                 resident.insert(key, size);
-                resident_bytes += size;
+                resident_bytes = resident_bytes.checked_add(size).ok_or_else(overflow)?;
                 peak_decoded_bytes = peak_decoded_bytes.max(resident_bytes);
                 if !fetched_once.insert(key) {
                     fetches += 1;
@@ -961,12 +968,12 @@ impl Plan {
             .map(|b| b.compressed_len as u64)
             .sum();
 
-        MinSimReport {
+        Ok(MinSimReport {
             unique_blocks: self.blocks.len(),
             total_compressed_bytes,
             peak_decoded_bytes,
             predicted_refetches: fetches,
-        }
+        })
     }
 
     /// Next `order_idx > after` that uses `key`, or `usize::MAX` if no future use exists.
