@@ -168,9 +168,6 @@ fn polygons_overlap(a: &Polygon, b: &Polygon) -> bool {
 
 pub struct TileFootprint {
     triangles: Vec<Triangle>,
-    /// Owner texel columns/rows next to each edge whose filter taps can read
-    /// the gutter copied from the neighbouring texture.
-    pub gutter_reach: [u32; 2],
     pub cells: ScreenMask,
     pub spec: super::NativeTileSpec,
     pub scene: usize,
@@ -332,34 +329,8 @@ fn footprint(
         outline.add(&tri);
         triangles.push(tri);
     }
-    // gl_native.js keeps every tap inside the screen-pixel box around the
-    // fragment: a texel offset of at most r = (|dFdx| + |dFdy|) / 2 per axis.
-    // A tap at q = v_px + offset - 0.5 below 0 reads the gutter, so owners in
-    // [0, 0.5 + r) can. Double r for a quality governor rendering at down to
-    // half the camera resolution.
-    let size = [mesh.tile.valid_rect.width(), mesh.tile.valid_rect.height()];
-    let mut gutter_reach = [1u32; 2];
-    for tri in &triangles {
-        let det = tri.jac[0][0] * tri.jac[1][1] - tri.jac[0][1] * tri.jac[1][0];
-        // d(texel)/d(screen pixel), columns per screen axis.
-        let inv = [
-            [tri.jac[1][1] / det, -tri.jac[0][1] / det],
-            [-tri.jac[1][0] / det, tri.jac[0][0] / det],
-        ];
-        for k in 0..2 {
-            let r = 0.5 * (inv[k][0].abs() * screen_pixel[0] + inv[k][1].abs() * screen_pixel[1]);
-            let band = (0.5 + 2. * r).ceil();
-            let band = if band.is_finite() {
-                band.min(f64::from(size[k])) as u32
-            } else {
-                size[k]
-            };
-            gutter_reach[k] = gutter_reach[k].max(band);
-        }
-    }
     Some(TileFootprint {
         triangles,
-        gutter_reach,
         spec: mesh.tile,
         cells: ScreenMask::default(),
         scene,
@@ -398,6 +369,9 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
             i,
         );
     }
+    // Keep the original owner footprints: a donor affects its immediate neighbours,
+    // and a copied gutter is never copied on into another tile's gutter.
+    let owners: Vec<_> = tiles.iter().map(|t| t.cells.clone()).collect();
     let mut exact = vec![vec![]; tiles.len()];
     let top = tiles.iter().map(|t| t.scene).max();
     for l in 0..tiles.len() {
@@ -406,10 +380,8 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
             continue;
         }
         let spec = lower.spec;
-        // A missing gutter changes the shader's renormalized bilinear sum,
-        // including at diagonal corners. Its consumers lie inside the
-        // neighbour, so certify the band on that side of the seam whose
-        // owner texels can sample the gutter.
+        // The drawable can shrink after planning. Without a minimum resolution,
+        // any fragment owned by an adjacent tile may sample the donated gutter.
         let mut regions = vec![(
             l,
             Rect::new(0, 0, spec.valid_rect.width(), spec.valid_rect.height()),
@@ -430,24 +402,11 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
                     continue;
                 };
                 let neighbour = &tiles[n];
-                // Under minification the taps reach past the first texel.
-                let band = |size: u32, reach: u32, delta| match delta {
-                    -1 => (size.saturating_sub(reach), size),
-                    1 => (0, reach.min(size)),
-                    _ => (0, size),
-                };
-                let [rx, ry] = neighbour.gutter_reach;
-                let (x0, x1) = band(neighbour.spec.valid_rect.width(), rx, dx);
-                let (y0, y1) = band(neighbour.spec.valid_rect.height(), ry, dy);
-                let gutter = neighbour.invalid_cells(Rect::new(x0, y0, x1, y1));
+                let gutter = &owners[n];
                 if !gutter.empty() {
-                    // The host may draw below half the camera resolution
-                    // (framebuffer budget), where taps reach farther still.
-                    // A congruent witness must therefore cover the whole
-                    // neighbour.
                     let r = neighbour.spec.valid_rect;
                     regions.push((n, Rect::new(0, 0, r.width(), r.height())));
-                    for (row, mask) in needed.0.iter_mut().zip(gutter.0) {
+                    for (row, mask) in needed.0.iter_mut().zip(&gutter.0) {
                         *row |= mask;
                     }
                 }
@@ -793,16 +752,36 @@ mod tests {
     }
 
     #[test]
-    fn gutter_band_widens_with_minification() {
-        for (width, reach) in [(100, 2), (10, 11), (1, 32)] {
-            let camera = Camera3857 {
-                bounds: [0., 0., 100., 100.],
-                width,
-                height: width,
-            };
-            let mut outline = Outline::default();
-            let tile = footprint(&quad(0, [10., 10., 42., 42.]), camera, 0, &mut outline).unwrap();
-            assert_eq!(tile.gutter_reach, [reach; 2], "{width} px");
-        }
+    fn minified_gutter_consumer_is_part_of_donor_coverage() {
+        let camera = Camera3857 {
+            bounds: [0., 0., 128., 128.],
+            width: 128,
+            height: 128,
+        };
+        // One texel per submitted pixel. At 1/4 horizontal scale the first fragment
+        // owns column 2 and a -1.75 tap reads the left gutter (q = -0.25).
+        // At 1/32 horizontal scale the fragment at x=48 owns column 12.
+        // The second of 16 horizontal taps has offset -13: q = -1.5,
+        // which the shader accepts and clamps to the gutter texel.
+        let view = NativeView {
+            tiles: vec![
+                quad(0, [4., 32., 36., 64.]),
+                quad(1, [36., 32., 68., 64.]),
+                quad(2, [-4., 24., 44., 72.]),
+            ],
+            mesh_cells: 1,
+            max_err_micro_px: 0,
+            row_streaming: true,
+            resolved_ifd: 0,
+            proj_points: 0,
+        };
+        let mut dag = OverlapDagBuilder::new(&view, &[0, 0, 1], camera).unwrap();
+        while !dag.advance(&view) {}
+        // Non-congruent upper mesh: the screen-mask proof must include the
+        // neighbouring owners even where the upper mesh ends.
+        assert!(dag.exact[0].is_empty());
+        assert!(dag.tiles[0].cells.cells().any(|cell| cell == (38, 34)));
+        assert!(dag.tiles[0].cells.cells().any(|cell| cell == (48, 48)));
+        assert_eq!(dag.predecessors[0], 0);
     }
 }
