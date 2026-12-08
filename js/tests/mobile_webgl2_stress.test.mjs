@@ -654,7 +654,11 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
   await h.send({ type: "readPixels" });
   const pixels = h.events.at(-1);
   assert.equal(pixels.glError, 0);
-  assert.ok(pixels.tiles.length && pixels.tiles.every(t => t.key.includes("|") && t.rows === 32));
+  // Every top-scene tile streams. Dynamic coverage may cancel a lower-scene
+  // tile that valid upper data hides; such a tile stays empty.
+  const top = pixels.tiles.filter(t => t.key.startsWith("2,"));
+  assert.ok(top.length && top.every(t => t.rows === 32));
+  assert.ok(pixels.tiles.every(t => t.key.includes("|") && (t.rows === 32 || (t.rows === 0 && !top.includes(t)))));
   await h.run(mosaic);
   const warm = h.events.filter(e => e.type === "done").at(-1);
   assert.equal(warm.httpGets, 0);

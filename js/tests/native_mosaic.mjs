@@ -70,7 +70,9 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   const before = await frame();
   const bottom = { ...scenes[0], url: scenes[0].url + "?inserted=1" };
   const inserted = await request("done", { ...panned, scenes: [bottom, ...scenes] });
-  if (inserted.fragsEmitted !== bottomUploads || inserted.fetchedUrls.length !== 1 ||
+  // The copy lies beneath identical valid data in resident textures, so
+  // dynamic coverage may cancel any of its tiles before they are fetched.
+  if (inserted.fragsEmitted > bottomUploads || inserted.fetchedUrls.length !== 1 ||
       inserted.fetchedUrls[0] !== bottom.url) {
     throw Error("Insertion should fetch and upload only the new source");
   }

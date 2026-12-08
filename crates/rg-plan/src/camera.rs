@@ -510,11 +510,19 @@ fn coverage_scale(proj: &impl ViewProjection, footprints: &[Footprint], resoluti
     ratio
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum MeshLevel {
     Fine = 0,
     Underlay = 1,
+}
+
+impl MeshLevel {
+    /// A data-dependent witness must belong to the same rendering stage.
+    /// In particular, coarse fill cannot wait for fine data across scenes.
+    pub fn may_cover(self, lower: Self) -> bool {
+        self == lower
+    }
 }
 
 pub const DEFAULT_GPU_BYTES: u64 = 192 << 20;

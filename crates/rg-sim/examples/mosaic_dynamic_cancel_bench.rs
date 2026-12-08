@@ -19,7 +19,7 @@ use cogzilla_tiff::geotiff::{
     write_geotiff_with_options,
 };
 use cogzilla_tiff::{CogIndex, parse_cog};
-use rg_core::{FetchId, SourceId, WorkBudget};
+use rg_core::{FetchId, SourceId, WorkBudget, r32ui};
 use rg_exec::{Action, Config, Engine, MosaicScene, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
@@ -36,6 +36,8 @@ enum NodataPattern {
     None,
     /// Center ~14% cloud hole (`320..704` x `320..704`) + single 1-pixel pinhole at `(200, 200)`.
     CloudHoleAndPinhole,
+    #[cfg(test)]
+    BorderPinhole,
 }
 
 #[derive(Clone)]
@@ -54,6 +56,8 @@ struct SceneFixture {
 fn fixture_value(scene_id: usize, x: u32, y: u32, pattern: NodataPattern) -> u16 {
     let is_nodata = match pattern {
         NodataPattern::None => false,
+        #[cfg(test)]
+        NodataPattern::BorderPinhole => (x, y) == (511, 512),
         NodataPattern::CloudHoleAndPinhole => {
             (x >= 320 && x < 704 && y >= 320 && y < 704) || (x == 200 && y == 200)
         }
@@ -198,7 +202,13 @@ fn build_s2() -> (Vec<SceneFixture>, Camera3857) {
     let fixtures = vec![
         make_scene(0, "s2_bottom", 32610, bbox, NodataPattern::None),
         make_scene(1, "s2_middle", 32610, bbox, NodataPattern::None),
-        make_scene(2, "s2_top_hole", 32610, bbox, NodataPattern::CloudHoleAndPinhole),
+        make_scene(
+            2,
+            "s2_top_hole",
+            32610,
+            bbox,
+            NodataPattern::CloudHoleAndPinhole,
+        ),
     ];
     (fixtures, camera_centered_on_utm(32610, bbox, 8_000.0))
 }
@@ -343,7 +353,9 @@ impl Http11Link {
         let end = offset.saturating_add(len).min(file_len);
         self.http_gets += 1;
         if self.meta_done {
-            self.scene_first_data_ms.entry(source).or_insert(self.now_ms);
+            self.scene_first_data_ms
+                .entry(source)
+                .or_insert(self.now_ms);
         }
         self.queue.push_back(PendingReq {
             id,
@@ -483,7 +495,7 @@ impl PackedMesh {
 type Key = (usize, u16, u32, u32);
 type Pixels = BTreeMap<Key, (u32, Vec<f32>)>;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct ScenarioReport {
     name: &'static str,
     coarse_ms: f64,
@@ -494,6 +506,10 @@ struct ScenarioReport {
     simd_rows: u64,
     #[allow(dead_code)]
     strips: u64,
+    #[cfg(test)]
+    tile_rows: BTreeMap<Key, (u32, u32)>,
+    #[cfg(test)]
+    samples: Vec<tests::BilinearSample>,
     tiles_total: usize,
     #[allow(dead_code)]
     tiles_completed: usize,
@@ -503,12 +519,6 @@ struct ScenarioReport {
     pinhole_ok: bool,
     #[allow(dead_code)]
     scene_first_data_ms: BTreeMap<usize, f64>,
-}
-
-fn bytemuck_cast_f32(bytes: &[u8]) -> &[f32] {
-    assert_eq!(bytes.len() % 4, 0);
-    assert_eq!(bytes.as_ptr().align_offset(4), 0);
-    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), bytes.len() / 4) }
 }
 
 fn config() -> Config {
@@ -540,7 +550,10 @@ fn verify_exactness(
             let (sid, ifd, tx, ty) = mesh.key;
             let f = &fixtures[sid];
             let m = &f.cog.ifds[usize::from(ifd)];
-            let (ix, iy) = (tx * m.tile_width + uv[0] as u32, ty * m.tile_height + uv[1] as u32);
+            let (ix, iy) = (
+                tx * m.tile_width + uv[0] as u32,
+                ty * m.tile_height + uv[1] as u32,
+            );
             let v = reference_value(f, ifd, ix, iy);
             if v != NODATA_U16 {
                 expected = Some(f32::from(v));
@@ -626,7 +639,8 @@ fn run_scenario(
                 let (header, record) = (32, 84);
                 let count = word(header - 24) as usize;
                 let vertex_start = header + record * count;
-                let index_start = vertex_start + 16 * word(header - 4) as usize;
+                // MeshVertex: offset hi.xy, offset lo.xy, pixel.xy.
+                let index_start = vertex_start + 24 * word(header - 4) as usize;
                 for i in 0..count {
                     let p = header + record * i;
                     let role = word(p + 72);
@@ -639,7 +653,7 @@ fn run_scenario(
                         word(p + 20),
                     );
                     if role == 0 {
-                        let vertex = vertex_start + 16 * word(p + 40) as usize;
+                        let vertex = vertex_start + 24 * word(p + 40) as usize;
                         let index = index_start + 2 * word(p + 48) as usize;
                         let float = |offset| f64::from(f32::from_bits(word(offset)));
                         let double = |offset| {
@@ -651,7 +665,11 @@ fn run_scenario(
                             origin: [double(p + 24), double(p + 32)],
                             bounds: std::array::from_fn(|j| float(p + 56 + j * 4)),
                             vertices: (0..word(p + 44) as usize)
-                                .map(|j| std::array::from_fn(|k| float(vertex + 16 * j + 4 * k)))
+                                .map(|j| {
+                                    let at = |i: usize| float(vertex + 24 * j + 4 * i);
+                                    // The df64 offset the vertex shader reconstructs.
+                                    [at(0) + at(2), at(1) + at(3), at(4), at(5)]
+                                })
                                 .collect(),
                             indices: blob[index..index + word(p + 52) as usize * 2]
                                 .chunks_exact(2)
@@ -692,8 +710,13 @@ fn run_scenario(
                     .entry((t.scene, ifd, tx, ty))
                     .or_insert_with(|| (t.w, vec![0.0; (t.w * t.h * 2) as usize]));
                 let start = (row_start * t.w * 2) as usize;
-                let floats = bytemuck_cast_f32(&data);
-                buf[start..start + floats.len()].copy_from_slice(floats);
+                // R32UI words: decode to (value, validity) pairs.
+                for (i, word) in data.chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes(word.try_into().unwrap());
+                    let (v, ok) = r32ui::decode(word).map_or((0., 0.), |v| (v, 1.));
+                    buf[start + 2 * i] = v;
+                    buf[start + 2 * i + 1] = ok;
+                }
                 t.rows += row_count;
                 strips += 1;
                 simd_rows += u64::from(row_count);
@@ -752,6 +775,16 @@ fn run_scenario(
         cancels: link.cancels,
         simd_rows,
         strips,
+        #[cfg(test)]
+        tile_rows: tiles
+            .values()
+            .map(|t| ((t.scene, t.ifd, t.tx, t.ty), (t.rows, t.h)))
+            .collect(),
+        #[cfg(test)]
+        samples: extra_probes
+            .iter()
+            .map(|&p| tests::bilinear_sample(p, fixtures, &sharp_meshes, &pixels))
+            .collect(),
         tiles_total,
         tiles_completed,
         tiles_cancelled_or_skipped,
@@ -762,9 +795,9 @@ fn run_scenario(
     }
 }
 
-fn s2_pinhole_world(f: &SceneFixture) -> [f64; 2] {
+fn world_point(f: &SceneFixture, x: f64, y: f64) -> [f64; 2] {
     let m = &f.cog.ifds[0];
-    let (sx, sy) = m.pixel_to_crs.forward(200.5, 200.5);
+    let (sx, sy) = m.pixel_to_crs.forward(x, y);
     let src = CrsModel::from_geo_keys(&f.cog.geo_keys).unwrap();
     let (wx, wy) = src.transform_point(&CrsModel::Epsg3857, sx, sy).unwrap();
     [wx, wy]
@@ -773,7 +806,7 @@ fn s2_pinhole_world(f: &SceneFixture) -> [f64; 2] {
 fn run_all() -> Vec<ScenarioReport> {
     let (s1_fix, s1_cam) = build_s1();
     let (s2_fix, s2_cam) = build_s2();
-    let s2_probe = s2_pinhole_world(&s2_fix[2]);
+    let s2_probe = world_point(&s2_fix[2], 200.5, 200.5);
     let (s3_fix, s3_cam) = build_s3();
     let (s4_fix, s4_cam) = build_s4();
     let (s5_fix, s5_cam) = build_s5();
@@ -828,12 +861,202 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[derive(Debug, Default, PartialEq)]
+    pub(super) struct BilinearSample {
+        source: Option<f64>,
+        rendered: Option<f64>,
+        without_lower_east_gutter: Option<f64>,
+    }
+
+    // Match gl_native.js: the owning texel controls discard. Each valid tap
+    // contributes its weight, including taps copied from neighbouring textures.
+    pub(super) fn bilinear_sample(
+        point: [f64; 2],
+        fixtures: &[SceneFixture],
+        meshes: &[PackedMesh],
+        pixels: &Pixels,
+    ) -> BilinearSample {
+        let mut result = BilinearSample::default();
+        for mesh in meshes {
+            let Some([u, v]) = mesh.sample(point) else {
+                continue;
+            };
+            let (sid, ifd, tx, ty) = mesh.key;
+            let fixture = &fixtures[sid];
+            let m = &fixture.cog.ifds[usize::from(ifd)];
+            let x = f64::from(tx * m.tile_width) + u;
+            let y = f64::from(ty * m.tile_height) + v;
+            let sample = |emitted: bool, include_east_gutter: bool| {
+                let tap = |ix: i64, iy: i64| -> Option<f64> {
+                    let (ix, iy) = (u32::try_from(ix).ok()?, u32::try_from(iy).ok()?);
+                    if ix >= m.width || iy >= m.height {
+                        return None;
+                    }
+                    let (cx, cy) = (ix / m.tile_width, iy / m.tile_height);
+                    if !include_east_gutter && sid == 0 && cx > tx {
+                        return None;
+                    }
+                    if emitted {
+                        let (w, rg) = pixels.get(&(sid, ifd, cx, cy))?;
+                        let i = 2 * ((iy % m.tile_height) * w + ix % m.tile_width) as usize;
+                        return (rg[i + 1] >= 0.5).then(|| f64::from(rg[i]));
+                    }
+                    let value = reference_value(fixture, ifd, ix, iy);
+                    (value != NODATA_U16).then(|| f64::from(value))
+                };
+                tap(x.floor() as i64, y.floor() as i64)?;
+                let (left, top) = ((x - 0.5).floor(), (y - 0.5).floor());
+                let (fx, fy) = (x - 0.5 - left, y - 0.5 - top);
+                let (mut sum, mut weight) = (0., 0.);
+                for (dy, wy) in [(0, 1. - fy), (1, fy)] {
+                    for (dx, wx) in [(0, 1. - fx), (1, fx)] {
+                        if let Some(value) = tap(left as i64 + dx, top as i64 + dy) {
+                            sum += wx * wy * value;
+                            weight += wx * wy;
+                        }
+                    }
+                }
+                Some(sum / weight)
+            };
+            result.source = sample(false, true).or(result.source);
+            result.rendered = sample(true, true).or(result.rendered);
+            result.without_lower_east_gutter =
+                sample(true, false).or(result.without_lower_east_gutter);
+        }
+        result
+    }
+
+    #[test]
+    fn partial_overlap_opens_both_sources_together_and_repeats_exactly() {
+        let (scenes, camera) = build_s5();
+        let [l, b, r, t] = camera.bounds;
+        let mut edges = Vec::new();
+        for i in 0..camera.width {
+            let x = l + (r - l) * (f64::from(i) + 0.5) / f64::from(camera.width);
+            for row in [0, camera.height - 1] {
+                edges.push([
+                    x,
+                    b + (t - b) * (f64::from(row) + 0.5) / f64::from(camera.height),
+                ]);
+            }
+        }
+        // Probe actual screen-pixel centers along the exposed side of the seam.
+        let snap = |world: f64, lo: f64, hi: f64, n: u32| {
+            let scale = f64::from(n) / (hi - lo);
+            lo + (((world - lo) * scale).floor() + 0.5) / scale
+        };
+        let seam_start = edges.len();
+        for row in (256..768).step_by(8) {
+            let [x, y] = world_point(&scenes[0], 511.75, f64::from(row) + 0.5);
+            edges.push([snap(x, l, r, camera.width), snap(y, b, t, camera.height)]);
+        }
+        let run = || run_scenario("partial_overlap", &scenes, camera, &edges);
+        let first = run();
+        assert_eq!(first.scene_first_data_ms.len(), 2);
+        assert_eq!(first.scene_first_data_ms[&0], first.scene_first_data_ms[&1]);
+        // The lower scene's easternmost column is covered by the upper, but it
+        // carries the lower footprint's refined perimeter, so no upper mesh is
+        // congruent with it, and it extends past the viewport, so the screen
+        // grid cannot certify the whole tile either. Every tile streams.
+        for &(rows, height) in first.tile_rows.values() {
+            assert_eq!(rows, height, "visible tile or uncertified covered tile");
+        }
+        let seam = &first.samples[seam_start..];
+        assert!(
+            seam.iter()
+                .all(|s| s.rendered == s.source && s.source.is_some())
+        );
+        assert!(
+            seam.iter()
+                .any(|s| s.rendered != s.without_lower_east_gutter)
+        );
+        assert!(first.pinhole_ok);
+        assert_eq!((first.missing_pixels, first.wrong_pixels), (0, 0));
+        assert_eq!(first, run());
+    }
+
+    #[test]
+    fn rendered_congruent_tile_reveals_the_lower_at_its_border_pinhole() {
+        let bbox = [742_000., 4_302_000., 762_480., 4_322_480.];
+        let scenes = [
+            make_scene(0, "lower", 32610, bbox, NodataPattern::None),
+            make_scene(1, "upper", 32610, bbox, NodataPattern::BorderPinhole),
+        ];
+        let camera = camera_centered_on_utm(32610, bbox, 8000.);
+        let point = world_point(&scenes[1], 511.75, 512.25);
+        let result = run_scenario("border", &scenes, camera, &[point]);
+        assert_eq!(result.tile_rows[&(0, 0, 1, 2)], (256, 256));
+        // The hole reveals a lower sample whose four taps span a tile corner.
+        let sample = &result.samples[0];
+        assert!(sample.source.is_some());
+        assert_eq!(sample.rendered, sample.source);
+        assert_ne!(sample.rendered, sample.without_lower_east_gutter);
+        for tx in [1, 2] {
+            for ty in [1, 2] {
+                assert_eq!(result.tile_rows[&(0, 0, tx, ty)], (256, 256));
+            }
+        }
+        assert!(result.pinhole_ok);
+        assert_eq!((result.missing_pixels, result.wrong_pixels), (0, 0));
+    }
+
     #[test]
     fn all_five_scenarios_are_pixel_exact_including_1px_pinhole() {
         for r in run_all() {
             assert_eq!(r.missing_pixels, 0, "{}: missing pixels", r.name);
             assert_eq!(r.wrong_pixels, 0, "{}: wrong pixels", r.name);
             assert!(r.pinhole_ok, "{}: 1-px pinhole failed", r.name);
+            assert_eq!(r.cancels, 0);
+            assert!(
+                r.tile_rows
+                    .values()
+                    .all(|&(rows, height)| rows == 0 || rows == height)
+            );
+            if r.name == "S1_stacked_4x" {
+                assert_eq!(r.tiles_cancelled_or_skipped * 4, r.tiles_total * 3);
+                assert_eq!(
+                    r.scene_first_data_ms.keys().copied().collect::<Vec<_>>(),
+                    [3]
+                );
+            }
+            match r.name {
+                "S1_stacked_4x" => {
+                    // Coarse and fine levels coalesce into separate GETs.
+                    assert!(r.http_gets <= 6 && r.bytes_transferred * 100 <= 25 * 11_056_416)
+                }
+                "S2_cloud_hole_1px" => {
+                    // A congruent witness must cover each whole neighbour, so the
+                    // hole keeps every middle tile next to it.
+                    assert!(r.sharp_ms <= 540. && r.bytes_transferred * 100 <= 64 * 6_173_651)
+                }
+                "S3_disjoint_4quad" => {
+                    assert_eq!(
+                        (
+                            r.tiles_cancelled_or_skipped,
+                            r.http_gets,
+                            r.bytes_transferred
+                        ),
+                        (0, 12, 6_555_102)
+                    );
+                    assert_eq!(
+                        (
+                            (r.coarse_ms * 10.).round() as u32,
+                            (r.sharp_ms * 10.).round() as u32
+                        ),
+                        (2421, 5022)
+                    );
+                }
+                "S4_mixed_2x2" => assert!(
+                    r.tiles_cancelled_or_skipped == 32
+                        && r.http_gets <= 10
+                        && r.bytes_transferred * 100 <= 55 * 8_192_095
+                ),
+                // See partial_overlap_opens_both_sources_together_and_repeats_exactly.
+                "S5_partial_overlap_50pct" => assert!(
+                    r.tiles_cancelled_or_skipped == 0 && r.bytes_transferred <= 3_869_871
+                ),
+                _ => unreachable!(),
+            }
         }
     }
 }

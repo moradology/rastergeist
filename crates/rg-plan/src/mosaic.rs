@@ -1,5 +1,7 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
 use super::*;
+mod overlap;
+pub use overlap::{OverlapDag, ScreenMask};
 use std::collections::VecDeque;
 
 /// One scene in bottom-to-top painter order. Bounds, when supplied by a catalog,
@@ -24,6 +26,7 @@ pub struct MosaicPlan {
     pub view: NativeView,
     pub scene_ids: Vec<usize>,
     pub coarse_units: usize,
+    pub overlap: Option<OverlapDag>,
 }
 
 fn opaque(cog: &CogIndex) -> bool {
@@ -181,8 +184,8 @@ struct SceneView {
 
 impl SceneView {
     /// An opaque upper scene hides a lower tile its fine coverage certifies,
-    /// or a lower tile on the same pixel-edge grid that it also plans (at
-    /// either level: an opaque scene paints its whole planned footprint). Equal
+    /// or a lower tile on the same pixel-edge grid that it also plans (a fine
+    /// upper hides either level; a coarse upper only a coarse lower). Equal
     /// footprints may still be tessellated differently (paired underlay
     /// perimeters), so compare registration rather than packed vertices.
     fn occludes(&self, tile: &TileMesh, same_grid: bool) -> bool {
@@ -190,8 +193,11 @@ impl SceneView {
             c.covers(&self.view, mesh_bounds(tile))
                 || (same_grid
                     && self.view.tiles.iter().any(|upper| {
-                        (upper.tile.primary_ifd, upper.tile.tx, upper.tile.ty)
-                            == (tile.tile.primary_ifd, tile.tile.tx, tile.tile.ty)
+                        // Settled frames draw no underlays: a coarse upper
+                        // cannot hide a fine lower.
+                        (upper.level == MeshLevel::Fine || tile.level == MeshLevel::Underlay)
+                            && (upper.tile.primary_ifd, upper.tile.tx, upper.tile.ty)
+                                == (tile.tile.primary_ifd, tile.tile.tx, tile.tile.ty)
                     }))
         })
     }
@@ -686,7 +692,9 @@ impl MosaicPlan {
                 }
             },
         )?;
+        let overlap = OverlapDag::build(&layout.view, &layout.scene_ids, camera);
         Ok(Self {
+            overlap,
             plan,
             view: layout.view,
             scene_ids: layout.scene_ids,
