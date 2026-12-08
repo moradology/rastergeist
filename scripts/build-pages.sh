@@ -10,7 +10,7 @@ mkdir -p dist/host dist/wasm dist/fixtures
 cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
 cp js/host/worker.js dist/host/worker.js
-cp js/host/expr.js js/host/gl_native.js dist/host/
+cp js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs dist/host/
 cp js/demo/fixtures/svalbard_deflate_3413.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
 
@@ -26,7 +26,8 @@ for p in [Path("dist/index.html"), Path("dist/stream.html")]:
     p.write_text(s)
 w = Path("dist/host/worker.js")
 ws = w.read_text()
-ws = ws.replace('"./gl_native.js"', f'"./gl_native.js?v={v}"')
+for module in ["gl_native.js", "fetch_timing.mjs"]:
+    ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
 w.write_text(ws)
 PY

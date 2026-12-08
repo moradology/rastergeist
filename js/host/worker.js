@@ -4,7 +4,9 @@
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
 import { NativeRenderer } from "./gl_native.js";
+import { networkSample, timingTracker } from "./fetch_timing.mjs";
 
+const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
 const MAX_INPUTS = 16;
 
@@ -550,9 +552,9 @@ function parseContentRangeStart(header) {
   return m ? BigInt(m[1]) : null;
 }
 
-// Protocol-aware adaptive coalescing: HTTP/1.1 (e.g. direct S3) coalesces aggressively
-// to avoid 6-connection head-of-line stalls; HTTP/2+ multiplexed origins use tighter gaps.
-const originProto = new Map(); // origin -> "h1" | "h2"
+// Revisions and distinct source URLs can share a browser connection pool.
+const originIds = new Map();
+const originProto = new Map();
 function originOf(url) {
   try { return new URL(url, self.location.href).origin; } catch { return ""; }
 }
@@ -565,25 +567,17 @@ function guessProto(url) {
   } catch {}
   return "h2";
 }
-function observeProto(url) {
-  if (typeof performance?.getEntriesByName !== "function") return null;
-  const entries = performance.getEntriesByName(url, "resource");
-  const proto = entries?.length ? entries[entries.length - 1].nextHopProtocol : "";
+function observeProto(url, entry) {
+  const proto = entry?.nextHopProtocol;
   if (!proto) return null;
   const kind = proto === "h2" || proto === "h3" || proto.startsWith("h3-") ? "h2" : "h1";
   originProto.set(originOf(url), kind);
   return kind;
 }
-function applyCoalescing(url) {
-  if (!wasm?.rg_set_coalescing || !handle) return;
-  const kind = guessProto(url);
-  if (kind === "h1") {
-    // HTTP/1.1: 256 KiB gap, 4 MiB span, 6 concurrent fetches, 128 KiB header probe
-    wasm.rg_set_coalescing(handle, 262144n, 4194304n, 6, 131072n);
-  } else {
-    // HTTP/2 / HTTP/3: 64 KiB gap, 2 MiB span, 8 concurrent fetches, 64 KiB header probe
-    wasm.rg_set_coalescing(handle, 65536n, 2097152n, 8, 65536n);
-  }
+function configureTransport(url, sourceId) {
+  const origin = originOf(url);
+  if (!originIds.has(origin)) originIds.set(origin, originIds.size + 1);
+  wasm.rg_set_transport(handle, sourceId, originIds.get(origin), guessProto(url) === "h1" ? 6 : 0);
 }
 
 async function runQuery(msg) {
@@ -664,7 +658,7 @@ async function runQuery(msg) {
   }
 
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
-  if (sources.length) applyCoalescing(sources[0]);
+  sources.forEach((url, i) => configureTransport(url, srcIds[i]));
 
   new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
@@ -797,7 +791,7 @@ async function runQuery(msg) {
         startFetch(
           runId,
           fetchId,
-          sourceIdToUrl.get(sourceId),
+          sourceId,
           offset,
           len,
           viewSeen ? throttleMbps : 0,
@@ -807,6 +801,7 @@ async function runQuery(msg) {
           (n) => { totalBytesIn += n; },
           () => viewSeen,
           cold,
+          slowMo === "off" && !(throttleMbps > 0),
         );
       } else if (code === 2) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
@@ -984,19 +979,26 @@ async function runQuery(msg) {
   pump();
 }
 
-async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes, isViewSeen = () => true, noStore = false) {
+async function startFetch(runId, fetchId, sourceId, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes, isViewSeen = () => true, noStore = false, measureNetwork = false) {
+  const url = sourceIdToUrl.get(sourceId);
   const ctrl = new AbortController();
   activeControllers.set(fetchId, ctrl);
+  let ticket;
   const endInclusive = offset + len - 1n;
 
   try {
-    const resp = await fetch(url, {
+    const href = new URL(url, self.location.href);
+    href.hash = "";
+    const started = performance.now();
+    const pending = fetch(href, {
       headers: { Range: `bytes=${offset}-${endInclusive}` },
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
+    ticket = timings.track(href.href, started, performance.now());
+    const resp = await pending;
     if (runId !== activeRunId || isDone()) return;
-    if (observeProto(url)) applyCoalescing(url);
+    const headersAt = performance.now();
 
     const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
     const rc = wasm.rg_response_begin(
@@ -1015,6 +1017,7 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
       return;
     }
 
+    pump(); // Headers can release sibling ranges while the first body streams.
     const reader = resp.body.getReader();
     const bytesPerMs = throttleMbps > 0 ? (throttleMbps * 1_000_000) / 8 / 1000 : 0;
     const throttleSlice = throttleMbps > 0 ? Math.max(throttleMbps<=0.25 ? 1024 : 4096, Math.floor(bytesPerMs * 16)) : INGEST_SLAB_BYTES;
@@ -1067,7 +1070,13 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
     }
 
     if (runId !== activeRunId || isDone()) return;
-    if (observeProto(url)) applyCoalescing(url);
+    const entry = timings.entry(ticket);
+    if (observeProto(url, entry)) configureTransport(url, sourceId);
+    const sample = measureNetwork && networkSample(entry, href.origin === self.location.origin,
+      started, headersAt, performance.now(), noStore);
+    if (sample && sample.rtt > 0 && sample.end > sample.start) {
+      wasm.rg_observe_fetch(handle, fetchId, sample.rtt, BigInt(sample.start), BigInt(sample.end));
+    }
     wasm.rg_fetch_end(handle, fetchId, 1);
     pump();
   } catch (err) {
@@ -1075,6 +1084,7 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
     wasm.rg_fetch_end(handle, fetchId, 0);
     pump();
   } finally {
+    if (ticket) timings.release(ticket);
     if (activeControllers.get(fetchId)===ctrl) activeControllers.delete(fetchId);
   }
 }
