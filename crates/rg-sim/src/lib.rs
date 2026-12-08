@@ -138,9 +138,9 @@ impl SimNet {
                     Action::Cancel { id } => {
                         self.inflight.remove(&id);
                     }
-                    action @ (Action::Emit { .. } | Action::NativeStrip { .. }) => {
-                        on_output(engine, action)?
-                    }
+                    action @ (Action::Emit { .. }
+                    | Action::NativeStrip { .. }
+                    | Action::NativeView(_)) => on_output(engine, action)?,
                     Action::Done { stats, .. } => {
                         return Ok(stats);
                     }
@@ -827,3 +827,6 @@ mod tests {
 
 #[cfg(test)]
 mod native_tests;
+
+#[cfg(test)]
+mod camera_tests;

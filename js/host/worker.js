@@ -3,6 +3,8 @@
 // queries (`viewport3857` / `xyzTile`) with dual-texture WebGL2 compositing (no blank flashes
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
+import { NativeRenderer } from "./gl_native.js";
+
 const INGEST_SLAB_BYTES = 65536;
 const MAX_INPUTS = 16;
 
@@ -54,6 +56,75 @@ let ctx2d = null;
 
 let activeRunId = 0;
 const activeControllers = new Map();
+
+let native = null;
+let nativeMode = false;
+let meshOverlay = true;
+let framePending = false;
+let labelsDue = 0;
+let stepWaiters = [];
+let stepCredit = 0;
+let lastSlow = "off";
+let replay = 0;
+let testHooks = false;
+let lastDrawMs = 0;
+let panDrawPending = false;
+let previewMs = 0;
+let wasmCpuMs = 0;
+
+function resize(width, height) {
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+}
+
+function requestDraw() {
+  if (framePending) return;
+  framePending = true;
+  requestAnimationFrame(() => {
+    framePending = false;
+    if (!nativeMode || !native || !curBounds) {
+      if (gl && (frontBounds || backBounds)) presentFrame(false);
+      return;
+    }
+    const start = performance.now();
+    const { labels, flashing } = native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
+    lastDrawMs = performance.now() - start;
+    if (panDrawPending) {
+      previewMs = lastDrawMs;
+      panDrawPending = false;
+    }
+    if (start >= labelsDue) {
+      labelsDue = start + 100;
+      self.postMessage({ type: "manifestLabels", labels });
+    } else if (!flashing && meshOverlay) {
+      clearTimeout(labelTimer);
+      labelTimer = setTimeout(requestDraw, labelsDue - start + 1);
+    }
+    if (flashing) requestDraw();
+  });
+}
+let labelTimer = 0;
+
+function liveCounters() {
+  wasm.rg_native_stats(handle, statsPtr);
+  const s = Array.from(new BigUint64Array(memory.buffer, statsPtr, 12), Number);
+  return {
+    warpCalls: s[0],
+    warpPx: s[1],
+    visible: s[3],
+    strips: s[5],
+    rows: s[6],
+    verts: s[7],
+    error: s[9] / 1e6,
+    firstBytes: s[10],
+    blockLen: s[11],
+    resident: native?.tiles.size ?? 0,
+    gpuBytes: native?.bytes ?? 0,
+    cells: native?.cells,
+    drawMs: previewMs,
+    wasmCpuMs,
+  };
+}
 
 function initWebGL2(offscreen) {
   const ctx = offscreen.getContext("webgl2", {
@@ -220,6 +291,9 @@ function computeBoundsXf(srcBounds, viewBounds) {
 
 function presentFrame(backOnly = false) {
   if (!gl) return;
+  gl.useProgram(glProg);
+  gl.bindVertexArray(null);
+  gl.viewport(0,0,canvas.width,canvas.height);
   bindTextures();
   gl.uniform1i(uBackOnlyLoc, backOnly ? 1 : 0);
   if (!backOnly && backBounds && curBounds) {
@@ -291,10 +365,10 @@ function ensureWasm() {
       const ex = instance.exports;
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const fPtr = ex.rg_alloc(32);
-      const rPtr = ex.rg_alloc(16);
-      const sPtr = ex.rg_alloc(64);
+      const rPtr = ex.rg_alloc(40);
+      const sPtr = ex.rg_alloc(96);
       const hPtr = ex.rg_alloc(256);
-      const idPtr = ex.rg_alloc(MAX_INPUTS * 4);
+      const idPtr = ex.rg_alloc(MAX_INPUTS * 8);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !eng) {
         throw new Error("WASM scratch allocation failed");
@@ -315,6 +389,8 @@ function ensureWasm() {
 
 function abortActive() {
   activeRunId++;
+  stepCredit=0;
+  for (const wake of stepWaiters.splice(0)) wake();
   for (const ctrl of activeControllers.values()) {
     try { ctrl.abort(); } catch {}
   }
@@ -328,6 +404,7 @@ self.onmessage = async (ev) => {
   const msg = ev.data;
   if (msg.type === "init") {
     canvas = msg.canvas;
+    testHooks = !!msg.testHooks;
     try {
       gl = initWebGL2(canvas);
     } catch (e) {
@@ -347,15 +424,44 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "camera") {
-    // Silky 60fps preview transform of both backTex and frontTex while user pans/zooms!
+    panDrawPending = nativeMode;
     curBounds = msg.bounds;
-    if (gl && (frontBounds || backBounds)) {
-      presentFrame(false);
-    }
+    resize(msg.width ?? canvas.width, msg.height ?? canvas.height);
+    requestDraw();
     return;
   }
-  if (msg.type === "run" || msg.type === "viewport3857" || msg.type === "xyzTile") {
-    await runQuery(msg);
+  if (msg.type === "mesh") {
+    meshOverlay = msg.enabled;
+    requestDraw();
+    return;
+  }
+  if (msg.type === "netStep") {
+    if (stepWaiters.length) stepWaiters.shift()();
+    else stepCredit++;
+    return;
+  }
+  if (testHooks && msg.type === "readPixels" && nativeMode) {
+    native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
+    const pixels = new Uint8Array(canvas.width * canvas.height * 4);
+    gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    self.postMessage({
+      type: "pixels",
+      pixels,
+      width: canvas.width,
+      height: canvas.height,
+      bounds: curBounds,
+      counters: liveCounters(),
+      tiles: native.visible.map((t) => ({ key: t.key, rows: t.readyRows })),
+    }, [pixels.buffer]);
+    return;
+  }
+  if (["run", "viewport3857", "xyzTile", "nativeTiles3857"].includes(msg.type)) {
+    try {
+      await runQuery(msg);
+    } catch (err) {
+      abortActive();
+      self.postMessage({ type: "error", message: err.message });
+    }
   }
 };
 
@@ -373,7 +479,7 @@ async function runQuery(msg) {
 
   const {
     type,
-    sources,
+    sources = msg.inputs?.map(i=>i.url),
     irBytes,
     ifd = 0,
     x0 = 0,
@@ -388,7 +494,8 @@ async function runQuery(msg) {
     resample = 1,
     arenaBytes,
     bandRows = 16,
-    throttleMbps = 0,
+    slowMo = "off",
+    throttleMbps = slowMo === "net02" ? 0.2 : slowMo === "net1" ? 1 : 0,
     vmin,
     vmax,
     rampKind,
@@ -401,21 +508,40 @@ async function runQuery(msg) {
 
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
-  try {
-    ensureTextures(width, outH, isMap);
-  } catch (e) {
-    self.postMessage({ type: "error", message: e.message });
-    return;
+  nativeMode = type === "nativeTiles3857";
+  if (slowMo !== lastSlow && slowMo === "paced") replay++;
+  if (slowMo !== lastSlow && ["net1", "net02", "step"].includes(slowMo)) {
+    // Deliberately start the network demonstration cold, including displayed rows.
+    wasm.rg_engine_free(handle);
+    handle = wasm.rg_engine_new(arenaBytes, bandRows);
+    replay++;
   }
-
-  if (isMap && bounds) {
-    backBounds = bounds;
+  lastSlow = slowMo;
+  if (nativeMode) {
+    if (!gl) throw Error("Native Mesh requires WebGL2");
+    native ??= new NativeRenderer(gl, createTex);
+    meshOverlay = msg.mesh ?? true;
+    resize(width, height);
     curBounds = bounds;
-    presentFrame(false);
+    const scratch = wasm.rg_alloc(1024);
+    try {
+      if (wasm.rg_ramp_lut(rampKind, scratch) !== 1024) throw Error("Unknown color ramp");
+      native.layer(
+        JSON.stringify(msg.inputs ?? sources),
+        replay + "/" + irBytes.join(","),
+        vmin,
+        vmax,
+        new Uint8Array(memory.buffer, scratch, 1024),
+      );
+    } finally {
+      wasm.rg_free(scratch, 1024);
+    }
+    requestDraw();
   } else {
-    backBounds = null;
-    curBounds = null;
-    presentFrame(true);
+    ensureTextures(width, outH, isMap);
+    backBounds = isMap ? bounds : null;
+    curBounds = backBounds;
+    presentFrame(!isMap);
   }
 
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
@@ -424,6 +550,7 @@ async function runQuery(msg) {
   new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
   const t0 = performance.now();
+  wasmCpuMs = 0;
   const irPtr = wasm.rg_alloc(irBytes.byteLength);
   if (!irPtr) {
     self.postMessage({ type: "error", message: "WASM IR allocation failed" });
@@ -432,7 +559,12 @@ async function runQuery(msg) {
   new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
 
   let qid = 0;
-  if (type === "viewport3857") {
+  if (nativeMode) {
+    const bindings=srcIds.flatMap((id,i)=>[id,msg.inputs?.[i].band ?? 0]);
+    new Uint32Array(memory.buffer,srcIdsPtr,bindings.length).set(bindings);
+    qid=wasm.rg_submit_native_3857(handle,srcIdsPtr,srcIds.length,...bounds,width,height,
+      irPtr,irBytes.byteLength,0,0);
+  } else if (type === "viewport3857") {
     qid = wasm.rg_submit_viewport_3857(
       handle,
       srcIdsPtr,
@@ -501,11 +633,23 @@ async function runQuery(msg) {
   let lastProgressPost = 0;
   let done = false;
 
-  const pump = () => {
+  let viewSeen = false, stripBytes = 0, frameQuota = 2, paceGate = null;
+  const waitForSlice = async () => {
+    while (paceGate && runId === activeRunId) await paceGate;
+    if (slowMo === "step" && viewSeen && runId === activeRunId) {
+      if (stepCredit) stepCredit--;
+      else await new Promise((resolve) => stepWaiters.push(resolve));
+    }
+  };
+
+  const pumpOnce = () => {
+    if (paceGate) return;
     if (runId !== activeRunId || done) return;
     let dirty = false;
     while (true) {
+      const pollStart = performance.now();
       const code = wasm.rg_poll(handle, 1_000_000n);
+      wasmCpuMs += performance.now()-pollStart;
       if (code === 0) {
         break;
       } else if (code === 1) {
@@ -523,6 +667,7 @@ async function runQuery(msg) {
           offset,
           len,
           throttleMbps,
+          slowMo, waitForSlice,
           pump,
           () => done,
           (n) => { totalBytesIn += n; },
@@ -533,8 +678,8 @@ async function runQuery(msg) {
         const [x, y, w, h] = [r[0], r[1], r[2], r[3]];
         const ptr = wasm.rg_last_emit_ptr(handle);
         const len = wasm.rg_last_emit_len(handle);
-        uploadFragment(x, y, w, h, ptr, len);
-        wasm.rg_release_frag(handle, token);
+        try { uploadFragment(x, y, w, h, ptr, len); }
+        finally { wasm.rg_release_frag(handle, token); }
         dirty = true;
 
         fragsEmitted++;
@@ -547,6 +692,7 @@ async function runQuery(msg) {
           presentFrame(!isMap);
           dirty = false;
           self.postMessage({
+            proof:liveCounters(),
             type: "progress",
             elapsedMs: now - t0,
             firstEmitMs,
@@ -557,9 +703,55 @@ async function runQuery(msg) {
             arenaPeak: wasm.rg_arena_peak(handle),
           });
         }
+      } else if (code === 6) {
+        viewSeen = true;
+        const ptr = wasm.rg_native_view_ptr(handle), len = wasm.rg_native_view_len(handle);
+        native.manifest(new Uint8Array(memory.buffer, ptr, len).slice());
+        labelsDue = 0;
+        requestDraw();
+        self.postMessage({ type: "nativeView", rowStreaming: native.rowStreaming, proof: liveCounters() });
+      } else if (code === 7) {
+        const token = wasm.rg_last_native_strip(handle, rectPtr);
+        try {
+          const desc = new Uint32Array(memory.buffer, rectPtr, 10);
+          if (desc[0] !== qid) throw Error("Strip belongs to a different query");
+          const len = wasm.rg_last_emit_len(handle);
+          native.upload(desc, new Float32Array(memory.buffer, wasm.rg_last_emit_ptr(handle), len / 4));
+          stripBytes += len;
+        } finally {
+          wasm.rg_release_frag(handle, token);
+        }
+        fragsEmitted++;
+        const now = performance.now();
+        firstEmitMs ??= now - t0;
+        requestDraw();
+        if (now - lastProgressPost > 50 || fragsEmitted === 1) {
+          lastProgressPost = now;
+          self.postMessage({
+            type: "progress",
+            firstEmitMs,
+            elapsedMs: now - t0,
+            bytesIn: totalBytesIn,
+            fragsEmitted,
+            httpGets,
+            arenaPeak: wasm.rg_arena_peak(handle),
+            proof: liveCounters(),
+            stripBytes,
+          });
+        }
+        if (slowMo === "paced" && --frameQuota === 0) {
+          paceGate = new Promise((resolve) => requestAnimationFrame(resolve));
+          paceGate.then(() => {
+            paceGate = null;
+            frameQuota = 2;
+            pump();
+          });
+          break;
+        }
       } else if (code === 3) {
         done = true;
-        if (isMap && gl && backBounds) {
+        if (nativeMode) requestDraw();
+        else if (isMap && gl && backBounds) {
           // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
           const tmp = frontTex;
           frontTex = backTex;
@@ -588,7 +780,7 @@ async function runQuery(msg) {
         const nbins = wasm.rg_last_histogram(handle, histPtr, 64);
         const histogram = Array.from(new Uint32Array(memory.buffer, histPtr, nbins));
         self.postMessage({
-          type: "done",
+          type: "done",proof:liveCounters(),stripBytes,
           elapsedMs,
           firstEmitMs,
           totalBytesIn,
@@ -621,6 +813,7 @@ async function runQuery(msg) {
         const message = el > 0
           ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
           : "Engine returned failure state";
+        if (viewSeen) { native.invalidateVisible(); requestDraw(); }
         self.postMessage({ type: "error", message });
         break;
       }
@@ -630,10 +823,25 @@ async function runQuery(msg) {
     }
   };
 
+  const pump = () => {
+    try {
+      pumpOnce();
+    } catch (err) {
+      done = true;
+      abortActive();
+      if (viewSeen) {
+        native.invalidateVisible();
+        requestDraw();
+      }
+      self.postMessage({ type: "error", message: err.message });
+    }
+  };
+
+
   pump();
 }
 
-async function startFetch(runId, fetchId, url, offset, len, throttleMbps, pump, isDone, onBytes) {
+async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo, waitForSlice, pump, isDone, onBytes) {
   const ctrl = new AbortController();
   activeControllers.set(fetchId, ctrl);
   const endInclusive = offset + len - 1n;
@@ -664,8 +872,8 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, pump, 
 
     const reader = resp.body.getReader();
     const bytesPerMs = throttleMbps > 0 ? (throttleMbps * 1_000_000) / 8 / 1000 : 0;
-    const throttleSlice = throttleMbps > 0 ? Math.max(4096, Math.floor(bytesPerMs * 16)) : INGEST_SLAB_BYTES;
-    const maxSlice = Math.min(INGEST_SLAB_BYTES, throttleSlice);
+    const throttleSlice = throttleMbps > 0 ? Math.max(throttleMbps<=0.25 ? 1024 : 4096, Math.floor(bytesPerMs * 16)) : INGEST_SLAB_BYTES;
+    const maxSlice = Math.min(slowMo==="step" ? 1024 : INGEST_SLAB_BYTES, throttleSlice);
 
     while (true) {
       const { value, done } = await reader.read();
@@ -677,6 +885,7 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, pump, 
 
       let pos = 0;
       while (pos < value.byteLength) {
+        await waitForSlice();
         if (runId !== activeRunId || isDone()) {
           try { await reader.cancel(); } catch {}
           return;
@@ -684,7 +893,9 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, pump, 
         const n = Math.min(maxSlice, value.byteLength - pos);
         const sub = value.subarray(pos, pos + n);
         new Uint8Array(memory.buffer, ingestPtr, n).set(sub);
+        const ingestStart = performance.now();
         const ok = wasm.rg_ingest_bytes(handle, fetchId, ingestPtr, n);
+        wasmCpuMs += performance.now()-ingestStart;
         onBytes(n);
         pos += n;
         if (ok !== 0) {
@@ -718,6 +929,6 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, pump, 
     wasm.rg_fetch_end(handle, fetchId, 0);
     pump();
   } finally {
-    activeControllers.delete(fetchId);
+    if (activeControllers.get(fetchId)===ctrl) activeControllers.delete(fetchId);
   }
 }

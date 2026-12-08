@@ -709,13 +709,9 @@ impl Frame {
         }
     }
 
-    /// Write little-endian (value, validity) float pairs into four-byte-aligned storage.
-    /// Invalid pairs are positive zeros.
+    /// Write little-endian (value, validity) pairs. Native StripData provides f32 alignment
+    /// for GPU uploads. Window fragments may use arbitrary byte storage.
     pub fn pack_rg32f(&self, reg: usize, len: usize, out: &mut [u8]) {
-        assert!(
-            out.as_ptr().cast::<f32>().is_aligned(),
-            "unaligned RG32F output"
-        );
         for (i, pair) in out[..len * 8].chunks_exact_mut(8).enumerate() {
             let v = self.f[reg].0[i];
             let valid = match self.s[reg] {
@@ -1272,6 +1268,9 @@ mod pack_tests {
                     f32::NEG_INFINITY,
                 ]);
                 frame.pack_rg32f(0, LANES, &mut out.0);
+                let mut fragment = Buffer([0; 8 * LANES]);
+                frame.pack_rg32f(0, 1, &mut fragment.0[1..9]);
+                assert_eq!(&fragment.0[1..9], &out.0[..8]);
                 for (i, pair) in out.0.chunks_exact(8).enumerate() {
                     let v = frame.f[0].0[i];
                     if v.is_finite()

@@ -21,7 +21,7 @@ use thiserror::Error;
 
 mod native;
 pub use native::{NativeQuerySpec, NativeStats, StripData};
-pub use rg_plan::NativeTileSpec;
+pub use rg_plan::{Camera3857, NativeTileSpec};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -130,6 +130,7 @@ pub enum Action {
         data: Vec<u8>,
         token: FragToken,
     },
+    NativeView(Vec<u8>),
     NativeStrip {
         query: QueryId,
         tile_id: u32,
@@ -249,6 +250,10 @@ enum FetchKind {
 }
 
 enum Target {
+    Camera {
+        camera: Camera3857,
+        have: Vec<(u16, u32, u32)>,
+    },
     Window {
         window: Rect,
         reproj: Option<ReprojTarget>,
@@ -407,6 +412,26 @@ impl Engine {
         )
     }
 
+    pub fn submit_native_camera(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<(u16, u32, u32)>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            program,
+            OutputSpec {
+                format: PixelFormat::Rg32f,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Camera { camera, have },
+        )
+    }
+
     /// Live counters, retained through completion and reset at the next submission.
     pub fn native_stats(&self) -> &NativeStats {
         &self.native_stats
@@ -430,7 +455,7 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } => true,
+            Target::Window { .. } | Target::Camera { .. } => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
@@ -915,7 +940,34 @@ impl Engine {
         let need_plan = self.query.as_ref().is_some_and(|q| q.plan.is_none());
         if need_plan {
             let q = self.query.as_mut().unwrap();
+            let mut manifest = None;
             let plan_res = match &q.target {
+                Target::Camera { camera, have } => {
+                    rg_plan::plan_native_view(&self.sources, &q.inputs, *camera).and_then(|view| {
+                        self.native_stats.tiles_visible = view.tiles.len() as u64;
+                        self.native_stats.mesh_verts =
+                            view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
+                        self.native_stats.mesh_tris = view
+                            .tiles
+                            .iter()
+                            .map(|t| (t.indices.len() / 3) as u64)
+                            .sum();
+                        self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
+                        self.native_stats.proj_points = view.proj_points;
+                        let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
+                        let plan = Plan::build_native_rows(
+                            &self.sources,
+                            &q.inputs,
+                            &tiles,
+                            have,
+                            self.cfg.streaming_band_rows,
+                            q.output.format,
+                            self.cfg.arena_bytes,
+                        )?;
+                        manifest = Some((view.resolved_ifd, view.pack()));
+                        Ok(plan)
+                    })
+                }
                 Target::Native {
                     tiles,
                     have,
@@ -975,6 +1027,10 @@ impl Engine {
                         }
                     }
                     q.plan = Some(plan);
+                    if let Some((ifd, blob)) = manifest {
+                        q.stats.resolved_ifd = ifd;
+                        return Action::NativeView(blob);
+                    }
                 }
                 Err(e) => {
                     let qid = q.id;
@@ -1568,7 +1624,7 @@ impl Engine {
                 }
             }
 
-            if tile.is_some() && self.native_stats.strips == 0 {
+            if tile.is_some() && self.native_stats.first_strip_block_len == 0 {
                 if let Some(dep) = unit
                     .deps
                     .iter()

@@ -16,6 +16,7 @@ use rg_plan::{InputBinding, ReprojTarget};
 /// Opaque handle to a Rastergeist `Engine` instance inside WASM linear memory.
 pub struct EngineHandle {
     engine: Engine,
+    view: Vec<u8>,
     last_fetch: Option<[u64; 4]>,
     emits: BTreeMap<u64, EmitBuf>,
     latest_emit: Option<u64>,
@@ -77,6 +78,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
     };
     Box::into_raw(Box::new(EngineHandle {
         engine: Engine::new(cfg),
+        view: Vec::new(),
         last_fetch: None,
         emits: BTreeMap::new(),
         latest_emit: None,
@@ -273,6 +275,93 @@ pub extern "C" fn rg_submit_ndvi(
         },
     });
     qid.0
+}
+
+/// Submit native TIFF tiles for a Mercator camera. Bindings are (source,band)
+/// pairs. Resident keys are (primary IFD,tx,ty) triples scoped to this layer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_native_3857(
+    handle: *mut EngineHandle,
+    bindings: *const u32,
+    n: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    ir: *const u8,
+    ir_len: usize,
+    have: *const u32,
+    n_have: u32,
+) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *handle };
+    if bindings.is_null()
+        || n == 0
+        || n > 256
+        || ir.is_null()
+        || ir_len == 0
+        || (n_have > 0 && have.is_null())
+        || n_have as usize > isize::MAX as usize / 12
+    {
+        h.last_error = "invalid native bindings, expression or resident list".into();
+        return 0;
+    }
+    let prog = match Program::compile_ir(unsafe { std::slice::from_raw_parts(ir, ir_len) }) {
+        Ok(p) if p.num_inputs as u32 <= n => p,
+        Ok(_) => {
+            h.last_error = "IR reads an unbound input".into();
+            return 0;
+        }
+        Err(e) => {
+            h.last_error = e.to_string();
+            return 0;
+        }
+    };
+    let mut inputs = Vec::new();
+    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+        let Ok(band) = u16::try_from(pair[1]) else {
+            h.last_error = "invalid band".into();
+            return 0;
+        };
+        inputs.push(InputBinding::auto(SourceId(pair[0]), band));
+    }
+    let mut keys = Vec::new();
+    if n_have > 0 {
+        for key in unsafe { std::slice::from_raw_parts(have, n_have as usize * 3) }.chunks_exact(3)
+        {
+            let Ok(ifd) = u16::try_from(key[0]) else {
+                h.last_error = "invalid IFD".into();
+                return 0;
+            };
+            keys.push((ifd, key[1], key[2]));
+        }
+    }
+    h.engine
+        .submit_native_camera(
+            inputs,
+            rg_plan::Camera3857 {
+                bounds: [min_x, min_y, max_x, max_y],
+                width,
+                height,
+            },
+            prog,
+            keys,
+        )
+        .0
+}
+
+/// Manifest storage remains valid until the next native view or engine destruction.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_native_view_ptr(handle: *const EngineHandle) -> *const u8 {
+    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |h| h.view.as_ptr())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_native_view_len(handle: *const EngineHandle) -> usize {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.view.len())
 }
 
 /// Submit a continuous Web Mercator (`EPSG:3857`) reprojected viewport query with automatic
@@ -562,7 +651,7 @@ pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
 }
 
 /// Poll the engine by up to `work_budget` deterministic units.
-/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `7 = NativeStrip`, `-1 = Failed`.
+/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `6 = NativeView`, `7 = NativeStrip`, `-1 = Failed`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     if handle.is_null() {
@@ -570,6 +659,10 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     }
     let h = unsafe { &mut *handle };
     match h.engine.poll(WorkBudget(work_budget)) {
+        Action::NativeView(blob) => {
+            h.view = blob;
+            6
+        }
         Action::Idle => 0,
         Action::Fetch {
             id,

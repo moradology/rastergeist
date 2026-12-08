@@ -12,6 +12,8 @@ use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 
+mod camera;
+pub use camera::{Camera3857, NativeView, TileMesh, plan_native_view};
 mod native;
 pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
 
@@ -37,6 +39,10 @@ pub enum PlanError {
     InvalidBand(SourceId, u16, u16),
     #[error("invalid native tile: {0}")]
     InvalidNativeTile(&'static str),
+    #[error("invalid native camera")]
+    InvalidCamera,
+    #[error("native mesh exceeds the 0.25 framebuffer-pixel geometry limit")]
+    GeometryLimit,
     #[error("query window is empty")]
     EmptyWindow,
     #[error("minimum unit footprint ({needed} bytes) exceeds arena budget ({budget} bytes)")]
@@ -246,6 +252,15 @@ pub fn select_overview(cog: &CogIndex, target_scale: f64) -> u16 {
     best
 }
 
+// |det J| / sigma_max remains stable for anisotropic pixel grids.
+fn smallest_singular_value([a, c]: [f64; 2], [b, d]: [f64; 2]) -> f64 {
+    let largest = ((a + d).hypot(c - b) + (a - d).hypot(c + b)) * 0.5;
+    if largest == 0.0 {
+        return 0.0;
+    }
+    (a * d - b * c).abs() / largest
+}
+
 /// Select the coarsest compatible overview IFD in `cog` for a reprojected `target` using the
 /// local Jacobian in **source IFD0 pixels per destination pixel** (CRS-agnostic: works identically
 /// for EPSG:4326 degrees, UTM meters, Albers, rotated grids, and Web Mercator `cos(lat)` stretch).
@@ -283,13 +298,7 @@ pub fn select_overview_for_target(
         ) else {
             return None;
         };
-        let a = xp.0 - xm.0;
-        let c = xp.1 - xm.1;
-        let b = yp.0 - ym.0;
-        let d = yp.1 - ym.1;
-        let s = a * a + b * b + c * c + d * d;
-        let det = (a * d - b * c).abs();
-        let sigma_min = (0.5 * (s - (s * s - 4.0 * det * det).max(0.0).sqrt())).max(0.0).sqrt();
+        let sigma_min = smallest_singular_value([xp.0 - xm.0, xp.1 - xm.1], [yp.0 - ym.0, yp.1 - ym.1]);
         sigma_min.is_finite().then_some(sigma_min)
     };
 

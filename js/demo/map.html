@@ -46,6 +46,7 @@
     button.secondary { background: #161f30; }
     .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
     .card { background: #0b101b; border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; }
+    .card small {display:block;color:var(--muted);font-size:0.65rem;}
     .card .k { font-size: 0.62rem; color: var(--muted); text-transform: uppercase; }
     .card .v { font-size: 0.92rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
     .green { color: var(--green); }
@@ -58,6 +59,11 @@
     .zoom-ctrl button { width: 38px; height: 38px; font-size: 1.1rem; padding: 0; background: var(--panel); }
     .check-row { display: flex; align-items: center; gap: 8px; font-size: 0.78rem; color: var(--muted); }
     .check-row input { width: auto; }
+    .hud { max-height:calc(100vh - 28px); overflow:auto; width:min(344px,calc(100vw - 72px)); }
+    .modes { display:flex; gap:3px; }
+    .modes button[aria-pressed=true] { background:#164563; border-color:#38bdf8; }
+    .proof { display:grid; grid-template-columns:auto 1fr; gap:3px 8px; margin:0; font:12px ui-monospace, monospace; }
+    .proof dt {color:var(--muted)} .proof dd {margin:0; text-align:right}
   </style>
 </head>
 <body>
@@ -68,13 +74,18 @@
     <div class="hud">
       <div class="hdr">
         <h1>Rastergeist TMS</h1>
-        <span class="badge">EPSG:3857 LIVE</span>
+        <span class="badge" id="codec">EPSG:3857</span>
       </div>
 
+      <div class="modes" role="group" aria-label="Mode (M)">
+        <button id="native" aria-pressed="true">Native Mesh · GPU</button>
+        <button id="patches" aria-pressed="false">Screen Patches · CPU</button>
+      </div>
       <div>
-        <label for="scene">Projection / Live S3 COG Scene</label>
+        <label for="scene">Scene</label>
         <select id="scene">
-          <option value="s2-sf" selected>SF Bay — Sentinel-2 NDVI (EPSG:32610 UTM 10N)</option>
+          <option value="tilted" selected>Svalbard Tilted Deflate (EPSG:3413, row-streaming)</option>
+          <option value="s2-sf">SF Bay — Sentinel-2 NDVI (EPSG:32610 UTM 10N)</option>
           <option value="arctic-svalbard">Svalbard — ArcticDEM 10m (EPSG:3413 Polar N, ~58° rot)</option>
           <option value="rema-peninsula">Antarctic Peninsula — REMA 10m (EPSG:3031 Polar S, ~63° rot)</option>
           <option value="rema-erebus">Mt. Erebus — REMA 10m (EPSG:3031 Polar S, ~169° inverted)</option>
@@ -105,10 +116,19 @@
       </div>
 
       <div class="check-row">
-        <input type="checkbox" id="showGrid" checked />
+        <input type="checkbox" id="showGrid" />
         <label for="showGrid" style="margin:0; text-transform:none; cursor:pointer;">Show XYZ / TMS tile grid overlay</label>
       </div>
 
+      <div class="check-row">
+        <input type="checkbox" id="mesh" checked/><label for="mesh" style="margin:0;text-transform:none">Show Native TIFF Mesh</label>
+      </div>
+      <div>
+        <label for="slow">Slow-Mo</label>
+        <select id="slow"><option value="off">Off</option><option value="net1">Net 1 Mbps</option>
+          <option value="net02">Net 0.2 Mbps</option><option value="paced">Paced reveal · 2 strips/frame</option>
+          <option value="step">Step · press . for one ingest slice</option></select>
+      </div>
       <div class="btns">
         <button id="applyBtn" class="primary">Apply Expr</button>
         <button id="resetBtn" class="secondary">Reset View</button>
@@ -121,6 +141,11 @@
         <div class="card"><div class="k">Peak WASM Arena</div><div class="v amber" id="mArena">—</div></div>
       </div>
 
+      <dl class="proof" aria-label="Proof">
+        <dt>WASM CPU</dt><dd id="cpu">—</dd><dt>CPU raster warp</dt><dd id="warp">—</dd><dt>Native tiles</dt><dd id="tiles">—</dd>
+        <dt>Mesh verts / err</dt><dd id="geometry">—</dd><dt>Strip uploads</dt><dd id="uploads">—</dd>
+        <dt>First strip %</dt><dd id="firstStrip">—</dd><dt>Last pan</dt><dd id="pan">—</dd>
+      </dl>
       <div class="status" id="status">Initializing WebGL2 Worker &amp; rg_wasm.wasm…</div>
     </div>
 
@@ -145,6 +170,12 @@
     }
 
     const SCENES = {
+      tilted: {
+        label: "ArcticDEM · Svalbard elevation (m)",
+        sources: [new URL("./fixtures/svalbard_deflate_3413.tif",location.href).href],
+        env: {elev:0,b0:0}, expr:"elev", lon:13.224009,lat:78.622254,res:95,
+        vmin:0,vmax:925,rampKind:2,
+      },
       "s2-sf": {
         label: "Live Primitive Expression (S3 SF Bay B04+B08)",
         sources: [`${S2_BASE}/B04.tif`, `${S2_BASE}/B08.tif`],
@@ -179,7 +210,13 @@
       },
     };
 
-    let activeScene = SCENES["s2-sf"];
+    const hash = new URLSearchParams(location.hash.slice(1));
+    const sceneKey = Object.hasOwn(SCENES, hash.get("scene")) ? hash.get("scene") : "tilted";
+    let activeScene = SCENES[sceneKey];
+    let mode = hash.get("mode") === "patches" ? "patches" : "native";
+    let labels = [];
+    let panPending = false, panQuery = false;
+    const testHooks = new URLSearchParams(location.search).get("test") === "1";
 
     const $ = (id) => document.getElementById(id);
     const wrap = $("mapWrap");
@@ -189,6 +226,62 @@
 
     const [INIT_X, INIT_Y] = lonLatTo3857(activeScene.lon, activeScene.lat);
     const cam = { cx: INIT_X, cy: INIT_Y, res: activeScene.res };
+
+    $("scene").value = sceneKey;
+    $("exprLabel").textContent = activeScene.label;
+    $("exprInput").value = hash.get("expr") ?? activeScene.expr;
+    $("showGrid").checked = hash.get("grid") === "1";
+    $("mesh").checked = hash.get("mesh") !== "0";
+    if (["off", "net1", "net02", "paced", "step"].includes(hash.get("slow"))) {
+      $("slow").value = hash.get("slow");
+    }
+    if (hash.has("resample")) $("resample").value = hash.get("resample") === "0" ? "0" : "1";
+    if (Array.from($("arena").options).some((o) => o.value === hash.get("arena"))) {
+      $("arena").value = hash.get("arena");
+    }
+    const camera = hash.get("camera")?.split(",").map(Number);
+    if (camera?.length === 3 && camera.every(Number.isFinite) && camera[2] >= 2 && camera[2] <= 5000) {
+      [cam.cx, cam.cy, cam.res] = camera;
+    }
+
+    const priorMetrics = { native: {}, patches: {} };
+    const metricIds = ["mZoom", "mTime", "mGets", "mArena"];
+    for (const id of metricIds) $(id).after(document.createElement("small"));
+    let patchFilter = $("resample").value;
+    function modeControls() {
+      const gpu = mode === "native";
+      $("native").setAttribute("aria-pressed", gpu);
+      $("patches").setAttribute("aria-pressed", !gpu);
+      for (const id of metricIds) {
+        const other = gpu ? "patches" : "native";
+        const value = priorMetrics[other][id];
+        $(id).nextElementSibling.textContent = value ? (gpu ? "CPU  " : "GPU  ") + value : "";
+      }
+      $("resample").disabled = gpu;
+      $("resample").value = gpu ? "0" : patchFilter;
+      $("mesh").disabled = !gpu;
+      $("slow").disabled = !gpu;
+      $("codec").textContent = gpu ? "EPSG:3857" : "Screen patches";
+      labels = [];
+      for (const id of ["cpu", "warp", "tiles", "geometry", "uploads", "firstStrip", "pan"]) {
+        $(id).textContent = "—";
+      }
+    }
+    modeControls();
+    function saveHash() {
+      const params = new URLSearchParams({
+        scene: $("scene").value,
+        mode,
+        mesh: +$("mesh").checked,
+        slow: $("slow").value,
+        grid: +$("showGrid").checked,
+        expr: $("exprInput").value,
+        arena: $("arena").value,
+        resample: patchFilter,
+        camera: [cam.cx, cam.cy, cam.res].join(","),
+      });
+      history.replaceState(null, "", "#" + params);
+    }
 
     function selectScene(key, resetCamera = true) {
       const sc = SCENES[key] || SCENES["s2-sf"];
@@ -228,6 +321,18 @@
         gridOverlay.height = h;
       }
       gctx.clearRect(0, 0, w, h);
+      if (mode==="native" && $("mesh").checked) {
+        const [left,,,top]=getBounds();
+        gctx.font="11px ui-monospace, monospace";
+        for (const t of labels) {
+          const x=(t.x-left)/cam.res, y=(top-t.y)/cam.res;
+          const label=t.key+" · rows "+t.rows+"/"+t.h;
+          gctx.fillStyle="rgba(7,10,16,.8)";
+          gctx.fillRect(x,y-12,gctx.measureText(label).width+6,16);
+          gctx.fillStyle="#edf6ff";
+          gctx.fillText(label,x+3,y);
+        }
+      }
       if (!$("showGrid").checked) return;
 
       const z = Math.max(0, Math.min(18, Math.round(currentZoom())));
@@ -273,6 +378,8 @@
 
     function submitViewport() {
       if (!workerReady) return;
+      saveHash();
+      panQuery=panPending; panPending=false;
       const formula = $("exprInput").value.trim() || activeScene.expr;
       let irBytes;
       try {
@@ -287,7 +394,8 @@
       $("mZoom").textContent = `z=${currentZoom().toFixed(2)} / …`;
       $("status").textContent = `Streaming EPSG:3857 viewport (${w}×${h})…`;
       worker.postMessage({
-        type: "viewport3857",
+        type: mode==="native" ? "nativeTiles3857" : "viewport3857",
+        mesh:$("mesh").checked,slowMo:mode==="native" ? $("slow").value : "off",
         sources: activeScene.sources,
         irBytes,
         bounds,
@@ -303,7 +411,9 @@
 
     function scheduleSubmit(delayMs = 80) {
       drawTileGrid();
-      worker.postMessage({ type: "camera", bounds: getBounds() });
+      panPending=true;
+      const [width,height]=getViewSize();
+      worker.postMessage({ type: "camera", bounds: getBounds(),width,height });
       if (submitTimer) clearTimeout(submitTimer);
       submitTimer = setTimeout(() => {
         submitTimer = null;
@@ -372,13 +482,71 @@
     };
     $("scene").onchange = (e) => selectScene(e.target.value, true);
     $("applyBtn").onclick = submitViewport;
-    $("resample").onchange = submitViewport;
+    $("resample").onchange = () => {
+      patchFilter = $("resample").value;
+      submitViewport();
+    };
+    function switchMode(next) {
+      if (mode === next) return;
+      mode = next;
+      modeControls();
+      submitViewport();
+    }
+    $("native").onclick = () => switchMode("native");
+    $("patches").onclick = () => switchMode("patches");
+    $("mesh").onchange = () => {
+      saveHash();
+      drawTileGrid();
+      worker.postMessage({ type: "mesh", enabled: $("mesh").checked });
+    };
+    $("slow").onchange = submitViewport;
+    window.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey || e.target.matches("input[type=text],textarea")) return;
+      if (e.key.toLowerCase() === "m") switchMode(mode === "native" ? "patches" : "native");
+      if (e.key.toLowerCase() === "g" && mode === "native") $("mesh").click();
+      if (e.key.toLowerCase() === "s" && mode === "native") {
+        const slow = $("slow");
+        slow.selectedIndex = (slow.selectedIndex + 1) % slow.options.length;
+        submitViewport();
+      }
+      if (e.key === "." && mode === "native" && $("slow").value === "step") {
+        worker.postMessage({ type: "netStep" });
+      }
+    });
+
     $("arena").onchange = submitViewport;
-    $("showGrid").onchange = drawTileGrid;
+    $("showGrid").onchange = () => { saveHash(); drawTileGrid(); };
     window.addEventListener("resize", () => scheduleSubmit(120));
 
     worker.onmessage = (ev) => {
       const m = ev.data;
+      if (m.proof) {
+        const p = m.proof;
+        $("cpu").textContent = p.wasmCpuMs.toFixed(1) + " ms";
+        $("warp").textContent = p.warpPx.toLocaleString() + " px · " + p.warpCalls + " calls";
+        if (mode === "native") {
+          $("tiles").textContent = p.visible + " visible · " + p.resident + " resident · " +
+            fmtBytes(p.gpuBytes);
+          $("geometry").textContent = p.verts + " · " + p.cells + "×" + p.cells + " · " + p.error.toFixed(3) +
+            " px";
+          $("uploads").textContent = p.strips + " · " + fmtBytes(m.stripBytes ?? 0);
+          $("firstStrip").textContent = p.blockLen ? (100 * p.firstBytes / p.blockLen).toFixed(1) + "%" : "—";
+        }
+        if (panQuery && m.type === "done") {
+          $("pan").textContent = m.stats.httpBlockFetches + " GET · " + (mode === "native"
+            ? p.strips + " strips · " + p.drawMs.toFixed(1) + " ms draw"
+            : p.warpPx + " warp px");
+        }
+      }
+      if (m.type === "manifestLabels") {
+        labels = m.labels;
+        drawTileGrid();
+      }
+      if (m.type === "nativeView") {
+        const deflate = ["tilted", "s2-sf"].includes($("scene").value);
+        $("codec").textContent = (deflate ? "Deflate" : "LZW") + " · " +
+          (m.rowStreaming ? "row-streaming" : "block-at-once");
+      }
       if (m.type === "ready") {
         workerReady = true;
         submitViewport();
@@ -386,23 +554,43 @@
         const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
         $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
         $("mArena").textContent = fmtBytes(m.arenaPeak);
-        $("status").textContent = `Streaming… ${m.fragsEmitted} patches (${fmtBytes(m.bytesIn)})`;
+        $("status").textContent = `Streaming… ${m.fragsEmitted} ${mode==="native" ? "strips" : "patches"} (${fmtBytes(m.bytesIn)})`;
       } else if (m.type === "done") {
         const s = m.stats;
-        const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
+        const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted>0;
         $("mZoom").textContent = `z=${currentZoom().toFixed(2)} / IFD ${s.resolvedIfd}`;
         $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
         $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} / ${s.blocksFetched} blks`;
         $("mArena").textContent = fmtBytes(s.peakArenaBytes);
         $("status").textContent = isWarm
-          ? `Done — WARM CACHE HIT (0 HTTP GETs, IFD ${s.resolvedIfd}), ${s.unitsEmitted} patches`
+          ? `Done — WARM CACHE HIT (0 HTTP GETs, IFD ${s.resolvedIfd}), ${s.unitsEmitted} ${mode==="native" ? "strips" : "patches"}`
           : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks, IFD ${s.resolvedIfd})`;
+        for (const id of metricIds) priorMetrics[mode][id]=$(id).textContent;
       } else if (m.type === "error") {
         $("status").textContent = "Error: " + m.message;
       }
     };
 
-    worker.postMessage({ type: "init", canvas: offscreen }, [offscreen]);
+    if (testHooks) {
+      window.nativeTest = {
+        netStep: () => worker.postMessage({ type: "netStep" }),
+        readPixels: () =>
+          new Promise((resolve) => {
+            const receive = ({ data }) => {
+              if (data.type !== "pixels") return;
+              worker.removeEventListener("message", receive);
+              resolve(data);
+            };
+            worker.addEventListener("message", receive);
+            worker.postMessage({ type: "readPixels" });
+          }),
+      };
+    }
+    worker.onerror = (e) => {
+      $("status").textContent = "Worker error: " + e.message;
+    };
+
+    worker.postMessage({ type: "init", canvas: offscreen,testHooks }, [offscreen]);
   </script>
 </body>
 </html>

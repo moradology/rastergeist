@@ -92,7 +92,8 @@ const server = http.createServer((req, res) => {
   }
   if (urlPath.startsWith("/fixtures/")) {
     const name = path.basename(urlPath);
-    return serveFile(req, res, path.join(FIXTURES, name));
+    const local = path.join(__dirname, "fixtures", name);
+    return serveFile(req, res, fs.existsSync(local) ? local : path.join(FIXTURES, name));
   }
   res.writeHead(404);
   res.end("Not found");
