@@ -76,6 +76,17 @@ jobs:
         run: ./scripts/build-pages.sh
       - name: Verify SIMD128 opcodes survived wasm-opt
         run: python3 scripts/verify_simd.py dist/wasm/rg_wasm.wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Worker, wheel and fetch-timing tests drive the built dist/ bundle and real WASM
+      # under node:test. The native_*.mjs WebGL2 suites need a browser (Playwright),
+      # so they are excluded here.
+      - name: Run Node tests against the built bundle
+        run: |
+          tests=$(find js -name '*.mjs' \( -name '*.test.mjs' -o -name 'wheel.mjs' \) -not -name 'native_*' | sort)
+          echo "node --test" $tests
+          node --test $tests
 
   gate:
     name: CI Gate
