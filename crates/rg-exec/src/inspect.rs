@@ -262,11 +262,7 @@ fn locate(
                     PlanarConfig::Chunky => binding.band,
                     PlanarConfig::Planar => 0,
                 };
-                let key = BlockKey {
-                    source: binding.source,
-                    ifd: ifd_idx,
-                    block_idx,
-                };
+                let key = BlockKey::tiff(binding.source, ifd_idx, block_idx);
                 Some((key, py - ty * th, px - tx * tw, band_offset))
             }
             _ => None,

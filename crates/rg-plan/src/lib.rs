@@ -620,11 +620,7 @@ impl Plan {
                     continue;
                 };
 
-                let key = BlockKey {
-                    source: binding.source,
-                    ifd: binding.ifd,
-                    block_idx,
-                };
+                let key = BlockKey::tiff(binding.source, binding.ifd, block_idx);
                 let spec = BlockSpec::from_ifd(
                     ifd,
                     block_idx,
@@ -899,11 +895,7 @@ impl Plan {
                                 let TileLocation::Data { offset, len } = loc else {
                                     continue;
                                 };
-                                let key = BlockKey {
-                                    source: binding.source,
-                                    ifd: ifd_idx,
-                                    block_idx,
-                                };
+                                let key = BlockKey::tiff(binding.source, ifd_idx, block_idx);
                                 let spec = BlockSpec::from_ifd(
                                     ifd,
                                     block_idx,

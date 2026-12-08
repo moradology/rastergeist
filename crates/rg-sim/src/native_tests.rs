@@ -939,7 +939,7 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
         1 << 20,
     )
     .unwrap();
-    assert_eq!(plan.units[0].deps[1].block.ifd, 1);
+    assert_eq!(plan.units[0].deps[1].block.level, 1);
     let fixed = [inputs[0], InputBinding::fixed(SourceId(1), 0, 0)];
     assert!(matches!(
         resolve_common_grid(&sources, &fixed, 0),

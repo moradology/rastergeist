@@ -2337,7 +2337,7 @@ impl Engine {
                 let jpeg_tables = self
                     .sources
                     .get(&block.key.source)
-                    .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
+                    .and_then(|cog| cog.ifds.get(block.key.level as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
                 let decoder =
                     StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?;
@@ -3010,6 +3010,9 @@ impl Engine {
                                 }
                                 PixelFormat::R32ui => self.frame.pack_r32ui(reg, len, dst),
                                 PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
+                                PixelFormat::R16ui => {
+                                    unreachable!("R16ui passthrough is handled outside scalar VM")
+                                }
                             }
                         }
                         QueryProgram::Rgb { programs, stretch } => {
@@ -3213,6 +3216,9 @@ impl Engine {
                                     }
                                     PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
                                     PixelFormat::R32ui => unreachable!(),
+                                    PixelFormat::R16ui => {
+                                        unreachable!("R16ui passthrough is handled outside scalar VM")
+                                    }
                                 }
                             }
                         }
