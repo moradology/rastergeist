@@ -280,7 +280,7 @@ export class NativeRenderer {
         }
       }
       const words = Uint16Array.from(indices);
-      this.shared.set(n, { words, buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words) });
+      this.shared.set(n, { buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words) });
     }
     return this.shared.get(n);
   }
@@ -339,6 +339,7 @@ export class NativeRenderer {
           textureBytes: textureBytes(w, h),
         };
       }
+      // Indexed meshes carry a content key. A resident pan reuses both buffers.
       if (t.cells !== cells) {
         gl.deleteVertexArray(t.vao ?? null);
         gl.deleteBuffer(t.vbo ?? null);
@@ -359,12 +360,11 @@ export class NativeRenderer {
           gl.enableVertexAttribArray(a);
           gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 16, 8 * a);
         }
-        const grid = this.grid(cells);
-        const regular = ni === grid.words.length && idx.every((v, j) => v === grid.words[j]);
-        t.ebo = regular ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
+        const grid = (cells & 0x80000000) ? null : this.grid(cells);
+        t.ebo = grid ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
         gl.bindVertexArray(null);
-        t.geometryBytes = verts.byteLength + (regular ? 0 : idx.byteLength);
+        t.geometryBytes = verts.byteLength + (grid ? 0 : idx.byteLength);
         this.bytes += t.geometryBytes;
         t.ni = ni;
         t.cells = cells;
@@ -493,7 +493,7 @@ export class NativeRenderer {
         } else {
           const glow = Math.max(0, 1 - (now - t.flash) / 300);
           flashing ||= glow > 0;
-          gl.uniform1f(pass.u_cells, t.cells);
+          gl.uniform1f(pass.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
           gl.uniform3f(pass.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
         }
         const last = Math.floor((x1 - ox - left) / WORLD);
