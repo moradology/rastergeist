@@ -24,7 +24,7 @@ uniform sampler2D u_lut;
 uniform vec2 u_size, u_ramp;
 uniform vec3 u_bg;
 uniform float u_ready;
-uniform bool u_bilinear;
+uniform bool u_bilinear, u_discrete;
 out vec4 color;
 // The highp integer fetch and XOR recover every finite binary32 bit pattern.
 // GLSL ES permits subnormal flushing once these bits enter the float pipeline.
@@ -38,19 +38,92 @@ vec2 tap(ivec2 at, float weight) {
   if (word == 0u || (interior && float(at.y) >= u_ready)) return vec2(0.);
   return vec2(decode(word) * weight, weight);
 }
+vec2 bilinear(ivec2 i, vec2 f) {
+  return tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
+       + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
+}
+
+float centerValue() {
+  vec2 q = clamp(v_px, vec2(0.), u_size) - .5;
+  ivec2 i = ivec2(floor(q));
+  vec2 sum = bilinear(i, fract(q));
+  return sum.x/sum.y;
+}
+
+// Integrate the projected screen pixel in strips perpendicular to its major
+// singular axis. Clipping each strip to the screen square preserves its
+// parallelogram footprint even when the Jacobian columns are nearly parallel.
+float footprint(vec2 dx, vec2 dy, float xx, float yy, float xy, float fallback) {
+  if (xx < yy) {
+    vec2 tmp = dx; dx = dy; dy = tmp;
+  }
+  if (xy < 0.) dy = -dy;
+  // After swapping/reflection, the major eigenvector of J^T J is (a,b),
+  // with a >= b >= 0. Use a screen-aligned grid for numerically equal axes.
+  float gap = abs(xx - yy), spread = length(vec2(gap, 2.*xy));
+  vec2 axis = vec2(gap + spread, 2.*abs(xy));
+  axis = axis.x > 1.e-5*(xx+yy) ? normalize(axis) : vec2(1.,0.);
+  float a = axis.x, b = axis.y, span = a+b;
+  vec2 major = a*dx + b*dy, minor = -b*dx + a*dy;
+
+  // ES 3.0 permits dynamic loop bounds. Spend at most 24 bilinear samples.
+  float width = length(minor)/a;
+  int ny = int(clamp(ceil(1.6*width), 1., 4.));
+  float sigma = sqrt(.5*(xx+yy+spread)), extent = span*sigma;
+  // Alternate single and paired samples on long thin footprints (16 x 1.5).
+  bool alternate = ny == 2 && width < 1.2 && extent >= 8.;
+  int nx = alternate ? 16 : int(clamp(ceil(2.*extent), 1., float(min(16, 24/ny))));
+  float ds = span/float(nx);
+  float invB = 1./max(b, 1.e-8);
+  vec2 total = vec2(0.);
+  for (int x = 0; x < nx; ++x) {
+    float s = (float(x)+.5)*ds-.5*span;
+    // Screen coordinates (a*s-b*t, b*s+a*t) must lie in [-.5,.5]^2.
+    float lo = max((a*s-.5)*invB, (-.5-b*s)/a);
+    float hi = min((a*s+.5)*invB, ( .5-b*s)/a);
+    int rows = alternate ? 1 + (x & 1) : ny;
+    float area = (hi-lo)/float(rows);
+    // Spread midpoint nodes slightly to reduce box-integration bias. In
+    // alternating strips, the pair at +/-1/sqrt(6) preserves the box variance.
+    float stepT = area * (alternate ? 1.63299316 : 1.+.32/float(rows*rows));
+    for (int y = 0; y < rows; ++y) {
+      float t = .5*(lo+hi) + (float(y)+.5-.5*float(rows))*stepT;
+      vec2 q = v_px + s*major + t*minor - .5;
+      // Only one neighbour texel is resident. Truncate wider footprints at
+      // the outside edge of the gutter and clamp both bilinear fetch corners.
+      if (any(lessThan(q, vec2(-1.5))) || any(greaterThan(q, u_size+.5))) continue;
+      q = clamp(q, vec2(-1.), u_size);
+      ivec2 i = min(ivec2(floor(q)), ivec2(u_size)-1);
+      vec2 sum = bilinear(i, q-vec2(i));
+      // Reconstruct from valid texels first, then average by strip area.
+      if (sum.y > 0.) total += vec2(sum.x/sum.y, 1.)*area;
+    }
+  }
+  float value = total.y > 0. ? total.x/total.y : fallback;
+  if (sigma < 1.15) value = mix(centerValue(), value, clamp((sigma-1.)/.15, 0., 1.));
+  return value;
+}
 void main() {
+  // Derivatives must be evaluated before the non-uniform ownership exits.
+  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
   if (float(own.y) >= u_ready) discard;
   uint word = texelFetch(u_tile, own+1, 0).r;
   if (word == 0u) { color = vec4(u_bg, 1.); return; }
   float value = decode(word);
+  if (u_discrete) {
+    float r = floor(value + 0.5);
+    if (r < 0. || r > 255.) { color = vec4(u_bg, 1.); return; }
+    vec4 c = texelFetch(u_lut, ivec2(int(r), 0), 0);
+    color = vec4(mix(u_bg, c.rgb, c.a), 1.);
+    return;
+  }
   if (u_bilinear) {
-    vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
-    ivec2 i = ivec2(floor(q));
-    vec2 f = fract(q);
-    vec2 sum = tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
-             + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
-    value = sum.x / sum.y;
+    float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
+    // I - J^T J is positive semidefinite exactly when sigma_max <= 1.
+    vec2 margin = 1. - vec2(xx,yy);
+    if (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy) value = centerValue();
+    else value = footprint(dx, dy, xx, yy, xy, value);
   }
   int index = int(clamp((value-u_ramp.x)*u_ramp.y, 0., 255.));
   vec4 c = texelFetch(u_lut, ivec2(index,0), 0);
@@ -135,9 +208,10 @@ export class NativeRenderer {
     this.expr = expr;
   }
 
-  style(min, max, bilinear, lut) {
+  style(min, max, bilinear, lut, discrete = false) {
     const gl = this.gl;
-    this.bilinear = bilinear;
+    this.discrete = Boolean(discrete);
+    this.bilinear = Boolean(bilinear) && !this.discrete;
     const lo = Math.fround(min), hi = Math.fround(max);
     this.ramp = [lo, hi > lo ? Math.fround(255 / Math.fround(hi - lo)) : 0];
     if (!lut) return;
@@ -398,6 +472,7 @@ export class NativeRenderer {
         gl.uniform2fv(pass.u_ramp, this.ramp);
         gl.uniform3fv(pass.u_bg, BG);
         gl.uniform1i(pass.u_bilinear, +this.bilinear);
+        gl.uniform1i(pass.u_discrete, +Boolean(this.discrete));
         gl.uniform1i(pass.u_tile, 0);
         gl.uniform1i(pass.u_lut, 1);
         gl.activeTexture(gl.TEXTURE1);
