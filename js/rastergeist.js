@@ -939,6 +939,10 @@ export class RastergeistClient {
         const posted = rgb ? { ...merged, discrete: false } : { ...merged };
         this._post({ type: "nativeStyle", style: posted });
         this._restyleKey(posted);
+      } else if (this._queued && this.lastRenderOpts) {
+        // Not ready yet: rebuild the queued render with the new style so the
+        // first posted frame uses it instead of the pre-edit stretch.
+        this.render(this.lastRenderOpts);
       }
     } else if (this.lastRenderOpts) {
       this.render(this.lastRenderOpts);

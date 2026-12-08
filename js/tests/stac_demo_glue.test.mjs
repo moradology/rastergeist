@@ -227,6 +227,7 @@ async function mount() {
       for (const cb of batch) cb?.(performance.now());
     },
     status: () => $("status").textContent,
+    el: $,
     overlayTexts: () => $("gridOverlay").ctx?.texts ?? [],
     set(id, value, event = "input") { $(id).value = String(value); $(id).dispatch(event); },
   };
@@ -362,14 +363,16 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(p.worker.of("nativeStyle").length, 0);
     assert.equal(vmin.getAttribute("aria-invalid"), "true");
     assert.ok(vmin.classList.contains("invalid"));
-    assert.match(vmin.title, /Enter a number for vmin/);
+    assert.match(p.el("styleError").textContent, /Enter numbers for vmin and vmax/);
+    assert.equal(p.el("styleError").hidden, false, "visible text, not just a tooltip");
+    assert.equal(vmin.getAttribute("aria-describedby"), "styleError");
     assert.equal(vmax.getAttribute("aria-invalid"), null, "only the empty field is flagged");
 
     p.set("vmin", 2); // > vmax
     assert.equal(p.worker.of("nativeStyle").length, 0);
     assert.equal(vmin.getAttribute("aria-invalid"), "true");
     assert.equal(vmax.getAttribute("aria-invalid"), "true");
-    assert.match(vmax.title, /vmax must be greater than vmin/);
+    assert.match(p.el("styleError").textContent, /vmax must be greater than vmin/);
 
     // A ramp change is real even while the stretch is invalid: it keeps the last valid stretch.
     p.set("ramp", 2, "change");

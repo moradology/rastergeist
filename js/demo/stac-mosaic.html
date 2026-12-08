@@ -128,6 +128,7 @@
     input.invalid, input[aria-invalid="true"] {
       border-color: #f87171; outline: 2px solid rgba(248, 113, 113, 0.55); outline-offset: 0;
     }
+    .field-error { margin: 4px 0 0; color: #fca5a5; font-size: 12px; }
     .scene-list.stale { opacity: 0.45; transition: opacity 120ms; }
     .zoom-ctrl {
       position: absolute; top: 14px; right: 14px;
@@ -238,6 +239,7 @@
           <input id="vmax" type="number" step="any" value="0.75" />
         </div>
       </div>
+      <p id="styleError" class="field-error" role="alert" hidden></p>
 
       <div class="btns">
         <button id="queryBtn" class="primary">Query STAC &amp; Stream Mosaic</button>
@@ -292,7 +294,7 @@
     import {
       RastergeistClient, lonLatTo3857, viewportBounds, panCamera, zoomCameraAt,
     } from "./rastergeist.js";
-    import { EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog } from "./stac/mosaic.js";
+    import { EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog, isAbortError, isTimeoutError } from "./stac/mosaic.js";
     import {
       StacViewportController, createFrameBatcher, createStyleKeeper, declutterLabels,
     } from "./stac/viewport-controller.js";
@@ -392,17 +394,21 @@
       const raw = readStyle();
       const { style, valid } = styleKeeper.resolve(raw);
       const unordered = Number.isFinite(raw.vmin) && Number.isFinite(raw.vmax);
+      const message = valid ? "" : (unordered ? "vmax must be greater than vmin"
+        : "Enter numbers for vmin and vmax") + " — the map keeps the last valid stretch.";
+      const note = $("styleError");
+      note.textContent = message;
+      note.hidden = valid;
       for (const id of ["vmin", "vmax"]) {
         const el = $(id);
         const bad = !valid && (unordered || !Number.isFinite(raw[id]));
         el.classList.toggle("invalid", bad);
         if (bad) {
           el.setAttribute("aria-invalid", "true");
-          el.title = (unordered ? "vmax must be greater than vmin" : `Enter a number for ${id}`) +
-            " — the map keeps the last valid stretch";
+          el.setAttribute("aria-describedby", "styleError");
         } else {
           el.removeAttribute("aria-invalid");
-          el.removeAttribute("title");
+          el.removeAttribute("aria-describedby");
         }
       }
       return style;
@@ -553,7 +559,10 @@
       renderSceneStack(mosaic, stale);
       if (!mosaic.mosaic.length) {
         clearFrame();
-        setStatus("0 visible scenes match the current filter — adjust the cloud slider or pan.");
+        // Nothing cached yet and a search is running: that is not an empty result.
+        setStatus(stale && controller.searching
+          ? "Querying STAC for this viewport…"
+          : "0 visible scenes match the current filter — adjust the cloud slider or pan.");
         return null;
       }
       const style = currentStyle();
@@ -576,6 +585,12 @@
       };
     }
 
+    function showFormulaError(error) {
+      const text = "Formula error: " + (error?.message ?? String(error));
+      setStatus(text);
+      showAlert("formula", text);
+    }
+
     const crsOf = (mosaic) => mosaic?.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS";
     function onRenderResult(result, mosaic, info = null) {
       const n = mosaic?.scenes.length ?? 0;
@@ -584,11 +599,12 @@
         lastProgress = null;
         lastDone = null;
         showStats(null);
+        clearAlert("formula");
         setStatus(result.status === "queued"
           ? `Queued ${n}-scene mosaic until the worker is ready…`
           : `Streaming ${n}-scene mosaic (${crsOf(mosaic)})…`);
       } else if (result.status === "error") {
-        setStatus("Formula error: " + (result.error?.message ?? String(result.error)));
+        showFormulaError(result.error);
       } else if (result.status === "deduped" && info?.searched) {
         // The settled search changed nothing: that exact request is already streaming or complete.
         // Replace the "querying STAC…" text so the status never describes a finished search.
@@ -608,18 +624,25 @@
       try {
         result = client.requestRender(opts);
       } catch (err) {
-        setStatus("Formula error: " + err.message);
+        showFormulaError(err);
         return;
       }
       onRenderResult(result, mosaic, info);
     }
 
     /** Local filter changes: one cached-catalog rebuild + render per frame, latest wins. */
+    // A coalesced burst shares one promise; attach its result handler once.
+    let localBuilt = null, localPending = false;
     function scheduleLocalRender() {
       if (catalog.size === 0) return;
-      let built = null;
-      void client.scheduleRender(() => prepare(built = controller.build(), controller.searching), { frame: true })
-        .then((result) => onRenderResult(result, built));
+      const burst = client.scheduleRender(() => prepare(localBuilt = controller.build(), controller.searching),
+        { frame: true });
+      if (localPending) return;
+      localPending = true;
+      void burst.then((result) => {
+        localPending = false;
+        onRenderResult(result, localBuilt);
+      });
     }
 
     function onDiscovery(e) {
@@ -633,6 +656,13 @@
         return;
       }
       showStacCounters();
+      if (e.error && !isAbortError(e.error)) {
+        showAlert("stac", isTimeoutError(e.error)
+          ? "STAC search timed out — showing cached scenes; pan or press Query STAC to retry."
+          : "STAC error: " + (e.error?.message ?? String(e.error)));
+      } else {
+        clearAlert("stac");
+      }
       if (e.error) {
         // Failed or abandoned search: show what the cache has for this viewport, unmarked.
         renderSceneStack(controller.build(), false, "No cached scenes for this viewport — press Query STAC to retry.");

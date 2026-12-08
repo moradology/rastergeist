@@ -69,9 +69,6 @@ let statsPtr = 0;
 let histPtr = 0;
 let srcIdsPtr = 0;
 let f64Ptr = 0; // 10 x f64 scratch for rg_inspect_3857 / rg_source_bounds_3857
-// Transport-level cause of the latest failed range request (HTTP status, Range ignored,
-// network/CORS). More useful to users than the engine's generic "host fetch failed".
-let lastNetError = "";
 
 let nextSourceId = 1;
 const urlToSourceId = new Map();
@@ -772,11 +769,6 @@ function lastErrorText() {
   return el > 0 ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el)) : "";
 }
 
-// Prefer the transport-level cause over the engine's generic fetch failure.
-function withNetCause(message) {
-  return lastNetError && /host fetch failed|Range response rejected|timed out|stalled/.test(message) ? lastNetError : message;
-}
-
 // Read `n` f64 written by an rg_* call that succeeded. Views are created after the call
 // because the call may grow (and detach) WASM memory.
 function readF64(n) {
@@ -829,7 +821,6 @@ async function probe(msg) {
     }
     retireRun();
     const runId = activeRunId;
-    lastNetError = "";
     const srcIds = sources.map((url) => getOrAssignSourceId(url, msg.sourceRevision));
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
     new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
@@ -869,7 +860,7 @@ async function probe(msg) {
             activeControllers.get(fid)?.abort();
             activeControllers.delete(fid);
           } else {
-            const message = code < 0 ? withNetCause(lastErrorText() || "Engine returned failure state")
+            const message = code < 0 ? lastErrorText() || "Engine returned failure state"
               : `unexpected probe poll code ${code}`;
             finish(() => {
               abortActive();
@@ -1212,7 +1203,6 @@ function runQuery(msg) {
     if (handle && wasm.rg_arena_used(handle) > msg.arenaBytes) wasm.rg_supersede_active(handle);
   }
   const runId = activeRunId, epoch = generation;
-  lastNetError = "";
   frameCleared = false;
   // Per-query scheduler knobs (all optional): frame-slice budget, pace-gate
   // watchdog and network deadlines. Defaults live in scheduler.js.
@@ -1843,9 +1833,9 @@ function runQuery(msg) {
     abortActive();
     const ep = wasm.rg_last_error_ptr(handle);
     const el = wasm.rg_last_error_len(handle);
-    const message = withNetCause(el > 0
+    const message = el > 0
       ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
-      : "Engine returned failure state");
+      : "Engine returned failure state";
     if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
       fallback(msg, message);
       return;
@@ -1923,6 +1913,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   let timedOut = null;
   const expire = (error) => { timedOut = error; ctrl.abort(error); };
   const stale = () => epoch !== generation || (ctrl.signal.aborted && !timedOut);
+  // Transport-level cause of this fetch's failure, handed to the engine with it
+  // (per fetch, so concurrent failures on different scenes never clobber each other).
+  let cause = "";
   activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
   let ticket;
@@ -1945,7 +1938,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     configureTransport(url, sourceId, fetchId);
     const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
     if (wasm.rg_response_begin(handle, fetchId, resp.status, crStart !== null ? 1 : 0, crStart ?? 0n) !== 0) {
-      lastNetError = resp.status === 200
+      cause = resp.status === 200
         ? "HTTP 200: the server ignored the Range header"
         : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : lastErrorText() || "Range response rejected";
       throw Error("Range response rejected");
@@ -1982,7 +1975,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         const ingestMs = performance.now() - ingestStart;
         wasmCpuMs += ingestMs;
         slice.charge(ingestMs);
-        if (ok !== 0) throw Error("Range decode failed");
+        if (ok !== 0) { cause = "range decode failed: " + (lastErrorText() || "invalid block data"); throw Error(cause); }
         pos += n;
         run?.onBytes(n);
         currentRun?.pump();
@@ -2015,11 +2008,13 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   } catch (err) {
     if (stale()) return;
     // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
-    if (err?.name === "TypeError") lastNetError = `network or CORS error: ${err.message}`;
     const timeout = timedOut ?? (err instanceof FetchTimeoutError ? err : null);
-    if (timeout) lastNetError = `${url}: ${timeout.message}`;
+    if (timeout) cause = timeout.message;
+    // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
+    else if (err?.name === "TypeError") cause = `network or CORS error: ${err.message}`;
+    else cause ||= err?.message ?? String(err);
     ctrl.abort();
-    failFetch(fetchId, timeout ? lastNetError : "");
+    failFetch(fetchId, `${url}: ${cause}`);
     currentRun?.pump();
   } finally {
     if (ticket) timings.release(ticket);

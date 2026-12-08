@@ -312,7 +312,11 @@ const controller = new StacViewportController({
 // Camera moves never submit; batch them per frame and refresh coverage after.
 const moveCamera = createFrameBatcher(() => client.setCamera(camera.bounds3857(), view.width, view.height));
 canvas.addEventListener("pointermove", (e) => { pan(e); moveCamera.request(); });
-cloud.addEventListener("input", () => void controller.refresh()); // coalesced by dedup
+// Slider bursts: at most one refresh per frame (createFrameBatcher); a refresh whose
+// mosaic is unchanged posts nothing, because requestRender dedups identical requests.
+// (Or coalesce renders directly with client.scheduleRender(build, { frame: true }).)
+const refresh = createFrameBatcher(() => void controller.refresh());
+cloud.addEventListener("input", () => refresh.request());
 for (const kind of ["context", "error", "renderError"]) client.on(kind, showAlert);
 ```
 
