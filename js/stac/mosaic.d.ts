@@ -56,6 +56,11 @@ export interface StacFeatureCollection {
 export interface StacSearchRequest {
     collections?: string[];
     bbox?: [number, number, number, number];
+    /** GeoJSON geometry results must intersect (mutually exclusive with `bbox`). */
+    intersects?: {
+        type: string;
+        coordinates: unknown;
+    };
     datetime?: string;
     limit?: number;
     ids?: string[];
@@ -173,8 +178,11 @@ export interface BuiltMosaic {
     scenes: MosaicSceneSpec[];
     /**
      * Items left out: a required asset is missing, `raster:bands` scale/offset differ from the
-     * top scene (a mosaic shares one formula env, so mixed scaling would mis-scale pixels), or
-     * more than `MAX_MOSAIC_SCENES` scenes (the bottom-most are dropped).
+     * mosaic's reference scaling (one formula env serves every scene, so mixed scaling would
+     * mis-scale pixels), or more than `MAX_MOSAIC_SCENES` scenes (the bottom-most are dropped).
+     * The reference is the most common scaling among the filtered items (ties: the higher
+     * priority) when `filter.coverageBounds3857` is set and redundancy removal is on, as in
+     * `buildVisibleMosaic` with a `filter`; otherwise it is the top scene's.
      */
     excluded: ExcludedScene[];
     /** Union EPSG:3857 bounding box across all selected scenes, or `null` if empty. */
@@ -231,8 +239,9 @@ export declare function filterAndOrderStacItems(items: readonly StacItem[], filt
  * EPSG:3857 bounds, unique EPSG codes, and `compileFormula`-ready band bindings.
  *
  * The client applies one formula env to every scene, so scenes whose `raster:bands`
- * scale/offset differ from the top scene's are excluded rather than mis-scaled. At most
- * `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
+ * scale/offset differ from the reference scaling are excluded rather than mis-scaled (see
+ * `BuiltMosaic.excluded`: the most common scaling for a footprint cover, else the top
+ * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
  */
 export declare function buildRastergeistMosaic(items: readonly StacItem[], opts?: BuildMosaicOptions): BuiltMosaic;
 export interface LazyStacCatalogOptions {
@@ -263,13 +272,13 @@ export interface LazyStacCatalogOptions {
      */
     timeoutMs?: number;
     /**
-     * Most follow-up searches per discovery (default: 8; `0` disables). They run only when the
-     * first page was truncated and part of the searched area has no clear scene yet.
+     * `0` disables gap-fill. Otherwise (default: 1) at most one follow-up search is sent per
+     * discovery, when the first page was truncated and part of the viewport has no clear scene.
      */
     maxGapRequests?: number;
     /**
-     * Cloud cover (%) a scene may have to count as filling a gap, and the cap of follow-up
-     * searches (default: 15; never looser than the search's own cap).
+     * Cloud cover (%) a scene may have to count as filling a gap, and the cap of the follow-up
+     * search (default: 5; never looser than the search's own cap).
      */
     gapCloudCover?: number;
 }
@@ -312,6 +321,12 @@ export interface EnsureCoverageResult {
     totalCached: number;
     stacQueries: number;
     cacheHits: number;
+    /**
+     * True when the gap-fill follow-up failed or timed out, so only the first page was found.
+     * The area counts as covered for a short while (calls report `partial` and send nothing),
+     * then is searched again; `force: true` retries at once.
+     */
+    partial: boolean;
 }
 /**
  * In-memory spatial cache of discovered `StacItem`s keyed by `id` for lazy global
@@ -328,10 +343,11 @@ export interface EnsureCoverageResult {
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
  *   also counts only while every item its search returned is still cached; evicting one drops it.
- * - Gap-fill discovery: when the first page is truncated and parts of the padded region have no
- *   scene with cloud cover <= `gapCloudCover`, up to `maxGapRequests` follow-up searches query
- *   just those parts, in parallel. A failed or timed-out follow-up keeps the results found but
- *   leaves the region uncovered, so it is retried.
+ * - Gap-fill discovery: when the first page is truncated and more than 0.2% of the viewport has
+ *   no scene with cloud cover <= `gapCloudCover`, one follow-up search (same `limit`) queries a
+ *   `MultiPoint` sample of just those holes. The padding around the viewport is not gap-filled.
+ *   A failed or timed-out follow-up keeps the first page and marks the result `partial`; the
+ *   region then covers only its exact parameters, for 30 s, before being searched again.
  * - One discovery per region: concurrent `ensureCoverage` calls whose viewport lies inside an
  *   in-flight search's padded bounds (exactly the same search parameters) share it.
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
@@ -381,6 +397,7 @@ export declare class LazyStacCatalog {
      * cover `query` (see the class invariants). Pass the same `query` as to `ensureCoverage`.
      */
     isCovered(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): boolean;
+    /** The region answering for the viewport, preferring one whose discovery fully succeeded. */
     private coveredBy;
     /**
      * Insert `items` into the cache. With `coveredBounds3857`, the caller asserts they are every
@@ -406,16 +423,16 @@ export declare class LazyStacCatalog {
     /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
     private request;
     /**
-     * One discovery: the search itself, then targeted gap-fill searches if its page was
-     * truncated. Everything is cached at once. The area counts as covered only if no follow-up
-     * failed or timed out; an abort caches nothing.
+     * One discovery: the search itself, then one gap-fill search if its page was truncated and
+     * holes remain in `view`. Everything is cached at once; an abort caches nothing.
      */
     private discover;
     /**
-     * Query the parts of `bounds` that no clear scene covers yet, in parallel, for scenes older
-     * than those already returned there. Appends to `found` and `reused`; true if any failed.
+     * The follow-up search for the parts of `view` that no clear scene covers yet: a `MultiPoint`
+     * sample of those holes, older than the scenes already returned. Undefined when there are no
+     * holes worth a request. Appends to `reused` the cached scenes it relied on.
      */
-    private fillGaps;
+    private gapRequest;
     private wait;
     /** One waiter abandoned `search`; abort the request once nobody is waiting for it. */
     private release;

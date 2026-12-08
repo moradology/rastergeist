@@ -539,24 +539,56 @@ describe("gap-fill discovery", () => {
     return { ...net, catalog, pending };
   };
 
-  test("only the empty part is searched, for clear scenes older than those returned", async () => {
+  test("one MultiPoint follow-up samples only the holes, with the caller's limit and an older cursor", async () => {
     const { calls, catalog, pending } = await begin();
     assert.equal(calls.length, 2);
     const [first, fill] = calls.map((c) => c.body);
-    assert.ok(fill.bbox[0] > first.bbox[0] + 0.15 && fill.bbox[2] === first.bbox[2], "eastern part only");
-    assert.deepEqual(fill.query, { "eo:cloud_cover": { lte: 15 } });
+    assert.equal(fill.bbox, undefined, "intersects and bbox are mutually exclusive");
+    assert.equal(fill.intersects.type, "MultiPoint");
+    const points = fill.intersects.coordinates;
+    assert.ok(points.length > 32 && points.length <= 128, String(points.length));
+    // Inside the viewport (never the padding) and east of the covered western half.
+    assert.ok(points.every(([lon, lat]) => lon > -120.1 && lon < -119.9 && lat > 38.9 && lat < 39.2));
+    assert.deepEqual(fill.query, { "eo:cloud_cover": { lte: 5 } });
     assert.equal(fill.datetime, "../2026-10-15T18:50:00.000Z");
-    assert.equal(fill.limit, 2);
+    assert.equal(fill.limit, first.limit);
     calls[1].respond([half("E", false)]);
     const result = await pending;
-    assert.deepEqual([result.added, result.stacQueries], [2, 2]);
+    assert.deepEqual([result.added, result.stacQueries, result.partial], [2, 2, false]);
     assert.equal((await catalog.ensureCoverage(inner(TAHOE), { maxCloudCover: 50 })).fetched, false);
     assert.equal(calls.length, 2);
   });
 
+  test("disjoint holes share the single follow-up, however small the limit", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, limit: 1 });
+    const pending = catalog.ensureCoverage(TAHOE);
+    await flush();
+    calls[0].respond([makeItem("middle", [-120.2, 38.7, -120.0, 39.4])]);
+    await flush();
+    assert.equal(calls.length, 2);
+    const lons = calls[1].body.intersects.coordinates.map(([lon]) => lon);
+    assert.ok(lons.some((lon) => lon < -120.2) && lons.some((lon) => lon > -120.0));
+    assert.ok(lons.every((lon) => lon < -120.2 || lon > -120.0));
+    calls[1].respond([makeItem("again", [-120.2, 38.7, -120.0, 39.4])]);
+    await pending;
+    assert.equal(calls.length, 2, "holes that remain are not chased further");
+  });
+
+  test("holes only in the padding need no follow-up", async () => {
+    let posts = 0;
+    const catalog = new LazyStacCatalog({
+      limit: 1,
+      padFraction: 1,
+      fetchImpl: async () => (posts++, ok([makeItem("view", [-120.31, 38.89, -119.89, 39.21])])),
+    });
+    await catalog.ensureCoverage(TAHOE);
+    assert.equal(posts, 1);
+  });
+
   test("the gap cap never loosens the search's own cap; the caller's datetime is kept", async () => {
-    const { calls, pending } = await begin({}, { maxCloudCover: 8, datetime: "2026-01-01T00:00:00Z/.." });
-    assert.deepEqual(calls[1].body.query, { "eo:cloud_cover": { lte: 8 } });
+    const { calls, pending } = await begin({}, { maxCloudCover: 3, datetime: "2026-01-01T00:00:00Z/.." });
+    assert.deepEqual(calls[1].body.query, { "eo:cloud_cover": { lte: 3 } });
     assert.equal(calls[1].body.datetime, "2026-01-01T00:00:00.000Z/2026-10-15T18:50:00.000Z");
     calls[1].respond([]);
     await pending;
@@ -606,19 +638,64 @@ describe("gap-fill discovery", () => {
     assert.equal(catalog.isCovered(TAHOE), false);
   });
 
-  test("a failed follow-up keeps what was found but leaves the area uncovered", async () => {
-    const { calls, catalog, pending } = await begin();
-    calls[1].fail(new Error("HTTP 502"));
-    assert.equal((await pending).added, 1);
-    assert.equal(catalog.size, 1);
-    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), false);
+  test("a 5xx follow-up keeps page 1, reports partial, and is not re-fired until the cooldown", async () => {
+    let posts = 0;
+    const down = { ok: false, status: 503, statusText: "Unavailable", text: async () => "busy" };
+    let healthy = false;
+    const catalog = new LazyStacCatalog({
+      limit: 1,
+      fetchImpl: async (_u, init) => {
+        posts++;
+        if (!JSON.parse(init.body).intersects) return ok([half("W", true)]);
+        return healthy ? ok([half("E", false)]) : down;
+      },
+    });
+    const query = { maxCloudCover: 50 };
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const failed = await catalog.ensureCoverage(TAHOE, query);
+      assert.deepEqual([failed.partial, failed.added, posts], [true, 1, 2]);
+      assert.deepEqual(catalog.visibleItems(TAHOE).map((i) => i.id), ["W"]);
+      for (let i = 0; i < 5; i++) {
+        const again = await catalog.ensureCoverage(inner(TAHOE), query);
+        assert.deepEqual([again.fetched, again.partial], [false, true]);
+      }
+      assert.equal(posts, 2);
+      // Partial coverage answers only the exact search, never a stricter one.
+      assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 30 }), false);
+      now += 30001;
+      healthy = true;
+      assert.equal(catalog.isCovered(TAHOE, query), false);
+      const retried = await catalog.ensureCoverage(TAHOE, query);
+      assert.deepEqual([retried.fetched, retried.partial, posts], [true, false, 4]);
+      assert.equal((await catalog.ensureCoverage(TAHOE, query)).partial, false);
+    } finally {
+      Date.now = realNow;
+    }
   });
 
-  test("a deadline during follow-ups resolves with the partial result", async () => {
+  test("force retries a partial area at once, and success replaces it", async () => {
+    const { calls, catalog, pending } = await begin();
+    calls[1].fail(new Error("HTTP 502"));
+    assert.equal((await pending).partial, true);
+    const forced = catalog.ensureCoverage(TAHOE, { maxCloudCover: 50, force: true });
+    await flush();
+    calls[2].respond([half("W", true)]);
+    await flush();
+    calls[3].respond([half("E", false)]);
+    assert.equal((await forced).partial, false);
+    assert.equal(catalog.regionCount, 1);
+    assert.equal((await catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 })).partial, false);
+  });
+
+  test("a deadline during the follow-up resolves with the partial result", async () => {
     const { calls, catalog, pending } = await begin({ timeoutMs: 25 });
-    assert.equal((await pending).added, 1);
+    const result = await pending;
+    assert.deepEqual([result.added, result.partial], [1, true]);
     assert.equal(calls[1].signal.aborted, true);
-    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), false);
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), true);
     assert.equal(catalog.pendingRequests, 0);
   });
 

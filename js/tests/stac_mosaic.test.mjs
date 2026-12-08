@@ -7,6 +7,7 @@ import {
   MAX_SCENE_INPUTS,
   bboxTo3857,
   buildRastergeistMosaic,
+  epsg3857ToLonLat,
   filterAndOrderStacItems,
   lonLatTo3857,
   searchStac,
@@ -499,4 +500,120 @@ test("a lone differently-scaled scene cannot empty the mosaic", () => {
   const built = catalog.buildVisibleMosaic(view, { filter: {} });
   assert.deepEqual(built.scenes.map((s) => s.id), ["b", "a"]);
   assert.deepEqual(built.excluded, [{ id: "odd", reason: "band-scaling" }]);
+});
+
+test("a split antimeridian MultiPolygon covers its parts only; an unsplit ring falls back to the bbox", () => {
+  const split = swath("split", [-180, 0, 180, 1], {
+    geometry: { type: "MultiPolygon", coordinates: [[ring(179, 0, 180, 1)], [ring(-180, 0, -179, 1)]] },
+  });
+  const ids = (items, bbox) =>
+    filterAndOrderStacItems(items, { coverageBounds3857: bboxTo3857(bbox) }).map((i) => i.id);
+  assert.deepEqual(ids([split], [179.2, 0.2, 179.8, 0.8]), ["split"]);
+  assert.deepEqual(ids([split], [-179.8, 0.2, -179.2, 0.8]), ["split"]);
+  assert.deepEqual(ids([split], [-1, 0.2, 1, 0.8]), [], "the bbox spans the world; the geometry does not");
+  // Read literally, this ring would cover everything *except* the antimeridian.
+  const unsplit = swath("unsplit", [179, 0, 180, 1], {
+    geometry: polygon([[179, 0], [-179, 0], [-179, 1], [179, 1], [179, 0]]),
+  });
+  assert.deepEqual(ids([unsplit], [179.2, 0.2, 179.8, 0.8]), ["unsplit"]);
+});
+
+test("non-numeric coordinates and zero-area polygons fall back to the bbox", () => {
+  const box = [0, 0, 2, 1];
+  const bad = {
+    nulls: polygon([[null, null], [null, 1], [0.1, 1], [0.1, null], [null, null]]),
+    strings: polygon([["0", "0"], ["0.1", "0"], ["0.1", "1"], ["0", "0"]]),
+    line: polygon([[0, 0], [1, 0.5], [2, 1], [0, 0]]),
+    point: polygon([[1, 0.5], [1, 0.5], [1, 0.5], [1, 0.5]]),
+  };
+  for (const [name, geometry] of Object.entries(bad)) {
+    assert.deepEqual(visibleIds([swath(name, box, { geometry })]), [name], name);
+  }
+  // As a bbox fallback it cannot make an exact scene of the same cell redundant, or the reverse.
+  const real = swath("real", [0, 0, 1, 1], { gridCode: "R" });
+  const degenerate = swath("degenerate", box, { geometry: bad.line, gridCode: "D" });
+  assert.deepEqual(visibleIds([real, degenerate]).sort(), ["degenerate", "real"]);
+});
+
+/** A view of 100 x 70 sample cells (1 km each), and items given as cell rectangles. */
+const CELL = 1000;
+const cellView = [0, 0, 100 * CELL, 70 * CELL];
+function cellItem(id, x0, y0, x1, y1, cloud = 5) {
+  const [w, s] = epsg3857ToLonLat(x0 * CELL, y0 * CELL);
+  const [e, n] = epsg3857ToLonLat(x1 * CELL, y1 * CELL);
+  return swath(id, [w, s, e, n], { cloud, gridCode: id });
+}
+
+test("scenes narrower than a sample cell are kept when they alone cover their ground", () => {
+  // 120 disjoint scenes, each 1% of the viewport wide or less, at arbitrary offsets.
+  const tiny = Array.from({ length: 120 }, (_, i) => {
+    const x = (i % 12) * 8 + 0.6 + (i % 5) * 0.17;
+    const y = Math.floor(i / 12) * 6 + 0.6 + (i % 7) * 0.11;
+    const size = [1, 0.7, 0.3][i % 3];
+    return cellItem(`t${i}`, x, y, x + size, y + size);
+  });
+  const options = { coverageBounds3857: cellView };
+  assert.equal(filterAndOrderStacItems(tiny, options).length, 120);
+  // Under a scene that covers the same ground they add nothing and are dropped.
+  const all = cellItem("all", 0, 0, 100, 70, 1);
+  assert.deepEqual(filterAndOrderStacItems([...tiny, all], options).map((i) => i.id), ["all"]);
+  // A tiny scene outside the view is not snapped into it.
+  assert.deepEqual(filterAndOrderStacItems([cellItem("off", 100.2, 3, 100.5, 3.5)], options), []);
+});
+
+/** Greedy weighted set cover with the same rules as the library, recomputing every gain. */
+function bruteForceCover(rects) {
+  const MIN_GAIN = 4;
+  const ranked = [...rects].sort((a, b) => a.cloud - b.cloud || a.id.localeCompare(b.id));
+  const cells = ranked.map((r) => {
+    const out = [];
+    for (let y = r.y0; y < r.y1; y++) for (let x = r.x0; x < r.x1; x++) out.push(y * 100 + x);
+    return out;
+  });
+  const covered = new Set();
+  const picks = [];
+  for (;;) {
+    const gain = cells.map((c, i) => (picks.includes(i) ? 0 : c.filter((v) => !covered.has(v)).length));
+    const score = (i) => gain[i] / (1 + ranked[i].cloud / 8);
+    let best = -1;
+    gain.forEach((g, i) => {
+      if (g >= MIN_GAIN && (best < 0 || score(i) > score(best))) best = i;
+    });
+    if (best < 0) break;
+    const better = gain.findIndex((g, i) => i < best && g >= MIN_GAIN && g >= gain[best] * 0.98);
+    const pick = better < 0 ? best : better;
+    picks.push(pick);
+    for (const v of cells[pick]) covered.add(v);
+  }
+  // Drop picks the others make redundant, lowest priority first.
+  let kept = picks.sort((a, b) => a - b);
+  for (const i of [...kept].reverse()) {
+    const others = new Set(kept.filter((j) => j !== i).flatMap((j) => cells[j]));
+    if (cells[i].filter((v) => !others.has(v)).length < MIN_GAIN) kept = kept.filter((j) => j !== i);
+  }
+  return kept.map((i) => ranked[i].id).reverse(); // painter's order
+}
+
+test("lazy-heap selection equals brute-force greedy on random footprints", () => {
+  let seed = 12345;
+  const random = (n) => {
+    seed = (seed * 48271) % 2147483647;
+    return seed % n;
+  };
+  const differing = [];
+  // Many similar, heavily overlapping footprints: near-ties exercise the equivalence rule,
+  // where a heap key changed in place used to derail later picks.
+  for (let trial = 0; trial < 100; trial++) {
+    const rects = Array.from({ length: 40 + random(80) }, (_, i) => {
+      const w = 20 + random(10);
+      const h = 20 + random(10);
+      const x0 = random(101 - w);
+      const y0 = random(71 - h);
+      return { id: `r${String(i).padStart(3, "0")}`, x0, y0, x1: x0 + w, y1: y0 + h, cloud: random(2) };
+    });
+    const items = rects.map((r) => cellItem(r.id, r.x0, r.y0, r.x1, r.y1, r.cloud));
+    const actual = filterAndOrderStacItems(items, { coverageBounds3857: cellView }).map((i) => i.id);
+    if (actual.join() !== bruteForceCover(rects).join()) differing.push(trial);
+  }
+  assert.deepEqual(differing, []);
 });
