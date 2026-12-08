@@ -415,7 +415,13 @@ impl Engine {
     }
 
     /// Submit a new query. Cancels any prior active query first and reconciles orphaned fetches.
-    pub fn submit(&mut self, spec: QuerySpec) -> QueryId {
+    pub fn submit(&mut self, mut spec: QuerySpec) -> QueryId {
+        if spec.output.ramp.as_ref().is_some_and(|r| r.discrete) {
+            spec.resample = ResampleMode::Nearest;
+            if let Some(reproj) = spec.reproj.as_mut() {
+                reproj.resample_halo = 0;
+            }
+        }
         self.start_query(
             spec.inputs,
             spec.program,

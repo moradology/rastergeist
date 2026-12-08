@@ -422,18 +422,32 @@ function abortActive() {
   }
 }
 
-function updateStyle({ vmin, vmax, resample, rampKind }) {
+function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null }) {
   let ptr = 0;
   try {
-    if (rampKind !== native.rampKind) {
+    if (paletteBytes !== null && paletteBytes !== undefined) {
+      if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
+        throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
+      }
+    }
+    const hasCustom = paletteBytes instanceof Uint8Array;
+    const isDiscrete = discrete !== null && discrete !== undefined
+      ? Boolean(discrete)
+      : (hasCustom || rampKind === 4 || rampKind === 5);
+    let lut = null;
+    if (hasCustom) {
+      lut = paletteBytes;
+      native.rampKind = -1;
+    } else if (rampKind !== native.rampKind) {
       ptr = wasm.rg_alloc(1024);
       if (!ptr || wasm.rg_ramp_lut(rampKind, ptr) !== 1024) throw Error("Invalid native color ramp");
+      lut = new Uint8Array(memory.buffer, ptr, 1024);
+      native.rampKind = rampKind;
     }
-    native.style(vmin, vmax, resample === 1, ptr ? new Uint8Array(memory.buffer, ptr, 1024) : null);
-    native.rampKind = rampKind;
+    native.style(vmin, vmax, resample === 1 && !isDiscrete, lut, isDiscrete);
     requestDraw();
   } finally {
-    wasm.rg_free(ptr, 1024);
+    if (ptr) wasm.rg_free(ptr, 1024);
   }
 }
 
@@ -497,6 +511,12 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "nativeStyle") {
     if (lastQuery?.type === "nativeTiles3857") {
+      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes")) {
+        lastQuery.paletteBytes = null;
+      }
+      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete")) {
+        lastQuery.discrete = null;
+      }
       Object.assign(lastQuery, msg.style);
       if (native && !contextLost) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
@@ -647,7 +667,14 @@ async function runQuery(msg) {
     curBounds = bounds;
     native.layer(bindings.join(","), replay + "/" + irBytes.join(","));
     if (cold || shouldReplay) requestDraw();
-    updateStyle({vmin, vmax, rampKind, resample});
+    updateStyle({
+      vmin,
+      vmax,
+      rampKind,
+      resample,
+      paletteBytes: msg.paletteBytes ?? null,
+      discrete: msg.discrete ?? null,
+    });
     native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
     wasm.rg_set_native_gpu_budget(handle, native.byteCap);
   } else {
@@ -677,6 +704,25 @@ async function runQuery(msg) {
   }
   new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
 
+  let effectiveRampKind = rampKind;
+  if (!nativeMode && msg.paletteBytes !== null && msg.paletteBytes !== undefined) {
+    if (!(msg.paletteBytes instanceof Uint8Array) || msg.paletteBytes.byteLength !== 1024) {
+      throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
+    }
+    const pPtr = wasm.rg_alloc(1024);
+    try {
+      new Uint8Array(memory.buffer, pPtr, 1024).set(msg.paletteBytes);
+      if (wasm.rg_set_custom_palette(handle, pPtr, 1024) !== 1024) {
+        throw Error("Failed to upload custom palette");
+      }
+    } finally {
+      wasm.rg_free(pPtr, 1024);
+    }
+    effectiveRampKind = 6;
+  }
+  const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
+    ? 0 : resample;
+
   let qid = 0;
   try {
     if (nativeMode) {
@@ -705,10 +751,10 @@ async function runQuery(msg) {
         bounds[3],
         width,
         height,
-        resample,
+        effectiveResample,
         vmin,
         vmax,
-        rampKind,
+        effectiveRampKind,
         irPtr,
         irBytes.byteLength,
         bandsPtr,
@@ -723,10 +769,10 @@ async function runQuery(msg) {
         ty,
         tmsFlip,
         width,
-        resample,
+        effectiveResample,
         vmin,
         vmax,
-        rampKind,
+        effectiveRampKind,
         irPtr,
         irBytes.byteLength,
       );
