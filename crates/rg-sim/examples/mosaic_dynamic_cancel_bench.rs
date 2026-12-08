@@ -595,6 +595,7 @@ fn verify_exactness(
     (missing, wrong, pinhole_ok)
 }
 
+#[cfg(test)]
 fn run_scenario(
     name: &'static str,
     fixtures: &[SceneFixture],

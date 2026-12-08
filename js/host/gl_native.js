@@ -1133,7 +1133,9 @@ export class NativeRenderer {
     return hit;
   }
 
-  draw(bounds, width, height, showMesh) {
+  // `paint` false clears to the background without drawing tiles (a mosaic
+  // whose drawable is below its coverage floor).
+  draw(bounds, width, height, showMesh, paint = true) {
     this.syncDrawable();
     const gl = this.gl, now = performance.now();
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
@@ -1173,7 +1175,7 @@ export class NativeRenderer {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
-      for (let j = 0; j < this.drawTiles.length; j++) {
+      for (let j = 0; paint && j < this.drawTiles.length; j++) {
         const t = this.drawTiles[j];
         const ox = t.origin[0], oy = t.origin[1];
         const left = t.bbox[0], bottom = t.bbox[1], right = t.bbox[2], top = t.bbox[3];

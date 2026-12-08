@@ -24,7 +24,7 @@ const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.ti
 
 function gpu(fault = {}) {
   const live = new Set(), formats = new Map(), bindings = new Map();
-  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, errors: 0,
+  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, clears: 0, errors: 0,
     now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
     uploadCost: 0, frame: 0, uploadFrames: [] };
   let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
@@ -122,6 +122,7 @@ function gpu(fault = {}) {
     framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
     checkFramebufferStatus: () => "FRAMEBUFFER_COMPLETE",
     viewport(x, y, w, h) { viewport = [x,y,w,h]; },
+    clear() { state.clears++; },
     drawArrays(mode) {
       if (mode === "POINTS" || !fb) return;
       // Independently decode the word and look up the uploaded palette entry.
@@ -723,12 +724,344 @@ test("zooming out a displayed mosaic raises the drawable floor with it", async t
   const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
   const wide = [cx - 16 * (x1 - x0), cy - 16 * (y1 - y0), cx + 16 * (x1 - x0), cy + 16 * (y1 - y0)];
   await h.send({ type: "camera", bounds: wide });
+  const draws = h.g.draws;
   h.frame();
   await h.send({ type: "readPixels" });
-  const { width, height } = h.events.at(-1);
+  const { width, height, painted } = h.events.at(-1);
   // 64 CSS px planned / 8 x 32 = 256 px, capped by the budget (about 156 px
   // here). The quality-fitted size alone would be 128 px.
   assert.ok(width > 150 && height > 150, `drawable ${width}x${height}`);
+  // Neither the 192 px viewport nor the budget reaches 256 px, so the
+  // resident tiles must not be painted at all.
+  assert.equal(h.g.draws, draws, "tiles painted below the coverage floor");
+  assert.equal(painted, false);
+  // Inspection reads what is shown: background, not an unpainted texel.
+  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
+  assert.equal(h.events.at(-1).gpu, null);
+  // Back at the planned camera, they paint again.
+  await h.send({ type: "camera", bounds });
+  h.frame();
+  assert.ok(h.g.draws > draws);
+  await h.send({ type: "readPixels" });
+  assert.equal(h.events.at(-1).painted, true);
+  await h.send({ type: "inspect", seq: 2, x: 1032, y: 1968 });
+  assert.ok(h.events.at(-1).gpu);
+  h.lose();
+});
+
+test("a zoomed-out replacement is charged only its own floor, not the outgoing one", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 256 * 1024 };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+  const wide = [cx - 16 * (x1 - x0), cy - 16 * (y1 - y0), cx + 16 * (x1 - x0), cy + 16 * (y1 - y0)];
+  await h.send({ type: "camera", bounds: wide });
+  h.frame();
+  // The same submission succeeds cold. The outgoing manifest's zoomed-out
+  // floor stops mattering once the replacement takes over.
+  await h.run({ ...mosaic, bounds: wide });
+  await h.send({ type: "readPixels" });
+  assert.equal(h.events.at(-1).painted, true);
+  h.lose();
+});
+
+test("a planner budget error releases the tiles an earlier budget kept", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, mesh: true };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  h.frame();
+  assert.ok(h.events.findLast(e => e.type === "manifestLabels").labels.length);
+  const n = h.events.length, clears = h.g.clears;
+  await h.send({ ...mosaic, gpuBytes: 4096 });
+  await h.until(() => h.events.slice(n).some(e => e.type === "error")).catch(() => {});
+  // The preserved drawing buffer no longer shows the released tiles.
+  assert.ok(h.g.clears > clears);
+  assert.match(h.events.slice(n).find(e => e.type === "error").message, /budget|IFD/);
+  // Nothing replaces the old tiles, and the new cap is below them.
+  assert.ok(h.g.bytes <= 4096, `${h.g.bytes} B resident over a 4096 B cap`);
+  await h.send({ type: "readPixels" });
+  assert.equal(h.events.at(-1).type, "pixelsUnavailable");
+  // The disposed tiles' labels are retracted too.
+  h.frame();
+  assert.deepEqual(h.events.findLast(e => e.type === "manifestLabels").labels, []);
+  h.lose();
+});
+
+for (const interrupt of ["cancel", "hide"]) {
+  test(`a lowered budget releases over-cap tiles even if ${interrupt} retires the run`, async t => {
+    const h = await worker(t);
+    const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+    const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+    delete mosaic.sources;
+    await h.run(mosaic);
+    // A new scene's header is in flight, so the run retires before it plans.
+    await h.send({ ...mosaic, gpuBytes: 4096, scenes: [...scenes, { url: "https://test.invalid/c.tif" }] });
+    await h.send(interrupt === "cancel" ? { type: "cancel" } : { type: "visibility", hidden: true });
+    assert.ok(h.g.bytes <= 4096, `${h.g.bytes} B resident over a 4096 B cap`);
+    h.lose();
+  });
+}
+
+test("a three-scene budget retry gets the bytes its own floor leaves", async t => {
+  const h = await worker(t);
+  const scenes = ["a", "b", "c"].map(n => ({ url: `https://test.invalid/${n}.tif` }));
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 36 * 1024 };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  assert.ok(h.g.peak <= 36 * 1024);
+  h.lose();
+});
+
+test("a budget retry fits a drawable that a zoomed-out camera floors on one axis", async t => {
+  const h = await worker(t);
+  const scenes = ["a", "b", "c"].map(n => ({ url: `https://test.invalid/${n}.tif` }));
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 36 * 1024 };
+  delete mosaic.sources;
+  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+  const wide = [cx - 2 * (x1 - x0), cy - 2 * (y1 - y0), cx + 2 * (x1 - x0), cy + 2 * (y1 - y0)];
+  const n = h.count("done");
+  await h.send(mosaic);
+  await h.send({ type: "camera", bounds: wide, width: 320, height: 160, dpr: 3 });
+  await h.until(() => h.count("done") > n);
+  assert.ok(h.g.peak <= 36 * 1024, `peak ${h.g.peak}`);
+  h.lose();
+});
+
+test("a capability fallback applies a lowered cap to resident Screen Patches", async t => {
+  const h = await worker(t, { fetch: true });
+  await h.run({});
+  assert.equal(h.count("fallback"), 1);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 4096 };
+  delete mosaic.sources;
+  const n = h.events.length;
+  await h.send(mosaic);
+  assert.match(h.events.slice(n).find(e => e.type === "error").message, /mosaic unavailable/);
+  h.events.splice(n);
+  assert.ok(h.g.bytes <= 4096, `${h.g.bytes} B resident over a 4096 B cap`);
+  h.lose();
+});
+
+for (const suspend of ["hide", "loss"]) {
+  test(`a render submitted during ${suspend} brings its own camera`, async t => {
+    const h = await worker(t);
+    const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+    const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+    delete mosaic.sources;
+    await h.run(mosaic);
+    await h.send({ type: "camera", bounds: [bounds[0] + 2, bounds[1], bounds[2] + 2, bounds[3]], width: 110, height: 130, dpr: 3 });
+    if (suspend === "hide") await h.send({ type: "visibility", hidden: true });
+    else h.lose();
+    const next = [bounds[0] - 4, bounds[1] - 4, bounds[2] - 4, bounds[3] - 4];
+    await h.send({ ...mosaic, bounds: next, width: 80, height: 50 });
+    const n = h.count("done");
+    if (suspend === "hide") await h.send({ type: "visibility", hidden: false });
+    else h.restore();
+    await h.until(() => h.count("done") > n);
+    await h.send({ type: "readPixels" });
+    assert.deepEqual(h.events.at(-1).bounds, next);
+    assert.ok(h.events.at(-1).width <= 80 && h.events.at(-1).height <= 50);
+    h.lose();
+  });
+}
+
+for (const kind of ["single", "mosaic"]) {
+  test(`a capability fallback on restore keeps the ${kind} display state honest`, async t => {
+    const fault = {}, h = await worker(t, fault);
+    const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+    const mosaic = { ...query, type: "nativeMosaic3857", scenes, mesh: true };
+    delete mosaic.sources;
+    await h.run(kind === "mosaic" ? mosaic : {});
+    h.frame();
+    const panned = [bounds[0] + 2, bounds[1] + 1, bounds[2] + 2, bounds[3] + 1];
+    await h.send({ type: "camera", bounds: panned, width: 110, height: 130, dpr: 3 });
+    h.frame();
+    h.lose();
+    fault.fetch = true;
+    const n = h.events.length, done = h.count("done");
+    h.restore();
+    if (kind === "single") {
+      // The Screen Patches replay is sized for the moved camera, not the submit.
+      await h.until(() => h.count("done") > done);
+      assert.ok(h.canvas.width <= 110 && h.canvas.height <= 130, `${h.canvas.width}x${h.canvas.height}`);
+    } else {
+      await h.until(() => h.events.slice(n).some(e => e.type === "error")).catch(() => {});
+      assert.match(h.events.slice(n).find(e => e.type === "error").message, /mosaic unavailable/);
+      // A mosaic has no patch fallback: its labels are retracted.
+      assert.deepEqual(h.events.findLast(e => e.type === "manifestLabels").labels, []);
+      h.events.splice(n);
+    }
+    h.lose();
+  });
+}
+
+test("zooming in lowers the floor, so a smaller drawable still paints", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  // 1024 CSS px planned: a 128 px floor at the planned camera.
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, width: 3072, height: 3072 };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+  const half = [cx - (x1 - x0) / 4, cy - (y1 - y0) / 4, cx + (x1 - x0) / 4, cy + (y1 - y0) / 4];
+  // Half the span needs only 64 px; a 112 px viewport is enough.
+  await h.send({ type: "camera", bounds: half, width: 112, height: 112, dpr: 1 });
+  const draws = h.g.draws;
+  h.frame();
+  assert.ok(h.g.draws > draws, "a zoomed-in mosaic within its floor was not painted");
+  await h.send({ type: "readPixels" });
+  assert.equal(h.events.at(-1).painted, true);
+  h.lose();
+});
+
+for (const suspend of ["hide", "loss"]) {
+  test(`a camera update after a submit deferred by ${suspend} is honoured`, async t => {
+    const h = await worker(t);
+    const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+    const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+    delete mosaic.sources;
+    await h.run(mosaic);
+    if (suspend === "hide") await h.send({ type: "visibility", hidden: true });
+    else h.lose();
+    await h.send({ ...mosaic, bounds: [bounds[0] - 4, bounds[1] - 4, bounds[2] - 4, bounds[3] - 4], width: 80, height: 50 });
+    const later = [bounds[0] + 3, bounds[1] + 3, bounds[2] + 3, bounds[3] + 3];
+    await h.send({ type: "camera", bounds: later, width: 110, height: 130, dpr: 3 });
+    const n = h.count("done");
+    if (suspend === "hide") await h.send({ type: "visibility", hidden: false });
+    else h.restore();
+    await h.until(() => h.count("done") > n);
+    await h.send({ type: "readPixels" });
+    assert.deepEqual(h.events.at(-1).bounds, later);
+    h.lose();
+  });
+}
+
+test("a mosaic queued during loss keeps its own view across a failed restore", async t => {
+  const fault = {}, h = await worker(t, fault);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  await h.send({ type: "camera", bounds: [bounds[0] + 2, bounds[1], bounds[2] + 2, bounds[3]], width: 110, height: 130, dpr: 3 });
+  h.lose();
+  const next = [bounds[0] - 4, bounds[1] - 4, bounds[2] - 4, bounds[3] - 4];
+  await h.send({ ...mosaic, bounds: next, width: 80, height: 50 });
+  fault.fetch = true;
+  let n = h.events.length;
+  h.restore();
+  await h.until(() => h.events.slice(n).some(e => e.type === "error")).catch(() => {});
+  h.events.splice(n);
+  h.lose();
+  fault.fetch = false;
+  const done = h.count("done");
+  h.restore();
+  await h.until(() => h.count("done") > done);
+  await h.send({ type: "readPixels" });
+  assert.deepEqual(h.events.at(-1).bounds, next);
+  h.lose();
+});
+
+test("a second replay after a Screen Patches fallback keeps the moved camera", async t => {
+  const h = await worker(t, { fetch: true });
+  await h.run({});
+  assert.equal(h.count("fallback"), 1);
+  await h.send({ type: "camera", bounds: [bounds[0] + 2, bounds[1], bounds[2] + 2, bounds[3]], width: 110, height: 130, dpr: 3 });
+  await h.send({ type: "visibility", hidden: true });
+  const n = h.count("done");
+  await h.send({ type: "visibility", hidden: false });
+  await h.until(() => h.count("done") > n);
+  assert.ok(h.canvas.width <= 110 && h.canvas.height <= 130, `${h.canvas.width}x${h.canvas.height}`);
+  h.lose();
+});
+
+test("a bounds-only pan keeps the last resize for a replay", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  await h.send({ type: "camera", bounds, width: 110, height: 130, dpr: 3 });
+  const panned = [bounds[0] + 1, bounds[1], bounds[2] + 1, bounds[3]];
+  // The client sends undefined (or zero) sizes for a pan.
+  await h.send({ type: "camera", bounds: panned, width: undefined, height: undefined });
+  await h.send({ type: "camera", bounds: panned, width: 0, height: 0 });
+  await h.send({ type: "visibility", hidden: true });
+  const n = h.count("done");
+  await h.send({ type: "visibility", hidden: false });
+  await h.until(() => h.count("done") > n);
+  await h.send({ type: "readPixels" });
+  assert.deepEqual(h.events.at(-1).bounds, panned);
+  assert.ok(h.events.at(-1).width <= 110 && h.events.at(-1).height <= 130, `${h.events.at(-1).width}x${h.events.at(-1).height}`);
+  h.lose();
+});
+
+test("a direct Screen Patches replay keeps the moved camera", async t => {
+  const h = await worker(t);
+  await h.run({ type: "viewport3857" });
+  await h.send({ type: "camera", bounds: [bounds[0] + 2, bounds[1], bounds[2] + 2, bounds[3]], width: 110, height: 130 });
+  await h.send({ type: "visibility", hidden: true });
+  const n = h.count("done");
+  await h.send({ type: "visibility", hidden: false });
+  await h.until(() => h.count("done") > n);
+  assert.ok(h.canvas.width <= 110 && h.canvas.height <= 130, `${h.canvas.width}x${h.canvas.height}`);
+  h.lose();
+});
+
+test("a visibility replay keeps the camera moved since the submit", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  const panned = [bounds[0] + 2, bounds[1] + 1, bounds[2] + 2, bounds[3] + 1];
+  await h.send({ type: "camera", bounds: panned, width: 110, height: 130, dpr: 3 });
+  await h.send({ type: "visibility", hidden: true });
+  const n = h.count("done");
+  await h.send({ type: "visibility", hidden: false });
+  await h.until(() => h.count("done") > n);
+  await h.send({ type: "readPixels" });
+  assert.deepEqual(h.events.at(-1).bounds, panned);
+  assert.ok(h.events.at(-1).width <= 110 && h.events.at(-1).height <= 130);
+  h.lose();
+});
+
+test("a budget retry keeps a camera update received during planning", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 30 * 1024 };
+  delete mosaic.sources;
+  const panned = [bounds[0] + 1, bounds[1], bounds[2] + 1, bounds[3]];
+  await h.send(mosaic);
+  await h.send({ type: "camera", bounds: panned });
+  await h.until(() => h.count("done") === 1);
+  await h.send({ type: "readPixels" });
+  assert.deepEqual(h.events.at(-1).bounds, panned);
+  h.lose();
+});
+
+test("a cancelled run's plan stops flooring the drawable", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 256 * 1024 };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  await h.send({ type: "readPixels" });
+  // The budget fits a 128 px drawable at full quality.
+  const before = h.events.at(-1).width;
+  // A sharper plan (1365 CSS px, floor 171 px) is cancelled before its
+  // manifest: a new scene's header is still in flight.
+  const views = h.count("nativeView");
+  await h.send({ ...mosaic, width: 4096, height: 4096, scenes: [...scenes, { url: "https://test.invalid/c.tif" }] });
+  await h.send({ type: "cancel" });
+  assert.equal(h.count("nativeView"), views);
+  await h.send({ type: "camera", bounds, width: query.width, height: query.height, dpr: query.dpr });
+  h.frame();
+  await h.send({ type: "readPixels" });
+  assert.equal(h.events.at(-1).width, before);
   h.lose();
 });
 
