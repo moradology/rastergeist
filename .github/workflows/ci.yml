@@ -50,10 +50,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit & deterministic simulation tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   wasm:
     name: WASM Build (simd128)
@@ -63,8 +65,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
@@ -76,6 +79,17 @@ jobs:
         run: ./scripts/build-pages.sh
       - name: Verify SIMD128 opcodes survived wasm-opt
         run: python3 scripts/verify_simd.py dist/wasm/rg_wasm.wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Every node:test suite (worker, wheel, fetch timing, geometry cache) drives the
+      # built dist/ bundle and real WASM. Suites without a node:test import are WebGL2
+      # page scripts for Playwright, so they are left out.
+      - name: Run Node tests against the built bundle
+        run: |
+          tests=$(grep -rlE --include='*.mjs' "from ['\"]node:test['\"]" js | sort)
+          echo "node --test" $tests
+          node --test $tests
 
   gate:
     name: CI Gate
