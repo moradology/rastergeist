@@ -550,6 +550,42 @@ function parseContentRangeStart(header) {
   return m ? BigInt(m[1]) : null;
 }
 
+// Protocol-aware adaptive coalescing: HTTP/1.1 (e.g. direct S3) coalesces aggressively
+// to avoid 6-connection head-of-line stalls; HTTP/2+ multiplexed origins use tighter gaps.
+const originProto = new Map(); // origin -> "h1" | "h2"
+function originOf(url) {
+  try { return new URL(url, self.location.href).origin; } catch { return ""; }
+}
+function guessProto(url) {
+  const origin = originOf(url);
+  if (originProto.has(origin)) return originProto.get(origin);
+  try {
+    const host = new URL(url, self.location.href).hostname.toLowerCase();
+    if (host.endsWith(".amazonaws.com") || host.endsWith(".blob.core.windows.net")) return "h1";
+  } catch {}
+  return "h2";
+}
+function observeProto(url) {
+  if (typeof performance?.getEntriesByName !== "function") return null;
+  const entries = performance.getEntriesByName(url, "resource");
+  const proto = entries?.length ? entries[entries.length - 1].nextHopProtocol : "";
+  if (!proto) return null;
+  const kind = proto === "h2" || proto === "h3" || proto.startsWith("h3-") ? "h2" : "h1";
+  originProto.set(originOf(url), kind);
+  return kind;
+}
+function applyCoalescing(url) {
+  if (!wasm?.rg_set_coalescing || !handle) return;
+  const kind = guessProto(url);
+  if (kind === "h1") {
+    // HTTP/1.1: 256 KiB gap, 4 MiB span, 6 concurrent fetches, 128 KiB header probe
+    wasm.rg_set_coalescing(handle, 262144n, 4194304n, 6, 131072n);
+  } else {
+    // HTTP/2 / HTTP/3: 64 KiB gap, 2 MiB span, 8 concurrent fetches, 64 KiB header probe
+    wasm.rg_set_coalescing(handle, 65536n, 2097152n, 8, 65536n);
+  }
+}
+
 async function runQuery(msg) {
   abortActive();
   const runId = activeRunId;
@@ -610,6 +646,7 @@ async function runQuery(msg) {
     resize(width, height);
     curBounds = bounds;
     native.layer(bindings.join(","), replay + "/" + irBytes.join(","));
+    if (cold || shouldReplay) requestDraw();
     updateStyle({vmin, vmax, rampKind, resample});
     native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
     wasm.rg_set_native_gpu_budget(handle, native.byteCap);
@@ -627,6 +664,7 @@ async function runQuery(msg) {
   }
 
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
+  if (sources.length) applyCoalescing(sources[0]);
 
   new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
@@ -958,6 +996,7 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
       signal: ctrl.signal,
     });
     if (runId !== activeRunId || isDone()) return;
+    if (observeProto(url)) applyCoalescing(url);
 
     const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
     const rc = wasm.rg_response_begin(
@@ -1028,6 +1067,7 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
     }
 
     if (runId !== activeRunId || isDone()) return;
+    if (observeProto(url)) applyCoalescing(url);
     wasm.rg_fetch_end(handle, fetchId, 1);
     pump();
   } catch (err) {

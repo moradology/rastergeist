@@ -138,6 +138,27 @@ pub extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
     1024
 }
 
+/// Tune range coalescing, concurrency, and header probe size for HTTP/1.1 vs HTTP/2+ transports.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_coalescing(
+    handle: *mut EngineHandle,
+    max_gap_bytes: u64,
+    max_span_bytes: u64,
+    max_inflight: u32,
+    header_probe_bytes: u64,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *handle };
+    h.engine.set_coalescing(
+        max_gap_bytes,
+        max_span_bytes,
+        max_inflight as usize,
+        header_probe_bytes,
+    );
+}
+
 /// Submit a single-band streaming query (`ramp_kind`: 0=Gray, 1=RdYlGn, 2=Viridis, 3=Magma).
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_submit_single_band(

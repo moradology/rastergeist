@@ -72,7 +72,7 @@ impl Default for Config {
             arena_bytes: 16 * 1024 * 1024, // 16 MiB default cap
             max_inflight_fetches: 6,
             streaming_band_rows: 16,
-            header_probe_bytes: 32 * 1024,
+            header_probe_bytes: 64 * 1024,
             coalesce_max_gap_bytes: 64 * 1024,
             coalesce_max_span_bytes: 2 * 1024 * 1024,
             retain_warm: true,
@@ -395,6 +395,23 @@ impl Engine {
 
     pub fn set_native_gpu_budget(&mut self, bytes: u64) {
         self.native_gpu_bytes = bytes;
+    }
+
+    /// Tune range coalescing, concurrency, and metadata probe size for the active transport
+    /// (e.g. aggressive gap/span coalescing on HTTP/1.1 S3 vs tighter gaps on HTTP/2+ multiplexed origins).
+    pub fn set_coalescing(
+        &mut self,
+        max_gap_bytes: u64,
+        max_span_bytes: u64,
+        max_inflight: usize,
+        header_probe_bytes: u64,
+    ) {
+        self.cfg.coalesce_max_gap_bytes = max_gap_bytes;
+        self.cfg.coalesce_max_span_bytes = max_span_bytes.max(64 * 1024);
+        self.cfg.max_inflight_fetches = max_inflight.max(1);
+        if header_probe_bytes >= 16 * 1024 {
+            self.cfg.header_probe_bytes = header_probe_bytes;
+        }
     }
 
     /// Submit a new query. Cancels any prior active query first and reconciles orphaned fetches.

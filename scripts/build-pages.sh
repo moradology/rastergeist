@@ -14,5 +14,22 @@ cp js/host/expr.js js/host/gl_native.js dist/host/
 cp js/demo/fixtures/svalbard_deflate_3413.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
 
-echo "Built static GitHub Pages bundle in dist/:"
+VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
+python3 - "$VER" <<'PY'
+import sys
+from pathlib import Path
+v = sys.argv[1]
+for p in [Path("dist/index.html"), Path("dist/stream.html")]:
+    s = p.read_text()
+    for a in ["./host/worker.js", "./host/expr.js"]:
+        s = s.replace(f'"{a}"', f'"{a}?v={v}"')
+    p.write_text(s)
+w = Path("dist/host/worker.js")
+ws = w.read_text()
+ws = ws.replace('"./gl_native.js"', f'"./gl_native.js?v={v}"')
+ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
+w.write_text(ws)
+PY
+
+echo "Built static GitHub Pages bundle in dist/ (v=${VER}):"
 ls -lh dist dist/host dist/wasm
