@@ -48,6 +48,8 @@ pub use rg_plan::{
 pub enum ExecError {
     #[error("expression input count does not match the supplied bindings")]
     InvalidInputs,
+    #[error("output format {0:?} is not supported by this query path")]
+    UnsupportedFormat(PixelFormat),
     #[error("source {0:?} was replaced during the query")]
     SourceReplaced(SourceId),
     #[error("format error: {0}")]
@@ -1061,7 +1063,13 @@ impl Engine {
             }),
             _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
         };
-        let failed = invalid.then_some(ExecError::InvalidInputs);
+        let failed = if invalid {
+            Some(ExecError::InvalidInputs)
+        } else if output.format == PixelFormat::R16ui {
+            Some(ExecError::UnsupportedFormat(output.format))
+        } else {
+            None
+        };
         let mosaic_slots = match &target {
             Target::Mosaic { scenes, camera, .. } => Some(
                 SceneSlots::new(

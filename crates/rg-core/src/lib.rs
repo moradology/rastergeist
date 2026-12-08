@@ -18,7 +18,8 @@ pub struct SourceId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectId(pub u32);
 
-/// Logical HTTP object address: a [`SourceId`] root plus a relative path.
+/// Logical HTTP object address: a [`SourceId`] root plus a container-formatted relative path
+/// (empty for single-file TIFFs; final separator-normalized chunk/shard key for Zarr).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectRef {
     pub root: SourceId,
@@ -62,16 +63,13 @@ pub enum ObjectFetchMode {
 /// Physical location of a planned block/chunk resolved by a container locator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BlockLoc {
-    /// Byte range inside an object (COG, OME-TIFF, Zarr v3 inner chunk).
-    Range {
+    /// Directly fetchable from an object (`Range`, `Whole`, or `Suffix`).
+    Fetch {
         object: ObjectId,
-        offset: u64,
-        len: u64,
+        mode: ObjectFetchMode,
     },
-    /// Entire object (Zarr v2 chunk).
-    Whole { object: ObjectId },
     /// Location depends on a lazily-fetched table part (OME-TIFF tile table or Zarr v3 shard index).
-    Pending { table: TableId },
+    Pending { table: TableId, entry: u64 },
     /// Known absent / sparse fill chunk (no network I/O needed).
     Absent,
 }
@@ -87,9 +85,10 @@ pub struct FragToken(pub u64);
 
 /// Unique physical block/chunk identifier: `(source, level, chunk)`.
 ///
-/// For COG/TIFF, `level` is the IFD index and `chunk` is the block index
-/// (or `plane * tiles_per_plane + tile`). For Zarr, `level` is the multiscale level
-/// and `chunk` is the level-local linear chunk index.
+/// `level` is always the pyramid/resolution level index (`0` = finest), and `chunk` is the
+/// level-local linear block/chunk index (for COG, the TIFF block index; for OME-TIFF,
+/// `plane * tiles_per_plane + tile` with IFD/SubIFD mapping owned by the locator;
+/// for Zarr, the level-local N-D chunk index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockKey {
     pub source: SourceId,
@@ -98,7 +97,8 @@ pub struct BlockKey {
 }
 
 impl BlockKey {
-    /// Convenience constructor for TIFF/COG `(source, ifd, block_idx)` addressing.
+    /// Convenience constructor for COG `(source, ifd, block_idx)` addressing
+    /// where IFD index equals pyramid level.
     #[inline]
     pub const fn tiff(source: SourceId, ifd: u16, block_idx: u32) -> Self {
         Self {
@@ -109,7 +109,7 @@ impl BlockKey {
     }
 }
 
-/// Fixed `(T, C, Z)` non-spatial axis extents for a multiscale image.
+/// Fixed `(T, C, Z)` non-spatial axis extents for a multiscale image at its base level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AxesDesc {
     pub t: u32,
@@ -127,29 +127,48 @@ impl AxesDesc {
 }
 
 /// Container-agnostic metadata for one resolution level (no geo keys or tile tables).
+///
+/// Array and chunk shapes are normalized to canonical 5D `[T, C, Z, Y, X]` order
+/// (with Y and X last, per OME-NGFF 0.4). Per-level `shape[2]` allows Z-downsampled pyramids,
+/// and `chunk_shape[0..3]` supports 3D/4D Zarr chunks spanning T, C, or Z.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LevelMeta {
-    pub width: u32,
-    pub height: u32,
-    pub block_width: u32,
-    pub block_height: u32,
-    /// Number of 2D slices per physical chunk (`1` for 2D TIFF tiles, `> 1` for 3D Zarr chunks).
-    pub block_depth: u32,
+    /// Canonical `[T, C, Z, Y, X]` array dimensions at this resolution level.
+    pub shape: [u32; 5],
+    /// Canonical `[T, C, Z, Y, X]` physical block/chunk dimensions.
+    pub chunk_shape: [u32; 5],
     pub samples_per_pixel: u16,
     pub sample_type: SampleType,
     /// Physical or relative `(x, y, z)` scale at this level.
     pub scale_xyz: [f64; 3],
+    /// Optional per-level `(x, y, z)` translation (`[0.0; 3]` when absent), e.g. NGFF `coordinateTransformations`.
+    pub translation_xyz: [f64; 3],
 }
 
 impl LevelMeta {
     #[inline]
+    pub const fn width(self) -> u32 {
+        self.shape[4]
+    }
+
+    #[inline]
+    pub const fn height(self) -> u32 {
+        self.shape[3]
+    }
+
+    #[inline]
+    pub const fn depth_z(self) -> u32 {
+        self.shape[2]
+    }
+
+    #[inline]
     pub const fn tiles_across(self) -> u32 {
-        self.width.div_ceil(self.block_width)
+        self.shape[4].div_ceil(self.chunk_shape[4])
     }
 
     #[inline]
     pub const fn tiles_down(self) -> u32 {
-        self.height.div_ceil(self.block_height)
+        self.shape[3].div_ceil(self.chunk_shape[3])
     }
 }
 
@@ -377,22 +396,23 @@ mod tests {
     #[test]
     fn image_meta_and_axes_helpers() {
         let level = LevelMeta {
-            width: 1000,
-            height: 513,
-            block_width: 512,
-            block_height: 512,
-            block_depth: 1,
+            shape: [2, 4, 33, 513, 1000],
+            chunk_shape: [1, 1, 16, 512, 512],
             samples_per_pixel: 1,
             sample_type: SampleType::Uint16,
-            scale_xyz: [0.5, 0.5, 1.0],
+            scale_xyz: [0.5, 0.5, 2.0],
+            translation_xyz: [0.0, 0.0, 0.0],
         };
+        assert_eq!(level.width(), 1000);
+        assert_eq!(level.height(), 513);
+        assert_eq!(level.depth_z(), 33);
         assert_eq!(level.tiles_across(), 2);
         assert_eq!(level.tiles_down(), 2);
         let meta = ImageMeta {
             levels: vec![level],
-            axes: AxesDesc { t: 2, c: 4, z: 10 },
+            axes: AxesDesc { t: 2, c: 4, z: 65 },
         };
-        assert_eq!(meta.axes.planes(), 80);
+        assert_eq!(meta.axes.planes(), 520);
         assert_eq!(AxesDesc::SINGLE.planes(), 1);
     }
 }
