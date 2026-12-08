@@ -4,7 +4,7 @@ use cogzilla_tiff::IfdMeta;
 use std::cell::Cell;
 
 mod mesh;
-pub use mesh::TileMesh;
+pub use mesh::{MeshVertex, TileMesh};
 
 pub const CAP: f64 = 20_037_508.342_789_244;
 const WORLD: f64 = 2.0 * CAP;
@@ -701,7 +701,9 @@ fn level_meshes(
 
 impl NativeView {
     /// Little endian. Six u32 header words (last = total vertex count), 80-byte
-    /// records, vec4 f32 vertices, tile-local u16 indices. Bounds are origin-relative.
+    /// records, 24-byte vertices (offset hi.xy, offset lo.xy, pixel.xy) and
+    /// tile-local u16 indices. Record offsets count vertices and indices
+    /// respectively. Bounds are relative to the f64 tile origin.
     pub fn pack(&self) -> Vec<u8> {
         let mut out = vec![];
         let mut vert_start = 0;
@@ -748,8 +750,10 @@ impl NativeView {
             idx_start += m.indices.len() as u32;
         }
         for m in &self.tiles {
-            for v in m.vertices.iter().flatten() {
-                out.extend(v.to_le_bytes());
+            for v in &m.vertices {
+                for word in v.off_hi.into_iter().chain(v.off_lo).chain(v.px) {
+                    out.extend(word.to_le_bytes());
+                }
             }
         }
         for m in &self.tiles {

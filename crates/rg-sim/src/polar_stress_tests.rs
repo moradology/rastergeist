@@ -113,7 +113,13 @@ struct CaseMetrics {
     plan_ms: f64,
 }
 
-fn point_in_uv_tri(u: f64, v: f64, t: [[f32; 4]; 3]) -> bool {
+/// `[dx, dy, u, v]` with the df64 offset reconstructed as the shader does.
+fn flat(v: rg_plan::MeshVertex) -> [f64; 4] {
+    let [dx, dy] = v.offset();
+    [dx, dy, f64::from(v.px[0]), f64::from(v.px[1])]
+}
+
+fn point_in_uv_tri(u: f64, v: f64, t: [[f64; 4]; 3]) -> bool {
     let a = [f64::from(t[0][2]), f64::from(t[0][3])];
     let b = [f64::from(t[1][2]), f64::from(t[1][3])];
     let c = [f64::from(t[2][2]), f64::from(t[2][3])];
@@ -239,7 +245,7 @@ fn evaluate_case(name: &'static str, cog: &CogIndex, camera: Camera3857) -> (Cas
                         let lu = u - f64::from(m.tile.valid_rect.x0);
                         let lv = v - f64::from(m.tile.valid_rect.y0);
                         m.indices.chunks_exact(3).any(|tri| {
-                            let t = [tri[0], tri[1], tri[2]].map(|i| m.vertices[i as usize]);
+                            let t = [tri[0], tri[1], tri[2]].map(|i| flat(m.vertices[i as usize]));
                             point_in_uv_tri(lu, lv, t)
                         })
                     });
@@ -262,7 +268,7 @@ fn evaluate_case(name: &'static str, cog: &CogIndex, camera: Camera3857) -> (Cas
                 total_verts += m.vertices.len();
                 total_tris += m.indices.len() / 3;
                 for tri in m.indices.chunks_exact(3) {
-                    let t = [tri[0], tri[1], tri[2]].map(|i| m.vertices[i as usize]);
+                    let t = [tri[0], tri[1], tri[2]].map(|i| flat(m.vertices[i as usize]));
                     let mut spans = false;
                     for i in 0..3 {
                         if (f64::from(t[i][0]) - f64::from(t[(i + 1) % 3][0])).abs() >= CAP {

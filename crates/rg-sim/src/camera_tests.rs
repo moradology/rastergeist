@@ -73,11 +73,11 @@ fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
         ];
         assert!(
             tile.indices.chunks_exact(3).any(|idx| {
-                let corners = [idx[0], idx[1], idx[2]].map(|i| tile.vertices[i as usize]);
+                let corners = [idx[0], idx[1], idx[2]].map(|i| tile.vertices[i as usize].px);
                 (0..3).all(|i| {
                     let (a, b) = (corners[i], corners[(i + 1) % 3]);
-                    f64::from(b[2] - a[2]) * (point[1] - f64::from(a[3]))
-                        - f64::from(b[3] - a[3]) * (point[0] - f64::from(a[2]))
+                    f64::from(b[0] - a[0]) * (point[1] - f64::from(a[1]))
+                        - f64::from(b[1] - a[1]) * (point[0] - f64::from(a[0]))
                         >= -1e-8
                 })
             }),
@@ -121,25 +121,27 @@ fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
     for m in &v.tiles {
         for tri in m.indices.chunks_exact(3) {
             let t = [tri[0], tri[1], tri[2]].map(|i| m.vertices[i as usize]);
+            let offsets = t.map(|v| v.offset());
+            let uv = t.map(|v| v.px.map(f64::from));
             for i in 0..3 {
-                assert!((f64::from(t[i][0]) - f64::from(t[(i + 1) % 3][0])).abs() < CAP);
+                assert!((offsets[i][0] - offsets[(i + 1) % 3][0]).abs() < CAP);
             }
             // A seventh-order barycentric lattice samples each edge and the
-            // interior independently of the planner's midpoints and centroid.
-            for (i, j) in (0..=7).flat_map(|i| (0..=7 - i).map(move |j| (i, j))) {
-                let (a, b) = (f64::from(i) / 7., f64::from(j) / 7.);
-                let at = |i: usize| {
-                    a * f64::from(t[0][i])
-                        + b * f64::from(t[1][i])
-                        + (1. - a - b) * f64::from(t[2][i])
-                };
+            // interior independently of the planner's midpoints and centroid,
+            // plus off-lattice interior points.
+            let lattice = (0..=7)
+                .flat_map(|i| (0..=7 - i).map(move |j| (f64::from(i) / 7., f64::from(j) / 7.)));
+            let extra = [(0.5, 0.), (0.19, 0.37), (0.08, 0.81), (0.48, 0.52)];
+            for (a, b) in lattice.chain(extra) {
+                let interp =
+                    |p: [[f64; 2]; 3], i: usize| a * p[0][i] + b * p[1][i] + (1. - a - b) * p[2][i];
                 let (x, y) = projected(
-                    f64::from(m.tile.valid_rect.x0) + at(2),
-                    f64::from(m.tile.valid_rect.y0) + at(3),
+                    f64::from(m.tile.valid_rect.x0) + interp(uv, 0),
+                    f64::from(m.tile.valid_rect.y0) + interp(uv, 1),
                 )
                 .unwrap();
-                let px = m.origin[0] + at(0);
-                let py = m.origin[1] + at(1);
+                let px = m.origin[0] + interp(offsets, 0);
+                let py = m.origin[1] + interp(offsets, 1);
                 let err = ((unwrap(x, px) - px) / resolution[0]).hypot((y - py) / resolution[1]);
                 assert!(
                     err <= 0.25,
@@ -280,11 +282,11 @@ fn native_camera_refines_uniformly_and_reports_an_unattainable_tolerance() {
                     assert_eq!(m.vertices.len(), (n + 1) * (n + 1));
                     for (i, vertex) in m.vertices.iter().enumerate() {
                         assert_eq!(
-                            vertex[2],
+                            vertex.px[0],
                             (i % (n + 1)) as f32 * m.tile.valid_rect.width() as f32 / n as f32
                         );
                         assert_eq!(
-                            vertex[3],
+                            vertex.px[1],
                             (i / (n + 1)) as f32 * m.tile.valid_rect.height() as f32 / n as f32
                         );
                     }
@@ -504,10 +506,12 @@ fn native_gpu_budget_and_one_texel_corner_support() {
     let v = plan(1 << 20).unwrap();
     assert_eq!(v.tiles.len(), 5);
     assert_eq!(v.resolved_ifd, 0);
+    // R32UI texels plus the df64 vertex layout consumed by WebGL.
+    assert_eq!(size_of::<rg_plan::MeshVertex>(), 24);
     let mesh_bytes = |m: &rg_plan::TileMesh| {
         let r = m.tile.valid_rect;
         u64::from(r.width() + 2) * u64::from(r.height() + 2) * 4
-            + m.vertices.len() as u64 * 16
+            + (m.vertices.len() * size_of::<rg_plan::MeshVertex>()) as u64
             + m.indices.len() as u64 * 2
     };
     let all = v.tiles.iter().map(mesh_bytes).sum();
@@ -542,6 +546,8 @@ fn native_camera_grid_mismatch_propagates_typed_poll_code_before_block_io() {
     };
     assert_eq!(err.poll_code(), -2);
 }
+
+mod deep_zoom;
 
 #[test]
 fn cap_and_seam_meshes_pair_shared_edges_after_packing() {
@@ -578,22 +584,22 @@ fn cap_and_seam_meshes_pair_shared_edges_after_packing() {
         let mut edges = BTreeMap::new();
         for m in &view.tiles {
             for v in &m.vertices {
-                assert!((m.origin[1] + f64::from(v[1])).abs() <= CAP);
+                assert!((m.origin[1] + v.offset()[1]).abs() <= CAP);
             }
             for tri in m.indices.chunks_exact(3) {
                 for i in 0..3 {
                     let endpoints = [tri[i], tri[(i + 1) % 3]].map(|j| m.vertices[usize::from(j)]);
                     let mut uv = endpoints.map(|v| {
                         [
-                            f64::from(m.tile.valid_rect.x0) + f64::from(v[2]),
-                            f64::from(m.tile.valid_rect.y0) + f64::from(v[3]),
+                            f64::from(m.tile.valid_rect.x0) + f64::from(v.px[0]),
+                            f64::from(m.tile.valid_rect.y0) + f64::from(v.px[1]),
                         ]
                         .map(f64::to_bits)
                     });
                     uv.sort();
                     let cap = endpoints
                         .iter()
-                        .all(|v| CAP - (m.origin[1] + f64::from(v[1])).abs() <= 1e-3);
+                        .all(|v| CAP - (m.origin[1] + v.offset()[1]).abs() <= 1e-3);
                     let entry = edges.entry(uv).or_insert((0, false));
                     entry.0 += 1;
                     entry.1 |= cap;
@@ -655,7 +661,7 @@ fn regular_classifier_falls_back_on_hidden_tm_cap_crossing() {
         m.cells & 0x8000_0000 != 0
             && m.vertices
                 .iter()
-                .any(|v| (m.origin[1] + f64::from(v[1]) - CAP).abs() <= 1e-3)
+                .any(|v| (m.origin[1] + v.offset()[1] - CAP).abs() <= 1e-3)
     }));
     assert!(view.tiles.iter().any(|m| [8, 16, 32].contains(&m.cells)));
     check(cog, camera);
@@ -677,7 +683,7 @@ fn adaptive_geometry_identity_survives_pan_and_tracks_zoom_in_wire_records() {
             assert!([8, 16, 32].contains(&word(4)));
             let mut payload = BTreeMap::new();
             let vb = 24 + 80 * view.tiles.len();
-            let ib = vb + 16 * word(20) as usize;
+            let ib = vb + size_of::<rg_plan::MeshVertex>() * word(20) as usize;
             for i in 0..word(0) as usize {
                 let p = 24 + 80 * i;
                 let key = word(p + 76);
@@ -691,7 +697,7 @@ fn adaptive_geometry_identity_survives_pan_and_tracks_zoom_in_wire_records() {
                     (
                         key,
                         bytes[p + 24..p + 40].to_vec(),
-                        bytes[range(vb, 16, p + 40)].to_vec(),
+                        bytes[range(vb, size_of::<rg_plan::MeshVertex>(), p + 40)].to_vec(),
                         bytes[range(ib, 2, p + 48)].to_vec(),
                     ),
                 );
@@ -745,11 +751,11 @@ fn affine_cap_crossings_keep_the_solved_uv_and_packed_y() {
             let mut crossings = 0;
             for m in view.tiles {
                 for v in &m.vertices {
-                    let y = m.origin[1] + f64::from(v[1]);
+                    let y = m.origin[1] + v.offset()[1];
                     assert!(y.abs() <= CAP);
                     if (y - sign * CAP).abs() <= 1e-3 {
-                        let u = f64::from(m.tile.valid_rect.x0) + f64::from(v[2]);
-                        let row = f64::from(m.tile.valid_rect.y0) + f64::from(v[3]);
+                        let u = f64::from(m.tile.valid_rect.x0) + f64::from(v.px[0]);
+                        let row = f64::from(m.tile.valid_rect.y0) + f64::from(v.px[1]);
                         let expected = (sign * limit - affine.f - affine.d * u) / affine.e;
                         // Two f32 UV coordinates, rounded independently in local tile units.
                         assert!((row - expected).abs() < 4e-5);
@@ -783,7 +789,7 @@ fn one_web_mercator_tile_can_pack_both_caps() {
             assert!(
                 m.vertices
                     .iter()
-                    .any(|v| (m.origin[1] + f64::from(v[1]) - sign * CAP).abs() <= 1e-3)
+                    .any(|v| (m.origin[1] + v.offset()[1] - sign * CAP).abs() <= 1e-3)
             );
         }
     }
