@@ -1,4 +1,5 @@
 //! Fixed-size, independent lanes let LLVM select the host vector ISA.
+use rg_core::r32ui::XOR_MASK;
 pub(super) type V = [f32; 4];
 pub(super) type M = [u32; 4];
 
@@ -50,10 +51,6 @@ pub(super) fn mask(valid: bool) -> M {
 pub(super) fn select(yes: V, no: V, m: M) -> V {
     std::array::from_fn(|i| if m[i] != 0 { yes[i] } else { no[i] })
 }
-#[inline]
-pub(super) fn positive_zero(v: V) -> V {
-    add(v, splat(0.))
-}
 
 #[inline]
 pub(super) fn from_f32(bytes: &[u8; 16]) -> V {
@@ -92,9 +89,8 @@ pub(super) fn finite(v: V) -> M {
 }
 
 #[inline]
-pub(super) fn store_pairs(v: V, ok: M, out: &mut [u8; 32]) {
-    for (i, pair) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        pair[..4].copy_from_slice(&(v[i].to_bits() & ok[i]).to_le_bytes());
-        pair[4..].copy_from_slice(&(1f32.to_bits() & ok[i]).to_le_bytes());
+pub(super) fn store_words(v: V, ok: M, out: &mut [u8; 16]) {
+    for (i, word) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *word = ((v[i].to_bits() ^ XOR_MASK) & ok[i]).to_le_bytes();
     }
 }

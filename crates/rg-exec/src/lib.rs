@@ -419,7 +419,13 @@ impl Engine {
     }
 
     /// Submit a new query. Cancels any prior active query first and reconciles orphaned fetches.
-    pub fn submit(&mut self, spec: QuerySpec) -> QueryId {
+    pub fn submit(&mut self, mut spec: QuerySpec) -> QueryId {
+        if spec.output.ramp.as_ref().is_some_and(|r| r.discrete) {
+            spec.resample = ResampleMode::Nearest;
+            if let Some(reproj) = spec.reproj.as_mut() {
+                reproj.resample_halo = 0;
+            }
+        }
         self.start_query(
             spec.inputs,
             spec.program,
@@ -461,7 +467,7 @@ impl Engine {
             inputs,
             program,
             OutputSpec {
-                format: PixelFormat::Rg32f,
+                format: PixelFormat::R32ui,
                 ramp: None,
                 histogram: None,
             },
@@ -1512,9 +1518,9 @@ impl Engine {
                 .histogram
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
 
-            let rg32f_only = q.output.format == PixelFormat::Rg32f && unit_hist.is_none();
-            let fused = if rg32f_only {
-                rg_kernel::Rg32fPlan::compile(&q.program)
+            let r32ui_only = q.output.format == PixelFormat::R32ui && unit_hist.is_none();
+            let fused = if r32ui_only {
+                rg_kernel::R32uiPlan::compile(&q.program)
             } else {
                 None
             };
@@ -1530,7 +1536,7 @@ impl Engine {
                     }
                     match q.output.format {
                         PixelFormat::Rgba8 => self.frame.pack_rgba8(reg, len, ramp.as_ref().unwrap(), dst),
-                        PixelFormat::Rg32f => self.frame.pack_rg32f(reg, len, dst),
+                        PixelFormat::R32ui => self.frame.pack_r32ui(reg, len, dst),
                         PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
                     }
                 }

@@ -1,4 +1,5 @@
 //! Little-endian AArch64 with NEON enabled at compile time.
+use rg_core::r32ui::XOR_MASK;
 use core::arch::aarch64::*;
 
 pub(super) type V = float32x4_t;
@@ -81,11 +82,6 @@ pub(super) fn mask(valid: bool) -> M {
 }
 
 #[inline]
-pub(super) fn positive_zero(v: V) -> V {
-    add(v, splat(0.))
-}
-
-#[inline]
 pub(super) fn from_f32(bytes: &[u8; 16]) -> V {
     // SAFETY: NEON is enabled and the array provides 16 readable bytes for LD1.
     unsafe { vreinterpretq_f32_u8(vld1q_u8(bytes.as_ptr())) }
@@ -140,16 +136,10 @@ pub(super) fn finite(v: V) -> M {
 }
 
 #[inline]
-pub(super) fn store_pairs(v: V, ok: M, out: &mut [u8; 32]) {
-    // SAFETY: NEON is enabled. Both byte stores have alignment one and their
-    // 16-byte ranges partition the 32-byte destination.
+pub(super) fn store_words(v: V, ok: M, out: &mut [u8; 16]) {
+    // SAFETY: NEON is enabled. One byte store (alignment one) covers the array.
     unsafe {
-        let v = vandq_u32(vreinterpretq_u32_f32(v), ok);
-        let alpha = vandq_u32(vdupq_n_u32(1f32.to_bits()), ok);
-        vst1q_u8(out.as_mut_ptr(), vreinterpretq_u8_u32(vzip1q_u32(v, alpha)));
-        vst1q_u8(
-            out.as_mut_ptr().add(16),
-            vreinterpretq_u8_u32(vzip2q_u32(v, alpha)),
-        );
+        let word = veorq_u32(vreinterpretq_u32_f32(v), vdupq_n_u32(XOR_MASK));
+        vst1q_u8(out.as_mut_ptr(), vreinterpretq_u8_u32(vandq_u32(word, ok)));
     }
 }

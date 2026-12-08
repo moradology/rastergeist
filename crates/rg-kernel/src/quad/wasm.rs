@@ -1,4 +1,5 @@
 //! Only fixed-size references cross the boundary to unaligned Wasm loads/stores.
+use rg_core::r32ui::XOR_MASK;
 use core::arch::wasm32::*;
 
 pub(super) type V = v128;
@@ -11,11 +12,6 @@ pub(super) use core::arch::wasm32::{
 #[inline]
 pub(super) fn mask(valid: bool) -> M {
     i32x4_splat(-i32::from(valid))
-}
-
-#[inline]
-pub(super) fn positive_zero(v: V) -> V {
-    v128_andnot(v, i32x4_eq(v, i32x4_splat(i32::MIN)))
 }
 
 #[inline]
@@ -62,18 +58,8 @@ pub(super) fn finite(v: V) -> M {
 }
 
 #[inline]
-pub(super) fn store_pairs(v: V, ok: M, out: &mut [u8; 32]) {
-    let v = v128_and(v, ok);
-    let alpha = v128_and(ok, f32x4_splat(1.));
-    // SAFETY: these two unaligned 16-byte stores partition the 32-byte array.
-    unsafe {
-        v128_store(
-            out.as_mut_ptr().cast(),
-            i32x4_shuffle::<0, 4, 1, 5>(v, alpha),
-        );
-        v128_store(
-            out.as_mut_ptr().add(16).cast(),
-            i32x4_shuffle::<2, 6, 3, 7>(v, alpha),
-        );
-    }
+pub(super) fn store_words(v: V, ok: M, out: &mut [u8; 16]) {
+    let word = v128_and(v128_xor(v, u32x4_splat(XOR_MASK)), ok);
+    // SAFETY: one unaligned 16-byte store covers the whole array.
+    unsafe { v128_store(out.as_mut_ptr().cast(), word) }
 }

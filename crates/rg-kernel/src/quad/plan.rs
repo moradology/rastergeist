@@ -1,6 +1,6 @@
 //! Follow physical register definitions at their use sites. A register can be
 //! overwritten between two consumers, or even by its own consumer.
-use super::{Band, Formula, Rg32fPlan};
+use super::{Band, Formula, R32uiPlan};
 use rg_expr::{Insn, Program};
 
 #[derive(Clone, Copy)]
@@ -76,7 +76,7 @@ impl<'a> Definition<'a> {
     }
 }
 
-impl Rg32fPlan {
+impl R32uiPlan {
     pub fn compile(program: &Program) -> Option<Self> {
         let mut root = Definition::find(&program.insns, program.output_reg)?;
         let mut bounds = None;

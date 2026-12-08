@@ -11,7 +11,7 @@ cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
 cp js/host/worker.js dist/host/worker.js
 cp js/host/expr.js js/host/gl_native.js dist/host/
-cp js/demo/fixtures/svalbard_deflate_3413.tif dist/fixtures/
+cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)

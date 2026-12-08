@@ -1,4 +1,5 @@
 use super::*;
+use rg_core::r32ui;
 use rg_expr::Expr;
 
 const FLOATS: [u32; 18] = [
@@ -22,13 +23,9 @@ const FLOATS: [u32; 18] = [
     16_777_216f32.to_bits(),
 ];
 
-fn scalar_pair(value: f32, valid: bool) -> [u8; 8] {
-    let mut pair = [0; 8];
-    if valid && value.is_finite() {
-        pair[..4].copy_from_slice(&value.to_le_bytes());
-        pair[4..].copy_from_slice(&1f32.to_le_bytes());
-    }
-    pair
+fn scalar_word(value: f32, valid: bool) -> [u8; 4] {
+    let word = if valid { r32ui::encode(value) } else { r32ui::NODATA };
+    word.to_le_bytes()
 }
 
 // Interpret the source expression one sample at a time. Option carries VM validity,
@@ -76,7 +73,12 @@ fn reference(expr: &Expr, inputs: &[RowView<'_>], x: usize) -> Option<f32> {
                 }
                 _ => panic!("unsupported fixture layout"),
             };
-            (raw + add_offset) * scale
+            // Like the VM loader, an identity band is a pure copy, so -0.0 survives.
+            if *scale == 1. && *add_offset == 0. {
+                raw
+            } else {
+                (raw + add_offset) * scale
+            }
         }
         Const(v) => *v,
         Add(a, b) => eval(a)? + eval(b)?,
@@ -134,24 +136,24 @@ fn reference(expr: &Expr, inputs: &[RowView<'_>], x: usize) -> Option<f32> {
 
 fn check_row(expr: &Expr, inputs: &[RowView<'_>]) {
     let program = Program::compile(expr).unwrap();
-    let plan = Rg32fPlan::compile(&program);
+    let plan = R32uiPlan::compile(&program);
     let mut frame = Frame::new();
     let reference: Vec<u8> = (1..=257)
         .flat_map(|x| {
             let v = reference(expr, inputs, x);
-            scalar_pair(v.unwrap_or(0.), v.is_some())
+            scalar_word(v.unwrap_or(0.), v.is_some())
         })
         .collect();
     for len in 1..=257 {
         let start = 1 + len % 16;
-        let end = start + 8 * len;
+        let end = start + 4 * len;
         let mut expected = vec![0xa5; end + 16];
-        expected[start..end].copy_from_slice(&reference[..8 * len]);
+        expected[start..end].copy_from_slice(&reference[..4 * len]);
         let mut got = vec![0xa5; expected.len()];
-        for (chunk, dst) in got[start..end].chunks_mut(8 * LANES).enumerate() {
-            let n = dst.len() / 8;
+        for (chunk, dst) in got[start..end].chunks_mut(4 * LANES).enumerate() {
+            let n = dst.len() / 4;
             let r = frame.eval_chunk(&program, inputs, 1 + chunk * LANES, n);
-            frame.pack_rg32f(r, n, dst);
+            frame.pack_r32ui(r, n, dst);
         }
         assert_eq!(got, expected, "VM len={len} {expr:?}");
         if let Some(p) = &plan {
@@ -184,15 +186,15 @@ fn plans_match_register_dataflow_and_decline_unsupported_rows_before_writing() {
         ndvi.clone(),
         Expr::clamp(ndvi.clone(), -1., 1.),
     ] {
-        assert!(Rg32fPlan::compile(&Program::compile(&expr).unwrap()).is_some());
+        assert!(R32uiPlan::compile(&Program::compile(&expr).unwrap()).is_some());
     }
     let mut program = Program::compile(&ndvi).unwrap();
     // Destroy a live add operand. An opcode-only matcher would fuse this program.
     if let Insn::Sub { ref mut dst, a, .. } = program.insns[2] {
         *dst = a;
     }
-    assert!(Rg32fPlan::compile(&program).is_none());
-    assert!(Rg32fPlan::compile(&Program::compile(&Expr::add(red, nir)).unwrap()).is_some());
+    assert!(R32uiPlan::compile(&program).is_none());
+    assert!(R32uiPlan::compile(&Program::compile(&Expr::add(red, nir)).unwrap()).is_some());
 
     // Sum first, then subtraction overwrites a source, the division overwrites
     // its numerator, and an unrelated instruction follows the output.
@@ -217,8 +219,8 @@ fn plans_match_register_dataflow_and_decline_unsupported_rows_before_writing() {
     ];
     reordered.output_reg = 4;
     reordered.num_regs = 5;
-    let plan = Rg32fPlan::compile(&reordered).unwrap();
-    let mut pair = [0; 8];
+    let plan = R32uiPlan::compile(&reordered).unwrap();
+    let mut pair = [0; 4];
     assert!(plan.write_row(
         &[
             raw(&[3], SampleType::Uint8, None),
@@ -227,18 +229,18 @@ fn plans_match_register_dataflow_and_decline_unsupported_rows_before_writing() {
         0,
         &mut pair
     ));
-    assert_eq!(pair, scalar_pair(0.4, true));
+    assert_eq!(pair, scalar_word(0.4, true));
 
-    let mut out = [0xac; 8];
+    let mut out = [0xac; 4];
     let program = Program::compile(&ndvi).unwrap();
-    let plan = Rg32fPlan::compile(&program).unwrap();
+    let plan = R32uiPlan::compile(&program).unwrap();
     let good = raw(&[0, 1], SampleType::Uint16, None);
     for bad in [
         raw(&[], SampleType::Uint16, None),
         raw(&[0; 8], SampleType::Float64, None),
     ] {
         assert!(!plan.write_row(&[good, bad], 0, &mut out));
-        assert_eq!(out, [0xac; 8]);
+        assert_eq!(out, [0xac; 4]);
     }
 }
 
@@ -290,7 +292,7 @@ fn ndvi_and_multiband_dags_match_reference_for_all_tails() {
         Expr::mul(Expr::constant(2.5), Expr::sub(nir.clone(), red.clone())),
         Expr::add(linear.clone(), Expr::constant(1.)),
     );
-    assert!(Rg32fPlan::compile(&Program::compile(&evi).unwrap()).is_some());
+    assert!(R32uiPlan::compile(&Program::compile(&evi).unwrap()).is_some());
     let repaired = Expr::coalesce(Expr::sqrt(ndvi.clone()), Expr::abs(red.clone()));
     let select = Expr::where_gt(nir, Expr::constant(0.5), repaired, Expr::constant(-0.));
     let r: Vec<_> = [0u16, 1000, 900, 1000, 1100, 1, 65535]
@@ -448,7 +450,7 @@ fn fused_sources_and_formulas_match_the_scalar_oracle() {
     for expr in [Expr::band(0), x, affine, linear, difference] {
         for expr in [expr.clone(), Expr::clamp(expr, -0., 15.)] {
             let program = Program::compile(&expr).unwrap();
-            assert!(Rg32fPlan::compile(&program).is_some());
+            assert!(R32uiPlan::compile(&program).is_some());
             for left in rows {
                 if program.num_inputs == 1 {
                     check_row(&expr, &[left]);
@@ -473,19 +475,19 @@ fn standalone_pack_all_lengths_and_alignments() {
         frame.s[0] = s;
         for len in 1..=257 {
             let start = 1 + len % 16;
-            let mut expected = vec![0xdb; start + len * 8 + 16];
+            let mut expected = vec![0xdb; start + len * 4 + 16];
             for i in 0..len {
                 let j = i % LANES;
                 let valid = s == Summary::AllValid || s == Summary::Mixed && frame.m[0].0[j] != 0;
-                let off = start + i * 8;
-                expected[off..off + 8].copy_from_slice(&scalar_pair(frame.f[0].0[j], valid));
+                let off = start + i * 4;
+                expected[off..off + 4].copy_from_slice(&scalar_word(frame.f[0].0[j], valid));
             }
             let mut got = vec![0xdb; expected.len()];
-            for (i, chunk) in got[start..start + len * 8]
-                .chunks_mut(LANES * 8)
+            for (i, chunk) in got[start..start + len * 4]
+                .chunks_mut(LANES * 4)
                 .enumerate()
             {
-                frame.pack_rg32f(0, (len - i * LANES).min(LANES), chunk);
+                frame.pack_r32ui(0, (len - i * LANES).min(LANES), chunk);
             }
             assert_eq!(got, expected, "len={len} summary={s:?}");
         }

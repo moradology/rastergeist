@@ -17,7 +17,7 @@ use super::{ByteOrder, Frame, LANES, RowView, SampleType, Summary, exact_f32};
 mod ops;
 use ops::{
     M, V, add, and, div, finite, from_f32, lt, mask, mul, ne, packed_mask, select, splat,
-    store_pairs, store_values, sub, upper_bound, validity, values,
+    store_values, store_words, sub, upper_bound, validity, values,
 };
 
 #[derive(Clone, Copy)]
@@ -27,12 +27,12 @@ struct Quad {
 }
 
 // Invalid lanes may carry arbitrary float bits until packing. Only the
-// validity mask is authoritative. RG32F always writes (+0, +0) for them.
+// validity mask is authoritative. R32UI always writes the zero nodata word for them.
 impl Quad {
     #[inline(always)]
-    fn pack(self, out: &mut [u8; 32]) {
+    fn pack(self, out: &mut [u8; 16]) {
         let q = self.finite_output();
-        store_pairs(q.v, q.ok, out);
+        store_words(q.v, q.ok, out);
     }
 
     #[inline]
@@ -47,7 +47,7 @@ impl Quad {
         if let Some(full) = out.first_chunk_mut() {
             self.pack(full);
         } else {
-            let mut last = [0; 32];
+            let mut last = [0; 16];
             self.pack(&mut last);
             out.copy_from_slice(&last[..out.len()]);
         }
@@ -113,7 +113,7 @@ pub(super) fn frame_div(frame: &mut Frame, d: usize, a: usize, b: usize, len: us
 
 pub(super) fn pack_frame(frame: &Frame, reg: usize, len: usize, out: &mut [u8]) {
     assert!(len <= LANES);
-    let out = &mut out[..len * 8];
+    let out = &mut out[..len * 4];
     let summary = frame.s[reg];
     if summary == Summary::NoneValid {
         out.fill(0);
@@ -125,7 +125,7 @@ pub(super) fn pack_frame(frame: &Frame, reg: usize, len: usize, out: &mut [u8]) 
         .0
         .iter()
         .zip(frame.m[reg].0.as_chunks::<4>().0)
-        .zip(out.chunks_mut(32))
+        .zip(out.chunks_mut(16))
     {
         Quad {
             v: values(v),
@@ -148,8 +148,8 @@ struct Band {
 
 mod plan;
 
-/// A terminal expression that streams its value and validity directly to RG32F.
-pub struct Rg32fPlan {
+/// A terminal expression that streams its value and validity directly to R32UI words.
+pub struct R32uiPlan {
     left: Band,
     right: Option<Band>,
     formula: Formula,
@@ -157,7 +157,12 @@ pub struct Rg32fPlan {
 
 impl Band {
     fn calibrate(self, raw: V) -> V {
-        mul(add(raw, splat(self.offset)), splat(self.scale))
+        // Match the VM loader: an identity band copies its bits, so -0.0 survives.
+        if self.offset == 0. && self.scale == 1. {
+            raw
+        } else {
+            mul(add(raw, splat(self.offset)), splat(self.scale))
+        }
     }
 }
 
@@ -245,11 +250,11 @@ fn block<T: Copy + Default, const N: usize>(src: &[T], i: usize) -> [T; N] {
     last
 }
 
-impl Rg32fPlan {
+impl R32uiPlan {
     /// Returns false before writing if an active input needs the general VM loader.
     pub fn write_row(&self, inputs: &[RowView<'_>], x: usize, out: &mut [u8]) -> bool {
-        assert_eq!(out.len() % 8, 0);
-        let len = out.len() / 8;
+        assert_eq!(out.len() % 4, 0);
+        let len = out.len() / 4;
         let left = inputs[self.left.input as usize];
         let right = self.right.map(|band| (inputs[band.input as usize], band));
         if matches!(left, RowView::Invalid) || matches!(right, Some((RowView::Invalid, _))) {
@@ -277,7 +282,7 @@ impl Rg32fPlan {
                     && self.formula.bias.to_bits() == (-0.0f32).to_bits()
                     && self.formula.bounds.is_none_or(finite_ordered) =>
             {
-                let (blocks, _) = out.as_chunks_mut::<64>();
+                let (blocks, _) = out.as_chunks_mut::<32>();
                 write_f32_identity(
                     bytes.as_chunks::<32>().0,
                     blocks,
@@ -294,7 +299,7 @@ impl Rg32fPlan {
                     sentinel,
                 }),
             ) => {
-                let (blocks, _) = out.as_chunks_mut::<32>();
+                let (blocks, _) = out.as_chunks_mut::<16>();
                 write_u16_pairs(
                     l.as_chunks::<8>().0,
                     r.as_chunks::<8>().0,
@@ -308,7 +313,7 @@ impl Rg32fPlan {
             _ => 0,
         };
 
-        for (i, dst) in out[done * 8..].chunks_mut(32).enumerate() {
+        for (i, dst) in out[done * 4..].chunks_mut(16).enumerate() {
             let i = done / 4 + i;
             let l = left.quad(i);
             // A missing second term contributes -0, the additive identity for
@@ -366,7 +371,7 @@ impl Formula {
 fn write_u16_pairs(
     left: &[[u8; 8]],
     right: &[[u8; 8]],
-    blocks: &mut [[u8; 32]],
+    blocks: &mut [[u8; 16]],
     bands: [Band; 2],
     sentinel: [V; 2],
     formula: &Formula,
@@ -423,7 +428,7 @@ fn write_u16_pairs(
 fn write_pairs(
     left: &[[u8; 8]],
     right: &[[u8; 8]],
-    blocks: &mut [[u8; 32]],
+    blocks: &mut [[u8; 16]],
     sentinel: [V; 2],
     evaluate: impl Fn(V, V, M) -> Quad,
 ) {
@@ -432,31 +437,32 @@ fn write_pairs(
         let r = ops::from_four_u16(r);
         let ok = and(ne(l, sentinel[0]), ne(r, sentinel[1]));
         let q = evaluate(l, r, ok);
-        store_pairs(q.v, q.ok, dst);
+        store_words(q.v, q.ok, dst);
     }
 }
 
 #[inline(never)]
 fn write_f32_identity(
     rows: &[[u8; 32]],
-    blocks: &mut [[u8; 64]],
+    blocks: &mut [[u8; 32]],
     sentinel: f32,
     bounds: Option<(f32, f32)>,
 ) {
     let nd = splat(sentinel);
     match bounds {
+        // R32UI is bit-exact, so the identity copy keeps -0.0 like the VM.
         None if sentinel.is_nan() => write_f32_blocks(rows, blocks, |raw| Quad {
-            v: add(raw, splat(0.)),
+            v: raw,
             ok: finite(raw),
         }),
         None => write_f32_blocks(rows, blocks, |raw| Quad {
-            v: add(raw, splat(0.)),
+            v: raw,
             ok: and(ne(raw, nd), finite(raw)),
         }),
         // Finite ordered bounds map both infinities to a valid endpoint.
         // NaN is the only nonfinite input that remains nonfinite.
         Some((lo, hi)) => write_f32_blocks(rows, blocks, |raw| Quad {
-            v: ordered_clamp(ops::positive_zero(raw), lo, hi),
+            v: ordered_clamp(raw, lo, hi),
             ok: and(ne(raw, nd), ops::eq(raw, raw)),
         }),
     }
@@ -474,16 +480,16 @@ fn ordered_clamp(v: V, lo: f32, hi: f32) -> V {
 }
 
 #[inline(always)]
-fn write_f32_blocks(rows: &[[u8; 32]], blocks: &mut [[u8; 64]], evaluate: impl Fn(V) -> Quad) {
+fn write_f32_blocks(rows: &[[u8; 32]], blocks: &mut [[u8; 32]], evaluate: impl Fn(V) -> Quad) {
     for (src, dst) in rows.iter().zip(blocks) {
         for (src, dst) in src
             .as_chunks::<16>()
             .0
             .iter()
-            .zip(dst.as_chunks_mut::<32>().0)
+            .zip(dst.as_chunks_mut::<16>().0)
         {
             let q = evaluate(from_f32(src));
-            store_pairs(q.v, q.ok, dst);
+            store_words(q.v, q.ok, dst);
         }
     }
 }
