@@ -103,6 +103,7 @@
         <button id="native" aria-pressed="true">Native Mesh · GPU</button>
         <button id="patches" aria-pressed="false">Screen Patches · CPU</button>
       </div>
+      <div id="gpuProfile"></div>
       <div class="badge" id="fallback" role="status" hidden></div>
       <div>
         <label for="scene">Scene</label>
@@ -180,7 +181,7 @@
       <div>
         <label for="slow">Slow-Mo</label>
         <select id="slow"><option value="off">Off</option><option value="net1">Net 1 Mbps</option>
-          <option value="net02">Net 0.2 Mbps</option><option value="paced">Paced reveal · 1 strip / 2 frames</option>
+          <option value="net02">Net 0.2 Mbps</option><option value="paced">Paced reveal · 0.25 ms upload budget</option>
           <option value="step">Step · click Step or press .</option></select>
         <div class="btns" id="slowBtns" style="margin-top:6px" hidden>
           <button id="replayBtn" class="secondary" type="button">Replay</button>
@@ -498,6 +499,11 @@
       return viewportBounds(cam.cx, cam.cy, cam.res, w, h);
     }
 
+    function displaySize() {
+      const [w, h] = getViewSize(), dpr = window.devicePixelRatio || 1;
+      return { width: Math.round(w*dpr), height: Math.round(h*dpr), dpr };
+    }
+
     function currentZoom() {
       return resolutionToZoom(cam.res);
     }
@@ -591,8 +597,7 @@
           ...expr,
           env: activeScene.env,
           bounds: getBounds(),
-          width: w,
-          height: h,
+          ...displaySize(),
           ...currentStyle(),
           arenaBytes: Number($("arena").value),
         });
@@ -614,8 +619,8 @@
       requestInspect();
       panPending=true;
       lastCameraMotion = performance.now();
-      const [width,height]=getViewSize();
-      client.setCamera(getBounds(), width, height, { reverseWheel });
+      const { width, height, dpr } = displaySize();
+      client.setCamera(getBounds(), width, height, { reverseWheel, dpr });
       client.scheduleRender(() => { submitViewport(false); return null; }, delayMs);
     }
 
@@ -941,9 +946,20 @@
     $("showGrid").onchange = () => { saveHash(); drawTileGrid(); };
     window.addEventListener("resize", () => scheduleSubmit(120));
 
+    let tier = "";
+    function showGpu(p) {
+      if (p.tier) tier = p.tier;
+      const status = p.effectiveDpr ? ` · ${p.effectiveDpr.toFixed(2)}× DPR` : "";
+      const taps = mode === "native" && p.maxTaps ? ` · ${p.maxTaps} taps` : "";
+      $("gpuProfile").textContent = tier + " · " + fmtBytes(p.gpuBudgetBytes) + status + taps;
+    }
+    client.on("restored", showGpu);
+    client.on("quality", showGpu);
+    client.on("context", m => { $("status").textContent = m.reason ?? "WebGL context " + m.state; });
     function showProof(m) {
       const p = m.proof;
       if (!p) return;
+      showGpu(p);
       $("cpu").textContent = p.wasmCpuMs.toFixed(1) + " ms";
       $("warp").textContent = p.warpPx.toLocaleString() + " px · " + p.warpCalls + " calls";
       if (mode === "native") {
@@ -964,7 +980,7 @@
     client.on("fallback", (m) => {
       mode = client.mode;
       modeControls();
-      $("fallback").textContent = "Screen Patches · Source bands use different native grids";
+      $("fallback").textContent = "Screen Patches · " + m.reason;
       $("fallback").title = m.reason;
       $("fallback").hidden = false;
       drawTileGrid();
@@ -992,13 +1008,15 @@
       drawTileGrid();
     });
     client.on("view", (m) => {
+      if (mode !== client.mode) { mode = client.mode; modeControls(); $("fallback").hidden = true; }
       showProof(m);
       const deflate = ["tilted", "s2-sf", "s2-sf-rgb", "nlcd-5070"].includes($("scene").value);
       $("codec").textContent = (activeScene.custom ? "COG" : deflate ? "Deflate" : "LZW") +
         (activeScene.rgb ? " · RGB" : "") + " · " +
         (m.rowStreaming ? "row-streaming" : "block-at-once");
     });
-    client.on("ready", () => {
+    client.on("ready", m => {
+      showGpu(m);
       if (fitOnReady) {
         fitOnReady = false;
         loadCustom(activeScene.sources, { expr: $("exprInput").value.trim(), keepStyle: hash.vmin !== null });

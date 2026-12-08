@@ -5,6 +5,7 @@
 
 import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker } from "./fetch_timing.mjs";
+import { createTexture, NativeBudgetError, linkProgram, GpuLedger } from "./gl_native.js";
 
 const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
@@ -70,7 +71,20 @@ let nativeMode = false;
 let lastQuery = null;
 let sketchReady = false;
 let rampColors = [];
-let contextLost = false;
+let contextState = "active", hidden = false, generation = 0;
+let restorePending = false;
+const ledger = new GpuLedger();
+let byteCap, bufferBytes = 0;
+let capabilities, deviceProfile;
+const tapLevels = [24, 12, 6, 1];
+const scales = [1, 0.85, 0.7, 0.55];
+const intervals = [], queries = [];
+let qualityChanged = false, timerExt, vsync = 1000 / 60;
+let lastFrameStart = -Infinity, lastFrameEnd = -Infinity;
+let level = 0, frameMs = 16, fastFrames = 0, slowFrames = 0;
+let uploadMs = 0, stripMs = 0, frameUploads = 0, idleTimer = 0;
+let fullWidth = 1, fullHeight = 1, dpr = 1;
+let frameId, labelTimer, pumpTimer;
 const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
 let meshOverlay = true;
@@ -86,39 +100,162 @@ let panDrawPending = false;
 let previewMs = 0;
 let wasmCpuMs = 0;
 
+function fitScale(w, h, pixels) {
+  const max = Number(capabilities.maxTextureSize) || Infinity;
+  return Math.min(1, Math.min(max, Math.max(1, pixels)) / Math.max(w, h), Math.sqrt(Math.max(1, pixels) / (w*h)));
+}
+
+function sizeNative(maxDrawable = Infinity) {
+  // Keep room for a tile working set. Apply the quality multiplier *after*
+  // fitting the base size, so it still saves work on a budget-limited display.
+  const base = fitScale(fullWidth, fullHeight, byteCap / 16);
+  const free = Math.min(maxDrawable, byteCap - (ledger.bytes - bufferBytes));
+  const scale = Math.min(base * scales[level], fitScale(fullWidth, fullHeight, free / 8));
+  resize(Math.max(1, Math.floor(fullWidth * scale)), Math.max(1, Math.floor(fullHeight * scale)));
+}
+function quality() {
+  const dprScale = canvas.width / fullWidth;
+  return { maxTaps: tapLevels[level], dprScale, effectiveDpr: dpr * dprScale, frameMs };
+}
+function setLevel(next) {
+  if (next === level) return;
+  level = next;
+  slowFrames = fastFrames = 0;
+  native.maxTaps = tapLevels[level];
+  qualityChanged = true;
+  requestDraw();
+}
+
+function observeFrame(cost, period) {
+  frameMs = cost;
+  slowFrames = cost > (period > 25 ? period * 1.25 : Math.max(16.6, period + 1)) ? slowFrames + 1 : 0;
+  fastFrames = cost < 12 ? fastFrames + 1 : 0;
+  if (slowFrames >= 2 && level < 3) setLevel(level + 1);
+  else if (fastFrames >= 90 && level > 0) setLevel(level - 1);
+}
+
+function discardQueries() {
+  for (const sample of queries) gl.deleteQuery(sample.query);
+  queries.length = 0;
+}
+function pollGpuTime() {
+  if (!timerExt) return;
+  if (gl.getParameter(timerExt.GPU_DISJOINT_EXT)) return discardQueries();
+  while (queries.length && gl.getQueryParameter(queries[0].query, gl.QUERY_RESULT_AVAILABLE)) {
+    const { query, qualityLevel, upload, cpu } = queries.shift();
+    const ms = gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6;
+    gl.deleteQuery(query);
+    if (qualityLevel === level && ms > 0) observeFrame(Math.max(ms, cpu) + upload, vsync);
+  }
+}
+function uploadBudgetSpent(paced) {
+  const budget = paced ? 0.25 : 4 / (level + 1);
+  // Only a probed renderer submits GPU work. Minimal host adapters can
+  // synchronously consume a range without providing a display frame clock.
+  return capabilities.tested && frameUploads > 0 && uploadMs + stripMs >= budget;
+}
+function resetFrames() {
+  if (framePending) globalThis.cancelAnimationFrame?.(frameId);
+  framePending = false;
+  clearTimeout(labelTimer);
+  clearTimeout(idleTimer);
+  frameUploads = uploadMs = stripMs = labelsDue = 0;
+  fastFrames = slowFrames = level = 0;
+  frameMs = 16;
+  qualityChanged = false;
+  intervals.length = 0;
+  vsync = 1000 / 60;
+  discardQueries();
+  lastFrameStart = lastFrameEnd = -Infinity;
+  panDrawPending = false;
+}
+
 function resize(width, height) {
-  if (canvas.width !== width) canvas.width = width;
-  if (canvas.height !== height) canvas.height = height;
+  if (canvas.width === width && canvas.height === height) return;
+  // Shrink first when rotating. The intermediate drawing buffer counts too.
+  function set(axis, size) {
+    if (canvas[axis] === size) return;
+    canvas[axis] = size;
+    const bytes = gl ? (canvas.width || 0) * (canvas.height || 0) * 8 : 0;
+    ledger.account(bytes - bufferBytes);
+    bufferBytes = bytes;
+  }
+  if (height < canvas.height) set("height", height);
+  set("width", width);
+  set("height", height);
 }
 
 function requestDraw() {
-  if (framePending || contextLost) return;
+  if (framePending || contextState !== "active" || hidden) return;
   framePending = true;
-  requestAnimationFrame(() => {
+  const epoch = generation, requested = performance.now();
+  frameId = requestAnimationFrame(() => {
+    if (epoch !== generation || contextState !== "active" || hidden) return;
     framePending = false;
-    if (contextLost) return;
+    const uploadWork = uploadMs;
+    uploadMs = frameUploads = 0;
     if (!nativeMode || !native || !curBounds) {
       if (gl && (frontBounds || backBounds)) presentFrame(false);
       return;
     }
+    pollGpuTime();
+    sizeNative();
+    if (qualityChanged) {
+      qualityChanged = false;
+      self.postMessage({ type: "quality", gpuBudgetBytes: byteCap, ...quality() });
+    }
     const start = performance.now();
-    const { labels, flashing } = native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
+    const query = timerExt && queries.length < 4 ? gl.createQuery() : null;
+    if (query) gl.beginQuery(timerExt.TIME_ELAPSED_EXT, query);
+    let frame;
+    try {
+      frame = native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
+    } finally {
+      if (query) {
+        gl.endQuery(timerExt.TIME_ELAPSED_EXT);
+        queries.push({ query, qualityLevel: level, upload: uploadWork, cpu: performance.now() - start });
+      }
+    }
+    const { flashing } = frame;
     lastDrawMs = performance.now() - start;
+    const work = lastDrawMs + uploadWork, interval = start - lastFrameStart;
+    const backlogged = requested <= lastFrameEnd + vsync && interval < 250;
+    if (level === 0 && backlogged && interval >= 5 && interval <= 35 && work < 0.9 * interval) {
+      if (intervals.length === 9) intervals.shift();
+      intervals.push(interval);
+      vsync = intervals.toSorted((a, b) => a - b)[intervals.length >> 1];
+    }
+    if (!timerExt) {
+      // A queued redraw can reveal asynchronous GPU backpressure. Exclude
+      // the time before the request and require a missed display interval.
+      const wait = Math.min(interval, start - requested);
+      const delayed = backlogged && wait > 1.25 * vsync && (intervals.length >= 3 || wait > 42);
+      observeFrame(Math.max(work, delayed ? wait : 0), vsync);
+    }
+    lastFrameStart = start;
     if (panDrawPending) {
       previewMs = lastDrawMs;
       panDrawPending = false;
     }
     if (start >= labelsDue) {
       labelsDue = start + 100;
-      self.postMessage({ type: "manifestLabels", labels });
+      self.postMessage({ type: "manifestLabels", labels: frame.labels });
     } else if (!flashing && meshOverlay) {
       clearTimeout(labelTimer);
-      labelTimer = setTimeout(requestDraw, labelsDue - start + 1);
+      labelTimer = setTimeout(() => { if (generation === epoch) requestDraw(); }, labelsDue - start + 1);
     }
+    currentRun?.onFrame?.();
+    lastFrameEnd = performance.now();
     if (flashing) requestDraw();
+    clearTimeout(idleTimer);
+    if (level && !flashing) {
+      idleTimer = setTimeout(() => {
+        if (generation === epoch && nativeMode && native && !hidden && !framePending) setLevel(level - 1);
+      }, 500);
+    }
   });
 }
-let labelTimer = 0;
+
 
 function liveCounters() {
   wasm.rg_native_stats(handle, statsPtr);
@@ -134,7 +271,8 @@ function liveCounters() {
     firstBytes: s[10],
     blockLen: s[11],
     resident: native?.tiles.size ?? 0,
-    gpuBytes: native?.bytes ?? 0,
+    gpuBytes: ledger.bytes, peakGpuBytes: ledger.peak, gpuBudgetBytes: byteCap,
+    generation, ...quality(),
     lookupBytes: native?.cpuBytes ?? 0,
     cells: native?.cells,
     drawMs: previewMs,
@@ -199,22 +337,7 @@ function initWebGL2(offscreen) {
     }
   `;
 
-  const compile = (type, src) => {
-    const sh = ctx.createShader(type);
-    ctx.shaderSource(sh, src);
-    ctx.compileShader(sh);
-    if (!ctx.getShaderParameter(sh, ctx.COMPILE_STATUS)) {
-      throw new Error(ctx.getShaderInfoLog(sh) || "shader compile failed");
-    }
-    return sh;
-  };
-  const prog = ctx.createProgram();
-  ctx.attachShader(prog, compile(ctx.VERTEX_SHADER, vsSrc));
-  ctx.attachShader(prog, compile(ctx.FRAGMENT_SHADER, fsSrc));
-  ctx.linkProgram(prog);
-  if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
-    throw new Error(ctx.getProgramInfoLog(prog) || "program link failed");
-  }
+  const prog = linkProgram(ctx, vsSrc, fsSrc);
   ctx.useProgram(prog);
   ctx.uniform1i(ctx.getUniformLocation(prog, "u_back"), 0);
   ctx.uniform1i(ctx.getUniformLocation(prog, "u_mask"), 1);
@@ -230,34 +353,50 @@ function initWebGL2(offscreen) {
   return ctx;
 }
 
-function createTex(internalFormat, width, height) {
-  const t = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, t);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, width, height);
-  return t;
+function createTex(format, width, height) {
+  return createTexture(gl, format, width, height);
 }
 
 function clearTex(tex) {
   const fb = gl.createFramebuffer();
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-  if (ok) {
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!fb) return false;
+  try {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    if (ok) {
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    return ok;
+  } finally {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fb);
   }
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.deleteFramebuffer(fb);
-  return ok;
 }
 
-function ensureTextures(width, height, preserveFront) {
-  canvas.width = width;
-  canvas.height = height;
+function releasePatchTextures() {
+  for (const [texture, bpp] of [[frontTex, 4], [backTex, 4], [backMaskTex, 1]]) {
+    if (texture) {
+      gl.deleteTexture(texture);
+      ledger.account(-glTexW * glTexH * bpp);
+    }
+  }
+  frontTex = backTex = backMaskTex = null;
+  frontBounds = backBounds = maskFillBuf = null;
+  glTexW = glTexH = 0;
+}
+
+function ensureTextures(width, height, preserveFront, scalable) {
+  if (gl) {
+    if (byteCap < 17) throw Error("GPU budget cannot fit one Screen Patches pixel");
+    const scale = fitScale(width, height, byteCap / 17);
+    if (scale < 1 && !scalable) throw Error("Requested raster exceeds the GPU output budget");
+    width = Math.max(1, Math.floor(width * scale));
+    height = Math.max(1, Math.floor(height * scale));
+    if (glTexW !== width || glTexH !== height) releasePatchTextures();
+  }
+  resize(width, height);
   if (!gl) {
     if (ctx2d && !preserveFront) {
       ctx2d.fillStyle = "#0b0f17";
@@ -267,17 +406,22 @@ function ensureTextures(width, height, preserveFront) {
   }
   gl.viewport(0, 0, width, height);
   if (glTexW !== width || glTexH !== height || !backTex || !frontTex || !backMaskTex) {
-    if (frontTex) gl.deleteTexture(frontTex);
-    if (backTex) gl.deleteTexture(backTex);
-    if (backMaskTex) gl.deleteTexture(backMaskTex);
-    frontTex = createTex(gl.RGBA8, width, height);
-    backTex = createTex(gl.RGBA8, width, height);
-    backMaskTex = createTex(gl.R8, width, height);
     glTexW = width;
     glTexH = height;
-    frontBounds = null;
-    if (!clearTex(frontTex) || !clearTex(backTex) || !clearTex(backMaskTex)) {
-      throw new Error(`WebGL2 texture allocation failed for ${width}x${height}`);
+    try {
+      frontTex = createTex(gl.RGBA8, width, height);
+      ledger.account(width * height * 4);
+      backTex = createTex(gl.RGBA8, width, height);
+      ledger.account(width * height * 4);
+      backMaskTex = createTex(gl.R8, width, height);
+      ledger.account(width * height);
+      frontBounds = null;
+      if (!clearTex(frontTex) || !clearTex(backTex) || !clearTex(backMaskTex)) {
+        throw new Error(`WebGL2 texture allocation failed for ${width}x${height}`);
+      }
+    } catch (error) {
+      releasePatchTextures();
+      throw error;
     }
   } else {
     clearTex(backTex);
@@ -306,7 +450,7 @@ function computeBoundsXf(srcBounds, viewBounds) {
 }
 
 function presentFrame(backOnly = false) {
-  if (!gl) return;
+  if (!gl || hidden || contextState !== "active") return;
   gl.useProgram(glProg);
   gl.bindVertexArray(null);
   gl.viewport(0,0,canvas.width,canvas.height);
@@ -414,7 +558,7 @@ function retireRun() {
         const count = wasm.rg_native_completed_tiles(handle, ptr, capacity);
         for (const id of new Uint32Array(memory.buffer, ptr, count)) {
           const t = native.visible[id];
-          if (t.genRows === t.h) t.complete = true;
+          if (t && t.genRows === t.h) t.complete = true;
         }
       } finally {
         wasm.rg_free(ptr, 4 * capacity);
@@ -422,6 +566,8 @@ function retireRun() {
     }
     native.streaming = false;
   }
+  clearTimeout(pumpTimer);
+  currentRun?.releaseGate?.();
   currentRun = null;
   sketchReady = false;
   activeRunId++;
@@ -533,7 +679,7 @@ function exactAt(x, y) {
 // Value @ cursor: the exact drawn R32UI texel (native GPU mode, scalar layers) plus the engine
 // readout. Pure reads: no draw is requested and no query is touched.
 function inspectAt(x, y) {
-  const gpu = nativeMode && native && !contextLost ? native.lookup(x, y) : null;
+  const gpu = nativeMode && native && contextState === "active" ? native.lookup(x, y) : null;
   return { gpu, exact: exactAt(x, y) };
 }
 
@@ -543,7 +689,7 @@ async function probe(msg) {
   const fail = (message) => self.postMessage({ type: "probeError", seq: msg.seq, message });
   try {
     if (!wasm) await ensureWasm();
-    if (contextLost) throw Error("WebGL context lost");
+    if (contextState !== "active") throw Error("WebGL context lost");
     const sources = msg.sources;
     if (!Array.isArray(sources) || !sources.length || sources.length > MAX_INPUTS) {
       throw Error(`probe needs 1..${MAX_INPUTS} source URLs`);
@@ -623,15 +769,69 @@ async function probe(msg) {
 
 async function submit(msg) {
   lastQuery = msg;
-  if (contextLost) return;
+  if (contextState === "failed") {
+    restorePending = true;
+    return restoreContext();
+  }
+  if (contextState !== "active" || hidden) return;
+  const epoch = generation;
   try {
     if (!wasm) await ensureWasm();
-    if (msg !== lastQuery || contextLost) return;
-    runQuery(msg);
+    if (msg !== lastQuery || epoch !== generation || hidden) return;
+    if (msg.type === "nativeTiles3857" && capabilities.reason) {
+      fallback(msg, capabilities.reason);
+    } else runQuery(msg);
   } catch (err) {
+    if (msg !== lastQuery || epoch !== generation || hidden) return;
     abortActive();
     self.postMessage({ type: "error", message: err.message });
   }
+}
+
+function fallback(msg, reason) {
+  self.postMessage({ type: "fallback", reason });
+  runQuery({ ...msg, type: "viewport3857", slowMo: "off" });
+}
+
+function openContext() {
+  // The transferred canvas may arrive at an arbitrarily large device DPR.
+  // Defer allocating its drawable until limits and the query size are known.
+  canvas.width = canvas.height = 1;
+  gl = initWebGL2(canvas);
+  bufferBytes = gl ? 8 : 0;
+  ledger.account(bufferBytes);
+  timerExt = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
+  if (!timerExt?.TIME_ELAPSED_EXT) timerExt = null;
+  capabilities = NativeRenderer.capabilities(gl, deviceProfile, ledger);
+  byteCap = capabilities.gpuBudgetBytes;
+}
+function setContext(state, reason) {
+  contextState = state;
+  self.postMessage({ type: "context", state, generation, reason });
+}
+
+function restoreContext() {
+  if (!restorePending || hidden) return;
+  restorePending = false;
+  setContext("restoring");
+  try {
+    openContext();
+    if (!gl) throw Error("Restored WebGL2 context unavailable");
+    setContext("active");
+    reportReady("restored");
+    if (lastQuery) void submit(lastQuery);
+  } catch (error) {
+    if (glProg) gl?.deleteProgram(glProg);
+    glProg = gl = null;
+    ledger.account(-bufferBytes);
+    bufferBytes = 0;
+    setContext("failed", error.message);
+  }
+}
+
+function reportReady(type) {
+  self.postMessage({ type, renderer: gl ? "webgl2" : "2d", capabilities,
+    tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }
 
 self.onmessage = async (ev) => {
@@ -640,7 +840,8 @@ self.onmessage = async (ev) => {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
     try {
-      gl = initWebGL2(canvas);
+      deviceProfile = msg.deviceProfile;
+      openContext();
     } catch (e) {
       self.postMessage({ type: "error", message: "WebGL2 init failed: " + e.message });
       return;
@@ -651,21 +852,43 @@ self.onmessage = async (ev) => {
     if (gl) {
       canvas.addEventListener("webglcontextlost", (event) => {
         event.preventDefault();
-        contextLost = true;
-        // All objects belonging to this context are invalid, including cached meshes.
-        native = null;
+        if (contextState === "lost") return;
+        generation++;
+        restorePending = false;
+        setContext("lost");
+        resetFrames();
         abortActive();
-        frontTex = backTex = backMaskTex = null;
-        frontBounds = backBounds = null;
+        native?.dispose();
+        native = null;
+        releasePatchTextures();
+        gl?.useProgram(null);
+        if (glProg) gl.deleteProgram(glProg);
+        ledger.account(-bufferBytes);
+        bufferBytes = 0;
+        glProg = gl = null;
       });
       canvas.addEventListener("webglcontextrestored", () => {
-        gl = initWebGL2(canvas);
-        contextLost = false;
-        if (lastQuery) void submit(lastQuery);
+        if (contextState !== "lost" && contextState !== "failed") return;
+        restorePending = true;
+        restoreContext();
       });
     }
     await ensureWasm();
-    self.postMessage({ type: "ready", renderer: gl ? "webgl2" : "2d" });
+    reportReady("ready");
+    return;
+  }
+  if (msg.type === "visibility") {
+    if (hidden === Boolean(msg.hidden)) return;
+    hidden = Boolean(msg.hidden);
+    if (!hidden && restorePending) return restoreContext();
+    if (contextState !== "active") return;
+    if (hidden) {
+      generation++;
+      resetFrames();
+      abortActive();
+      native?.trim(curBounds);
+      releasePatchTextures();
+    } else if (lastQuery) await submit(lastQuery);
     return;
   }
   if (msg.type === "cancel") {
@@ -683,7 +906,16 @@ self.onmessage = async (ev) => {
     }
     panDrawPending = nativeMode;
     curBounds = msg.bounds;
-    resize(msg.width ?? canvas.width, msg.height ?? canvas.height);
+    if (msg.width && msg.height) {
+      if (nativeMode) {
+        fullWidth = msg.width;
+        fullHeight = msg.height;
+        dpr = Math.max(1, msg.dpr ?? dpr);
+      } else if (gl && contextState === "active" && !hidden) {
+        const scale = fitScale(msg.width, msg.height, (byteCap - glTexW * glTexH * 9) / 8);
+        resize(Math.max(1, Math.floor(msg.width * scale)), Math.max(1, Math.floor(msg.height * scale)));
+      }
+    }
     requestDraw();
     return;
   }
@@ -696,7 +928,7 @@ self.onmessage = async (ev) => {
         lastQuery.discrete = null;
       }
       Object.assign(lastQuery, msg.style);
-      if (native && !contextLost) {
+      if (native && contextState === "active" && !hidden && nativeMode) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
         updateStyle(lastQuery);
@@ -729,11 +961,18 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "testContextLoss" && gl) {
     const loss = gl.getExtension("WEBGL_lose_context");
-    canvas.addEventListener("webglcontextlost", () => setTimeout(() => loss.restoreContext(), 10), {once:true});
+    canvas.addEventListener("webglcontextlost", () => {
+      const epoch = generation;
+      setTimeout(() => { if (contextState !== "active" && epoch === generation) loss.restoreContext(); }, 10);
+    }, {once:true});
     loss.loseContext();
     return;
   }
-  if (testHooks && msg.type === "readPixels" && nativeMode && native) {
+  if (testHooks && msg.type === "readPixels" && (hidden || contextState !== "active" || !nativeMode || !native)) {
+    self.postMessage({ type: "pixelsUnavailable", reason: "Native framebuffer unavailable" });
+    return;
+  }
+  if (testHooks && msg.type === "readPixels" && nativeMode && native && !hidden && contextState === "active") {
     native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -746,7 +985,7 @@ self.onmessage = async (ev) => {
       bounds: curBounds,
       counters: liveCounters(), totals,
       activeControllers: activeControllers.size,
-      tiles: native.visible.map((t) => ({ key: t.key, rows: t.readyRows })),
+      tiles: native.visible.filter(Boolean).map((t) => ({ key: t.key, rows: t.readyRows })),
     }, [pixels.buffer]);
     return;
   }
@@ -812,7 +1051,7 @@ function runQuery(msg) {
     // Submit atomically so the engine can match even newly started shared GETs.
     if (handle && wasm.rg_arena_used(handle) > msg.arenaBytes) wasm.rg_supersede_active(handle);
   }
-  const runId = activeRunId;
+  const runId = activeRunId, epoch = generation;
   lastNetError = "";
 
   const {
@@ -824,8 +1063,6 @@ function runQuery(msg) {
     ifd = 0,
     x0 = 0,
     y0 = 0,
-    width,
-    height,
     bounds = null,
     z = 0,
     tx = 0,
@@ -845,6 +1082,11 @@ function runQuery(msg) {
   }
 
   const isRgb = Array.isArray(rgbIrBytes) && rgbIrBytes.length === 3;
+  let { width, height } = msg;
+  byteCap = Math.min(msg.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
+  fullWidth = width;
+  fullHeight = height;
+  dpr = Math.max(1, msg.dpr ?? 1);
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
   nativeMode = type === "nativeTiles3857";
@@ -863,9 +1105,22 @@ function runQuery(msg) {
   const bindings = srcIds.flatMap((id, i) => [id, msg.inputs?.[i].band ?? 0]);
   if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
-    native ??= new NativeRenderer(gl, createTex);
+    releasePatchTextures();
+    if (byteCap < 1032) return fallback(msg, "GPU budget cannot fit the native LUT and tile");
+    sizeNative();
+    try {
+      native ??= new NativeRenderer(gl, createTex, capabilities, ledger);
+    } catch (error) {
+      capabilities.reason = error.message;
+      return fallback(msg, error.message);
+    }
+    native.byteCap = byteCap;
+    native.maxTaps = tapLevels[level];
     meshOverlay = msg.mesh ?? true;
-    resize(width, height);
+    if (capabilities.tier !== "desktop") {
+      width = Math.max(1, Math.round(width / dpr));
+      height = Math.max(1, Math.round(height / dpr));
+    }
     curBounds = bounds;
     const exprKey = isRgb
       ? `${replay}/rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
@@ -881,12 +1136,18 @@ function runQuery(msg) {
       discrete: msg.discrete ?? null,
       rgbIrBytes,
     });
-    native.byteCap = msg.gpuBytes ?? native.defaultByteCap;
-    wasm.rg_set_native_gpu_budget(handle, native.byteCap);
+    // The wire planner charges each tile a private uint16 index array. A
+    // regular grid's indices cost at most half its vertices. Let the exact
+    // resident-set check try that shared-grid saving before lowering the IFD.
+    const tileBudget = byteCap - 1024 - 8;
+    wasm.rg_set_native_gpu_budget(handle, Math.max(1, msg.planBudget ?? Math.ceil(tileBudget * 1.5)));
   } else {
     native?.dispose();
     native = null;
-    ensureTextures(width, outH, isMap);
+    resetFrames();
+    ensureTextures(width, outH, isMap, isMap || type === "xyzTile");
+    width = canvas.width;
+    height = canvas.height;
     if (cold) {
       frontBounds = null;
       if (frontTex) clearTex(frontTex);
@@ -1088,7 +1349,15 @@ function runQuery(msg) {
   let lastProgressPost = 0;
   let done = false;
 
-  let viewSeen = false, stripBytes = 0, frameQuota = 1, paceGate = null;
+  let viewSeen = false, stripBytes = 0, paceGate = null, wakeGate;
+  function releaseGate() {
+    if (wakeGate) wakeGate();
+    wakeGate = paceGate = null;
+  }
+  function gateUploads() {
+    paceGate = new Promise(resolve => { wakeGate = resolve; });
+    requestDraw();
+  }
   const waitForSlice = async () => {
     while (paceGate && runId === activeRunId) await paceGate;
     if (slowMo === "step" && viewSeen && runId === activeRunId) {
@@ -1099,7 +1368,11 @@ function runQuery(msg) {
 
   const pumpOnce = () => {
     if (paceGate) return;
-    if (runId !== activeRunId || done) return;
+    if (epoch !== generation || runId !== activeRunId || done) return;
+    if (nativeMode && uploadBudgetSpent(slowMo === "paced")) {
+      gateUploads();
+      return;
+    }
     let dirty = false;
     while (true) {
       const pollStart = performance.now();
@@ -1151,7 +1424,11 @@ function runQuery(msg) {
       } else if (code === 6) {
         viewSeen = true;
         const ptr = wasm.rg_native_view_ptr(handle), len = wasm.rg_native_view_len(handle);
-        native.manifest(new Uint8Array(memory.buffer, ptr, len).slice());
+        native.manifest(new Uint8Array(memory.buffer, ptr, len), deficit => {
+          const before = bufferBytes;
+          sizeNative(before - deficit);
+          return before - bufferBytes;
+        });
         labelsDue = 0;
         requestDraw();
         self.postMessage({ type: "nativeView", rowStreaming: native.rowStreaming, proof: liveCounters() });
@@ -1166,7 +1443,12 @@ function runQuery(msg) {
           const pixels = format === 0
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
-          native.upload(desc, pixels);
+          const start = performance.now();
+          if (!native.upload(desc, pixels)) continue;
+          const work = performance.now() - start;
+          stripMs += 0.25 * (work - stripMs);
+          uploadMs += work;
+          frameUploads++;
           if (testHooks) {
             const error = gl.getError();
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
@@ -1195,13 +1477,8 @@ function runQuery(msg) {
             stripBytes,
           });
         }
-        if (slowMo === "paced" && --frameQuota === 0) {
-          paceGate = new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          paceGate.then(() => {
-            paceGate = null;
-            frameQuota = 1;
-            pump();
-          });
+        if (uploadBudgetSpent(slowMo === "paced")) {
+          gateUploads();
           break;
         }
       } else if (code === 3) {
@@ -1252,7 +1529,8 @@ function runQuery(msg) {
         break;
       } else if (code === 4) {
         if (dirty) presentFrame(!isMap);
-        setTimeout(pump, 0);
+        clearTimeout(pumpTimer);
+        pumpTimer = setTimeout(pump, 0);
         break;
       } else if (code === 5) {
         wasm.rg_last_fetch_info(handle, fetchInfoPtr);
@@ -1270,9 +1548,8 @@ function runQuery(msg) {
         const message = withNetCause(el > 0
           ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
           : "Engine returned failure state");
-        if (code === -2 && nativeMode) {
-          self.postMessage({ type: "fallback", reason: message });
-          void submit({ ...msg, type: "viewport3857", slowMo: "off" });
+        if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
+          fallback(msg, message);
           break;
         }
         if (viewSeen) { native.clear(); requestDraw(); }
@@ -1291,6 +1568,10 @@ function runQuery(msg) {
     } catch (err) {
       done = true;
       abortActive();
+      if (err instanceof NativeBudgetError) {
+        if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - bufferBytes) });
+        return fallback(msg, err.message);
+      }
       if (viewSeen) {
         native.clear();
         requestDraw();
@@ -1303,8 +1584,13 @@ function runQuery(msg) {
   const bytesPerMs = throttleMbps > 0 ? throttleMbps * 125 : 0;
   currentRun = {
     pump,
-    waitForSlice,
     measureNetwork: slowMo === "off" && !(throttleMbps > 0),
+    waitForSlice, releaseGate,
+    onFrame() {
+      if (!paceGate) return;
+      releaseGate();
+      pump();
+    },
     onBytes(n) { totalBytesIn += n; },
     get bytesPerMs() { return viewSeen ? bytesPerMs : 0; },
     get maxSlice() {
@@ -1322,7 +1608,8 @@ function runQuery(msg) {
 // Only unpaced transfers measure the network. A later paced run can still own the body.
 async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork) {
   const url = sourceIdToUrl.get(sourceId);
-  const ctrl = new AbortController();
+  const epoch = generation, ctrl = new AbortController();
+  const stale = () => epoch !== generation || ctrl.signal.aborted;
   activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
   let ticket;
@@ -1353,20 +1640,21 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
 
     currentRun?.pump(); // Headers can release sibling ranges while the first body streams.
     const reader = resp.body.getReader();
-    while (!ctrl.signal.aborted) {
+    while (!stale()) {
       const { value, done } = await reader.read();
-      if (ctrl.signal.aborted) return;
+      if (stale()) return;
       if (done) break;
 
       let pos = 0;
       while (pos < value.byteLength) {
+        if (stale()) return;
         const available = Math.min(INGEST_SLAB_BYTES, value.byteLength - pos);
         const owned = wasm.rg_foreground_bytes(handle, fetchId, available);
         const run = owned ? currentRun : null;
         if (run && !run.measureNetwork) measure = false;
         if (run) {
           await run.waitForSlice();
-          if (ctrl.signal.aborted) return;
+          if (stale()) return;
           if (currentRun !== run) continue;
         }
         const n = run ? Math.min(owned, run.maxSlice) : available;
@@ -1378,10 +1666,18 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         pos += n;
         run?.onBytes(n);
         currentRun?.pump();
-        if (ctrl.signal.aborted) return;
+        if (stale()) return;
         const bytesPerMs = run?.bytesPerMs;
         if (bytesPerMs && n / bytesPerMs >= 1) {
-          await new Promise(resolve => setTimeout(resolve, n / bytesPerMs));
+          await new Promise(resolve => {
+            const wake = () => {
+              clearTimeout(timer);
+              ctrl.signal.removeEventListener("abort", wake);
+              resolve();
+            };
+            const timer = setTimeout(wake, n / bytesPerMs);
+            ctrl.signal.addEventListener("abort", wake, { once: true });
+          });
         }
       }
     }
@@ -1397,7 +1693,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     wasm.rg_fetch_end(handle, fetchId, 1);
     currentRun?.pump();
   } catch (err) {
-    if (ctrl.signal.aborted) return;
+    if (stale()) return;
     // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
     if (err?.name === "TypeError") lastNetError = `network or CORS error: ${err.message}`;
     ctrl.abort();

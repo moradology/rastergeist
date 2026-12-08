@@ -7,6 +7,7 @@ const VERTEX_BYTES = 24; // vec2 offset high, vec2 offset low, vec2 pixel
 const BG = [0.043, 0.059, 0.090];
 const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
 const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
+// Both RGBA8 and R32UI use four bytes per texel, including the one-texel gutter.
 const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
 const vertex = `#version 300 es
 precision highp float;
@@ -38,6 +39,17 @@ void main() {
   v_px = a_px;
   gl_Position = vec4(relativePosition() * u_scale, 0., 1.);
 }`;
+const colorLookup = `// The highp integer fetch and XOR recover every finite binary32 bit pattern.
+// GLSL ES permits subnormal flushing once these bits enter the float pipeline.
+float decode(uint word) {
+  return uintBitsToFloat(word ^ 0x7f800000u);
+}
+int rampIndex(float value) {
+  return int(clamp((value-u_ramp.x)*u_ramp.y, 0., 255.));
+}
+vec4 lutColor(int index) {
+  return texelFetch(u_lut, ivec2(index, 0), 0);
+}`;
 const data = `#version 300 es
 precision highp float;
 precision highp int;
@@ -48,13 +60,10 @@ uniform sampler2D u_lut;
 uniform vec2 u_size, u_ramp;
 uniform vec3 u_bg;
 uniform float u_ready;
+uniform int u_max_taps;
 uniform bool u_bilinear, u_discrete;
 out vec4 color;
-// The highp integer fetch and XOR recover every finite binary32 bit pattern.
-// GLSL ES permits subnormal flushing once these bits enter the float pipeline.
-float decode(uint word) {
-  return uintBitsToFloat(word ^ 0x7f800000u);
-}
+${colorLookup}
 vec2 tap(ivec2 at, float weight) {
   uint word = texelFetch(u_tile, at + 1, 0).r;
   // Gutter validity comes from the neighbour's own arrived strip.
@@ -78,6 +87,7 @@ float centerValue() {
 // singular axis. Clipping each strip to the screen square preserves its
 // parallelogram footprint even when the Jacobian columns are nearly parallel.
 float footprint(vec2 dx, vec2 dy, float xx, float yy, float xy, float fallback) {
+  if (u_max_taps <= 1) return centerValue();
   if (xx < yy) {
     vec2 tmp = dx; dx = dy; dy = tmp;
   }
@@ -92,11 +102,13 @@ float footprint(vec2 dx, vec2 dy, float xx, float yy, float xy, float fallback) 
 
   // ES 3.0 permits dynamic loop bounds. Spend at most 24 bilinear samples.
   float width = length(minor)/a;
-  int ny = int(clamp(ceil(1.6*width), 1., 4.));
   float sigma = sqrt(.5*(xx+yy+spread)), extent = span*sigma;
+  // The near-magnification blend below also samples the center.
+  int budget = u_max_taps - (sigma < 1.15 ? 1 : 0);
+  int ny = min(budget, int(clamp(ceil(1.6*width), 1., 4.)));
   // Alternate single and paired samples on long thin footprints (16 x 1.5).
   bool alternate = ny == 2 && width < 1.2 && extent >= 8.;
-  int nx = alternate ? 16 : int(clamp(ceil(2.*extent), 1., float(min(16, 24/ny))));
+  int nx = alternate ? min(16, 2*budget/3) : int(clamp(ceil(2.*extent), 1., float(min(16, budget/ny))));
   float ds = span/float(nx);
   float invB = 1./max(b, 1.e-8);
   vec2 total = vec2(0.);
@@ -149,8 +161,8 @@ void main() {
     if (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy) value = centerValue();
     else value = footprint(dx, dy, xx, yy, xy, value);
   }
-  int index = int(clamp((value-u_ramp.x)*u_ramp.y, 0., 255.));
-  vec4 c = texelFetch(u_lut, ivec2(index,0), 0);
+  int index = rampIndex(value);
+  vec4 c = lutColor(index);
   color = vec4(mix(u_bg,c.rgb,c.a),1.);
 }`;
 const rgbaData = `#version 300 es
@@ -162,6 +174,7 @@ uniform vec2 u_size;
 uniform vec3 u_bg;
 uniform float u_ready;
 uniform bool u_bilinear;
+uniform int u_max_taps;
 out vec4 color;
 vec4 tap(ivec2 at, float weight) {
   vec4 px = texelFetch(u_tile, at + 1, 0);
@@ -175,7 +188,7 @@ void main() {
   vec4 px = texelFetch(u_tile, own + 1, 0);
   if (px.a < 0.5) { color = vec4(u_bg, 1.); return; }
   vec3 rgb = px.rgb;
-  if (u_bilinear) {
+  if (u_bilinear && u_max_taps > 1) {
     vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
     ivec2 i = ivec2(floor(q));
     vec2 f = fract(q);
@@ -210,25 +223,181 @@ void main() {
   if (color.a < .004) discard;
 }`;
 
-function program(gl, fragment, feedback = false) {
+export function linkProgram(gl, vs, fs, feedback = false) {
   const p = gl.createProgram();
-  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
-    const s = gl.createShader(type);
-    gl.shaderSource(s, source);
-    gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
-    gl.attachShader(p, s);
-    gl.deleteShader(s);
+  if (!p) throw Error("Cannot allocate GL program");
+  const shaders = [], attached = [];
+  let linked = false;
+  try {
+    for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const shader = gl.createShader(type);
+      if (!shader) throw Error("Cannot allocate GL shader");
+      shaders.push(shader);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+      gl.attachShader(p, shader);
+      attached.push(shader);
+    }
+    if (feedback) gl.transformFeedbackVaryings(p, ["gl_Position"], gl.INTERLEAVED_ATTRIBS);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+    linked = true;
+    return p;
+  } finally {
+    for (const shader of attached) gl.detachShader(p, shader);
+    for (const shader of shaders) gl.deleteShader(shader);
+    if (!linked) gl.deleteProgram(p);
   }
-  if (feedback) gl.transformFeedbackVaryings(p, ["gl_Position"], gl.INTERLEAVED_ATTRIBS);
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
-  const uniforms = {};
+}
+
+function program(gl, fragment, vertexSource = vertex, feedback = false) {
+  const p = linkProgram(gl, vertexSource, fragment, feedback);
+  const pass = { p };
   for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
     const name = gl.getActiveUniform(p, i).name;
-    uniforms[name] = gl.getUniformLocation(p, name);
+    pass[name] = gl.getUniformLocation(p, name);
   }
-  return { p, ...uniforms };
+  return pass;
+}
+
+// Exercise the production decode and palette lookup. The least significant mantissa bit
+// of -(65536 + 2^-7) selects LUT entry 97. A zeroed fetch, a mediump conversion
+// or a missing XOR produces a different pixel.
+function probe(gl, ledger) {
+  const maxTextureSize = gl.getParameter?.(gl.MAX_TEXTURE_SIZE);
+  const caps = { maxTextureSize, tested: false, reason: null };
+  // Lightweight geometry/retention test doubles have no numeric GL limits.
+  if (!Number.isFinite(maxTextureSize) && typeof gl.MAX_TEXTURE_SIZE !== "number") return caps;
+  const get = key => gl.getParameter(key);
+  const active = get(gl.ACTIVE_TEXTURE), viewport = get(gl.VIEWPORT);
+  const drawFbo = get(gl.DRAW_FRAMEBUFFER_BINDING), readFbo = get(gl.READ_FRAMEBUFFER_BINDING);
+  const current = get(gl.CURRENT_PROGRAM);
+  const disabled = [gl.SCISSOR_TEST, gl.BLEND, gl.DEPTH_TEST, gl.RASTERIZER_DISCARD].filter(k => gl.isEnabled(k));
+  const bindings = [];
+  let fbo, output, tile, lut, shader, guard;
+  try {
+    if (!(maxTextureSize >= 2048)) throw Error("MAX_TEXTURE_SIZE below 2048");
+    for (const stage of [gl.VERTEX_SHADER, gl.FRAGMENT_SHADER]) {
+      const fp = gl.getShaderPrecisionFormat(stage, gl.HIGH_FLOAT);
+      const ip = gl.getShaderPrecisionFormat(stage, gl.HIGH_INT);
+      caps.floatPrecision = fp?.precision;
+      caps.intRange = ip?.rangeMax;
+      if (!(fp?.precision >= 23 && fp.rangeMin >= 126 && fp.rangeMax >= 127 && ip?.rangeMin >= 31 && ip.rangeMax >= 30)) {
+        const name = stage === gl.VERTEX_SHADER ? "vertex" : "fragment";
+        throw Error("Insufficient " + name + " HIGH_FLOAT/HIGH_INT precision");
+      }
+    }
+    guard = program(gl, overlay, vertex, true);
+    caps.df64Verified = verifyDf64Guard(gl, guard, ledger);
+    if (!caps.df64Verified) throw Error("df64 TwoSum precision probe failed");
+    for (const k of disabled) gl.disable(k);
+    for (const unit of [gl.TEXTURE0, gl.TEXTURE1]) {
+      gl.activeTexture(unit);
+      bindings.push([unit, get(gl.TEXTURE_BINDING_2D)]);
+    }
+    shader = program(gl, `#version 300 es
+      precision highp float;
+      precision highp int;
+      uniform highp usampler2D u_tile;
+      uniform highp sampler2D u_lut;
+      uniform vec2 u_ramp;
+      out vec4 color;
+      ${colorLookup}
+      void main() {
+        color = lutColor(rampIndex(decode(texelFetch(u_tile, ivec2(0), 0).r)));
+      }`, `#version 300 es
+      void main() {
+        gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.);
+      }`);
+    gl.activeTexture(gl.TEXTURE0);
+    output = createTexture(gl, gl.RGBA8, 1, 1);
+    ledger?.account(4);
+    fbo = gl.createFramebuffer();
+    if (!fbo) throw Error("Cannot allocate probe framebuffer");
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, output, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error("Incomplete probe FBO");
+    tile = createTexture(gl, gl.R32UI, 1, 1);
+    ledger?.account(4);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RED_INTEGER, gl.UNSIGNED_INT,
+      new Uint32Array([0xc7800001 ^ 0x7f800000]));
+    gl.activeTexture(gl.TEXTURE1);
+    lut = createTexture(gl, gl.RGBA8, 256, 1);
+    ledger?.account(1024);
+    const expected = new Uint8Array([37, 149, 213, 255]);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 97, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, expected);
+    gl.useProgram(shader.p);
+    gl.uniform1i(shader.u_tile, 0);
+    gl.uniform1i(shader.u_lut, 1);
+    gl.uniform2f(shader.u_ramp, -65536.015625, 12416);
+    gl.viewport(0, 0, 1, 1);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const pixel = new Uint8Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    const error = gl.getError();
+    if (error !== gl.NO_ERROR || !expected.every((v, i) => pixel[i] === v)) {
+      throw Error("R32UI XOR decode / LUT readback failed (GL " + error + ", RGBA " + pixel + ")");
+    }
+    caps.tested = true;
+  } catch (error) {
+    caps.reason = error.message;
+  } finally {
+    gl.useProgram(current && gl.isProgram(current) ? current : null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawFbo);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFbo);
+    for (const [unit, texture] of bindings) {
+      gl.activeTexture(unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+    }
+    gl.activeTexture(active);
+    gl.viewport(...viewport);
+    for (const k of disabled) gl.enable(k);
+    if (guard) gl.deleteProgram(guard.p);
+    if (shader) gl.deleteProgram(shader.p);
+    if (fbo) gl.deleteFramebuffer(fbo);
+    if (output) { gl.deleteTexture(output); ledger?.account(-4); }
+    if (tile) { gl.deleteTexture(tile); ledger?.account(-4); }
+    if (lut) { gl.deleteTexture(lut); ledger?.account(-1024); }
+  }
+  return caps;
+}
+
+// Index 255 is reserved for primitive restart. The common 8-cell grid
+// has only 81 vertices, so single-byte indices preserve the exact topology.
+const gridWords = cells => (cells + 1) ** 2 <= 255 ? Uint8Array : Uint16Array;
+const LUT_BYTES = 256 * 4;
+export class GpuLedger {
+  bytes = 0;
+  peak = 0;
+  account(delta) {
+    this.bytes += delta;
+    this.peak = Math.max(this.peak, this.bytes);
+  }
+}
+export class NativeBudgetError extends Error {}
+
+function intersects(t, [x0, y0, x1, y1]) {
+  const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
+  return oy + top >= y0 && oy + bottom <= y1 &&
+    Math.ceil((x0 - ox - right) / WORLD) <= Math.floor((x1 - ox - left) / WORLD);
+}
+
+export function createTexture(gl, internalFormat, width, height) {
+  const t = gl.createTexture();
+  if (!t) throw Error("Cannot allocate GL texture");
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, width, height);
+    return t;
+  } catch (error) {
+    gl.deleteTexture(t);
+    throw error;
+  }
 }
 
 // Decode one R32UI tile word exactly as the data shader does (0 = nodata), widened to a double.
@@ -273,14 +442,20 @@ export function meshFromVertices(verts) {
 
 function buffer(gl, target, bytes) {
   const buf = gl.createBuffer();
-  gl.bindBuffer(target, buf);
-  gl.bufferData(target, bytes, gl.STATIC_DRAW);
-  return buf;
+  if (!buf) throw Error("Cannot allocate GL buffer");
+  try {
+    gl.bindBuffer(target, buf);
+    gl.bufferData(target, bytes, gl.STATIC_DRAW);
+    return buf;
+  } catch (error) {
+    gl.deleteBuffer(buf);
+    throw error;
+  }
 }
 
 // Probe the freshly linked overlay program before its first draw. X cancels the
 // high words exactly. Y needs TwoSum's lost half-ULP to round up by one ULP.
-function verifyDf64Guard(gl, pass) {
+function verifyDf64Guard(gl, pass, ledger) {
   if (gl.isContextLost() || gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE)) return false;
   const current = gl.getParameter(gl.CURRENT_PROGRAM);
   const array = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
@@ -290,11 +465,14 @@ function verifyDf64Guard(gl, pass) {
   const discard = gl.isEnabled(gl.RASTERIZER_DISCARD);
   const probeVao = gl.createVertexArray(), probeTf = gl.createTransformFeedback();
   const input = gl.createBuffer(), result = gl.createBuffer();
+  let inputBytes = 0, resultBytes = 0;
   try {
     if (!probeVao || !probeTf || !input || !result) return false;
     gl.bindVertexArray(probeVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, input);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([500000, 2 ** -24, 1 / 256, 0]), gl.STATIC_DRAW);
+    inputBytes = 16;
+    ledger?.account(inputBytes);
     for (let i = 0; i < 2; i++) {
       gl.enableVertexAttribArray(i);
       gl.vertexAttribPointer(i, 2, gl.FLOAT, false, 16, 8 * i);
@@ -302,6 +480,8 @@ function verifyDf64Guard(gl, pass) {
     gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, probeTf);
     gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, result);
     gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 16, gl.STREAM_READ);
+    resultBytes = 16;
+    ledger?.account(resultBytes);
     gl.useProgram(pass.p);
     gl.uniform2f(pass.u_origin_hi, -500000, 1);
     gl.uniform2f(pass.u_origin_lo, 1 / 128, 2 ** -25);
@@ -329,32 +509,74 @@ function verifyDf64Guard(gl, pass) {
     gl.deleteTransformFeedback(probeTf);
     gl.deleteVertexArray(probeVao);
     gl.deleteBuffer(input);
+    ledger?.account(-inputBytes);
     gl.deleteBuffer(result);
+    ledger?.account(-resultBytes);
   }
 }
 
 export class NativeRenderer {
-  constructor(gl, createTexture) {
+  static capabilities(gl, profile = {}, ledger) {
+    const caps = gl ? probe(gl, ledger) : { tested: false, reason: "WebGL2 unavailable" };
+    const nav = globalThis.navigator;
+    const memory = profile.deviceMemory ?? nav?.deviceMemory ?? Infinity;
+    const mobile = profile.mobile || profile.coarse || nav?.maxTouchPoints > 1 ||
+      nav?.userAgentData?.mobile || /Mobile|Android|iPad|iPhone/i.test(nav?.userAgent);
+    const size = Number(caps.maxTextureSize) || Infinity;
+    const mib = memory <= 2 || size <= 4096 ? 32 : mobile ? 48 : memory <= 4 || size <= 8192 ? 64 : 192;
+    caps.tier = mib === 32 ? "mobile-low" : mib <= 64 ? "mobile-mid" : "desktop";
+    caps.gpuBudgetBytes = mib * 1024 * 1024;
+    return caps;
+  }
+
+  constructor(gl, createTexture, caps, ledger) {
+    this.ledger = ledger ?? new GpuLedger();
+    this.ownsDrawable = !ledger;
     this.gl = gl;
+    this.syncDrawable();
+    caps ??= NativeRenderer.capabilities(gl, {}, this.ledger);
+    if (caps.reason) throw Error(caps.reason);
     this.texture = createTexture;
     this.data = program(gl, data);
-    this.rgbaData = program(gl, rgbaData);
-    this.overlay = program(gl, overlay, true);
-    this.df64Verified = verifyDf64Guard(gl, this.overlay);
-    this.lut = createTexture(gl.RGBA8, 256, 1);
+    try {
+      this.rgbaData = program(gl, rgbaData);
+      this.overlay = program(gl, overlay, vertex, true);
+      this.df64Verified = caps.df64Verified ?? false;
+      this.lut = createTexture(gl.RGBA8, 256, 1);
+    } catch (error) {
+      if (this.rgbaData) gl.deleteProgram(this.rgbaData.p);
+      if (this.overlay) gl.deleteProgram(this.overlay.p);
+      gl.deleteProgram(this.data.p);
+      throw error;
+    }
+    this.capabilities = caps;
+    this.maxTaps = 24;
+    this.drawTiles = [];
+    this.labelPool = [];
+    this.labels = [];
+    const renderer = this;
+    this.frame = { get labels() { return renderer.frameLabels(); }, flashing: false };
     this.tiles = new Map();
     this.shared = new Map();
     this.visible = [];
-    this.bytes = 0;
-    // CPU mirror for value @ cursor: each scalar tile's R32UI words plus an f64 mesh copy.
-    // Lifetime follows the GPU tile, so the GPU byte cap also bounds this memory. RGBA8
-    // (True-Color) tiles keep no mirror: their texels are stretched display bytes, so RGB
-    // inspection always goes through the engine (`rg_inspect_3857`).
+    this.bytes = this.sharedBytes = 0;
+    this.account(LUT_BYTES);
+    this.defaultByteCap = caps.gpuBudgetBytes;
     this.cpuBytes = 0;
-    this.defaultByteCap = 192 * 1024 * 1024;
     this.byteCap = this.defaultByteCap;
     this.isRgba = false;
   }
+
+  syncDrawable() {
+    if (!this.ownsDrawable) return;
+    const bytes = (this.gl.canvas?.width || 0) * (this.gl.canvas?.height || 0) * 8;
+    if (bytes !== this.drawableBytes) this.account(bytes - (this.drawableBytes ?? 0));
+    this.drawableBytes = bytes;
+  }
+
+  account(delta) { (this.ledger ??= new GpuLedger()).account(delta); }
+  get gpuBytes() { return this.ledger?.bytes ?? 0; }
+  get peakGpuBytes() { return this.ledger?.peak ?? 0; }
 
   layer(sources, expr, isRgba = false) {
     const rgba = Boolean(isRgba);
@@ -364,6 +586,7 @@ export class NativeRenderer {
         if (sources !== this.sources) this.evict(key, t);
         else this.dropTexture(t);
       }
+      this.rebuildDrawTiles();
     }
     this.sources = sources;
     this.expr = expr;
@@ -396,6 +619,7 @@ export class NativeRenderer {
     if (!t.tex) return;
     this.gl.deleteTexture(t.tex);
     this.bytes -= t.textureBytes;
+    this.account(-t.textureBytes);
     t.tex = t.edges = null;
     t.complete = false;
     t.genRows = t.readyRows = 0;
@@ -407,7 +631,7 @@ export class NativeRenderer {
   commit() {
     this.streaming = false;
     for (const t of this.visible) {
-      if (t.genRows === t.h) t.complete = true;
+      if (t && t.genRows === t.h) t.complete = true;
     }
   }
 
@@ -423,26 +647,71 @@ export class NativeRenderer {
     this.streaming = false;
     for (const [key, t] of this.tiles) this.evict(key, t);
     this.visible = [];
+    this.rebuildDrawTiles();
+    if (this.labels) this.labels.length = this.labelPool.length = 0;
   }
 
   dispose() {
     this.clear();
-    for (const g of this.shared.values()) this.gl.deleteBuffer(g.buffer);
     this.gl.deleteTexture(this.lut);
+    this.account(-LUT_BYTES);
+    this.lut = null;
     this.gl.deleteProgram(this.data.p);
     this.gl.deleteProgram(this.rgbaData.p);
     this.gl.deleteProgram(this.overlay.p);
   }
 
   evict(key, t) {
-    const gl = this.gl;
     this.dropTexture(t);
-    gl.deleteBuffer(t.vbo);
-    gl.deleteBuffer(t.ebo);
-    gl.deleteVertexArray(t.vao);
-    this.bytes -= t.geometryBytes;
-    this.dropMesh(t);
+    this.dropGeometry(t);
     this.tiles.delete(key);
+  }
+
+  dropGeometry(t) {
+    this.dropMesh(t);
+    const gl = this.gl;
+    gl.deleteVertexArray(t.vao ?? null);
+    if (t.vbo) {
+      gl.deleteBuffer(t.vbo);
+      this.account(-t.vertexBytes);
+    }
+    if (t.ebo) {
+      gl.deleteBuffer(t.ebo);
+      this.account(t.vertexBytes - t.geometryBytes);
+    }
+    t.vao = t.vbo = t.ebo = null;
+    this.bytes -= t.geometryBytes;
+    const grid = this.shared.get(t.cells);
+    if (grid && --grid.users === 0) {
+      gl.deleteBuffer(grid.buffer);
+      this.sharedBytes -= grid.bytes;
+      this.account(-grid.bytes);
+      this.shared.delete(t.cells);
+    }
+    t.geometryBytes = 0;
+    t.cells = undefined;
+  }
+
+  trim(bounds) {
+    for (const [key, t] of this.tiles) {
+      if (t.ifd !== this.ifd || !(bounds ? intersects(t, bounds) : this.visible.includes(t))) {
+        this.evict(key, t);
+      }
+    }
+    for (let i = 0; i < this.visible.length; i++) {
+      if (!this.visible[i]?.tex) this.visible[i] = null;
+    }
+    this.underlayIfd = null;
+    this.rebuildDrawTiles();
+  }
+
+  rebuildDrawTiles() {
+    const out = this.drawTiles ??= [];
+    out.length = 0;
+    if (this.underlayIfd != null) {
+      for (const t of this.tiles.values()) if (t.tex && t.ifd === this.underlayIfd) out.push(t);
+    }
+    for (const t of this.tiles.values()) if (t.tex && t.ifd === this.ifd) out.push(t);
   }
 
   grid(n) {
@@ -454,13 +723,18 @@ export class NativeRenderer {
           indices.push(a, b, c, a, c, d);
         }
       }
-      const words = Uint16Array.from(indices);
-      this.shared.set(n, { buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words), words });
+      const words = gridWords(n).from(indices);
+      this.shared.set(n, { buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words), words, users: 0, bytes: words.byteLength });
+      this.account(words.byteLength);
+      this.sharedBytes = (this.sharedBytes ?? 0) + words.byteLength;
     }
-    return this.shared.get(n);
+    const grid = this.shared.get(n);
+    grid.users++;
+    return grid;
   }
 
-  manifest(bytes) {
+  manifest(bytes, fitFramebuffer) {
+    this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
@@ -468,25 +742,64 @@ export class NativeRenderer {
     const indexBase = vertexBase + VERTEX_BYTES * word(20);
     // Reserve the new visible set before allocating. Evict offscreen results in
     // Map order so a pan never needs both full working sets at once.
-    const wanted = new Set();
-    let required = 0;
-    for (let i = 0; i < count; i++) {
-      const p = 24 + i * 80;
-      const key = [word(p + 4), word(p + 8), word(p + 12)].join("/");
-      wanted.add(key);
-      required += textureBytes(word(p + 16), word(p + 20)) + word(p + 44) * VERTEX_BYTES + word(p + 52) * 2;
-    }
-    if (required > this.byteCap) throw Error("Visible native tiles exceed the GPU cache budget");
-    let retained = required;
-    for (const [key, t] of this.tiles) {
-      if (!wanted.has(key)) retained += t.geometryBytes + (t.tex ? t.textureBytes : 0);
-    }
-    for (const [key, t] of this.tiles) {
-      if (retained <= this.byteCap) break;
-      if (!wanted.has(key)) {
-        retained -= t.geometryBytes + (t.tex ? t.textureBytes : 0);
-        this.evict(key, t);
+    const entries = [], wanted = new Set(), grids = new Map();
+    // Start with the final allocation for each requested tile, plus retained neighbours.
+    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0);
+    const charge = (bytes, cells, sign) => {
+      total += sign * bytes;
+      if (!(cells & 0x80000000)) {
+        const refs = (grids.get(cells) ?? 0) + sign;
+        if (refs === 0 || (refs === 1 && sign === 1)) total += sign * 6 * cells * cells * gridWords(cells).BYTES_PER_ELEMENT;
+        grids.set(cells, refs);
       }
+    };
+    const fits = () => total <= this.byteCap;
+    this.skipped = new Set();
+    for (let i = 0; i < count; i++) {
+      const p = 24 + i * 80, w = word(p + 16), h = word(p + 20);
+      if (Math.max(w, h) + 2 > this.capabilities?.maxTextureSize) {
+        if (word(p + 72) === 1) { this.skipped.add(word(p)); continue; }
+        throw new NativeBudgetError("Padded native tile exceeds MAX_TEXTURE_SIZE");
+      }
+      const key = [word(p + 4), word(p + 8), word(p + 12)].join("/");
+      entries.push({ key, w, h, id: word(p), cells: word(p + 76), underlay: word(p + 72) === 1,
+        bytes: textureBytes(w, h) + word(p + 44) * VERTEX_BYTES + (word(p + 76) & 0x80000000 ? word(p + 52) * 2 : 0) });
+      wanted.add(key);
+      const entry = entries.at(-1);
+      charge(entry.bytes, entry.cells, 1);
+    }
+    const offscreen = [];
+    for (const [key, t] of this.tiles) {
+      if (wanted.has(key)) continue;
+      const bytes = t.geometryBytes + (t.tex ? t.textureBytes : 0);
+      charge(bytes, t.cells, 1);
+      offscreen.push({ key, bytes, cells: t.cells });
+    }
+    const evictions = [];
+    for (const entry of offscreen) {
+      if (fits()) break;
+      evictions.push(entry.key);
+      charge(entry.bytes, entry.cells, -1);
+    }
+    for (const entry of entries) {
+      if (fits()) break;
+      if (!entry.underlay) continue;
+      this.skipped.add(entry.id);
+      if (this.tiles.has(entry.key)) evictions.push(entry.key);
+      charge(entry.bytes, entry.cells, -1);
+    }
+    if (!fits() && fitFramebuffer && total > this.byteCap) {
+      total -= fitFramebuffer(total - this.byteCap);
+    }
+    if (!fits()) throw new NativeBudgetError("Visible native tiles exceed the GPU cache budget");
+    for (const key of evictions) this.evict(key, this.tiles.get(key));
+    // Release every obsolete mesh before creating the first replacement. This
+    // also bounds transient usage when two visible meshes trade sizes.
+    for (const entry of entries) {
+      const t = this.tiles.get(entry.key);
+      if (!t) continue;
+      if (t.w !== entry.w || t.h !== entry.h) this.evict(entry.key, t);
+      else if (t.cells !== entry.cells) this.dropGeometry(t);
     }
     this.cells = word(4);
     this.underlayIfd = null;
@@ -497,6 +810,7 @@ export class NativeRenderer {
       const p = 24 + i * 80, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
       const w = word(p + 16), h = word(p + 20), key = [ifd, tx, ty].join("/");
       const nv = word(p + 44), ni = word(p + 52), cells = word(p + 76);
+      if (this.skipped.has(id)) { this.visible[id] = null; continue; }
       if (word(p + 72) === 1) this.underlayIfd = ifd;
       let t = this.tiles.get(key);
       if (!t) {
@@ -513,13 +827,10 @@ export class NativeRenderer {
           geometryBytes: 0,
           textureBytes: textureBytes(w, h),
         };
+        this.tiles.set(key, t);
       }
       // Indexed meshes carry a content key. A resident pan reuses both buffers.
       if (t.cells !== cells) {
-        gl.deleteVertexArray(t.vao ?? null);
-        gl.deleteBuffer(t.vbo ?? null);
-        gl.deleteBuffer(t.ebo ?? null);
-        this.bytes -= t.geometryBytes;
         t.origin = [dv.getFloat64(p + 24, true), dv.getFloat64(p + 32, true)];
         t.bbox = Array.from({ length: 4 }, (_, j) => dv.getFloat32(p + 56 + j * 4, true));
         const verts = new Float32Array(
@@ -529,26 +840,34 @@ export class NativeRenderer {
         );
         const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
         t.vao = gl.createVertexArray();
+        if (!t.vao) throw Error("Cannot allocate GL vertex array");
         gl.bindVertexArray(t.vao);
         t.vbo = buffer(gl, gl.ARRAY_BUFFER, verts);
+        t.vertexBytes = verts.byteLength;
+        t.geometryBytes = verts.byteLength;
+        this.bytes += verts.byteLength;
+        this.account(verts.byteLength);
         for (const a of [0, 1, 2]) {
           gl.enableVertexAttribArray(a);
           gl.vertexAttribPointer(a, 2, gl.FLOAT, false, VERTEX_BYTES, 8 * a);
         }
         const grid = (cells & 0x80000000) ? null : this.grid(cells);
+        t.cells = cells;
         t.ebo = grid ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
+        if (!grid) {
+          t.geometryBytes += idx.byteLength;
+          this.bytes += idx.byteLength;
+          this.account(idx.byteLength);
+        }
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
         gl.bindVertexArray(null);
         // Own copies so the manifest blob can be released; regular grids share their indices.
-        this.dropMesh(t);
         t.mesh = meshFromVertices(verts);
         t.ownIndices = !grid;
         t.indices = grid ? grid.words : idx.slice();
         this.cpuBytes += t.mesh.byteLength + (grid ? 0 : t.indices.byteLength);
-        t.geometryBytes = verts.byteLength + (grid ? 0 : idx.byteLength);
-        this.bytes += t.geometryBytes;
+        t.indexType = grid && gridWords(cells) === Uint8Array ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT;
         t.ni = ni;
-        t.cells = cells;
       }
       if (!t.tex) {
         // worker.createTex uses texStorage2D with one mip level and NEAREST for
@@ -557,6 +876,8 @@ export class NativeRenderer {
         t.tex = this.texture(this.isRgba ? gl.RGBA8 : gl.R32UI, w + 2, h + 2);
         const Arr = this.isRgba ? Uint8Array : Uint32Array;
         const comps = this.isRgba ? 4 : 1;
+        this.bytes += t.textureBytes;
+        this.account(t.textureBytes);
         t.edges = {
           left: new Arr(comps * h),
           right: new Arr(comps * h),
@@ -564,13 +885,13 @@ export class NativeRenderer {
           bottom: new Arr(comps * w),
         };
         this.neighbours(t, (other, dx, dy) => this.copyEdge(other, t, -dx, -dy, 0, other.readyRows));
-        this.bytes += t.textureBytes;
       }
       t.genRows = 0;
       this.tiles.delete(key);
       this.tiles.set(key, t);
       this.visible[id] = t;
     }
+    this.rebuildDrawTiles();
   }
 
   neighbours(t, visit) {
@@ -615,6 +936,7 @@ export class NativeRenderer {
     const [, id, ifd, tx, ty, row, rows, w, h, format] = desc, t = this.visible[id];
     const expectedFormat = this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT;
     const comps = this.isRgba ? 4 : 1;
+    if (!t && this.skipped?.has(id)) return false;
     if (
       !t || t.key !== [ifd, tx, ty].join("/") || format !== expectedFormat || w !== t.w || h !== t.h ||
       row !== t.genRows || !rows || row + rows > h || values.length !== rows * w * comps
@@ -661,6 +983,32 @@ export class NativeRenderer {
       t.readyRows = end;
       t.flash = performance.now();
     }
+    return true;
+  }
+
+  // Labels are consumed at HUD cadence. Reuse the records across frames and
+  // avoid walking tile copies or building labels at all for an unobserved draw.
+  frameLabels() {
+    let count = 0;
+    const bounds = this.drawBounds;
+    if (bounds) {
+      for (const t of this.drawTiles) {
+        const ox = t.origin[0], oy = t.origin[1];
+        if (oy + t.bbox[3] < bounds[1] || oy + t.bbox[1] > bounds[3]) continue;
+        const last = Math.floor((bounds[2] - ox - t.bbox[0]) / WORLD);
+        for (let k = Math.ceil((bounds[0] - ox - t.bbox[2]) / WORLD); k <= last; k++) {
+          const label = this.labelPool[count] ??= {};
+          label.key = t.key;
+          label.x = ox + k * WORLD;
+          label.y = oy;
+          label.rows = t.readyRows;
+          label.h = t.h;
+          this.labels[count++] = label;
+        }
+      }
+    }
+    this.labels.length = count;
+    return this.labels;
   }
 
   // Exact scalar value under an EPSG:3857 point, as drawn: the fine level wins over the
@@ -692,31 +1040,32 @@ export class NativeRenderer {
   }
 
   draw(bounds, width, height, showMesh) {
-    const gl = this.gl, [x0, y0, x1, y1] = bounds, now = performance.now();
+    this.syncDrawable();
+    const gl = this.gl, now = performance.now();
+    const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
-    gl.clearColor(...BG, 1);
+    gl.clearColor(BG[0], BG[1], BG[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     // Include exactly the framebuffer pixel centers inside the display cap.
-    const edge = (y) => Math.max(0, Math.min(height, Math.ceil((y - y0) / (y1 - y0) * height - 0.5)));
-    gl.scissor(0, edge(-CAP), width, edge(CAP) - edge(-CAP));
+    const scale = height / (y1 - y0);
+    const bottomEdge = Math.max(0, Math.min(height, Math.ceil((-CAP - y0) * scale - 0.5)));
+    const topEdge = Math.max(0, Math.min(height, Math.ceil((CAP - y0) * scale - 0.5)));
+    gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
     gl.enable(gl.SCISSOR_TEST);
     let flashing = false;
-    const labels = [];
-    // Include cached neighbours for immediate camera redraw before the next manifest.
-    const levels = this.underlayIfd == null ? [this.ifd] : [this.underlayIfd, this.ifd];
-    const drawTiles = levels.flatMap((ifd) =>
-      Array.from(this.tiles.values()).filter((t) => t.tex && t.ifd === ifd)
-    );
     const dataPass = this.isRgba ? this.rgbaData : this.data;
-    for (const pass of showMesh ? [dataPass, this.overlay] : [dataPass]) {
+    this.drawBounds = bounds;
+    for (let i = 0; i < (showMesh ? 2 : 1); i++) {
+      const pass = i === 0 ? dataPass : this.overlay;
       gl.useProgram(pass.p);
       gl.uniform2f(pass.u_scale, 2 / (x1 - x0), 2 / (y1 - y0));
       if (pass === dataPass) {
         gl.uniform3fv(pass.u_bg, BG);
         gl.uniform1i(pass.u_bilinear, +this.bilinear);
+        gl.uniform1i(pass.u_max_taps, this.maxTaps);
         gl.uniform1i(pass.u_tile, 0);
         if (!this.isRgba) {
           gl.uniform2fv(pass.u_ramp, this.ramp);
@@ -729,8 +1078,10 @@ export class NativeRenderer {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
-      for (const t of drawTiles) {
-        const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
+      for (let j = 0; j < this.drawTiles.length; j++) {
+        const t = this.drawTiles[j];
+        const ox = t.origin[0], oy = t.origin[1];
+        const left = t.bbox[0], bottom = t.bbox[1], right = t.bbox[2], top = t.bbox[3];
         if (oy + top < y0 || oy + bottom > y1) continue;
         gl.bindVertexArray(t.vao);
         gl.uniform2f(pass.u_size, t.w, t.h);
@@ -751,14 +1102,14 @@ export class NativeRenderer {
           const hx = Math.fround(dx), hy = Math.fround(dy);
           gl.uniform2f(pass.u_origin_hi, hx, hy);
           gl.uniform2f(pass.u_origin_lo, Math.fround(dx - hx), Math.fround(dy - hy));
-          gl.drawElements(gl.TRIANGLES, t.ni, gl.UNSIGNED_SHORT, 0);
-          if (pass === dataPass) labels.push({ key: t.key, x, y: oy, rows: t.readyRows, h: t.h });
+          gl.drawElements(gl.TRIANGLES, t.ni, t.indexType, 0);
         }
       }
     }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
-    return { labels, flashing };
+    this.frame.flashing = flashing;
+    return this.frame;
   }
 }

@@ -1,0 +1,749 @@
+// The real Pages worker, WASM engine and renderer run against a deterministic
+// frame clock and GL allocation ledger. No browser or network required in CI.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { glob, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
+import { verifyNative } from "./native_stage3.mjs";
+import test from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
+import { GpuLedger, NativeRenderer, createTexture } from "../../dist/host/gl_native.js";
+import { compileFormula } from "../../dist/host/expr.js";
+
+const base = new URL("../../dist/host/worker.js", import.meta.url);
+const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", base));
+const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+const bounds = [1016, 1952, 1048, 1984], cap = 32 * 1024 * 1024;
+const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.tif"],
+  irBytes: compileFormula("b0", { b0: 0 }), bounds, width: 192, height: 192, dpr: 3,
+  arenaBytes: 1 << 24, bandRows: 4, vmin: 0, vmax: 255, rampKind: 0, resample: 1, mesh: false };
+
+function gpu(fault = {}) {
+  const live = new Set(), formats = new Map(), bindings = new Map();
+  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, errors: 0,
+    now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
+    uploadCost: 0, frame: 0, uploadFrames: [] };
+  let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
+  const enabled = new Set();
+  const uniforms = new Map();
+  function valid(obj) {
+    if (obj && !live.has(obj)) {
+      state.errors++;
+      assert.fail("GL used a deleted " + obj.kind);
+    }
+    return obj;
+  }
+  function allocate(obj, size) {
+    valid(obj);
+    state.bytes += size - obj.bytes;
+    obj.bytes = size;
+    state.peak = Math.max(state.peak, state.bytes);
+  }
+  const gl = {
+    NO_ERROR: 0, getError: () => state.errors,
+    getParameter(key) {
+      return ({ disjoint: !!fault.disjoint, MAX_TEXTURE_SIZE: fault.size ?? 4096, CURRENT_PROGRAM: prog, VIEWPORT: viewport,
+        ACTIVE_TEXTURE: unit, TEXTURE_BINDING_2D: bindings.get(unit), VERTEX_ARRAY_BINDING: vao,
+        ARRAY_BUFFER_BINDING: formats.get("ARRAY_BUFFER"), TRANSFORM_FEEDBACK_BINDING: tf,
+        TRANSFORM_FEEDBACK_BUFFER_BINDING: formats.get("TRANSFORM_FEEDBACK_BUFFER"),
+        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb })[key] ?? null;
+    },
+    isContextLost: () => false,
+    getExtension: name => fault.timer && name === "EXT_disjoint_timer_query_webgl2"
+      ? { TIME_ELAPSED_EXT: "elapsed", GPU_DISJOINT_EXT: "disjoint" } : null,
+    beginQuery(_, q) { assert.ok(!query); query = valid(q); queryStart = state.drawCost; },
+    endQuery() { query.ns = (state.drawCost - queryStart) * 1e6; query = null; },
+    getQueryParameter(q, name) { return name === "QUERY_RESULT_AVAILABLE" || valid(q).ns; },
+    isProgram: o => live.has(o), isBuffer: o => live.has(o), isVertexArray: o => live.has(o),
+    isTransformFeedback: o => live.has(o),
+    isEnabled: k => enabled.has(k), enable: k => enabled.add(k), disable: k => enabled.delete(k),
+    bindTransformFeedback(_, o) { tf = valid(o); },
+    bindBufferBase(k, i, o) { formats.set(k, valid(o)); },
+    getBufferSubData(k, off, dest) {
+      valid(formats.get(k));
+      dest.set([3/256, fault.df64 ? 1 : 1 + 2**-23, 0, 1]);
+    },
+    getShaderPrecisionFormat: (_, format) => format === "HIGH_FLOAT"
+      ? { precision: fault.precision ?? 23, rangeMax: 127, rangeMin: 127 }
+      : { precision: 0, rangeMax: fault.intRange ?? 30, rangeMin: 31 },
+    shaderSource(s, src) { valid(s).src = src; },
+    getShaderParameter: () => !fault.compile,
+    attachShader(p, s) {
+      (valid(p).attached ??= new Set()).add(valid(s));
+      (p.src ??= []).push(s.src);
+    },
+    detachShader(p, s) { assert.ok(valid(p).attached.delete(valid(s))); },
+    linkProgram(p) { p.uniforms = [...new Set(p.src.join(" ").match(/\bu_\w+/g))]; },
+    getProgramParameter(p, name) { return name === "LINK_STATUS" ? true : p.uniforms.length; },
+    getActiveUniform(p, i) { return { name: p.uniforms[i] }; },
+    getUniformLocation: (_, name) => name,
+    useProgram(p) { prog = valid(p); },
+    uniform1i(name, x) { uniforms.set(name, x); if (name === "u_max_taps") state.taps = x; },
+    uniform2f(name, x, y) { uniforms.set(name, [x, y]); },
+    activeTexture(u) { unit = u; },
+    bindTexture(_, t) { bindings.set(unit, valid(t)); },
+    texStorage2D(_, levels, fmt, w, h) {
+      const tex = bindings.get(unit);
+      allocate(tex, w * h * (fmt === "R8" ? 1 : 4));
+      tex.w = w;
+      tex.h = h;
+      tex.fmt = fmt;
+      // Only small fixture textures need a backing store.
+      if (w <= 256 && h <= 256) tex.image = fmt === "R32UI" ? new Uint32Array(w*h) : new Uint8Array(w*h*4);
+    },
+    texSubImage2D(_, lvl, x, y, w, h, fmt, type, src) {
+      const tex = valid(bindings.get(unit));
+      assert.ok(x + w <= tex.w && y + h <= tex.h);
+      const channels = fmt === "RGBA" ? 4 : 1;
+      if (tex.fmt === "R32UI" && x === 1 && y > 0 && y + h < tex.h && w === tex.w - 2) {
+        state.uploads++;
+        state.uploadFrames.push(state.frame);
+        state.now += state.uploadCost;
+      }
+      if (!tex.image) return;
+      for (let row = 0; row < h; row++) {
+        tex.image.set(src.subarray(row*w*channels, (row+1)*w*channels), ((y+row)*tex.w+x)*channels);
+      }
+    },
+    bindBuffer(target, buf) {
+      formats.set(target, valid(buf));
+      if (vao && target === "ELEMENT_ARRAY_BUFFER") vao.indices = buf;
+    },
+    vertexAttribPointer(index) {
+      (valid(vao).attributes ??= [])[index] = valid(formats.get("ARRAY_BUFFER"));
+    },
+    bufferData(target, data) { allocate(formats.get(target), data.byteLength ?? data); },
+    bindVertexArray(o) { vao = valid(o); },
+    bindFramebuffer(_, f) { fb = valid(f); },
+    framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
+    checkFramebufferStatus: () => "FRAMEBUFFER_COMPLETE",
+    viewport(x, y, w, h) { viewport = [x,y,w,h]; },
+    drawArrays(mode) {
+      if (mode === "POINTS" || !fb) return;
+      // Independently decode the word and look up the uploaded palette entry.
+      assert.match(prog.src.join(" "), /uintBitsToFloat\(word \^ 0x7f800000u\)/);
+      const tile = bindings.get("TEXTURE" + uniforms.get("u_tile"));
+      const lut = bindings.get("TEXTURE" + uniforms.get("u_lut"));
+      const word = fault.fetch ? 0 : tile.image[0];
+      const val = new Float32Array(Uint32Array.of(word ^ (fault.xor ? 0 : 0x7f800000)).buffer)[0];
+      const [lo, mult] = uniforms.get("u_ramp");
+      const i = Math.trunc(Math.min(255, Math.max(0, (val-lo)*mult))) * 4;
+      fb.attachment.image.set(lut.image.subarray(i, i+4));
+    },
+    readPixels(x, y, w, h, format, type, dest) {
+      if (fb) { state.reads++; dest.set(fb.attachment.image); }
+    },
+    drawElements() {
+      state.draws++;
+      valid(prog);
+      assert.ok(valid(vao)?.indices);
+      valid(vao.indices);
+      for (const buffer of vao.attributes) valid(buffer);
+      valid(bindings.get("TEXTURE1"));
+      const tex = valid(bindings.get("TEXTURE0"));
+      if (!prog.uniforms.includes("u_max_taps")) return;
+      // Measure submitted pixels and the actual bound tap uniform. Preserve a
+      // decoded interior texel as an independent nearest-sample control.
+      const cost = state.load * viewport[2]*viewport[3] / (192*192) * (0.6 + 0.4*state.taps/24);
+      if (state.measureWork) state.now += cost;
+      state.drawCost += cost;
+      if (tex.image) state.sample = new Float32Array(Uint32Array.of(tex.image[tex.w+1] ^ 0x7f800000).buffer)[0];
+    },
+  };
+  for (const kind of ["Shader", "Program", "Texture", "Buffer", "VertexArray", "TransformFeedback", "Framebuffer", "Query"]) {
+    gl["create"+kind] = () => { const obj = { kind, bytes: 0 }; live.add(obj); return obj; };
+    gl["delete"+kind] = obj => {
+      if (obj == null) return;
+      valid(obj);
+      assert.equal(obj.kind, kind);
+      state.bytes -= obj.bytes;
+      if (kind === "Shader") for (const p of live) assert.ok(!p.attached?.has(obj));
+      if (prog === obj) prog = null;
+      if (vao === obj) vao = null;
+      if (tf === obj) tf = null;
+      if (fb === obj) fb = null;
+      for (const map of [bindings, formats]) {
+        for (const [k, v] of map) if (v === obj) map.delete(k);
+      }
+      live.delete(obj);
+    };
+  }
+  state.gl = new Proxy(gl, { get: (obj, k) => obj[k] ?? (k === k.toUpperCase() ? k : () => {}) });
+  return state;
+}
+
+function manifest(pan, size, cells) {
+  const count = 4, nv = (cells+1)**2, ni = 6*cells*cells;
+  const vertices = 24 + 80*count;
+  const bytes = new Uint8Array(vertices + count*(nv*24+ni*2));
+  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
+  word(0, count); word(4, cells); word(20, count*nv);
+  for (let i = 0; i < count; i++) {
+    const p = 24+80*i;
+    word(p, i); word(p+4, +(i===0)); word(p+8, pan+i);
+    word(p+16, size); word(p+20, size); word(p+40, i*nv); word(p+44, nv);
+    word(p+48, i*ni); word(p+52, ni); word(p+72, +(i===0)); word(p+76, cells);
+  }
+  return bytes;
+}
+
+test("32 MiB ceiling includes transient allocations, shared geometry and LUT during pan/zoom", () => {
+  for (const budget of [16 << 20, 24 << 20, cap]) {
+    const g = gpu(), gl = g.gl;
+    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+    assert.equal(r.byteCap, cap);
+    r.byteCap = budget;
+    for (let i = 0; i < 40; i++) {
+      r.manifest(manifest(i % 2 ? i : i+3, i % 3 ? 1024 : 896, [8, 16, 32][i%3]));
+      assert.equal(r.gpuBytes, g.bytes);
+      assert.equal(r.peakGpuBytes, g.peak);
+      assert.ok(g.peak <= budget, String(g.peak));
+      assert.ok(r.visible.filter(Boolean).length >= 3);
+    }
+    const a = r.draw([-10,-10,10,10], 20, 20, true), label = a.labels[0];
+    assert.equal(r.draw([-10,-10,10,10], 20, 20, true), a);
+    assert.equal(a.labels[0], label);
+    assert.throws(() => r.manifest(manifest(100, 2048, 8)), /budget/);
+    assert.ok(g.peak <= cap);
+    r.dispose();
+    assert.equal(g.live.size, 0);
+  }
+});
+
+async function worker(t, fault = {}) {
+  const g = gpu(fault), events = [], frames = new Map(), held = [];
+  let serial = 0, hold = false;
+  const scope = { location: base, postMessage: e => events.push(structuredClone(e)) };
+  const canvas = new EventTarget();
+  let w = 1, height = 1, drawable = 0;
+  function resized() {
+    const next = 8*w*height;
+    g.bytes += next - drawable;
+    drawable = next;
+    g.peak = Math.max(g.peak, g.bytes);
+  }
+  Object.defineProperties(canvas, {
+    width: { get: () => w, set: n => { w = n; resized(); } },
+    height: { get: () => height, set: n => { height = n; resized(); } },
+  });
+  canvas.getContext = () => g.gl;
+  const saved = {};
+  for (const [key, value] of Object.entries({ self: scope,
+    requestAnimationFrame(fn) { frames.set(++serial, fn); return serial; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  })) {
+    saved[key] = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+  }
+  t.after(() => {
+    lose();
+    for (const [key, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  t.mock.method(performance, "now", () => g.now);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (!options?.headers?.Range) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
+    const [, a, b] = options.headers.Range.match(/bytes=(\d+)-(\d+)/);
+    const start = +a, end = Math.min(+b+1, tiff.length);
+    const body = tiff.subarray(start, end);
+    let source = body;
+    if (hold && start > 0) {
+      // Keep the body read outstanding even after abort, to exercise a late EOF.
+      source = new ReadableStream({ start(c) {
+        c.enqueue(body.subarray(0, Math.min(1024, body.length)));
+        held.push({ signal: options.signal, finish() { c.enqueue(body.subarray(1024)); c.close(); } });
+      } });
+    }
+    return new Response(source, { status: 206, headers: { "Content-Range": `bytes ${start}-${end-1}/${tiff.length}` } });
+  });
+  t.mock.method(performance, "addEventListener", () => {});
+  await import(base.href + "?stress=" + encodeURIComponent(t.name));
+  const send = msg => scope.onmessage({ data: msg });
+  const frame = (period = 16) => {
+    const copy = [...frames.values()];
+    frames.clear();
+    g.frame++;
+    g.now += period;
+    for (const fn of copy) fn(g.now);
+  };
+  const count = type => events.filter(e => e.type === type).length;
+  const until = async predicate => {
+    for (let i = 0; i < 500 && !predicate(); i++) { await flush(); frame(); }
+    assert.ok(predicate(), JSON.stringify(events.slice(-3)));
+    assert.deepEqual(events.filter(e => e.type === "error"), []);
+  };
+  const run = async edits => {
+    const n = count("done");
+    await send({ ...query, ...edits });
+    await until(() => count("done") > n);
+  };
+  function lose() { g.bytes -= drawable; drawable = 0; canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true })); }
+  await send({ type: "init", canvas, deviceProfile: { deviceMemory: 2, mobile: true }, testHooks: true });
+  assert.equal(events[0].gpuBudgetBytes, cap);
+  assert.equal(events[0].tier, "mobile-low");
+  return { canvas, g, events, frames, send, frame, run, count, until, held, lose,
+    hold(value) { hold = value; }, restore() { canvas.dispatchEvent(new Event("webglcontextrestored")); } };
+}
+
+for (const [name, fault, reason] of [
+  ["R32UI fetch", { fetch: true }, /R32UI/], ["XOR decode", { xor: true }, /XOR/],
+  ["df64 invariance", { df64: true }, /df64/],
+  ["float precision", { precision: 16 }, /HIGH_FLOAT/], ["integer precision", { intRange: 15 }, /HIGH_INT/],
+  ["texture size", { size: 64 }, /MAX_TEXTURE_SIZE/],
+]) {
+  test(name + " failure releases probe objects and completes a screen-patch query", async t => {
+    const h = await worker(t, fault);
+    assert.match(h.events[0].capabilities.reason, reason);
+    assert.deepEqual([...h.g.live].map(o => o.kind), ["Program"]);
+    await h.run({});
+    assert.match(h.events.find(e => e.type === "fallback").reason, reason);
+    assert.equal(h.count("nativeView"), 0);
+    assert.ok(h.events.find(e => e.type === "done").proof.warpPx > 0);
+    h.lose();
+    assert.equal(h.g.live.size, 0);
+    assert.equal(h.g.gl.getError(), 0);
+  });
+}
+
+test("five mid-stream losses retire all objects, stale frames, paced gates and range bodies", async t => {
+  const h = await worker(t);
+  h.g.uploadCost = 6;
+  h.hold(true);
+  await h.send({ ...query, slowMo: "paced", coldReload: true });
+  for (let cycle = 1; cycle <= 5; cycle++) {
+    await h.until(() => h.count("progress") >= cycle && h.held.length);
+    assert.ok(h.g.uploads >= cycle);
+    const stale = [...h.frames.values()], pending = h.held.splice(0);
+    h.lose();
+    h.lose();
+    assert.equal(h.events.at(-1).generation, cycle);
+    assert.ok(pending.every(r => r.signal.aborted));
+    assert.equal(h.g.live.size, 0);
+    assert.equal(h.g.bytes, 0);
+    assert.equal(h.frames.size, 0);
+    if (cycle === 5) h.hold(false);
+    h.restore();
+    h.restore();
+    assert.equal(h.count("restored"), cycle);
+    assert.deepEqual(h.events.filter(e => e.type === "context").slice(-3).map(e => e.state), ["lost", "restoring", "active"]);
+    const draws = h.g.draws;
+    stale.forEach(fn => fn());
+    assert.equal(h.g.draws, draws);
+    pending.forEach(r => r.finish());
+    assert.equal(h.g.reads, cycle + 1);
+  }
+  await h.until(() => h.count("done") === 1);
+  assert.equal(h.count("nativeView"), 6);
+  assert.equal(h.count("restored"), 5);
+  await h.send({ type: "readPixels" });
+  assert.equal(h.events.at(-1).activeControllers, 0);
+  assert.ok(h.events.at(-1).tiles.every(t => t.rows === 32));
+  assert.equal(h.events.at(-1).glError, 0);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+});
+
+test("hidden drops offscreen tiles and visible underlay, then reuses the remaining complete tile", async t => {
+  const h = await worker(t);
+  await h.run({});
+  const bytes = h.g.bytes;
+  await h.send({ type: "camera", bounds: [1004,1976,1012,1984] });
+  await h.send({ type: "visibility", hidden: true });
+  const draws = h.g.draws;
+  await h.send({ type: "readPixels" });
+  h.frame();
+  assert.equal(h.events.at(-1).type, "pixelsUnavailable");
+  assert.equal(h.g.draws, draws);
+  assert.ok(h.g.bytes < bytes);
+  assert.equal([...h.g.live].filter(o => o.kind === "VertexArray").length, 1);
+  assert.equal([...h.g.live].filter(o => o.fmt === "R32UI").length, 1);
+  assert.equal(h.frames.size, 0);
+  await h.send({ type: "visibility", hidden: false });
+  await h.until(() => h.count("done") === 2);
+  assert.equal(h.events.filter(e => e.type === "done").at(-1).proof.rows, 4*32);
+  assert.equal(h.g.bytes, bytes);
+});
+
+test("3x DPR slow GPU lowers measured p95 and returns to full resolution on fast frames", async t => {
+  const h = await worker(t);
+  await h.run({});
+  const pan = () => h.send({ type: "camera", bounds, width: 192, height: 192, dpr: 3 });
+  await pan();
+  h.frame();
+  const uploads = h.g.uploads, expected = h.g.sample;
+  assert.equal(expected, 97); // first texel of the bottom-right fine tile
+  h.g.load = 27;
+  async function trace() {
+    const times = [];
+    for (let i = 0; i < 100; i++) {
+      await pan();
+      h.g.drawCost = 0;
+      h.frame();
+      times.push(h.g.drawCost);
+      assert.equal(h.g.sample, expected);
+    }
+    return times.toSorted((a,b) => a-b)[94];
+  }
+  // Hide GPU cost from the controller for the fixed-quality control trace.
+  // The GL ledger still records every draw's work in both trials.
+  h.g.measureWork = false;
+  const full = await trace();
+  h.g.measureWork = true;
+  const p95 = await trace();
+  const quality = h.events.filter(e => e.type === "quality");
+  assert.deepEqual(quality.slice(0, 3).map(e => e.maxTaps), [12, 6, 1]);
+  assert.ok(quality[2].dprScale <= 0.55);
+  assert.ok(full > 100 && p95 <= 0.5*full, `p95 ${p95} vs fixed full-quality ${full}`);
+  t.diagnostic(`simulated p95 ${p95.toFixed(1)} ms, fixed full-quality p95 ${full.toFixed(1)} ms`);
+  h.g.load = 0;
+  for (let i = 0; i < 320; i++) { await pan(); h.frame(); }
+  const recovered = h.events.filter(e => e.type === "quality").at(-1);
+  assert.equal(recovered.maxTaps, 24);
+  assert.equal(recovered.dprScale, 1);
+  assert.equal(h.g.uploads, uploads);
+  assert.equal(h.g.gl.getError(), 0);
+});
+
+test("expensive strip uploads yield after one strip and complete every tile", async t => {
+  const h = await worker(t);
+  h.g.uploadCost = 7;
+  await h.run({});
+  assert.ok(h.g.uploads >= 10);
+  assert.equal(new Set(h.g.uploadFrames).size, h.g.uploads);
+  await h.send({ type: "readPixels" });
+  const pixels = h.events.at(-1);
+  assert.equal(pixels.tiles.length, 5);
+  assert.ok(pixels.tiles.every(t => t.rows === 32));
+  assert.equal(pixels.glError, 0);
+});
+
+test("a changed capability on restore replays once through screen patches", async t => {
+  const fault = {}, h = await worker(t, fault);
+  await h.run({});
+  h.lose();
+  fault.fetch = true;
+  h.restore();
+  await h.until(() => h.count("done") === 2);
+  assert.equal(h.count("fallback"), 1);
+  assert.equal(h.count("nativeView"), 1);
+  assert.match(h.events.find(e => e.type === "restored").capabilities.reason, /R32UI/);
+  assert.ok(h.events.filter(e => e.type === "done").at(-1).proof.warpPx > 0);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+});
+test("manifest eviction removes just the oldest offscreen tile before dropping underlay", () => {
+  const { gl } = gpu();
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  r.manifest(manifest(0, 32, 8)); // underlay 1/0, fine 0/1..3
+  const tileBytes = r.visible[0].textureBytes + r.visible[0].geometryBytes;
+  r.byteCap = r.gpuBytes + tileBytes;
+  const oldestFine = r.visible[1], keptFine = r.visible[2];
+  r.manifest(manifest(1, 32, 8)); // two new tiles, just one eviction
+  assert.equal(r.tiles.size, 5);
+  assert.ok(!r.tiles.has("1/0/0"));
+  assert.equal(r.tiles.get("0/1/0"), oldestFine);
+  assert.equal(r.visible[1], keptFine);
+  assert.ok(r.visible[0]?.tex);
+  r.byteCap -= 2 * tileBytes;
+  r.manifest(manifest(1, 32, 8));
+  assert.equal(r.visible[0], null);
+  assert.equal(r.visible[1], keptFine);
+  assert.equal(r.tiles.size, 3);
+  r.dispose();
+});
+
+test("native and Screen Patches bound the complete drawable and allocation peak on phone and tablet", async t => {
+  const h = await worker(t);
+  const dimensions = [[1170, 2532], [2532, 1170], [2048, 2732]];
+  for (const type of ["nativeTiles3857", "viewport3857"]) {
+    for (const [width, height] of dimensions) {
+      await h.run({ type, width, height, dpr: 3 });
+      const p = h.events.filter(e => e.type === "done").at(-1).proof;
+      assert.ok(h.g.peak <= cap);
+      assert.equal(p.peakGpuBytes, h.g.peak);
+      assert.equal(p.gpuBytes, h.g.bytes);
+      const area = h.canvas.width * h.canvas.height;
+      if (type === "viewport3857") assert.equal(h.g.bytes, 17 * area);
+      else assert.ok(h.g.bytes > 8 * area + 1024);
+      await h.send({ type: "camera", bounds, width: height, height: width, dpr: 3 });
+      h.frame();
+      assert.ok(h.g.peak <= cap);
+    }
+  }
+  const n = h.count("done");
+  await h.send({ type: "visibility", hidden: true });
+  assert.equal([...h.g.live].filter(o => o.kind === "Texture").length, 0);
+  assert.equal(h.g.bytes, 8 * h.canvas.width * h.canvas.height);
+  await h.send({ type: "visibility", hidden: false });
+  await h.until(() => h.count("done") > n);
+  assert.equal([...h.g.live].filter(o => o.kind === "Texture").length, 3);
+  assert.ok(h.g.peak <= cap);
+});
+
+test("30 Hz display cadence and isolated input after idle preserve full quality", async t => {
+  const h = await worker(t);
+  await h.run({});
+  for (let i = 0; i < 60; i++) {
+    h.g.now += i % 10 === 0 ? 900 : 0;
+    await h.send({ type: "camera", bounds });
+    h.frame(1000/30);
+  }
+  // At 30 Hz a 25 ms draw still presents on every refresh.
+  h.g.load = 5;
+  let deadline = h.g.now;
+  for (let i = 0; i < 20; i++) {
+    deadline += 1000 / 30;
+    await h.send({ type: "camera", bounds });
+    h.frame(Math.max(0, deadline - h.g.now));
+  }
+  assert.equal(h.count("quality"), 0);
+  assert.equal(h.g.taps, 24);
+});
+
+test("probe restores viewport, texture units and GL bindings on success and failure", () => {
+  for (const fault of [{}, { xor: true }, { df64: true }]) {
+    const g = gpu(fault), gl = g.gl, ledger = new GpuLedger();
+    const first = gl.createTexture(), second = gl.createTexture(), fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(12, 14, 75, 63);
+    gl.bindTexture(gl.TEXTURE_2D, first);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, second);
+    gl.activeTexture(gl.TEXTURE2);
+    const caps = NativeRenderer.capabilities(gl, {}, ledger);
+    assert.equal(caps.tested, !fault.xor && !fault.df64);
+    assert.equal(ledger.bytes, 0);
+    assert.equal(ledger.peak, g.peak);
+    assert.equal(gl.getParameter(gl.ACTIVE_TEXTURE), gl.TEXTURE2);
+    assert.equal(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), fbo);
+    assert.deepEqual(gl.getParameter(gl.VIEWPORT), [12, 14, 75, 63]);
+    for (const [unit, tex] of [[gl.TEXTURE0, first], [gl.TEXTURE1, second]]) {
+      gl.activeTexture(unit);
+      assert.equal(gl.getParameter(gl.TEXTURE_BINDING_2D), tex);
+      gl.deleteTexture(tex);
+    }
+    gl.deleteFramebuffer(fbo);
+    assert.equal(g.live.size, 0);
+  }
+});
+
+test("touch iPads receive a mobile budget on high-limit drivers", () => {
+  const { gl } = gpu({ size: 16384 });
+  for (const [profile, tier, mib] of [
+    [{ coarse: true, deviceMemory: 8 }, "mobile-mid", 48],
+    [{ mobile: true, deviceMemory: 2 }, "mobile-low", 32],
+    [{ deviceMemory: 8 }, "desktop", 192],
+  ]) {
+    const caps = NativeRenderer.capabilities(gl, profile);
+    assert.equal(caps.tier, tier);
+    assert.equal(caps.gpuBudgetBytes, mib * 1024 * 1024);
+  }
+});
+
+test("GPU timer samples degrade quality with cheap CPU submissions and ignore disjoint results", async t => {
+  const fault = { timer: true, disjoint: true };
+  const h = await worker(t, fault);
+  h.g.measureWork = false;
+  await h.run({});
+  h.g.load = 30;
+  async function pan() { await h.send({ type: "camera", bounds }); h.frame(); }
+  for (let i = 0; i < 12; i++) await pan();
+  assert.equal(h.count("quality"), 0);
+  fault.disjoint = false;
+  for (let i = 0; i < 16; i++) await pan();
+  assert.deepEqual(h.events.filter(e => e.type === "quality").map(e => e.maxTaps), [12, 6, 1]);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+  assert.equal(h.g.gl.getError(), 0);
+});
+
+test("a hidden restore defers its probe and a failed relink can be retried", async t => {
+  const fault = {}, h = await worker(t, fault);
+  await h.run({});
+  await h.send({ type: "visibility", hidden: true });
+  h.lose();
+  const reads = h.g.reads;
+  h.restore();
+  assert.equal(h.g.reads, reads);
+  assert.equal(h.g.live.size, 0);
+  fault.compile = true;
+  await h.send({ type: "visibility", hidden: false });
+  assert.equal(h.events.at(-1).state, "failed");
+  assert.equal(h.g.live.size, 0);
+  fault.compile = false;
+  await h.run({});
+  assert.equal(h.count("restored"), 1);
+  assert.equal(h.g.reads, reads + 1);
+  assert.equal(h.g.gl.getError(), 0);
+});
+
+async function exerciseMobile(makeWorker, compileFormula, fixture) {
+  const worker = makeWorker();
+  const canvas = document.createElement("canvas");
+  document.body.append(canvas);
+  const send = data => worker.postMessage(data);
+  let failure;
+  const waiters = new Map();
+  worker.addEventListener("message", ({ data }) => {
+    if (data.type === "error" || data.type === "fallback") {
+      failure = Error(data.message ?? data.reason);
+      for (const { reject } of waiters.values()) reject(failure);
+    }
+    waiters.get(data.type)?.resolve(data);
+  });
+  const wait = (type, action) => new Promise((resolve, reject) => {
+    if (failure) return reject(failure);
+    const timer = setTimeout(() => reject(Error("Timeout waiting for " + type)), 10000);
+    waiters.set(type, { reject, resolve(data) {
+      clearTimeout(timer);
+      waiters.delete(type);
+      resolve(data);
+    } });
+    action?.();
+  });
+  const bounds = [1016, 1952, 1048, 1984];
+  const q = { type: "nativeTiles3857", bounds, sources: [fixture],
+    irBytes: compileFormula("b0", { b0: 0 }), width: 192, height: 192, dpr: 3,
+    arenaBytes: 1 << 24, bandRows: 4, vmin: 50, vmax: 180, rampKind: 0, resample: 1, mesh: false };
+  try {
+    const off = canvas.transferControlToOffscreen();
+    await wait("ready", () => worker.postMessage({ type: "init", canvas: off, testHooks: true,
+      deviceProfile: { mobile: true, deviceMemory: 4 } }, [off]));
+    await wait("done", () => send(q));
+    const pixels = () => wait("pixels", () => send({ type: "readPixels" }));
+    async function settledPixels() {
+      for (let i = 0; i < 60; i++) {
+        const frame = await pixels();
+        if (frame.counters.maxTaps === 24 && frame.width === q.width) return frame;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw Error("Idle renderer did not recover full resolution");
+    }
+    const control = (await settledPixels()).pixels;
+    if (new Set(control).size < 16) throw Error("Empty native pixel control");
+    for (let generation = 1; generation <= 5; generation++) {
+      // A step credit advances one compressed chunk. Stop granting credits
+      // at the first delivered strip, with the remaining bodies still gated.
+      let steps = setInterval(() => send({ type: "netStep" }), 10);
+      try {
+        await wait("progress", () => send({ ...q, slowMo: "step", coldReload: true }));
+      } finally { clearInterval(steps); }
+      await wait("restored", () => send({ type: "testContextLoss" }));
+      steps = setInterval(() => send({ type: "netStep" }), 2);
+      try { await wait("done"); } finally { clearInterval(steps); }
+      const frame = await settledPixels();
+      const mismatch = control.findIndex((v, i) => v !== frame.pixels[i]);
+      if (frame.glError || frame.counters.generation !== generation ||
+          control.length !== frame.pixels.length || mismatch >= 0) {
+        throw Error("Restore pixel comparison failed " + JSON.stringify({
+          generation, glError: frame.glError, width: frame.width, controlBytes: control.length, mismatch,
+        }));
+      }
+    }
+    await wait("done", () => send({ ...q, mesh: true }));
+    const times = [], widths = [];
+    send({ type: "measureFrames" });
+    for (let i = 0; i < 40; i++) {
+      const shift = Math.sin(i * 0.2), zoom = 0.5 * Math.cos(i * 0.35);
+      const m = await wait("frameSample", () => send({ type: "camera", width: 3072, height: 2400,
+        dpr: 3, bounds: [1016 + shift, 1952 + zoom, 1048 + shift, 1984 - zoom] }));
+      times.push(m.ms);
+      widths.push(m.width);
+    }
+    const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+    return { first: mean(times.slice(0, 3)), last: mean(times.slice(-10)), firstWidth: widths[0], lastWidth: widths.at(-1) };
+  } finally { worker.terminate(); canvas.remove(); }
+}
+
+// Exercise actual shader output and WEBGL_lose_context in a browser as well as
+// the deterministic allocation/abort oracle above. CI's Ubuntu image has Chrome.
+test("Chrome SwiftShader preserves pixels over five interrupted restores and accelerates 3x DPR motion", { timeout: 90000 }, async t => {
+  const shells = process.platform === "darwin" ? await Array.fromAsync(glob(join(homedir(),
+    "Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"))) : [];
+  const chrome = process.env.CHROME_BIN ?? [...shells.sort().reverse(),"/usr/bin/google-chrome", "/usr/bin/chromium",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync);
+  if (!chrome) return t.skip("Set CHROME_BIN to run the WebGL2 pixel oracle");
+  const dir = await mkdtemp(join(tmpdir(), "rg-webgl-"));
+  let browser, closed;
+  t.after(async () => {
+    browser?.kill();
+    await closed;
+    await rm(dir, { recursive: true, force: true, maxRetries: 4 });
+  });
+  // File URLs keep the test offline. Supply HTTP range and MIME semantics to the
+  // built worker, equivalent to serving the checked-in fixtures with a 206 server.
+  await writeFile(join(dir, "worker.js"), `
+    let gl, measure = false;
+    const getContext = OffscreenCanvas.prototype.getContext;
+    OffscreenCanvas.prototype.getContext = function(...args) {
+      const ctx = getContext.apply(this, args);
+      if (args[0] === "webgl2") gl = ctx;
+      return ctx;
+    };
+    addEventListener("message", e => { if (e.data.type === "measureFrames") measure = true; });
+    const raf = self.requestAnimationFrame.bind(self), pixel = new Uint8Array(4);
+    self.requestAnimationFrame = cb => raf(stamp => {
+      const start = performance.now();
+      cb(stamp);
+      if (measure) {
+        // Include completion of asynchronous GPU work in the external clock.
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        postMessage({ type: "frameSample", ms: performance.now() - start, width: gl.canvas.width });
+      }
+    });
+    const localFetch = self.fetch.bind(self);
+    self.fetch = async (url, opts) => {
+      const file = await localFetch(url, { signal: opts?.signal });
+      if (!opts?.headers?.Range) return new Response(await file.arrayBuffer(),
+        { headers: { "Content-Type": "application/wasm" } });
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const [, first, last] = opts.headers.Range.match(/bytes=(\\d+)-(\\d+)/);
+      const end = Math.min(Number(last) + 1, bytes.length);
+      return new Response(bytes.subarray(Number(first), end), { status: 206,
+        headers: { "Content-Range": "bytes " + first + "-" + (end - 1) + "/" + bytes.length } });
+    };
+    import ${JSON.stringify(base.href)};
+  `);
+  const page = join(dir, "test.html");
+  await writeFile(page, `<canvas></canvas><script type="module">
+    try {
+      const { compileFormula } = await import(${JSON.stringify(new URL("./expr.js", base).href)});
+      const worker = new Worker("./worker.js", { type: "module" });
+      worker.onerror = e => console.log("RG_WEBGL_RESULT " + JSON.stringify({ error: e.message + " at " + e.filename }));
+      const result = await (${verifyNative.toString()})(worker,
+        document.querySelector("canvas").transferControlToOffscreen(), compileFormula,
+        ${JSON.stringify(new URL("../demo", import.meta.url).href)});
+      worker.terminate();
+      const burst = await (${exerciseMobile.toString()})(() => new Worker("./worker.js", { type: "module" }),
+        compileFormula, ${JSON.stringify(new URL("../demo/fixtures/seam_3857.tif", import.meta.url).href)});
+      console.log("RG_WEBGL_RESULT " + JSON.stringify({ pixels: result.pixels, burst }));
+    } catch (err) {
+      console.log("RG_WEBGL_RESULT " + JSON.stringify({ error: String(err.stack ?? err) }));
+    }
+    </script>`);
+  const processFlags = process.platform === "darwin" ? ["--no-zygote", "--single-process", "--in-process-gpu"] : [];
+  browser = spawn(chrome, ["--headless", "--no-sandbox", ...processFlags, "--disable-gpu-compositing", "--use-gl=angle", "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader", "--allow-file-access-from-files", "--enable-logging=stderr",
+    "--disable-background-networking", "--disable-dev-shm-usage", "--user-data-dir=" + join(dir, "profile"),
+    pathToFileURL(page).href], { stdio: ["ignore", "ignore", "pipe"] });
+  closed = new Promise(resolve => browser.once("close", resolve));
+  const lines = createInterface({ input: browser.stderr });
+  for await (const line of lines) {
+    const match = line.match(/RG_WEBGL_RESULT (\{.*\})", source:/);
+    if (!match) continue;
+    const result = JSON.parse(match[1]);
+    assert.ok(!result.error, result.error);
+    assert.equal(result.pixels, 65536);
+    t.diagnostic("SwiftShader 3x DPR " + JSON.stringify(result.burst));
+    assert.ok(result.burst.lastWidth < result.burst.firstWidth);
+    assert.ok(result.burst.last <= 0.75 * result.burst.first, "3x DPR pan/zoom burst missed its frame-time target");
+    return;
+  }
+  assert.fail("Chrome exited before reporting its WebGL2 pixel comparison");
+});

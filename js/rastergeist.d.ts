@@ -236,6 +236,8 @@ export interface RenderOptions extends StyleOptions {
   forceReplay?: boolean;
   coldReload?: boolean;
   gpuBytes?: number;
+  /** Ratio of requested framebuffer pixels to logical viewport pixels. */
+  dpr?: number;
   sourceRevision?: string | number;
   ifd?: number;
   x0?: number;
@@ -280,7 +282,24 @@ export interface ProofCounters {
   [key: string]: number;
 }
 
-export interface ReadyMessage { type: "ready"; renderer: "webgl2" | "2d"; }
+export interface GpuProfile {
+  tier: "mobile-low" | "mobile-mid" | "desktop";
+  gpuBudgetBytes: number;
+}
+export interface Capabilities extends GpuProfile {
+  tested: boolean;
+  reason: string | null;
+  maxTextureSize?: number;
+  df64Verified?: boolean;
+  floatPrecision?: number;
+  intRange?: number;
+}
+export interface ReadyMessage extends GpuProfile {
+  type: "ready";
+  renderer: "webgl2" | "2d";
+  capabilities: Capabilities;
+  generation: number;
+}
 export interface ProgressMessage {
   type: "progress";
   firstEmitMs: number | null;
@@ -372,6 +391,9 @@ export interface PixelsMessage {
 
 export interface RastergeistEventMap {
   ready: [ReadyMessage];
+  restored: [Omit<ReadyMessage, "type"> & { type: "restored" }];
+  quality: [{ type: "quality"; maxTaps: number; effectiveDpr: number; dprScale: number; frameMs: number; gpuBudgetBytes: number }];
+  context: [{ type: "context"; state: "lost" | "restoring" | "active" | "failed"; generation: number; reason?: string }];
   progress: [ProgressMessage];
   done: [DoneMessage];
   /** The client's `mode` is already `"patches"` when this fires. */
@@ -481,7 +503,7 @@ export declare class RastergeistClient {
   off<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): void;
 
   /** Instant reprojection of already-resident content (no network). */
-  setCamera(bounds: Bounds3857, width: number, height: number, opts?: { reverseWheel?: boolean }): boolean;
+  setCamera(bounds: Bounds3857, width: number, height: number, opts?: { reverseWheel?: boolean; dpr?: number }): boolean;
   /**
    * Submit a render. Returns true when posted, false when disposed or queued until ready.
    * Throws synchronously on formula compile errors or invalid options.
