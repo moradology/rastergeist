@@ -10,7 +10,7 @@ mkdir -p dist/host dist/wasm dist/fixtures dist/maplibre
 cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
 cp js/demo/maplibre.html dist/maplibre.html
-cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts dist/maplibre/
+cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts js/maplibre/internals.js js/maplibre/internals.d.ts dist/maplibre/
 cp js/host/worker.js dist/host/worker.js
 cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/relay.js dist/host/

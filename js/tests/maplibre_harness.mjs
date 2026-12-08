@@ -17,7 +17,9 @@ export const GL = {
   BLEND_EQUATION_RGB: 0x8009, BLEND_EQUATION_ALPHA: 0x883d, BLEND_DST_RGB: 0x80c8, BLEND_SRC_RGB: 0x80c9,
   BLEND_DST_ALPHA: 0x80ca, BLEND_SRC_ALPHA: 0x80cb,
   ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, ARRAY_BUFFER_BINDING: 0x8894, ELEMENT_ARRAY_BUFFER_BINDING: 0x8895,
-  PIXEL_UNPACK_BUFFER: 0x88ec, PIXEL_UNPACK_BUFFER_BINDING: 0x88ef, STATIC_DRAW: 0x88e4, STREAM_READ: 0x88e1,
+  PIXEL_UNPACK_BUFFER: 0x88ec, PIXEL_UNPACK_BUFFER_BINDING: 0x88ef,
+  PIXEL_PACK_BUFFER: 0x88eb, PIXEL_PACK_BUFFER_BINDING: 0x88ed,
+  PACK_ALIGNMENT: 0x0d05, PACK_ROW_LENGTH: 0x0d02, PACK_SKIP_ROWS: 0x0d03, PACK_SKIP_PIXELS: 0x0d04, STATIC_DRAW: 0x88e4, STREAM_READ: 0x88e1,
   TRANSFORM_FEEDBACK_BUFFER: 0x8c8e, TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8c8f,
   CULL_FACE: 0x0b44, BLEND: 0x0be2, DITHER: 0x0bd0, STENCIL_TEST: 0x0b90, DEPTH_TEST: 0x0b71, SCISSOR_TEST: 0x0c11,
   POLYGON_OFFSET_FILL: 0x8037, SAMPLE_ALPHA_TO_COVERAGE: 0x809e, RASTERIZER_DISCARD: 0x8c89,
@@ -43,7 +45,7 @@ const ENABLE_CAPS = ["BLEND", "CULL_FACE", "DEPTH_TEST", "DITHER", "POLYGON_OFFS
   "SCISSOR_TEST", "STENCIL_TEST", "RASTERIZER_DISCARD"];
 const PIXEL_STORE = ["UNPACK_ALIGNMENT", "UNPACK_ROW_LENGTH", "UNPACK_SKIP_ROWS", "UNPACK_SKIP_PIXELS",
   "UNPACK_IMAGE_HEIGHT", "UNPACK_SKIP_IMAGES", "UNPACK_FLIP_Y_WEBGL", "UNPACK_PREMULTIPLY_ALPHA_WEBGL",
-  "UNPACK_COLORSPACE_CONVERSION_WEBGL"];
+  "UNPACK_COLORSPACE_CONVERSION_WEBGL", "PACK_ALIGNMENT", "PACK_ROW_LENGTH", "PACK_SKIP_ROWS", "PACK_SKIP_PIXELS"];
 const UNITS = 8;
 
 function uniformNames(source) {
@@ -64,13 +66,15 @@ class MockObject {
  * non-default unpack state, draws with non-compositing state, use of deleted objects, etc.
  */
 export class MockWebGL2 {
-  constructor({ width = 1024, height = 768, selfTestPixel = [37, 149, 213, 255], df64 = true } = {}) {
+  constructor({ width = 1024, height = 768, selfTestPixel = [37, 149, 213, 255], df64 = true, failLink = 0 } = {}) {
     Object.assign(this, GL);
     this.drawingBufferWidth = width;
     this.drawingBufferHeight = height;
     this.canvas = { width, height };
     this.selfTestPixel = selfTestPixel;
     this.df64 = df64;
+    this.failLink = failLink; // 1-based index of a linkProgram call that reports LINK_STATUS false
+    this.links = 0;
     this.calls = [];
     this.violations = [];
     this.draws = [];
@@ -85,12 +89,13 @@ export class MockWebGL2 {
   resetState() {
     this.defaultVao = { type: "VertexArray", elementBuffer: null, default: true };
     this.s = {
-      program: null, vao: null, arrayBuffer: null, unpackBuffer: null, tfBuffer: null,
+      program: null, vao: null, arrayBuffer: null, unpackBuffer: null, packBuffer: null, tfBuffer: null,
       activeTexture: GL.TEXTURE0,
       textures: Array.from({ length: UNITS }, () => null), samplers: Array.from({ length: UNITS }, () => null),
       pixel: { UNPACK_ALIGNMENT: 4, UNPACK_ROW_LENGTH: 0, UNPACK_SKIP_ROWS: 0, UNPACK_SKIP_PIXELS: 0,
         UNPACK_IMAGE_HEIGHT: 0, UNPACK_SKIP_IMAGES: 0, UNPACK_FLIP_Y_WEBGL: false,
-        UNPACK_PREMULTIPLY_ALPHA_WEBGL: false, UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9244 },
+        UNPACK_PREMULTIPLY_ALPHA_WEBGL: false, UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9244,
+        PACK_ALIGNMENT: 4, PACK_ROW_LENGTH: 0, PACK_SKIP_ROWS: 0, PACK_SKIP_PIXELS: 0 },
       caps: Object.fromEntries(ENABLE_CAPS.map((k) => [k, k === "DITHER"])),
       blend: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO, GL.FUNC_ADD, GL.FUNC_ADD],
       depthMask: true, colorMask: [true, true, true, true],
@@ -127,7 +132,7 @@ export class MockWebGL2 {
     const s = this.s, vao = s.vao ?? this.defaultVao;
     return {
       program: s.program, vao: s.vao, elementBuffer: vao.elementBuffer, arrayBuffer: s.arrayBuffer,
-      unpackBuffer: s.unpackBuffer, tfBuffer: s.tfBuffer, activeTexture: s.activeTexture,
+      unpackBuffer: s.unpackBuffer, packBuffer: s.packBuffer, tfBuffer: s.tfBuffer, activeTexture: s.activeTexture,
       textures: [...s.textures], samplers: [...s.samplers], pixel: { ...s.pixel }, caps: { ...s.caps },
       blend: [...s.blend], depthMask: s.depthMask, colorMask: [...s.colorMask], viewport: [...s.viewport],
       clearColor: [...s.clearColor], drawFbo: s.drawFbo, readFbo: s.readFbo, tf: s.tf,
@@ -151,6 +156,7 @@ export class MockWebGL2 {
       case GL.ARRAY_BUFFER_BINDING: return s.arrayBuffer;
       case GL.ELEMENT_ARRAY_BUFFER_BINDING: return vao.elementBuffer;
       case GL.PIXEL_UNPACK_BUFFER_BINDING: return s.unpackBuffer;
+      case GL.PIXEL_PACK_BUFFER_BINDING: return s.packBuffer;
       case GL.TRANSFORM_FEEDBACK_BUFFER_BINDING: return s.tfBuffer;
       case GL.ACTIVE_TEXTURE: return s.activeTexture;
       case GL.TEXTURE_BINDING_2D: return s.textures[unit];
@@ -248,6 +254,7 @@ export class MockWebGL2 {
     if (target === GL.ARRAY_BUFFER) this.s.arrayBuffer = b;
     else if (target === GL.ELEMENT_ARRAY_BUFFER) (this.s.vao ?? this.defaultVao).elementBuffer = b;
     else if (target === GL.PIXEL_UNPACK_BUFFER) this.s.unpackBuffer = b;
+    else if (target === GL.PIXEL_PACK_BUFFER) this.s.packBuffer = b;
     else if (target === GL.TRANSFORM_FEEDBACK_BUFFER) this.s.tfBuffer = b;
     else this.violate(`bindBuffer target 0x${target?.toString(16)}`);
   }
@@ -287,6 +294,7 @@ export class MockWebGL2 {
     if (type === "Buffer") {
       if (s.arrayBuffer === o) s.arrayBuffer = null;
       if (s.unpackBuffer === o) s.unpackBuffer = null;
+      if (s.packBuffer === o) s.packBuffer = null;
       if (s.tfBuffer === o) s.tfBuffer = null;
       const vao = s.vao ?? this.defaultVao;
       if (vao.elementBuffer === o) vao.elementBuffer = null;
@@ -323,10 +331,10 @@ export class MockWebGL2 {
     const names = new Set(p.shaders.flatMap((sh) => uniformNames(sh.source)));
     p.uniformList = [...names];
     p.sources = p.shaders.map((sh) => sh.source);
-    p.linked = true;
+    p.linked = ++this.links !== this.failLink;
   }
   getProgramParameter(p, pname) {
-    if (pname === GL.LINK_STATUS) return true;
+    if (pname === GL.LINK_STATUS) return p.linked;
     if (pname === GL.ACTIVE_UNIFORMS) return p.uniformList.length;
     return null;
   }
@@ -383,11 +391,19 @@ export class MockWebGL2 {
     if (x < 0 || y < 0 || x + w > t.w || y + h > t.h) this.violate(`texSubImage2D out of bounds ${[x, y, w, h]} in ${t.w}x${t.h}`);
     const bpp = format === GL.RGBA ? 4 : format === GL.RED_INTEGER ? 4 : 1;
     if (data && data.byteLength < w * h * bpp) this.violate("texSubImage2D short data");
-    this.uploads.push({ texture: t, x, y, w, h, bytes: w * h * bpp });
+    this.uploads.push({ texture: t, x, y, w, h, bytes: w * h * bpp, nonzero: Boolean(data?.some?.((v) => v !== 0)) });
   }
   framebufferTexture2D() {}
   checkFramebufferStatus() { return GL.FRAMEBUFFER_COMPLETE; }
-  readPixels(x, y, w, h, f, t, out) { out.set(this.selfTestPixel); }
+  readPixels(x, y, w, h, f, t, out) {
+    this.log("readPixels", [x, y, w, h]);
+    const p = this.s.pixel;
+    // WebGL2: readPixels into an ArrayBufferView with a PIXEL_PACK_BUFFER bound is INVALID_OPERATION;
+    // PACK_ROW_LENGTH / SKIP_* would scatter the pixel into the wrong bytes.
+    if (this.s.packBuffer) return this.violate("readPixels into a client array with PIXEL_PACK_BUFFER bound (INVALID_OPERATION)");
+    if (p.PACK_ROW_LENGTH || p.PACK_SKIP_PIXELS || p.PACK_SKIP_ROWS) return this.violate(`readPixels with dirty pack state ${JSON.stringify(p)}`);
+    out.set(this.selfTestPixel);
+  }
 
   // ---- draws
   beginTransformFeedback() {}
@@ -424,6 +440,7 @@ export function dirtyMapLibreState(gl) {
   const program = gl.createProgram();
   gl.linkProgram(program);
   const vao = gl.createVertexArray(), ebo = gl.createBuffer(), vbo = gl.createBuffer(), pbo = gl.createBuffer();
+  const packBo = gl.createBuffer();
   const t0 = gl.createTexture(), t1 = gl.createTexture(), t3 = gl.createTexture(), sampler = gl.createSampler();
   const fbo = gl.createFramebuffer();
   gl.useProgram(program);
@@ -431,6 +448,10 @@ export function dirtyMapLibreState(gl) {
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
   gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, packBo);
+  gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+  gl.pixelStorei(gl.PACK_ROW_LENGTH, 9);
+  gl.pixelStorei(gl.PACK_SKIP_PIXELS, 1);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t0); gl.bindSampler(0, sampler);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, t1);
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, t3);
@@ -449,7 +470,7 @@ export function dirtyMapLibreState(gl) {
   gl.viewport(3, 5, 640, 480);
   gl.clearColor(0.1, 0.2, 0.3, 0.4);
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  return { program, vao, ebo, vbo, pbo, t0, t1, t3, sampler, fbo };
+  return { program, vao, ebo, vbo, pbo, packBo, t0, t1, t3, sampler, fbo };
 }
 
 // ------------------------------------------------------------------------------------------

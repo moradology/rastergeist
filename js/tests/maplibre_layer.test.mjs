@@ -2,16 +2,20 @@
 // copies, df64 at z18–z22), bounded uploads, idleness, context loss and runtime controls.
 // Run: node --test js/tests/maplibre_layer.test.mjs
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { glob, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { acquireChromeLock } from "./chrome_lock.mjs";
 import test, { describe } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { RastergeistLayer } from "../maplibre/rastergeist-layer.js";
 import {
-  CAP, WORLD, GLStateGuard, RastergeistLayer, cameraCenter3857, colorRampLut, emulateVertexF32, extractMatrix,
-  fromMercatorUnits, invert4, lightVector, planViewport, relativeMatrix, splitDf64, toMercatorUnits, transform4,
-  visibleBounds3857, worldCopyRange,
-} from "../maplibre/rastergeist-layer.js";
+  CAP, WORLD, GLStateGuard, SharedTileRenderer, cameraCenter3857, colorRampLut, emulateVertexF32, extractMatrix, fromMercatorUnits, invert4, lightVector, planViewport, relativeMatrix, splitDf64, toMercatorUnits, transform4, visibleBounds3857, worldCopyRange,
+} from "../maplibre/internals.js";
 import { compileFormula, lonLatTo3857 } from "../rastergeist.js";
 import {
   FakeMap, FakeWorker, MockWebGL2, buildManifest, clipToScreen, dirtyMapLibreState, encodeR32ui, maplibreMatrix,
@@ -176,6 +180,27 @@ describe("1. WebGL2 state hygiene spy", () => {
     const resync = h.worker.last("relayResync");
     assert.ok(resync && resync.epoch > h.init.epoch, "the host asked the worker for a fresh epoch");
     assert.equal(h.layer.getTelemetry().resyncs, 1);
+  });
+
+  test("a bound PIXEL_PACK_BUFFER and dirty PACK_* survive the self-test readback without INVALID_OPERATION", (t) => {
+    const h = setup(t, { dirty: true });
+    assert.ok(h.initial.packBuffer && h.initial.pixel.PACK_ROW_LENGTH === 9, "MapLibre-like dirty pack state");
+    assert.ok(h.gl.calls.some(([name]) => name === "readPixels"), "the probe read its pixel back");
+    assert.deepEqual(h.gl.violations, [], "readPixels saw no pack buffer and default PACK_* state");
+    assert.equal(h.layer.getTelemetry().selfTest.tested, true);
+    assertSameState(h.gl.state(), h.initial);
+    assert.equal(h.gl.state().packBuffer, h.objects.packBo, "the pack buffer is rebound afterwards");
+  });
+
+  test("a failed program link frees the programs linked before it", () => {
+    for (const failAt of [1, 2, 3]) {
+      const gl = new MockWebGL2({ failLink: failAt });
+      const first = gl.nextId;
+      const caps = { maxTextureSize: 8192, gpuBudgetBytes: 1 << 26, tested: true, reason: null };
+      assert.throws(() => new SharedTileRenderer(gl, caps));
+      assert.deepEqual(gl.live(first), {}, `link ${failAt} failed: no program, shader or LUT left behind`);
+      assert.deepEqual(gl.violations, []);
+    }
   });
 
   test("the hygiene check is not vacuous: GLStateGuard.diff reports a leaked binding", () => {
@@ -401,6 +426,21 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
     });
   }
 
+  test("steep pitch: world copies beyond the horizon-clamped planner bounds are still drawn", (t) => {
+    const view = { lng: 0, lat: 20, zoom: 1.2, pitch: 80, bearing: 0 };
+    const h = setup(t, { view, layer: { maxPitchExtent: 0.5 } });
+    const cam = maplibreMatrix({ ...view, width: h.gl.drawingBufferWidth, height: h.gl.drawingBufferHeight });
+    const globe = { id: 0, ifd: 0, tx: 0, ty: 0, w: 64, h: 64, origin: [-CAP, CAP], extent: [0, -WORLD, WORLD, 0] };
+    feed(h.mirror, [globe]);
+    h.mirror.flush(h.worker);
+    h.layer.render(h.gl, cam.matrix);
+    const clamped = visibleBounds3857(cam.matrix, h.gl.drawingBufferWidth, h.gl.drawingBufferHeight, { maxExtent: 0.5 });
+    const [k0, k1] = worldCopyRange(-CAP, 0, WORLD, clamped.bounds[0], clamped.bounds[2]);
+    const drawn = h.layer.getTelemetry().worldCopies;
+    assert.ok(drawn.length > k1 - k0 + 1, `drawn ${drawn} vs clamped range [${k0}, ${k1}]`);
+    assert.ok(drawn.every((k) => Math.abs(k) <= 4), "bounded by maxWorldCopies");
+  });
+
   test("uploaded camera-relative origins equal (origin + k·WORLD − center) to df64 precision", (t) => {
     const h = setup(t, { view: { ...VIEW, zoom: 21 } });
     const cam = maplibreMatrix({ ...VIEW, zoom: 21, width: h.gl.drawingBufferWidth, height: h.gl.drawingBufferHeight });
@@ -502,6 +542,36 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     assert.equal(h.workers[1].posted[0].type, "init");
     h.layer.onRemove(h.map, h.gl);
     assert.deepEqual(h.gl.live(h.firstId), {});
+  });
+
+  test("setSource() mid-stream drops the old source's queued ops and starts a fresh relay epoch", (t) => {
+    const h = setup(t, { layer: { uploadBudget: { bytes: 16 * 1024, ms: 1e9 } } });
+    h.layer.render(h.gl, h.cam.matrix);
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom), w: 128, h: 128 }));
+    h.mirror.flush(h.worker);
+    h.layer.render(h.gl, h.cam.matrix); // partially uploaded
+    assert.ok(h.layer.getTelemetry().queuedUploads > 0 && h.layer.getTelemetry().residentTiles > 0);
+    const posts = h.worker.posted.length;
+    h.layer.setUrl("https://example.test/other.tif");
+    const [resync, query] = h.worker.posted.slice(posts);
+    assert.deepEqual([resync.type, resync.resubmit, query.type], ["relayResync", false, "nativeTiles3857"],
+      "resync first (no resubmit of the old query), then the new source");
+    const tel = h.layer.getTelemetry();
+    assert.deepEqual([tel.queuedUploads, tel.queuedBytes, tel.residentTiles], [0, 0, 0], "obsolete ops and tiles dropped");
+    // Late batches of the old epoch are ignored and never acked: the worker reset its window on resync.
+    const acks = h.worker.of("relayAck").length;
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }), { style: false });
+    h.mirror.flush(h.worker, h.init.epoch);
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.worker.of("relayAck").length, acks);
+    // The new epoch streams normally and acks again.
+    const fresh = relayMirror(h.init.capabilities, resync.epoch);
+    feed(fresh, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
+    fresh.flush(h.worker);
+    drain(h);
+    assert.ok(h.worker.of("relayAck").length > acks && h.worker.last("relayAck").epoch === resync.epoch);
+    assert.equal(h.layer.getTelemetry().activeTiles, 4);
+    assert.deepEqual(h.gl.violations, []);
   });
 
   test("relay batches of a stale epoch are dropped without acknowledgement", (t) => {
@@ -670,6 +740,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     const map = new FakeMap();
     const layer = new RastergeistLayer({ url: "https://example.test/a.tif", workerFactory: () => assert.fail("no worker") });
     layer.on("error", (e) => errors.push(e));
+    assert.equal(layer.getTelemetry().state, "detached", "never added: not reported as removed");
     const first = gl.nextId, initial = gl.state();
     layer.onAdd(map, gl);
     assert.equal(errors.length, 1);
@@ -703,6 +774,11 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
     h.mirror.flush(h.worker);
     const posts = h.worker.posted.length;
     h.layer.setOpacity(0.25).setHillshade({ azimuth: 270, altitude: 30, strength: 0.5, exaggeration: 2 });
+    assert.equal(h.layer.getStyle().hillshade.enabled, false, "options without `enabled` keep hillshade off");
+    h.layer.setHillshade(true);
+    assert.equal(h.layer.getStyle().hillshade.azimuth, 270, "toggling keeps the light parameters");
+    h.layer.setHillshade({ azimuth: 270 });
+    assert.equal(h.layer.getStyle().hillshade.enabled, true, "…and keep it on once enabled");
     assert.equal(h.worker.posted.length, posts, "no worker round trip for opacity / hillshade");
     drain(h);
     const d = h.gl.draws.at(-1).uniforms;
@@ -710,11 +786,14 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
     assert.deepEqual(d.u_hillshade, [0.5, 2, 1, 0]);
     lightVector(270, 30).forEach((v, i) => assert.ok(Math.abs(d.u_light[i] - v) < 1e-12));
     assert.ok(d.u_light[0] < -0.8 && Math.abs(d.u_light[1]) < 1e-12, "west light");
-    h.layer.setOpacity(7).setHillshade(false);
+    h.layer.setOpacity(1).setHillshade(false);
     h.layer.render(h.gl, h.cam.matrix);
-    assert.equal(h.gl.draws.at(-1).uniforms.u_opacity, 1, "opacity clamps to [0, 1]");
+    assert.equal(h.gl.draws.at(-1).uniforms.u_opacity, 1);
     assert.equal(h.gl.draws.at(-1).uniforms.u_hillshade[2], 0);
-    assert.throws(() => h.layer.setOpacity("x"), RangeError);
+    for (const bad of ["x", "0.5", NaN, -0.01, 1.01, 7, Infinity, null, undefined]) {
+      assert.throws(() => h.layer.setOpacity(bad), (e) => e instanceof RangeError && /\[0, 1\], received/.test(e.message), String(bad));
+    }
+    assert.equal(h.layer.getStyle().opacity, 1, "rejected values leave opacity unchanged");
     assert.throws(() => h.layer.setHillshade({ altitude: NaN }), RangeError);
 
     h.layer.setFilter("nearest");
@@ -829,6 +908,27 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
     assert.ok(seen.length >= 1 && seen.at(-1).lastError === "HTTP 403 Forbidden");
   });
 
+  test("RGB sources default to an 8-bit [0, 255] stretch; setSource keeps or resets ranges sensibly", (t) => {
+    const rgbUrls = ["https://example.test/r.tif", "https://example.test/g.tif", "https://example.test/b.tif"];
+    const fresh = new RastergeistLayer({ url: rgbUrls, rgb: true });
+    assert.deepEqual([fresh.getStyle().range, fresh.getStyle().autoRange], [[0, 255], false], "no sketch-less 'auto' for RGB");
+    assert.deepEqual(new RastergeistLayer({ url: rgbUrls, rgb: true, range: [0, 3000] }).getStyle().range, [0, 3000]);
+    assert.equal(new RastergeistLayer({ url: "https://example.test/dem.tif" }).getStyle().autoRange, true, "scalar default: auto");
+
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    const query = () => h.worker.last("nativeTiles3857");
+    h.layer.setSource({ url: rgbUrls, rgb: true });
+    assert.deepEqual([query().vmin, query().vmax], [0, 255], "switching into RGB without a range");
+    h.layer.setSource({ url: "https://example.test/dem.tif" });
+    assert.equal(h.layer.getStyle().autoRange, true, "leaving RGB without a range: auto stretch");
+    h.layer.setRange(10, 500);
+    h.layer.setSource({ url: "https://example.test/dem2.tif", formula: "b0 * 2" });
+    assert.deepEqual([h.layer.getStyle().range, query().vmin, query().vmax], [[10, 500], 10, 500], "scalar → scalar keeps the stretch");
+    h.layer.setSource({ url: "https://example.test/dem3.tif", range: "auto" });
+    assert.equal(h.layer.getStyle().autoRange, true, "unless 'auto' is requested");
+  });
+
   test("CustomLayerInterface shape and option validation", () => {
     const layer = new RastergeistLayer({ id: "dem", url: "https://example.test/x.tif" });
     assert.equal(layer.id, "dem");
@@ -849,54 +949,71 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
 const wasmPath = [new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url),
   new URL("../../target/wasm32-unknown-unknown/release/rg_wasm.wasm", import.meta.url)].find((u) => existsSync(u));
 
-test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache mirrors it exactly",
-  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
-    const wasm = await readFile(wasmPath);
-    const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
-    t.mock.method(globalThis, "fetch", async (url, options) => {
-      if (String(url).endsWith(".wasm")) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
-      const [, a, b] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
-      const end = Math.min(Number(b) + 1, tiff.length);
-      return new Response(tiff.subarray(Number(a), end), { status: 206,
-        headers: { "Content-Range": `bytes ${a}-${end - 1}/${tiff.length}` } });
-    });
-    const raf = t.mock.fn();
-    const scope = { location: new URL("../host/worker.js", import.meta.url), postMessage: null };
-    globalThis.self = scope;
-    globalThis.requestAnimationFrame = raf;
-    t.after(() => { delete globalThis.self; delete globalThis.requestAnimationFrame; });
-    await import(new URL(`../host/worker.js?relay-e2e=${Date.now()}`, import.meta.url).href);
-    // Bridge: layer <-> worker scope, asynchronously like a real MessagePort.
-    const bridge = {
-      onmessage: null, onerror: null, terminated: false, posted: [],
-      postMessage(msg) { this.posted.push(msg); queueMicrotask(() => scope.onmessage({ data: msg })); },
-      terminate() { this.terminated = true; },
-    };
-    scope.postMessage = (msg) => queueMicrotask(() => bridge.onmessage?.({ data: msg }));
-
-    const gl = new MockWebGL2({ width: 512, height: 512 });
-    const map = new FakeMap({ zoom: 21 });
-    // seam_3857.tif: four 32x32 tiles covering x 1000..1064 m, y 1936..2000 m (1 m pixels). The camera
-    // looks at the shared tile corner; the probe point is a pixel center inside the south-east tile.
-    const toLngLat = (x, y) => [(x / CAP) * 180, (Math.atan(Math.exp((y / CAP) * Math.PI)) * 360) / Math.PI - 90];
-    const [lng, lat] = toLngLat(1032, 1968);
-    const probeAt = toLngLat(1041.5, 1957.5);
-    const layer = new RastergeistLayer({ url: "https://tiles.test/seam.tif", range: [0, 256], colormap: "viridis",
-      workerFactory: () => bridge, verifyState: "always" });
+/** The real relay worker + WASM engine on seam_3857.tif, bridged to a layer on the strict GL mock. */
+async function realRelay(t, tag) {
+  const wasm = await readFile(wasmPath);
+  const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (String(url).endsWith(".wasm")) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
+    const [, a, b] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
+    const end = Math.min(Number(b) + 1, tiff.length);
+    return new Response(tiff.subarray(Number(a), end), { status: 206,
+      headers: { "Content-Range": `bytes ${a}-${end - 1}/${tiff.length}` } });
+  });
+  const raf = t.mock.fn();
+  const scope = { location: new URL("../host/worker.js", import.meta.url), postMessage: null };
+  globalThis.self = scope;
+  globalThis.requestAnimationFrame = raf;
+  await import(new URL(`../host/worker.js?relay-${tag}=${Date.now()}`, import.meta.url).href);
+  // Bridge: layer <-> worker scope, asynchronously like a real MessagePort.
+  const bridge = {
+    onmessage: null, onerror: null, terminated: false, posted: [],
+    postMessage(msg) { this.posted.push(msg); if (!this.terminated) queueMicrotask(() => scope.onmessage({ data: msg })); },
+    terminate() { this.terminated = true; },
+  };
+  scope.postMessage = (msg) => queueMicrotask(() => { if (!bridge.terminated) bridge.onmessage?.({ data: msg }); });
+  const gl = new MockWebGL2({ width: 512, height: 512 });
+  const map = new FakeMap({ zoom: 21 });
+  // seam_3857.tif: four 32x32 tiles covering x 1000..1064 m, y 1936..2000 m (1 m pixels). The camera
+  // looks at the shared tile corner; the probe point is a pixel center inside the south-east tile.
+  const toLngLat = (x, y) => [(x / CAP) * 180, (Math.atan(Math.exp((y / CAP) * Math.PI)) * 360) / Math.PI - 90];
+  const [lng, lat] = toLngLat(1032, 1968);
+  const layer = new RastergeistLayer({ url: "https://tiles.test/seam.tif", range: [0, 256], colormap: "viridis",
+    workerFactory: () => bridge, verifyState: "always" });
+  const first = gl.nextId;
+  t.after(async () => {
+    // Abort the engine's fetches and let the worker drain its message before `self` goes away.
+    if (!bridge.terminated) bridge.postMessage({ type: "cancel" });
+    else queueMicrotask(() => scope.onmessage({ data: { type: "cancel" } }));
+    await sleep(20);
+    if (layer.map) layer.onRemove(map, gl);
+    bridge.terminated = true;
+    delete globalThis.self;
+    delete globalThis.requestAnimationFrame;
+  });
+  const ready = new Promise((resolve) => layer.on("ready", resolve));
+  layer.onAdd(map, gl);
+  await ready;
+  const cam = maplibreMatrix({ lng, lat, zoom: 21.3, width: 512, height: 512 });
+  /** Render MapLibre frames until a query completes and every relayed op is uploaded. */
+  async function settle() {
     const done = new Promise((resolve) => layer.on("done", resolve));
-    const first = gl.nextId;
-    layer.onAdd(map, gl);
-    await new Promise((resolve) => layer.on("ready", resolve));
-    const cam = maplibreMatrix({ lng, lat, zoom: 21.3, width: 512, height: 512 });
     layer.render(gl, cam.matrix);
-    layer._plan(true);
-    const deadline = performance.now() + 5000;
     await done;
-    while ((layer.getTelemetry().queuedUploads || !layer.getTelemetry().activeTiles) && performance.now() < deadline) {
+    const deadline = performance.now() + 5000;
+    do {
       layer.render(gl, cam.matrix);
       await sleep(1);
-    }
-    const tel = layer.getTelemetry();
+    } while ((layer.getTelemetry().queuedUploads || !layer.getTelemetry().activeTiles) && performance.now() < deadline);
+    return layer.getTelemetry();
+  }
+  return { layer, gl, map, cam, bridge, raf, first, settle, probeAt: toLngLat(1041.5, 1957.5) };
+}
+
+test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache mirrors it exactly",
+  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
+    const { layer, gl, map, raf, first, bridge, settle, probeAt } = await realRelay(t, "e2e");
+    const tel = await settle();
     // Four fine tiles (plus any coarser underlay tile the planner keeps while they stream).
     assert.ok(tel.activeTiles >= 4 && tel.residentTiles >= 4, JSON.stringify(tel));
     assert.ok(tel.strips >= 4 && tel.uploadedBytes >= 4 * 32 * 32 * 4);
@@ -912,4 +1029,161 @@ test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache 
     layer.onRemove(map, gl);
     assert.deepEqual(gl.live(first), {});
     assert.equal(bridge.terminated, true);
+  });
+
+test("end to end: relayResync after a context restore re-sends the LUT and every visible tile",
+  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
+    const { layer, gl, map, settle, probeAt } = await realRelay(t, "resync");
+    const before = await settle();
+    const lutBefore = layer._renderer.lut;
+    assert.ok(gl.uploads.some((u) => u.texture === lutBefore && u.nonzero), "initial LUT upload");
+
+    gl.loseContext();
+    map.fire("webglcontextlost");
+    gl.restoreContext();
+    const sinceRestore = gl.uploads.length, callsBefore = gl.calls.length;
+    map.fire("webglcontextrestored");
+    assert.ok(gl.calls.slice(callsBefore).some(([name]) => name === "readPixels"), "self-test re-ran on the restored context");
+    const resync = layer._worker.posted.filter((m) => m.type === "relayResync").at(-1);
+    assert.ok(resync && resync.resubmit !== false, "the worker re-runs its last query");
+
+    const after = await settle();
+    const lut = layer._renderer.lut;
+    assert.notEqual(lut, lutBefore, "a fresh renderer owns a fresh LUT texture");
+    // Regression: the mirror used to remember its ramp and skip the LUT, leaving the new texture zeroed.
+    const lutUploads = gl.uploads.slice(sinceRestore).filter((u) => u.texture === lut);
+    assert.ok(lutUploads.length >= 1 && lutUploads.every((u) => u.nonzero && u.w === 256), "restored LUT is non-zero");
+    assert.equal(after.activeTiles, before.activeTiles, "every visible tile re-uploaded");
+    assert.ok(gl.draws.slice(-after.activeTiles).every((d) => d.lut === lut && gl.alive(d.texture)), "draws use restored objects");
+    assert.deepEqual(gl.violations, []);
+    assert.equal(after.contextRestores, 1);
+    const out = await layer.inspect(probeAt);
+    assert.equal(out.value, out.exact.value, "restored texels match the engine");
+  });
+
+// ==========================================================================================
+// Real WebGL2: the layer's GLSL ES 3.00 programs in headless Chrome (SwiftShader)
+// ==========================================================================================
+
+// Runs in the page. One 16×16 R32UI tile fills a 64×64 framebuffer (4 px per texel) at z20 over
+// (0°, 0°); the framebuffer is cleared to opaque blue first so compositing is observable.
+async function pixelOracle(layerUrl, harnessUrl) {
+  const { RastergeistLayer } = await import(layerUrl);
+  const { FakeMap, FakeWorker, buildManifest, encodeR32ui, maplibreMatrix, relayMirror, stripDesc } = await import(harnessUrl);
+  const W = 64, H = 64, WORLD = 2 * Math.PI * 6378137;
+  const canvas = Object.assign(document.createElement("canvas"), { width: W, height: H });
+  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false,
+    preserveDrawingBuffer: true, depth: true, stencil: true });
+  const texel = 4 * WORLD / (512 * 2 ** 20), T = 16 * texel;
+  const tile = { id: 0, ifd: 0, tx: 0, ty: 0, w: 16, h: 16, origin: [-T / 2, T / 2], extent: [0, -T, T, 0] };
+  const matrix = maplibreMatrix({ lng: 0, lat: 0, zoom: 20, width: W, height: H }).matrix;
+  function render({ value, rows = 16, lut, range, discrete = false, opacity = 1, hillshade = false }) {
+    const map = new FakeMap({ zoom: 20 });
+    let worker;
+    const layer = new RastergeistLayer({ url: "https://oracle.test/a.tif", range, opacity, hillshade, filter: "nearest",
+      workerFactory: (u) => (worker = new FakeWorker(u)), verifyState: "always" });
+    layer.onAdd(map, gl);
+    worker.emit({ type: "ready", renderer: "relay" });
+    const init = worker.posted[0];
+    const mirror = relayMirror(init.capabilities, init.epoch);
+    mirror.layer("oracle", "b0", false);
+    mirror.style(range[0], range[1], false, lut, discrete);
+    mirror.manifest(buildManifest([tile]));
+    const words = new Uint32Array(rows * 16);
+    for (let r = 0; r < rows; r++) for (let c = 0; c < 16; c++) {
+      const v = value(r, c);
+      words[r * 16 + c] = v === null ? 0 : encodeR32ui(v);
+    }
+    mirror.upload(stripDesc(tile, 0, rows, 3), words);
+    mirror.flush(worker);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0, 0, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    layer.render(gl, matrix);
+    const pixels = new Uint8Array(W * H * 4);
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const tel = layer.getTelemetry();
+    layer.onRemove(map, gl);
+    // Screen (x, y) with y down -> texel (x >> 2, y >> 2).
+    const at = (x, y) => Array.from(pixels.subarray(4 * ((H - 1 - y) * W + x), 4 * ((H - 1 - y) * W + x) + 4));
+    return { at, draws: tel.drawCalls, leaks: tel.stateHygiene.leaks, selfTest: tel.selfTest?.tested, error: gl.getError() };
+  }
+  const gray = Uint8Array.from({ length: 1024 }, (_, i) => (i % 4 === 3 ? 255 : i >> 2));
+  const flat = Uint8Array.from({ length: 1024 }, (_, i) => (i % 4 === 3 ? 255 : 128));
+  const out = {};
+  // Compositing: left half 100, right half 200, texel (2, 2) nodata, rows 12–15 not arrived yet.
+  const comp = { value: (r, c) => (r === 2 && c === 2 ? null : c < 8 ? 100 : 200), rows: 12, lut: gray, range: [0, 255] };
+  const half = render({ ...comp, opacity: 0.5 }), full = render({ ...comp, opacity: 1 });
+  out.composite = { half100: half.at(6, 6), half200: half.at(42, 6), nodata: half.at(10, 10), unarrived: half.at(6, 54),
+    full100: full.at(6, 6), full200: full.at(42, 6), draws: half.draws, leaks: half.leaks + full.leaks,
+    selfTest: half.selfTest, error: half.error || full.error };
+  // Hillshade: the surface rises 1 m per meter eastward, so the slope faces west.
+  const ramp = { value: (r, c) => c * texel, lut: flat, range: [0, 1000] };
+  const shade = (azimuth, discrete = false) => render({ ...ramp, discrete,
+    hillshade: { enabled: true, azimuth, altitude: 45, strength: 1, exaggeration: 1 } }).at(30, 30);
+  out.hillshade = { west: shade(270), east: shade(90), off: render(ramp).at(30, 30),
+    discreteWest: shade(270, true), discreteEast: shade(90, true) };
+  return out;
+}
+
+test("SwiftShader WebGL2 pixel oracle: premultiplied opacity, nodata/unarrived transparency, Horn hillshade",
+  { timeout: 90000 }, async (t) => {
+    const shells = process.platform === "darwin" ? await Array.fromAsync(glob(join(homedir(),
+      "Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"))) : [];
+    const chrome = process.env.CHROME_BIN ?? [...shells.sort().reverse(), "/usr/bin/google-chrome", "/usr/bin/chromium",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync);
+    if (!chrome) return t.skip("Set CHROME_BIN to run the WebGL2 pixel oracle");
+    const release = await acquireChromeLock();
+    const dir = await mkdtemp(join(tmpdir(), "rg-maplibre-"));
+    let browser, closed;
+    t.after(async () => {
+      browser?.kill();
+      await closed;
+      await rm(dir, { recursive: true, force: true, maxRetries: 4 });
+      await release();
+    });
+    const layerUrl = new URL("../maplibre/rastergeist-layer.js", import.meta.url).href;
+    const harnessUrl = new URL("./maplibre_harness.mjs", import.meta.url).href;
+    const page = join(dir, "oracle.html");
+    await writeFile(page, `<script type="module">
+      try {
+        const result = await (${pixelOracle.toString()})(${JSON.stringify(layerUrl)}, ${JSON.stringify(harnessUrl)});
+        console.log("RG_MAPLIBRE_ORACLE " + JSON.stringify(result));
+      } catch (err) {
+        console.log("RG_MAPLIBRE_ORACLE " + JSON.stringify({ error: String(err.stack ?? err) }));
+      }
+    </script>`);
+    const processFlags = process.platform === "darwin" ? ["--no-zygote", "--single-process", "--in-process-gpu"] : [];
+    browser = spawn(chrome, ["--headless", "--no-sandbox", ...processFlags, "--disable-gpu-compositing", "--use-gl=angle",
+      "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--allow-file-access-from-files", "--enable-logging=stderr",
+      "--disable-background-networking", "--disable-dev-shm-usage", "--user-data-dir=" + join(dir, "profile"),
+      new URL(`file://${page}`).href], { stdio: ["ignore", "ignore", "pipe"] });
+    closed = new Promise((resolve) => browser.once("close", resolve));
+    let result;
+    for await (const line of createInterface({ input: browser.stderr })) {
+      const match = line.match(/RG_MAPLIBRE_ORACLE (\{.*\})", source:/);
+      if (match) { result = JSON.parse(match[1]); break; }
+    }
+    assert.ok(result, "Chrome exited before reporting the pixel oracle");
+    assert.ok(!result.error, result.error);
+    const near = (actual, expected, tol = 2) => expected.every((v, i) => Math.abs(actual[i] - v) <= tol);
+    const c = result.composite;
+    t.diagnostic("composite " + JSON.stringify(c) + " hillshade " + JSON.stringify(result.hillshade));
+    assert.equal(c.error, 0, "no GL error");
+    assert.equal(c.selfTest, true, "the GLSL self-test passed on real WebGL2");
+    assert.equal(c.leaks, 0, "verified state restore on a real context");
+    assert.ok(c.draws >= 1);
+    // Premultiplied "over" onto opaque blue: rgb = gray·α + blue·(1 − α), alpha stays 1.
+    assert.ok(near(c.half100, [50, 50, 178, 255]), `opacity 0.5 over blue: ${c.half100}`);
+    assert.ok(near(c.half200, [100, 100, 228, 255]), `opacity 0.5 over blue: ${c.half200}`);
+    assert.ok(near(c.full100, [100, 100, 100, 255]) && near(c.full200, [200, 200, 200, 255]), "opaque texels");
+    assert.deepEqual(c.nodata, [0, 0, 255, 255], "nodata is transparent");
+    assert.deepEqual(c.unarrived, [0, 0, 255, 255], "rows past the ready frontier are transparent");
+    const h = result.hillshade;
+    assert.ok(near(h.off, [128, 128, 128, 255]), `hillshade off: ${h.off}`);
+    assert.ok(h.west[0] > 170, `west-lit west-facing slope is brighter than flat: ${h.west}`);
+    assert.ok(h.east[0] < 20, `east light leaves the west-facing slope in shadow: ${h.east}`);
+    assert.ok(near(h.discreteWest, [128, 128, 128, 255]) && near(h.discreteEast, [128, 128, 128, 255]),
+      "categorical rasters are never hillshaded");
   });

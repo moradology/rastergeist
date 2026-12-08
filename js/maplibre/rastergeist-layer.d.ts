@@ -4,11 +4,17 @@
 // The declarations are structural: they do not import `maplibre-gl`, so they type-check
 // against MapLibre GL JS v4 (`render(gl, matrix)`) and v5 (`render(gl, options)`) alike, and
 // `RastergeistLayer` is assignable to both versions' `CustomLayerInterface`.
+//
+// This entry point is the stable API. GL hygiene, projection math, shaders and the tile-cache
+// renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
-/** EPSG:3857 half-extent in meters (π · 6378137). */
-export declare const CAP: number;
-/** EPSG:3857 world width in meters. */
-export declare const WORLD: number;
+import type {
+  Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, ProgressMessage, StyledMessage, ViewMessage,
+  ViewportSketch as CoreViewportSketch,
+} from "../rastergeist.js";
+
+export type { ExactReadout, GpuReadout } from "../rastergeist.js";
+
 /** Built-in colormap names: grayscale, ndvi, viridis, magma, nlcd, worldcover. */
 export declare const COLORMAPS: readonly ColormapName[];
 export declare const DEFAULT_UPLOAD_BUDGET: Readonly<UploadBudget>;
@@ -40,6 +46,14 @@ export interface MapLibreV5RenderOptions {
   [key: string]: unknown;
 }
 
+/** `map.fitBounds` options (padding keeps the footprint clear of overlaid UI). Unknown keys pass through. */
+export interface FitOptions {
+  padding?: number | { top?: number; bottom?: number; left?: number; right?: number };
+  maxZoom?: number;
+  duration?: number;
+  [key: string]: unknown;
+}
+
 /** The subset of `maplibregl.Map` the layer uses. */
 export interface MapLike {
   triggerRepaint(): void;
@@ -48,7 +62,7 @@ export interface MapLike {
   once?(type: string, listener: (...args: any[]) => void): unknown;
   getZoom?(): number;
   getRenderWorldCopies?(): boolean;
-  fitBounds?(bounds: [[number, number], [number, number]], options?: Record<string, unknown>): unknown;
+  fitBounds?(bounds: [[number, number], [number, number]], options?: FitOptions): unknown;
   addLayer?(layer: any, beforeId?: string): unknown;
   getLayer?(id: string): unknown;
   getLayersOrder?(): string[];
@@ -77,30 +91,45 @@ export interface UploadBudget {
 export interface SourceSpec {
   /** One COG URL, a comma-separated list, or an array of band URLs (bound as b0, b1, …). */
   url?: string | readonly string[];
+  /** @deprecated Alias of `url` (array form). */
   urls?: readonly string[];
+  /** @deprecated Alias of `url` (array form), matching `RenderOptions.sources` of the core client. */
+  sources?: readonly string[];
   /** Scalar expression over the bands (default `"b0"`), e.g. `"(b1 - b0) / (b1 + b0)"`. */
   formula?: string;
   /** Band bindings for `formula` (default `{ b0: 0, b1: 1, … }`). */
-  env?: Record<string, number | { idx: number; addOffset?: number; scale?: number }>;
+  env?: FormulaEnv;
   /** True-Color: three channel formulas, a `"r, g, b"` string, or `true` (b0, b1, b2). */
   rgb?: true | string | readonly [string, string, string];
-  /** RGB display gamma (default 1). */
+  /** RGB display gamma (default 1; > 1 brightens). */
   gamma?: number;
   colormap?: Colormap;
+  /** @deprecated Alias of `colormap`. */
   ramp?: Colormap;
+  /** Force categorical (nearest-class) lookup; defaults to true for `nlcd` / `worldcover`. */
   discrete?: boolean;
+  /**
+   * Stretch. Defaults: `"auto"` (viewport P2–P98) for scalar sources and `[0, 255]` for RGB
+   * sources, which carry no viewport sketch. In `setSource()`, an omitted range keeps the current
+   * scalar stretch when staying scalar, becomes `"auto"` when leaving RGB, and `[0, 255]` when
+   * entering RGB.
+   */
   range?: RangeSpec;
   filter?: FilterMode;
+  /** @deprecated Alias of `filter`. */
   resample?: FilterMode;
 }
 
 export interface RastergeistLayerOptions extends SourceSpec {
   /** MapLibre layer id (default `"rastergeist"`). */
   id?: string;
-  /** Opacity, 0–1 (default 1). */
+  /** Opacity in [0, 1] (default 1). Out-of-range or non-numeric values throw `RangeError`. */
   opacity?: number;
+  /** @deprecated Use `range: [vmin, vmax]`. */
   vmin?: number;
+  /** @deprecated Use `range: [vmin, vmax]`. */
   vmax?: number;
+  /** `true`, or options (hillshade stays off unless `enabled: true` or `true` is given). */
   hillshade?: boolean | HillshadeOptions;
   /** Draw the curved tile meshes and streaming row frontier on top (debug). */
   showMesh?: boolean;
@@ -150,22 +179,14 @@ export interface StateHygieneStatus {
   mode: "sampled" | "always" | boolean;
 }
 
-export interface ViewportSketch {
-  valid: number;
-  invalid: number;
-  min: number;
-  max: number;
-  mean: number;
-  stddev: number;
-  p2: number;
-  p50: number;
-  p98: number;
-  bins: number[];
+/** The core viewport sketch plus the 64 CSS colours of the active ramp (one per bin). */
+export interface ViewportSketch extends CoreViewportSketch {
   rampColors: string[];
 }
 
 export interface RastergeistTelemetry {
-  state: "starting" | "streaming" | "uploading" | "idle" | "context-lost" | "failed" | "removed";
+  /** `"detached"` until the first `onAdd`; `"removed"` after `onRemove`. */
+  state: "detached" | "starting" | "streaming" | "uploading" | "idle" | "context-lost" | "failed" | "removed";
   apiVersion: 4 | 5 | null;
   projection: "mercator" | "globe" | null;
   bytesFetched: number;
@@ -218,8 +239,10 @@ export interface InspectResult {
   rgba: [number, number, number, number] | null;
   ifd: number | null;
   tile: { tx: number; ty: number; col: number; row: number } | null;
-  gpu: { value: number; valid: boolean; ifd: number; tx: number; ty: number; col: number; row: number } | null;
-  exact: Record<string, unknown> | null;
+  /** The texel MapLibre is drawing (scalar layers; main-thread cache). */
+  gpu: GpuReadout | null;
+  /** The engine's exact readout from its warm block cache (null from `inspectRendered`). */
+  exact: ExactReadout | null;
 }
 
 export interface LayerStyle {
@@ -233,15 +256,34 @@ export interface LayerStyle {
   meshOverlay: boolean;
 }
 
+export interface LayerReadyEvent {
+  /** Always `"relay"`: the worker decodes, MapLibre's context draws. */
+  renderer: "relay";
+  /** Self-test result and GPU budget tier of MapLibre's context. */
+  capabilities: Capabilities;
+}
+export interface LayerErrorEvent {
+  message: string;
+  /** True when the layer stopped (no WebGL2, failed self-test, unrecoverable cache drift). */
+  fatal: boolean;
+  error?: Error;
+}
+export interface LayerContextEvent { state: "lost" | "restored" | "removed"; }
+
+/** Event payloads. Worker messages reuse the core client's message types. */
 export interface RastergeistLayerEvents {
-  ready: { renderer: string; capabilities: Record<string, unknown> };
-  view: { rowStreaming: boolean; proof: Record<string, unknown> };
-  progress: Record<string, unknown>;
-  done: Record<string, unknown>;
-  styled: Record<string, unknown>;
-  error: { message: string; fatal?: boolean; error?: Error };
+  ready: LayerReadyEvent;
+  /** A new tile manifest (query plan) reached the main thread. */
+  view: ViewMessage;
+  /** Streaming progress of the query in flight (throttled by the worker). */
+  progress: ProgressMessage;
+  /** The query completed; carries the viewport sketch used by `range: "auto"`. */
+  done: DoneMessage;
+  /** A style change was applied by the worker (re-binned histogram, zero GETs). */
+  styled: StyledMessage;
+  error: LayerErrorEvent;
   telemetry: RastergeistTelemetry;
-  context: { state: "lost" | "restored" | "removed" };
+  context: LayerContextEvent;
 }
 
 export declare class RastergeistLayer {
@@ -266,16 +308,18 @@ export declare class RastergeistLayer {
   /** Probe the TIFF headers and resolve the footprint as `[[west, south], [east, north]]`. */
   getSourceBounds(options?: { timeoutMs?: number }): Promise<[[number, number], [number, number]] | null>;
   /** `map.fitBounds` to the source footprint. */
-  fitToSource(options?: Record<string, unknown>): Promise<[[number, number], [number, number]] | null>;
+  fitToSource(options?: FitOptions): Promise<[[number, number], [number, number]] | null>;
 
   // Style
   setColormap(colormap: Colormap, options?: { discrete?: boolean }): this;
   setRamp(colormap: Colormap, options?: { discrete?: boolean }): this;
   setRange(min: number, max: number): this;
   setRange(range: RangeSpec): this;
+  /** @throws RangeError unless `0 <= opacity <= 1`. */
   setOpacity(opacity: number): this;
   setFilter(mode: FilterMode): this;
   setResample(mode: FilterMode): this;
+  /** `true`/`false` toggles; an options object updates the light and keeps the on/off state unless `enabled` is given. */
   setHillshade(options: boolean | HillshadeOptions): this;
   setMeshOverlay(enabled: boolean): this;
   getStyle(): LayerStyle;
@@ -292,60 +336,3 @@ export declare class RastergeistLayer {
 
 export declare function createRastergeistLayer(options?: RastergeistLayerOptions): RastergeistLayer;
 export default RastergeistLayer;
-
-// ------------------------------------------------------------------ advanced / testing exports
-
-/** WebGL2 state snapshot/restore used around every GL-touching section. */
-export declare class GLStateGuard {
-  constructor(gl: WebGL2RenderingContext, options?: { units?: number[] });
-  readonly checks: number;
-  readonly leaks: number;
-  readonly lastLeak: string[] | null;
-  static snapshot(gl: WebGL2RenderingContext, units?: number[], full?: boolean): Record<string, unknown>;
-  static apply(gl: WebGL2RenderingContext, snapshot: Record<string, unknown>, units?: number[]): void;
-  static diff(gl: WebGL2RenderingContext, snapshot: Record<string, unknown>, units?: number[]): string[];
-  save(full?: boolean): void;
-  restore(verify?: boolean): string[];
-  run<T>(fn: () => T, options?: { full?: boolean; verify?: boolean }): T;
-  prepareUploads(): void;
-  prepareDraw(): void;
-}
-
-export declare class MirrorDriftError extends Error {}
-
-/** Normalize MapLibre's render argument to a float64 Mercator-[0,1] → clip matrix. */
-export declare function extractMatrix(arg: Mat4Like | MapLibreV5RenderOptions, worldSize?: number):
-  { matrix: Float64Array; projection: "mercator" | "globe"; version: 4 | 5 } | null;
-export declare function toMercatorUnits(x: number, y: number): [number, number];
-export declare function fromMercatorUnits(mx: number, my: number): [number, number];
-export declare function transform4(m: ArrayLike<number>, x: number, y: number, z?: number, w?: number): [number, number, number, number];
-export declare function invert4(m: ArrayLike<number>): Float64Array | null;
-export declare function cameraCenter3857(m: ArrayLike<number>): [number, number] | null;
-export declare function relativeMatrix(m: ArrayLike<number>, center: readonly [number, number]): Float64Array;
-export declare function splitDf64(v: number): [number, number];
-export declare function emulateVertexF32(u32: ArrayLike<number>, originHi: readonly number[], originLo: readonly number[],
-  offHi: readonly number[], offLo: readonly number[]): [number, number, number, number];
-export declare function visibleBounds3857(m: ArrayLike<number>, width: number, height: number, options?: { maxExtent?: number }):
-  { bounds: [number, number, number, number]; center: [number, number]; resolution: number; clamped: boolean } | null;
-export declare function planViewport(m: ArrayLike<number>, width: number, height: number, options?: { maxExtent?: number; maxPixels?: number }):
-  { bounds: [number, number, number, number]; width: number; height: number; center: [number, number]; resolution: number; clamped: boolean } | null;
-export declare function worldCopyRange(originX: number, left: number, right: number, x0: number, x1: number): [number, number];
-export declare function outsideFrustum(u: ArrayLike<number>, rx: number, ry: number, left: number, bottom: number, right: number, top: number): boolean;
-export declare function toLngLat(value: unknown): [number, number] | null;
-export declare function colorRampLut(colors: readonly ColorLike[]): Uint8Array;
-export declare function normalizeColormap(colormap: Colormap, options?: { discrete?: boolean }):
-  { rampKind?: number; paletteBytes: Uint8Array | null; discrete: boolean; name: ColormapName | "custom" };
-export declare function lightVector(azimuth: number, altitude: number): [number, number, number];
-export declare const LAYER_VERTEX_SHADER: string;
-export declare const LAYER_DATA_SHADER: string;
-export declare const LAYER_RGBA_SHADER: string;
-/** NativeRenderer subclass drawing the replayed tile cache with the layer's programs. */
-export declare class SharedTileRenderer {
-  constructor(gl: WebGL2RenderingContext, capabilities: Record<string, unknown>, ledger?: unknown);
-  static cost(op: { op: string; [key: string]: unknown }): number;
-  apply(op: { op: string; [key: string]: unknown }): void;
-  dispose(): void;
-  readonly tiles: Map<string, unknown>;
-  readonly drawTiles: unknown[];
-  readonly gpuBytes: number;
-}

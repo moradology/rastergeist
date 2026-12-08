@@ -7,56 +7,52 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%2338bdf8'/%3E%3C/svg%3E" />
   <style>
     :root {
-      --panel: rgba(12, 17, 27, 0.9);
-      --panel-solid: #0c111b;
+      --panel: #0c111b;
+      --hud: rgba(12, 17, 27, 0.94);
       --field: #0a0f18;
       --border: rgba(148, 163, 184, 0.18);
       --border-strong: rgba(148, 163, 184, 0.32);
       --text: #e8eef6;
-      --muted: #9aa8bc;
-      --faint: #64748b;
+      --muted: #a3b1c4;   /* 8.4:1 on --panel */
+      --faint: #94a3b8;   /* 7.4:1 on --panel (WCAG AA needs 4.5:1) */
       --accent: #38bdf8;
-      --accent-2: #818cf8;
       --green: #34d399;
       --amber: #fbbf24;
       --red: #f87171;
       --radius: 12px;
+      --sidebar: 320px;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0f17; color: var(--text);
       font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+    p, label, .hint { text-wrap: balance; }
+
+    /* ---------- app shell: docked sidebar | map column (the panel never covers the map) ---------- */
+    .app { display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); height: 100vh; height: 100dvh; }
+    .stage { position: relative; min-width: 0; min-height: 0; }
     #map { position: absolute; inset: 0; }
 
-    /* ---------- control panel (top-left) ---------- */
-    .panel {
-      position: absolute; top: 12px; left: 12px; z-index: 2;
-      width: min(332px, calc(100vw - 24px)); max-height: calc(100vh - 24px);
-      display: flex; flex-direction: column;
-      background: var(--panel); backdrop-filter: blur(14px) saturate(1.2); -webkit-backdrop-filter: blur(14px) saturate(1.2);
-      border: 1px solid var(--border); border-radius: var(--radius);
-      box-shadow: 0 18px 48px rgba(2, 6, 23, 0.55);
-    }
-    .panel header { display: flex; align-items: center; gap: 10px; padding: 12px 14px 10px; border-bottom: 1px solid var(--border); }
+    .panel { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-right: 1px solid var(--border); }
+    .panel header { display: flex; align-items: center; gap: 10px; padding: 14px 16px 12px; border-bottom: 1px solid var(--border); }
     .logo { width: 30px; height: 30px; border-radius: 8px; flex: none;
       background: conic-gradient(from 210deg, #38bdf8, #818cf8, #f472b6, #fbbf24, #34d399, #38bdf8); box-shadow: inset 0 0 0 2px rgba(255,255,255,.18); }
-    .panel h1 { margin: 0; font-size: 14px; letter-spacing: -0.01em; }
-    .panel header p { margin: 1px 0 0; color: var(--muted); font-size: 11px; }
-    .collapse { margin-left: auto; width: 28px; height: 28px; padding: 0; border-radius: 7px; font-size: 14px; line-height: 1; }
-    .panel .body { overflow-y: auto; padding: 4px 14px 12px; }
-    .panel.collapsed .body { display: none; }
-    .panel.collapsed .collapse { transform: rotate(180deg); }
-    section { padding: 9px 0; border-bottom: 1px solid var(--border); }
+    .panel h1 { margin: 0; font-size: 15px; letter-spacing: -0.01em; }
+    .panel header p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    .collapse { display: none; margin-left: auto; width: 32px; height: 32px; padding: 0; border-radius: 8px; font-size: 14px; line-height: 1; flex: none; }
+    .panel .body { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 16px 14px; scrollbar-width: thin; }
+    section { padding: 10px 0; border-bottom: 1px solid var(--border); }
     section:last-child { border-bottom: 0; }
-    h2 { margin: 0 0 8px; font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-    label.field { display: block; margin: 7px 0 4px; font-size: 11px; color: var(--muted); }
+    h2 { margin: 0 0 8px; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+    label.field { display: block; margin: 8px 0 4px; font-size: 12px; color: var(--muted); }
     select, input[type="text"], input[type="number"], button {
       width: 100%; min-height: 32px; padding: 6px 9px; border-radius: 8px; font: inherit; color: var(--text);
       background: var(--field); border: 1px solid var(--border-strong); outline: none;
     }
+    ::placeholder { color: #8391a7; }
     select:focus-visible, input:focus-visible, button:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56, 189, 248, .22); }
-    input.mono { font-family: var(--mono); font-size: 11.5px; }
+    input.mono { font-family: var(--mono); font-size: 12px; }
     button { cursor: pointer; font-weight: 600; background: #141c2b; transition: background .15s, border-color .15s; }
     button:hover { background: #1b2538; border-color: rgba(148,163,184,.45); }
     button.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: transparent; }
@@ -67,33 +63,33 @@
     .inline > input { flex: 1; min-width: 0; }
     .inline > button { width: auto; flex: none; padding: 6px 12px; }
     .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 3px; gap: 3px; border-radius: 9px; background: var(--field); border: 1px solid var(--border-strong); }
-    .seg button { min-height: 26px; border: 0; background: transparent; color: var(--muted); font-weight: 600; font-size: 12px; border-radius: 6px; padding: 4px 6px; }
+    .seg button { min-height: 26px; border: 0; background: transparent; color: var(--muted); font-size: 12px; border-radius: 6px; padding: 4px 6px; }
     .seg button:disabled { opacity: .4; cursor: not-allowed; }
     .seg button[aria-pressed="true"] { background: #1f2a3e; color: var(--text); box-shadow: 0 1px 0 rgba(255,255,255,.06) inset, 0 0 0 1px rgba(56,189,248,.35); }
-    .slider { display: grid; grid-template-columns: 92px 1fr 44px; align-items: center; gap: 8px; margin-top: 6px; }
-    .slider span:first-child { color: var(--muted); font-size: 11.5px; }
-    .slider output { text-align: right; font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+    .slider { display: grid; grid-template-columns: 96px 1fr 46px; align-items: center; gap: 8px; margin-top: 6px; }
+    .slider > :first-child { color: var(--muted); font-size: 12px; }
+    .slider output { text-align: right; font-family: var(--mono); font-size: 12px; color: var(--text); }
     input[type="range"] { width: 100%; accent-color: var(--accent); }
     .switch { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; cursor: pointer; }
-    .switch input { width: 34px; height: 18px; accent-color: var(--accent); }
-    .switch span { color: var(--text); }
-    .switch small { display: block; color: var(--faint); font-size: 10.5px; }
-    .switch.tight { min-height: 32px; margin-top: 0; padding: 0 9px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--field); }
-    .ramp { height: 10px; border-radius: 5px; margin-top: 8px; border: 1px solid var(--border); }
+    .switch input { width: 34px; height: 18px; flex: none; accent-color: var(--accent); }
+    .switch small { display: block; color: var(--faint); font-size: 11px; }
+    .switch.tight span { font-size: 12px; white-space: nowrap; }
+    .switch.tight { gap: 6px; min-height: 32px; margin-top: 0; padding: 0 9px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--field); }
+    .ramp { height: 10px; border-radius: 5px; margin-top: 10px; border: 1px solid var(--border); }
     .hist { display: block; width: 100%; height: 34px; margin-top: 6px; }
-    .hist-meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 10.5px; font-family: var(--mono); margin-top: 3px; }
+    .hist-meta { display: flex; justify-content: space-between; gap: 6px; color: var(--muted); font-size: 11px; font-family: var(--mono); margin-top: 3px; }
     .buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
-    .hint { color: var(--faint); font-size: 10.5px; margin-top: 6px; }
+    .hint { color: var(--faint); font-size: 11px; margin: 6px 0 0; }
     .muted-block { opacity: .45; pointer-events: none; }
 
-    /* ---------- telemetry HUD (bottom-right, above attribution) ---------- */
+    /* ---------- compact telemetry HUD (bottom-right of the map column, above the attribution) ---------- */
     .hud {
-      position: absolute; right: 12px; bottom: 36px; z-index: 2; width: 288px;
-      background: var(--panel); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-      border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px 12px;
-      box-shadow: 0 18px 48px rgba(2, 6, 23, 0.55);
+      position: absolute; right: 10px; bottom: 32px; z-index: 2; width: 252px;
+      background: var(--hud); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border); border-radius: var(--radius); padding: 9px 10px 10px;
+      box-shadow: 0 14px 40px rgba(2, 6, 23, 0.5);
     }
-    .hud .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .hud .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; }
     .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700;
       background: rgba(52, 211, 153, .14); color: var(--green); }
     .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
@@ -101,153 +97,161 @@
     .pill.busy::before { animation: pulse 1s ease-in-out infinite; }
     .pill.bad { background: rgba(248, 113, 113, .14); color: var(--red); }
     @keyframes pulse { 50% { opacity: .25; } }
-    .hud .ver { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-    .cell { background: rgba(2, 6, 23, .45); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; min-width: 0; }
-    .cell .k { font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+    .hud .ver { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+    .cursor { margin-bottom: 6px; padding: 5px 8px; border-radius: 8px; background: rgba(2, 6, 23, .45); border: 1px solid var(--border); font-family: var(--mono); }
+    .cursor .val { color: var(--amber); font-weight: 700; font-size: 13px; }
+    .cursor .sub { color: var(--faint); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .cell { background: rgba(2, 6, 23, .45); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; min-width: 0; }
+    .cell .k { font-size: 11px; color: var(--muted); white-space: nowrap; }
     .cell .v { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .cell.wide { grid-column: span 2; }
+    .foot { margin-top: 6px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ok { color: var(--green); } .warn { color: var(--amber); } .err { color: var(--red); }
 
-    /* ---------- cursor readout & toast ---------- */
-    .readout {
-      position: absolute; left: 50%; bottom: 36px; transform: translateX(-50%); z-index: 2;
-      display: flex; gap: 10px; align-items: baseline; padding: 7px 14px; border-radius: 999px; white-space: nowrap;
-      background: var(--panel); border: 1px solid var(--border); font-family: var(--mono); font-size: 12px;
-      box-shadow: 0 10px 30px rgba(2, 6, 23, .45); pointer-events: none;
-    }
-    .readout .val { color: var(--amber); font-weight: 700; }
-    .readout small { color: var(--faint); }
-    .toast { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); z-index: 3; max-width: min(560px, calc(100vw - 380px));
-      padding: 8px 14px; border-radius: 10px; background: rgba(127, 29, 29, .92); border: 1px solid rgba(248,113,113,.5); color: #fee2e2; font-size: 12px; }
-    .toast.info { background: rgba(12, 74, 110, .92); border-color: rgba(56,189,248,.5); color: #e0f2fe; }
-    .maplibregl-popup-content { background: var(--panel-solid); color: var(--text); border: 1px solid var(--border-strong); border-radius: 10px;
+    /* ---------- toast (centred in the map column, clear of the sidebar and the map controls) ---------- */
+    .toast { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 3; width: max-content; max-width: min(520px, calc(100% - 120px));
+      padding: 8px 14px; border-radius: 10px; background: rgba(127, 29, 29, .95); border: 1px solid rgba(248,113,113,.5); color: #fee2e2; font-size: 12px; text-wrap: balance; }
+    .toast.info { background: rgba(12, 74, 110, .95); border-color: rgba(56,189,248,.5); color: #e0f2fe; }
+    .maplibregl-popup-content { background: var(--panel); color: var(--text); border: 1px solid var(--border-strong); border-radius: 10px;
       font: 12px/1.45 var(--mono); padding: 10px 12px; box-shadow: 0 12px 32px rgba(2,6,23,.5); }
-    .maplibregl-popup-tip { border-top-color: var(--panel-solid) !important; border-bottom-color: var(--panel-solid) !important; }
+    .maplibregl-popup-tip { border-top-color: var(--panel) !important; border-bottom-color: var(--panel) !important; }
     .maplibregl-popup-close-button { color: var(--muted); font-size: 16px; }
     .popup b { color: var(--amber); }
     .popup .dim { color: var(--muted); }
-    .maplibregl-ctrl-attrib { font-size: 10.5px; }
-    @media (max-width: 760px) {
-      .panel { width: calc(100vw - 72px); max-height: calc(100vh - 250px); }
-      .maplibregl-ctrl-scale { display: none; }
-      .hud { width: calc(100vw - 24px); bottom: 30px; padding: 8px 10px 10px; }
+    .maplibregl-ctrl-attrib, .maplibregl-ctrl-scale { font-size: 11px; }
+
+    /* ---------- narrow screens: map on top, controls as a collapsible sheet below it ---------- */
+    @media (max-width: 860px) {
+      .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+      .stage { grid-row: 1; }
+      .panel { grid-row: 2; max-height: 46vh; max-height: 46dvh; border-right: 0; border-top: 1px solid var(--border-strong); }
+      .panel header { padding: 8px 14px; }
+      .panel header p { display: none; }
+      .collapse { display: block; }
+      .panel.collapsed .body { display: none; }
+      .panel.collapsed .collapse { transform: rotate(180deg); }
+      .hud { left: 8px; right: 8px; bottom: 30px; width: auto; padding: 7px 8px 8px; }
+      .hud .top { margin-bottom: 5px; }
       .hud .grid { grid-template-columns: repeat(3, 1fr); }
-      .hud .grid .cell.optional { display: none; }
-      .readout { display: none; }
-      .toast { max-width: calc(100vw - 24px); top: auto; bottom: 200px; }
+      .hud .cell.optional, .cursor, #hCam { display: none; }
+      .maplibregl-ctrl-scale { display: none; }
     }
-    @media (max-height: 760px) and (min-width: 761px) { .hud .grid .cell.optional { display: none; } }
+    @media (hover: none) { .cursor { display: none; } }
+    @media (max-height: 620px) and (min-width: 861px) { .hud .cell.optional { display: none; } }
   </style>
 </head>
 <body>
-  <div id="map" role="application" aria-label="Map"></div>
-
-  <aside class="panel" id="panel" aria-label="Rastergeist layer controls">
-    <header>
-      <div class="logo" aria-hidden="true"></div>
-      <div>
-        <h1>Rastergeist × MapLibre</h1>
-        <p>Native COG tiles in MapLibre's WebGL2 context</p>
-      </div>
-      <button class="collapse" id="collapse" aria-label="Collapse panel" title="Collapse panel">▴</button>
-    </header>
-    <div class="body">
-      <section>
-        <h2>Source</h2>
-        <select id="preset" aria-label="COG preset"></select>
-        <label class="field" for="cogUrl">Custom COG URL · CORS + Range, comma-separate bands</label>
-        <div class="inline">
-          <input id="cogUrl" class="mono" type="text" placeholder="https://…/cog.tif" spellcheck="false" autocomplete="off" />
-          <button id="loadUrl" class="primary">Load</button>
+  <div class="app">
+    <aside class="panel" id="panel" aria-label="Rastergeist layer controls">
+      <header>
+        <div class="logo" aria-hidden="true"></div>
+        <div>
+          <h1>Rastergeist × MapLibre</h1>
+          <p>COG tiles drawn inside MapLibre's own WebGL2&nbsp;context</p>
         </div>
-      </section>
-
-      <section id="styleSection">
-        <h2>Style</h2>
-        <div class="row">
-          <div>
-            <label class="field" for="colormap">Colormap</label>
-            <select id="colormap"></select>
+        <button class="collapse" id="collapse" aria-label="Collapse controls" aria-expanded="true" title="Collapse controls">▾</button>
+      </header>
+      <div class="body">
+        <section>
+          <h2>Source</h2>
+          <select id="preset" aria-label="COG preset"></select>
+          <label class="field" for="cogUrl">Custom COG URL</label>
+          <div class="inline">
+            <input id="cogUrl" class="mono" type="text" placeholder="https://…/cog.tif" spellcheck="false" autocomplete="off" />
+            <button id="loadUrl" class="primary">Load</button>
           </div>
-          <div>
-            <label class="field">Filter</label>
-            <div class="seg" role="group" aria-label="Resampling filter">
-              <button id="fBilinear" aria-pressed="true">Bilinear</button>
-              <button id="fNearest" aria-pressed="false">Nearest</button>
+          <p class="hint">Needs CORS and HTTP Range. Separate per-band URLs with&nbsp;commas.</p>
+        </section>
+
+        <section id="styleSection">
+          <h2>Style</h2>
+          <div class="row">
+            <div>
+              <label class="field" for="colormap">Colormap</label>
+              <select id="colormap"></select>
+            </div>
+            <div>
+              <label class="field" id="filterLabel">Filter</label>
+              <div class="seg" role="group" aria-labelledby="filterLabel">
+                <button id="fBilinear" aria-pressed="true">Bilinear</button>
+                <button id="fNearest" aria-pressed="false">Nearest</button>
+              </div>
             </div>
           </div>
-        </div>
-        <div class="row3">
-          <div><label class="field" for="vmin">Min</label><input id="vmin" type="number" step="any" /></div>
-          <div><label class="field" for="vmax">Max</label><input id="vmax" type="number" step="any" /></div>
-          <button id="auto" title="Stretch to the viewport's P2–P98">Auto</button>
-        </div>
-        <div class="ramp" id="ramp" aria-hidden="true"></div>
-        <svg class="hist" id="hist" viewBox="0 0 64 40" preserveAspectRatio="none" aria-label="Viewport histogram"></svg>
-        <div class="hist-meta"><span id="histMin">—</span><span id="histStats">viewport histogram</span><span id="histMax">—</span></div>
-        <div class="slider"><span>Opacity</span><input id="opacity" type="range" min="0" max="1" step="0.01" value="1" /><output id="opacityOut">100%</output></div>
-      </section>
+          <div class="row3">
+            <div><label class="field" for="vmin">Min</label><input id="vmin" type="number" step="any" /></div>
+            <div><label class="field" for="vmax">Max</label><input id="vmax" type="number" step="any" /></div>
+            <button id="auto" title="Stretch to the viewport's P2–P98">Auto</button>
+          </div>
+          <div class="ramp" id="ramp" aria-hidden="true"></div>
+          <svg class="hist" id="hist" viewBox="0 0 64 40" preserveAspectRatio="none" role="img" aria-label="Viewport histogram"></svg>
+          <div class="hist-meta"><span id="histMin">—</span><span id="histStats">viewport histogram</span><span id="histMax">—</span></div>
+          <div class="slider"><label for="opacity">Opacity</label><input id="opacity" type="range" min="0" max="1" step="0.01" value="1" /><output id="opacityOut">100%</output></div>
+        </section>
 
-      <section id="reliefSection">
-        <h2>Relief</h2>
-        <label class="switch"><span>Hillshade<small>Lambertian shading from the R32UI elevation grid</small></span><input id="hillshade" type="checkbox" /></label>
-        <div id="hillControls">
-          <div class="slider"><span>Azimuth</span><input id="azimuth" type="range" min="0" max="360" step="1" value="315" /><output id="azimuthOut">315°</output></div>
-          <div class="slider"><span>Exaggeration</span><input id="exaggeration" type="range" min="0.25" max="6" step="0.25" value="1.5" /><output id="exaggerationOut">1.5×</output></div>
-          <div class="slider"><span>Strength</span><input id="strength" type="range" min="0" max="1" step="0.05" value="0.7" /><output id="strengthOut">0.70</output></div>
-        </div>
-      </section>
+        <section id="reliefSection">
+          <h2>Relief</h2>
+          <label class="switch"><span>Hillshade<small>Horn slope shading from the elevation&nbsp;grid</small></span><input id="hillshade" type="checkbox" /></label>
+          <div id="hillControls">
+            <div class="slider"><label for="azimuth">Azimuth</label><input id="azimuth" type="range" min="0" max="360" step="1" value="315" /><output id="azimuthOut">315°</output></div>
+            <div class="slider"><label for="exaggeration">Exaggeration</label><input id="exaggeration" type="range" min="0.25" max="6" step="0.25" value="1.5" /><output id="exaggerationOut">1.5×</output></div>
+            <div class="slider"><label for="strength">Strength</label><input id="strength" type="range" min="0" max="1" step="0.05" value="0.7" /><output id="strengthOut">0.70</output></div>
+          </div>
+        </section>
 
-      <section>
-        <h2>Map</h2>
-        <label class="field">Layer order</label>
-        <div class="seg" role="group" aria-label="Layer order">
-          <button id="labelsTop" aria-pressed="true">Labels on top</button>
-          <button id="rasterTop" aria-pressed="false">Raster on top</button>
-        </div>
-        <div class="buttons">
-          <button id="tilt">Tilt 3D</button>
-          <button id="fit">Fit to COG</button>
-        </div>
-        <div class="row">
-        <div>
-        <label class="field" for="basemap">Basemap</label>
-        <select id="basemap">
-          <option value="positron">Positron (light)</option>
-          <option value="dark">Dark</option>
-          <option value="liberty">Liberty</option>
-          <option value="carto">CARTO Light (raster)</option>
-        </select>
-        </div>
-        <div>
-        <label class="field" for="mesh">Debug</label>
-        <label class="switch tight"><span>Tile meshes</span><input id="mesh" type="checkbox" /></label>
-        </div>
-        </div>
-        <p class="hint">Hover for the drawn texel value · click for the engine's exact readout.</p>
-      </section>
-    </div>
-  </aside>
+        <section>
+          <h2>Map</h2>
+          <label class="field" id="orderLabel">Layer order</label>
+          <div class="seg" role="group" aria-labelledby="orderLabel">
+            <button id="labelsTop" aria-pressed="true" title="Raster sits beneath the basemap's roads and labels">Labels on top</button>
+            <button id="rasterTop" aria-pressed="false" title="Raster covers every basemap layer">Raster on top</button>
+          </div>
+          <div class="buttons">
+            <button id="tilt">Tilt 3D</button>
+            <button id="fit">Fit to COG</button>
+          </div>
+          <div class="row">
+            <div>
+              <label class="field" for="basemap">Basemap</label>
+              <select id="basemap">
+                <option value="positron">Positron (light)</option>
+                <option value="dark">Dark</option>
+                <option value="liberty">Liberty</option>
+                <option value="carto">CARTO Light (raster)</option>
+                <option value="offline">Offline (bundled)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field" for="mesh">Debug</label>
+              <label class="switch tight"><span>Tile meshes</span><input id="mesh" type="checkbox" /></label>
+            </div>
+          </div>
+          <p class="hint">Hover for the drawn texel value. Click for the engine's exact&nbsp;readout.</p>
+        </section>
+      </div>
+    </aside>
 
-  <div class="hud" id="hud" aria-live="polite">
-    <div class="top"><span class="pill busy" id="state">starting</span><span class="ver" id="ver"></span></div>
-    <div class="grid">
-      <div class="cell"><div class="k">Fetched</div><div class="v" id="hBytes">0 B</div></div>
-      <div class="cell"><div class="k">HTTP requests</div><div class="v" id="hReq">0</div></div>
-      <div class="cell"><div class="k">Active tiles</div><div class="v" id="hTiles">0</div></div>
-      <div class="cell"><div class="k">Upload queue</div><div class="v" id="hQueue">0</div></div>
-      <div class="cell optional"><div class="k">GPU cache</div><div class="v" id="hGpu">—</div></div>
-      <div class="cell optional"><div class="k">Draws · copies</div><div class="v" id="hDraws">—</div></div>
-      <div class="cell optional"><div class="k">Uploaded</div><div class="v" id="hUp">0 B</div></div>
-      <div class="cell optional"><div class="k">Repaints asked</div><div class="v" id="hRepaints">0</div></div>
-      <div class="cell wide"><div class="k">WebGL state hygiene</div><div class="v" id="hGl">—</div></div>
-      <div class="cell wide"><div class="k">Camera</div><div class="v" id="hCam">—</div></div>
-    </div>
+    <main class="stage" id="stage">
+      <div id="map" role="application" aria-label="Map"></div>
+
+      <div class="hud" id="hud" aria-live="polite">
+        <div class="top"><span class="pill busy" id="state">starting</span><span class="ver" id="ver"></span></div>
+        <div class="cursor" id="cursor"><div class="val" id="roValue">Hover the map</div><div class="sub" id="roSub">value under the cursor</div></div>
+        <div class="grid">
+          <div class="cell"><div class="k">Fetched</div><div class="v" id="hBytes">0 B</div></div>
+          <div class="cell"><div class="k">HTTP requests</div><div class="v" id="hReq">0</div></div>
+          <div class="cell"><div class="k">Tiles drawn</div><div class="v" id="hDraws">0</div></div>
+          <div class="cell optional"><div class="k">Upload queue</div><div class="v" id="hQueue">0</div></div>
+          <div class="cell optional"><div class="k">Uploaded</div><div class="v" id="hUp">0 B</div></div>
+          <div class="cell optional"><div class="k">GPU cache</div><div class="v" id="hGpu">—</div></div>
+        </div>
+        <div class="foot" id="hGl">GL —</div>
+        <div class="foot" id="hCam">—</div>
+      </div>
+
+      <div class="toast" id="toast" hidden role="status"></div>
+    </main>
   </div>
-
-  <div class="readout" id="readout" hidden><span id="roLonLat">—</span><span class="val" id="roValue">—</span><small id="roSrc"></small></div>
-  <div class="toast" id="toast" hidden role="status"></div>
 
   <script type="module">
     import { RastergeistLayer, COLORMAPS } from "./maplibre/rastergeist-layer.js";
@@ -255,6 +259,7 @@
     const params = new URLSearchParams(location.search);
     const ML_VERSION = params.get("maplibre") === "4" ? "4.7.1" : "5.24.1";
     const $ = (id) => document.getElementById(id);
+    const narrow = matchMedia("(max-width: 860px)");
 
     // ------------------------------------------------------------------ MapLibre from a CDN
     function loadAsset(tag, attrs) {
@@ -286,26 +291,27 @@
     const lngLatOf = (x, y) => [(x / CAP) * 180, (Math.atan(Math.exp((y / CAP) * Math.PI)) * 360) / Math.PI - 90];
     // Surface reflectance × 10000 (this scene's samples carry no BOA offset: open water reads ~450–650).
     const S2_ENV = { r: 0, g: 1, b: 2 };
+    const LOCAL = "Local fixtures · instant", REMOTE = "Live remote COGs (S3, HTTP 206)";
     const PRESETS = {
-      svalbard: { group: "Local fixtures · instant", label: "ArcticDEM · Svalbard elevation (EPSG:3413)", url: local("svalbard_deflate_3413.tif"),
+      nlcd: { group: LOCAL, label: "Columbia Gorge · NLCD land cover", url: local("landcover_nlcd_5070.tif"),
+        colormap: "nlcd", range: [0, 255], opacity: 0.85, hillshade: false, unit: "class", center: [-121.62, 45.655], zoom: 9.6 },
+      svalbard: { group: LOCAL, label: "Svalbard · ArcticDEM + hillshade", url: local("svalbard_deflate_3413.tif"),
         colormap: "terrain", range: [0, 925], hillshade: true, unit: "m", center: [13.10, 78.6223], zoom: 9.35 },
-      nlcd: { group: "Local fixtures · instant", label: "NLCD land cover · Columbia Gorge (EPSG:5070)", url: local("landcover_nlcd_5070.tif"),
-        colormap: "nlcd", range: [0, 255], hillshade: false, unit: "class", center: [-121.8122, 45.6395], zoom: 9.0 },
-      seam: { group: "Local fixtures · instant", label: "Seam grid · 1 m pixels at z21 (EPSG:3857)", url: local("seam_3857.tif"),
+      seam: { group: LOCAL, label: "Seam grid · 1 m pixels at z21 (EPSG:3857)", url: local("seam_3857.tif"),
         colormap: "viridis", range: [35, 157], filter: "nearest", hillshade: false, unit: "", center: lngLatOf(1032, 1968), zoom: 19.4 },
-      arcticdem: { group: "Live remote COGs (S3, HTTP 206)", label: "ArcticDEM 10 m · Svalbard (178 MB COG)",
+      arcticdem: { group: REMOTE, label: "ArcticDEM 10 m · Svalbard (178 MB COG)",
         url: `${PGC}/arcticdem/mosaics/v4.1/10m/34_51/34_51_10m_v4.1_dem.tif`, formula: "clamp(b0, 0, 1200)",
         colormap: "terrain", range: [0, 1200], hillshade: true, unit: "m", center: [13.20, 78.63], zoom: 7.6 },
-      rema: { group: "Live remote COGs (S3, HTTP 206)", label: "REMA 10 m · Antarctic Peninsula (EPSG:3031)",
+      rema: { group: REMOTE, label: "REMA 10 m · Antarctic Peninsula (EPSG:3031)",
         url: `${PGC}/rema/mosaics/v2.0/10m/43_06/43_06_10m_v2.0_dem.tif`, formula: "clamp(b0, 0, 2000)",
         colormap: "glacier", range: [0, 2000], hillshade: true, unit: "m", center: [-62.96, -65.07], zoom: 7.9 },
-      erebus: { group: "Live remote COGs (S3, HTTP 206)", label: "REMA 10 m · Mt. Erebus (EPSG:3031)",
+      erebus: { group: REMOTE, label: "REMA 10 m · Mt. Erebus (EPSG:3031)",
         url: `${PGC}/rema/mosaics/v2.0/10m/17_33/17_33_10m_v2.0_dem.tif`, formula: "clamp(b0, 0, 3500)",
         colormap: "magma", range: [0, 3500], hillshade: true, unit: "m", center: [169.44, -77.41], zoom: 7.6 },
-      s2rgb: { group: "Live remote COGs (S3, HTTP 206)", label: "Sentinel-2 true color · SF Bay (B04/B03/B02)",
+      s2rgb: { group: REMOTE, label: "Sentinel-2 true color · SF Bay (B04/B03/B02)",
         url: [`${S2}/B04.tif`, `${S2}/B03.tif`, `${S2}/B02.tif`], rgb: "r, g, b", env: S2_ENV, gamma: 1.6,
         range: [0, 2400], hillshade: false, unit: "", center: [-122.33, 37.80], zoom: 10.2 },
-      s2ndvi: { group: "Live remote COGs (S3, HTTP 206)", label: "Sentinel-2 NDVI · SF Bay ((B08 − B04) / (B08 + B04))",
+      s2ndvi: { group: REMOTE, label: "Sentinel-2 NDVI · SF Bay ((B08 − B04) / (B08 + B04))",
         url: [`${S2}/B04.tif`, `${S2}/B08.tif`], formula: "(nir - red) / (nir + red)",
         env: { red: 0, nir: 1 },
         colormap: "ndvi", range: [-0.25, 0.75], hillshade: false, unit: "", center: [-122.38, 37.76], zoom: 9.6 },
@@ -323,6 +329,64 @@
       ...CUSTOM_RAMPS,
     };
 
+    // ------------------------------------------------------------------ basemaps
+    // Bundled vectors for the offline style: approximate river, highways and place points for the
+    // demo regions, rendered by MapLibre itself (no tile server, sprite or glyph server needed).
+    const line = (props, coords) => ({ type: "Feature", properties: props, geometry: { type: "LineString", coordinates: coords } });
+    const point = (name, lng, lat, rank = 2) => ({ type: "Feature", properties: { name, rank }, geometry: { type: "Point", coordinates: [lng, lat] } });
+    const collection = (features) => ({ type: "FeatureCollection", features });
+    const OFFLINE_WATER = collection([
+      line({ name: "Columbia River" }, [[-122.76, 45.65], [-122.55, 45.60], [-122.40, 45.575], [-122.25, 45.555], [-122.10, 45.585],
+        [-121.97, 45.632], [-121.90, 45.672], [-121.80, 45.705], [-121.66, 45.718], [-121.52, 45.716], [-121.40, 45.695],
+        [-121.30, 45.686], [-121.22, 45.640], [-121.18, 45.607], [-121.02, 45.638], [-120.85, 45.680]]),
+    ]);
+    const OFFLINE_ROADS = collection([
+      line({ ref: "I-84", class: "motorway" }, [[-122.60, 45.555], [-122.40, 45.540], [-122.20, 45.535], [-122.06, 45.565], [-121.96, 45.622],
+        [-121.89, 45.662], [-121.78, 45.692], [-121.62, 45.706], [-121.52, 45.704], [-121.40, 45.680], [-121.29, 45.662],
+        [-121.18, 45.596], [-120.98, 45.625], [-120.85, 45.660]]),
+      line({ ref: "WA 14", class: "primary" }, [[-122.60, 45.600], [-122.40, 45.588], [-122.20, 45.575], [-122.04, 45.622], [-121.96, 45.645],
+        [-121.88, 45.697], [-121.80, 45.727], [-121.62, 45.732], [-121.49, 45.727], [-121.38, 45.706], [-121.28, 45.697],
+        [-121.20, 45.640], [-121.13, 45.616], [-120.98, 45.652], [-120.85, 45.692]]),
+    ]);
+    const OFFLINE_PLACES = collection([
+      point("Hood River", -121.5215, 45.7054, 1), point("The Dalles", -121.1787, 45.5946, 1), point("Stevenson", -121.8845, 45.6957),
+      point("Cascade Locks", -121.8906, 45.6698), point("White Salmon", -121.4865, 45.7276), point("Mosier", -121.3967, 45.6832),
+      point("Carson", -121.8192, 45.7276), point("North Bonneville", -121.9668, 45.6390), point("Lyle", -121.2848, 45.6962),
+      point("Portland", -122.6765, 45.5231, 0), point("Mount Hood", -121.6959, 45.3736),
+      point("Longyearbyen", 15.6356, 78.2232, 1), point("Barentsburg", 14.2125, 78.0648), point("Ny-Ålesund", 11.9220, 78.9250),
+      point("Pyramiden", 16.3333, 78.6556), point("San Francisco", -122.4194, 37.7749, 0), point("Oakland", -122.2711, 37.8044, 1),
+      point("Berkeley", -122.2727, 37.8716), point("Sausalito", -122.4853, 37.8591), point("McMurdo Station", 166.6667, -77.8500),
+    ]);
+    // MapLibre v5 rasterises glyphs locally (TinySDF) when a style has no `glyphs` URL; v4 cannot,
+    // so on v4 the offline style draws place dots and roads without text.
+    function offlineStyle(text) {
+      const label = (id, source, layout, paint) => ({ id, type: "symbol", source,
+        layout: { "text-font": ["system-ui"], "text-size": 13, ...layout }, paint: { "text-halo-color": "rgba(255,255,255,.92)", "text-halo-width": 1.6, ...paint } });
+      return {
+        version: 8,
+        name: "Rastergeist offline",
+        sources: {
+          water: { type: "geojson", data: OFFLINE_WATER },
+          roads: { type: "geojson", data: OFFLINE_ROADS, attribution: "Bundled demo vectors (approximate)" },
+          places: { type: "geojson", data: OFFLINE_PLACES },
+        },
+        layers: [
+          { id: "offline-background", type: "background", paint: { "background-color": "#e7ebf0" } },
+          { id: "offline-river", type: "line", source: "water", layout: { "line-join": "round", "line-cap": "round" },
+            paint: { "line-color": "#9cc3e8", "line-width": ["interpolate", ["linear"], ["zoom"], 6, 2, 12, 12] } },
+          { id: "offline-roads-casing", type: "line", source: "roads", metadata: { "rg:overlay": true }, layout: { "line-join": "round", "line-cap": "round" },
+            paint: { "line-color": "#ffffff", "line-width": ["interpolate", ["linear"], ["zoom"], 6, 3, 12, 8] } },
+          { id: "offline-roads", type: "line", source: "roads", layout: { "line-join": "round", "line-cap": "round" },
+            paint: { "line-color": ["match", ["get", "class"], "motorway", "#e8833a", "#e0b43c"], "line-width": ["interpolate", ["linear"], ["zoom"], 6, 1.5, 12, 4.5] } },
+          ...(text ? [label("offline-road-refs", "roads", { "symbol-placement": "line", "text-field": ["get", "ref"], "text-size": 11, "symbol-spacing": 320 },
+            { "text-color": "#7a3d0a" })] : []),
+          { id: "offline-place-dots", type: "circle", source: "places",
+            paint: { "circle-radius": ["match", ["get", "rank"], 0, 5, 1, 4.5, 3.5], "circle-color": "#1f2937", "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.5 } },
+          ...(text ? [label("offline-places", "places", { "text-field": ["get", "name"], "text-anchor": "bottom", "text-offset": [0, -0.6],
+            "text-size": ["match", ["get", "rank"], 0, 15, 1, 14, 12.5] }, { "text-color": "#111827" })] : []),
+        ],
+      };
+    }
     const BASEMAPS = {
       positron: "https://tiles.openfreemap.org/styles/positron",
       dark: "https://tiles.openfreemap.org/styles/dark",
@@ -337,9 +401,10 @@
         },
         layers: [
           { id: "carto-base", type: "raster", source: "base" },
-          { id: "carto-labels", type: "raster", source: "labels" },
+          { id: "carto-labels", type: "raster", source: "labels", metadata: { "rg:overlay": true } },
         ],
       },
+      offline: null, // built once MapLibre's major version is known
     };
 
     // ------------------------------------------------------------------ UI helpers
@@ -368,7 +433,7 @@
     for (const name of [...Object.keys(CUSTOM_RAMPS), ...COLORMAPS]) $("colormap").append(new Option(RAMP_LABEL[name] ?? name, name));
 
     const hashPreset = new URLSearchParams(location.hash.slice(1)).get("preset");
-    let preset = Object.hasOwn(PRESETS, hashPreset ?? "") ? hashPreset : "svalbard";
+    let preset = Object.hasOwn(PRESETS, hashPreset ?? "") ? hashPreset : "nlcd";
     let current = PRESETS[preset];
     $("preset").value = preset;
 
@@ -376,6 +441,17 @@
     function sourceOf(p) {
       return { url: p.url, formula: p.formula, env: p.env, rgb: p.rgb, gamma: p.gamma,
         colormap: colormapValue(p.colormap ?? "viridis"), range: p.range ?? "auto", filter: p.filter ?? "bilinear" };
+    }
+    // Camera padding keeps the subject clear of the HUD (to its right on desktop, above it on phones).
+    function cameraPadding() {
+      const stage = $("stage").getBoundingClientRect(), hud = $("hud").getBoundingClientRect();
+      const pad = { top: 48, bottom: 40, left: 40, right: 56 };
+      if (narrow.matches) pad.bottom = Math.max(pad.bottom, Math.round(stage.bottom - hud.top + 16));
+      else pad.right = Math.max(pad.right, Math.round(stage.right - hud.left + 16));
+      // Never pad away more than ~60% of either axis (tiny windows).
+      pad.right = Math.min(pad.right, Math.round(stage.width * 0.6) - pad.left);
+      pad.bottom = Math.min(pad.bottom, Math.round(stage.height * 0.6) - pad.top);
+      return pad;
     }
 
     // ------------------------------------------------------------------ map + layer
@@ -386,62 +462,73 @@
       toast(error.message);
       throw error;
     }
-    $("ver").textContent = `MapLibre ${maplibregl.getVersion?.() ?? ML_VERSION}`;
+    const mlVersion = maplibregl.getVersion?.() ?? ML_VERSION;
+    $("ver").textContent = `MapLibre ${mlVersion}`;
+    BASEMAPS.offline = offlineStyle(Number.parseInt(mlVersion, 10) >= 5);
+    const requested = params.get("basemap");
+    let basemap = Object.hasOwn(BASEMAPS, requested ?? "") ? requested : "positron";
+    $("basemap").value = basemap;
 
     const map = new maplibregl.Map({
       container: "map",
-      style: BASEMAPS.positron,
+      style: BASEMAPS[basemap],
       center: current.center,
       zoom: current.zoom,
       maxPitch: 75,
       attributionControl: { compact: true },
       hash: false,
     });
+    map.setPadding(cameraPadding());
+    map.jumpTo({ center: current.center, zoom: current.zoom });
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-right");
-    map.addControl(new maplibregl.ScaleControl({ maxWidth: 110 }), "top-right");
+    map.addControl(new maplibregl.ScaleControl({ maxWidth: 110 }), "bottom-left");
 
     const layer = new RastergeistLayer({
       id: "rastergeist-cog",
       ...sourceOf(current),
+      opacity: current.opacity ?? 1,
       hillshade: { enabled: Boolean(current.hillshade), azimuth: 315, altitude: 45, strength: 0.7, exaggeration: 1.5 },
       onTelemetry: renderHud,
     });
-    globalThis.rg = { map, layer, PRESETS };
+    if (params.get("debug") === "1") globalThis.rg = { map, layer, PRESETS }; // opt-in console handle
 
+    // "Labels on top" slots the raster beneath the basemap's first road, label or overlay layer, so
+    // vector roads and place names stay readable over the COG; "Raster on top" draws it last.
     let labelsOnTop = true;
+    let repaints = 0;
     let styleFallback = 0;
-    const firstSymbolId = () => {
-      const layers = map.getStyle()?.layers ?? [];
-      return layers.find((l) => l.type === "symbol")?.id ?? layers.find((l) => l.id === "carto-labels")?.id;
-    };
-    // (Re)insert the layer under the first label layer of whichever basemap is loaded; a style swap
-    // may keep the custom layer in its old slot, so the order is re-applied every time.
+    const overlayAnchorId = () => (map.getStyle()?.layers ?? []).find((l) => l.id !== layer.id &&
+      (l.type === "symbol" || l["source-layer"] === "transportation" || l.metadata?.["rg:overlay"]))?.id;
+    // (Re)insert the layer on every style load; a style swap may keep the custom layer in its old
+    // slot, so the order is re-applied each time.
     function ensureLayer() {
-      if (!map.getLayer(layer.id)) map.addLayer(layer, labelsOnTop ? firstSymbolId() : undefined);
+      if (!map.getLayer(layer.id)) map.addLayer(layer, labelsOnTop ? overlayAnchorId() : undefined);
       else applyOrder();
     }
     function applyOrder() {
-      if (map.getLayer(layer.id)) map.moveLayer(layer.id, labelsOnTop ? firstSymbolId() : undefined);
+      if (map.getLayer(layer.id)) map.moveLayer(layer.id, labelsOnTop ? overlayAnchorId() : undefined);
     }
     map.on("style.load", () => {
       clearTimeout(styleFallback);
       ensureLayer();
     });
-    // A basemap that fails to load falls back to CARTO raster tiles (labels still layered on top).
-    styleFallback = setTimeout(() => {
-      if (!map.isStyleLoaded()) { toast("Vector basemap unavailable — using CARTO raster tiles", "info"); setBasemap("carto"); }
-    }, 9000);
+    // A remote basemap that fails (or stalls) falls back to the bundled offline vectors.
+    const fallBackOffline = (why) => {
+      if (basemap === "offline") return;
+      toast(`${why} — using the bundled offline basemap`, "info");
+      setBasemap("offline");
+    };
+    styleFallback = setTimeout(() => { if (!map.isStyleLoaded()) fallBackOffline("Basemap is not responding"); }, 9000);
     map.on("error", (e) => {
       const message = e?.error?.message ?? String(e?.error ?? "Map error");
-      if (!map.isStyleLoaded() && $("basemap").value !== "carto") {
-        toast("Basemap failed to load — using CARTO raster tiles", "info");
-        setBasemap("carto");
-      } else if (!/tile|Failed to fetch|AJAXError/i.test(message)) {
-        toast(message);
-      }
+      if (!map.isStyleLoaded() && basemap !== "offline") fallBackOffline("Basemap failed to load");
+      else if (!/tile|Failed to fetch|AJAXError/i.test(message)) toast(message);
     });
     function setBasemap(name) {
+      basemap = name;
       $("basemap").value = name;
+      clearTimeout(styleFallback);
+      if (name !== "offline") styleFallback = setTimeout(() => { if (!map.isStyleLoaded()) fallBackOffline("Basemap is not responding"); }, 9000);
       map.setStyle(BASEMAPS[name]);
     }
 
@@ -483,6 +570,10 @@
       }).join("");
       $("histStats").textContent = `P2 ${fmtNum(sketch.p2)} · P50 ${fmtNum(sketch.p50)} · P98 ${fmtNum(sketch.p98)}`;
     }
+    function setOpacityUi(value) {
+      $("opacity").value = String(value);
+      $("opacityOut").textContent = `${Math.round(value * 100)}%`;
+    }
     function applyPresetUi(p) {
       const cm = p.colormap ?? "viridis";
       $("colormap").value = cm;
@@ -490,7 +581,8 @@
       $("vmin").value = p.range?.[0] ?? "";
       $("vmax").value = p.range?.[1] ?? "";
       $("hillshade").checked = Boolean(p.hillshade);
-      $("styleSection").querySelector("#colormap").disabled = Boolean(p.rgb);
+      setOpacityUi(p.opacity ?? 1);
+      $("colormap").disabled = Boolean(p.rgb);
       $("ramp").hidden = $("hist").hidden = Boolean(p.rgb);
       $("reliefSection").classList.toggle("muted-block", Boolean(p.rgb));
       $("hillControls").classList.toggle("muted-block", !p.hillshade);
@@ -502,11 +594,12 @@
     $("preset").addEventListener("change", () => {
       preset = $("preset").value;
       current = PRESETS[preset];
-      history.replaceState(null, "", `#preset=${preset}`);
+      history.replaceState(null, "", `${location.search}#preset=${preset}`);
       applyPresetUi(current);
       layer.setSource(sourceOf(current));
-      layer.setHillshade({ enabled: Boolean(current.hillshade) });
-      map.flyTo({ center: current.center, zoom: current.zoom, pitch: 0, bearing: 0, duration: 1600, essential: true });
+      layer.setOpacity(current.opacity ?? 1);
+      hill(); // elevation presets switch hillshade on, the others off
+      map.flyTo({ center: current.center, zoom: current.zoom, pitch: 0, bearing: 0, padding: cameraPadding(), duration: 1600, essential: true });
     });
 
     async function loadCustom() {
@@ -516,11 +609,12 @@
         const urls = text.split(",").map((s) => s.trim()).filter(Boolean);
         current = { label: "Custom", url: urls, colormap: "viridis", range: "auto", hillshade: false, unit: "" };
         layer.setSource({ url: urls, formula: "b0", colormap: "viridis", range: "auto" });
-        layer.setHillshade(false);
+        layer.setOpacity(1);
         applyPresetUi({ ...current, range: null });
+        hill();
         $("preset").value = "custom";
         toast("Reading the TIFF header…", "info", 2500);
-        const bounds = await layer.fitToSource({ padding: { top: 40, bottom: 60, left: 360, right: 320 }, duration: 1400 });
+        const bounds = await layer.fitToSource({ padding: cameraPadding(), duration: 1400 });
         if (!bounds) toast("The COG has no usable georeferencing; showing it where the camera is");
       } catch (error) {
         toast(error.message);
@@ -546,17 +640,18 @@
     $("fBilinear").addEventListener("click", () => { layer.setFilter("bilinear"); setPressed($("fBilinear"), $("fNearest")); });
     $("fNearest").addEventListener("click", () => { layer.setFilter("nearest"); setPressed($("fNearest"), $("fBilinear")); });
     $("opacity").addEventListener("input", () => {
-      layer.setOpacity(Number($("opacity").value));
-      $("opacityOut").textContent = `${Math.round(Number($("opacity").value) * 100)}%`;
+      const value = Number($("opacity").value);
+      layer.setOpacity(value);
+      setOpacityUi(value);
     });
-    const hill = () => {
+    function hill() {
       layer.setHillshade({ enabled: $("hillshade").checked, azimuth: Number($("azimuth").value),
         exaggeration: Number($("exaggeration").value), strength: Number($("strength").value) });
       $("hillControls").classList.toggle("muted-block", !$("hillshade").checked);
       $("azimuthOut").textContent = `${$("azimuth").value}°`;
       $("exaggerationOut").textContent = `${Number($("exaggeration").value).toFixed(2).replace(/0$/, "")}×`;
       $("strengthOut").textContent = Number($("strength").value).toFixed(2);
-    };
+    }
     for (const id of ["hillshade", "azimuth", "exaggeration", "strength"]) $(id).addEventListener("input", hill);
     $("labelsTop").addEventListener("click", () => { labelsOnTop = true; applyOrder(); setPressed($("labelsTop"), $("rasterTop")); });
     $("rasterTop").addEventListener("click", () => { labelsOnTop = false; applyOrder(); setPressed($("rasterTop"), $("labelsTop")); });
@@ -567,7 +662,7 @@
     map.on("pitchend", () => { $("tilt").textContent = map.getPitch() < 5 ? "Tilt 3D" : "Flatten 2D"; });
     $("fit").addEventListener("click", async () => {
       try {
-        const b = await layer.fitToSource({ padding: { top: 40, bottom: 60, left: 360, right: 320 }, duration: 1200 });
+        const b = await layer.fitToSource({ padding: cameraPadding(), duration: 1200 });
         if (!b) toast("No georeferenced footprint for this COG", "info");
       } catch (error) { toast(error.message); }
     });
@@ -575,43 +670,47 @@
     $("mesh").addEventListener("change", () => layer.setMeshOverlay($("mesh").checked));
     $("collapse").addEventListener("click", () => {
       const collapsed = $("panel").classList.toggle("collapsed");
-      $("collapse").setAttribute("aria-label", collapsed ? "Expand panel" : "Collapse panel");
+      $("collapse").setAttribute("aria-expanded", String(!collapsed));
+      $("collapse").setAttribute("aria-label", collapsed ? "Expand controls" : "Collapse controls");
+      $("collapse").title = $("collapse").getAttribute("aria-label");
+      map.resize();
     });
+    narrow.addEventListener("change", () => { map.resize(); map.setPadding(cameraPadding()); });
     applyPresetUi(current);
     syncStyleInputs();
     hill();
-    if (matchMedia("(max-width: 760px)").matches) $("collapse").click(); // phones start with the map visible
+    if (narrow.matches) $("collapse").click(); // phones start with the map filling the screen
 
     // ------------------------------------------------------------------ HUD
-    const STATE_CLASS = { idle: "", streaming: "busy", uploading: "busy", starting: "busy", "context-lost": "bad", failed: "bad", removed: "bad" };
+    const STATE_LABEL = { detached: "waiting for map" };
+    const STATE_CLASS = { detached: "busy", idle: "", streaming: "busy", uploading: "busy", starting: "busy", "context-lost": "bad", failed: "bad", removed: "bad" };
     function renderHud(t = layer.getTelemetry()) {
       const state = $("state");
-      state.textContent = t.state;
+      state.textContent = STATE_LABEL[t.state] ?? t.state;
       state.className = `pill ${STATE_CLASS[t.state] ?? ""}`;
       $("hBytes").textContent = fmtBytes(t.bytesFetched);
       $("hReq").textContent = t.httpRequests;
-      $("hTiles").textContent = `${t.activeTiles}${t.residentTiles !== t.activeTiles ? ` / ${t.residentTiles}` : ""}`;
+      $("hDraws").textContent = t.worldCopies.length > 1 ? `${t.drawCalls} · ${t.worldCopies.length} worlds` : `${t.drawCalls}`;
+      $("hDraws").title = `${t.activeTiles} active / ${t.residentTiles} resident tiles · world copies [${t.worldCopies.join(", ")}]`;
       $("hQueue").textContent = t.queuedUploads ? `${t.queuedUploads} · ${fmtBytes(t.queuedBytes)}` : "0";
-      $("hGpu").textContent = `${(t.gpuBytes / 1048576).toFixed(1)} / ${((t.gpuBudgetBytes ?? 0) / 1048576).toFixed(0)} MB`;
-      $("hDraws").textContent = `${t.drawCalls} · [${t.worldCopies.join(", ")}]`;
       $("hUp").textContent = fmtBytes(t.uploadedBytes);
-      $("hRepaints").textContent = t.repaintsRequested;
+      $("hGpu").textContent = `${(t.gpuBytes / 1048576).toFixed(1)} / ${((t.gpuBudgetBytes ?? 0) / 1048576).toFixed(0)} MB`;
       const h = t.stateHygiene, st = t.selfTest;
       $("hGl").innerHTML = h.ok
-        ? `<span class="ok">✓ 0 leaks</span> · ${h.checks} checks · ${st?.tested ? "GLSL ✓" : "no self-test"}${st?.df64Verified ? " df64 ✓" : ""}`
-        : `<span class="err">✗ ${h.leaks} leaked</span> · ${(h.lastLeak ?? []).join(", ")}`;
+        ? `GL <span class="ok">✓ 0 leaks</span> · ${h.checks} checks${st?.tested ? " · GLSL ✓" : ""}${st?.df64Verified ? " df64 ✓" : ""}`
+        : `GL <span class="err">✗ ${h.leaks} leaked</span> · ${(h.lastLeak ?? []).join(", ")}`;
       if (t.contextLosses) $("hGl").innerHTML += ` · <span class="warn">${t.contextRestores}/${t.contextLosses} restores</span>`;
+      repaints = t.repaintsRequested;
+      renderCamera();
     }
-    const renderCamera = () => {
-      $("hCam").textContent = `z${map.getZoom().toFixed(2)} · pitch ${map.getPitch().toFixed(0)}° · bearing ${map.getBearing().toFixed(0)}°`;
-    };
+    function renderCamera() {
+      $("hCam").textContent = `z${map.getZoom().toFixed(2)} · pitch ${map.getPitch().toFixed(0)}° · ${repaints} repaints`;
+    }
     map.on("move", renderCamera);
-    renderCamera();
     renderHud();
     layer.on("context", () => renderHud());
 
     // ------------------------------------------------------------------ inspect
-    const readout = $("readout");
     let hoverSeq = 0;
     const describe = (r) => {
       if (!r) return null;
@@ -624,12 +723,14 @@
       let r = layer.inspectRendered(e.lngLat);
       if (!r && current.rgb) r = await layer.inspect(e.lngLat, { timeoutMs: 500 });
       if (seq !== hoverSeq) return;
-      readout.hidden = false;
-      $("roLonLat").textContent = `${e.lngLat.lng.toFixed(5)}, ${e.lngLat.lat.toFixed(5)}`;
       $("roValue").textContent = describe(r) ?? "—";
-      $("roSrc").textContent = r ? (r.source === "gpu" ? `drawn texel · ifd ${r.ifd}` : "engine") : "no data loaded here";
+      $("roSub").textContent = `${e.lngLat.lng.toFixed(5)}, ${e.lngLat.lat.toFixed(5)} · ${r ? (r.source === "gpu" ? `texel, ifd ${r.ifd}` : "engine") : "no data here"}`;
     });
-    map.getCanvas().addEventListener("mouseleave", () => { readout.hidden = true; });
+    map.getCanvas().addEventListener("mouseleave", () => {
+      hoverSeq++;
+      $("roValue").textContent = "Hover the map";
+      $("roSub").textContent = "value under the cursor";
+    });
     map.on("click", async (e) => {
       const r = await layer.inspect(e.lngLat);
       const ex = r?.exact;

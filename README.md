@@ -84,7 +84,8 @@ How it fits together:
 - **State hygiene.** Every GL section runs inside `GLStateGuard`. It saves and restores program, VAO, array/element
   buffers, `PIXEL_UNPACK_BUFFER`, active texture, the 2D texture and sampler bindings of each touched unit, every
   `UNPACK_*` pixel-store value, BLEND/DEPTH/CULL/SCISSOR/STENCIL/RASTERIZER_DISCARD, blend func/equation, depth and
-  color masks, and for the one-time GLSL self-test the framebuffers, transform feedback and viewport. Restores are
+  color masks. For the GLSL self-test (run at add and again after every context restore) it also covers the
+  framebuffers, transform feedback, viewport, `PIXEL_PACK_BUFFER` and every `PACK_*` value. Restores are
   re-verified (sampled by default), and `getTelemetry().stateHygiene` reports any leak.
 - **Precision.** Tile origins are made camera-relative in doubles. The camera ground point is solved from the matrix
   itself, so this holds under pitch and bearing. MapLibre's Mercator matrix is composed with the EPSG:3857 → [0,1]
@@ -95,10 +96,22 @@ How it fits together:
   pitch). The center ground resolution picks the overview level, and steep pitch is capped to 2.5× the drawing buffer.
 - **Context loss.** On MapLibre v4 the layer rebuilds programs and LUT in place and resyncs the worker. On v5, which
   removes custom layers on loss, it re-adds itself at the same position once the restored style is loaded.
+- **Range defaults.** Scalar sources default to `range: "auto"` (viewport P2–P98). `rgb: true` without a range
+  defaults to `[0, 255]`. `setSource` keeps an explicit scalar stretch, resets to `[0, 255]` when switching into RGB,
+  and returns to auto when leaving RGB.
 
-Demo: `node js/demo/server.mjs` then open <http://127.0.0.1:8787/maplibre> (`?maplibre=4` loads MapLibre 4.7.1).
-Tests: `node --test js/tests/maplibre_layer.test.mjs` (a strict WebGL2 state-machine mock plus an end-to-end run of
-the real relay worker and WASM engine).
+The package entry `rastergeist/maplibre` exports only the public API (`RastergeistLayer`, `createRastergeistLayer`,
+`COLORMAPS`, `DEFAULT_HILLSHADE`, `DEFAULT_UPLOAD_BUDGET`). The GL state guard, projection math and shared renderer
+live in `rastergeist/maplibre/internals` for tests and advanced integrations. They carry no stability guarantee.
+
+Demo: `node js/demo/server.mjs` then open <http://127.0.0.1:8787/maplibre>. It opens on NLCD land cover in the
+Columbia Gorge at 85% opacity, with the basemap's roads and labels drawn over the raster. Svalbard ArcticDEM with
+hillshade is the next preset. Query options: `?maplibre=4` loads MapLibre 4.7.1, `?basemap=offline` uses the bundled
+GeoJSON roads and places (also the automatic fallback when the remote style fails), and `?debug=1` exposes
+`globalThis.rg`.
+Tests: `node --test js/tests/maplibre_layer.test.mjs`. It covers a strict WebGL2 state-machine mock, end-to-end runs
+of the real relay worker and WASM engine (including `relayResync` after a context restore), and a headless-Chrome
+SwiftShader pixel oracle, which is skipped when Chrome is absent.
 
 ## Workspace Layout
 

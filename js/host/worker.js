@@ -919,8 +919,14 @@ self.onmessage = async (ev) => {
     relay.ops = [];
     relay.transfer = [];
     relay.bytes = relay.inflight = 0;
-    native?.clear();
-    if (lastQuery && contextState === "active") await submit(lastQuery);
+    if (native) {
+      native.clear();
+      // The host's new renderer starts with an all-zero LUT: forget the uploaded ramp so the
+      // next updateStyle() relays the 1024-byte table again (custom palettes always resend).
+      native.rampKind = undefined;
+    }
+    // `resubmit: false` when the host follows up with its own (new-source) query.
+    if (msg.resubmit !== false && lastQuery && contextState === "active") await submit(lastQuery);
     return;
   }
   if (msg.type === "init") {

@@ -17,6 +17,11 @@
       "import": "./maplibre/rastergeist-layer.js",
       "default": "./maplibre/rastergeist-layer.js"
     },
+    "./maplibre/internals": {
+      "types": "./maplibre/internals.d.ts",
+      "import": "./maplibre/internals.js",
+      "default": "./maplibre/internals.js"
+    },
     "./expr": "./host/expr.js",
     "./worker": "./host/worker.js",
     "./package.json": "./package.json"
@@ -31,7 +36,9 @@
     "host/relay.js",
     "host/fetch_timing.mjs",
     "maplibre/rastergeist-layer.js",
-    "maplibre/rastergeist-layer.d.ts"
+    "maplibre/rastergeist-layer.d.ts",
+    "maplibre/internals.js",
+    "maplibre/internals.d.ts"
   ],
   "sideEffects": false,
   "dependencies": {},
