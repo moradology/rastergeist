@@ -1,8 +1,12 @@
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
- * and Rastergeist `nativeMosaic3857` scene payload builder.
+ * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
  */
 export declare const EARTH_SEARCH_V1_ENDPOINT = "https://earth-search.aws.element84.com/v1/search";
+/** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
+export declare const MAX_MOSAIC_SCENES = 256;
+/** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
+export declare const MAX_SCENE_INPUTS = 16;
 export interface RasterBandInfo {
     nodata?: number | string | null;
     data_type?: string;
@@ -92,9 +96,9 @@ export interface MosaicInputSpec {
     nodata: number | string | null;
 }
 export interface MosaicSceneSpec {
-    /** Per-band COG inputs ordered to match formula indices `0..N-1` (PR #19 `nativeMosaic3857` contract). */
+    /** Per-band COG inputs ordered to match formula indices `0..N-1`. */
     inputs: MosaicInputSpec[];
-    /** EPSG:3857 envelope `[minX, minY, maxX, maxY]` used by WASM for off-screen scene culling. */
+    /** EPSG:3857 envelope `[minX, minY, maxX, maxY]` used by the engine for off-screen scene culling. */
     bounds3857?: [number, number, number, number];
     /** STAC item identifier. */
     id: string;
@@ -110,6 +114,25 @@ export interface MosaicSceneSpec {
     painterOrder: number;
     /** First `raster:bands` entry extracted for each bound asset key. */
     rasterBands: Record<string, RasterBandInfo | null>;
+}
+/** One band input of a client mosaic scene (`normalizeMosaic` input shape). */
+export interface ClientMosaicInput {
+    url: string;
+    band: number;
+    revision?: string;
+}
+/**
+ * Exactly what `RastergeistClient.render({ mosaic })` / `normalizeMosaic` accept for one scene:
+ * per-band inputs (formula indices `0..N-1`) and an optional EPSG:3857 culling envelope.
+ */
+export interface ClientMosaicScene {
+    inputs: ClientMosaicInput[];
+    bounds3857?: [number, number, number, number];
+}
+/** A STAC item the builder deliberately left out of the mosaic. */
+export interface ExcludedScene {
+    id: string;
+    reason: "missing-asset" | "band-scaling" | "scene-cap";
 }
 export interface FormulaBandBinding {
     idx: number;
@@ -127,11 +150,23 @@ export interface BuildMosaicOptions {
 }
 export interface BuiltMosaic {
     /**
-     * Scenes in painter's order (`scenes[0]` painted first / bottom,
-     * `scenes[scenes.length - 1]` painted last / highest priority on top),
-     * ready to pass directly as `scenes` in `worker.postMessage({ type: "nativeMosaic3857", scenes, ... })`.
+     * The render payload: pass as `client.render({ mosaic, formula, env: formulaEnv, ... })`.
+     * Painter order, bottom first, index-aligned with `scenes`; carries only the fields
+     * `normalizeMosaic` reads (`inputs[].url/band/revision`, `bounds3857`).
+     */
+    mosaic: ClientMosaicScene[];
+    /**
+     * Scene metadata for UIs (STAC id, EPSG, cloud cover, date, grid code, painter index,
+     * `raster:bands`), painter order bottom first. `normalizeMosaic` also accepts these
+     * objects and ignores every field other than `inputs` and `bounds3857`.
      */
     scenes: MosaicSceneSpec[];
+    /**
+     * Items left out: a required asset is missing, `raster:bands` scale/offset differ from the
+     * top scene (a mosaic shares one formula env, so mixed scaling would mis-scale pixels), or
+     * more than `MAX_MOSAIC_SCENES` scenes (the bottom-most are dropped).
+     */
+    excluded: ExcludedScene[];
     /** Union EPSG:3857 bounding box across all selected scenes, or `null` if empty. */
     bounds3857: [number, number, number, number] | null;
     /** Sorted unique EPSG codes represented in `scenes` (e.g. `[32610, 32611]`). */
@@ -167,9 +202,13 @@ export declare function searchStac(endpoint: string, req: StacSearchRequest, fet
  */
 export declare function filterAndOrderStacItems(items: readonly StacItem[], filter?: StacMosaicFilter): StacItem[];
 /**
- * Convert ordered STAC items into the exact `scenes` payload expected by
- * Rastergeist's `nativeMosaic3857` worker message, along with union EPSG:3857
- * bounds, unique EPSG codes, and `compileFormula`-ready band bindings.
+ * Convert painter-ordered STAC items (bottom first, as `filterAndOrderStacItems` returns
+ * them) into the `mosaic` option of `RastergeistClient.render()`, plus scene metadata, union
+ * EPSG:3857 bounds, unique EPSG codes, and `compileFormula`-ready band bindings.
+ *
+ * The client applies one formula env to every scene, so scenes whose `raster:bands`
+ * scale/offset differ from the top scene's are excluded rather than mis-scaled. At most
+ * `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
  */
 export declare function buildRastergeistMosaic(items: readonly StacItem[], opts?: BuildMosaicOptions): BuiltMosaic;
 export interface LazyStacCatalogOptions {
@@ -203,7 +242,7 @@ export interface EnsureCoverageResult {
  * In-memory spatial cache of discovered `StacItem`s keyed by `id` for lazy global
  * pan/zoom coverage. Tracks queried EPSG:3857 regions so panning within already-covered
  * bounds makes 0 STAC API calls, and strictly pre-filters items by bbox intersection
- * before building `nativeMosaic3857` payloads so WASM never probes off-screen COGs.
+ * before building `render({ mosaic })` payloads so the engine never probes off-screen COGs.
  */
 export declare class LazyStacCatalog {
     private readonly endpoint;

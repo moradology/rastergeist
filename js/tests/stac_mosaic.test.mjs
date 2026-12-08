@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import {
   LazyStacCatalog,
+  MAX_MOSAIC_SCENES as STAC_MAX_MOSAIC_SCENES,
+  MAX_SCENE_INPUTS,
   bboxTo3857,
   buildRastergeistMosaic,
   filterAndOrderStacItems,
@@ -11,6 +13,7 @@ import {
   selectVisibleItems,
 } from "../stac/mosaic.js";
 import { compileFormula } from "../host/expr.js";
+import { MAX_MOSAIC_SCENES, MAX_SOURCES, RastergeistClient, normalizeMosaic } from "../rastergeist.js";
 
 function makeItem({
   id,
@@ -311,4 +314,89 @@ test("LazyStacCatalog avoids duplicate STAC calls on covered pans and culls off-
   );
   assert.deepEqual(alpsMosaic.epsgCodes, [32632]);
   assert.equal(requestedBboxes.length, 2);
+});
+
+function tahoePair() {
+  return [
+    makeItem({ id: "S2A_10SGH_20261105", epsg: 32610, gridCode: "MGRS-10SGH", cloud: 4.5,
+      bbox: [-120.75, 38.7, -119.95, 39.5] }),
+    makeItem({ id: "S2B_11SKC_20261108", epsg: 32611, gridCode: "MGRS-11SKC", cloud: 1.5,
+      bbox: [-120.1, 38.7, -119.25, 39.5] }),
+  ];
+}
+
+test("builder limits mirror the client's mosaic contract", () => {
+  assert.equal(STAC_MAX_MOSAIC_SCENES, MAX_MOSAIC_SCENES);
+  assert.equal(MAX_SCENE_INPUTS, MAX_SOURCES);
+  assert.throws(
+    () => buildRastergeistMosaic([], { assets: Array.from({ length: MAX_SOURCES + 1 }, (_, i) => `a${i}`) }),
+    RangeError,
+  );
+});
+
+test("buildRastergeistMosaic output passes normalizeMosaic unchanged in meaning", () => {
+  const built = buildRastergeistMosaic(tahoePair(), { assets: ["red", "nir"], filter: { maxCloudCover: 25 } });
+  // `mosaic` is already in the normalized shape: normalizing is the identity.
+  const normalized = normalizeMosaic(built.mosaic);
+  assert.deepEqual(normalized, built.mosaic);
+  // Painter order (bottom first), URLs, bands and envelopes match the scene metadata.
+  assert.deepEqual(normalized.map((s) => s.inputs.map((i) => i.url)),
+    built.scenes.map((s) => s.inputs.map((i) => i.url)));
+  assert.deepEqual(normalized.map((s) => s.bounds3857), built.scenes.map((s) => s.bounds3857));
+  assert.ok(normalized.every((s) => s.inputs.every((i) => i.band === 0)));
+  // The metadata-rich `scenes` are accepted too; every extra field is ignored.
+  assert.deepEqual(normalizeMosaic(built.scenes), normalized);
+
+  // End to end through the client: the worker receives exactly these scenes.
+  const posted = [];
+  const client = new RastergeistClient({ workerFactory: () => ({
+    postMessage: (m) => posted.push(m), terminate() {}, onmessage: null, onerror: null,
+  }) });
+  client.init({});
+  client._onMessage({ type: "ready", renderer: "webgl2" });
+  client.render({ mosaic: built.mosaic, formula: "(nir - red) / (nir + red)", env: built.formulaEnv,
+    bounds: built.bounds3857, width: 64, height: 64, ramp: "ndvi", vmin: -0.25, vmax: 0.75 });
+  const msg = posted.find((m) => m.type === "nativeMosaic3857");
+  assert.deepEqual(msg.scenes, normalized);
+  assert.deepEqual(msg.irBytes, compileFormula("(nir - red) / (nir + red)", built.formulaEnv));
+  assert.deepEqual(msg.sources, normalized.flatMap((s) => s.inputs.map((i) => i.url)));
+  client.dispose();
+});
+
+test("scenes with different raster:bands scaling than the top scene are excluded", () => {
+  const [west, east] = tahoePair();
+  // Pre-2022 processing baseline: no -0.1 offset. One shared env cannot scale both.
+  const old = makeItem({ id: "S2A_10SGJ_20211001", gridCode: "MGRS-10SGJ", cloud: 9 });
+  for (const key of ["red", "nir"]) old.assets[key]["raster:bands"][0].offset = 0;
+  const built = buildRastergeistMosaic([old, west, east]);
+  assert.deepEqual(built.scenes.map((s) => s.id), [west.id, east.id]);
+  assert.deepEqual(built.excluded, [{ id: old.id, reason: "band-scaling" }]);
+  assert.deepEqual(built.scenes.map((s) => s.painterOrder), [0, 1]);
+  assert.equal(built.formulaEnv.red.addOffset, -1000);
+});
+
+test("caps at MAX_MOSAIC_SCENES keeping the top-most scenes", () => {
+  const items = Array.from({ length: MAX_MOSAIC_SCENES + 4 }, (_, i) =>
+    makeItem({ id: `S${String(i).padStart(3, "0")}`, gridCode: `G${i}` }));
+  const built = buildRastergeistMosaic(items);
+  assert.equal(built.mosaic.length, MAX_MOSAIC_SCENES);
+  assert.equal(built.scenes[0].id, "S004");
+  assert.equal(built.scenes.at(-1).id, items.at(-1).id);
+  assert.deepEqual(built.excluded.map((e) => e.reason), Array(4).fill("scene-cap"));
+  assert.doesNotThrow(() => normalizeMosaic(built.mosaic));
+});
+
+test("3D bboxes project; unusable bboxes omit bounds3857 but stay valid scenes", () => {
+  assert.deepEqual(bboxTo3857([-120, 38, 0, -119, 39, 100]), bboxTo3857([-120, 38, -119, 39]));
+  const antimeridian = makeItem({ id: "X", bbox: [179.5, 60, -179.5, 61] });
+  const missing = makeItem({ id: "Y", gridCode: "G2" });
+  delete missing.bbox;
+  const built = buildRastergeistMosaic([antimeridian, missing]);
+  assert.equal(built.mosaic.length, 2);
+  assert.ok(built.mosaic.every((s) => !("bounds3857" in s)));
+  assert.equal(built.bounds3857, null);
+  assert.deepEqual(normalizeMosaic(built.mosaic), built.mosaic);
+  // Missing assets are reported, not silently dropped.
+  const noNir = makeItem({ id: "Z", includeNir: false });
+  assert.deepEqual(buildRastergeistMosaic([noNir]).excluded, [{ id: "Z", reason: "missing-asset" }]);
 });

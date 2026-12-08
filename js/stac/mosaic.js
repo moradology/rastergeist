@@ -1,10 +1,14 @@
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
- * and Rastergeist `nativeMosaic3857` scene payload builder.
+ * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
  */
 export const EARTH_SEARCH_V1_ENDPOINT = "https://earth-search.aws.element84.com/v1/search";
 const ORIGIN_SHIFT = 20037508.342789244;
 const MAX_MERCATOR_LAT = 85.0511287798066;
+/** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
+export const MAX_MOSAIC_SCENES = 256;
+/** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
+export const MAX_SCENE_INPUTS = 16;
 export function lonLatTo3857(lon, lat) {
     const clampedLat = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
     const x = (lon * ORIGIN_SHIFT) / 180.0;
@@ -48,12 +52,14 @@ export function selectVisibleItems(items, viewportBounds3857) {
     });
 }
 export function bboxTo3857(bbox) {
-    if (!bbox || bbox.length < 4)
+    if (!bbox || (bbox.length !== 4 && bbox.length !== 6))
         return undefined;
+    // A 3D STAC bbox is [west, south, minZ, east, north, maxZ].
+    const three = bbox.length === 6;
     const west = bbox[0];
     const south = bbox[1];
-    const east = bbox[2];
-    const north = bbox[3];
+    const east = bbox[three ? 3 : 2];
+    const north = bbox[three ? 4 : 3];
     if (west === undefined ||
         south === undefined ||
         east === undefined ||
@@ -236,7 +242,7 @@ export function filterAndOrderStacItems(items, filter = {}) {
     if (typeof maxScenes === "number" && Number.isFinite(maxScenes)) {
         selected = selected.slice(0, Math.max(0, Math.floor(maxScenes)));
     }
-    // Convert best-first into painter's order (bottom -> top) for `nativeMosaic3857`.
+    // Convert best-first into painter's order (bottom -> top), the order `render({ mosaic })` expects.
     return selected.reverse();
 }
 function computeAddOffset(scale, offset) {
@@ -246,12 +252,19 @@ function computeAddOffset(scale, offset) {
     return offset / scale;
 }
 /**
- * Convert ordered STAC items into the exact `scenes` payload expected by
- * Rastergeist's `nativeMosaic3857` worker message, along with union EPSG:3857
- * bounds, unique EPSG codes, and `compileFormula`-ready band bindings.
+ * Convert painter-ordered STAC items (bottom first, as `filterAndOrderStacItems` returns
+ * them) into the `mosaic` option of `RastergeistClient.render()`, plus scene metadata, union
+ * EPSG:3857 bounds, unique EPSG codes, and `compileFormula`-ready band bindings.
+ *
+ * The client applies one formula env to every scene, so scenes whose `raster:bands`
+ * scale/offset differ from the top scene's are excluded rather than mis-scaled. At most
+ * `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
  */
 export function buildRastergeistMosaic(items, opts = {}) {
     const assetKeys = opts.assets && opts.assets.length > 0 ? [...opts.assets] : ["red", "nir"];
+    if (assetKeys.length > MAX_SCENE_INPUTS) {
+        throw new RangeError(`At most ${MAX_SCENE_INPUTS} assets per mosaic scene (got ${assetKeys.length})`);
+    }
     const bandNames = opts.bandNames ?? {};
     const ordered = opts.filter
         ? filterAndOrderStacItems(items, {
@@ -261,12 +274,8 @@ export function buildRastergeistMosaic(items, opts = {}) {
                 : assetKeys,
         })
         : [...items];
-    const scenes = [];
-    const epsgSet = new Set();
-    let minX = Number.POSITIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
-    let maxX = Number.NEGATIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
+    const excluded = [];
+    const candidates = [];
     for (const item of ordered) {
         const inputs = [];
         const rasterBands = {};
@@ -291,31 +300,66 @@ export function buildRastergeistMosaic(items, opts = {}) {
                 nodata: rb?.nodata ?? null,
             });
         }
-        if (!validItem)
+        if (!validItem) {
+            excluded.push({ id: item.id, reason: "missing-asset" });
             continue;
-        const bounds3857 = bboxTo3857(item.bbox);
-        if (bounds3857) {
-            minX = Math.min(minX, bounds3857[0]);
-            minY = Math.min(minY, bounds3857[1]);
-            maxX = Math.max(maxX, bounds3857[2]);
-            maxY = Math.max(maxY, bounds3857[3]);
         }
-        const epsg = extractEpsg(item);
-        if (epsg !== null)
-            epsgSet.add(epsg);
-        scenes.push({
+        const bounds3857 = bboxTo3857(item.bbox);
+        candidates.push({
             inputs,
             ...(bounds3857 ? { bounds3857 } : {}),
             id: item.id,
-            epsg,
+            epsg: extractEpsg(item),
             cloudCover: getCloudCover(item),
             datetime: item.properties?.datetime ?? null,
             gridCode: item.properties?.["grid:code"] ?? null,
-            painterOrder: scenes.length,
             rasterBands,
         });
     }
-    // Derive formula environment from the highest-priority (top) scene's raster:bands metadata.
+    // The top scene is the highest priority: it defines the shared band scaling.
+    const top = candidates[candidates.length - 1];
+    const sameScaling = (c) => c.inputs.every((input, i) => {
+        const ref = top?.inputs[i];
+        return ref !== undefined && input.scale === ref.scale && input.addOffset === ref.addOffset;
+    });
+    let kept = [];
+    for (const c of candidates) {
+        if (sameScaling(c))
+            kept.push(c);
+        else
+            excluded.push({ id: c.id, reason: "band-scaling" });
+    }
+    if (kept.length > MAX_MOSAIC_SCENES) {
+        for (const c of kept.slice(0, kept.length - MAX_MOSAIC_SCENES)) {
+            excluded.push({ id: c.id, reason: "scene-cap" });
+        }
+        kept = kept.slice(kept.length - MAX_MOSAIC_SCENES);
+    }
+    const scenes = kept.map((c, painterOrder) => ({ ...c, painterOrder }));
+    const mosaic = scenes.map((sc) => ({
+        inputs: sc.inputs.map(({ url, band, revision }) => ({
+            url,
+            band: band ?? 0,
+            ...(revision !== undefined ? { revision } : {}),
+        })),
+        ...(sc.bounds3857 ? { bounds3857: [...sc.bounds3857] } : {}),
+    }));
+    const epsgSet = new Set();
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const sc of scenes) {
+        if (sc.epsg !== null)
+            epsgSet.add(sc.epsg);
+        if (sc.bounds3857) {
+            minX = Math.min(minX, sc.bounds3857[0]);
+            minY = Math.min(minY, sc.bounds3857[1]);
+            maxX = Math.max(maxX, sc.bounds3857[2]);
+            maxY = Math.max(maxY, sc.bounds3857[3]);
+        }
+    }
+    // Formula bindings from the top scene's raster:bands (shared by every kept scene).
     const topScene = scenes[scenes.length - 1];
     const formulaEnv = {};
     assetKeys.forEach((key, idx) => {
@@ -336,7 +380,9 @@ export function buildRastergeistMosaic(items, opts = {}) {
         ? [minX, minY, maxX, maxY]
         : null;
     return {
+        mosaic,
         scenes,
+        excluded,
         bounds3857: unionBounds,
         epsgCodes: Array.from(epsgSet).sort((a, b) => a - b),
         formulaEnv,
@@ -348,7 +394,7 @@ export function buildRastergeistMosaic(items, opts = {}) {
  * In-memory spatial cache of discovered `StacItem`s keyed by `id` for lazy global
  * pan/zoom coverage. Tracks queried EPSG:3857 regions so panning within already-covered
  * bounds makes 0 STAC API calls, and strictly pre-filters items by bbox intersection
- * before building `nativeMosaic3857` payloads so WASM never probes off-screen COGs.
+ * before building `render({ mosaic })` payloads so the engine never probes off-screen COGs.
  */
 export class LazyStacCatalog {
     endpoint;

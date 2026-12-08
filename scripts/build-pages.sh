@@ -34,6 +34,9 @@ for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js"]:
     rs = rs.replace(f'"{a}"', f'"{a}?v={v}"')
 r.write_text(rs)
 assert f'"./rastergeist.js?v={v}"' in Path("dist/index.html").read_text()
+sm = Path("dist/stac-mosaic.html").read_text()
+assert f'"./rastergeist.js?v={v}"' in sm and f'"./stac/mosaic.js?v={v}"' in sm, "stac-mosaic imports"
+assert "new Worker(" not in sm, "stac-mosaic must drive the worker through rastergeist.js"
 w = Path("dist/host/worker.js")
 ws = w.read_text()
 for module in ["gl_native.js", "fetch_timing.mjs"]:

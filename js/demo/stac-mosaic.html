@@ -125,6 +125,11 @@
       display: flex; flex-direction: column; gap: 6px;
     }
     .zoom-ctrl button { width: 38px; height: 38px; font-size: 1.1rem; padding: 0; background: var(--panel); }
+    .stats { border: 1px solid var(--border); border-radius: 7px; padding: 6px 9px; font-size: 0.7rem;
+      color: var(--muted); font-variant-numeric: tabular-nums; }
+    .stats-hdr { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 3px; }
+    .stats-hdr button { width: auto; padding: 3px 6px; font-size: 0.68rem; }
+    .stats-hdr button:disabled { opacity: 0.45; cursor: default; }
   </style>
 </head>
 <body>
@@ -230,6 +235,13 @@
         <div class="card"><div class="k">STAC Cache</div><div class="v amber" id="mStac">0 req · 0 items</div></div>
       </div>
 
+      <div class="stats" id="statsBox">
+        <div class="stats-hdr">
+          <span title="Each visible location is counted once, from the topmost scene whose footprint covers it (footprint precedence). Where that scene is nodata, the location counts as invalid even if a lower scene shows through.">Viewport stats · topmost covering scene</span>
+          <button id="autoStretchBtn" class="secondary" type="button" disabled>Auto P2–P98</button>
+        </div>
+        <div id="statsLine">Waiting for viewport…</div>
+      </div>
       <div class="stack-hdr">
         <span>Live Scene Stack (Top → Bottom)</span>
         <span id="stackSummary">0 scenes</span>
@@ -248,12 +260,10 @@
   </div>
 
   <script type="module">
-    import { compileFormula } from "./host/expr.js";
     import {
-      EARTH_SEARCH_V1_ENDPOINT,
-      LazyStacCatalog,
-      lonLatTo3857,
-    } from "./stac/mosaic.js";
+      RastergeistClient, lonLatTo3857, viewportBounds, panCamera, zoomCameraAt,
+    } from "./rastergeist.js";
+    import { EARTH_SEARCH_V1_ENDPOINT, LazyStacCatalog } from "./stac/mosaic.js";
 
     const PRESETS = {
       tahoe: { name: "Lake Tahoe (120°W UTM 10N/11N)", lon: -120.0, lat: 39.09, res: 240 },
@@ -281,9 +291,7 @@
       padFraction: 0.3,
     });
 
-    const offscreen = mapCanvas.transferControlToOffscreen();
-    const worker = new Worker("./host/worker.js", { type: "module" });
-    let workerReady = false;
+    const client = new RastergeistClient();
     let labels = [];
     let submitTimer = null;
     let stacSeq = 0;
@@ -301,9 +309,7 @@
 
     function getBounds() {
       const [w, h] = getViewSize();
-      const hw = (w * cam.res) / 2;
-      const hh = (h * cam.res) / 2;
-      return [cam.cx - hw, cam.cy - hh, cam.cx + hw, cam.cy + hh];
+      return viewportBounds(cam.cx, cam.cy, cam.res, w, h);
     }
 
     function currentStyle() {
@@ -313,6 +319,9 @@
         vmax: $("vmax").valueAsNumber,
         resample: 1,
       };
+    }
+    function validStyle(style = currentStyle()) {
+      return Number.isFinite(style.vmin) && Number.isFinite(style.vmax) && style.vmin < style.vmax;
     }
 
     function currentFilter() {
@@ -353,7 +362,9 @@
       $("crsBadge").textContent = epsgs.length
         ? epsgs.map((c) => `EPSG:${c}`).join(" + ")
         : "Earth Search v1";
-      $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached`;
+      const skipped = mosaic.excluded.filter((e) => e.reason === "band-scaling").length;
+      $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached` +
+        (skipped ? ` · ${skipped} skipped (different raster:bands scaling)` : "");
       $("mStac").textContent = `${catalog.stacQueries} req · ${catalog.cacheHits} hit`;
 
       if (!mosaic.scenes.length) {
@@ -394,40 +405,42 @@
     }
 
     function streamMosaic(mosaic) {
-      if (!workerReady) return;
+      if (!client.ready) return;
       currentMosaic = mosaic;
       renderSceneStack(mosaic);
-      if (!mosaic.scenes.length) {
+      if (!mosaic.mosaic.length) {
+        client.cancel();
+        showStats(null);
         $("status").textContent = "0 visible scenes match current filter — adjust cloud slider or pan.";
         return;
       }
-
+      if (!validStyle()) {
+        $("status").textContent = "vmax must be greater than vmin";
+        return;
+      }
       const formula = $("exprInput").value.trim() || "(nir - red) / (nir + red)";
-      let irBytes;
+      const [w, h] = getViewSize();
       try {
-        irBytes = compileFormula(formula, mosaic.formulaEnv);
+        // `mosaic` is the builder's normalizeMosaic-shaped payload (painter order, bottom first).
+        client.render({
+          mosaic: mosaic.mosaic,
+          formula,
+          env: mosaic.formulaEnv,
+          bounds: getBounds(),
+          width: w,
+          height: h,
+          mesh: $("showMesh").checked,
+          arenaBytes: 32 << 20,
+          ...currentStyle(),
+        });
       } catch (err) {
         $("status").textContent = "Formula error: " + err.message;
         return;
       }
-
-      const [w, h] = getViewSize();
-      const bounds = getBounds();
+      showStats(null);
       drawOverlay();
       $("status").textContent =
         `Streaming ${mosaic.scenes.length}-scene mosaic (${mosaic.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS"})…`;
-
-      worker.postMessage({
-        type: "nativeMosaic3857",
-        scenes: mosaic.scenes,
-        irBytes,
-        bounds,
-        width: w,
-        height: h,
-        mesh: $("showMesh").checked,
-        arenaBytes: 32 << 20,
-        ...currentStyle(),
-      });
     }
 
     async function refreshViewport({ forceStac = false, allowAutoFetch = true } = {}) {
@@ -469,9 +482,7 @@
     function scheduleViewportUpdate(delayMs = 120) {
       drawOverlay();
       const [width, height] = getViewSize();
-      if (workerReady) {
-        worker.postMessage({ type: "camera", bounds: getBounds(), width, height });
-      }
+      client.setCamera(getBounds(), width, height);
       if (submitTimer) clearTimeout(submitTimer);
       submitTimer = setTimeout(() => {
         submitTimer = null;
@@ -509,8 +520,7 @@
       const dy = e.clientY - lastY;
       lastX = e.clientX;
       lastY = e.clientY;
-      cam.cx -= dx * cam.res;
-      cam.cy += dy * cam.res;
+      Object.assign(cam, panCamera(cam, dx, dy));
       scheduleViewportUpdate(140);
     });
     const endDrag = (e) => {
@@ -531,12 +541,7 @@
       const rect = wrap.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
-      const worldX = cam.cx + (px - w / 2) * cam.res;
-      const worldY = cam.cy - (py - h / 2) * cam.res;
-      const factor = Math.pow(1.0018, e.deltaY);
-      cam.res = Math.max(5.0, Math.min(2500.0, cam.res * factor));
-      cam.cx = worldX - (px - w / 2) * cam.res;
-      cam.cy = worldY + (py - h / 2) * cam.res;
+      Object.assign(cam, zoomCameraAt(cam, Math.pow(1.0018, e.deltaY), px, py, w, h, 5.0, 2500.0));
       scheduleViewportUpdate(140);
     }, { passive: false });
 
@@ -571,13 +576,13 @@
 
     $("showMesh").onchange = () => {
       drawOverlay();
-      if (workerReady) worker.postMessage({ type: "mesh", enabled: $("showMesh").checked });
+      client.setMeshOverlay($("showMesh").checked);
     };
 
     function styleChanged() {
       const style = currentStyle();
-      if (!Number.isFinite(style.vmin) || !Number.isFinite(style.vmax) || style.vmin >= style.vmax) return;
-      if (workerReady) worker.postMessage({ type: "nativeStyle", style });
+      if (!validStyle(style) || !client.lastRenderOpts) return;
+      client.setStyle(style); // zero-GET GPU restyle; the sketch is re-binned, not recounted
     }
     $("ramp").onchange = styleChanged;
     $("vmin").oninput = styleChanged;
@@ -588,41 +593,64 @@
 
     window.addEventListener("resize", () => scheduleViewportUpdate(140));
 
-    worker.onmessage = (ev) => {
-      const m = ev.data;
-      if (m.proof) {
-        const p = m.proof;
-        $("mTiles").textContent = `${p.visible} / ${p.resident} (${fmtBytes(p.gpuBytes)})`;
+    // Footprint precedence: each visible location is counted once, from the topmost scene whose
+    // footprint covers it. These are not the displayed pixels: where that scene is nodata the
+    // location counts as invalid even though a lower scene may show through.
+    const fmt = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 });
+    function showStats(s) {
+      $("autoStretchBtn").disabled = !s?.valid || !(s.p2 < s.p98);
+      if (!s) {
+        $("statsLine").textContent = "Waiting for viewport…";
+        return;
       }
-      if (m.type === "manifestLabels") {
-        labels = m.labels;
-        drawOverlay();
-      } else if (m.type === "ready") {
-        workerReady = true;
-        void refreshViewport({ forceStac: false, allowAutoFetch: true });
-      } else if (m.type === "progress") {
-        const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
-        $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
-        $("mGets").textContent = `${m.httpGets} GETs`;
-        $("status").textContent = `Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})`;
-      } else if (m.type === "done") {
-        const s = m.stats;
-        const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted > 0;
-        $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
-        $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
-        $("status").textContent = isWarm
-          ? `Done — WARM CACHE HIT (0 HTTP GETs, ${currentMosaic?.scenes.length ?? 0} scenes)`
-          : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`;
-      } else if (m.type === "error") {
-        $("status").textContent = "Worker error: " + m.message;
-      }
+      $("statsLine").textContent = s.valid
+        ? `${fmt.format(s.valid)} valid · ${fmt.format(s.invalid)} invalid · min ${fmt.format(s.min)} · ` +
+          `P50 ${fmt.format(s.p50)} · max ${fmt.format(s.max)}`
+        : `No valid values (${fmt.format(s.invalid)} invalid)`;
+    }
+    $("autoStretchBtn").onclick = () => {
+      const style = client.autoStretch();
+      if (!style) return;
+      $("vmin").value = Number(style.vmin.toPrecision(4));
+      $("vmax").value = Number(style.vmax.toPrecision(4));
+    };
+    const showTiles = (p) => {
+      if (p) $("mTiles").textContent = `${p.visible} / ${p.resident} (${fmtBytes(p.gpuBytes)})`;
     };
 
-    worker.onerror = (e) => {
-      $("status").textContent = "Worker error: " + e.message;
-    };
-
-    worker.postMessage({ type: "init", canvas: offscreen }, [offscreen]);
+    client.on("labels", (next) => {
+      labels = next;
+      drawOverlay();
+    });
+    client.on("view", (m) => showTiles(m.proof));
+    client.on("sketch", (e) => showStats(e.sketch));
+    client.on("ready", () => void refreshViewport({ forceStac: false, allowAutoFetch: true }));
+    client.on("progress", (m) => {
+      showTiles(m.proof);
+      const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
+      $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
+      $("mGets").textContent = `${m.httpGets} GETs`;
+      $("status").textContent = `Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})`;
+    });
+    client.on("done", (m) => {
+      showTiles(m.proof);
+      const s = m.stats;
+      const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted > 0;
+      $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
+      $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
+      $("status").textContent = isWarm
+        ? `Done — WARM CACHE HIT (0 HTTP GETs, ${currentMosaic?.scenes.length ?? 0} scenes)`
+        : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`;
+    });
+    client.on("styled", (m) => {
+      $("status").textContent = `Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
+    });
+    client.on("error", (m) => {
+      $("status").textContent = (m.error !== undefined ? "Worker error: " : "Error: ") + m.message;
+    });
+    client.init(mapCanvas).catch(() => {
+      // Reported through the "error" listener above.
+    });
   </script>
 </body>
 </html>
