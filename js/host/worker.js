@@ -152,6 +152,9 @@ let panDrawPending = false;
 // pixel off. SETTLE_MS after the last camera move, one exact frame re-anchors it.
 const SETTLE_MS = 100;
 let settleTimer = 0, settleDue = false;
+// A camera message that re-sends the current camera asks for a full repaint (other
+// redraws of an unchanged camera re-present the pan cache).
+let repaintDue = false;
 let previewMs = 0;
 let wasmCpuMs = 0;
 // Relay mode: the host owns the WebGL2 context (e.g. a MapLibre custom layer).
@@ -219,6 +222,7 @@ function observeFrame(cost, period, cheap = false) {
   frameMs = cost;
   slowFrames = cost > (period > 25 ? period * 1.25 : Math.max(16.6, period + 1)) ? slowFrames + 1 : 0;
   if (!cheap) fastFrames = cost < 12 ? fastFrames + 1 : 0;
+  else if (cost >= 12) fastFrames = 0;
   // Hysteresis: a step that shrinks the drawing buffer needs one more slow frame.
   const needed = level + 1 < scales.length && scales[level + 1] !== scales[level] ? 3 : 2;
   if (slowFrames >= needed && level < 3) setLevel(level + 1);
@@ -256,14 +260,17 @@ function scheduleSettle(epoch) {
     requestDraw();
   }, SETTLE_MS);
 }
+// A camera move cancels a pending settle, including one whose timer already fired
+// but whose frame has not run yet: the resumed drag must not draw the exact camera.
 function cancelSettle() {
   clearTimeout(settleTimer);
   settleTimer = 0;
+  settleDue = false;
 }
 
 function resetFrames() {
   cancelSettle();
-  settleDue = false;
+  repaintDue = false;
   if (framePending) globalThis.cancelAnimationFrame?.(frameId);
   framePending = false;
   clearTimeout(labelTimer);
@@ -363,10 +370,10 @@ function drawFrame(epoch, requested) {
   if (query) gl.beginQuery(timerExt.TIME_ELAPSED_EXT, query);
   let frame;
   // Once panning stops, the next frame draws the exact camera (see scheduleSettle).
-  const exact = settleDue;
-  settleDue = false;
+  const exact = settleDue, repaint = repaintDue;
+  settleDue = repaintDue = false;
   try {
-    frame = native.draw(curBounds, canvas.width, canvas.height, meshOverlay, exact);
+    frame = native.draw(curBounds, canvas.width, canvas.height, meshOverlay, { exact, repaint });
   } finally {
     if (query) {
       gl.endQuery(timerExt.TIME_ELAPSED_EXT);
@@ -1176,6 +1183,7 @@ self.onmessage = async (ev) => {
     }
     panDrawPending = nativeMode;
     cancelSettle();
+    if (curBounds && msg.bounds?.every((v, i) => v === curBounds[i])) repaintDue = true;
     curBounds = msg.bounds;
     if (msg.width && msg.height) {
       if (nativeMode) {

@@ -122,7 +122,7 @@ function setup({ W = 64, H = 48, fault = {}, panCache = true, scene = {}, base =
     assert.equal(draw(at(1, 0)).kind, "full");
     assert.equal(draw(at(2, 0)).kind, "pan");
   };
-  return { g, gl, r, s, at, draw, prime, W, H, pw, ph };
+  return { g, gl, r, s, at, draw, prime, W, H, pw, ph, fault };
 }
 
 const mod = (a, n) => ((a % n) + n) % n;
@@ -378,13 +378,14 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
   assert.equal(h.draw(h.at(4, 0)).kind, "pan");
   h.r.commit();
   assert.equal(h.draw(h.at(5, 0)).miss, "commit");
-  // Resize releases the ring; the next pan at the new size reallocates it.
-  assert.equal(h.r.draw(h.at(6, 0), 32, 48, false).miss, "idle");
-  assert.equal(h.r.panCacheBytes, 0);
-  assert.equal(h.r.draw(h.at(8, 0), 32, 48, false).kind, "full");
+  // Resize replaces the ring at the new size on that very frame, so the first pan
+  // after it is already a blit.
+  const resized = h.r.draw(h.at(6, 0), 32, 48, false);
+  assert.equal(resized.kind, "full");
+  assert.equal(resized.miss, "resize");
   assert.equal(h.r.panCacheBytes, 32 * 48 * 4);
   // At half the width a drawable pixel spans two of `at`'s 64-wide steps.
-  assert.equal(h.r.draw(h.at(10, 0), 32, 48, false).kind, "pan");
+  assert.equal(h.r.draw(h.at(8, 0), 32, 48, false).kind, "pan");
   h.r.dispose();
 });
 
@@ -428,7 +429,8 @@ test("flashing strips, the legacy renderer and relay-style hosts bypass the ring
   assert.equal(f.miss, "flashing");
   assert.ok(f.flashing);
   assert.equal(f.log.filter((e) => e.op === "present").length, 0);
-  assert.ok(f.log.every((e) => e.fb === null), "flash frames draw straight to the canvas");
+  assert.ok(f.log.filter((e) => e.op === "clear" || e.op === "draw").every((e) => e.fb === null),
+    "flash frames draw straight to the canvas");
   assert.equal(h.r.panStats.bypassed, 1);
   // Without the overlay the same upload is just an invalidation.
   assert.equal(h.draw(h.at(4, 0)).miss, "upload");
@@ -460,14 +462,20 @@ test("mosaic painters pan through the ring; settling and a new view's underlays 
   const f = h.draw(h.at(2, 0));
   assert.equal(f.kind, "pan");
   assert.ok(f.log.filter((e) => e.op === "draw").every((e) => e.tile.fmt === "R32UI"));
-  // A new view un-settles the mosaic: its underlays draw again beneath the cached view.
+  // A warm refresh of the same, complete fine tiles stays settled: no underlay flash,
+  // and the ring stays valid.
   h.r.manifest(h.s.bytes);
-  assert.equal(h.r.drawTiles.length, 12);
-  assert.equal(h.draw(h.at(3, 0)).miss, "drawList");
-  assert.equal(h.draw(h.at(4, 0)).kind, "pan");
+  assert.equal(h.r.drawTiles.length, 6);
+  assert.equal(h.draw(h.at(3, 0)).kind, "pan");
+  // A view with a new (not yet streamed) fine tile un-settles the mosaic: the resident
+  // underlays draw again beneath the cached view.
+  h.r.manifest(buildScene({ mosaic: true, cols: 4 }).bytes);
+  assert.ok(h.r.drawTiles.some((t) => t.level === 1));
+  assert.equal(h.draw(h.at(4, 0)).miss, "drawList");
+  assert.equal(h.draw(h.at(5, 0)).kind, "pan");
   // Settling hides them again: the cached underlay pixels are stale.
   h.r.commit();
-  assert.equal(h.draw(h.at(5, 0)).miss, "drawList");
+  assert.equal(h.draw(h.at(6, 0)).miss, "drawList");
   h.r.dispose();
   assert.equal(h.g.live.size, 0);
 });
@@ -529,6 +537,91 @@ test("budget, scene keys, MSAA, flash culling and commit-time reservation", () =
   tight.r.dispose();
   assert.equal(tight.g.live.size, 0);
 });
+
+test("round 3: remesh into view, stationary re-present, lost context, error path, culled binds", () => {
+  // A resident offscreen tile remeshed in place into the cached view invalidates it.
+  const h = setup({ scene: { cols: 6, rows: 2 } });
+  h.prime();
+  const moved = buildScene({ cols: 1, rows: 1, cells: 4 });
+  const dv = new DataView(moved.bytes.buffer);
+  dv.setUint32(24 + 8, 5, true); // tile (5, 0): resident at x 80..96, right of the view
+  dv.setFloat64(24 + 24, 8, true); // its new mesh starts at x = 8, inside the view
+  const t5 = h.r.tiles.get("0/5/0");
+  assert.ok(t5.readyRows > 0 && !intersectsView(t5, h.r.pan.world));
+  h.r.manifest(moved.bytes);
+  assert.equal(h.r.tiles.get("0/5/0"), t5, "remeshed in place");
+  assert.equal(h.draw(h.at(3, 0)).miss, "geometry");
+  h.r.dispose();
+
+  // An unchanged camera re-presents the ring (label refresh, idle frames) with nothing
+  // shaded; only an explicit repaint shades it in full.
+  const s = setup();
+  s.prime();
+  for (let i = 0; i < 3; i++) {
+    const f = s.draw(s.at(2, 0));
+    assert.equal(f.kind, "pan");
+    assert.equal(f.shaded, 0);
+    assert.equal(f.log.filter((e) => e.op === "draw").length, 0);
+  }
+  s.g.log = [];
+  const full = s.r.draw(s.at(2, 0), 64, 48, false, { repaint: true });
+  assert.equal(full.kind, "full");
+  assert.equal(full.miss, "repaint");
+
+  // A lost context draws nothing and counts nothing.
+  const before = { ...s.r.panStats };
+  s.fault.lost = true;
+  s.g.log = [];
+  const lost = s.r.draw(s.at(3, 0), 64, 48, false);
+  assert.equal(lost.kind, "lost");
+  assert.equal(lost.miss, "contextLost");
+  assert.deepEqual(s.g.log.filter((e) => e.op !== "bindTexture" && e.op !== "bindVertexArray"), []);
+  assert.equal(s.g.log.length, 0, "no GL calls");
+  assert.equal(s.r.panStats.fullDraws, before.fullDraws);
+  assert.equal(s.r.panStats.shadedPx, before.shadedPx);
+  assert.equal(s.r.panCacheBytes, 0);
+  s.fault.lost = false;
+  s.r.dispose();
+
+  // A draw that throws mid-ring leaves the ring stale, scissoring off and the caller's
+  // framebuffer bound.
+  const e = setup();
+  e.prime();
+  const caller = e.gl.createFramebuffer();
+  e.gl.bindFramebuffer(e.gl.FRAMEBUFFER, caller);
+  const original = e.r.drawPassTiles;
+  e.r.drawPassTiles = () => { throw Error("simulated GL failure"); };
+  assert.throws(() => e.r.draw(e.at(4, 0), 64, 48, false), /simulated/);
+  e.r.drawPassTiles = original;
+  assert.equal(e.r.pan.valid, false);
+  assert.equal(e.gl.isEnabled(e.gl.SCISSOR_TEST), false);
+  assert.equal(e.gl.getParameter(e.gl.DRAW_FRAMEBUFFER_BINDING), caller);
+  assert.equal(e.draw(e.at(5, 0)).miss, "error");
+  e.gl.deleteFramebuffer(caller);
+  e.r.dispose();
+
+  // Strip draws cull tiles horizontally before binding their VAO or texture.
+  const c = setup({ scene: { cols: 6, rows: 2 } });
+  c.prime();
+  const f = c.draw(c.at(5, 0)); // a 3-column strip at the right edge, x ≈ 28
+  assert.equal(f.kind, "pan");
+  const vaos = new Set(f.log.filter((e) => e.op === "bindVertexArray" && e.vao).map((e) => e.vao));
+  const texs = new Set(f.log.filter((e) => e.op === "bindTexture" && e.unit === "TEXTURE0" && e.tex?.fmt === "R32UI")
+    .map((e) => e.tex));
+  const tiles = [...c.r.tiles.values()];
+  const meets = tiles.filter((t) => t.origin[0] + t.bbox[0] <= f.bounds[2] + c.pw && t.origin[0] + t.bbox[2] >= f.bounds[2] - 4 * c.pw);
+  assert.ok(meets.length >= 1 && meets.length < tiles.length);
+  for (const t of tiles) {
+    assert.equal(vaos.has(t.vao), meets.includes(t), "VAO bind for tile " + t.key);
+    assert.equal(texs.has(t.tex), meets.includes(t), "texture bind for tile " + t.key);
+  }
+  c.r.dispose();
+});
+
+function intersectsView(t, [x0, y0, x1, y1]) {
+  const [ox, oy] = t.origin;
+  return ox + t.bbox[2] >= x0 && ox + t.bbox[0] <= x1 && oy + t.bbox[3] >= y0 && oy + t.bbox[1] <= y1;
+}
 
 test("the display cap clips exposed strips: rows beyond ±CAP are cleared, never shaded", () => {
   // Tiles hang down from the north edge of the cap. The view straddles it.
@@ -641,10 +734,10 @@ const query = (compileFormula) => ({ type: "nativeTiles3857", sources: ["https:/
   irBytes: compileFormula("b0", { b0: 0 }), bounds: [1016, 1952, 1048, 1984], width: 192, height: 192, dpr: 1,
   arenaBytes: 1 << 24, bandRows: 4, vmin: 0, vmax: 255, rampKind: 0, resample: 1, mesh: false });
 
-async function worker(t) {
+async function worker(t, fault = {}) {
   const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
   const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
-  const g = gpu(), events = [], frames = new Map(), growths = [];
+  const g = gpu(fault), events = [], frames = new Map(), growths = [];
   let serial = 0;
   const scope = { location: workerUrl, postMessage: (e) => events.push(structuredClone(e)) };
   const canvas = new EventTarget();
@@ -711,7 +804,7 @@ async function worker(t) {
     return events.at(-1).counters;
   };
   await send({ type: "init", canvas, deviceProfile: { deviceMemory: 2, mobile: true }, testHooks: true });
-  return { g, events, send, frame, count, until, counters, lose, rings, growths,
+  return { g, events, frames, send, frame, count, until, counters, lose, rings, growths,
     restore: () => canvas.dispatchEvent(new Event("webglcontextrestored")) };
 }
 
@@ -832,7 +925,45 @@ test("worker: 1.3 px/frame drags snap onto the ring, then one exact settle frame
     await new Promise((resolve) => setTimeout(resolve, 150));
     h.frame();
     assert.equal(h.g.log.filter((e) => e.op === "clear").length, 0, "settling happens once");
+
+    // Race: the settle timer fires (its frame is queued) and the drag resumes before
+    // that frame runs. The resumed frame must be a ring shift, not an exact full draw.
+    await pan(h, q, [[1.3 / 6, 0]]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(h.frames.size, 1, "the settle frame is queued");
+    await h.send({ type: "camera", bounds: q.bounds = q.bounds.map((v, i) => v + (i % 2 ? 0 : 1.3 / 6)) });
+    h.g.log = [];
+    h.frame();
+    assert.equal(h.g.log.filter((e) => e.op === "present").length, 1);
+    assert.equal(h.g.log.filter((e) => e.op === "clear" && e.region[2] === 192 && e.region[3] === 192).length, 0,
+      "no exact full draw while the drag continues");
     h.g.log = null;
+  });
+
+test("worker: GPU-timer governor path ignores cheap ring frames for upgrades",
+  { skip: !haveDist && "run scripts/build-pages.sh first" }, async (t) => {
+    const { compileFormula } = await import(new URL("expr.js", workerUrl));
+    const h = await worker(t, { timer: true });
+    const q = query(compileFormula);
+    await h.send(q);
+    await h.until(() => h.count("done") === 1);
+    const quality = () => h.events.filter((e) => e.type === "quality");
+    // Timer queries report a slow GPU: repeated cameras repaint in full and step down.
+    h.g.measureWork = false;
+    h.g.load = 30;
+    for (let i = 0; i < 16; i++) { await h.send({ type: "camera", bounds: q.bounds }); h.frame(); }
+    assert.deepEqual(quality().map((e) => e.maxTaps), [12, 6, 1]);
+    // A light load: ring frames cost a sliver of a full frame and never upgrade quality.
+    h.g.load = 1;
+    await pan(h, q, drags(120));
+    assert.equal(quality().length, 3);
+    // Fast full frames (zooming) do.
+    for (let i = 0; i < 120 && quality().length === 3; i++) {
+      const s = i % 2 ? 0.25 : -0.25;
+      await h.send({ type: "camera", bounds: [q.bounds[0] - s, q.bounds[1] - s, q.bounds[2] + s, q.bounds[3] + s] });
+      h.frame();
+    }
+    assert.equal(quality().length, 4);
   });
 
 test("worker: cheap ring frames never raise quality; full frames do; the ring is freed before the drawable grows",
@@ -1024,8 +1155,12 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   // True-colour RGBA8 tiles and a mosaic whose coarse underlays show through the holes.
   await scenario("rgba", { scene: buildScene({ cols: 4, rows: 3, size: 32, cells: 4, origin: [1000, 2000], warp: 1, rgba: true }),
     W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags, options: { rgba: true } });
-  await scenario("mosaic", { scene: buildScene({ cols: 4, rows: 3, size: 32, cells: 4, origin: [1000, 2000], warp: 1, mosaic: true }),
-    W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags, options: { mosaic: true, commit: false } });
+  const mosaicScene = buildScene({ cols: 4, rows: 3, size: 32, cells: 4, origin: [1000, 2000], warp: 1, mosaic: true });
+  await scenario("mosaic", { scene: mosaicScene, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, steps: drags,
+    options: { mosaic: true, commit: false } });
+  // Settled: fine tiles only, their nodata revealing the cleared background.
+  await scenario("mosaicSettled", { scene: mosaicScene, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61,
+    steps: drags, options: { mosaic: true, commit: true } });
   // The mesh overlay over the ring, once the strip flash has faded.
   await scenario("overlay", { scene: warped, W: 160, H: 120, base: [1004, 1925], pw: 0.73, ph: 0.61, mesh: true,
     wait: 350, steps: [...drags.slice(0, 10), "settle"] });

@@ -248,9 +248,9 @@ void main() {
 // quad. texelFetch at integer coordinates copies exactly: no filtering, no blur.
 //
 // Shifts are integers on an f64 lattice anchored at the last full draw. Each frame
-// recomputes its shift from that anchor, so residuals never accumulate, and reuses
-// the cache only if the residual is at most PAN_EPS pixels. Any fractional pan
-// re-anchors with a full draw at the exact camera.
+// recomputes its shift from that anchor (residuals never accumulate) and rounds it:
+// a moving camera off the lattice by more than PAN_EPS pixels is shown snapped, at
+// most half a pixel away, until an exact (settle) draw re-anchors at that camera.
 const PAN_EPS = 2 ** -12;
 const PAN_COPY_VS = `#version 300 es
 void main() {
@@ -587,7 +587,9 @@ export class NativeRenderer {
   // hosts that draw with their own programs (the MapLibre layer) or mirror the
   // cache without a GPU (the worker relay) skip compiling the standalone passes.
   // `options.panCache` enables the GPU pan cache. It needs the standalone passes and
-  // costs width × height × 4 bytes of the GPU budget, allocated on the first pan.
+  // costs width × height × 4 bytes of the GPU budget, reserved when a view settles
+  // (commit()), on the first pan, or on the first frame after a resize, and only
+  // into budget the tiles leave free.
   constructor(gl, createTexture, caps, ledger, options = {}) {
     this.ledger = ledger ?? new GpuLedger();
     this.ownsDrawable = !ledger;
@@ -623,10 +625,12 @@ export class NativeRenderer {
     this.pan = {
       enabled: Boolean(options.panCache) && options.programs !== false,
       fbo: null, tex: null, copy: null, bytes: 0, w: 0, h: 0,
-      valid: false, reason: "cold", failed: null, error: null, last: "full", snapped: false,
+      valid: false, reason: "cold", failed: null, last: "full", snapped: false,
       // Lattice: the anchor camera of the last full draw, the view's integer pixel
-      // offset from it (and the next frame's, nkx/nky), and the display cap's rows.
-      ax0: 0, ay0: 0, ax1: 0, ay1: 0, spanX: 0, spanY: 0, kx: 0, ky: 0, nkx: 0, nky: 0, capLo: 0, capHi: 0,
+      // offset from it, and the display cap's rows.
+      ax0: 0, ay0: 0, ax1: 0, ay1: 0, spanX: 0, spanY: 0, kx: 0, ky: 0, capLo: 0, capHi: 0,
+      // A ring released by a resize is re-reserved by the next frame at the new size.
+      rearm: false,
       // What the ring was shaded with, its world bounds, and the previous frame's camera.
       mesh: false, maxTaps: 0, world: [0, 0, 0, 0], previous: null,
     };
@@ -1060,6 +1064,9 @@ export class NativeRenderer {
       if (t.cells !== cells) {
         t.origin = [dv.getFloat64(p + 24, true), dv.getFloat64(p + 32, true)];
         t.bbox = Array.from({ length: 4 }, (_, j) => dv.getFloat32(p + 56 + j * 4, true));
+        // A resident tile remeshed into the cached view changes its pixels. (Its old
+        // mesh was checked against the view when dropGeometry() released it.)
+        if (this.panShows(t)) this.invalidatePan("geometry");
         const verts = new Float32Array(
           bytes.buffer,
           bytes.byteOffset + vertexBase + VERTEX_BYTES * word(p + 40),
@@ -1120,6 +1127,12 @@ export class NativeRenderer {
       this.tiles.set(key, t);
       this.visible[id] = t;
     }
+    // A warm standalone mosaic refresh whose fine tiles are all resident and complete
+    // stays settled: its coarse underlays would otherwise flash in under the finished
+    // view (and invalidate the pan cache twice) until commit(). Relay mirrors keep the
+    // host-side ordering unchanged.
+    const fine = this.visible.filter((t) => t && t.level === 0);
+    if (mosaic && this.data && fine.length && fine.every((t) => t.complete)) this.settled = true;
     this.rebuildDrawTiles();
   }
 
@@ -1294,18 +1307,26 @@ export class NativeRenderer {
 
   // Draw the view `bounds` (EPSG:3857) into a width × height framebuffer. While the
   // camera moves, a pan with a sub-pixel residual snaps to the nearest whole-pixel
-  // ring shift (`frame.snapped`, offset below half a pixel). `exact` asks for the
-  // exact camera instead: hosts pass it once motion settles.
-  draw(bounds, width, height, showMesh, exact = false) {
+  // ring shift (`frame.snapped`, offset below half a pixel). An unchanged camera
+  // re-presents the ring. `options.exact` (or `true`) asks for the exact camera: hosts
+  // pass it once motion settles, and for readbacks. `options.repaint` shades an
+  // unchanged camera in full: the worker asks when a host re-sends the same camera.
+  draw(bounds, width, height, showMesh, options = false) {
+    const exact = options === true || Boolean(options?.exact), repaint = Boolean(options?.repaint);
     this.syncDrawable();
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
+    // A lost context draws nothing: drop the ring and report the frame, no GL work.
+    if (gl.isContextLost?.()) {
+      this.releasePan("contextLost");
+      if (pan.enabled) stats.misses.contextLost = (stats.misses.contextLost ?? 0) + 1;
+      pan.last = "direct";
+      this.frame.miss = "contextLost";
+      this.drawBounds = bounds;
+      return this.finishFrame("lost", 0, bounds, false, false);
+    }
     stats.frames++;
     stats.viewPx += width * height;
     let bypass = !pan.enabled ? "disabled" : pan.failed;
-    if (!bypass && gl.isContextLost?.()) {
-      this.releasePan("contextLost");
-      bypass = "contextLost";
-    }
     // Tiles always win: a manifest or resize that left the ring over budget drops it.
     if (pan.tex && this.gpuBytes > this.byteCap) {
       stats.budgetEvictions++;
@@ -1316,18 +1337,19 @@ export class NativeRenderer {
       this.invalidatePan("flashing");
       bypass = "flashing";
     }
-    // Without a reserved ring (see commit()), only an actual pan allocates one: static
-    // views, zooms, rotations and streaming never do.
+    // Without a reserved ring (see commit()) or a resized one to replace, only an actual
+    // pan allocates one: static views, zooms and streaming never do.
     const previous = pan.previous;
     pan.previous = [bounds[0], bounds[1], bounds[2], bounds[3], width, height];
     const moved = !previous || previous.some((v, i) => v !== pan.previous[i]);
     if (pan.tex && (pan.w !== width || pan.h !== height)) this.releasePan("resize");
-    if (!bypass && !pan.tex && !isPan(previous, pan.previous)) bypass = "idle";
+    if (!bypass && !pan.tex && !pan.rearm && !isPan(previous, pan.previous)) bypass = "idle";
     let target = null;
     if (!bypass) {
       target = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) ?? null;
       if (target === pan.fbo) target = null;
       bypass = this.ensurePan(width, height, target);
+      pan.rearm = false;
     }
     if (bypass) {
       if (pan.enabled) {
@@ -1340,9 +1362,15 @@ export class NativeRenderer {
       return this.drawDirect(bounds, width, height, showMesh, now);
     }
     try {
-      return this.drawCached(bounds, width, height, showMesh, exact, moved, now, target);
+      return this.drawCached(bounds, width, height, showMesh, exact, repaint, moved, now, target);
+    } catch (error) {
+      // A half-drawn ring is stale; leave no ring-path state behind.
+      this.invalidatePan("error");
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND);
+      throw error;
     } finally {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target);
     }
   }
 
@@ -1380,9 +1408,9 @@ export class NativeRenderer {
   }
 
   // Ring path: re-shade only what the ring lacks, then present it with one quad.
-  drawCached(bounds, width, height, showMesh, exact, moved, now, target) {
+  drawCached(bounds, width, height, showMesh, exact, repaint, moved, now, target) {
     const gl = this.gl, pan = this.pan, stats = this.panStats;
-    const shift = this.panMiss(bounds, width, height, showMesh, exact, moved);
+    const shift = this.panMiss(bounds, width, height, showMesh, exact, repaint, moved);
     const miss = shift.miss;
     const rects = [];
     if (miss) {
@@ -1421,10 +1449,10 @@ export class NativeRenderer {
 
     const dataPass = this.isRgba ? this.rgbaData : this.data;
     let shaded = 0;
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
     if (rects.length) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, pan.fbo);
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.BLEND);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, pan.fbo);
       gl.enable(gl.SCISSOR_TEST);
       gl.clearColor(BG[0], BG[1], BG[2], 1);
       this.beginPass(dataPass, dataPass, pan.spanX, pan.spanY);
@@ -1456,10 +1484,9 @@ export class NativeRenderer {
 
     // Present: one full-screen quad, integer texel fetches with wrap-around.
     const copy = pan.copy;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target);
     gl.viewport(0, 0, width, height);
     gl.disable(gl.SCISSOR_TEST);
-    gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
     gl.useProgram(copy.p);
     gl.uniform1i(copy.u_ring, 0);
@@ -1511,7 +1538,7 @@ export class NativeRenderer {
   // Whole-pixel ring shift to `bounds`: { kx, ky, subpixel } (the view's offset from
   // the anchor, and whether the request lies off that lattice), or { miss } with the
   // reason the frame re-shades the whole view.
-  panMiss(bounds, width, height, showMesh, exact, moved) {
+  panMiss(bounds, width, height, showMesh, exact, repaint, moved) {
     const pan = this.pan;
     if (!pan.valid) return { miss: pan.reason ?? "invalid" };
     if (showMesh !== pan.mesh) return { miss: "meshOverlay" };
@@ -1529,11 +1556,10 @@ export class NativeRenderer {
     // Settling on a camera off the lattice: one exact full draw re-anchors there.
     if (exact && subpixel) return { miss: "settle" };
     if (Math.abs(kx - pan.kx) >= width || Math.abs(ky - pan.ky) >= height) return { miss: "jump" };
-    // A repeated camera outside a pan is an explicit repaint (quality change, idle):
-    // shade it in full so the frame-time governor measures real work. Any camera move
-    // (even below half a pixel), a repeat within a pan, or an exact request (settle,
-    // readback) on an exact ring reuses the ring.
-    if (!moved && pan.last !== "pan" && !(exact && !subpixel)) return { miss: "repaint" };
+    // An unchanged camera re-presents the ring (label refresh, idle frame, readback)
+    // unless the host asked for a repaint, which also keeps the frame-time governor's
+    // samples real. Any camera move, even below half a pixel, shifts the ring.
+    if (!moved && repaint) return { miss: "repaint" };
     return { kx, ky, subpixel };
   }
 
@@ -1616,6 +1642,7 @@ export class NativeRenderer {
     this.invalidatePan(reason);
     if (!pan.tex && !pan.fbo) return;
     pan.reason = reason;
+    pan.rearm = reason === "resize";
     if (pan.fbo) gl.deleteFramebuffer(pan.fbo);
     if (pan.tex) {
       gl.deleteTexture(pan.tex);
@@ -1632,10 +1659,11 @@ export class NativeRenderer {
   // pan frame shifts it instead of allocating. Only into free budget: tiles always win.
   reservePan(width = this.pan?.previous?.[4], height = this.pan?.previous?.[5]) {
     const pan = this.pan;
-    if (!pan?.enabled || pan.failed || pan.tex || !(width > 0 && height > 0) || this.gl.isContextLost?.()) return;
+    if (!pan?.enabled || pan.failed || pan.tex || !this.drawTiles.length || !(width > 0 && height > 0) ||
+        this.gl.isContextLost?.()) return;
     const target = this.gl.getParameter(this.gl.DRAW_FRAMEBUFFER_BINDING) ?? null;
     if (this.ensurePan(width, height, target)) return;
-    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, target === pan.fbo ? null : target);
+    this.gl.bindFramebuffer(this.gl.DRAW_FRAMEBUFFER, target === pan.fbo ? null : target);
   }
 
   // Allocate the ring at the drawable size. Returns null when it is ready, else the
@@ -1660,20 +1688,19 @@ export class NativeRenderer {
       this.account(bytes);
       pan.fbo = gl.createFramebuffer();
       if (!pan.fbo) throw Error("Cannot allocate pan cache framebuffer");
-      gl.bindFramebuffer(gl.FRAMEBUFFER, pan.fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pan.tex, 0);
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, pan.fbo);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pan.tex, 0);
+      if (gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         throw Error("Incomplete pan cache framebuffer");
       }
       return null;
-    } catch (error) {
+    } catch {
       // Permanent for this renderer: frames keep drawing the legacy way.
       this.releasePan("failed");
       if (pan.copy) gl.deleteProgram(pan.copy.p);
       pan.copy = null;
       pan.failed = "failed";
-      pan.error = error.message;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target);
       return "failed";
     }
   }

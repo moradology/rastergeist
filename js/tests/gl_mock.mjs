@@ -83,7 +83,7 @@ export function gpu(fault = {}) {
     scissor(x, y, w, h) { box = [x, y, w, h]; },
     clear() { record("clear"); },
     activeTexture(u) { unit = u; },
-    bindTexture(_, t) { bindings.set(unit, valid(t)); },
+    bindTexture(_, t) { bindings.set(unit, valid(t)); state.log?.push({ op: "bindTexture", unit, tex: t }); },
     texStorage2D(_, levels, fmt, w, h) {
       const tex = bindings.get(unit);
       allocate(tex, w * h * (fmt === "R8" ? 1 : 4));
@@ -115,7 +115,7 @@ export function gpu(fault = {}) {
       (valid(vao).attributes ??= [])[index] = valid(formats.get("ARRAY_BUFFER"));
     },
     bufferData(target, data) { allocate(formats.get(target), data.byteLength ?? data); },
-    bindVertexArray(o) { vao = valid(o); },
+    bindVertexArray(o) { vao = valid(o); state.log?.push({ op: "bindVertexArray", vao: o }); },
     bindFramebuffer(_, f) { fb = valid(f); },
     framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
     checkFramebufferStatus: () => fault.incomplete ? "FRAMEBUFFER_INCOMPLETE_ATTACHMENT" : "FRAMEBUFFER_COMPLETE",

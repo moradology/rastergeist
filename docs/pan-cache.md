@@ -55,16 +55,20 @@ offset `(kx, ky)` from that anchor. For each new camera `[x0, y0, x1, y1]`:
    last snapped frame. A new camera message restarts that clock, and the settle is
    skipped if an exact frame (for example a readback) has already settled the view.
    Whole-pixel pans are never snapped, so they need no settle.
+6. **Unchanged camera.** A redraw of the same camera (label refresh, idle frame,
+   readback) re-presents the ring with nothing shaded. Only `draw(..., { repaint: true })`
+   shades it in full. The worker asks for that when a host re-sends the current camera,
+   which keeps the frame-time governor's samples real.
 
 Twenty noisy requests (each `+1e-4 px` off) stay `1e-4 px` from the lattice; they never
 drift to `2e-3 px`.
 
 ## What the tests prove
 
-`js/tests/gpu_pan_cache.test.mjs`, SwiftShader WebGL2 oracle: 229 frames over nine
+`js/tests/gpu_pan_cache.test.mjs`, SwiftShader WebGL2 oracle: 261 frames over ten
 scenarios. Two of them are steady drags (1.3 px per frame, and a 2.7 px per frame
 diagonal); the others cover minified anisotropic, magnified, display cap, antimeridian,
-RGBA8, mosaic with underlays, and mesh overlay. Each is compared with a second renderer
+RGBA8, mosaic with underlays, settled mosaic, and mesh overlay. Each is compared with a second renderer
 that has no pan cache:
 
 - every retained pixel of a ring frame is bit-identical to the previous frame shifted
@@ -102,16 +106,21 @@ next frame to be full:
 | `manifest()`/`commit()`/`trim()` that changes the painter groups or tiles meeting the cached view | `drawList` |
 | eviction or new geometry of a tile meeting the cached view | `evict`, `geometry` |
 | zoom, drawable resize, `meshOverlay` toggle, quality governor tap change | `zoom`, `resize`, `meshOverlay`, `quality` |
-| settle on a snapped view, shift ≥ view size, repeated camera outside a pan | `settle`, `jump`, `repaint` |
+| settle on a snapped view, shift ≥ view size, explicit repaint of an unchanged camera | `settle`, `jump`, `repaint` |
+| a draw that threw mid-ring | `error` |
 
-A resident pan re-inserts its tiles in manifest order. That does not invalidate the
+A tile remeshed in place counts as a change wherever it moves, old or new mesh. A warm
+standalone mosaic refresh whose fine tiles are all resident and complete stays settled,
+so its underlays do not flash in under the finished view. A resident pan re-inserts its
+tiles in manifest order. That does not invalidate the
 ring: the planner's meshes pair shared edges, so tiles of one painter group never
 overlap, and only the group order matters.
 
 These conditions bypass the ring and draw the legacy way:
 
 - the overlay's amber strip flash is animating on a tile in view (`flashing`);
-- the context is lost (`contextLost`; the ring is released);
+- the context is lost (`contextLost`: the ring is released and `draw()` returns
+  without any GL work or frame counting);
 - the ring does not fit the budget (`budget`);
 - the drawing buffer is multisampled (`msaa`; the ring is single-sampled);
 - the driver rejected the framebuffer (`failed`; permanent for that renderer);
@@ -126,9 +135,11 @@ The ring costs `width × height × 4` bytes, accounted in `GpuLedger` (so it is 
 `proof.gpuBytes`). Tiles always win:
 
 - It is reserved when a view settles: `commit()` reserves it at the last drawn size,
-  and the worker passes the drawable size at `done`. The first pan frame is therefore
-  a blit, not an allocation. Otherwise it is allocated on the first pan. Either way it
-  only uses budget the tiles and the drawable leave free.
+  and the worker passes the drawable size at `done`. A ring released by a resize
+  (window, DPR or governor scale) is re-reserved by the very next frame at the new
+  size. The first pan frame is therefore a blit, not an allocation. Otherwise it is
+  allocated on the first pan. Either way it only uses budget the tiles and the
+  drawable leave free.
 - `manifest()` budgets tiles as if the ring were gone. If tiles and ring do not both
   fit, the ring is released before the first tile allocation, so the peak never counts
   both. The release also happens before a `NativeBudgetError`.
@@ -144,8 +155,9 @@ a 24 MiB tile set and returns once the tiles shrink.
 
 ## Quality governor
 
-A ring frame that shaded only edge strips can register a slow frame, but never counts
-toward a quality upgrade. Otherwise cheap blits would raise taps or resolution, and the
+A ring frame that shaded only edge strips can register a slow frame (and a slow one
+resets the fast-frame streak), but never counts toward a quality upgrade, on both the
+CPU-clock and GPU-timer paths. Otherwise cheap blits would raise taps or resolution, and the
 next full frame (a zoom or a settle) would have to shed them again. Upgrades come from
 full frames and the existing 500 ms idle restore.
 
