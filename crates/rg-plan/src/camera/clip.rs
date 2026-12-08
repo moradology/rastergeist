@@ -104,14 +104,15 @@ impl NativeView {
         let pieces = camera.pieces()?;
         let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
         let points = Cell::new(0);
-        let proj =
-            Projection {
-                src: &src,
-                ifd: cog.ifds.get(self.resolved_ifd as usize).ok_or(
-                    PlanError::InvalidNativeTile("missing resolved IFD for clipping"),
-                )?,
-                points: &points,
-            };
+        let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
+        let grids = crate::grid::SourceGrids::new(cog);
+        let proj = Projection {
+            src: &src,
+            ifd: cog.ifds.get(self.resolved_ifd as usize).ok_or_else(missing)?,
+            grid: grids.get(self.resolved_ifd).map_err(|_| missing())?,
+            refine_perimeter: false,
+            points: &points,
+        };
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }

@@ -515,8 +515,26 @@ fn native_gpu_budget_and_one_texel_corner_support() {
             + m.indices.len() as u64 * 2
     };
     let all = v.tiles.iter().map(mesh_bytes).sum();
-    assert_eq!(plan(all).unwrap().resolved_ifd, 0);
-    let coarse = plan(all - 1).unwrap();
+    let full = plan(all).unwrap();
+    assert_eq!((full.resolved_ifd, full.tiles.len()), (0, 5));
+    // Optional underlay geometry never displaces a fine level that fits alone.
+    let fine_bytes = v
+        .tiles
+        .iter()
+        .filter(|t| t.level == rg_plan::MeshLevel::Fine)
+        .map(mesh_bytes)
+        .sum();
+    for budget in [all - 1, fine_bytes] {
+        let fine_only = plan(budget).unwrap();
+        assert_eq!((fine_only.resolved_ifd, fine_only.tiles.len()), (0, 4));
+        assert!(
+            fine_only
+                .tiles
+                .iter()
+                .all(|t| t.level == rg_plan::MeshLevel::Fine)
+        );
+    }
+    let coarse = plan(fine_bytes - 1).unwrap();
     assert_eq!((coarse.resolved_ifd, coarse.tiles.len()), (1, 1));
     assert!(matches!(
         plan(mesh_bytes(&coarse.tiles[0]) - 1),

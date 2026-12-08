@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cogzilla_proj::{AdaptiveGridConfig, fill_adaptive_grid};
 use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, UnitId, WorkBudget,
@@ -2178,10 +2177,8 @@ impl Engine {
                     let sw = warp.src_rect.width() as usize;
                     let sh = warp.src_rect.height() as usize;
                     let mut win = SourceWindow::new(
-                        warp.src_rect.x0 as i32,
-                        warp.src_rect.y0 as i32,
-                        sw,
-                        sh,
+                        0, // fill_patch returns window-local pixel edges
+                        0, sw, sh,
                     );
                     if sw > 0 && sh > 0 {
                         for dep in unit.deps.iter().filter(|d| d.input_idx == warp.input_idx) {
@@ -2235,8 +2232,6 @@ impl Engine {
                 self.warp_u_scratch.resize(total_uv, f32::NAN);
                 self.warp_v_scratch.resize(total_uv, f32::NAN);
 
-                let ux0 = unit.output_rect.x0;
-                let uy0 = unit.output_rect.y0;
                 for (i, warp) in warps.iter().enumerate() {
                     let u_slice = &mut self.warp_u_scratch[i * patch_px..(i + 1) * patch_px];
                     let v_slice = &mut self.warp_v_scratch[i * patch_px..(i + 1) * patch_px];
@@ -2245,43 +2240,16 @@ impl Engine {
                     if warp.src_rect.is_empty() {
                         continue;
                     }
-                    let binding = &q.inputs[warp.input_idx as usize];
-                    let ifd = &self.sources[&binding.source].ifds[warp.ifd as usize];
-                    let src_crs = &meta.src_crs_models[warp.input_idx as usize];
-                    let grid_cfg = AdaptiveGridConfig {
-                        grid_w: w,
-                        grid_h: h,
-                        halo: 0,
-                        out_w: w,
-                        out_h: h,
-                        src_w: ifd.width as f32,
-                        src_h: ifd.height as f32,
-                        check_subcell: false,
-                        jump_guard: true,
-                    };
-                    let points = std::cell::Cell::new(0u64);
                     self.native_stats.warp_calls += 1;
                     self.native_stats.warp_px += patch_px as u64;
-                    let _ = fill_adaptive_grid(
-                        &grid_cfg,
-                        |lx, ly| {
-                            points.set(points.get() + 1);
-                            let dx = (ux0 as f64) + (lx as f64) + 0.5;
-                            let dy = (uy0 as f64) + (ly as f64) + 0.5;
-                            let (cx, cy) = meta.dst_pixel_to_crs.forward(dx, dy);
-                            let Some((sx_crs, sy_crs)) =
-                                meta.dst_crs.transform_point(src_crs, cx, cy)
-                            else {
-                                return (f32::NAN, f32::NAN);
-                            };
-                            let (su, sv) = ifd.crs_to_pixel.forward(sx_crs, sy_crs);
-                            (su as f32, sv as f32)
-                        },
-                        |_, _, _, _| false,
+                    let (_, points) = meta.fill_patch(
+                        usize::from(warp.input_idx),
+                        unit.output_rect,
+                        [warp.src_rect.x0, warp.src_rect.y0],
                         u_slice,
                         v_slice,
                     );
-                    self.native_stats.proj_points += points.get();
+                    self.native_stats.proj_points += points;
                 }
 
                 let mut resampled_f: Vec<Vec<f32>> = vec![vec![0.0; w]; warps.len()];

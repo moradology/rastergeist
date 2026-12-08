@@ -68,7 +68,7 @@ fn radius_range(poly: [Point; 4], contains_pole: bool) -> Point {
 impl PolarRing {
     fn polar_corners(&self, proj: &Projection, rect: Bounds) -> [Point; 4] {
         corners(rect).map(|[u, v]| {
-            let (x, y) = proj.ifd.pixel_to_crs.forward(u, v);
+            let (x, y) = proj.grid.project_edge(u, v);
             [x - self.pole[0], y - self.pole[1]]
         })
     }
@@ -86,7 +86,7 @@ impl PolarRing {
             inner: radius(cap)?,
             outer: radius(-cap)?,
         };
-        let (u, v) = proj.ifd.crs_to_pixel.forward(pole[0], pole[1]);
+        let (u, v) = proj.grid.unproject_in_crs(proj.src, pole[0], pole[1]);
         let rect = proj.rect();
         let [lo, hi] = radius_range(ring.polar_corners(proj, rect), contains(rect, [u, v]));
         (lo <= ring.inner || hi >= ring.outer).then_some(ring)
@@ -96,7 +96,10 @@ impl PolarRing {
         let r = b.mesh.tile.valid_rect;
         let rect = [r.x0, r.y0, r.x1, r.y1].map(f64::from);
         let poly = self.polar_corners(b.proj, rect);
-        let (pu, pv) = b.proj.ifd.crs_to_pixel.forward(self.pole[0], self.pole[1]);
+        let (pu, pv) = b
+            .proj
+            .grid
+            .unproject_in_crs(b.proj.src, self.pole[0], self.pole[1]);
         let encloses = contains(rect, [pu, pv]);
         let [lo, hi] = radius_range(poly, encloses);
         if hi <= self.inner || lo >= self.outer {
@@ -154,7 +157,7 @@ impl PolarRing {
             )
         };
         let radial = |i| (self.inner * (i as f64 * dr).exp()).min(outer);
-        let inverse = b.proj.ifd.crs_to_pixel;
+        let (grid, src) = (b.proj.grid, b.proj.src);
         for j in first..last {
             let (a, z) = (radial(j), radial(j + 1));
             let inner_cap = (j == 0).then_some(self.cap_y);
@@ -162,7 +165,8 @@ impl PolarRing {
             let spoke = |i: i64| {
                 let (s, c) = (i.rem_euclid(angles) as f64 * da).sin_cos();
                 [a, z].map(|r| {
-                    let (u, v) = inverse.forward(self.pole[0] + r * c, self.pole[1] + r * s);
+                    let (u, v) =
+                        grid.unproject_in_crs(src, self.pole[0] + r * c, self.pole[1] + r * s);
                     [u, v]
                 })
             };
@@ -201,9 +205,8 @@ impl PolarRing {
                 if verts.len() < 3 {
                     continue;
                 }
-                if b.proj.ifd.pixel_to_crs.a * b.proj.ifd.pixel_to_crs.e
-                    < b.proj.ifd.pixel_to_crs.b * b.proj.ifd.pixel_to_crs.d
-                {
+                let t = b.proj.grid.pixel_to_crs;
+                if t.a * t.e < t.b * t.d {
                     verts.reverse();
                 }
                 for pair in verts[1..].windows(2) {
