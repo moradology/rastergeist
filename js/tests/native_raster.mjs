@@ -20,22 +20,12 @@ export function checkRaster(gl, NativeRenderer) {
   for (let i = 0; i < 256; i++) lut.set([i, i, i, 255], 4 * i);
   renderer.style(0, 255, false, lut);
 
-  // The upper edge oscillates across x=4.5 within one typical GL subpixel.
-  // An 8-bit snapped rasterizer sees a vertical edge all eight rows.
-  const xs = [4.5007, 4.4993, 4.5007];
+  // GL snaps vertices to a subpixel grid (OpenGL ES 3.0 §3.6.1 fixes only that
+  // exactly one of two polygons sharing an edge owns a centre on it). Pixel
+  // centres within one subpixel step of an edge may legitimately go either way;
+  // everything else, and the absence of cracks, is asserted exactly.
+  const band = 2 ** -gl.getParameter(gl.SUBPIXEL_BITS);
   const indices = [0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
-  const records = [];
-  for (const scene of [1, 2]) {
-    for (const ifd of [1, 0]) {
-      const w = scene === 1 ? 8 : 4;
-      const vertices = [];
-      for (let row = 0; row < 3; row++) {
-        vertices.push(scene === 1 ? 0 : xs[row], row * 4, 0, 8 - row * 4,
-                      scene === 1 ? 8 : 7.5, row * 4, w, 8 - row * 4);
-      }
-      records.push({ scene, ifd, w, h: 8, vertices, indices });
-    }
-  }
   function manifest(records) {
     const header = 32, stride = 84;
     const vertexBase = header + records.length * stride;
@@ -72,62 +62,122 @@ export function checkRaster(gl, NativeRenderer) {
     });
     renderer.manifest(bytes);
   }
-  manifest(records);
-  records.forEach(({ scene, ifd, w }, id) => {
-    const values = new Uint32Array(w * 8);
+
+  // Scene 0 is offscreen. Scene 1 must paint its fine nodata over its overview.
+  // The upper scene's right edge sits at 7.25, clear of every pixel centre.
+  const RIGHT = 7.25;
+  function curvedSeam(xs, tolerance) {
+    renderer.clear();
+    renderer.setScenes(["offscreen", "bottom", "upper"]);
+    const records = [];
+    for (const scene of [1, 2]) {
+      for (const ifd of [1, 0]) {
+        const w = scene === 1 ? 8 : 4;
+        const vertices = [];
+        for (let row = 0; row < 3; row++) {
+          vertices.push(scene === 1 ? 0 : xs[row], row * 4, 0, 8 - row * 4,
+                        scene === 1 ? 8 : RIGHT, row * 4, w, 8 - row * 4);
+        }
+        records.push({ scene, ifd, w, h: 8, vertices, indices });
+      }
+    }
+    manifest(records);
+    records.forEach(({ scene, ifd, w }, id) => {
+      const values = new Uint32Array(w * 8);
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < w; x++) {
+          const valid = ifd || (scene === 1 ? x !== 0 : y !== 2);
+          values[y * w + x] = valid ? encode(ifd ? 42 : scene === 1 ? 95 : 160 + y) : 0;
+        }
+      }
+      renderer.upload([0, id, ifd, 0, 0, 0, 8, w, 8, 3], values);
+    });
+    renderer.commit();
+    renderer.draw([0, 0, 8, 8], 8, 8, false);
+    const pixels = new Uint8Array(8 * 8 * 4);
+    gl.readPixels(0, 0, 8, 8, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    let banded = 0;
     for (let y = 0; y < 8; y++) {
-      for (let x = 0; x < w; x++) {
-        const valid = ifd || (scene === 1 ? x !== 0 : y !== 2);
-        values[y * w + x] = valid ? encode(ifd ? 42 : scene === 1 ? 95 : 160 + y) : 0;
+      const half = y < 4 ? 0 : 1, frac = ((y % 4) + .5) / 4;
+      const left = xs[half] * (1 - frac) + xs[half + 1] * frac;
+      for (let x = 0; x < 8; x++) {
+        const row = 7 - y, at = (y * 8 + x) * 4;
+        const got = pixels.slice(at, at + 4);
+        const inside = x + .5 >= left && x + .5 < RIGHT;
+        // Upper nodata (row 2) reveals the bottom scene, never its own overview (42).
+        const upperValue = row !== 2 ? 160 + row : 95;
+        let allowed;
+        if (x === 0) {
+          allowed = [[11, 15, 23]];
+        } else if (Math.abs(x + .5 - left) <= tolerance) {
+          allowed = [[upperValue, upperValue, upperValue], [95, 95, 95]];
+          banded++;
+        } else {
+          const v = inside ? upperValue : 95;
+          allowed = [[v, v, v]];
+        }
+        if (got[3] !== 255 || !allowed.some((rgb) => rgb.every((c, i) => c === got[i]))) {
+          throw Error(`Curved seam ${xs} (${x},${y}): got ${got}, expected one of ${JSON.stringify(allowed)}`);
+        }
       }
     }
-    renderer.upload([0, id, ifd, 0, 0, 0, 8, w, 8, 3], values);
-  });
-  renderer.commit();
-  renderer.draw([0, 0, 8, 8], 8, 8, false);
-  const pixels = new Uint8Array(8 * 8 * 4);
-  gl.readPixels(0, 0, 8, 8, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-  for (let y = 0; y < 8; y++) {
-    const half = y < 4 ? 0 : 1, frac = ((y % 4) + .5) / 4;
-    const left = xs[half] * (1 - frac) + xs[half + 1] * frac;
-    for (let x = 0; x < 8; x++) {
-      const row = 7 - y;
-      const upper = x + .5 >= left && x + .5 < 7.5 && row !== 2;
-      const value = upper ? 160 + row : 95;
-      const expected = x === 0 ? [11, 15, 23, 255] : [value, value, value, 255];
-      const at = (y * 8 + x) * 4;
-      if (expected.some((c, i) => c !== pixels[at + i])) {
-        throw Error(`Curved seam (${x},${y}): got ${pixels.slice(at, at + 4)}, expected ${expected}`);
-      }
-    }
+    return banded;
   }
-  // The uniform origin of each tile used to round its common edge in opposite
-  // directions. Exercise both sides of the half-open decision on a subpixel pan.
-  renderer.clear();
-  renderer.setScenes(["base", "twins"]);
+  // Oscillates across x=4.5 by 0.0007 px: inside one subpixel, so column 4 is banded.
+  const bandedPixels = curvedSeam([4.5007, 4.4993, 4.5007], band);
+  // Same topology but every sampled edge is >= 0.1 px from a centre: fully strict.
+  curvedSeam([4.9, 4.1, 4.9], 0);
+
+  // Two twins share an edge at screen x = 100.5 - delta. Clear of the snapping
+  // band, ownership is exact; inside it, either twin may own pixel 100 but the
+  // base (95) must never show through: that would be a crack.
   const tiles = [[0, 0, 512], [1, 0, 256], [1, 1, 256]].map(([scene, tx, w]) => ({
     scene, tx, w, ifd: 0, h: 1, origin: [(tx + .5) * w, .5],
     vertices: [-w/2, .5, 0, 0, w/2, .5, w, 0, -w/2, -.5, 0, 1, w/2, -.5, w, 1],
     indices: [0, 1, 3, 0, 3, 2],
   }));
-  manifest(tiles);
-  tiles.forEach(({ scene, tx, w }, id) => {
-    const values = new Uint32Array(w).fill(encode(scene ? 160 + tx : 95));
-    renderer.upload([0, id, 0, tx, 0, 0, 1, w, 1, 3], values);
-  });
-  renderer.commit();
-  for (const delta of [-.00003, 0, .00003]) {
+  function edgeScene(subset) {
+    renderer.clear();
+    renderer.setScenes(["base", "twins"]);
+    manifest(subset);
+    subset.forEach(({ scene, tx, w }, id) => {
+      const values = new Uint32Array(w).fill(encode(scene ? 160 + tx : 95));
+      renderer.upload([0, id, 0, tx, 0, 0, 1, w, 1, 3], values);
+    });
+    renderer.commit();
+  }
+  function readEdge(delta) {
     const left = 155.5 + delta;
     renderer.draw([left, 0, left + 1024, 1], 1024, 1, false);
     const edge = new Uint8Array(12);
     gl.readPixels(99, 0, 3, 1, gl.RGBA, gl.UNSIGNED_BYTE, edge);
-    const expected = [160, delta < 0 ? 160 : 161, 161];
-    if (expected.some((c, i) => edge[4 * i] !== c)) {
-      throw Error(`Shared tile edge at pan ${delta}: got ${edge}, expected ${expected}`);
+    return [edge[0], edge[4], edge[8]];
+  }
+  edgeScene(tiles);
+  let edgeChecks = 0;
+  for (const delta of [-.125, -.00003, 0, .00003, .125]) {
+    const got = readEdge(delta);
+    const strict = Math.abs(delta) > band;
+    const ok = got[0] === 160 && got[2] === 161 && (strict
+      ? got[1] === (delta < 0 ? 160 : 161)
+      : got[1] === 160 || got[1] === 161);
+    if (!ok) {
+      throw Error(`Shared tile edge at pan ${delta}: got ${got}, expected [160, ${
+        strict ? (delta < 0 ? 160 : 161) : "160|161 (never 95)"}, 161]`);
     }
+    edgeChecks += 3;
+  }
+  // Painter order can hide double coverage, so draw each twin alone over the
+  // base at the exact tie: exactly one of them may cover pixel 100.
+  const owners = [1, 2].filter((twin) => {
+    edgeScene([tiles[0], tiles[twin]]);
+    return readEdge(0)[1] !== 95;
+  });
+  if (owners.length !== 1) {
+    throw Error(`Shared edge tie covered by ${owners.length} twins, expected exactly 1`);
   }
   renderer.dispose();
-  return { pixels: 64, endpointDeviationPx: .0007, tileEdgeChecks: 9 };
+  return { pixels: 128, bandedPixels, subpixelBits: Math.log2(1 / band), tileEdgeChecks: edgeChecks, tieOwners: owners.length };
 }
 
 if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {
