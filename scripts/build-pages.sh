@@ -10,6 +10,7 @@ mkdir -p dist/host dist/wasm dist/fixtures
 cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
 cp js/host/worker.js dist/host/worker.js
+cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/host/wheel.js js/host/expr.js js/host/gl_native.js dist/host/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
@@ -21,9 +22,16 @@ from pathlib import Path
 v = sys.argv[1]
 for p in [Path("dist/index.html"), Path("dist/stream.html")]:
     s = p.read_text()
-    for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js"]:
+    for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./rastergeist.js"]:
         s = s.replace(f'"{a}"', f'"{a}?v={v}"')
     p.write_text(s)
+r = Path("dist/rastergeist.js")
+rs = r.read_text()
+for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js"]:
+    assert f'"{a}"' in rs, a
+    rs = rs.replace(f'"{a}"', f'"{a}?v={v}"')
+r.write_text(rs)
+assert f'"./rastergeist.js?v={v}"' in Path("dist/index.html").read_text()
 w = Path("dist/host/worker.js")
 ws = w.read_text()
 ws = ws.replace('"./gl_native.js"', f'"./gl_native.js?v={v}"')
