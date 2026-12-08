@@ -354,15 +354,17 @@ fn footprint(
     })
 }
 
-/// Expand each target to include any neighbouring samples that use its
-/// texture gutter, then find the higher meshes that can certify each region.
-/// Also returns whether every neighbour lies inside the camera, as the
-/// screen grid requires of each tile it certifies.
-fn exact_regions(
-    view: &NativeView,
-    tiles: &mut [TileFootprint],
-    camera: Camera3857,
-) -> (Vec<Vec<ExactRegion>>, Vec<bool>) {
+/// Congruent-mesh lookups for [`exact_regions_for`], built once per view.
+struct RegionIndex {
+    classes: Vec<usize>,
+    matches: BTreeMap<(usize, MeshLevel, usize), usize>,
+    positions: BTreeMap<(usize, u16, u32, u32), usize>,
+    top: Option<usize>,
+    /// Screen cells of each whole tile, shared by up to eight lower neighbours.
+    whole: Vec<Option<ScreenMask>>,
+}
+
+fn region_index(view: &NativeView, tiles: &[TileFootprint]) -> RegionIndex {
     let mut classes = Vec::with_capacity(tiles.len());
     let mut by_mesh = BTreeMap::new();
     let mut matches = BTreeMap::new();
@@ -391,72 +393,88 @@ fn exact_regions(
             i,
         );
     }
-    let mut exact = vec![vec![]; tiles.len()];
-    let mut on_screen = vec![true; tiles.len()];
-    let top = tiles.iter().map(|t| t.scene).max();
-    for l in 0..tiles.len() {
-        let lower = &tiles[l];
-        // The host may drop any coarse tile (texture size, GPU budget), so a
-        // coarse tile is never a witness and never cancelled.
-        if Some(lower.scene) == top || lower.level != MeshLevel::Fine {
-            continue;
-        }
-        let spec = lower.spec;
-        // A missing gutter changes the shader's renormalized bilinear sum,
-        // including at diagonal corners. Its consumers lie inside the
-        // neighbour. The host may draw at any fraction of the camera
-        // resolution, and under unbounded minification any fragment of the
-        // neighbour can sample its gutter, so certify every neighbour whole.
-        let mut regions = vec![(
-            l,
-            Rect::new(0, 0, spec.valid_rect.width(), spec.valid_rect.height()),
-        )];
-        let mut needed = lower.cells.clone();
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let (Some(x), Some(y)) = (
-                    spec.tx.checked_add_signed(dx),
-                    spec.ty.checked_add_signed(dy),
-                ) else {
-                    continue;
-                };
-                let Some(&n) = positions.get(&(lower.scene, spec.primary_ifd, x, y)) else {
-                    continue;
-                };
-                let neighbour = &tiles[n];
-                let r = neighbour.spec.valid_rect;
-                let whole = Rect::new(0, 0, r.width(), r.height());
-                regions.push((n, whole));
-                for (row, mask) in needed.0.iter_mut().zip(neighbour.invalid_cells(whole).0) {
-                    *row |= mask;
-                }
-                let b = super::mesh_bounds(&view.tiles[n]);
-                on_screen[l] &=
-                    (0..2).all(|k| b[k] >= camera.bounds[k] && b[k + 2] <= camera.bounds[k + 2]);
-            }
-        }
-        for (n, rect) in regions {
-            let candidates: Vec<_> = matches
-                .range(
-                    (classes[n], lower.level, lower.scene + 1)
-                        ..=(classes[n], lower.level, usize::MAX),
-                )
-                .map(|(_, &u)| u)
-                .collect();
-            if candidates.is_empty() {
-                exact[l].clear();
-                break;
-            }
-            exact[l].push(ExactRegion {
-                band: rect,
-                candidates,
-            });
-        }
-        tiles[l].cells = needed;
+    RegionIndex {
+        classes,
+        matches,
+        positions,
+        top: tiles.iter().map(|t| t.scene).max(),
+        whole: vec![None; tiles.len()],
     }
+}
+
+/// Expand target `l` to include any neighbouring samples that use its
+/// texture gutter, then find the higher meshes that can certify each region.
+/// Also returns whether every neighbour lies inside the camera, as the
+/// screen grid requires of each tile it certifies.
+fn exact_regions_for(
+    l: usize,
+    view: &NativeView,
+    tiles: &mut [TileFootprint],
+    camera: Camera3857,
+    index: &mut RegionIndex,
+) -> (Vec<ExactRegion>, bool) {
+    let mut exact = vec![];
+    let mut on_screen = true;
+    let lower = &tiles[l];
+    // The host may drop any coarse tile (texture size, GPU budget), so a
+    // coarse tile is never a witness and never cancelled.
+    if Some(lower.scene) == index.top || lower.level != MeshLevel::Fine {
+        return (exact, on_screen);
+    }
+    let (scene, level, spec) = (lower.scene, lower.level, lower.spec);
+    // A missing gutter changes the shader's renormalized bilinear sum,
+    // including at diagonal corners. Its consumers lie inside the
+    // neighbour. The host may draw at any fraction of the camera
+    // resolution, and under unbounded minification any fragment of the
+    // neighbour can sample its gutter, so certify every neighbour whole.
+    let mut regions = vec![(
+        l,
+        Rect::new(0, 0, spec.valid_rect.width(), spec.valid_rect.height()),
+    )];
+    let mut needed = lower.cells.clone();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let (Some(x), Some(y)) = (
+                spec.tx.checked_add_signed(dx),
+                spec.ty.checked_add_signed(dy),
+            ) else {
+                continue;
+            };
+            let Some(&n) = index.positions.get(&(scene, spec.primary_ifd, x, y)) else {
+                continue;
+            };
+            let r = tiles[n].spec.valid_rect;
+            let whole = Rect::new(0, 0, r.width(), r.height());
+            regions.push((n, whole));
+            let cells = index.whole[n].get_or_insert_with(|| tiles[n].invalid_cells(whole));
+            for (row, mask) in needed.0.iter_mut().zip(cells.0) {
+                *row |= mask;
+            }
+            let b = super::mesh_bounds(&view.tiles[n]);
+            on_screen &=
+                (0..2).all(|k| b[k] >= camera.bounds[k] && b[k + 2] <= camera.bounds[k + 2]);
+        }
+    }
+    for (n, rect) in regions {
+        let class = index.classes[n];
+        let candidates: Vec<_> = index
+            .matches
+            .range((class, level, scene + 1)..=(class, level, usize::MAX))
+            .map(|(_, &u)| u)
+            .collect();
+        if candidates.is_empty() {
+            exact.clear();
+            break;
+        }
+        exact.push(ExactRegion {
+            band: rect,
+            candidates,
+        });
+    }
+    tiles[l].cells = needed;
     (exact, on_screen)
 }
 
@@ -475,6 +493,7 @@ pub struct OverlapDagBuilder {
     interiors: BTreeMap<(usize, MeshLevel), ScreenMask>,
     exact: Vec<Vec<ExactRegion>>,
     neighbours_on_screen: Vec<bool>,
+    regions: Option<RegionIndex>,
     polygons: Vec<Option<Vec<(Polygon, [f64; 4])>>>,
     successors: Vec<Vec<usize>>,
     predecessors: Vec<usize>,
@@ -485,6 +504,7 @@ enum OverlapPhase {
     Footprints,
     Cells,
     Regions,
+    RegionTiles,
     Edges,
     Done,
 }
@@ -536,6 +556,7 @@ impl OverlapDagBuilder {
             interiors: BTreeMap::new(),
             exact: Vec::new(),
             neighbours_on_screen: Vec::new(),
+            regions: None,
             polygons: Vec::new(),
             successors: Vec::new(),
             predecessors: Vec::new(),
@@ -615,13 +636,32 @@ impl OverlapDagBuilder {
                     .into_iter()
                     .map(|(k, o)| (k, o.interior()))
                     .collect();
-                (self.exact, self.neighbours_on_screen) =
-                    exact_regions(view, &mut self.tiles, self.camera);
-                self.polygons = vec![None; self.tiles.len()];
-                self.successors = vec![vec![]; self.tiles.len()];
-                self.predecessors = vec![0; self.tiles.len()];
-                self.phase = OverlapPhase::Edges;
-                self.cursor = self.tiles.len();
+                self.regions = Some(region_index(view, &self.tiles));
+                self.exact = vec![vec![]; self.tiles.len()];
+                self.neighbours_on_screen = vec![true; self.tiles.len()];
+                self.phase = OverlapPhase::RegionTiles;
+                self.cursor = 0;
+                false
+            }
+            OverlapPhase::RegionTiles => {
+                // Whole-neighbour certification rasterizes up to eight
+                // neighbours per tile: bound the tiles per poll.
+                const BATCH: usize = 4;
+                let end = (self.cursor + BATCH).min(n);
+                let index = self.regions.as_mut().expect("region index");
+                for l in self.cursor..end {
+                    (self.exact[l], self.neighbours_on_screen[l]) =
+                        exact_regions_for(l, view, &mut self.tiles, self.camera, index);
+                }
+                self.cursor = end;
+                if self.cursor >= n {
+                    self.regions = None;
+                    self.polygons = vec![None; self.tiles.len()];
+                    self.successors = vec![vec![]; self.tiles.len()];
+                    self.predecessors = vec![0; self.tiles.len()];
+                    self.phase = OverlapPhase::Edges;
+                    self.cursor = self.tiles.len();
+                }
                 false
             }
             OverlapPhase::Edges => {
