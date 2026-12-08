@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rastergeist — Live STAC → Multi-COG Cross-UTM Mosaic</title>
+  <style>
+    :root {
+      --bg: #070a10;
+      --panel: rgba(16, 22, 34, 0.92);
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --violet: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    #mapWrap {
+      position: relative; width: 100vw; height: 100vh;
+      cursor: grab; user-select: none; touch-action: none;
+    }
+    #mapWrap.dragging { cursor: grabbing; }
+    #mapCanvas, #gridOverlay {
+      position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+    }
+    #gridOverlay { pointer-events: none; }
+    .hud {
+      position: absolute; top: 14px; left: 14px;
+      width: min(372px, calc(100vw - 72px));
+      max-height: calc(100vh - 28px);
+      overflow-y: auto;
+      background: var(--panel); backdrop-filter: blur(10px);
+      border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px; display: flex; flex-direction: column; gap: 10px;
+      box-shadow: 0 12px 40px rgba(0,0,0,0.55);
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .hdr h1 { margin: 0; font-size: 1.02rem; letter-spacing: -0.02em; }
+    .badge {
+      font-size: 0.65rem; padding: 2px 7px; border-radius: 999px;
+      background: rgba(56,189,248,0.16); color: var(--accent); font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge.utm-a { background: rgba(56,189,248,0.18); color: #38bdf8; }
+    .badge.utm-b { background: rgba(167,139,250,0.20); color: #c4b5fd; }
+    .badge.utm-c { background: rgba(52,211,153,0.18); color: #34d399; }
+    label {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 0.68rem; color: var(--muted); text-transform: uppercase;
+      letter-spacing: 0.04em; font-weight: 600; margin-bottom: 4px;
+    }
+    input, select, button {
+      width: 100%; padding: 7px 9px; border-radius: 7px;
+      border: 1px solid var(--border); background: #0b101b; color: var(--text);
+      font-size: 0.81rem;
+    }
+    input[type="range"] { padding: 0; accent-color: var(--accent); height: 22px; background: transparent; border: none; }
+    input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.77rem; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .row3 { display: grid; grid-template-columns: 1.2fr 0.9fr 0.9fr; gap: 6px; }
+    .btns { display: flex; gap: 6px; }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border: none; }
+    button.primary:disabled { opacity: 0.55; cursor: wait; }
+    button.secondary { background: #161f30; }
+    .check-grid { display: flex; flex-direction: column; gap: 5px; }
+    .check-row { display: flex; align-items: center; gap: 8px; font-size: 0.77rem; color: var(--muted); }
+    .check-row input { width: auto; margin: 0; }
+    .check-row label { margin: 0; text-transform: none; font-weight: 500; font-size: 0.77rem; color: var(--text); cursor: pointer; }
+    .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .card { background: #0b101b; border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; }
+    .card .k { font-size: 0.61rem; color: var(--muted); text-transform: uppercase; }
+    .card .v { font-size: 0.86rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .green { color: var(--green); }
+    .accent { color: var(--accent); }
+    .amber { color: var(--amber); }
+    .stack-hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 0.68rem; color: var(--muted); text-transform: uppercase;
+      letter-spacing: 0.04em; font-weight: 600;
+    }
+    .scene-list {
+      display: flex; flex-direction: column; gap: 5px;
+      max-height: 196px; overflow-y: auto;
+      padding-right: 2px;
+    }
+    .scene-item {
+      background: #0b101b; border: 1px solid var(--border); border-radius: 7px;
+      padding: 6px 8px; display: flex; flex-direction: column; gap: 3px;
+    }
+    .scene-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    }
+    .scene-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.71rem; color: var(--text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .scene-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 0.69rem; color: var(--muted); font-variant-numeric: tabular-nums;
+    }
+    .painter-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.64rem; padding: 1px 5px; border-radius: 4px;
+      background: rgba(148, 163, 184, 0.14); color: var(--text);
+    }
+    .empty-stack {
+      font-size: 0.74rem; color: var(--muted); text-align: center;
+      padding: 10px; background: #0b101b; border: 1px dashed var(--border); border-radius: 7px;
+    }
+    .status {
+      font-size: 0.72rem; color: var(--muted); line-height: 1.35;
+      font-variant-numeric: tabular-nums;
+    }
+    .zoom-ctrl {
+      position: absolute; top: 14px; right: 14px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .zoom-ctrl button { width: 38px; height: 38px; font-size: 1.1rem; padding: 0; background: var(--panel); }
+  </style>
+</head>
+<body>
+  <div id="mapWrap">
+    <canvas id="mapCanvas"></canvas>
+    <canvas id="gridOverlay"></canvas>
+
+    <div class="hud">
+      <div class="hdr">
+        <h1>STAC → Multi-COG Mosaic</h1>
+        <span class="badge" id="crsBadge">Earth Search v1</span>
+      </div>
+
+      <div>
+        <label for="jumpPreset">Global Jump (Lazy Sentinel-2 L2A)</label>
+        <select id="jumpPreset">
+          <option value="tahoe" selected>Lake Tahoe (120°W UTM 10N / 11N seam)</option>
+          <option value="alps">Swiss Alps (6°E UTM 31T / 32T seam)</option>
+          <option value="grand-canyon">Grand Canyon, Arizona</option>
+          <option value="fuji">Tokyo / Mt. Fuji, Japan</option>
+          <option value="everest">Himalayas / Mt. Everest</option>
+          <option value="patagonia">Patagonia / Torres del Paine</option>
+        </select>
+      </div>
+
+      <div>
+        <label for="maxCloud">
+          <span>Max Cloud Cover</span>
+          <span id="maxCloudVal" style="color:var(--accent)">25%</span>
+        </label>
+        <input id="maxCloud" type="range" min="0" max="50" step="1" value="25" />
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="sortBy">Sort Priority</label>
+          <select id="sortBy">
+            <option value="cloud" selected>Lowest Cloud</option>
+            <option value="newest">Newest Date</option>
+          </select>
+        </div>
+        <div>
+          <label for="maxScenes">Max Scenes</label>
+          <select id="maxScenes">
+            <option value="2">2 scenes</option>
+            <option value="3">3 scenes</option>
+            <option value="4" selected>4 scenes</option>
+            <option value="5">5 scenes</option>
+            <option value="6">6 scenes</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="check-grid">
+        <div class="check-row">
+          <input type="checkbox" id="dedupeGrid" checked />
+          <label for="dedupeGrid">Dedupe per MGRS Tile (grid:code)</label>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="autoFetchOnPan" checked />
+          <label for="autoFetchOnPan">Auto-fetch STAC on Pan (lazy global)</label>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="showMesh" checked />
+          <label for="showMesh">Show Native Mesh &amp; Tile Labels</label>
+        </div>
+      </div>
+
+      <div>
+        <label for="exprInput">Expression (Sentinel-2 red + nir)</label>
+        <input id="exprInput" class="mono" type="text" value="(nir - red) / (nir + red)" spellcheck="false" />
+      </div>
+
+      <div class="row3">
+        <div>
+          <label for="ramp">Ramp</label>
+          <select id="ramp">
+            <option value="1" selected>NDVI</option>
+            <option value="2">Viridis</option>
+            <option value="3">Magma</option>
+            <option value="0">Grayscale</option>
+          </select>
+        </div>
+        <div>
+          <label for="vmin">vmin</label>
+          <input id="vmin" type="number" step="any" value="-0.25" />
+        </div>
+        <div>
+          <label for="vmax">vmax</label>
+          <input id="vmax" type="number" step="any" value="0.75" />
+        </div>
+      </div>
+
+      <div class="btns">
+        <button id="queryBtn" class="primary">Query STAC &amp; Stream Mosaic</button>
+        <button id="resetBtn" class="secondary" style="width:auto; white-space:nowrap;">Reset</button>
+      </div>
+
+      <div class="metrics">
+        <div class="card"><div class="k">HTTP GETs</div><div class="v" id="mGets">—</div></div>
+        <div class="card"><div class="k">TTFP / Total</div><div class="v green" id="mTime">—</div></div>
+        <div class="card"><div class="k">Visible / Resident</div><div class="v accent" id="mTiles">—</div></div>
+        <div class="card"><div class="k">STAC Cache</div><div class="v amber" id="mStac">0 req · 0 items</div></div>
+      </div>
+
+      <div class="stack-hdr">
+        <span>Live Scene Stack (Top → Bottom)</span>
+        <span id="stackSummary">0 scenes</span>
+      </div>
+      <div class="scene-list" id="sceneList">
+        <div class="empty-stack">Waiting for Earth Search STAC query…</div>
+      </div>
+
+      <div class="status" id="status">Initializing WebGL2 Worker &amp; rg_wasm.wasm…</div>
+    </div>
+
+    <div class="zoom-ctrl">
+      <button id="zoomIn" title="Zoom In">+</button>
+      <button id="zoomOut" title="Zoom Out">−</button>
+    </div>
+  </div>
+
+  <script type="module">
+    import { compileFormula } from "./host/expr.js";
+    import {
+      EARTH_SEARCH_V1_ENDPOINT,
+      LazyStacCatalog,
+      lonLatTo3857,
+    } from "./stac/mosaic.js";
+
+    const PRESETS = {
+      tahoe: { name: "Lake Tahoe (120°W UTM 10N/11N)", lon: -120.0, lat: 39.09, res: 240 },
+      alps: { name: "Swiss Alps (6°E UTM 31T/32T)", lon: 6.15, lat: 46.20, res: 240 },
+      "grand-canyon": { name: "Grand Canyon", lon: -112.14, lat: 36.10, res: 240 },
+      fuji: { name: "Tokyo / Mt. Fuji", lon: 138.73, lat: 35.36, res: 240 },
+      everest: { name: "Himalayas / Everest", lon: 86.92, lat: 27.99, res: 240 },
+      patagonia: { name: "Patagonia", lon: -73.0, lat: -50.94, res: 260 },
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const wrap = $("mapWrap");
+    const mapCanvas = $("mapCanvas");
+    const gridOverlay = $("gridOverlay");
+    const gctx = gridOverlay.getContext("2d");
+
+    const initPreset = PRESETS.tahoe;
+    const [initX, initY] = lonLatTo3857(initPreset.lon, initPreset.lat);
+    const cam = { cx: initX, cy: initY, res: initPreset.res };
+
+    const catalog = new LazyStacCatalog({
+      endpoint: EARTH_SEARCH_V1_ENDPOINT,
+      collections: ["sentinel-2-l2a"],
+      limit: 50,
+      padFraction: 0.3,
+    });
+
+    const offscreen = mapCanvas.transferControlToOffscreen();
+    const worker = new Worker("./host/worker.js", { type: "module" });
+    let workerReady = false;
+    let labels = [];
+    let submitTimer = null;
+    let stacSeq = 0;
+    let currentMosaic = null;
+
+    function fmtBytes(b) {
+      if (b >= 1048576) return (b / 1048576).toFixed(2) + " MiB";
+      if (b >= 1024) return (b / 1024).toFixed(1) + " KiB";
+      return b + " B";
+    }
+
+    function getViewSize() {
+      return [Math.max(1, Math.floor(wrap.clientWidth)), Math.max(1, Math.floor(wrap.clientHeight))];
+    }
+
+    function getBounds() {
+      const [w, h] = getViewSize();
+      const hw = (w * cam.res) / 2;
+      const hh = (h * cam.res) / 2;
+      return [cam.cx - hw, cam.cy - hh, cam.cx + hw, cam.cy + hh];
+    }
+
+    function currentStyle() {
+      return {
+        rampKind: Number($("ramp").value),
+        vmin: $("vmin").valueAsNumber,
+        vmax: $("vmax").valueAsNumber,
+        resample: 1,
+      };
+    }
+
+    function currentFilter() {
+      return {
+        maxCloudCover: Number($("maxCloud").value),
+        sortBy: $("sortBy").value,
+        dedupeByGridCode: $("dedupeGrid").checked,
+        maxScenes: Number($("maxScenes").value),
+        requiredAssets: ["red", "nir"],
+        requireCogHttps: true,
+      };
+    }
+
+    function drawOverlay() {
+      const [w, h] = getViewSize();
+      if (gridOverlay.width !== w || gridOverlay.height !== h) {
+        gridOverlay.width = w;
+        gridOverlay.height = h;
+      }
+      gctx.clearRect(0, 0, w, h);
+      if (!$("showMesh").checked || !labels.length) return;
+      const [left, , , top] = getBounds();
+      gctx.font = "11px ui-monospace, monospace";
+      for (const t of labels) {
+        const x = (t.x - left) / cam.res;
+        const y = (top - t.y) / cam.res;
+        const label = t.key + " · rows " + t.rows + "/" + t.h;
+        gctx.fillStyle = "rgba(7,10,16,.82)";
+        gctx.fillRect(x, y - 12, gctx.measureText(label).width + 6, 16);
+        gctx.fillStyle = "#edf6ff";
+        gctx.fillText(label, x + 3, y);
+      }
+    }
+
+    function renderSceneStack(mosaic) {
+      const list = $("sceneList");
+      const epsgs = mosaic.epsgCodes;
+      $("crsBadge").textContent = epsgs.length
+        ? epsgs.map((c) => `EPSG:${c}`).join(" + ")
+        : "Earth Search v1";
+      $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached`;
+      $("mStac").textContent = `${catalog.stacQueries} req · ${catalog.cacheHits} hit`;
+
+      if (!mosaic.scenes.length) {
+        list.innerHTML = `<div class="empty-stack">No matching Sentinel-2 scenes in this viewport. Try raising Max Cloud Cover or clicking Query STAC.</div>`;
+        return;
+      }
+
+      const epsgClassMap = new Map();
+      const palette = ["utm-a", "utm-b", "utm-c"];
+      epsgs.forEach((code, idx) => epsgClassMap.set(code, palette[idx % palette.length]));
+
+      // Display top-most scene first (highest painterOrder at top of visual stack).
+      const topFirst = [...mosaic.scenes].reverse();
+      list.innerHTML = "";
+      for (let i = 0; i < topFirst.length; i++) {
+        const sc = topFirst[i];
+        const card = document.createElement("div");
+        card.className = "scene-item";
+        const epsgLabel = sc.epsg ? `EPSG:${sc.epsg}` : "EPSG:?";
+        const epsgCls = sc.epsg ? (epsgClassMap.get(sc.epsg) ?? "utm-a") : "utm-a";
+        const cloudStr = sc.cloudCover !== null ? `${sc.cloudCover.toFixed(1)}% cloud` : "cloud n/a";
+        const dateStr = sc.datetime ? sc.datetime.slice(0, 10) : "date n/a";
+        const gridStr = sc.gridCode ? ` · ${sc.gridCode}` : "";
+        const rankLabel = i === 0 ? `TOP · #${sc.painterOrder}` : `P${sc.painterOrder}`;
+
+        card.innerHTML = `
+          <div class="scene-top">
+            <span class="scene-id" title="${sc.id}">${sc.id}</span>
+            <span class="badge ${epsgCls}">${epsgLabel}</span>
+          </div>
+          <div class="scene-meta">
+            <span>${cloudStr} · ${dateStr}${gridStr}</span>
+            <span class="painter-pill">${rankLabel}</span>
+          </div>
+        `;
+        list.appendChild(card);
+      }
+    }
+
+    function streamMosaic(mosaic) {
+      if (!workerReady) return;
+      currentMosaic = mosaic;
+      renderSceneStack(mosaic);
+      if (!mosaic.scenes.length) {
+        $("status").textContent = "0 visible scenes match current filter — adjust cloud slider or pan.";
+        return;
+      }
+
+      const formula = $("exprInput").value.trim() || "(nir - red) / (nir + red)";
+      let irBytes;
+      try {
+        irBytes = compileFormula(formula, mosaic.formulaEnv);
+      } catch (err) {
+        $("status").textContent = "Formula error: " + err.message;
+        return;
+      }
+
+      const [w, h] = getViewSize();
+      const bounds = getBounds();
+      drawOverlay();
+      $("status").textContent =
+        `Streaming ${mosaic.scenes.length}-scene mosaic (${mosaic.epsgCodes.map((c) => "EPSG:" + c).join(" + ") || "multi-CRS"})…`;
+
+      worker.postMessage({
+        type: "nativeMosaic3857",
+        scenes: mosaic.scenes,
+        irBytes,
+        bounds,
+        width: w,
+        height: h,
+        mesh: $("showMesh").checked,
+        arenaBytes: 32 << 20,
+        ...currentStyle(),
+      });
+    }
+
+    async function refreshViewport({ forceStac = false, allowAutoFetch = true } = {}) {
+      const seq = ++stacSeq;
+      const bounds = getBounds();
+      const filter = currentFilter();
+      const shouldFetch = forceStac || (allowAutoFetch && $("autoFetchOnPan").checked && !catalog.isCovered(bounds));
+
+      if (shouldFetch) {
+        $("queryBtn").disabled = true;
+        $("status").textContent = "Querying Element84 Earth Search v1 for viewport…";
+        try {
+          // Query with a generous cloud cap (>=50%) so sliding the local cloud slider
+          // works instantaneously from the in-memory cache without re-querying STAC!
+          await catalog.ensureCoverage(bounds, {
+            force: forceStac,
+            maxCloudCover: Math.max(50, filter.maxCloudCover),
+          });
+        } catch (err) {
+          if (seq === stacSeq) {
+            $("status").textContent = "STAC error: " + err.message;
+          }
+          return;
+        } finally {
+          if (seq === stacSeq) $("queryBtn").disabled = false;
+        }
+      } else if (catalog.isCovered(bounds)) {
+        await catalog.ensureCoverage(bounds); // records cache hit with 0 network calls
+      }
+
+      if (seq !== stacSeq) return;
+      const mosaic = catalog.buildVisibleMosaic(bounds, {
+        assets: ["red", "nir"],
+        filter,
+      });
+      streamMosaic(mosaic);
+    }
+
+    function scheduleViewportUpdate(delayMs = 120) {
+      drawOverlay();
+      const [width, height] = getViewSize();
+      if (workerReady) {
+        worker.postMessage({ type: "camera", bounds: getBounds(), width, height });
+      }
+      if (submitTimer) clearTimeout(submitTimer);
+      submitTimer = setTimeout(() => {
+        submitTimer = null;
+        void refreshViewport({ forceStac: false, allowAutoFetch: true });
+      }, delayMs);
+    }
+
+    function jumpToPreset(key) {
+      const p = PRESETS[key] ?? PRESETS.tahoe;
+      const [x, y] = lonLatTo3857(p.lon, p.lat);
+      cam.cx = x;
+      cam.cy = y;
+      cam.res = p.res;
+      labels = [];
+      drawOverlay();
+      void refreshViewport({ forceStac: false, allowAutoFetch: true });
+    }
+
+    // Drag-to-pan
+    let activePointerId = null;
+    let lastX = 0;
+    let lastY = 0;
+    wrap.addEventListener("pointerdown", (e) => {
+      if (activePointerId !== null) return;
+      if (e.target.closest(".hud") || e.target.closest(".zoom-ctrl")) return;
+      activePointerId = e.pointerId;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      wrap.classList.add("dragging");
+      wrap.setPointerCapture(e.pointerId);
+    });
+    wrap.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== activePointerId) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      cam.cx -= dx * cam.res;
+      cam.cy += dy * cam.res;
+      scheduleViewportUpdate(140);
+    });
+    const endDrag = (e) => {
+      if (e.pointerId !== activePointerId) return;
+      activePointerId = null;
+      wrap.classList.remove("dragging");
+      if (submitTimer) { clearTimeout(submitTimer); submitTimer = null; }
+      void refreshViewport({ forceStac: false, allowAutoFetch: true });
+    };
+    wrap.addEventListener("pointerup", endDrag);
+    wrap.addEventListener("pointercancel", endDrag);
+
+    // Pointer-anchored wheel zoom
+    wrap.addEventListener("wheel", (e) => {
+      if (e.target.closest(".hud")) return;
+      e.preventDefault();
+      const [w, h] = getViewSize();
+      const rect = wrap.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const worldX = cam.cx + (px - w / 2) * cam.res;
+      const worldY = cam.cy - (py - h / 2) * cam.res;
+      const factor = Math.pow(1.0018, e.deltaY);
+      cam.res = Math.max(5.0, Math.min(2500.0, cam.res * factor));
+      cam.cx = worldX - (px - w / 2) * cam.res;
+      cam.cy = worldY + (py - h / 2) * cam.res;
+      scheduleViewportUpdate(140);
+    }, { passive: false });
+
+    $("zoomIn").onclick = () => { cam.res = Math.max(5.0, cam.res / 1.6); scheduleViewportUpdate(80); };
+    $("zoomOut").onclick = () => { cam.res = Math.min(2500.0, cam.res * 1.6); scheduleViewportUpdate(80); };
+
+    $("jumpPreset").onchange = (e) => jumpToPreset(e.target.value);
+    $("resetBtn").onclick = () => jumpToPreset($("jumpPreset").value);
+    $("queryBtn").onclick = () => void refreshViewport({ forceStac: true, allowAutoFetch: true });
+
+    $("maxCloud").oninput = () => {
+      $("maxCloudVal").textContent = `${$("maxCloud").value}%`;
+      if (catalog.size > 0) {
+        const mosaic = catalog.buildVisibleMosaic(getBounds(), {
+          assets: ["red", "nir"],
+          filter: currentFilter(),
+        });
+        streamMosaic(mosaic);
+      }
+    };
+    for (const id of ["sortBy", "maxScenes", "dedupeGrid"]) {
+      $(id).onchange = () => {
+        if (catalog.size > 0) {
+          const mosaic = catalog.buildVisibleMosaic(getBounds(), {
+            assets: ["red", "nir"],
+            filter: currentFilter(),
+          });
+          streamMosaic(mosaic);
+        }
+      };
+    }
+
+    $("showMesh").onchange = () => {
+      drawOverlay();
+      if (workerReady) worker.postMessage({ type: "mesh", enabled: $("showMesh").checked });
+    };
+
+    function styleChanged() {
+      const style = currentStyle();
+      if (!Number.isFinite(style.vmin) || !Number.isFinite(style.vmax) || style.vmin >= style.vmax) return;
+      if (workerReady) worker.postMessage({ type: "nativeStyle", style });
+    }
+    $("ramp").onchange = styleChanged;
+    $("vmin").oninput = styleChanged;
+    $("vmax").oninput = styleChanged;
+    $("exprInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && currentMosaic) streamMosaic(currentMosaic);
+    });
+
+    window.addEventListener("resize", () => scheduleViewportUpdate(140));
+
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.proof) {
+        const p = m.proof;
+        $("mTiles").textContent = `${p.visible} / ${p.resident} (${fmtBytes(p.gpuBytes)})`;
+      }
+      if (m.type === "manifestLabels") {
+        labels = m.labels;
+        drawOverlay();
+      } else if (m.type === "ready") {
+        workerReady = true;
+        void refreshViewport({ forceStac: false, allowAutoFetch: true });
+      } else if (m.type === "progress") {
+        const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
+        $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
+        $("mGets").textContent = `${m.httpGets} GETs`;
+        $("status").textContent = `Streaming mosaic… ${m.fragsEmitted} strips (${fmtBytes(m.bytesIn)})`;
+      } else if (m.type === "done") {
+        const s = m.stats;
+        const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0 && s.unitsEmitted > 0;
+        $("mTime").textContent = `${(m.firstEmitMs ?? 0).toFixed(0)} / ${m.elapsedMs.toFixed(0)} ms`;
+        $("mGets").textContent = isWarm ? "0 GETs (warm)" : `${s.httpBlockFetches} GETs / ${s.blocksFetched} blks`;
+        $("status").textContent = isWarm
+          ? `Done — WARM CACHE HIT (0 HTTP GETs, ${currentMosaic?.scenes.length ?? 0} scenes)`
+          : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks)`;
+      } else if (m.type === "error") {
+        $("status").textContent = "Worker error: " + m.message;
+      }
+    };
+
+    worker.onerror = (e) => {
+      $("status").textContent = "Worker error: " + e.message;
+    };
+
+    worker.postMessage({ type: "init", canvas: offscreen }, [offscreen]);
+  </script>
+</body>
+</html>
