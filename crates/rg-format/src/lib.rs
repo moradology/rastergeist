@@ -115,6 +115,7 @@ pub enum StreamBlockDecoder {
     Uncompressed(UncompressedDecoder),
     Deflate(DeflateDecoder),
     Zstd(ZstdDecoder),
+    Lzw(LzwBlockDecoder),
 }
 
 impl StreamBlockDecoder {
@@ -148,6 +149,12 @@ impl StreamBlockDecoder {
                 buf,
                 watermark: 0,
             })),
+            Compression::Lzw => Ok(Self::Lzw(LzwBlockDecoder {
+                spec,
+                compressed: Vec::new(),
+                buf,
+                watermark: 0,
+            })),
             _ => Err(FormatError::UnsupportedCodec {
                 compression: spec.compression,
                 predictor: spec.predictor,
@@ -163,6 +170,7 @@ impl StreamBlockDecoder {
             Self::Uncompressed(d) => d.push_bytes(input),
             Self::Deflate(d) => d.push_bytes(input),
             Self::Zstd(d) => d.push_bytes(input),
+            Self::Lzw(d) => d.push_bytes(input),
         }
     }
 
@@ -172,6 +180,7 @@ impl StreamBlockDecoder {
             Self::Uncompressed(d) => d.finish(),
             Self::Deflate(d) => d.finish(),
             Self::Zstd(d) => d.finish(),
+            Self::Lzw(d) => d.finish(),
         }
     }
 
@@ -181,6 +190,7 @@ impl StreamBlockDecoder {
             Self::Uncompressed(d) => d.watermark,
             Self::Deflate(d) => d.watermark,
             Self::Zstd(d) => d.watermark,
+            Self::Lzw(d) => d.watermark,
         }
     }
 
@@ -190,6 +200,7 @@ impl StreamBlockDecoder {
             Self::Uncompressed(d) => d.spec,
             Self::Deflate(d) => d.spec,
             Self::Zstd(d) => d.spec,
+            Self::Lzw(d) => d.spec,
         }
     }
 
@@ -203,6 +214,7 @@ impl StreamBlockDecoder {
             Self::Uncompressed(d) => &d.buf,
             Self::Deflate(d) => &d.buf,
             Self::Zstd(d) => &d.buf,
+            Self::Lzw(d) => &d.buf,
         };
         &buf[start..start + stride]
     }
@@ -213,6 +225,7 @@ impl StreamBlockDecoder {
             Self::Uncompressed(d) => d.buf,
             Self::Deflate(d) => d.buf,
             Self::Zstd(d) => d.buf,
+            Self::Lzw(d) => d.buf,
         }
     }
 }
@@ -316,6 +329,41 @@ impl ZstdDecoder {
 
     fn finish(&mut self) -> Result<u32, FormatError> {
         let written = cogzilla_codec::zstd_into(&self.compressed, &mut self.buf)?;
+        self.compressed.clear();
+        self.compressed.shrink_to_fit();
+        advance_watermark(&self.spec, &mut self.buf, written, &mut self.watermark)?;
+        if self.watermark < self.spec.height {
+            return Err(FormatError::TruncatedBlock {
+                decoded_rows: self.watermark,
+                expected_rows: self.spec.height,
+            });
+        }
+        Ok(self.watermark)
+    }
+}
+
+pub struct LzwBlockDecoder {
+    spec: BlockSpec,
+    compressed: Vec<u8>,
+    buf: Vec<u8>,
+    watermark: u32,
+}
+
+impl LzwBlockDecoder {
+    fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
+        self.compressed.extend_from_slice(input);
+        Ok(self.watermark)
+    }
+
+    fn finish(&mut self) -> Result<u32, FormatError> {
+        thread_local! {
+            static DEC: std::cell::RefCell<Box<cogzilla_codec::lzw::LzwDecoder>> =
+                std::cell::RefCell::new(Box::new(cogzilla_codec::lzw::LzwDecoder::new()));
+        }
+        let written = DEC.with(|cell| {
+            let mut dec = cell.borrow_mut();
+            dec.decode(&self.compressed, &mut self.buf)
+        })?;
         self.compressed.clear();
         self.compressed.shrink_to_fit();
         advance_watermark(&self.spec, &mut self.buf, written, &mut self.watermark)?;

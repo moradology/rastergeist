@@ -219,7 +219,10 @@ export function compileFormula(src, env) {
         throw new Error(`Unknown function ${name}(${args.length} args)`);
       }
       const spec = env[name];
-      if (!spec) throw new Error(`Unknown band "${name}" (available: ${Object.keys(env).join(", ")})`);
+      if (spec === undefined || spec === null) {
+        throw new Error(`Unknown band "${name}" (available: ${Object.keys(env).join(", ")})`);
+      }
+      if (typeof spec === "number") return b.band(spec, 1.0, 0.0);
       return b.band(spec.idx, spec.scale ?? 1.0, spec.addOffset ?? 0.0);
     }
     throw new Error(`Unexpected token "${tok.v}"`);

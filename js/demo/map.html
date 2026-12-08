@@ -72,7 +72,17 @@
       </div>
 
       <div>
-        <label for="exprInput">Live Primitive Expression (S3 SF Bay B04+B08)</label>
+        <label for="scene">Projection / Live S3 COG Scene</label>
+        <select id="scene">
+          <option value="s2-sf" selected>SF Bay — Sentinel-2 NDVI (EPSG:32610 UTM 10N)</option>
+          <option value="arctic-svalbard">Svalbard — ArcticDEM 10m (EPSG:3413 Polar N, ~58° rot)</option>
+          <option value="rema-peninsula">Antarctic Peninsula — REMA 10m (EPSG:3031 Polar S, ~63° rot)</option>
+          <option value="rema-erebus">Mt. Erebus — REMA 10m (EPSG:3031 Polar S, ~169° inverted)</option>
+        </select>
+      </div>
+
+      <div>
+        <label for="exprInput" id="exprLabel">Live Primitive Expression (S3 SF Bay B04+B08)</label>
         <input id="exprInput" class="mono" type="text" value="(nir - red) / (nir + red)" spellcheck="false" />
       </div>
 
@@ -101,7 +111,7 @@
 
       <div class="btns">
         <button id="applyBtn" class="primary">Apply Expr</button>
-        <button id="resetBtn" class="secondary">Reset SF Bay</button>
+        <button id="resetBtn" class="secondary">Reset View</button>
       </div>
 
       <div class="metrics">
@@ -126,8 +136,7 @@
     const ORIGIN_SHIFT = 20037508.342789244;
     const WORLD_SPAN = ORIGIN_SHIFT * 2;
     const S2_BASE = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/S/EG/2026/11/S2A_10SEG_20261111_0_L2A";
-    const SOURCES = [`${S2_BASE}/B04.tif`, `${S2_BASE}/B08.tif`];
-    const ENV = { red: { idx: 0, addOffset: -1000 }, nir: { idx: 1, addOffset: -1000 } };
+    const PGC_BASE = "https://pgc-opendata-dems.s3.us-west-2.amazonaws.com";
 
     function lonLatTo3857(lon, lat) {
       const x = (lon * ORIGIN_SHIFT) / 180.0;
@@ -135,15 +144,65 @@
       return [x, y];
     }
 
+    const SCENES = {
+      "s2-sf": {
+        label: "Live Primitive Expression (S3 SF Bay B04+B08)",
+        sources: [`${S2_BASE}/B04.tif`, `${S2_BASE}/B08.tif`],
+        env: { red: { idx: 0, addOffset: -1000 }, nir: { idx: 1, addOffset: -1000 }, b0: 0, b1: 1 },
+        expr: "(nir - red) / (nir + red)",
+        lon: -122.38, lat: 37.76, res: 120.0,
+        vmin: -0.25, vmax: 0.75, rampKind: 1,
+      },
+      "arctic-svalbard": {
+        label: "Live Expression — ArcticDEM 10m Elevation (EPSG:3413 → 3857)",
+        sources: [`${PGC_BASE}/arcticdem/mosaics/v4.1/10m/34_51/34_51_10m_v4.1_dem.tif`],
+        env: { elev: 0, b0: 0 },
+        expr: "clamp(elev, 0, 1200)",
+        lon: 13.20, lat: 78.63, res: 700.0,
+        vmin: 0.0, vmax: 1200.0, rampKind: 2,
+      },
+      "rema-peninsula": {
+        label: "Live Expression — REMA 10m Elevation (EPSG:3031 → 3857)",
+        sources: [`${PGC_BASE}/rema/mosaics/v2.0/10m/43_06/43_06_10m_v2.0_dem.tif`],
+        env: { elev: 0, b0: 0 },
+        expr: "clamp(elev, 0, 2000)",
+        lon: -62.96, lat: -65.07, res: 500.0,
+        vmin: 0.0, vmax: 2000.0, rampKind: 3,
+      },
+      "rema-erebus": {
+        label: "Live Expression — REMA 10m Mt. Erebus (EPSG:3031 inverted → 3857)",
+        sources: [`${PGC_BASE}/rema/mosaics/v2.0/10m/17_33/17_33_10m_v2.0_dem.tif`],
+        env: { elev: 0, b0: 0 },
+        expr: "clamp(elev, 0, 3500)",
+        lon: 169.44, lat: -77.41, res: 700.0,
+        vmin: 0.0, vmax: 3500.0, rampKind: 3,
+      },
+    };
+
+    let activeScene = SCENES["s2-sf"];
+
     const $ = (id) => document.getElementById(id);
     const wrap = $("mapWrap");
     const mapCanvas = $("mapCanvas");
     const gridOverlay = $("gridOverlay");
     const gctx = gridOverlay.getContext("2d");
 
-    // Camera centered on San Francisco Bay (Golden Gate + SF + Marin + East Bay)
-    const [SF_X, SF_Y] = lonLatTo3857(-122.38, 37.76);
-    const cam = { cx: SF_X, cy: SF_Y, res: 120.0 }; // meters per CSS pixel (~z=10.3)
+    const [INIT_X, INIT_Y] = lonLatTo3857(activeScene.lon, activeScene.lat);
+    const cam = { cx: INIT_X, cy: INIT_Y, res: activeScene.res };
+
+    function selectScene(key, resetCamera = true) {
+      const sc = SCENES[key] || SCENES["s2-sf"];
+      activeScene = sc;
+      $("exprLabel").textContent = sc.label;
+      $("exprInput").value = sc.expr;
+      if (resetCamera) {
+        const [x, y] = lonLatTo3857(sc.lon, sc.lat);
+        cam.cx = x;
+        cam.cy = y;
+        cam.res = sc.res;
+      }
+      submitViewport();
+    }
 
     function getViewSize() {
       const w = Math.max(1, Math.floor(wrap.clientWidth));
@@ -214,10 +273,10 @@
 
     function submitViewport() {
       if (!workerReady) return;
-      const formula = $("exprInput").value.trim() || "(nir - red) / (nir + red)";
+      const formula = $("exprInput").value.trim() || activeScene.expr;
       let irBytes;
       try {
-        irBytes = compileFormula(formula, ENV);
+        irBytes = compileFormula(formula, activeScene.env);
       } catch (e) {
         $("status").textContent = "Formula error: " + e.message;
         return;
@@ -229,16 +288,16 @@
       $("status").textContent = `Streaming EPSG:3857 viewport (${w}×${h})…`;
       worker.postMessage({
         type: "viewport3857",
-        sources: SOURCES,
+        sources: activeScene.sources,
         irBytes,
         bounds,
         width: w,
         height: h,
         resample: Number($("resample").value),
         arenaBytes: Number($("arena").value),
-        vmin: -0.25,
-        vmax: 0.75,
-        rampKind: 1,
+        vmin: activeScene.vmin,
+        vmax: activeScene.vmax,
+        rampKind: activeScene.rampKind,
       });
     }
 
@@ -304,7 +363,14 @@
 
     $("zoomIn").onclick = () => { cam.res = Math.max(2.0, cam.res / 1.6); scheduleSubmit(60); };
     $("zoomOut").onclick = () => { cam.res = Math.min(5000.0, cam.res * 1.6); scheduleSubmit(60); };
-    $("resetBtn").onclick = () => { cam.cx = SF_X; cam.cy = SF_Y; cam.res = 120.0; submitViewport(); };
+    $("resetBtn").onclick = () => {
+      const [x, y] = lonLatTo3857(activeScene.lon, activeScene.lat);
+      cam.cx = x;
+      cam.cy = y;
+      cam.res = activeScene.res;
+      submitViewport();
+    };
+    $("scene").onchange = (e) => selectScene(e.target.value, true);
     $("applyBtn").onclick = submitViewport;
     $("resample").onchange = submitViewport;
     $("arena").onchange = submitViewport;
