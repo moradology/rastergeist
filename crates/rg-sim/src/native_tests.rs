@@ -2,7 +2,7 @@
 use super::*;
 use cogzilla_raster::{Affine2D, BandIndex, SampleValue};
 use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
-use rg_core::{PixelFormat, Rect};
+use rg_core::{PixelFormat, Rect, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
@@ -104,19 +104,18 @@ fn query(
         tiles,
         inputs,
         program: Program::compile(&expr).unwrap(),
-        output_format: PixelFormat::Rg32f,
+        output_format: PixelFormat::R32ui,
         have: Vec::new(),
         band_rows: 16,
     }
 }
 
-fn compare(
+// Validate the strip ABI and row sequence before assembling each tile's valid interior.
+fn native_strips(
     files: &[Vec<u8>],
     spec: &NativeQuerySpec,
     seed: u64,
-    scalar: impl Fn(&[Option<f32>]) -> Option<f32>,
-) -> QueryStats {
-    let indices: Vec<_> = files.iter().map(|file| parse_cog(file).unwrap()).collect();
+) -> (BTreeMap<u32, Vec<u8>>, QueryStats) {
     let mut net = SimNet::new(seed, 37, 2003);
     for (i, file) in files.iter().enumerate() {
         net.add_source(SourceId(i as u32), file.clone(), "v1");
@@ -151,11 +150,11 @@ fn compare(
                 (tile.valid_rect.width(), tile.valid_rect.height())
             );
             assert_eq!(row_count, spec.band_rows.min(tile_h - row_start));
-            assert_eq!(format, PixelFormat::Rg32f);
+            assert_eq!(format, PixelFormat::R32ui);
             assert_eq!(data.as_ptr().align_offset(4), 0);
             let out = results.entry(tile_id).or_default();
-            assert_eq!(out.len(), (row_start * tile_w * 8) as usize);
-            assert_eq!(data.len(), (row_count * tile_w * 8) as usize);
+            assert_eq!(out.len(), (row_start * tile_w * 4) as usize);
+            assert_eq!(data.len(), (row_count * tile_w * 4) as usize);
             out.extend_from_slice(&data);
             engine.release(token);
             Ok(())
@@ -163,6 +162,17 @@ fn compare(
         .unwrap();
     assert_eq!(stats.native.warp_calls, 0);
     assert_eq!(stats.native.warp_px, 0);
+    (results, stats)
+}
+
+fn compare(
+    files: &[Vec<u8>],
+    spec: &NativeQuerySpec,
+    seed: u64,
+    scalar: impl Fn(&[Option<f32>]) -> Option<f32>,
+) -> QueryStats {
+    let indices: Vec<_> = files.iter().map(|file| parse_cog(file).unwrap()).collect();
+    let (results, stats) = native_strips(files, spec, seed);
     for tile in &spec.tiles {
         let decoded: Vec<_> = spec
             .inputs
@@ -176,11 +186,11 @@ fn compare(
             })
             .collect();
         let out = &results[&tile.tile_id];
-        assert_eq!(out.len(), tile.valid_rect.area() as usize * 8);
+        assert_eq!(out.len(), tile.valid_rect.area() as usize * 4);
         let physical_width = indices[0].full_res().tile_width;
         let width = tile.valid_rect.width();
         let mut samples = vec![None; decoded.len()];
-        for (i, pair) in out.chunks_exact(8).enumerate() {
+        for (i, bytes) in out.chunks_exact(4).enumerate() {
             let x = i as u32 % width;
             let y = i as u32 / width;
             for (sample, band) in samples.iter_mut().zip(&decoded) {
@@ -193,19 +203,133 @@ fn compare(
                 });
             }
             let expected = scalar(&samples).filter(|v| v.is_finite());
+            let word = u32::from_le_bytes(bytes.try_into().unwrap());
+            let actual = r32ui::decode(word).map(f32::to_bits);
             assert_eq!(
-                &pair[..4],
-                &expected.unwrap_or(0.).to_le_bytes(),
+                actual,
+                expected.map(f32::to_bits),
                 "tile {} ({x},{y})",
                 tile.tile_id
-            );
-            assert_eq!(
-                &pair[4..],
-                &(if expected.is_some() { 1f32 } else { 0. }).to_le_bytes()
             );
         }
     }
     stats
+}
+
+#[test]
+fn identity_geotiff_preserves_bits_in_odd_corner_strips_and_warped_patches() {
+    use cogzilla_proj::CrsModel;
+    use rg_exec::OutputSpec;
+    use rg_kernel::ResampleMode;
+    use rg_plan::ReprojTarget;
+
+    // The bottom-right tile stores 32x32 samples but only 21x19 belong to the image.
+    const W: u32 = 53;
+    const H: u32 = 51;
+    const TILE: u32 = 32;
+    let values = [
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::from_bits(0x007f_ffff),
+        f32::MAX,
+        125.25,
+        2345.75,
+        4000.0,
+        -1.0,
+        -0.375,
+        0.625,
+        1.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let sample = |x, y| values[((y * W + x) as usize) % values.len()];
+    let corner = Rect::new(TILE, TILE, W, H);
+    let check_corner = |bytes: &[u8]| {
+        assert_eq!(bytes.len(), corner.area() as usize * 4);
+        for (i, texel) in bytes.chunks_exact(4).enumerate() {
+            let x = corner.x0 + i as u32 % corner.width();
+            let y = corner.y0 + i as u32 / corner.width();
+            let v = sample(x, y);
+            let word = u32::from_le_bytes(texel.try_into().unwrap());
+            assert_eq!(
+                r32ui::decode(word).map(f32::to_bits),
+                v.is_finite().then_some(v.to_bits()),
+                "pixel ({x},{y})"
+            );
+        }
+    };
+
+    for dtype in [GeoTiffSample::F32, GeoTiffSample::F64] {
+        let spec = GeoTiffSpec {
+            width: W,
+            height: H,
+            sample: dtype,
+            bands: 1,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: None,
+            bbox: [0., 0., f64::from(W), f64::from(H)],
+            epsg: 3857,
+        };
+        let options = GeoTiffWriteOptions {
+            tile_size: Some(TILE),
+            ..Default::default()
+        };
+        let file = write_geotiff_with_options(&spec, options, |buf| {
+            for y in 0..H {
+                for x in 0..W {
+                    let v = sample(x, y);
+                    match dtype {
+                        GeoTiffSample::F32 => buf.extend_from_slice(&v.to_le_bytes()),
+                        GeoTiffSample::F64 => buf.extend_from_slice(&f64::from(v).to_le_bytes()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        });
+        let cog = parse_cog(&file).unwrap();
+        let native = query(&cog, &[(1, 1)], vec![binding(0, 0)], Expr::band(0));
+        assert_eq!(native.tiles[0].valid_rect, corner);
+        let file = file.to_vec();
+        let (tiles, direct) = native_strips(std::slice::from_ref(&file), &native, 17);
+        assert_eq!((direct.native.rows, direct.native.strips), (19, 2));
+        check_corner(&tiles[&native.tiles[0].tile_id]);
+
+        // Nearest on the same pixel grid exercises warp assembly without mixing adjacent samples.
+        let target = ReprojTarget {
+            dst_crs: CrsModel::from_epsg(3857).unwrap(),
+            dst_pixel_to_crs: Affine2D::from_gdal([32., 1., 0., 19., 0., -1.]),
+            width: corner.width(),
+            height: corner.height(),
+            patch_size: 16,
+            resample_halo: 1,
+        };
+        let warped = QuerySpec {
+            inputs: vec![InputBinding::fixed(SourceId(0), 0, 0)],
+            window: Rect::new(0, 0, target.width, target.height),
+            reproj: Some(target),
+            resample: ResampleMode::Nearest,
+            program: Program::compile(&Expr::band(0)).unwrap(),
+            output: OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram: None,
+            },
+        };
+        let mut net = SimNet::new(17, 31, 257);
+        net.add_source(SourceId(0), file, "v1");
+        let (image, stats) = net
+            .run_query(&mut Engine::new(Config::default()), warped)
+            .unwrap();
+        assert!(stats.native.warp_calls > 0);
+        assert_eq!(stats.native.warp_px, corner.area());
+        check_corner(&image);
+    }
 }
 
 #[test]
@@ -491,7 +615,7 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
         &spec.tiles,
         &[],
         16,
-        PixelFormat::Rg32f,
+        PixelFormat::R32ui,
         1 << 20,
     )
     .unwrap();
@@ -545,7 +669,7 @@ fn resident_tiles_skip_fetch_eval_and_output() {
 #[test]
 fn held_tokens_backpressure_cancel_and_restart_at_exact_budget() {
     const BLOCK: usize = 64 * 64 * 2;
-    const STRIP: usize = 64 * 16 * 8;
+    const STRIP: usize = 64 * 16 * 4;
     let files = [single(64, 64, 7, Compression::None)];
     let cog = parse_cog(&files[0]).unwrap();
     let spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
@@ -702,7 +826,7 @@ fn tiles_progress_independently_while_each_row_sequence_is_contiguous() {
     let mut engine = register(
         &files,
         Config {
-            arena_bytes: 2 * 64 * 64 * 2 + 64 * 16 * 8,
+            arena_bytes: 2 * 64 * 64 * 2 + 64 * 16 * 4,
             coalesce_max_span_bytes: 1,
             ..Config::default()
         },

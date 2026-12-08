@@ -88,6 +88,27 @@ impl WorkBudget {
     pub const UNLIMITED: Self = Self(u64::MAX);
 }
 
+/// Little-endian R32UI texels preserve every finite binary32 value, including signed zero.
+pub mod r32ui {
+    pub const NODATA: u32 = 0;
+    pub const XOR_MASK: u32 = 0x7f80_0000;
+
+    #[inline]
+    pub const fn encode(v: f32) -> u32 {
+        if v.is_finite() {
+            v.to_bits() ^ XOR_MASK
+        } else {
+            NODATA
+        }
+    }
+
+    /// Decode a word produced by the encoder or a zero-initialized texture.
+    #[inline]
+    pub fn decode(word: u32) -> Option<f32> {
+        (word != NODATA).then(|| f32::from_bits(word ^ XOR_MASK))
+    }
+}
+
 /// Output fragment pixel format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -96,16 +117,15 @@ pub enum PixelFormat {
     Rgba8,
     /// Raw little-endian f32 scalar values (4 bytes/pixel).
     F32,
-    /// Little-endian (finite value, validity) float pair.
-    Rg32f,
+    /// Native tile word in the little-endian [`r32ui`] encoding.
+    R32ui = 3, // WASM strip ABI. Tag 2 belonged to the old two-word format.
 }
 
 impl PixelFormat {
     #[inline]
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
-            Self::Rgba8 | Self::F32 => 4,
-            Self::Rg32f => 8,
+            Self::Rgba8 | Self::F32 | Self::R32ui => 4,
         }
     }
 }

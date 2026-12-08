@@ -457,7 +457,7 @@ impl Engine {
             inputs,
             program,
             OutputSpec {
-                format: PixelFormat::Rg32f,
+                format: PixelFormat::R32ui,
                 ramp: None,
                 histogram: None,
             },
@@ -1661,8 +1661,8 @@ impl Engine {
                             PixelFormat::Rgba8 => {
                                 self.frame.pack_rgba8(out_reg, chunk_len, &ramp, dst_slice);
                             }
-                            PixelFormat::Rg32f => {
-                                self.frame.pack_rg32f(out_reg, chunk_len, dst_slice)
+                            PixelFormat::R32ui => {
+                                self.frame.pack_r32ui(out_reg, chunk_len, dst_slice)
                             }
                             PixelFormat::F32 => {
                                 self.frame.pack_f32(out_reg, chunk_len, dst_slice);
@@ -1706,8 +1706,8 @@ impl Engine {
                             PixelFormat::Rgba8 => {
                                 self.frame.pack_rgba8(out_reg, chunk_len, &ramp, dst_slice);
                             }
-                            PixelFormat::Rg32f => {
-                                self.frame.pack_rg32f(out_reg, chunk_len, dst_slice)
+                            PixelFormat::R32ui => {
+                                self.frame.pack_r32ui(out_reg, chunk_len, dst_slice)
                             }
                             PixelFormat::F32 => {
                                 self.frame.pack_f32(out_reg, chunk_len, dst_slice);
