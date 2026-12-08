@@ -1556,12 +1556,9 @@ export class NativeRenderer {
     const shiftX = kx ? kx * pan.spanX / width : 0, shiftY = ky ? ky * pan.spanY / height : 0;
     const viewX0 = pan.ax0 + shiftX, viewY0 = pan.ay0 + shiftY;
     const viewX1 = pan.ax1 + shiftX, viewY1 = pan.ay1 + shiftY;
-    const exactTolX = 1e-12 * Math.max(1, Math.abs(x0), Math.abs(x1), pan.spanX);
-    const exactTolY = 1e-12 * Math.max(1, Math.abs(y0), Math.abs(y1), pan.spanY);
-    const exactMatch = Math.abs(viewX0 - x0) <= exactTolX && Math.abs(viewX1 - x1) <= exactTolX
-      && Math.abs(viewY0 - y0) <= exactTolY && Math.abs(viewY1 - y1) <= exactTolY;
-    const subpixel = !(Math.abs(fx - kx) <= PAN_EPS && Math.abs(fy - ky) <= PAN_EPS);
-    // Settling or exact readback requires exact bounds (no PAN_EPS residual).
+    const exactMatch = viewX0 === x0 && viewY0 === y0 && viewX1 === x1 && viewY1 === y1;
+    const subpixel = !exactMatch;
+    // Settling or exact readback requires bit-identical bounds (zero tolerance at any zoom).
     if (exact && !exactMatch) return { miss: "settle" };
     if (Math.abs(kx - pan.kx) >= width || Math.abs(ky - pan.ky) >= height) return { miss: "jump" };
     // Polar-cap row parity: verify the translated cap scissor matches the direct

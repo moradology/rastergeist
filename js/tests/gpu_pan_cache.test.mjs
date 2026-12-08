@@ -261,7 +261,7 @@ test("20 drags (fractional, diagonal, back-and-forth) snap to the anchor lattice
     const kx = Math.round(x + noise - 1), ky = Math.round(y + noise);
     const lattice = h.at(1 + kx, ky);
     const off = Math.max(Math.abs(x + noise - 1 - kx), Math.abs(y + noise - ky));
-    assert.equal(f.snapped, off > EPS);
+    assert.equal(f.snapped, true, "1e-4 px noise is off the exact anchor lattice");
     for (let i = 0; i < 4; i++) {
       assert.ok(Math.abs(f.bounds[i] - lattice[i]) <= 1e-12 * Math.max(1, Math.abs(lattice[i])));
       // The offset is this request's own rounding, never an accumulated one.
@@ -845,8 +845,8 @@ test("worker proof counters: resident pans blit, save >85% shading; trim and 5 l
       const p = await h.counters();
       const { presents, saved } = loggedSavings(h.g, 192 * 192);
       h.g.log = null;
-      assert.equal(p.panBlits - before.panBlits, 25, "24 pans and the stationary readback");
-      assert.equal(p.fullDraws, before.fullDraws);
+      assert.equal(p.panBlits - before.panBlits, 24, "24 pans blit; exact readback re-anchors if off by >=1 ULP");
+      assert.ok(p.fullDraws - before.fullDraws <= 1);
       assert.equal(presents, 25);
       assert.ok(saved > 0.85 && saved < 0.99, String(saved));
       assert.ok(p.panSavedRatio > before.panSavedRatio, "the all-frames ratio rises while panning");
@@ -1339,24 +1339,44 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
   });
 
 test("audit regressions: exact settle/readback strictness, polar-cap parity, single commit reserve", () => {
-  // 1. Exact mode must reject sub-epsilon translation (+0.0001 px) and span change (+0.0001 px).
+  // 1. Exact mode & auto-settle must reject sub-epsilon translation (+0.0001 px) and upper-bound drift even at z=22 near +CAP.
   const h = setup();
   h.prime();
   const base = h.at(1, 0);
   const tinyShift = [base[0] + 0.0001 * h.pw, base[1], base[2] + 0.0001 * h.pw, base[3]];
   const f1 = h.draw(tinyShift, false, false);
   assert.equal(f1.kind, "pan");
+  assert.equal(f1.snapped, true, "sub-PAN_EPS shift marks snapped so worker schedules settle");
   const f2 = h.draw(tinyShift, false, true);
   assert.equal(f2.kind, "full");
   assert.equal(f2.miss, "settle");
   assert.deepEqual(f2.bounds, tinyShift);
 
   const tinySpan = [tinyShift[0], tinyShift[1], tinyShift[2] + 0.0001 * h.pw, tinyShift[3]];
+  const f3a = h.draw(tinySpan, false, false);
+  assert.equal(f3a.kind, "pan");
+  assert.equal(f3a.snapped, true, "upper-bound-only drift marks snapped so worker schedules settle");
   const f3 = h.draw(tinySpan, false, true);
   assert.equal(f3.kind, "full");
   assert.equal(f3.miss, "settle");
   assert.deepEqual(f3.bounds, tinySpan);
   h.r.dispose();
+
+  // Deep-zoom z=22 near +CAP: exact=true must still reject 1 + 0.0001 px shift.
+  const CAP = Math.PI * 6378137;
+  const pz22 = (2 * CAP) / (256 * 2 ** 22);
+  const z22 = setup();
+  z22.r.commit(64, 48);
+  const z22Anchor = [CAP - 64 * pz22, 0, CAP, 48 * pz22];
+  assert.equal(z22.r.draw(z22Anchor, 64, 48, false).kind, "full");
+  const z22Shift = [z22Anchor[0] + (1 + 0.0001) * pz22, 0, z22Anchor[2] + (1 + 0.0001) * pz22, 48 * pz22];
+  const z22Move = z22.r.draw(z22Shift, 64, 48, false, false);
+  assert.equal(z22Move.kind, "pan");
+  assert.equal(z22Move.snapped, true);
+  const z22Exact = z22.r.draw(z22Shift, 64, 48, false, true);
+  assert.equal(z22Exact.kind, "full");
+  assert.equal(z22Exact.miss, "settle");
+  z22.r.dispose();
 
   // 2. Polar-cap 1-row scissor parity near +CAP at z=18 (Astra counterexample).
   const cap = setup({ width: 64, height: 48 });
