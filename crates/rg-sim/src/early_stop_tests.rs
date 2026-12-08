@@ -272,10 +272,11 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
 }
 
 #[test]
-fn native_display_gutter_and_histogram_only_blocks_keep_the_whole_horizon() {
-    // Native tiles are GPU-resident only when physically complete; gutters and
-    // HistogramOnly analytics read those same tiles. Even a bottom-edge tile whose valid
-    // rect ends inside the block (rows past it are TIFF padding) keeps the full horizon.
+fn native_display_blocks_keep_the_whole_horizon_and_histogram_only_reads_valid_rows() {
+    // Displayed native tiles are GPU-resident only when physically complete (gutters
+    // sample those textures), so even a bottom-edge tile whose valid rect ends inside the
+    // block keeps the full horizon. HistogramOnly units of resident tiles count valid
+    // pixels only and stop above the TIFF padding.
     let file = cog_file(300, 300, 256, Compression::Deflate, Predictor::HorizontalInt);
     let cog = parse_cog(&file).unwrap();
     let sources = BTreeMap::from([(SRC, cog)]);
@@ -303,7 +304,13 @@ fn native_display_gutter_and_histogram_only_blocks_keep_the_whole_horizon() {
         .unwrap();
         assert_eq!(plan.blocks.len(), 4);
         for block in plan.blocks.values() {
-            assert_eq!(block.needed_rows, block.spec.height, "{block:?}");
+            // Bottom-edge tiles hold 300 - 256 = 44 valid rows above the padding.
+            let valid = if block.key.block_idx >= 2 { 44 } else { 256 };
+            let want = match mode {
+                NativeTileMode::Display => block.spec.height,
+                _ => valid,
+            };
+            assert_eq!(block.needed_rows, want, "{mode:?} {block:?}");
         }
     }
 }
@@ -400,6 +407,9 @@ struct Host {
     canvas: Vec<u8>,
     strips: Vec<(u32, u32, Vec<u8>)>,
     done: Option<QueryStats>,
+    /// Keep emitted fragments instead of releasing them (arena backpressure).
+    hold: bool,
+    held: Vec<rg_core::FragToken>,
 }
 
 impl Host {
@@ -412,6 +422,8 @@ impl Host {
             canvas: Vec::new(),
             strips: Vec::new(),
             done: None,
+            hold: false,
+            held: Vec::new(),
         }
     }
 
@@ -444,7 +456,11 @@ impl Host {
                         let at = (rect.y0 as usize + i) * w + rect.x0 as usize * 4;
                         self.canvas[at..at + fw].copy_from_slice(row);
                     }
-                    engine.release(token);
+                    if self.hold {
+                        self.held.push(token);
+                    } else {
+                        engine.release(token);
+                    }
                 }
                 Action::NativeStrip {
                     row_start,
@@ -795,4 +811,70 @@ fn a_shared_range_stops_counting_as_foreground_once_its_new_blocks_stop() {
     // Done arrived long before tile 0's last byte.
     let start = parse_cog(&host.file).unwrap().full_res().tile_offsets[0];
     assert!(start + 64 + fed < tile0_end / 2, "waited for {fed} skipped bytes");
+}
+
+#[test]
+fn multiplexed_first_paint_never_splits_an_early_stop_block() {
+    // Over HTTP/2 the first visible tile may get two readers: a prefix GET for its first
+    // row band and a suffix GET for the rest. A block that stops at its horizon must not
+    // get the suffix reader. With early stop off the same view still splits.
+    let file = cog_file(512, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let cog = parse_cog(&file).unwrap();
+    let ifd = cog.full_res();
+    let tile0 = (ifd.tile_offsets[0], u64::from(ifd.tile_byte_counts[0]));
+    let block_starts: Vec<u64> = ifd.tile_offsets.to_vec();
+    let window = Rect::new(0, 0, 512, 16);
+    for early_stop in [true, false] {
+        let mut engine = Engine::new(Config {
+            early_stop,
+            ..Config::default()
+        });
+        engine.register_source_index(SRC, cog.clone());
+        engine.set_transport(SRC, 0, rg_exec::Transport::Multiplexed);
+        let mut host = Host::new(file.clone());
+        host.submit(&mut engine, window);
+        let gets: Vec<(u64, u64)> = host.live.values().map(|&(start, end, _)| (start, end)).collect();
+        let suffix = gets.iter().any(|&(start, _)| !block_starts.contains(&start));
+        assert_eq!(suffix, !early_stop, "{gets:?}");
+        if early_stop {
+            // The first tile has its own GET, ending at its last byte.
+            assert!(gets.contains(&(tile0.0, tile0.0 + tile0.1)), "{gets:?}");
+        }
+        let stats = host.run(&mut engine, 1024);
+        assert_eq!(stats.early_stop.early_stop_blocks, if early_stop { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn a_partial_block_survives_an_admission_that_cannot_proceed() {
+    // The arena holds exactly one 128 KiB block plus one 16 KiB fragment. The host keeps
+    // the shallow view's fragment, so the deeper view cannot be admitted: the cached
+    // partial block must stay (uncounted) rather than be dropped for a re-fetch that
+    // cannot start. A shallow view submitted next is then served without any GET.
+    let file = cog_file(256, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let mut engine = Engine::new(Config {
+        arena_bytes: 256 * 256 * 2 + 256 * 16 * 4,
+        ..Config::default()
+    });
+    engine.register_source_index(SRC, parse_cog(&file).unwrap());
+    let mut host = Host::new(file);
+    host.hold = true;
+    host.submit(&mut engine, Rect::new(0, 0, 256, 16));
+    let first = host.run(&mut engine, 500);
+    assert_eq!(first.early_stop.rows_saved, 240);
+    assert_eq!(host.held.len(), 1);
+
+    host.submit(&mut engine, Rect::new(0, 0, 256, 256));
+    assert!(host.live.is_empty(), "admission is blocked by the held fragment");
+    host.hold = false;
+    host.submit(&mut engine, Rect::new(0, 0, 256, 16));
+    for token in std::mem::take(&mut host.held) {
+        engine.release(token);
+    }
+    host.poll(&mut engine);
+    let warm = host.done.take().expect("served from the cached partial block");
+    assert_eq!(mismatched_rows(host.window, &host.canvas), Vec::<u32>::new());
+    assert_eq!(warm.http_block_fetches, 0);
+    assert_eq!(warm.early_stop.partial_refetches, 0);
+    assert!(host.live.is_empty() && host.cancels.len() == 1);
 }

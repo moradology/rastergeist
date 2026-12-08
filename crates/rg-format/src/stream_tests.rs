@@ -752,11 +752,9 @@ fn early_stop_is_bit_exact_for_every_codec_and_predictor() {
                         let buf = dec.into_buffer();
                         let limit = stop as usize * stride;
                         assert_eq!(&buf[..limit], &raw[..limit]);
-                        // Nothing past the horizon was decoded or un-predicted. LZW may
-                        // land the single phrase (<= 4096 bytes, 8-byte stores) that
-                        // crossed it; that phrase is never published.
-                        let slack = if codec == Compression::Lzw { 4096 + 8 } else { 0 };
-                        for (i, &b) in buf.iter().enumerate().skip(limit + slack) {
+                        // Nothing past the horizon was written or un-predicted, by any
+                        // codec: a phrase or block crossing it is cut at the horizon.
+                        for (i, &b) in buf.iter().enumerate().skip(limit) {
                             assert_eq!(b, 0, "{codec:?} {predictor:?} stop {stop}: byte {i}");
                         }
                     }
@@ -904,4 +902,101 @@ fn deflate_top_window_inflates_a_small_fraction_of_the_stream() {
     assert_eq!(dec.watermark(), 64);
     let at = stopped_at.unwrap();
     assert!(at * 4 < bytes.len(), "stopped at {at}/{}", bytes.len());
+}
+
+/// Block count of a single Zstd frame without a dictionary.
+fn zstd_blocks(frame: &[u8]) -> usize {
+    let fhd = frame[4];
+    let single = fhd & 0x20 != 0;
+    let fcs = [usize::from(single), 2, 4, 8][usize::from(fhd >> 6)];
+    let mut at = 5 + usize::from(!single) + [0, 1, 2, 4][usize::from(fhd & 3)] + fcs;
+    let mut blocks = 0;
+    loop {
+        let h = u32::from_le_bytes([frame[at], frame[at + 1], frame[at + 2], 0]);
+        let size = (h >> 3) as usize;
+        let body = if (h >> 1) & 3 == 1 { 1 } else { size };
+        blocks += 1;
+        at += 3 + body;
+        if h & 1 != 0 {
+            return blocks;
+        }
+    }
+}
+
+#[test]
+fn zstd_stops_inside_a_single_block_at_the_horizon() {
+    // A 256x256 uint16 tile is exactly one 128 KiB Zstd block. A 16-row horizon must stop
+    // ruzstd's sequence execution (or RLE fill, or raw copy) at 16 rows, not regenerate
+    // the whole block and slice it afterwards.
+    let spec = BlockSpec {
+        predictor: Predictor::HorizontalInt,
+        sample_type: SampleType::Uint16,
+        ..spec(Compression::Zstd, 256, 256)
+    };
+    let stride = spec.row_stride_bytes().unwrap();
+    let total = spec.total_decoded_bytes().unwrap();
+    assert_eq!(total, 128 * 1024);
+    let mut noise = 0x2545_f491_4f6c_dd1d_u64;
+    let compressed: Vec<u8> = samples(total);
+    let raw_block: Vec<u8> = (0..total).map(|_| xorshift64(&mut noise) as u8).collect();
+    let rle_block = vec![7u8; total];
+    for (name, filtered) in [("compressed", compressed), ("raw", raw_block), ("rle", rle_block)] {
+        let bytes = ::zstd::bulk::compress(&filtered, 3).unwrap();
+        assert_eq!(zstd_blocks(&bytes), 1, "{name}");
+        let mut expected = filtered.clone();
+        for row in expected.chunks_exact_mut(stride) {
+            undo_horizontal_predictor(row, spec.sample_type, 1, spec.byte_order).unwrap();
+        }
+        for (stop, chunk) in [(16, bytes.len()), (16, 97), (1, bytes.len()), (255, 4096)] {
+            let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(stop));
+            for part in bytes.chunks(chunk) {
+                dec.push_bytes(part).unwrap();
+            }
+            assert_eq!(dec.finish().unwrap(), stop, "{name}");
+            let StreamBlockDecoder::Zstd(z) = &dec else { unreachable!() };
+            let limit = stop as usize * stride;
+            assert_eq!(z.regenerated, limit, "{name} stop {stop}: regenerated past the horizon");
+            assert_eq!(dec.rows_bytes(0..stop), &expected[..limit], "{name} stop {stop}");
+            assert!(dec.into_buffer()[limit..].iter().all(|&b| b == 0));
+        }
+        let mut full = StreamBlockDecoder::new(spec).unwrap();
+        full.push_bytes(&bytes).unwrap();
+        assert_eq!(full.finish().unwrap(), 256);
+        let StreamBlockDecoder::Zstd(z) = &full else { unreachable!() };
+        assert_eq!(z.regenerated, total, "{name}");
+        assert_eq!(full.into_buffer(), expected);
+    }
+}
+
+#[test]
+fn lzw_cuts_a_phrase_that_crosses_the_horizon() {
+    // Periodic, never-zero bytes grow long LZW phrases (and KwKwK codes), so most
+    // horizons fall inside a phrase. Not one byte may land past the horizon.
+    for predictor in [Predictor::None, Predictor::HorizontalInt] {
+        let spec = BlockSpec {
+            predictor,
+            ..spec(Compression::Lzw, 61, 128)
+        };
+        let raw: Vec<u8> = (0..spec.total_decoded_bytes().unwrap())
+            .map(|i| (i % 251) as u8 + 1)
+            .collect();
+        let bytes = encode(Compression::Lzw, &predict(spec, &raw));
+        let stride = spec.row_stride_bytes().unwrap();
+        for stop in 1..128 {
+            for chunk in [1, 13, bytes.len()] {
+                let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(stop));
+                for part in bytes.chunks(chunk) {
+                    dec.push_bytes(part).unwrap();
+                }
+                assert_eq!(dec.finish().unwrap(), stop);
+                let limit = stop as usize * stride;
+                let buf = dec.into_buffer();
+                assert_eq!(&buf[..limit], &raw[..limit], "{predictor:?} stop {stop}");
+                assert!(
+                    buf[limit..].iter().all(|&b| b == 0),
+                    "{predictor:?} stop {stop} chunk {chunk}: bytes past the horizon"
+                );
+            }
+        }
+    }
 }

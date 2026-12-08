@@ -1427,6 +1427,8 @@ function runQuery(msg) {
 
   const t0 = performance.now();
   wasmCpuMs = 0;
+  // The engine stamps its timeline (first emit, coarse coverage, completion) on this clock.
+  wasm.rg_set_clock_ms?.(handle, t0);
 
   let qid = 0;
   if (isRgb) {
@@ -1719,6 +1721,7 @@ function runQuery(msg) {
       // macrotask. Camera messages and rAF run in between.
       const spent = slice.exhausted;
       const pollStart = performance.now();
+      wasm.rg_set_clock_ms?.(handle, performance.now());
       const code = wasm.rg_poll(handle, spent ? 0n : 1_000_000n);
       const pollMs = performance.now() - pollStart;
       wasmCpuMs += pollMs;
@@ -1873,6 +1876,11 @@ function runQuery(msg) {
           stats.fetchesCancelled = Number(es[3]);
           stats.bytesCancelled = Number(es[4]);
           stats.partialRefetches = Number(es[5]);
+        }
+        if (wasm.rg_last_timeline?.(handle, statsPtr)) {
+          const [first, coarse, complete] = new Float64Array(memory.buffer, statsPtr, 3);
+          const ms = (v) => (Number.isNaN(v) ? null : v);
+          stats.timeline = { firstEmitMs: ms(first), coarseCoverageMs: ms(coarse), completeMs: ms(complete) };
         }
         const nbins = wasm.rg_last_histogram(handle, histPtr, 64);
         const histogram = Array.from(new Uint32Array(memory.buffer, histPtr, nbins));
@@ -2076,6 +2084,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         const n = run ? Math.min(owned, run.maxSlice) : available;
         new Uint8Array(memory.buffer, ingestPtr, n).set(value.subarray(pos, pos + n));
         const ingestStart = performance.now();
+        wasm.rg_set_clock_ms?.(handle, ingestStart);
         const ok = wasm.rg_ingest_bytes(handle, fetchId, ingestPtr, n);
         const ingestMs = performance.now() - ingestStart;
         wasmCpuMs += ingestMs;

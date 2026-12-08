@@ -461,6 +461,46 @@ function mosaicManifest(records, size = 4) {
   return bytes;
 }
 
+test("a partially uploaded native tile is never resident and the next pan re-streams it from row 0", () => {
+  // A run retired mid-tile (cancelled, superseded or failed) leaves a texture with only
+  // its first rows. It must not be offered to the engine as resident, so the next pan's
+  // query plans every strip of it again, and those strips must be accepted.
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  const size = 32, half = size / 2;
+  const strip = (id, tx, row, rows, base) => r.upload(
+    [1, id, 0, tx, 0, row, rows, size, size, 3],
+    Uint32Array.from({ length: rows * size }, (_, i) => base + row * size + i),
+  );
+  r.manifest(manifest(0, size, 8)); // underlay 1/0/0; fine 0/1/0, 0/2/0, 0/3/0
+  r.streaming = true;
+  assert.ok(strip(2, 2, 0, half, 1000)); // 0/2/0: first half only
+  assert.ok(strip(3, 3, 0, half, 5000)); // 0/3/0: whole tile
+  assert.ok(strip(3, 3, half, half, 5000));
+  r.commit();
+  const partial = r.tiles.get("0/2/0"), whole = r.tiles.get("0/3/0");
+  assert.ok(!partial.complete);
+  assert.equal(whole.complete, true);
+  assert.deepEqual(r.have(), [0, 3, 0], "only the fully uploaded tile is resident");
+
+  // Pan by one tile: 0/2/0 is now id 1 and 0/3/0 id 2, and the engine re-sends 0/2/0.
+  r.manifest(manifest(1, size, 8));
+  assert.equal(r.visible[1], partial, "the texture allocation is reused");
+  assert.throws(() => strip(1, 2, half, half, 1000), /row sequence/, "no resume mid-tile");
+  assert.ok(strip(1, 2, 0, half, 9000));
+  assert.ok(strip(1, 2, half, half, 9000));
+  assert.deepEqual(
+    Array.from(partial.values.subarray(0, 3)).concat(Array.from(partial.values.subarray(-1))),
+    [9000, 9001, 9002, 9000 + size * size - 1],
+    "the re-streamed rows replace the stale partial upload",
+  );
+  r.commit();
+  assert.equal(partial.complete, true);
+  assert.deepEqual(r.have().length, 6);
+  r.dispose();
+  assert.equal(g.live.size, 0);
+});
+
 test("mosaic tiles share the ledger, key residency by scene and resolve the drawn painter", () => {
   const g = gpu(), gl = g.gl;
   const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));

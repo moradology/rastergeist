@@ -48,11 +48,15 @@ test("a shallow window stops at its row horizon and cancels the range tail", { s
   const handle = wasm.rg_engine_new(16 << 20, 16);
   const scratch = wasm.rg_alloc(64);
   const ingest = wasm.rg_alloc(4096);
+  // A deterministic host clock: 1000 ms at submission, +1 ms per poll.
+  let now = 1000;
+  wasm.rg_set_clock_ms(handle, now);
   assert.ok(wasm.rg_submit_single_band(handle, 0, 0, 0, 0, 0, TILE, 16, 0, 2000, 0) > 0);
 
   const live = new Map(); // id -> { cursor, end, headers }
   let cancelled = null, done = false, emitted = 0;
   for (let guard = 0; guard < 100_000 && !done; guard++) {
+    wasm.rg_set_clock_ms(handle, ++now);
     const code = wasm.rg_poll(handle, 1_000_000n);
     if (code === 1) {
       wasm.rg_last_fetch_info(handle, scratch);
@@ -98,5 +102,11 @@ test("a shallow window stops at its row horizon and cancels the range tail", { s
   const [blocks, rowsSaved, rowsDecoded, fetches, bytes, refetches] = Array.from(new BigUint64Array(mem(), scratch, 6), Number);
   assert.deepEqual({ blocks, rowsSaved, rowsDecoded, fetches, refetches }, { blocks: 1, rowsSaved: 240, rowsDecoded: 16, fetches: 1, refetches: 0 });
   assert.equal(bytes, tileBytes - delivered);
+
+  assert.equal(wasm.rg_last_timeline(handle, scratch), 1);
+  const [firstEmit, coarse, complete] = new Float64Array(mem(), scratch, 3);
+  assert.ok(firstEmit > 0 && firstEmit <= complete, `${firstEmit} / ${complete}`);
+  assert.equal(complete, now - 1000, "Done is stamped on the last poll's clock");
+  assert.ok(Number.isNaN(coarse), "a window query has no coarse underlay");
   wasm.rg_engine_free(handle);
 });

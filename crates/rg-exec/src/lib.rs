@@ -1080,12 +1080,13 @@ impl Engine {
                     (!u.histogram_only
                         && u.output_rect.y1 == t.valid_rect.height()
                         && q.completed_units.contains(&u.id)
-                        // A block settled at a row horizon counts only if it holds
-                        // every row this tile reads (all valid rows).
+                        // GPU residency needs the physically complete block. A block
+                        // settled at a shorter row horizon never qualifies, whatever
+                        // the plan says.
                         && u.deps.iter().all(|d| {
                             self.blocks.get(&d.block).is_none_or(|b| {
-                                matches!(b.state, BlockState::Complete { .. })
-                                    && b.state.watermark() >= d.row_end
+                                matches!(b.state, BlockState::Complete { rows, spec, .. }
+                                    if rows == spec.height)
                             })
                         }))
                     .then_some(t.tile_id)
@@ -2555,21 +2556,29 @@ impl Engine {
                 )
             };
 
-            for (block, ..) in &missing {
-                if self.blocks.contains_key(&block.key) {
-                    self.drop_partial_block(block.key);
-                }
-            }
             let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, ..)| {
                 sum.checked_add(spec.total_decoded_bytes()?)
                     .ok_or(FormatError::BlockTooLarge)
             })?;
             let total_needed = needed_block_bytes.saturating_add(headroom);
+            // Stale partial blocks among `missing` are replaced, so their bytes come back.
+            let reclaimed: usize = missing
+                .iter()
+                .filter_map(|(block, ..)| self.blocks.get(&block.key))
+                .map(|cb| cb.state.allocated_bytes())
+                .sum();
+            let net_needed = total_needed.saturating_sub(reclaimed);
 
-            // Protect this unit's already-resident deps so eviction never drops a block we assume is present!
-            if total_needed > self.cfg.arena_bytes.saturating_sub(self.arena_used) {
-                if !self.evict_for(total_needed, order_idx, &all_deps) {
-                    break;
+            // Protect this unit's already-resident deps so eviction never drops a block we
+            // assume is present. Admission must be feasible before a partial block is dropped.
+            if net_needed > self.cfg.arena_bytes.saturating_sub(self.arena_used)
+                && !self.evict_for(net_needed, order_idx, &all_deps)
+            {
+                break;
+            }
+            for (block, ..) in &missing {
+                if self.blocks.contains_key(&block.key) {
+                    self.drop_partial_block(block.key);
                 }
             }
 

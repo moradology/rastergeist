@@ -384,16 +384,30 @@ export interface RunStats {
   unitsEmitted: number;
   peakArenaBytes: number;
   /** Blocks settled at their row horizon instead of their full height. */
-  earlyStopBlocks: number;
+  earlyStopBlocks?: number;
   /** Rows never inflated or predictor-reversed because no output reads them. */
-  rowsSaved: number;
-  rowsDecoded: number;
+  rowsSaved?: number;
+  /** Rows actually inflated and predictor-reversed across every block the run settled. */
+  rowsDecoded?: number;
   /** HTTP ranges cancelled once every block they carried reached its horizon. */
-  fetchesCancelled: number;
-  bytesCancelled: number;
+  fetchesCancelled?: number;
+  /**
+   * Requested bytes of those ranges the engine had not yet received at cancellation.
+   * Bytes already in flight on the wire may still arrive and are discarded.
+   */
+  bytesCancelled?: number;
   /** Cached partial blocks re-fetched because a deeper view needed more rows. */
-  partialRefetches: number;
-  [key: string]: number;
+  partialRefetches?: number;
+  /** Engine milestones on the worker clock, relative to submission. */
+  timeline?: RunTimeline;
+  [key: string]: number | RunTimeline | undefined;
+}
+export interface RunTimeline {
+  /** First screen fragment or native strip. */
+  firstEmitMs: number | null;
+  /** Every coarse underlay unit drawn (native camera and mosaic views); otherwise null. */
+  coarseCoverageMs: number | null;
+  completeMs: number | null;
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
 export interface ViewportSketch {

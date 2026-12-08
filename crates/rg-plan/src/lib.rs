@@ -198,9 +198,10 @@ pub struct PlannedBlock {
     pub use_positions: Vec<usize>,
     /// Exact row horizon: `max(dep.row_end)` over every unit that reads this block,
     /// including resampling halos. Rows at or past it are never read by this plan, so a
-    /// decoder may stop there. Native tile blocks (display, gutter source, or
-    /// `HistogramOnly` analytics) always use the whole block height: GPU residency is
-    /// granted only to physically complete, validated blocks.
+    /// decoder may stop there. Blocks of displayed native tiles (which also source the
+    /// GPU gutters) use the whole block height: GPU residency is granted only to
+    /// physically complete, validated blocks. `HistogramOnly` units of already-resident
+    /// tiles read their valid rows only.
     pub needed_rows: u32,
 }
 
@@ -654,10 +655,11 @@ impl Plan {
                 }
                 let row_end = y_end - ty * th;
                 // A native GPU tile becomes resident across queries only once its block is
-                // physically complete and validated (trailer and checksum included), so its
-                // horizon is the whole block. Native gutters and analytics-only units read
-                // the same resident tiles.
-                let horizon = if native_tile.is_some() {
+                // physically complete and validated (trailer and checksum included), so a
+                // displayed tile's horizon is the whole block (gutters sample those same
+                // textures). A HistogramOnly unit serves a tile that is already resident and
+                // reads only its valid rows, never the TIFF padding below them.
+                let horizon = if native_tile.is_some() && format.is_some() {
                     spec.height
                 } else {
                     row_end

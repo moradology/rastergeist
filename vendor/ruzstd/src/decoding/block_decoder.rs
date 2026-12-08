@@ -12,7 +12,7 @@ use crate::decoding::errors::{
     DecompressBlockError,
 };
 use crate::decoding::scratch::DecoderScratch;
-use crate::decoding::sequence_execution::execute_sequences;
+use crate::decoding::sequence_execution::execute_sequences_prefix;
 use crate::io::Read;
 
 pub struct BlockDecoder {
@@ -39,9 +39,24 @@ impl BlockDecoder {
     pub fn decode_block_content(
         &mut self,
         header: &BlockHeader,
+        workspace: &mut DecoderScratch,
+        source: impl Read,
+    ) -> Result<u64, DecodeBlockContentError> {
+        self.decode_block_content_prefix(header, workspace, source, usize::MAX)
+            .map(|(read, _)| read)
+    }
+
+    /// Decode a block but produce at most `output_limit` bytes of it. RLE fills, raw copies
+    /// and sequence execution all stop at the limit. Returns the bytes read from `source`
+    /// and whether the block was cut short; a cut block leaves the frame unusable, and a
+    /// cut raw block's remaining payload is left unread in `source`.
+    pub fn decode_block_content_prefix(
+        &mut self,
+        header: &BlockHeader,
         workspace: &mut DecoderScratch, //reuse this as often as possible. Not only if the trees are reused but also reuse the allocations when building new trees
         mut source: impl Read,
-    ) -> Result<u64, DecodeBlockContentError> {
+        output_limit: usize,
+    ) -> Result<(u64, bool), DecodeBlockContentError> {
         match self.internal_state {
             DecoderState::ReadyToDecodeNextBody => { /* Happy :) */ }
             DecoderState::Failed => return Err(DecodeBlockContentError::DecoderStateIsFailed),
@@ -65,25 +80,28 @@ impl BlockDecoder {
                         source: err,
                     }
                 })?;
+                let size = header.decompressed_size as usize;
                 workspace
                     .buffer
-                    .extend_and_fill(buf[0], header.decompressed_size as usize);
+                    .extend_and_fill(buf[0], size.min(output_limit));
 
                 self.internal_state = DecoderState::ReadyToDecodeNextHeader;
 
-                Ok(1)
+                Ok((1, size > output_limit))
             }
             BlockType::Raw => {
+                let size = header.decompressed_size as usize;
+                let take = size.min(output_limit);
                 workspace
                     .buffer
-                    .extend_from_reader(&mut source, header.decompressed_size as usize)
+                    .extend_from_reader(&mut source, take)
                     .map_err(|err| DecodeBlockContentError::ReadError {
                         step: block_type,
                         source: err,
                     })?;
 
                 self.internal_state = DecoderState::ReadyToDecodeNextHeader;
-                Ok(u64::from(header.decompressed_size))
+                Ok((take as u64, size > output_limit))
             }
 
             BlockType::Reserved => {
@@ -91,10 +109,11 @@ impl BlockDecoder {
             }
 
             BlockType::Compressed => {
-                self.decompress_block(header, workspace, source, max_block_len)?;
+                let cut =
+                    self.decompress_block(header, workspace, source, max_block_len, output_limit)?;
 
                 self.internal_state = DecoderState::ReadyToDecodeNextHeader;
-                Ok(u64::from(header.content_size))
+                Ok((u64::from(header.content_size), cut))
             }
         }
     }
@@ -112,7 +131,8 @@ impl BlockDecoder {
         workspace: &mut DecoderScratch, //reuse this as often as possible. Not only if the trees are reused but also reuse the allocations when building new trees
         mut source: impl Read,
         max_block_decoded_len: usize,
-    ) -> Result<(), DecompressBlockError> {
+        output_limit: usize,
+    ) -> Result<bool, DecompressBlockError> {
         workspace
             .block_content_buffer
             .resize(header.content_size as usize, 0);
@@ -193,7 +213,8 @@ impl BlockDecoder {
                 &mut workspace.sequences,
             )?;
             vprintln!("Executing sequences");
-            execute_sequences(workspace, max_block_decoded_len)?;
+            let cut = execute_sequences_prefix(workspace, max_block_decoded_len, output_limit)?;
+            Ok(cut)
         } else {
             if !raw.is_empty() {
                 return Err(DecompressBlockError::DecodeSequenceError(
@@ -202,11 +223,12 @@ impl BlockDecoder {
                     },
                 ));
             }
-            workspace.buffer.push(&workspace.literals_buffer);
+            let literals = &workspace.literals_buffer;
+            let take = literals.len().min(output_limit);
+            workspace.buffer.push(&literals[..take]);
             workspace.sequences.clear();
+            Ok(take < literals.len())
         }
-
-        Ok(())
     }
 
     /// Reads 3 bytes from the provided reader and returns

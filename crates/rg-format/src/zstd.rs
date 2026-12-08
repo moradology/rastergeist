@@ -25,6 +25,9 @@ pub struct ZstdDecoder {
     frame_end: Option<usize>,
     checksum: Option<XxHash64>,
     saw_frame: bool,
+    /// Bytes ruzstd regenerated (raw, RLE and executed sequences). With a short row
+    /// horizon this stops at the horizon, even inside a single block.
+    pub(super) regenerated: usize,
 }
 
 const SKIPPABLE: std::ops::RangeInclusive<u32> = 0x184d2a50..=0x184d2a5f;
@@ -45,6 +48,7 @@ impl ZstdDecoder {
             frame_end: None,
             checksum: None,
             saw_frame: false,
+            regenerated: 0,
         }
     }
 
@@ -114,7 +118,11 @@ impl ZstdDecoder {
                 continue;
             }
             if let Phase::Raw { remaining, last } = self.phase {
-                let n = remaining.min(input.len());
+                // Copy raw payload only up to the row horizon.
+                let mut n = remaining.min(input.len());
+                if self.output.stop_row < self.output.spec.height {
+                    n = n.min(self.output.limit - self.output.written);
+                }
                 let header = ((n as u32) << 3) | u32::from(last && n == remaining);
                 self.decode_block(header, &input[..n])?;
                 if n < remaining {
@@ -229,12 +237,19 @@ impl ZstdDecoder {
         // the optional checksum to our incremental frame parser.
         let last = header & 1 != 0;
         let header = (header & !1).to_le_bytes();
-        self.frame.decode_blocks(
-            header[..3].chain(payload),
-            BlockDecodingStrategy::UptoBlocks(1),
-        )?;
+        // A short horizon makes ruzstd stop RLE fills, raw copies and sequence execution
+        // at the horizon, even in the middle of a 128 KiB block. A whole-block horizon keeps
+        // full decoding so oversized blocks are still rejected below.
+        let strategy = if self.output.stop_row < self.output.spec.height {
+            BlockDecodingStrategy::BlockPrefix(self.output.limit - self.output.written)
+        } else {
+            BlockDecodingStrategy::UptoBlocks(1)
+        };
+        self.frame
+            .decode_blocks(header[..3].chain(payload), strategy)?;
         let (left, right) = self.frame.buffered_output();
         let new_len = left.len() + right.len() - retained;
+        self.regenerated += new_len;
         if new_len > self.frame.block_maximum_size() {
             return Err(FormatError::Zstd("oversized block"));
         }

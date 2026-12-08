@@ -1629,6 +1629,34 @@ pub extern "C" fn rg_last_stats(handle: *const EngineHandle, out_u64_8: *mut u64
     1
 }
 
+/// Set the host's monotonic clock (`performance.now()` in milliseconds). The engine only
+/// stamps `QueryStats::timeline` with it; scheduling never reads time.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_clock_ms(handle: *mut EngineHandle, now_ms: f64) {
+    if handle.is_null() {
+        return;
+    }
+    unsafe { &mut *handle }.engine.set_clock_ms(now_ms);
+}
+
+/// Read the last completed query's host-clock milestones into `out_f64_3`:
+/// `[first_emit_ms, coarse_coverage_ms, complete_ms]`, each relative to submission and
+/// `NaN` when it does not apply or no clock was set.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_timeline(handle: *const EngineHandle, out_f64_3: *mut f64) -> u32 {
+    if handle.is_null() || out_f64_3.is_null() {
+        return 0;
+    }
+    let Some(t) = unsafe { &*handle }.last_stats.as_ref().map(|s| s.timeline) else {
+        return 0;
+    };
+    let values = [t.first_emit_ms, t.coarse_coverage_ms, t.complete_ms].map(|v| v.unwrap_or(f64::NAN));
+    unsafe {
+        out_f64_3.cast::<[f64; 3]>().write_unaligned(values);
+    }
+    1
+}
+
 /// Read the last completed query's early-stop counters into `out_u64_6`:
 /// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled, partial_refetches]`.
 #[unsafe(no_mangle)]

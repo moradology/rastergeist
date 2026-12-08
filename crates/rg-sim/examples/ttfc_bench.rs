@@ -1,27 +1,12 @@
-//! Time to first content (TTFC) vs. completion for row-horizon early-stop inflate.
+//! Time to first content vs. completion for row-horizon early-stop inflate.
 //!
 //! `cargo run --release -p rg-sim --example ttfc_bench`
 //!
-//! Data: synthetic Sentinel-2-like uint16 reflectance (multi-octave value noise, field
-//! edges, ±6 DN sensor noise), written as a real tiled GeoTIFF with DEFLATE and the
-//! horizontal-differencing predictor (Predictor=2) by cogzilla-tiff.
-//!
-//! Each scenario runs the same engine twice: `early_stop: true` (decode each block only to
-//! its row horizon and cancel the HTTP range once every block it carries is done) and
-//! `early_stop: false` (Rastergeist's streaming decoder inflating whole tiles, the
-//! full-tile baseline). A third reference row models a classic whole-tile decoder that
-//! downloads and inflates the whole tile before the first pixel.
-//!
-//! Links:
-//! * warm memory: every byte is already local and arrives in 64 KiB slabs (the worker's
-//!   ingest slab), so times are pure CPU.
-//! * HTTP/1.1: 60 ms request-to-first-byte, 40 Mbit/s shared fairly by active bodies,
-//!   6 connections. Bytes keep arriving while the engine computes; engine CPU time is
-//!   measured with `Instant` and charged to the same virtual clock.
-//!
-//! TIFF metadata is pre-registered in every run, so all bytes counted are tile bytes.
-//! Times are medians of repeated runs. Every output is checked against the source
-//! pixels, and the source pixels against cogzilla's whole-block decoder.
+//! The methodology is printed at the top of the output; see `print_methodology`.
+//! Every scenario runs the same engine with `Config::early_stop` on and off. Every
+//! output is checked against the source pixels (themselves checked against cogzilla's
+//! whole-block decoder), except the reprojected polar views, which are checked
+//! early-stop against full-tile decoding, bit for bit.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -37,12 +22,19 @@ use rg_core::{FetchId, PixelFormat, Rect, SourceId, WorkBudget};
 use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_kernel::ResampleMode;
-use rg_plan::{InputBinding, ReprojTarget};
+use rg_plan::{Camera3857, InputBinding, ReprojTarget};
 
 const SRC: SourceId = SourceId(0);
-const SLAB: u64 = 64 * 1024;
-const WARM_REPS: usize = 31;
-const HTTP_REPS: usize = 7;
+/// Warm-memory delivery granularity: the worker's ingest slab.
+const MEMORY_SLAB: u64 = 64 * 1024;
+/// HTTP delivery granularity: one network read.
+const HTTP_CHUNK: u64 = 16 * 1024;
+const WARMUP: usize = 5;
+const WARM_REPS: usize = 61;
+const POLAR_WARM_REPS: usize = 21;
+const HTTP_MBPS: f64 = 40.;
+const HTTP_RTT_MS: f64 = 60.;
+const HTTP_CONNS: usize = 6;
 
 // ---------------------------------------------------------------------------
 // Data
@@ -61,7 +53,7 @@ fn unit(h: u64) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Bilinear value noise at `scale` pixels per cell.
+/// Smoothstep-interpolated value noise at `scale` pixels per cell.
 fn value_noise(x: u32, y: u32, scale: u32, seed: u64) -> f64 {
     let (fx, fy) = (f64::from(x) / f64::from(scale), f64::from(y) / f64::from(scale));
     let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
@@ -73,8 +65,8 @@ fn value_noise(x: u32, y: u32, scale: u32, seed: u64) -> f64 {
     top + (bottom - top) * sy
 }
 
-/// Sentinel-2 L2A-like reflectance (DN ≈ 300..4500): terrain-scale fields, parcel-scale
-/// patches with sharp edges, fine texture and sensor noise.
+/// Sentinel-2 L2A-like reflectance (DN ≈ 400..4300): terrain-scale variation, field
+/// parcels with sharp edges, fine texture and ±6 DN sensor noise.
 fn s2_pixel(x: u32, y: u32) -> u16 {
     let terrain = value_noise(x, y, 512, 1) * 1400.;
     let parcel = (unit(hash(i64::from(x / 48), i64::from(y / 37), 2)) * 900.).round();
@@ -118,23 +110,19 @@ fn write_cog(width: u32, height: u32, tile: u32, bbox: [f64; 4], epsg: u16, over
 // Timed host
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Link {
+    /// Every byte local; times are engine CPU.
     Memory,
-    Http1 { mbps: f64, rtt_ms: f64, conns: usize },
+    /// Modelled HTTP/1.1 with deterministic network-only time (CPU measured separately).
+    Http,
 }
 
 impl Link {
-    const HTTP: Self = Self::Http1 {
-        mbps: 40.,
-        rtt_ms: 60.,
-        conns: 6,
-    };
-
-    fn name(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Memory => "warm memory",
-            Self::Http1 { .. } => "HTTP/1.1 40 Mbit/s, 60 ms",
+            Self::Memory => "warm",
+            Self::Http => "HTTP/1.1",
         }
     }
 }
@@ -151,13 +139,13 @@ struct Stream {
     headers_sent: bool,
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct Run {
     first_strip_ms: f64,
     done_ms: f64,
     cpu_ms: f64,
     /// Bytes that crossed the link, including bytes in flight when a range was cancelled.
-    net_bytes: u64,
+    wire_bytes: u64,
     /// When the last block byte reached the client.
     last_byte_ms: f64,
     stats: QueryStats,
@@ -169,7 +157,7 @@ struct Host {
     now: f64,
     queued: Vec<(FetchId, u64, u64)>,
     streams: Vec<Stream>,
-    net_bytes: f64,
+    wire_bytes: f64,
     last_byte_ms: f64,
 }
 
@@ -181,28 +169,34 @@ impl Host {
             now: 0.,
             queued: Vec::new(),
             streams: Vec::new(),
-            net_bytes: 0.,
+            wire_bytes: 0.,
             last_byte_ms: 0.,
         }
     }
 
-    /// Run `f` on the engine, charging its wall time to the virtual clock. The network
-    /// keeps moving bytes meanwhile.
+    fn chunk(&self) -> u64 {
+        match self.link {
+            Link::Memory => MEMORY_SLAB,
+            Link::Http => HTTP_CHUNK,
+        }
+    }
+
+    /// Run `f` on the engine and measure it. Warm memory charges the CPU time to the
+    /// clock. HTTP keeps a network-only clock, so its times are exactly reproducible.
     fn cpu<T>(&mut self, engine: &mut Engine, cpu: &mut f64, f: impl FnOnce(&mut Engine) -> T) -> T {
         engine.set_clock_ms(self.now);
         let t = Instant::now();
         let out = f(engine);
         let dt = t.elapsed().as_secs_f64() * 1e3;
         *cpu += dt;
-        self.advance(dt);
+        if self.link == Link::Memory {
+            self.now += dt;
+        }
         out
     }
 
     fn rate(&self) -> f64 {
-        match self.link {
-            Link::Memory => f64::INFINITY,
-            Link::Http1 { mbps, .. } => mbps * 1e6 / 8. / 1e3,
-        }
+        HTTP_MBPS * 1e6 / 8. / 1e3
     }
 
     fn downloading(&self) -> usize {
@@ -212,29 +206,24 @@ impl Host {
             .count()
     }
 
-    /// Move the network forward by `dt` ms with fair sharing among active bodies.
+    /// Advance the network by `dt` ms; active bodies share the bandwidth equally.
     fn advance(&mut self, mut dt: f64) {
         while dt > 1e-12 {
             let active = self.downloading();
-            // Next change in the set of active bodies: headers or a body completing.
+            let share = if active > 0 { self.rate() / active as f64 } else { 0. };
             let mut step = dt;
             for s in &self.streams {
                 if s.headers_at > self.now {
                     step = step.min(s.headers_at - self.now);
                 } else if active > 0 && s.arrived < s.len as f64 {
-                    step = step.min((s.len as f64 - s.arrived) / (self.rate() / active as f64));
+                    step = step.min((s.len as f64 - s.arrived) / share);
                 }
             }
-            let share = if active > 0 {
-                self.rate() / active as f64
-            } else {
-                0.
-            };
             for s in &mut self.streams {
                 if s.headers_at <= self.now && s.arrived < s.len as f64 {
                     let got = (share * step).min(s.len as f64 - s.arrived);
                     s.arrived += got;
-                    self.net_bytes += got;
+                    self.wire_bytes += got;
                     if s.arrived >= s.len as f64 {
                         self.last_byte_ms = self.now + step;
                     }
@@ -248,39 +237,31 @@ impl Host {
     fn start_queued(&mut self) {
         let conns = match self.link {
             Link::Memory => usize::MAX,
-            Link::Http1 { conns, .. } => conns,
+            Link::Http => HTTP_CONNS,
         };
         while self.streams.len() < conns && !self.queued.is_empty() {
             let (id, offset, len) = self.queued.remove(0);
-            let (arrived, headers_at) = match self.link {
-                Link::Memory => (len as f64, self.now),
-                Link::Http1 { rtt_ms, .. } => (0., self.now + rtt_ms),
-            };
-            if matches!(self.link, Link::Memory) {
-                self.net_bytes += len as f64;
+            let local = self.link == Link::Memory;
+            if local {
+                self.wire_bytes += len as f64;
                 self.last_byte_ms = self.now;
             }
             self.streams.push(Stream {
                 id,
                 offset,
                 len,
-                arrived,
+                arrived: if local { len as f64 } else { 0. },
                 fed: 0,
-                headers_at,
+                headers_at: self.now + if local { 0. } else { HTTP_RTT_MS },
                 headers_sent: false,
             });
         }
     }
 
-    /// Drive `submit`'s query to `Done`, passing outputs to `sink`.
-    fn run(
-        &mut self,
-        engine: &mut Engine,
-        submit: impl FnOnce(&mut Engine),
-        mut sink: impl FnMut(&Action),
-    ) -> Run {
+    /// Drive the submitted query to `Done`, passing outputs to `sink`.
+    fn run(&mut self, engine: &mut Engine, submit: impl FnOnce(&mut Engine), mut sink: impl FnMut(&Action)) -> Run {
         let start = self.now;
-        let net0 = self.net_bytes;
+        let wire0 = self.wire_bytes;
         let mut cpu = 0.;
         let mut first_strip = None;
         self.cpu(engine, &mut cpu, submit);
@@ -304,7 +285,7 @@ impl Host {
                             first_strip_ms: first_strip.unwrap_or(f64::NAN),
                             done_ms: self.now - start,
                             cpu_ms: cpu,
-                            net_bytes: (self.net_bytes - net0).round() as u64,
+                            wire_bytes: (self.wire_bytes - wire0).round() as u64,
                             last_byte_ms: self.last_byte_ms - start,
                             stats,
                         };
@@ -314,10 +295,12 @@ impl Host {
                 }
             }
             self.start_queued();
-            // Hand the engine the oldest stream with a full slab (or its tail) ready.
+            let chunk = self.chunk();
+            // Hand the engine the oldest stream with a full chunk (or its tail) ready.
             let ready = self.streams.iter().position(|s| {
                 s.headers_at <= self.now
-                    && (s.arrived.floor() as u64 - s.fed >= SLAB.min(s.len - s.fed) && s.fed < s.len)
+                    && s.fed < s.len
+                    && s.arrived.floor() as u64 - s.fed >= chunk.min(s.len - s.fed)
             });
             if let Some(i) = ready {
                 let (id, offset, len, fed, headers_sent) = {
@@ -335,7 +318,7 @@ impl Host {
                     };
                     self.cpu(engine, &mut cpu, |e| e.response_begin(id, &meta)).unwrap();
                 }
-                let n = SLAB.min(len - fed);
+                let n = chunk.min(len - fed);
                 let at = (offset + fed) as usize;
                 let bytes = self.file[at..at + n as usize].to_vec();
                 self.cpu(engine, &mut cpu, |e| e.ingest_bytes(id, &bytes)).unwrap();
@@ -349,7 +332,7 @@ impl Host {
                 continue;
             }
             // Nothing to hand over: wait for the network.
-            let active = self.downloading().max(1) as f64;
+            let share = self.rate() / self.downloading().max(1) as f64;
             let wait = self
                 .streams
                 .iter()
@@ -357,8 +340,8 @@ impl Host {
                     if s.headers_at > self.now {
                         s.headers_at - self.now
                     } else {
-                        let want = (s.fed + SLAB.min(s.len - s.fed)) as f64;
-                        ((want - s.arrived).max(0.) / (self.rate() / active)).max(1e-9)
+                        let want = (s.fed + chunk.min(s.len - s.fed)) as f64;
+                        ((want - s.arrived).max(0.) / share).max(1e-9)
                     }
                 })
                 .fold(f64::INFINITY, f64::min);
@@ -366,6 +349,90 @@ impl Host {
             self.advance(wait);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Statistics and formatting
+// ---------------------------------------------------------------------------
+
+/// Median with interquartile range.
+#[derive(Clone, Copy)]
+struct Dist {
+    median: f64,
+    q1: f64,
+    q3: f64,
+}
+
+impl Dist {
+    fn of(mut v: Vec<f64>) -> Self {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        Self {
+            median: at(0.5),
+            q1: at(0.25),
+            q3: at(0.75),
+        }
+    }
+
+    fn exact(v: f64) -> Self {
+        Self {
+            median: v,
+            q1: v,
+            q3: v,
+        }
+    }
+
+    /// `0.31 ms` for exact values, `0.31 ms ±0.01` (half the IQR) for measured ones.
+    fn show(self) -> String {
+        let spread = (self.q3 - self.q1) / 2.;
+        if spread == 0. {
+            ms(self.median)
+        } else {
+            format!("{} ±{}", ms(self.median), num(spread))
+        }
+    }
+}
+
+fn num(v: f64) -> String {
+    if v < 10. { format!("{v:.2}") } else { format!("{v:.1}") }
+}
+
+fn ms(v: f64) -> String {
+    format!("{} ms", num(v))
+}
+
+fn kib(b: u64) -> String {
+    format!("{:.1} KiB", b as f64 / 1024.)
+}
+
+/// Timing distributions over repeated runs (the counters are identical in every run).
+struct Measured {
+    first: Dist,
+    done: Dist,
+    cpu: Dist,
+    run: Run,
+}
+
+/// Measure early stop (`f(true)`) and full-tile (`f(false)`) runs. Warm runs alternate
+/// the two modes so both see the same machine load; HTTP network-only time is exact, so
+/// one run each gives the clock (CPU is measured in the warm rows).
+fn measure_pair(link: Link, reps: usize, mut f: impl FnMut(bool) -> Run) -> [Measured; 2] {
+    let (warmup, reps) = if link == Link::Http { (0, 1) } else { (WARMUP, reps) };
+    let mut runs: [Vec<Run>; 2] = [Vec::new(), Vec::new()];
+    for i in 0..warmup + reps {
+        for (slot, early_stop) in [(0, true), (1, false)] {
+            let run = f(early_stop);
+            if i >= warmup {
+                runs[slot].push(run);
+            }
+        }
+    }
+    runs.map(|runs| Measured {
+        first: Dist::of(runs.iter().map(|r| r.first_strip_ms).collect()),
+        done: Dist::of(runs.iter().map(|r| r.done_ms).collect()),
+        cpu: Dist::of(runs.iter().map(|r| r.cpu_ms).collect()),
+        run: runs.into_iter().next_back().unwrap(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -441,74 +508,38 @@ fn bad_rows(window: Rect, canvas: &Canvas, truth: &[u16], width: u32) -> u32 {
     bad
 }
 
-/// Whole-block decode of tile (0, 0) with cogzilla, the independent oracle.
-fn whole_tile_decode(cog: &CogIndex, file: &[u8]) -> (Vec<u16>, f64) {
+struct Tile {
+    file: Vec<u8>,
+    cog: CogIndex,
+    truth: Vec<u16>,
+    whole_decode: Dist,
+    compressed: u64,
+}
+
+/// One 1024×1024 DEFLATE+P2 tile, its cogzilla whole-tile decode (the oracle) and the
+/// time that decode takes.
+fn single_tile() -> Tile {
+    let file = write_cog(1024, 1024, 1024, [500_000., 4_990_000., 510_240., 5_000_240.], 32633, false);
+    let cog = parse_cog(&file).unwrap();
     let block = cog.block(0, (0, 0), BandIndex::new(1).unwrap()).unwrap().unwrap();
     let mut times = Vec::new();
-    let mut out = Vec::new();
-    for _ in 0..WARM_REPS {
+    let mut truth = Vec::new();
+    for i in 0..WARMUP + WARM_REPS {
         let t = Instant::now();
-        let decoded = block.decode_from_slice(file).unwrap();
-        times.push(t.elapsed().as_secs_f64() * 1e3);
-        out = (0..decoded.len())
+        let decoded = block.decode_from_slice(&file).unwrap();
+        if i >= WARMUP {
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        truth = (0..decoded.len())
             .map(|i| match decoded.sample(i).unwrap().value {
                 SampleValue::U16(v) => v,
                 v => panic!("unexpected sample {v:?}"),
             })
             .collect();
     }
-    (out, median(&mut times))
-}
-
-fn median(v: &mut [f64]) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
-
-/// Median of `reps` runs (by completion time).
-fn repeat(reps: usize, mut f: impl FnMut() -> Run) -> Run {
-    let mut runs: Vec<Run> = (0..reps).map(|_| f()).collect();
-    let mut first: Vec<f64> = runs.iter().map(|r| r.first_strip_ms).collect();
-    let mut cpu: Vec<f64> = runs.iter().map(|r| r.cpu_ms).collect();
-    runs.sort_by(|a, b| a.done_ms.total_cmp(&b.done_ms));
-    let mut mid = runs.swap_remove(reps / 2);
-    mid.first_strip_ms = median(&mut first);
-    mid.cpu_ms = median(&mut cpu);
-    mid
-}
-
-fn ms(v: f64) -> String {
-    if v < 10. {
-        format!("{v:.2} ms")
-    } else {
-        format!("{v:.1} ms")
-    }
-}
-
-fn kib(b: u64) -> String {
-    format!("{:.1} KiB", b as f64 / 1024.)
-}
-
-// ---------------------------------------------------------------------------
-// Scenarios
-// ---------------------------------------------------------------------------
-
-struct Tile {
-    file: Vec<u8>,
-    cog: CogIndex,
-    truth: Vec<u16>,
-    whole_decode_ms: f64,
-    compressed: u64,
-}
-
-fn single_tile() -> Tile {
-    let file = write_cog(1024, 1024, 1024, [500_000., 4_990_000., 510_240., 5_000_240.], 32633, false);
-    let cog = parse_cog(&file).unwrap();
-    let (truth, whole_decode_ms) = whole_tile_decode(&cog, &file);
-    // The oracle decoder agrees with the pixels we wrote.
-    for y in (0..1024).step_by(61) {
+    for y in 0..1024 {
         for x in 0..1024 {
-            assert_eq!(truth[(y * 1024 + x) as usize], s2_pixel(x, y));
+            assert_eq!(truth[(y * 1024 + x) as usize], s2_pixel(x, y), "oracle at ({x}, {y})");
         }
     }
     let compressed = u64::from(cog.ifds[0].tile_byte_counts[0]);
@@ -516,15 +547,15 @@ fn single_tile() -> Tile {
         file,
         cog,
         truth,
-        whole_decode_ms,
+        whole_decode: Dist::of(times),
         compressed,
     }
 }
 
-fn run_window(tile: &Tile, link: Link, early_stop: bool, window: Rect) -> (Run, u32) {
+/// Early-stop and full-tile measurements of one window, plus the worst bad-row count.
+fn run_window(tile: &Tile, link: Link, window: Rect) -> ([Measured; 2], u32) {
     let mut bad = 0;
-    let reps = if matches!(link, Link::Memory) { WARM_REPS } else { HTTP_REPS };
-    let run = repeat(reps, || {
+    let m = measure_pair(link, WARM_REPS, |early_stop| {
         let mut e = engine(&tile.cog, early_stop);
         let mut host = Host::new(link, tile.file.clone());
         let mut canvas = Canvas::new(window.width(), window.height());
@@ -534,171 +565,202 @@ fn run_window(tile: &Tile, link: Link, early_stop: bool, window: Rect) -> (Run, 
         bad = bad.max(bad_rows(window, &canvas, &tile.truth, 1024));
         run
     });
-    (run, bad)
+    (m, bad)
 }
 
-struct Gate {
-    name: String,
-    pass: bool,
+struct Gates(Vec<(String, bool)>);
+
+impl Gates {
+    fn check(&mut self, name: impl Into<String>, pass: bool) {
+        self.0.push((name.into(), pass));
+    }
 }
 
-fn gate(gates: &mut Vec<Gate>, name: impl Into<String>, pass: bool) {
-    gates.push(Gate {
-        name: name.into(),
-        pass,
-    });
+// ---------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------
+
+fn print_methodology(tile: &Tile) {
+    println!("# Rastergeist TTFC benchmark: early-stop streaming inflate\n");
+    println!("Methodology");
+    println!(
+        "- Data: synthetic Sentinel-2 L2A-like uint16 reflectance (terrain, field parcels, texture, \
+         ±6 DN noise), written by cogzilla-tiff with DEFLATE + Predictor 2; compression {:.2}:1 \
+         (real S2 bands with these settings are typically 1.5–2.5:1).",
+        2. * 1024. * 1024. / tile.compressed as f64
+    );
+    println!(
+        "- warm: all bytes local, fed in {} KiB slabs (the worker's ingest slab); times are engine \
+         CPU on this machine, median ±half-IQR of {WARM_REPS} runs after {WARMUP} warm-up runs.",
+        MEMORY_SLAB / 1024
+    );
+    println!(
+        "- HTTP/1.1: {HTTP_RTT_MS} ms to first byte, {HTTP_MBPS} Mbit/s shared fairly by active \
+         bodies, {HTTP_CONNS} connections, delivered in {} KiB reads. Times are network-only and \
+         deterministic (engine CPU, shown separately, is not added), so they reproduce exactly.",
+        HTTP_CHUNK / 1024
+    );
+    println!(
+        "- Modes: early stop (`Config::early_stop`, default) vs full-tile streaming (same engine, \
+         whole tiles). The whole-tile decoder row models a classic reader: download the tile, \
+         inflate it with cogzilla, then emit."
+    );
+    println!(
+        "- Wire bytes count every byte that crossed the link; `bytes_cancelled` counts requested \
+         bytes the engine never received (a real link also delivers what is in flight at the \
+         cancel). TIFF metadata is preloaded.\n"
+    );
 }
 
-fn scenario_top(tile: &Tile, gates: &mut Vec<Gate>) {
+fn scenario_top(tile: &Tile, gates: &mut Gates) {
     let window = Rect::new(0, 0, 64, 64);
-    println!("## 1. 64×64 top-edge window (y = 0..64) in a 1024×1024 DEFLATE+P2 uint16 tile\n");
+    println!("## 1. 64×64 top-edge window (rows 0–64) in one 1024×1024 tile\n");
     println!(
-        "Tile: 2048.0 KiB decoded, {} compressed (ratio {:.2}). cogzilla whole-tile decode: {}.\n",
+        "Tile: 2048 KiB decoded, {} compressed. cogzilla whole-tile decode: {}.\n",
         kib(tile.compressed),
-        2. * 1024. * 1024. / tile.compressed as f64,
-        ms(tile.whole_decode_ms)
+        tile.whole_decode.show()
     );
-    println!(
-        "| Link | Mode | TTFC (first strip) | Completion | Engine CPU | Rows inflated | Bytes inflated from | Bytes over link | Bit-exact |"
-    );
-    println!("|---|---|---:|---:|---:|---:|---:|---:|:---:|");
-    let mut derived = Vec::new();
-    for link in [Link::Memory, Link::HTTP] {
-        let (early, bad_e) = run_window(tile, link, true, window);
-        let (full, bad_f) = run_window(tile, link, false, window);
-        let whole_ttfc = full.last_byte_ms + tile.whole_decode_ms;
-        let http = matches!(link, Link::Http1 { .. });
-        let over_link = |r: &Run| if http { kib(r.net_bytes) } else { "local".into() };
-        let exact = |b: u32| if b == 0 { "yes" } else { "NO" };
-        for (mode, r, bad) in [("early stop", &early, bad_e), ("full-tile streaming", &full, bad_f)] {
+    println!("| Link | Decoder | First strip | Complete | Engine CPU | Rows inflated | Fed | Wire |");
+    println!("|---|---|--:|--:|--:|--:|--:|--:|");
+    let mut summary = Vec::new();
+    for link in [Link::Memory, Link::Http] {
+        let ([early, full], bad) = run_window(tile, link, window);
+        let wire = |m: &Measured| if link == Link::Http { kib(m.run.wire_bytes) } else { "local".into() };
+        for (mode, m) in [("early stop", &early), ("full-tile", &full)] {
             println!(
-                "| {} | {mode} | {} | {} | {} | {} / 1024 | {} | {} | {} |",
-                link.name(),
-                ms(r.first_strip_ms),
-                ms(r.done_ms),
-                ms(r.cpu_ms),
-                r.stats.early_stop.rows_decoded,
-                kib(r.stats.bytes_ingested_blocks),
-                over_link(r),
-                exact(bad)
+                "| {} | {mode} | {} | {} | {} | {} | {} | {} |",
+                link.label(),
+                m.first.show(),
+                m.done.show(),
+                m.cpu.show(),
+                m.run.stats.early_stop.rows_decoded,
+                kib(m.run.stats.bytes_ingested_blocks),
+                wire(m)
             );
         }
+        let whole = match link {
+            Link::Memory => tile.whole_decode,
+            Link::Http => Dist::exact(full.run.last_byte_ms),
+        };
         println!(
-            "| {} | whole-tile decoder (model: download, inflate all, then emit) | {} | {} | {} | 1024 / 1024 | {} | {} | n/a |",
-            link.name(),
-            ms(whole_ttfc),
-            ms(whole_ttfc),
-            ms(tile.whole_decode_ms),
+            "| {} | whole-tile decoder | {} | {} | {} | 1024 | {} | {} |",
+            link.label(),
+            whole.show(),
+            whole.show(),
+            tile.whole_decode.show(),
             kib(tile.compressed),
-            if http { kib(tile.compressed) } else { "local".into() },
+            if link == Link::Http { kib(tile.compressed) } else { "local".into() },
         );
-        let es = early.stats.early_stop;
-        let speedup = full.done_ms / early.done_ms;
-        let saved = full.net_bytes.saturating_sub(early.net_bytes);
-        derived.push(format!(
-            "- **{}**: TTFC {} vs {} for a whole-tile decoder (**{:.1}× sooner**); completion {} vs {} full-tile (**{:.1}× faster**); \
-             engine CPU {} vs {} (**{:.1}× less**); rows inflated **{} vs 1024 ({:.2}%, {:.0}× fewer)**{}.",
-            link.name(),
-            ms(early.first_strip_ms),
-            ms(whole_ttfc),
-            whole_ttfc / early.first_strip_ms,
-            ms(early.done_ms),
-            ms(full.done_ms),
-            speedup,
-            ms(early.cpu_ms),
-            ms(full.cpu_ms),
-            full.cpu_ms / early.cpu_ms,
-            es.rows_decoded,
-            100. * es.rows_decoded as f64 / 1024.,
-            1024. / es.rows_decoded as f64,
-            if http {
-                format!(
-                    "; network **{} saved ({:.1}%)**",
-                    kib(saved),
-                    100. * saved as f64 / full.net_bytes as f64
-                )
-            } else {
-                String::new()
+        let es = early.run.stats.early_stop;
+        let speedup = full.done.median / early.done.median;
+        let saved = full.run.wire_bytes.saturating_sub(early.run.wire_bytes);
+        match link {
+            Link::Memory => {
+                summary.push(format!(
+                    "- warm: completion {} vs {} full-tile (**{:.1}× faster**), engine CPU **{:.1}× less**, \
+                     first strip {} (both streaming modes) vs {} for the whole-tile decoder.",
+                    early.done.show(),
+                    full.done.show(),
+                    speedup,
+                    full.cpu.median / early.cpu.median,
+                    early.first.show(),
+                    whole.show()
+                ));
+                gates.check("top-edge: CPU completion measurably faster (warm)", speedup > 2.);
             }
-        ));
-        if http {
-            let t = early.stats.timeline;
-            derived.push(format!(
-                "- Engine telemetry (HTTP, early stop): `early_stop_blocks={}`, `rows_saved={}`, `rows_decoded={}`, \
-                 `fetches_cancelled={}`, `bytes_cancelled={}`, `timeline.first_emit_ms={:.1}`, `timeline.complete_ms={:.1}`.",
-                es.early_stop_blocks,
-                es.rows_saved,
-                es.rows_decoded,
-                es.fetches_cancelled,
-                es.bytes_cancelled,
-                t.first_emit_ms.unwrap_or(f64::NAN),
-                t.complete_ms.unwrap_or(f64::NAN),
-            ));
-            gate(gates, "top-edge: network bytes saved over HTTP/1.1", saved * 2 > full.net_bytes);
-            gate(gates, "top-edge: early-cancel issued", es.fetches_cancelled == 1);
-            gate(gates, "top-edge: completion faster over HTTP/1.1", speedup > 2.0);
-        } else {
-            gate(gates, "top-edge: CPU completion measurably faster (warm)", speedup > 2.0);
+            Link::Http => {
+                summary.push(format!(
+                    "- HTTP/1.1: completion {} vs {} (**{:.1}× faster**), wire **{} saved ({:.1}%)**, \
+                     first strip {} vs {} for the whole-tile decoder (+ its {} inflate).",
+                    ms(early.done.median),
+                    ms(full.done.median),
+                    speedup,
+                    kib(saved),
+                    100. * saved as f64 / full.run.wire_bytes as f64,
+                    ms(early.first.median),
+                    ms(whole.median),
+                    tile.whole_decode.show()
+                ));
+                let t = early.run.stats.timeline;
+                summary.push(format!(
+                    "- Engine stats (HTTP, early stop): `early_stop_blocks={}` `rows_saved={}` `rows_decoded={}` \
+                     `fetches_cancelled={}` `bytes_cancelled={}` `timeline.first_emit_ms={}` `timeline.complete_ms={}`. \
+                     The network-only clock cancels on a read boundary, so wire = fed here; on a real link \
+                     the bytes already in flight when the cancel is issued still arrive (≤ one read per range).",
+                    es.early_stop_blocks,
+                    es.rows_saved,
+                    es.rows_decoded,
+                    es.fetches_cancelled,
+                    es.bytes_cancelled,
+                    num(t.first_emit_ms.unwrap_or(f64::NAN)),
+                    num(t.complete_ms.unwrap_or(f64::NAN)),
+                ));
+                gates.check("top-edge: network bytes saved over HTTP/1.1", saved * 2 > full.run.wire_bytes);
+                gates.check("top-edge: early-cancel issued", es.fetches_cancelled == 1);
+                gates.check("top-edge: completion faster over HTTP/1.1", speedup > 2.);
+                gates.check(
+                    "top-edge: first strip precedes completion (16 KiB reads)",
+                    early.first.median < early.done.median,
+                );
+            }
         }
-        gate(
-            gates,
-            format!("top-edge ({}): rows inflated <= 8% (>= 10x fewer)", link.name()),
+        gates.check(
+            format!("top-edge ({}): rows inflated <= 8% (>= 10x fewer)", link.label()),
             es.rows_decoded * 100 <= 8 * 1024 && es.rows_decoded * 10 <= 1024,
         );
-        gate(gates, format!("top-edge ({}): bit-exact", link.name()), bad_e == 0 && bad_f == 0);
+        gates.check(format!("top-edge ({}): bit-exact", link.label()), bad == 0);
     }
     println!();
-    for line in derived {
+    for line in summary {
         println!("{line}");
     }
-    println!();
+    println!(
+        "- Streaming alone already gives the early first strip; early stop adds the completion, CPU and \
+         wire-byte savings.\n"
+    );
 }
 
-fn scenario_positions(tile: &Tile, gates: &mut Vec<Gate>) {
-    println!("## 2. Window position inside the tile (64×64 windows, same tile)\n");
-    println!("| Window | Rows inflated (early / full) | Rows saved | Warm completion (early / full) | HTTP completion (early / full) | HTTP bytes (early / full) | Bit-exact |");
-    println!("|---|---:|---:|---:|---:|---:|:---:|");
-    for (name, y0) in [("top y=0..64", 0), ("mid y=512..576", 512), ("bottom y=960..1024", 960)] {
+fn scenario_positions(tile: &Tile, gates: &mut Gates) {
+    println!("## 2. Window depth inside the tile (64×64 windows, x = 448..512)\n");
+    println!("| Rows | Rows inflated | Saved | Warm complete (ms) | HTTP complete (ms) | Wire (KiB) | Exact |");
+    println!("|---|--:|--:|--:|--:|--:|:-:|");
+    for (y0, label) in [(0, "0–64 top"), (512, "512–576 mid"), (960, "960–1024 bottom")] {
         let window = Rect::new(448, y0, 512, y0 + 64);
-        let (we, b1) = run_window(tile, Link::Memory, true, window);
-        let (wf, b2) = run_window(tile, Link::Memory, false, window);
-        let (he, b3) = run_window(tile, Link::HTTP, true, window);
-        let (hf, b4) = run_window(tile, Link::HTTP, false, window);
-        let saved = 1. - he.stats.early_stop.rows_decoded as f64 / 1024.;
-        let exact = b1 + b2 + b3 + b4 == 0;
+        let ([we, wf], b1) = run_window(tile, Link::Memory, window);
+        let ([he, hf], b2) = run_window(tile, Link::Http, window);
+        let rows = he.run.stats.early_stop.rows_decoded;
+        let saved = 1. - rows as f64 / 1024.;
+        let exact = b1 + b2 == 0;
+        let warm = |d: Dist| format!("{}±{}", num(d.median), num((d.q3 - d.q1) / 2.));
         println!(
-            "| {name} | {} / {} | {:.1}% | {} / {} | {} / {} | {} / {} | {} |",
-            he.stats.early_stop.rows_decoded,
-            hf.stats.early_stop.rows_decoded,
+            "| {label} | {rows} / 1024 | {:.1}% | {} / {} | {} / {} | {:.1} / {:.1} | {} |",
             100. * saved,
-            ms(we.done_ms),
-            ms(wf.done_ms),
-            ms(he.done_ms),
-            ms(hf.done_ms),
-            kib(he.net_bytes),
-            kib(hf.net_bytes),
+            warm(we.done),
+            warm(wf.done),
+            num(he.done.median),
+            num(hf.done.median),
+            he.run.wire_bytes as f64 / 1024.,
+            hf.run.wire_bytes as f64 / 1024.,
             if exact { "yes" } else { "NO" }
         );
-        gate(gates, format!("{name}: bit-exact"), exact);
+        gates.check(format!("{label}: bit-exact"), exact);
         match y0 {
-            512 => gate(gates, "mid-tile: >= 40% rows saved", saved >= 0.40),
+            512 => gates.check("mid-tile: >= 40% rows saved", saved >= 0.40),
             960 => {
-                gate(gates, "bottom-edge: 0 rows saved, 0 rows extra", he.stats.early_stop.rows_decoded == 1024);
-                // No regression: same bytes, completion within noise of the baseline.
-                gate(
-                    gates,
-                    "bottom-edge: no regression (same bytes, completion within 5%)",
-                    he.net_bytes == hf.net_bytes && he.done_ms <= hf.done_ms * 1.05,
+                gates.check("bottom-edge: 0 rows saved, 0 rows extra", rows == 1024);
+                gates.check(
+                    "bottom-edge: no regression (identical wire bytes and HTTP time)",
+                    he.run.wire_bytes == hf.run.wire_bytes && he.done.median <= hf.done.median,
                 );
             }
             _ => {}
         }
     }
-    println!();
+    println!("\n(early stop / full-tile; warm: median ±half-IQR; HTTP: network-only, exact)\n");
 }
 
 /// Polar stereographic (EPSG:3413) 4096² scene with overviews, viewed in Web Mercator.
-fn scenario_polar(gates: &mut Vec<Gate>) {
+fn scenario_polar(gates: &mut Gates) {
     let res = 10.;
     let (x0, y1) = (400_000., -1_109_040.);
     let size = 4096u32;
@@ -707,7 +769,7 @@ fn scenario_polar(gates: &mut Vec<Gate>) {
     let cog = parse_cog(&file).unwrap();
     let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
     let dst = CrsModel::from_epsg(3857).unwrap();
-    // Centre on the 2×2 tile junction; one output pixel ≈ one source pixel.
+    // Centred on the 2×2 tile junction; one output pixel ≈ one source pixel.
     let (cx, cy) = (x0 + 2048. * res, y1 - 2048. * res);
     let c = src.transform_point(&dst, cx, cy).unwrap();
     let e = src.transform_point(&dst, cx + res, cy).unwrap();
@@ -737,24 +799,24 @@ fn scenario_polar(gates: &mut Vec<Gate>) {
         ..window_query(Rect::new(0, 0, 1, 1))
     };
 
-    println!("## 3. Multi-tile polar coarse-to-fine viewport (EPSG:3413 → EPSG:3857, bilinear)\n");
+    println!("## 3. Multi-tile polar coarse-to-fine viewport (EPSG:3413 → EPSG:3857)\n");
     println!(
-        "Source: 4096×4096 uint16 at 10 m, 1024² DEFLATE+P2 tiles, overviews (IFDs 0–2), {:.1} MiB. \
-         Coarse pass: 192×128 viewport at 4× (overview). Fine pass: 768×512 at 1:1 (full resolution), \
-         centred on a 2×2 tile junction near 79°N (rotated ~20°). Passes run back to back on one engine.\n",
+        "4096×4096 uint16 at 10 m, 1024² tiles + overviews ({:.1} MiB), near 79°N. Screen patches: a \
+         192×128 coarse pass (overview, bilinear) then a 768×512 fine pass at 1:1 centred on a 2×2 \
+         tile junction, back to back on one engine. **TTFC** (time to first useful coverage) = the \
+         whole viewport covered at coarse resolution.\n",
         file.len() as f64 / (1 << 20) as f64
     );
-    println!(
-        "| Link | Mode | Time to first strip | TTFC (coarse coverage) | Full fine completion | Blocks (coarse + fine) | Rows inflated | Bytes inflated from | Bytes over link |"
-    );
-    println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+    println!("| Link | Path / decoder | First strip | TTFC (coarse) | Fine complete | Rows | Fed | Wire |");
+    println!("|---|---|--:|--:|--:|--:|--:|--:|");
     let mut canvases: BTreeMap<(bool, &str), Vec<u8>> = BTreeMap::new();
-    for link in [Link::Memory, Link::HTTP] {
-        let mut results = Vec::new();
-        for early_stop in [true, false] {
-            let reps = if matches!(link, Link::Memory) { 9 } else { 3 };
-            let mut rows = Vec::new();
-            for _ in 0..reps {
+    for link in [Link::Memory, Link::Http] {
+        let mut last = [None, None];
+        let mut samples: [[Vec<f64>; 3]; 2] = Default::default();
+        let (warmup, reps) = if link == Link::Memory { (WARMUP, POLAR_WARM_REPS) } else { (0, 1) };
+        // Alternate the modes so both see the same machine load.
+        for i in 0..warmup + reps {
+            for (slot, early_stop) in [(0, true), (1, false)] {
                 let mut e = engine(&cog, early_stop);
                 let mut host = Host::new(link, file.clone());
                 let mut c1 = Canvas::new(coarse.width, coarse.height);
@@ -765,72 +827,120 @@ fn scenario_polar(gates: &mut Vec<Gate>) {
                 let b = host.run(&mut e, |e| {
                     e.submit(query(&fine));
                 }, |act| c2.blit(act));
+                if i < warmup {
+                    continue;
+                }
                 canvases.insert((early_stop, "coarse"), c1.data);
                 canvases.insert((early_stop, "fine"), c2.data);
-                rows.push((a, b));
-            }
-            rows.sort_by(|x, y| (x.0.done_ms + x.1.done_ms).total_cmp(&(y.0.done_ms + y.1.done_ms)));
-            let (a, b) = rows.swap_remove(reps / 2);
-            let first = a.first_strip_ms;
-            let ttfc = a.done_ms;
-            let total = a.done_ms + b.done_ms;
-            let decoded = a.stats.early_stop.rows_decoded + b.stats.early_stop.rows_decoded;
-            let blocks = (a.stats.blocks_fetched, b.stats.blocks_fetched);
-            let ingested = a.stats.bytes_ingested_blocks + b.stats.bytes_ingested_blocks;
-            println!(
-                "| {} | {} | {} | {} | {} | {} + {} | {} | {} | {} |",
-                link.name(),
-                if early_stop { "early stop" } else { "full-tile streaming" },
-                ms(first),
-                ms(ttfc),
-                ms(total),
-                blocks.0,
-                blocks.1,
-                decoded,
-                kib(ingested),
-                if matches!(link, Link::Memory) {
-                    "local".into()
-                } else {
-                    kib(a.net_bytes + b.net_bytes)
+                for (v, x) in samples[slot].iter_mut().zip([a.first_strip_ms, a.done_ms, a.done_ms + b.done_ms]) {
+                    v.push(x);
                 }
+                last[slot] = Some((a, b));
+            }
+        }
+        let mut results = Vec::new();
+        for (slot, early_stop) in [(0, true), (1, false)] {
+            let (a, b) = last[slot].take().unwrap();
+            let rows = a.stats.early_stop.rows_decoded + b.stats.early_stop.rows_decoded;
+            let fed = a.stats.bytes_ingested_blocks + b.stats.bytes_ingested_blocks;
+            let wire = a.wire_bytes + b.wire_bytes;
+            let [first, ttfc, total] = std::mem::take(&mut samples[slot]).map(Dist::of);
+            println!(
+                "| {} | patches, {} | {} | {} | {} | {rows} | {} | {} |",
+                link.label(),
+                if early_stop { "early stop" } else { "full-tile" },
+                first.show(),
+                ttfc.show(),
+                total.show(),
+                kib(fed),
+                if link == Link::Http { kib(wire) } else { "local".into() }
             );
-            // The engine's own telemetry stamps the same milestones on the host clock.
-            assert!(a.stats.timeline.first_emit_ms.is_some() && b.stats.timeline.complete_ms.is_some());
-            results.push((first, ttfc, total, decoded, ingested, a.net_bytes + b.net_bytes, blocks.1));
+            results.push((first.median, ttfc.median, total.median, rows, wire, b.stats.blocks_fetched));
         }
         let (e, f) = (results[0], results[1]);
         println!(
-            "| {} | **early stop vs full-tile** | {:.2}× | {:.2}× | {:.2}× | | {:.1}% fewer | {:.1}% fewer | {} |",
-            link.name(),
+            "| {} | **early stop ÷ full-tile** | {:.2}× | **{:.2}×** | **{:.2}×** | {:.0}% fewer | | {} |",
+            link.label(),
             f.0 / e.0,
             f.1 / e.1,
             f.2 / e.2,
             100. * (1. - e.3 as f64 / f.3 as f64),
-            100. * (1. - e.4 as f64 / f.4 as f64),
-            if matches!(link, Link::Memory) {
-                String::new()
+            if link == Link::Http {
+                format!("{:.0}% fewer", 100. * (1. - e.4 as f64 / f.4 as f64))
             } else {
-                format!("{:.1}% fewer", 100. * (1. - e.5 as f64 / f.5 as f64))
+                String::new()
             }
         );
-        gate(gates, format!("polar ({}): fine pass spans multiple tiles", link.name()), e.6 >= 4);
-        gate(gates, format!("polar ({}): fewer rows inflated", link.name()), e.3 < f.3);
-        if matches!(link, Link::Http1 { .. }) {
-            gate(gates, "polar (HTTP): full fine completion not slower", e.2 <= f.2 * 1.02);
+        gates.check(format!("polar ({}): fine pass spans multiple tiles", link.label()), e.5 >= 4);
+        gates.check(format!("polar ({}): fewer rows inflated", link.label()), e.3 < f.3);
+        if link == Link::Http {
+            gates.check("polar (HTTP): TTFC and fine completion sooner", e.1 < f.1 && e.2 < f.2);
         }
+    }
+
+    // Native GPU tiles: the engine stamps coarse coverage itself. Exempt from early stop
+    // (a resident texture must hold its whole, validated block), so both modes coincide.
+    let camera = {
+        let at = |dx: f64, dy: f64| [c.0 + dx * px * 384., c.1 + dy * px * 256.];
+        let (lo, hi) = (at(-1., -1.), at(1., 1.));
+        Camera3857 {
+            bounds: [lo[0], lo[1], hi[0], hi[1]],
+            width: 768,
+            height: 512,
+        }
+    };
+    let mut native = Vec::new();
+    for early_stop in [true, false] {
+        let mut e = engine(&cog, early_stop);
+        let mut host = Host::new(Link::Http, file.clone());
+        let run = host.run(&mut e, |e| {
+            e.submit_native_camera(vec![InputBinding::auto(SRC, 0)], camera, program(), Vec::new());
+        }, |_| {});
+        let t = run.stats.timeline;
+        let show = |v: Option<f64>| v.map_or("n/a".into(), ms);
+        println!(
+            "| HTTP/1.1 | native tiles, early stop {} † | {} | {} | {} | {} | {} | {} |",
+            if early_stop { "on" } else { "off" },
+            show(t.first_emit_ms),
+            show(t.coarse_coverage_ms),
+            show(t.complete_ms),
+            run.stats.early_stop.rows_decoded,
+            kib(run.stats.bytes_ingested_blocks),
+            kib(run.wire_bytes)
+        );
+        native.push(run);
     }
     let exact = canvases[&(true, "coarse")] == canvases[&(false, "coarse")]
         && canvases[&(true, "fine")] == canvases[&(false, "fine")];
-    gate(gates, "polar: early-stop pixels identical to full-tile decode (both passes)", exact);
-    println!();
+    println!(
+        "\n† Native GPU tiles are exempt from early stop: a resident texture holds its whole, validated \
+         block, so both rows match. Their times are the engine's own `timeline` stamps \
+         (`first_emit_ms`, `coarse_coverage_ms` for the coarse underlay, `complete_ms`). Screen-patch \
+         TTFC is the coarse pass's completion on the host clock. Early-stop patches are bit-identical \
+         to full-tile patches: {}.\n",
+        if exact { "yes" } else { "NO" }
+    );
+    gates.check("polar: early-stop pixels identical to full-tile decoding (both passes)", exact);
+    let (on, off) = (&native[0].stats, &native[1].stats);
+    gates.check(
+        "polar native: coarse coverage stamped by the engine, before completion",
+        on.timeline.coarse_coverage_ms.zip(on.timeline.complete_ms).is_some_and(|(c, d)| c < d),
+    );
+    gates.check(
+        "polar native: exempt from early stop (identical rows, bytes and times)",
+        on.early_stop.early_stop_blocks == 0
+            && on.early_stop.rows_decoded == off.early_stop.rows_decoded
+            && on.bytes_ingested_blocks == off.bytes_ingested_blocks
+            && on.timeline == off.timeline,
+    );
 }
 
-fn scenario_pan(tile: &Tile, gates: &mut Vec<Gate>) {
-    println!("## 4. Pan-down continuation on one engine (warm cache kept between views)\n");
-    println!("| Step | Window | Rows inflated | Partial re-fetches | GETs | Cancelled GETs | Corrupt / missing rows |");
-    println!("|---|---|---:|---:|---:|---:|---:|");
+fn scenario_pan(tile: &Tile, gates: &mut Gates) {
+    println!("## 4. Pan-down continuation on one engine (warm cache kept between views, HTTP/1.1)\n");
+    println!("| Step | Window | Rows inflated | Re-fetches | GETs | Wire | Time | Bad rows |");
+    println!("|---|---|--:|--:|--:|--:|--:|--:|");
     let mut e = engine(&tile.cog, true);
-    let mut host = Host::new(Link::HTTP, tile.file.clone());
+    let mut host = Host::new(Link::Http, tile.file.clone());
     let steps = [
         ("1", Rect::new(0, 0, 64, 64)),
         ("2", Rect::new(0, 0, 64, 256)),
@@ -838,6 +948,7 @@ fn scenario_pan(tile: &Tile, gates: &mut Vec<Gate>) {
         ("4 (back up)", Rect::new(0, 0, 64, 64)),
     ];
     let mut total_bad = 0;
+    let mut wire = 0;
     for (step, window) in steps {
         let mut canvas = Canvas::new(window.width(), window.height());
         let run = host.run(&mut e, |e| {
@@ -845,27 +956,34 @@ fn scenario_pan(tile: &Tile, gates: &mut Vec<Gate>) {
         }, |a| canvas.blit(a));
         let bad = bad_rows(window, &canvas, &tile.truth, 1024);
         total_bad += bad;
+        wire += run.wire_bytes;
         let es = run.stats.early_stop;
         println!(
-            "| {step} | x=0..{}, y={}..{} | {} | {} | {} | {} | {} |",
+            "| {step} | x 0–{}, rows {}–{} | {} | {} | {} | {} | {} | {bad} |",
             window.x1,
             window.y0,
             window.y1,
             es.rows_decoded,
             es.partial_refetches,
             run.stats.http_block_fetches,
-            es.fetches_cancelled,
-            bad
+            kib(run.wire_bytes),
+            ms(run.done_ms),
         );
     }
-    println!("\nEvery row of every step is compared with cogzilla's whole-tile decode.\n");
-    gate(gates, "pan-down: 100% bit-exact, 0 corrupt/missing rows", total_bad == 0);
+    println!(
+        "\nA deeper view re-fetches a partial block from byte 0 (steps 2–3 re-download the rows already \
+         seen); total wire {} vs {} for one full-tile view. Every row is compared with cogzilla's \
+         whole-tile decode.\n",
+        kib(wire),
+        kib(tile.compressed)
+    );
+    gates.check("pan-down: 100% bit-exact, 0 corrupt/missing rows", total_bad == 0);
 }
 
 fn main() {
-    let mut gates = Vec::new();
-    println!("# Rastergeist TTFC benchmark: early-stop streaming inflate\n");
+    let mut gates = Gates(Vec::new());
     let tile = single_tile();
+    print_methodology(&tile);
     scenario_top(&tile, &mut gates);
     scenario_positions(&tile, &mut gates);
     scenario_polar(&mut gates);
@@ -873,13 +991,13 @@ fn main() {
 
     println!("## Gates\n");
     let mut ok = true;
-    for g in &gates {
-        println!("- [{}] {}", if g.pass { "PASS" } else { "FAIL" }, g.name);
-        ok &= g.pass;
+    for (name, pass) in &gates.0 {
+        println!("- [{}] {name}", if *pass { "PASS" } else { "FAIL" });
+        ok &= pass;
     }
     if !ok {
         eprintln!("\nttfc_bench: one or more gates failed");
         std::process::exit(1);
     }
-    println!("\nAll {} gates passed.", gates.len());
+    println!("\nAll {} gates passed.", gates.0.len());
 }
