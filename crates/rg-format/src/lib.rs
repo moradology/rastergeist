@@ -1,9 +1,11 @@
 //! Sans-IO COG/TIFF metadata parsing (via `cogzilla-tiff`) and push-incremental
 //! `BlockDecoder` implementations with monotone row watermarks.
 
+pub mod locate;
 mod lzw;
 mod zstd;
 
+pub use locate::{CogLocator, Locator, cog_to_image_meta};
 pub use lzw::LzwBlockDecoder;
 pub use zstd::ZstdDecoder;
 
@@ -92,11 +94,13 @@ impl SparseCogParser {
     }
 }
 
-/// Descriptor for decoding a single TIFF tile or strip.
+/// Descriptor for decoding a single physical tile, strip, or 3D chunk.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockSpec {
     pub width: u32,
     pub height: u32,
+    /// Number of 2D slices per decoded chunk (`1` for 2D TIFF tiles, `> 1` for 3D Zarr chunks).
+    pub depth: u32,
     pub sample_type: SampleType,
     pub samples_per_pixel: u16,
     pub planar_config: PlanarConfig,
@@ -116,6 +120,7 @@ impl BlockSpec {
         Self {
             width: ifd.tile_width,
             height: ifd.block_height(block_idx),
+            depth: 1,
             sample_type: ifd.sample_type,
             samples_per_pixel: samples_per_block,
             planar_config: ifd.planar_config,
@@ -132,6 +137,12 @@ impl BlockSpec {
         self.sample_type.bytes_per_sample()
     }
 
+    /// Total 2D rows across all slices in this block (`height * depth`).
+    #[inline]
+    pub fn total_rows(&self) -> Option<u32> {
+        self.height.checked_mul(self.depth.max(1))
+    }
+
     /// Size of a decoded row, checked against the target address width.
     #[inline]
     pub fn row_stride_bytes(&self) -> Result<usize, FormatError> {
@@ -141,11 +152,12 @@ impl BlockSpec {
             .ok_or(FormatError::BlockTooLarge)
     }
 
-    /// Size of the complete decoded block, or an error if either product overflows.
+    /// Size of the complete decoded block (all slices), or an error if any product overflows.
     #[inline]
     pub fn total_decoded_bytes(&self) -> Result<usize, FormatError> {
+        let rows = self.total_rows().ok_or(FormatError::BlockTooLarge)?;
         self.row_stride_bytes()?
-            .checked_mul(self.height as usize)
+            .checked_mul(rows as usize)
             .ok_or(FormatError::BlockTooLarge)
     }
 }
@@ -1024,6 +1036,7 @@ mod jpeg_tests {
         let spec = BlockSpec {
             width: 16,
             height: 16,
+            depth: 1,
             sample_type: SampleType::Uint8,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
@@ -1058,6 +1071,7 @@ mod jpeg_tests {
         let spec = BlockSpec {
             width: 16,
             height: 16,
+            depth: 1,
             sample_type: SampleType::Uint8,
             samples_per_pixel: 3,
             planar_config: PlanarConfig::Chunky,

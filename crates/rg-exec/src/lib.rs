@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
-    BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, UnitId, WorkBudget,
+    BlockKey, FetchId, FragToken, LANES, ObjectId, ObjectRef, PixelFormat, QueryId, Rect, SourceId,
+    UnitId, WorkBudget,
 };
 use rg_expr::{Expr, Program};
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
@@ -188,6 +189,55 @@ pub struct Timeline {
     pub complete_ms: Option<f64>,
 }
 
+/// Bidirectional interning table mapping logical [`ObjectRef`]s (`SourceId` + relative path)
+/// to compact [`ObjectId`] handles used by coalescing and fetch scheduling.
+#[derive(Debug, Default, Clone)]
+pub struct ObjectTable {
+    by_ref: BTreeMap<ObjectRef, ObjectId>,
+    by_id: BTreeMap<ObjectId, ObjectRef>,
+    next_dynamic_id: u32,
+}
+
+impl ObjectTable {
+    pub fn new() -> Self {
+        Self {
+            by_ref: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+            // Reserve low IDs for single-file root objects (`ObjectId(source.0)`).
+            next_dynamic_id: 0x8000_0000,
+        }
+    }
+
+    /// Ensure the single-file root object for `source` is interned at `ObjectId(source.0)`.
+    pub fn intern_root(&mut self, source: SourceId) -> ObjectId {
+        let id = ObjectId(source.0);
+        let obj = ObjectRef::root(source);
+        self.by_ref.entry(obj.clone()).or_insert(id);
+        self.by_id.entry(id).or_insert(obj);
+        id
+    }
+
+    /// Intern a child object (e.g. a Zarr v2 chunk key or Zarr v3 shard key).
+    pub fn intern(&mut self, obj: ObjectRef) -> ObjectId {
+        if obj.path.is_empty() {
+            return self.intern_root(obj.root);
+        }
+        if let Some(&id) = self.by_ref.get(&obj) {
+            return id;
+        }
+        let id = ObjectId(self.next_dynamic_id);
+        self.next_dynamic_id = self.next_dynamic_id.wrapping_add(1).max(0x8000_0000);
+        self.by_ref.insert(obj.clone(), id);
+        self.by_id.insert(id, obj);
+        id
+    }
+
+    #[inline]
+    pub fn resolve(&self, id: ObjectId) -> Option<&ObjectRef> {
+        self.by_id.get(&id)
+    }
+}
+
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
 #[derive(Debug)]
 pub enum Action {
@@ -249,7 +299,7 @@ enum BlockState {
         decoder: StreamBlockDecoder,
         allocated_bytes: usize,
     },
-    /// Settled: no more bytes will be decoded. `rows < spec.height` for a block stopped at
+    /// Settled: no more bytes will be decoded. `rows < spec.total_rows()` for a block stopped at
     /// its row horizon. Rows at or past `rows` are undefined and never readable, so a later
     /// query that needs them re-fetches the block (see `admit_units`).
     Complete {
@@ -277,6 +327,15 @@ impl BlockState {
             Self::Decoding { decoder, .. } => decoder.stop_row() >= rows || !decoder.is_stopped(),
             Self::Complete { rows: have, .. } => *have >= rows,
         }
+    }
+
+    #[inline]
+    fn dep_ready(&self, dep: &rg_plan::BlockDep) -> bool {
+        let needed = dep
+            .slice
+            .saturating_mul(self.spec().height)
+            .saturating_add(dep.row_end);
+        self.watermark() >= needed
     }
 
     #[inline]
@@ -1151,7 +1210,7 @@ impl Engine {
                         && u.deps.iter().all(|d| {
                             self.blocks.get(&d.block).is_none_or(|b| {
                                 matches!(b.state, BlockState::Complete { rows, spec, .. }
-                                    if rows == spec.height)
+                                    if Some(rows) == spec.total_rows())
                             })
                         }))
                     .then_some(t.tile_id)
@@ -1573,7 +1632,7 @@ impl Engine {
             {
                 let es = &mut q.stats.early_stop;
                 es.rows_decoded += u64::from(rows);
-                if rows < spec.height {
+                if spec.total_rows().is_some_and(|total| rows < total) {
                     es.early_stop_blocks += 1;
                     es.rows_saved += u64::from(spec.height - rows);
                 }
@@ -2339,7 +2398,7 @@ impl Engine {
                         unit.deps.iter().all(|dep| {
                             self.blocks
                                 .get(&dep.block)
-                                .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                                .is_some_and(|cb| cb.state.dep_ready(dep))
                         })
                     })
                     .map(|(index, _)| index),
@@ -2694,7 +2753,7 @@ impl Engine {
                     && !unit.deps.iter().all(|dep| {
                         self.blocks
                             .get(&dep.block)
-                            .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                            .is_some_and(|cb| cb.state.dep_ready(dep))
                     })
                 {
                     q.resident_candidates.remove(&index);
@@ -2735,6 +2794,7 @@ impl Engine {
                     missing.push((
                         CoalescedBlock {
                             key: *key,
+                            object: ObjectId(key.source.0),
                             offset: pb.offset,
                             len: pb.compressed_len,
                         },
@@ -2845,7 +2905,7 @@ impl Engine {
             if plan.units[index].deps.iter().all(|dep| {
                 self.blocks
                     .get(&dep.block)
-                    .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                    .is_some_and(|cb| cb.state.dep_ready(dep))
             }) {
                 enqueue_ready(&mut q.ready_queue, unit_id, &q.target);
             }
@@ -3409,7 +3469,7 @@ impl Engine {
             let all_ready = unit.deps.iter().all(|dep| {
                 self.blocks
                     .get(&dep.block)
-                    .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                    .is_some_and(|cb| cb.state.dep_ready(dep))
             });
             if all_ready {
                 if !q.admitted_units.contains(&uid) {
@@ -3916,5 +3976,24 @@ impl Engine {
             data: fragment,
             token,
         })
+    }
+}
+
+#[cfg(test)]
+mod object_table_tests {
+    use super::*;
+
+    #[test]
+    fn object_table_interns_root_and_distinct_children() {
+        let mut table = ObjectTable::new();
+        let root = table.intern_root(SourceId(3));
+        assert_eq!(root, ObjectId(3));
+        assert_eq!(table.intern(ObjectRef::root(SourceId(3))), ObjectId(3));
+        let c0 = table.intern(ObjectRef::child(SourceId(3), "0/0/0"));
+        let c1 = table.intern(ObjectRef::child(SourceId(3), "0/0/1"));
+        assert_ne!(c0, root);
+        assert_ne!(c0, c1);
+        assert_eq!(table.intern(ObjectRef::child(SourceId(3), "0/0/0")), c0);
+        assert_eq!(table.resolve(c1).unwrap().path, "0/0/1");
     }
 }

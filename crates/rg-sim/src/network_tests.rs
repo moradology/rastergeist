@@ -22,6 +22,7 @@ fn row_blocks(gaps: &[u64]) -> Vec<CoalescedBlock> {
         .map(|i| {
             let block = CoalescedBlock {
                 key: BlockKey::tiff(SourceId(1), 0, i as u32),
+                object: rg_core::ObjectId(1),
                 offset,
                 len: 64 * 1024,
             };
@@ -97,6 +98,7 @@ fn span_cap_source_boundaries_and_overlaps() {
     overlap[1].offset = overlap[0].offset;
     overlap[1].len /= 2;
     overlap[2].key.source = SourceId(0);
+    overlap[2].object = rg_core::ObjectId(0);
     assert_eq!(layout(overlap, fast, 5, 128 * KIB), [vec![2], vec![0, 1]]);
     let huge = link(H1, 1000, 10000);
     assert_eq!(layout(row_blocks(&[8 << 20]), huge, 5, 8 << 20).len(), 2);

@@ -372,6 +372,7 @@ fn try_build_reprojected_with_patch(
                             deps.push(BlockDep {
                                 input_idx: inp_idx as u8,
                                 block: key,
+                                slice: 0,
                                 tile_x_off: 0,
                                 row_start,
                                 row_end,

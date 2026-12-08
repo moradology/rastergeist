@@ -124,6 +124,7 @@ impl Engine {
                 lead.end = middle;
                 self.planned_ranges.push_front(CoalescedRange {
                     source: key.source,
+                    object: block.object,
                     start: middle,
                     end,
                     blocks: vec![block],
@@ -169,6 +170,7 @@ fn isolate_tile(
             range_idx,
             CoalescedRange {
                 source: key.source,
+                object: b.object,
                 start: b.offset,
                 end: span.end,
                 blocks: right,
@@ -181,6 +183,7 @@ fn isolate_tile(
     }
     let lead = CoalescedRange {
         source: key.source,
+        object: block.object,
         start: block.offset,
         end,
         blocks: vec![block],
