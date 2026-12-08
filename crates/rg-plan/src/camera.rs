@@ -3,6 +3,9 @@ use super::*;
 use cogzilla_tiff::IfdMeta;
 use std::cell::Cell;
 
+mod clip;
+mod polar_clip;
+pub use clip::{ClipMask, ClipRows};
 mod mesh;
 pub use mesh::{MeshVertex, TileMesh};
 
@@ -44,7 +47,16 @@ impl Camera3857 {
         if x1 - x0 >= WORLD {
             return Ok(vec![[-CAP, lo, CAP, hi]]);
         }
-        let x = (x0 + CAP).rem_euclid(WORLD) - CAP;
+        // Reduce before shifting. Adding CAP to a distant world copy can
+        // round a boundary past a pixel center that lay exactly on the edge.
+        let x = x0 % WORLD;
+        let x = if x >= CAP {
+            x - WORLD
+        } else if x < -CAP {
+            x + WORLD
+        } else {
+            x
+        };
         let end = x + (x1 - x0);
         let mut out = vec![[x, lo, end.min(CAP), hi]];
         if end > CAP {
@@ -71,6 +83,16 @@ impl Projection<'_> {
                 return Some(world);
             }
         }
+        self.src
+            .transform_point(&CrsModel::Epsg3857, x, y)
+            .map(|(x, y)| [x, y])
+    }
+    /// The general checked transform, without the display-band polar
+    /// shortcut. Histogram clip masks classify pixel centers with it so their
+    /// exact edge ties do not depend on the mesh's faster approximation.
+    fn forward_exact(&self, p: Point) -> Option<Point> {
+        self.points.set(self.points.get() + 1);
+        let (x, y) = self.ifd.pixel_to_crs.forward(p[0], p[1]);
         self.src
             .transform_point(&CrsModel::Epsg3857, x, y)
             .map(|(x, y)| [x, y])

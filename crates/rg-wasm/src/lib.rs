@@ -20,6 +20,7 @@ use rg_plan::{InputBinding, ReprojTarget};
 pub struct EngineHandle {
     engine: Engine,
     view: Vec<u8>,
+    native_histogram: Option<(f32, f32, usize)>,
     last_fetch: Option<[u64; 4]>,
     emits: BTreeMap<u64, EmitBuf>,
     latest_emit: Option<u64>,
@@ -85,6 +86,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
     Box::into_raw(Box::new(EngineHandle {
         engine: Engine::new(cfg),
         view: Vec::new(),
+        native_histogram: None,
         last_fetch: None,
         emits: BTreeMap::new(),
         latest_emit: None,
@@ -431,6 +433,19 @@ pub extern "C" fn rg_set_native_gpu_budget(handle: *mut EngineHandle, bytes: u32
     }
 }
 
+/// Configure viewport analytics for subsequent native camera submissions.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_native_histogram(
+    handle: *mut EngineHandle,
+    min: f32,
+    max: f32,
+    num_bins: u32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.native_histogram = (num_bins > 0).then_some((min, max, num_bins as usize));
+    }
+}
+
 /// Submit native TIFF tiles for a Mercator camera. Bindings are (source,band)
 /// pairs. Resident keys are (primary IFD,tx,ty) triples scoped to this layer.
 #[unsafe(no_mangle)]
@@ -495,7 +510,7 @@ pub extern "C" fn rg_submit_native_3857(
         }
     }
     h.engine
-        .submit_native_camera(
+        .submit_native_camera_with_histogram(
             inputs,
             rg_plan::Camera3857 {
                 bounds: [min_x, min_y, max_x, max_y],
@@ -504,6 +519,7 @@ pub extern "C" fn rg_submit_native_3857(
             },
             prog,
             keys,
+            h.native_histogram,
         )
         .0
 }

@@ -135,6 +135,14 @@ pub fn resolve_common_grid(
     })
 }
 
+/// Work required for a tile in the native manifest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NativeTileMode {
+    Skip,
+    Display,
+    HistogramOnly,
+}
+
 impl Plan {
     /// Build one graph across all requested tiles and levels. Output rectangles are tile-local.
     pub fn build_native_rows(
@@ -146,9 +154,35 @@ impl Plan {
         format: PixelFormat,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
+        let resident: BTreeSet<_> = have.iter().copied().collect();
+        Self::build_selected_native_rows(
+            sources,
+            inputs,
+            tiles,
+            band_rows,
+            format,
+            arena_budget,
+            |t| {
+                if resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
+                    NativeTileMode::Skip
+                } else {
+                    NativeTileMode::Display
+                }
+            },
+        )
+    }
+
+    pub fn build_selected_native_rows(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        inputs: &[InputBinding],
+        tiles: &[NativeTileSpec],
+        band_rows: u32,
+        format: PixelFormat,
+        arena_budget: usize,
+        select: impl Fn(&NativeTileSpec) -> NativeTileMode,
+    ) -> Result<Self, PlanError> {
         let primary = inputs.first().ok_or(PlanError::NoInputs)?;
         let mut plan = Self::row_plan(Rect::new(0, 0, 0, 0));
-        let resident: BTreeSet<_> = have.iter().copied().collect();
         let mut levels = BTreeMap::new();
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -159,7 +193,8 @@ impl Plan {
                     "duplicate tile ID or coordinates",
                 ));
             }
-            if resident.contains(&key) {
+            let mode = select(&tile);
+            if mode == NativeTileMode::Skip {
                 continue;
             }
             let level = match levels.entry(tile.primary_ifd) {
@@ -193,7 +228,7 @@ impl Plan {
                 rect,
                 (x, y),
                 band_rows.max(1),
-                format,
+                (mode == NativeTileMode::Display).then_some(format),
                 arena_budget,
                 Some(tile),
             )?;

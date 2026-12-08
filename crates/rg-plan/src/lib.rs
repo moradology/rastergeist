@@ -17,11 +17,11 @@ pub use coalescing::{NetworkCost, Transport, optimize_block_ranges};
 
 mod camera;
 pub use camera::{
-    Camera3857, DEFAULT_GPU_BYTES, MeshLevel, MeshVertex, NativeView, TileMesh, plan_native_view,
-    plan_native_view_with_budget, plan_native_view_with_residency,
+    Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, MeshLevel, MeshVertex, NativeView, TileMesh,
+    plan_native_view, plan_native_view_with_budget, plan_native_view_with_residency,
 };
 mod native;
-pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
+pub use native::{NativeLevel, NativeTileMode, NativeTileSpec, resolve_common_grid};
 
 #[derive(Debug, Error)]
 pub enum PlanError {
@@ -65,7 +65,7 @@ pub enum IfdChoice {
 }
 
 /// Binding of one expression input slot (`0, 1, ...`) to a `(source, ifd, band)`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputBinding {
     pub source: SourceId,
     pub ifd: u16,
@@ -155,11 +155,20 @@ pub struct PlannedUnit {
     /// Exact block-row dependencies.
     pub deps: Vec<BlockDep>,
     pub native_tile: Option<NativeTileSpec>,
+    pub histogram_only: bool,
     /// Present for reprojected/warped units; `None` for aligned zero-copy streaming units.
     pub warps: Option<Vec<UnitInputWarp>>,
 }
 
 impl PlannedUnit {
+    pub fn output_bytes(&self, format: PixelFormat) -> usize {
+        if self.histogram_only {
+            0
+        } else {
+            self.output_rect.area() as usize * format.bytes_per_pixel()
+        }
+    }
+
     /// Chunky inputs can bind distinct VM slots to the same physical block.
     pub fn block_keys(&self) -> BTreeSet<BlockKey> {
         self.deps.iter().map(|dep| dep.block).collect()
@@ -384,10 +393,11 @@ fn decoded_bytes(spec: BlockSpec) -> u128 {
 fn check_footprint(
     block_bytes: u128,
     rect: Rect,
-    format: PixelFormat,
+    format: Option<PixelFormat>,
     budget: usize,
 ) -> Result<(), PlanError> {
-    let needed = block_bytes + u128::from(rect.area()) * format.bytes_per_pixel() as u128;
+    let needed = block_bytes
+        + u128::from(rect.area()) * format.map_or(0, PixelFormat::bytes_per_pixel) as u128;
     if needed > budget as u128 {
         return Err(PlanError::BudgetInfeasible {
             needed: usize::try_from(needed).unwrap_or(usize::MAX),
@@ -479,7 +489,7 @@ impl Plan {
                     vis,
                     (clamped.x0, clamped.y0),
                     band_h,
-                    format,
+                    Some(format),
                     arena_budget,
                     None,
                 )?;
@@ -507,7 +517,7 @@ impl Plan {
         vis: Rect,
         origin: (u32, u32),
         band_h: u32,
-        format: PixelFormat,
+        format: Option<PixelFormat>,
         arena_budget: usize,
         native_tile: Option<NativeTileSpec>,
     ) -> Result<(), PlanError> {
@@ -601,6 +611,7 @@ impl Plan {
                 deps,
                 warps: None,
                 native_tile,
+                histogram_only: format.is_none(),
             });
             y = y_end;
         }
@@ -887,7 +898,7 @@ impl Plan {
                     });
                 }
 
-                check_footprint(min_unit_bytes, out_rect, format, arena_budget)?;
+                check_footprint(min_unit_bytes, out_rect, Some(format), arena_budget)?;
 
                 units.push(PlannedUnit {
                     id: unit_id,
@@ -895,6 +906,7 @@ impl Plan {
                     output_rect: out_rect,
                     deps,
                     native_tile: None,
+                    histogram_only: false,
                     warps: Some(warps),
                 });
             }

@@ -40,6 +40,7 @@ pub struct TileMesh {
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u16>,
     pub error: f64,
+    pub(super) covers_tile: bool,
 }
 
 impl TileMesh {
@@ -304,6 +305,7 @@ impl Builder<'_, '_> {
             }
         }
         if beyond_cap(probes.clone()) {
+            self.mesh.covers_tile = false;
             return Ok(());
         }
         let ref_x = center.world.map_or(self.mesh.origin[0], |p| {
@@ -536,6 +538,7 @@ pub(super) fn build(
             vertices: vec![],
             indices: vec![],
             error: 0.,
+            covers_tile: true,
         },
         vertices: BTreeMap::new(),
         samples: BTreeMap::new(),
