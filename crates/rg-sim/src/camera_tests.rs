@@ -73,11 +73,11 @@ fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
         ];
         assert!(
             tile.indices.chunks_exact(3).any(|idx| {
-                let corners = [idx[0], idx[1], idx[2]].map(|i| tile.vertices[i as usize]);
+                let corners = [idx[0], idx[1], idx[2]].map(|i| tile.vertices[i as usize].px);
                 (0..3).all(|i| {
                     let (a, b) = (corners[i], corners[(i + 1) % 3]);
-                    f64::from(b[2] - a[2]) * (point[1] - f64::from(a[3]))
-                        - f64::from(b[3] - a[3]) * (point[0] - f64::from(a[2]))
+                    f64::from(b[0] - a[0]) * (point[1] - f64::from(a[1]))
+                        - f64::from(b[1] - a[1]) * (point[0] - f64::from(a[0]))
                         >= -1e-8
                 })
             }),
@@ -121,22 +121,21 @@ fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
     for m in &v.tiles {
         for tri in m.indices.chunks_exact(3) {
             let t = [tri[0], tri[1], tri[2]].map(|i| m.vertices[i as usize]);
+            let offsets = t.map(|v| v.offset());
+            let uv = t.map(|v| v.px.map(f64::from));
             for i in 0..3 {
-                assert!((f64::from(t[i][0]) - f64::from(t[(i + 1) % 3][0])).abs() < CAP);
+                assert!((offsets[i][0] - offsets[(i + 1) % 3][0]).abs() < CAP);
             }
             for (a, b) in [(0.5, 0.), (0.19, 0.37), (0.08, 0.81), (0.48, 0.52)] {
-                let at = |i: usize| {
-                    a * f64::from(t[0][i])
-                        + b * f64::from(t[1][i])
-                        + (1. - a - b) * f64::from(t[2][i])
-                };
+                let interp =
+                    |p: [[f64; 2]; 3], i: usize| a * p[0][i] + b * p[1][i] + (1. - a - b) * p[2][i];
                 let (x, y) = projected(
-                    f64::from(m.tile.valid_rect.x0) + at(2),
-                    f64::from(m.tile.valid_rect.y0) + at(3),
+                    f64::from(m.tile.valid_rect.x0) + interp(uv, 0),
+                    f64::from(m.tile.valid_rect.y0) + interp(uv, 1),
                 )
                 .unwrap();
-                let px = m.origin[0] + at(0);
-                let py = m.origin[1] + at(1);
+                let px = m.origin[0] + interp(offsets, 0);
+                let py = m.origin[1] + interp(offsets, 1);
                 let err = ((unwrap(x, px) - px) / resolution[0]).hypot((y - py) / resolution[1]);
                 assert!(
                     err <= 0.25,
@@ -498,3 +497,5 @@ fn native_camera_grid_mismatch_propagates_typed_poll_code_before_block_io() {
     };
     assert_eq!(err.poll_code(), -2);
 }
+
+mod deep_zoom;

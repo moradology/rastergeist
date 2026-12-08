@@ -2,15 +2,38 @@
 // cross into f32. World-copy selection and camera-relative origins use JS doubles.
 const CAP = Math.PI * 6378137;
 const WORLD = 2 * CAP;
+// Low words cost 8 B/vertex: 648 B for an 8-cell grid, ~0.03% of a 512² RG32F texture.
+const VERTEX_BYTES = 24; // vec2 offset high, vec2 offset low, vec2 pixel
 const BG = [0.043, 0.059, 0.090];
 const vertex = `#version 300 es
-layout(location=0) in vec2 a_off;
-layout(location=1) in vec2 a_px;
-uniform vec2 u_origin, u_scale;
+precision highp float;
+precision highp int;
+layout(location=0) in vec2 a_off_hi;
+layout(location=1) in vec2 a_off_lo;
+layout(location=2) in vec2 a_px;
+uniform vec2 u_origin_hi, u_origin_lo, u_scale;
+invariant gl_Position;
 out vec2 v_px;
+
+// All uniforms start at zero on link. XOR with this runtime zero makes the
+// rounded IEEE bits observable between operations, even under fast-math on
+// drivers without GLSL 'precise'. Leave the mask at its initial value.
+uniform uint u_round_mask;
+vec2 rounded(vec2 v) {
+  return uintBitsToFloat(floatBitsToUint(v) ^ uvec2(u_round_mask));
+}
+vec2 relativePosition() {
+  // Knuth TwoSum of the high words, followed by the two input residuals.
+  vec2 sum = rounded(u_origin_hi + a_off_hi);
+  vec2 b = rounded(sum - u_origin_hi);
+  vec2 a = rounded(sum - b);
+  vec2 error = rounded(rounded(u_origin_hi - a) + rounded(a_off_hi - b));
+  vec2 low = rounded(u_origin_lo + a_off_lo);
+  return rounded(sum + rounded(error + low));
+}
 void main() {
   v_px = a_px;
-  gl_Position = vec4((u_origin + a_off) * u_scale, 0., 1.);
+  gl_Position = vec4(relativePosition() * u_scale, 0., 1.);
 }`;
 const data = `#version 300 es
 precision highp float;
@@ -72,7 +95,7 @@ void main() {
   if (color.a < .004) discard;
 }`;
 
-function program(gl, fragment) {
+function program(gl, fragment, feedback = false) {
   const p = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
     const s = gl.createShader(type);
@@ -82,6 +105,7 @@ function program(gl, fragment) {
     gl.attachShader(p, s);
     gl.deleteShader(s);
   }
+  if (feedback) gl.transformFeedbackVaryings(p, ["gl_Position"], gl.INTERLEAVED_ATTRIBS);
   gl.linkProgram(p);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
   const uniforms = {};
@@ -99,12 +123,65 @@ function buffer(gl, target, bytes) {
   return buf;
 }
 
+// Probe the freshly linked overlay program before its first draw. X cancels the
+// high words exactly. Y needs TwoSum's lost half-ULP to round up by one ULP.
+function verifyDf64Guard(gl, pass) {
+  if (gl.isContextLost() || gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE)) return false;
+  const current = gl.getParameter(gl.CURRENT_PROGRAM);
+  const array = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+  const vao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+  const tf = gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING);
+  const output = gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING);
+  const discard = gl.isEnabled(gl.RASTERIZER_DISCARD);
+  const probeVao = gl.createVertexArray(), probeTf = gl.createTransformFeedback();
+  const input = gl.createBuffer(), result = gl.createBuffer();
+  try {
+    if (!probeVao || !probeTf || !input || !result) return false;
+    gl.bindVertexArray(probeVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, input);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([500000, 2 ** -24, 1 / 256, 0]), gl.STATIC_DRAW);
+    for (let i = 0; i < 2; i++) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, 2, gl.FLOAT, false, 16, 8 * i);
+    }
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, probeTf);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, result);
+    gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 16, gl.STREAM_READ);
+    gl.useProgram(pass.p);
+    gl.uniform2f(pass.u_origin_hi, -500000, 1);
+    gl.uniform2f(pass.u_origin_lo, 1 / 128, 2 ** -25);
+    gl.uniform2f(pass.u_scale, 1, 1);
+    gl.enable(gl.RASTERIZER_DISCARD);
+    gl.beginTransformFeedback(gl.POINTS);
+    try {
+      gl.drawArrays(gl.POINTS, 0, 1);
+    } finally {
+      gl.endTransformFeedback();
+    }
+    const clip = new Float32Array(4);
+    gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, clip);
+    return clip[0] === 3 / 256 && clip[1] === 1 + 2 ** -23 && clip[3] === 1;
+  } finally {
+    if (!discard) gl.disable(gl.RASTERIZER_DISCARD);
+    gl.useProgram(current);
+    gl.bindVertexArray(vao);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf);
+    gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, output);
+    gl.bindBuffer(gl.ARRAY_BUFFER, array);
+    gl.deleteTransformFeedback(probeTf);
+    gl.deleteVertexArray(probeVao);
+    gl.deleteBuffer(input);
+    gl.deleteBuffer(result);
+  }
+}
+
 export class NativeRenderer {
   constructor(gl, createTexture) {
     this.gl = gl;
     this.texture = createTexture;
     this.data = program(gl, data);
-    this.overlay = program(gl, overlay);
+    this.overlay = program(gl, overlay, true);
+    this.df64Verified = verifyDf64Guard(gl, this.overlay);
     this.lut = createTexture(gl.RGBA8, 256, 1);
     this.tiles = new Map();
     this.shared = new Map();
@@ -207,7 +284,7 @@ export class NativeRenderer {
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
     const count = word(0), vertexBase = 24 + 80 * count;
-    const indexBase = vertexBase + 16 * word(20);
+    const indexBase = vertexBase + VERTEX_BYTES * word(20);
     // Reserve the new visible set before allocating. Evict offscreen results in
     // Map order so a pan never needs both full working sets at once.
     const wanted = new Set();
@@ -216,7 +293,7 @@ export class NativeRenderer {
       const p = 24 + i * 80;
       const key = [word(p + 4), word(p + 8), word(p + 12)].join("/");
       wanted.add(key);
-      required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + word(p + 44) * 16 + word(p + 52) * 2;
+      required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + word(p + 44) * VERTEX_BYTES + word(p + 52) * 2;
     }
     if (required > this.byteCap) throw Error("Visible native tiles exceed the GPU cache budget");
     let retained = required;
@@ -265,16 +342,16 @@ export class NativeRenderer {
         t.bbox = Array.from({ length: 4 }, (_, j) => dv.getFloat32(p + 56 + j * 4, true));
         const verts = new Float32Array(
           bytes.buffer,
-          bytes.byteOffset + vertexBase + 16 * word(p + 40),
-          nv * 4,
+          bytes.byteOffset + vertexBase + VERTEX_BYTES * word(p + 40),
+          nv * VERTEX_BYTES / Float32Array.BYTES_PER_ELEMENT,
         );
         const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
         t.vao = gl.createVertexArray();
         gl.bindVertexArray(t.vao);
         t.vbo = buffer(gl, gl.ARRAY_BUFFER, verts);
-        for (const a of [0, 1]) {
+        for (const a of [0, 1, 2]) {
           gl.enableVertexAttribArray(a);
-          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 16, 8 * a);
+          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, VERTEX_BYTES, 8 * a);
         }
         const grid = this.grid(cells);
         const regular = ni === grid.words.length && idx.every((v, j) => v === grid.words[j]);
@@ -416,7 +493,10 @@ export class NativeRenderer {
         const last = Math.floor((x1 - ox - left) / WORLD);
         for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= last; k++) {
           const x = ox + k * WORLD;
-          gl.uniform2f(pass.u_origin, x - (x0 + x1) / 2, oy - (y0 + y1) / 2);
+          const dx = x - (x0 + x1) / 2, dy = oy - (y0 + y1) / 2;
+          const hx = Math.fround(dx), hy = Math.fround(dy);
+          gl.uniform2f(pass.u_origin_hi, hx, hy);
+          gl.uniform2f(pass.u_origin_lo, Math.fround(dx - hx), Math.fround(dy - hy));
           gl.drawElements(gl.TRIANGLES, t.ni, gl.UNSIGNED_SHORT, 0);
           if (pass === this.data) labels.push({ key: t.key, x, y: oy, rows: t.readyRows, h: t.h });
         }

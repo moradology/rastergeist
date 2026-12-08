@@ -1,14 +1,35 @@
 //! Piecewise-linear interpolation of TIFF pixel edges. All error probes compare
-//! the actual f32 vertex offsets consumed by GL against a fresh f64 projection.
+//! the split offsets consumed by GL against a fresh f64 projection.
 use super::*;
 
+/// Three consecutive vec2 attributes in the native little-endian vertex stream.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MeshVertex {
+    /// Offset in Mercator metres, relative to the tile origin.
+    pub off_hi: [f32; 2],
+    /// Residual after rounding the offset to its high word.
+    pub off_lo: [f32; 2],
+    /// Tile-local TIFF pixel-edge coordinates.
+    pub px: [f32; 2],
+}
+
+impl MeshVertex {
+    pub fn offset(self) -> [f64; 2] {
+        std::array::from_fn(|i| f64::from(self.off_hi[i]) + f64::from(self.off_lo[i]))
+    }
+}
+
+/// Geometry for one physical TIFF tile at the selected subdivision level.
 pub struct TileMesh {
     pub tile: NativeTileSpec,
     pub level: MeshLevel,
     pub cells: u32,
+    /// Mercator metres, retained in f64 when the mesh is packed.
     pub origin: Point,
+    /// Outward-rounded `[left, bottom, right, top]` offsets from the origin.
     pub bounds: [f32; 4],
-    pub vertices: Vec<[f32; 4]>,
+    pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u16>,
     pub error: f64,
 }
@@ -18,7 +39,7 @@ impl TileMesh {
     pub(super) fn gpu_bytes(&self) -> u64 {
         let r = self.tile.valid_rect;
         (u64::from(r.width()) + 2) * (u64::from(r.height()) + 2) * 8
-            + self.vertices.len() as u64 * 16
+            + size_of_val(self.vertices.as_slice()) as u64
             + self.indices.len() as u64 * 2
     }
 }
@@ -34,6 +55,7 @@ struct Builder<'a, 'b> {
     mesh: TileMesh,
     vertices: BTreeMap<(u64, u64, i32), u16>,
     samples: BTreeMap<(u64, u64), Sample>,
+    camera: Camera3857,
     resolution: Point,
     pieces: &'a [Bounds],
     visible: bool,
@@ -64,17 +86,112 @@ impl Builder<'_, '_> {
         }
         let i = u16::try_from(self.mesh.vertices.len()).map_err(|_| PlanError::GeometryLimit)?;
         self.vertices.insert(key, i);
-        let dx = (x + f64::from(k) * WORLD - self.mesh.origin[0]) as f32;
-        let dy = (y - self.mesh.origin[1]) as f32;
-        self.mesh
-            .vertices
-            .push([dx, dy, p.uv[0] as f32, p.uv[1] as f32]);
+        let offset = [
+            x + f64::from(k) * WORLD - self.mesh.origin[0],
+            y - self.mesh.origin[1],
+        ];
+        let off_hi = offset.map(|d| d as f32);
+        let off_lo = std::array::from_fn(|i| (offset[i] - f64::from(off_hi[i])) as f32);
+        self.mesh.vertices.push(MeshVertex {
+            off_hi,
+            off_lo,
+            px: p.uv.map(|v| v as f32),
+        });
+        // Round the packed culling box outwards so it contains the split vertices.
         let b = &mut self.mesh.bounds;
-        b[0] = b[0].min(dx);
-        b[1] = b[1].min(dy);
-        b[2] = b[2].max(dx);
-        b[3] = b[3].max(dy);
+        for (axis, hi) in off_hi.into_iter().enumerate() {
+            let d = offset[axis];
+            b[axis] = b[axis].min(if f64::from(hi) > d {
+                hi.next_down()
+            } else {
+                hi
+            });
+            b[axis + 2] = b[axis + 2].max(if f64::from(hi) < d { hi.next_up() } else { hi });
+        }
         Ok(i)
+    }
+    // The geometric probes apply to the whole mesh. The additional error from
+    // rounding gl_Position is affine inside each triangle. Bound its visible
+    // contribution, since distant clipped vertices can be millions of pixels away.
+    fn shader_error(&self, idx: [u16; 3], actual: [Point; 3], bounds: Bounds) -> f64 {
+        let [x0, y0, x1, y1] = self.camera.bounds;
+        if bounds[1] > y1 || bounds[3] < y0 {
+            return 0.;
+        }
+        let first = ((x0 - bounds[2]) / WORLD).ceil();
+        let last = ((x1 - bounds[0]) / WORLD).floor();
+        if first > last {
+            return 0.;
+        }
+        let center = [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
+        let half = [
+            f64::from(self.camera.width) * 0.5,
+            f64::from(self.camera.height) * 0.5,
+        ];
+        let scale = [(2. / (x1 - x0)) as f32, (2. / (y1 - y0)) as f32];
+        let mut worst = 0_f64;
+        // For very wide views bound horizontal rounding uniformly across all
+        // copies. Their vertical coordinates are identical.
+        let many = last - first > 3.;
+        for copy in 0..=if many { 0 } else { (last - first) as i32 } {
+            let shift = (first + f64::from(copy)) * WORLD;
+            let delta = [
+                self.mesh.origin[0] + shift - center[0],
+                self.mesh.origin[1] - center[1],
+            ];
+            let ideal = actual.map(|p| {
+                [
+                    (p[0] + shift - center[0]) / self.resolution[0],
+                    (p[1] - center[1]) / self.resolution[1],
+                ]
+            });
+            let screen: [Point; 3] = idx.map(|i| {
+                let v = self.mesh.vertices[usize::from(i)];
+                std::array::from_fn(|axis| {
+                    let hi = delta[axis] as f32;
+                    let lo = (delta[axis] - f64::from(hi)) as f32;
+                    let sum = hi + v.off_hi[axis];
+                    let b = sum - hi;
+                    let err = (hi - (sum - b)) + (v.off_hi[axis] - b);
+                    let rel = sum + (err + (lo + v.off_lo[axis]));
+                    f64::from(rel * scale[axis]) * half[axis]
+                })
+            });
+            let e: [f64; 3] = std::array::from_fn(|i| {
+                (screen[i][0] - ideal[i][0]).hypot(screen[i][1] - ideal[i][1])
+            });
+            if many {
+                worst = worst.max(
+                    half[0] * 8. * f64::from(f32::EPSILON)
+                        + (0..3)
+                            .map(|i| (screen[i][1] - ideal[i][1]).abs())
+                            .fold(0., f64::max),
+                );
+                continue;
+            }
+            // Each barycentric weight is affine. Its maximum on the viewport
+            // is attained at a corner. Clamp to the triangle's weight range.
+            let mut bound = 0.;
+            for i in 0..3 {
+                let p = screen[(i + 1) % 3];
+                let q = screen[(i + 2) % 3];
+                let normal = [p[1] - q[1], q[0] - p[0]];
+                let denom = normal[0] * (screen[i][0] - p[0]) + normal[1] * (screen[i][1] - p[1]);
+                if denom == 0. {
+                    bound = f64::INFINITY;
+                    break;
+                }
+                let [a, b] = normal.map(|n| n / denom);
+                let max_weight = a.abs() * half[0] + b.abs() * half[1] - a * p[0] - b * p[1];
+                if max_weight < 0. {
+                    bound = 0.;
+                    break;
+                }
+                bound += max_weight.min(1.) * e[i];
+            }
+            worst = worst.max(bound.min(e.into_iter().fold(0., f64::max)));
+        }
+        worst
     }
     fn triangle(&mut self, t: [Sample; 3], depth: u8) -> Result<(), PlanError> {
         let [a, b, c] = t;
@@ -114,11 +231,8 @@ impl Builder<'_, '_> {
             self.vertex(c, ref_x)?,
         ];
         let actual = idx.map(|i| {
-            let v = self.mesh.vertices[usize::from(i)];
-            [
-                self.mesh.origin[0] + f64::from(v[0]),
-                self.mesh.origin[1] + f64::from(v[1]),
-            ]
+            let v = self.mesh.vertices[usize::from(i)].offset();
+            [self.mesh.origin[0] + v[0], self.mesh.origin[1] + v[1]]
         });
         let mut error = 0f64;
         for (s, w) in [
@@ -137,6 +251,7 @@ impl Builder<'_, '_> {
                     .hypot((exact[1] - interp(1)) / self.resolution[1]),
             );
         }
+        error += self.shader_error(idx, actual, bounds);
         self.mesh.error = self.mesh.error.max(error);
         self.mesh.indices.extend(idx);
         if !self.visible {
@@ -240,6 +355,7 @@ pub(super) fn build(
         },
         vertices: BTreeMap::new(),
         samples: BTreeMap::new(),
+        camera,
         resolution: camera.resolution(),
         pieces,
         visible: false,
