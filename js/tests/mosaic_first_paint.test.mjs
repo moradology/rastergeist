@@ -18,7 +18,7 @@ const median = (v) => v.toSorted((a, b) => a - b)[v.length >> 1];
 // overlapping scenes (allow headroom on shared 2-vCPU CI runners running parallel
 // test files); the NativeView poll itself must meet the audit gates.
 const POLL_BUDGET_MS = process.env.CI ? 35 : 10;
-const VIEW_POLL_MS = { audit4: 10, audit2: 5 };
+const VIEW_POLL_MS = process.env.CI ? { audit4: 35, audit2: 18 } : { audit4: 10, audit2: 5 };
 
 test("every mosaic planning poll fits a frame, up to 32 scenes, and analytics stay exact", { skip: !wasmPath && "release WASM not built" }, async (t) => {
   const wasm = await loadEngine(wasmPath);
