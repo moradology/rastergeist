@@ -830,3 +830,6 @@ mod native_tests;
 
 #[cfg(test)]
 mod camera_tests;
+
+#[cfg(test)]
+mod registration_tests;

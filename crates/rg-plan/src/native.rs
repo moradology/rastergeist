@@ -1,6 +1,5 @@
 use super::*;
 use cogzilla_codec::Compression;
-use cogzilla_tiff::IfdMeta;
 
 /// Pixel-edge coordinates in the primary IFD. The rectangle excludes TIFF padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +17,7 @@ pub struct NativeLevel {
     pub row_streaming: bool,
 }
 
-fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
+pub(super) fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
     // Projection models may approximate two distinct datums by the same formula.
     // Preserve EPSG identity when both files supply it (3785 is the legacy Web Mercator code).
     let canonical = |code| if code == 3785 { 3857 } else { code };
@@ -38,61 +37,27 @@ fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
     matches!((CrsModel::from_geo_keys(a), CrsModel::from_geo_keys(b)), (Ok(x), Ok(y)) if x == y)
 }
 
-fn same_affine_grid(primary: &IfdMeta, other: &IfdMeta) -> bool {
-    if (
-        primary.width,
-        primary.height,
-        primary.tile_width,
-        primary.tile_height,
-    ) != (
-        other.width,
-        other.height,
-        other.tile_width,
-        other.tile_height,
-    ) || (primary.is_stripped != other.is_stripped
-        && primary.height % primary.tile_height.max(1) != 0)
-        || primary.gcp_poly.is_some()
-        || other.gcp_poly.is_some()
-    {
-        return false;
-    }
-    // Both TIFF mappings already include the PixelIsPoint half-cell normalization.
-    let Some(inverse) = primary.pixel_to_crs.invert() else {
-        return false;
-    };
-    // Subtract origins before applying the inverse linear part. Transforming a large
-    // world coordinate back to pixels can lose more than the entire tolerance.
-    let a = primary.pixel_to_crs;
-    let b = other.pixel_to_crs;
-    [0.0, primary.width as f64].into_iter().all(|x| {
-        [0.0, primary.height as f64].into_iter().all(|y| {
-            let dx = (b.c - a.c) + (b.a - a.a) * x + (b.b - a.b) * y;
-            let dy = (b.f - a.f) + (b.d - a.d) * x + (b.e - a.e) * y;
-            (inverse.a * dx + inverse.b * dy).hypot(inverse.d * dx + inverse.e * dy) <= 1e-6
-        })
-    })
-}
-
 /// Resolve an explicit primary image level to actual compatible IFDs in input-slot order.
 pub fn resolve_common_grid(
     sources: &BTreeMap<SourceId, CogIndex>,
     inputs: &[InputBinding],
     primary_ifd: u16,
 ) -> Result<NativeLevel, PlanError> {
+    resolve_cached_grid(&source_grids(sources, inputs)?, inputs, primary_ifd)
+}
+
+pub(super) fn resolve_cached_grid(
+    grids: &BTreeMap<SourceId, SourceGrids>,
+    inputs: &[InputBinding],
+    primary_ifd: u16,
+) -> Result<NativeLevel, PlanError> {
     let first = inputs.first().ok_or(PlanError::NoInputs)?;
-    let primary = sources
-        .get(&first.source)
-        .ok_or(PlanError::MissingSource(first.source))?;
-    let grid = primary
-        .ifds
-        .get(primary_ifd as usize)
-        .ok_or(PlanError::InvalidIfd(first.source, primary_ifd))?;
+    let primary = grids[&first.source].cog;
+    let grid = grids[&first.source].require(first.source, primary_ifd)?;
     let mut bindings = Vec::with_capacity(inputs.len());
     let mut row_streaming = true;
     for (slot, input) in inputs.iter().enumerate() {
-        let cog = sources
-            .get(&input.source)
-            .ok_or(PlanError::MissingSource(input.source))?;
+        let cog = grids[&input.source].cog;
         let mismatch = |reason| PlanError::GridMismatch {
             source_id: input.source,
             primary_ifd,
@@ -101,12 +66,7 @@ pub fn resolve_common_grid(
         if !equivalent_crs(primary, cog) || !cog.has_geo_transform() {
             return Err(mismatch("missing or incompatible affine CRS"));
         }
-        let registration = cog.geo_keys.raster_type.unwrap_or(1);
-        if !matches!(registration, 1 | 2)
-            || registration != primary.geo_keys.raster_type.unwrap_or(1)
-        {
-            return Err(mismatch("pixel registration differs"));
-        }
+
         let (idx, ifd) = cog
             .ifds
             .iter()
@@ -118,7 +78,9 @@ pub fn resolve_common_grid(
                         IfdChoice::Auto => true,
                     }
                     && input.band < ifd.samples_per_pixel
-                    && same_affine_grid(grid, ifd)
+                    && grids[&input.source]
+                        .get(*idx as u16)
+                        .is_ok_and(|candidate| grid.same_pixel_edge_grid(candidate))
             })
             .ok_or_else(|| {
                 mismatch("no matching IFD with requested band, dimensions, affine and tile shape")
@@ -146,6 +108,7 @@ impl Plan {
         let primary = inputs.first().ok_or(PlanError::NoInputs)?;
         let mut plan = Self::row_plan(Rect::new(0, 0, 0, 0));
         let resident: BTreeSet<_> = have.iter().copied().collect();
+        let mut grids = None;
         let mut levels = BTreeMap::new();
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -162,7 +125,11 @@ impl Plan {
             let level = match levels.entry(tile.primary_ifd) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(resolve_common_grid(sources, inputs, tile.primary_ifd)?)
+                    let cache = match &mut grids {
+                        Some(cache) => cache,
+                        None => grids.insert(source_grids(sources, inputs)?),
+                    };
+                    e.insert(resolve_cached_grid(cache, inputs, tile.primary_ifd)?)
                 }
             };
             let ifd = &sources[&primary.source].ifds[tile.primary_ifd as usize];

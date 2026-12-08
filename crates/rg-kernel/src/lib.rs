@@ -119,16 +119,20 @@ impl SourceWindow {
             }
             ResampleMode::Bilinear => {
                 for i in 0..u_row.len() {
-                    let u = u_row[i];
-                    let v = v_row[i];
-                    if !u.is_finite() || !v.is_finite() {
+                    let x = u_row[i] - x0;
+                    let y = v_row[i] - y0;
+                    // The mesh owns this fragment only inside its half-open pixel-edge
+                    // footprint. Its own texel also owns the validity mask.
+                    if !(0.0..self.width as f32).contains(&x)
+                        || !(0.0..self.height as f32).contains(&y)
+                        || self.valid[y as usize * self.width + x as usize] == 0
+                    {
                         out_f[i] = 0.0;
-                        out_m[i] = 0x00;
+                        out_m[i] = 0;
                         continue;
                     }
-                    // Pixel-center convention: center of pixel (ix, iy) is (ix + 0.5, iy + 0.5).
-                    let fx = (u - x0) - 0.5;
-                    let fy = (v - y0) - 0.5;
+                    let fx = x - 0.5;
+                    let fy = y - 0.5;
                     let ix = fx.floor() as i32;
                     let iy = fy.floor() as i32;
                     let dx = fx - (ix as f32);

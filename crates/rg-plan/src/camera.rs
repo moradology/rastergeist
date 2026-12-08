@@ -57,37 +57,40 @@ impl Camera3857 {
 struct Projection<'a> {
     src: &'a CrsModel,
     ifd: &'a IfdMeta,
+    grid: &'a GeoGrid,
+    refine_perimeter: bool,
     points: &'a Cell<u64>,
 }
 fn near(x: f64, reference: f64, period: f64) -> f64 {
     x + ((reference - x) / period).round() * period
 }
-impl Projection<'_> {
+pub(super) trait ViewProjection {
+    fn grid(&self) -> &GeoGrid;
+    fn forward(&self, p: Point) -> Option<Point>;
+    fn inverse(&self, p: Point) -> Option<Point>;
+    fn wrap_x(&self, x: f64, _reference: f64) -> f64 {
+        x
+    }
+}
+
+impl ViewProjection for Projection<'_> {
+    fn grid(&self) -> &GeoGrid {
+        self.grid
+    }
+    fn wrap_x(&self, x: f64, reference: f64) -> f64 {
+        near(x, reference, WORLD)
+    }
     fn forward(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
-        let (x, y) = self.ifd.pixel_to_crs.forward(p[0], p[1]);
+        let (x, y) = self.grid.project_edge(p[0], p[1]);
         self.src
             .transform_point(&CrsModel::Epsg3857, x, y)
             .map(|(x, y)| [x, y])
     }
     fn inverse(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
-        let (mut x, y) = CrsModel::Epsg3857.transform_point(self.src, p[0], p[1])?;
-        let period = if self.src.is_geographic() {
-            360.
-        } else if self.src.is_web_mercator() {
-            WORLD
-        } else {
-            0.
-        };
-        if period > 0. {
-            let (cx, _) = self.ifd.pixel_to_crs.forward(
-                f64::from(self.ifd.width) * 0.5,
-                f64::from(self.ifd.height) * 0.5,
-            );
-            x = near(x, cx, period);
-        }
-        let (x, y) = self.ifd.crs_to_pixel.forward(x, y);
+        let (x, y) = CrsModel::Epsg3857.transform_point(self.src, p[0], p[1])?;
+        let (x, y) = self.grid.unproject_in_crs(self.src, x, y);
         (x.is_finite() && y.is_finite()).then_some([x, y])
     }
 }
@@ -141,7 +144,7 @@ struct Footprint {
 impl Footprint {
     fn edge(
         &mut self,
-        proj: &Projection,
+        proj: &impl ViewProjection,
         screen: [Point; 2],
         pixels: [Option<Point>; 2],
         depth: u8,
@@ -170,7 +173,7 @@ impl Footprint {
             }
         }
     }
-    fn new(proj: &Projection, view: Bounds) -> Self {
+    fn new(proj: &impl ViewProjection, view: Bounds) -> Self {
         let mut f = Self {
             bounds: EMPTY,
             covered: vec![],
@@ -179,8 +182,8 @@ impl Footprint {
         let rect = [
             0.,
             0.,
-            f64::from(proj.ifd.width),
-            f64::from(proj.ifd.height),
+            f64::from(proj.grid().width),
+            f64::from(proj.grid().height),
         ];
         let c = corners(view);
         for i in 0..4 {
@@ -209,7 +212,7 @@ impl Footprint {
             .chain([mix([0., 0.], [rect[2], rect[3]], 0.5)])
         {
             if let Some(mut q) = proj.forward(p) {
-                q[0] = near(q[0], (view[0] + view[2]) * 0.5, WORLD);
+                q[0] = proj.wrap_x(q[0], (view[0] + view[2]) * 0.5);
                 if contains(view, q) {
                     f.covered.push(p);
                     extend(&mut f.bounds, p);
@@ -224,7 +227,7 @@ impl Footprint {
 }
 
 // Sample the inverse Jacobian at covered points, including footprint intersections.
-fn scale_at(proj: &Projection, p: Point, res: Point) -> Option<f64> {
+fn scale_at(proj: &impl ViewProjection, p: Point, res: Point) -> Option<f64> {
     let [x, y] = proj.forward(p)?;
     let left = proj.inverse([x - res[0] * 0.5, y])?;
     let right = proj.inverse([x + res[0] * 0.5, y])?;
@@ -235,6 +238,27 @@ fn scale_at(proj: &Projection, p: Point, res: Point) -> Option<f64> {
         [top[0] - bottom[0], top[1] - bottom[1]],
     );
     sigma.is_finite().then_some(sigma)
+}
+
+pub(super) fn target_scale(proj: &impl ViewProjection, view: Bounds) -> f64 {
+    coverage_scale(proj, &[Footprint::new(proj, view)], [1., 1.])
+}
+
+fn coverage_scale(proj: &impl ViewProjection, footprints: &[Footprint], resolution: Point) -> f64 {
+    let mut ratio = footprints
+        .iter()
+        .flat_map(|f| &f.covered)
+        .filter_map(|&p| scale_at(proj, p, resolution))
+        .fold(f64::INFINITY, f64::min);
+    if !ratio.is_finite() {
+        let center = [
+            f64::from(proj.grid().width) * 0.5,
+            f64::from(proj.grid().height) * 0.5,
+        ];
+        ratio = scale_at(proj, center, resolution).unwrap_or(f64::INFINITY);
+    }
+
+    ratio
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,35 +300,31 @@ pub fn plan_native_view_with_budget(
         .ok_or(PlanError::MissingSource(primary))?;
     let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
     let points = Cell::new(0);
-    let base = cog.ifds.first().ok_or(PlanError::InvalidIfd(primary, 0))?;
-    let projection = |ifd| Projection {
-        src: &src,
-        ifd,
-        points: &points,
+    let grids = source_grids(sources, inputs)?;
+    let cache = &grids[&primary];
+    let projection = |idx: u16, refine_perimeter: bool| -> Result<Projection<'_>, PlanError> {
+        let grid = cache.require(primary, idx)?;
+        Ok(Projection {
+            src: &src,
+            ifd: &cog.ifds[usize::from(idx)],
+            grid,
+            refine_perimeter,
+            points: &points,
+        })
     };
-    let proj = projection(base);
+    let proj = projection(0, false)?;
     let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&proj, p)).collect();
-    let mut ratio = footprints
-        .iter()
-        .flat_map(|f| &f.covered)
-        .filter_map(|&p| scale_at(&proj, p, camera.resolution()))
-        .fold(f64::INFINITY, f64::min);
-    if !ratio.is_finite() {
-        let center = [f64::from(base.width) * 0.5, f64::from(base.height) * 0.5];
-        ratio = scale_at(&proj, center, camera.resolution()).unwrap_or(f64::INFINITY);
-    }
-
+    let ratio = coverage_scale(&proj, &footprints, camera.resolution());
     let mut levels = vec![];
-    for (i, ifd) in cog.ifds.iter().enumerate() {
-        if let Ok(level) = resolve_common_grid(sources, inputs, i as u16) {
-            let dec = (f64::from(base.width) / f64::from(ifd.width))
-                .max(f64::from(base.height) / f64::from(ifd.height));
+    for i in 0..cog.ifds.len() {
+        if let Ok(level) = native::resolve_cached_grid(&grids, inputs, i as u16) {
+            let dec = cache.require(primary, i as u16)?.decimation();
             levels.push((dec, i as u16, level));
         }
     }
     levels.sort_by(|a, b| a.0.total_cmp(&b.0));
     if levels.is_empty() {
-        return Err(resolve_common_grid(sources, inputs, 0).unwrap_err());
+        return Err(native::resolve_cached_grid(&grids, inputs, 0).unwrap_err());
     }
     // Only strictly coarser levels qualify as underlays or budget downgrades.
     levels.dedup_by(|a, b| a.0 == b.0);
@@ -312,28 +332,49 @@ pub fn plan_native_view_with_budget(
         .iter()
         .rposition(|l| l.0 <= ratio * 1.15)
         .unwrap_or(0);
-    'target: for i in target..levels.len() {
+    for i in target..levels.len() {
         let (_, idx, level) = &levels[i];
-        let mut tiles = vec![];
-        let mut remaining = gpu_bytes;
-        let mut fine_cells = 8;
-        for (entry, role) in [
-            (levels.get(i + 1), MeshLevel::Underlay),
-            (levels.get(i), MeshLevel::Fine),
-        ] {
-            let Some((_, ifd, _)) = entry else { continue };
-            let proj = projection(&cog.ifds[usize::from(*ifd)]);
-            let Some((mut meshes, cells)) =
-                level_meshes(&proj, *ifd, camera, &pieces, &footprints, role, remaining)?
-            else {
-                continue 'target;
+        let build_level = |idx, role, paired, budget| {
+            level_meshes(
+                &projection(idx, paired)?,
+                idx,
+                camera,
+                &pieces,
+                &footprints,
+                role,
+                budget,
+            )
+        };
+        let build_pair = |underlay| -> Result<_, PlanError> {
+            let Some((fine, cells)) = build_level(*idx, MeshLevel::Fine, true, gpu_bytes)? else {
+                return Ok(None);
             };
-            remaining -= meshes.iter().map(TileMesh::gpu_bytes).sum::<u64>();
-            if role == MeshLevel::Fine {
-                fine_cells = cells;
+            let remaining = gpu_bytes - fine.iter().map(TileMesh::gpu_bytes).sum::<u64>();
+            let Some((mut tiles, _)) = build_level(underlay, MeshLevel::Underlay, true, remaining)?
+            else {
+                return Ok(None);
+            };
+            if tiles.is_empty() {
+                return Ok(None);
             }
-            tiles.append(&mut meshes);
-        }
+            tiles.extend(fine);
+            Ok(Some((tiles, cells)))
+        };
+        // Optional geometry must never displace a fine level that fits alone.
+        let pair = match levels.get(i + 1) {
+            Some(&(_, underlay, _)) => build_pair(underlay),
+            None => Ok(None),
+        };
+        let (mut tiles, fine_cells) = match pair {
+            Ok(Some(pair)) => pair,
+            Ok(None) | Err(PlanError::GeometryLimit) => {
+                let Some(fine) = build_level(*idx, MeshLevel::Fine, false, gpu_bytes)? else {
+                    continue;
+                };
+                fine
+            }
+            Err(err) => return Err(err),
+        };
         for (id, mesh) in tiles.iter_mut().enumerate() {
             mesh.tile.tile_id = id as u32;
         }
@@ -415,7 +456,7 @@ fn level_meshes(
                 if bytes > budget {
                     return Ok(None);
                 }
-                err = err.max(m.error);
+                err = err.max(m.refinement_error);
                 tiles.push(m);
             }
         }
@@ -438,7 +479,7 @@ fn level_meshes(
 
 impl NativeView {
     /// Little endian. Six u32 header words (last = total vertex count), 80-byte
-    /// records, vec4 f32 vertices, tile-local u16 indices. Bounds are origin-relative.
+    /// records, six f32s per vertex (absolute world high, pixel UV, absolute world low), tile-local u16 indices. Bounds are origin-relative.
     pub fn pack(&self) -> Vec<u8> {
         let mut out = vec![];
         let mut vert_start = 0;
@@ -485,8 +526,18 @@ impl NativeView {
             idx_start += m.indices.len() as u32;
         }
         for m in &self.tiles {
-            for v in m.vertices.iter().flatten() {
-                out.extend(v.to_le_bytes());
+            for &[x, y, u, v] in &m.vertices {
+                let (hi_x, hi_y) = (x as f32, y as f32);
+                for attr in [
+                    hi_x,
+                    hi_y,
+                    u as f32,
+                    v as f32,
+                    (x - f64::from(hi_x)) as f32,
+                    (y - f64::from(hi_y)) as f32,
+                ] {
+                    out.extend(attr.to_le_bytes());
+                }
             }
         }
         for m in &self.tiles {

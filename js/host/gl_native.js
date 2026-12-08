@@ -1,16 +1,19 @@
 // The packed manifest is little endian. Only vertex attributes and texture values
-// cross into f32. World-copy selection and camera-relative origins use JS doubles.
+// cross into f32. Absolute world positions and the camera center each carry a low part.
 const CAP = Math.PI * 6378137;
 const WORLD = 2 * CAP;
 const BG = [0.043, 0.059, 0.090];
 const vertex = `#version 300 es
-layout(location=0) in vec2 a_off;
+layout(location=0) in vec2 a_worldHi;
 layout(location=1) in vec2 a_px;
-uniform vec2 u_origin, u_scale;
+layout(location=2) in vec2 a_worldLo;
+uniform vec2 u_cameraHi, u_cameraLo, u_scale;
 out vec2 v_px;
 void main() {
   v_px = a_px;
-  gl_Position = vec4((u_origin + a_off) * u_scale, 0., 1.);
+  // Nearby world and camera high parts subtract exactly (Sterbenz lemma).
+  vec2 relative = (a_worldHi - u_cameraHi) + (a_worldLo - u_cameraLo);
+  gl_Position = vec4(relative * u_scale, 0., 1.);
 }`;
 const data = `#version 300 es
 precision highp float;
@@ -207,7 +210,7 @@ export class NativeRenderer {
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
     const count = word(0), vertexBase = 24 + 80 * count;
-    const indexBase = vertexBase + 16 * word(20);
+    const indexBase = vertexBase + 24 * word(20);
     // Reserve the new visible set before allocating. Evict offscreen results in
     // Map order so a pan never needs both full working sets at once.
     const wanted = new Set();
@@ -216,7 +219,7 @@ export class NativeRenderer {
       const p = 24 + i * 80;
       const key = [word(p + 4), word(p + 8), word(p + 12)].join("/");
       wanted.add(key);
-      required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + word(p + 44) * 16 + word(p + 52) * 2;
+      required += (word(p + 16) + 2) * (word(p + 20) + 2) * 8 + word(p + 44) * 24 + word(p + 52) * 2;
     }
     if (required > this.byteCap) throw Error("Visible native tiles exceed the GPU cache budget");
     let retained = required;
@@ -256,7 +259,12 @@ export class NativeRenderer {
           textureBytes: (w + 2) * (h + 2) * 8,
         };
       }
-      if (t.cells !== cells) {
+      // Curved outlines can be refined differently at the same cell count after a zoom.
+      const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
+      const grid = this.grid(cells);
+      const regular = nv === (cells + 1) ** 2 && ni === grid.words.length && idx.every((v, j) => v === grid.words[j]);
+      if (t.cells !== cells || !regular || !t.regular) {
+        t.regular = regular;
         gl.deleteVertexArray(t.vao ?? null);
         gl.deleteBuffer(t.vbo ?? null);
         gl.deleteBuffer(t.ebo ?? null);
@@ -265,19 +273,16 @@ export class NativeRenderer {
         t.bbox = Array.from({ length: 4 }, (_, j) => dv.getFloat32(p + 56 + j * 4, true));
         const verts = new Float32Array(
           bytes.buffer,
-          bytes.byteOffset + vertexBase + 16 * word(p + 40),
-          nv * 4,
+          bytes.byteOffset + vertexBase + 24 * word(p + 40),
+          nv * 6,
         );
-        const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
         t.vao = gl.createVertexArray();
         gl.bindVertexArray(t.vao);
         t.vbo = buffer(gl, gl.ARRAY_BUFFER, verts);
-        for (const a of [0, 1]) {
+        for (const a of [0, 1, 2]) {
           gl.enableVertexAttribArray(a);
-          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 16, 8 * a);
+          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 24, 8 * a);
         }
-        const grid = this.grid(cells);
-        const regular = ni === grid.words.length && idx.every((v, j) => v === grid.words[j]);
         t.ebo = regular ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
         gl.bindVertexArray(null);
@@ -416,7 +421,10 @@ export class NativeRenderer {
         const last = Math.floor((x1 - ox - left) / WORLD);
         for (let k = Math.ceil((x0 - ox - right) / WORLD); k <= last; k++) {
           const x = ox + k * WORLD;
-          gl.uniform2f(pass.u_origin, x - (x0 + x1) / 2, oy - (y0 + y1) / 2);
+          const cx = (x0 + x1) / 2 - k * WORLD, cy = (y0 + y1) / 2;
+          const hx = Math.fround(cx), hy = Math.fround(cy);
+          gl.uniform2f(pass.u_cameraHi, hx, hy);
+          gl.uniform2f(pass.u_cameraLo, cx - hx, cy - hy);
           gl.drawElements(gl.TRIANGLES, t.ni, gl.UNSIGNED_SHORT, 0);
           if (pass === this.data) labels.push({ key: t.key, x, y: oy, rows: t.readyRows, h: t.h });
         }

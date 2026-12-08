@@ -135,8 +135,8 @@ fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
                     f64::from(m.tile.valid_rect.y0) + at(3),
                 )
                 .unwrap();
-                let px = m.origin[0] + at(0);
-                let py = m.origin[1] + at(1);
+                let px = at(0);
+                let py = at(1);
                 let err = ((unwrap(x, px) - px) / resolution[0]).hypot((y - py) / resolution[1]);
                 assert!(
                     err <= 0.25,
@@ -471,6 +471,14 @@ fn native_gpu_budget_and_one_texel_corner_support() {
     let v = plan(1 << 20).unwrap();
     assert_eq!(v.tiles.len(), 5);
     assert_eq!(v.resolved_ifd, 0);
+    let fine_only = plan(50_000).unwrap();
+    assert_eq!((fine_only.resolved_ifd, fine_only.tiles.len()), (0, 4));
+    assert!(
+        fine_only
+            .tiles
+            .iter()
+            .all(|t| t.level == rg_plan::MeshLevel::Fine)
+    );
     let coarse = plan(16_384).unwrap();
     assert_eq!((coarse.resolved_ifd, coarse.tiles.len()), (1, 1));
     assert!(matches!(plan(512), Err(rg_plan::PlanError::GpuBudget)));
