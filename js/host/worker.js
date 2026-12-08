@@ -18,6 +18,8 @@ let rectPtr = 0;
 let statsPtr = 0;
 let histPtr = 0;
 let srcIdsPtr = 0;
+let f64Ptr = 0; // 6 x f64 scratch for rg_inspect_3857 / rg_source_bounds_3857
+let lastNetError = "";
 
 let nextSourceId = 1;
 const urlToSourceId = new Map();
@@ -126,6 +128,7 @@ function liveCounters() {
     blockLen: s[11],
     resident: native?.tiles.size ?? 0,
     gpuBytes: native?.bytes ?? 0,
+    lookupBytes: native?.cpuBytes ?? 0,
     cells: native?.cells,
     drawMs: previewMs,
     wasmCpuMs,
@@ -375,8 +378,9 @@ function ensureWasm() {
       const sPtr = ex.rg_alloc(96);
       const hPtr = ex.rg_alloc(256);
       const idPtr = ex.rg_alloc(MAX_INPUTS * 8);
+      const dPtr = ex.rg_alloc(48);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
-      if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !eng) {
+      if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !dPtr || !eng) {
         throw new Error("WASM scratch allocation failed");
       }
       wasm = ex;
@@ -387,6 +391,7 @@ function ensureWasm() {
       statsPtr = sPtr;
       histPtr = hPtr;
       srcIdsPtr = idPtr;
+      f64Ptr = dPtr;
       handle = eng;
     })();
   }
@@ -434,6 +439,55 @@ function updateStyle({ vmin, vmax, resample, rampKind }) {
     requestDraw();
   } finally {
     wasm.rg_free(ptr, 1024);
+  }
+}
+
+function lastErrorText() {
+  const ep = wasm.rg_last_error_ptr(handle), el = wasm.rg_last_error_len(handle);
+  return new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el));
+}
+
+// Read [f64; 6] written by an rg_* call that returned 1. Views are created after the call
+// because the call may grow (and detach) WASM memory.
+function readF64x6(ok) {
+  return ok ? Array.from(new Float64Array(memory.buffer, f64Ptr, 6)) : null;
+}
+
+// Exact f64 source-pixel readout from the engine's warm block cache (never fetches).
+function exactAt(x, y) {
+  if (!wasm || !handle) return null;
+  const r = readF64x6(wasm.rg_inspect_3857(handle, x, y, f64Ptr));
+  return r && { valid: r[0] === 1, value: r[1], srcX: r[2], srcY: r[3], ifd: r[4], raw: r[5] };
+}
+
+// Value @ cursor: the exact rendered f32 texel (native GPU mode) plus the f64 engine readout.
+// Pure reads: no draw is requested and no query is touched.
+function inspectAt(x, y) {
+  const gpu = nativeMode && native && !contextLost ? native.lookup(x, y) : null;
+  return { gpu, exact: exactAt(x, y) };
+}
+
+// 2nd-98th percentile of valid values on a grid over `bounds` (camera ∩ layer footprint).
+function stretch(bounds) {
+  const [x0, y0, x1, y1] = bounds, n = 40, values = [];
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      const x = x0 + ((x1 - x0) * (i + 0.5)) / n, y = y0 + ((y1 - y0) * (j + 0.5)) / n;
+      const hit = exactAt(x, y) ?? (nativeMode && native && !contextLost ? native.lookup(x, y) : null);
+      if (hit?.valid && Number.isFinite(hit.value)) values.push(hit.value);
+    }
+  }
+  values.sort((a, b) => a - b);
+  const q = (p) => values[Math.round(p * (values.length - 1))];
+  return values.length ? { lo: q(0.02), hi: q(0.98), n: values.length } : { lo: NaN, hi: NaN, n: 0 };
+}
+
+async function probe(msg) {
+  try {
+    await runQuery({ ...msg, type: "probe" });
+  } catch (err) {
+    abortActive();
+    self.postMessage({ type: "probeError", seq: msg.seq, message: err.message });
   }
 }
 
@@ -511,6 +565,18 @@ self.onmessage = async (ev) => {
     if (lastQuery) lastQuery.mesh = msg.enabled;
     meshOverlay = msg.enabled;
     requestDraw();
+    return;
+  }
+  if (msg.type === "inspect") {
+    self.postMessage({ type: "inspect", seq: msg.seq, ...inspectAt(msg.x, msg.y) });
+    return;
+  }
+  if (msg.type === "stretch") {
+    self.postMessage({ type: "stretch", seq: msg.seq, final: msg.final, ...stretch(msg.bounds) });
+    return;
+  }
+  if (msg.type === "probe") {
+    await probe(msg);
     return;
   }
   if (msg.type === "netStep") {
@@ -616,17 +682,23 @@ async function runQuery(msg) {
     rampKind,
   } = msg;
 
+  // A probe loads TIFF headers only and leaves the current layer, renderer and replay state alone.
+  const isProbe = type === "probe";
+  const fail = (message) => self.postMessage(isProbe
+    ? { type: "probeError", seq: msg.seq, message }
+    : { type: "error", message });
   if (sources.length > MAX_INPUTS) {
-    self.postMessage({ type: "error", message: `Too many sources (${sources.length} > ${MAX_INPUTS})` });
+    fail(`Too many sources (${sources.length} > ${MAX_INPUTS})`);
     return;
   }
+  lastNetError = "";
 
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
-  nativeMode = type === "nativeTiles3857";
+  if (!isProbe) nativeMode = type === "nativeTiles3857";
   const isNetSlow = ["net1", "net02", "step"].includes(slowMo);
-  const cold = Boolean(msg.coldReload);
-  const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
+  const cold = !isProbe && Boolean(msg.coldReload);
+  const shouldReplay = !isProbe && (cold || msg.forceReplay || slowMo !== lastSlow);
   if (shouldReplay && (cold || slowMo === "paced")) replay++;
   if (cold || (shouldReplay && isNetSlow)) {
     // Deliberately start the network demonstration cold, including displayed rows.
@@ -636,10 +708,12 @@ async function runQuery(msg) {
     handle = replacement;
     if (!cold) replay++;
   }
-  lastSlow = slowMo;
+  if (!isProbe) lastSlow = slowMo;
   const srcIds = sources.map((url, i) => getOrAssignSourceId(url, msg.inputs?.[i].revision ?? msg.sourceRevision));
   const bindings = srcIds.flatMap((id, i) => [id, msg.inputs?.[i].band ?? 0]);
-  if (nativeMode) {
+  if (isProbe) {
+    // Headers only: keep the current frame and GPU tiles on screen.
+  } else if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
     native ??= new NativeRenderer(gl, createTex);
     meshOverlay = msg.mesh ?? true;
@@ -663,23 +737,26 @@ async function runQuery(msg) {
     presentFrame(!isMap);
   }
 
-  wasm.rg_set_budget(handle, arenaBytes, bandRows);
+  if (!isProbe) wasm.rg_set_budget(handle, arenaBytes, bandRows);
   if (sources.length) applyCoalescing(sources[0]);
 
   new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
 
   const t0 = performance.now();
   wasmCpuMs = 0;
-  const irPtr = wasm.rg_alloc(irBytes.byteLength);
-  if (!irPtr) {
-    self.postMessage({ type: "error", message: "WASM IR allocation failed" });
+  const irLen = irBytes?.byteLength ?? 0;
+  const irPtr = irLen ? wasm.rg_alloc(irLen) : 0;
+  if (irLen && !irPtr) {
+    fail("WASM IR allocation failed");
     return;
   }
-  new Uint8Array(memory.buffer, irPtr, irBytes.byteLength).set(irBytes);
+  if (irLen) new Uint8Array(memory.buffer, irPtr, irLen).set(irBytes);
 
   let qid = 0;
   try {
-    if (nativeMode) {
+    if (isProbe) {
+      qid = wasm.rg_submit_probe(handle, srcIdsPtr, srcIds.length);
+    } else if (nativeMode) {
       new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
       const have = native.have();
       const size = have.length * 4;
@@ -748,14 +825,13 @@ async function runQuery(msg) {
       );
     }
   } finally {
-    wasm.rg_free(irPtr, irBytes.byteLength);
+    wasm.rg_free(irPtr, irLen);
   }
 
   if (qid === 0) {
     const ep = wasm.rg_last_error_ptr(handle);
     const el = wasm.rg_last_error_len(handle);
-    const message = new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el));
-    self.postMessage({ type: "error", message });
+    fail(new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el)));
     return;
   }
 
@@ -886,6 +962,13 @@ async function runQuery(msg) {
           });
           break;
         }
+      } else if (code === 3 && isProbe) {
+        done = true;
+        // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
+        const footprints = srcIds.map((id) => readF64x6(wasm.rg_source_bounds_3857(handle, id, f64Ptr)));
+        self.postMessage({ type: "probed", seq: msg.seq, sources, bounds: footprints,
+          bytesMeta: totalBytesIn, httpGets });
+        break;
       } else if (code === 3) {
         done = true;
         if (nativeMode) { native.commit(); requestDraw(); }
@@ -948,9 +1031,15 @@ async function runQuery(msg) {
         activeControllers.clear();
         const ep = wasm.rg_last_error_ptr(handle);
         const el = wasm.rg_last_error_len(handle);
-        const message = el > 0
+        let message = el > 0
           ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
           : "Engine returned failure state";
+        // The transport-level cause (HTTP status, CORS/network) is more useful than the engine's generic one.
+        if (lastNetError && message.includes("host fetch failed")) message = lastNetError;
+        if (isProbe) {
+          fail(message);
+          break;
+        }
         if (code === -2 && nativeMode) {
           self.postMessage({ type: "fallback", reason: message });
           void submit({ ...msg, type: "viewport3857", slowMo: "off" });
@@ -976,7 +1065,7 @@ async function runQuery(msg) {
         native.clear();
         requestDraw();
       }
-      self.postMessage({ type: "error", message: err.message });
+      fail(err.message);
     }
   };
 
@@ -1007,6 +1096,9 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
       crStart ?? 0n,
     );
     if (rc !== 0) {
+      lastNetError = resp.status === 200
+        ? "HTTP 200: the server ignored the Range header"
+        : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : lastErrorText();
       try { ctrl.abort(); } catch {}
       if (!isDone()) {
         wasm.rg_fetch_end(handle, fetchId, 0);
@@ -1072,6 +1164,8 @@ async function startFetch(runId, fetchId, url, offset, len, throttleMbps, slowMo
     pump();
   } catch (err) {
     if (runId !== activeRunId || isDone() || err.name === "AbortError") return;
+    // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
+    lastNetError = err.name === "TypeError" ? `network or CORS error: ${err.message}` : err.message;
     wasm.rg_fetch_end(handle, fetchId, 0);
     pump();
   } finally {

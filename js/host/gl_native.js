@@ -92,6 +92,24 @@ function program(gl, fragment) {
   return { p, ...uniforms };
 }
 
+// Barycentric inverse of the tile mesh: origin-relative EPSG:3857 -> tile pixel coordinates.
+function meshPixel(t, x, y) {
+  const v = t.verts, idx = t.indices;
+  for (let i = 0; i < t.ni; i += 3) {
+    const a = 4 * idx[i], b = 4 * idx[i + 1], c = 4 * idx[i + 2];
+    const dx = x - v[c], dy = y - v[c + 1];
+    const det = (v[b + 1] - v[c + 1]) * (v[a] - v[c]) + (v[c] - v[b]) * (v[a + 1] - v[c + 1]);
+    if (!det) continue;
+    const l1 = ((v[b + 1] - v[c + 1]) * dx + (v[c] - v[b]) * dy) / det;
+    const l2 = ((v[c + 1] - v[a + 1]) * dx + (v[a] - v[c]) * dy) / det;
+    const l3 = 1 - l1 - l2;
+    if (l1 >= -1e-6 && l2 >= -1e-6 && l3 >= -1e-6) {
+      return [l1 * v[a + 2] + l2 * v[b + 2] + l3 * v[c + 2], l1 * v[a + 3] + l2 * v[b + 3] + l3 * v[c + 3]];
+    }
+  }
+  return null;
+}
+
 function buffer(gl, target, bytes) {
   const buf = gl.createBuffer();
   gl.bindBuffer(target, buf);
@@ -110,6 +128,9 @@ export class NativeRenderer {
     this.shared = new Map();
     this.visible = [];
     this.bytes = 0;
+    // CPU mirror for value @ cursor: per-tile f32 values (NaN = invalid) plus mesh copies.
+    // Lifetime follows the GPU tile, so the GPU byte cap also bounds this memory.
+    this.cpuBytes = 0;
     this.defaultByteCap = 192 * 1024 * 1024;
     this.byteCap = this.defaultByteCap;
   }
@@ -136,7 +157,18 @@ export class NativeRenderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, lut);
   }
 
+  dropValues(t) {
+    if (t.values) this.cpuBytes -= t.values.byteLength;
+    t.values = null;
+  }
+
+  dropMesh(t) {
+    if (t.verts) this.cpuBytes -= t.verts.byteLength + (t.ownIndices ? t.indices.byteLength : 0);
+    t.verts = t.indices = null;
+  }
+
   dropTexture(t) {
+    this.dropValues(t);
     if (!t.tex) return;
     this.gl.deleteTexture(t.tex);
     this.bytes -= t.textureBytes;
@@ -184,6 +216,8 @@ export class NativeRenderer {
     gl.deleteBuffer(t.ebo);
     gl.deleteVertexArray(t.vao);
     this.bytes -= t.geometryBytes + (t.tex ? t.textureBytes : 0);
+    this.dropValues(t);
+    this.dropMesh(t);
     this.tiles.delete(key);
   }
 
@@ -281,6 +315,12 @@ export class NativeRenderer {
         t.ebo = regular ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
         gl.bindVertexArray(null);
+        // Own copies so the manifest blob can be released; regular grids share their indices.
+        this.dropMesh(t);
+        t.verts = verts.slice();
+        t.ownIndices = !regular;
+        t.indices = regular ? grid.words : idx.slice();
+        this.cpuBytes += t.verts.byteLength + (regular ? 0 : t.indices.byteLength);
         t.geometryBytes = verts.byteLength + (regular ? 0 : idx.byteLength);
         this.bytes += t.geometryBytes;
         t.ni = ni;
@@ -351,6 +391,13 @@ export class NativeRenderer {
       t.edges.right[dst] = values[last];
       t.edges.right[dst + 1] = values[last + 1];
     }
+    if (!t.values) {
+      t.values = new Float32Array(w * h);
+      this.cpuBytes += t.values.byteLength;
+    }
+    for (let i = 0, base = row * w, n = rows * w; i < n; i++) {
+      t.values[base + i] = values[2 * i + 1] >= 0.5 ? values[2 * i] : NaN;
+    }
     if (!row) t.edges.top.set(values.subarray(0, stride));
     if (row + rows === h) t.edges.bottom.set(values.subarray(-stride));
     this.neighbours(t, (other, dx, dy) => this.copyEdge(t, other, dx, dy, row, row + rows));
@@ -362,6 +409,33 @@ export class NativeRenderer {
       t.readyRows = end;
       t.flash = performance.now();
     }
+  }
+
+  // Exact f32 value under an EPSG:3857 point, as drawn: the fine level wins over the underlay,
+  // rows past the ready frontier fall through (the shader discards them), and nodata texels
+  // are opaque. Inverts the drawn triangle mesh, so curved polar/UTM tiles resolve exactly.
+  lookup(x, y) {
+    if (!(Math.abs(y) < CAP)) return null;
+    const levels = this.underlayIfd == null ? [this.ifd] : [this.ifd, this.underlayIfd];
+    for (const ifd of levels) {
+      for (const t of this.tiles.values()) {
+        if (t.ifd !== ifd || !t.tex || !t.values || !t.verts || !t.readyRows) continue;
+        const [left, bottom, right, top] = t.bbox;
+        const ly = y - t.origin[1];
+        if (ly < bottom || ly > top) continue;
+        let lx = x - t.origin[0];
+        lx -= Math.round((lx - (left + right) / 2) / WORLD) * WORLD;
+        if (lx < left || lx > right) continue;
+        const px = meshPixel(t, lx, ly);
+        if (!px) continue;
+        const col = Math.min(t.w - 1, Math.max(0, Math.floor(px[0])));
+        const row = Math.min(t.h - 1, Math.max(0, Math.floor(px[1])));
+        if (row >= t.readyRows) continue;
+        const value = t.values[row * t.w + col];
+        return { value, valid: !Number.isNaN(value), ifd: t.ifd, tx: t.tx, ty: t.ty, col, row };
+      }
+    }
+    return null;
   }
 
   draw(bounds, width, height, showMesh) {

@@ -3,7 +3,7 @@
 A browser-first, sans-IO streaming raster processing engine in Rust/WASM that treats raster computation as a **static bipartite dataflow graph with exact liveness** — streaming pixels through push-incremental codecs and a 256-lane SIMD128 bytecode VM inside a bounded memory arena, with zero backend server required.
 
 **Live Interactive Demo (GitHub Pages):** https://moradology.github.io/rastergeist/
-The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, or select **Step** and press `.`, to watch a tilted TIFF tile arrive in 16-row strips. Press `G` for the projected mesh and row frontier, or `M` to switch between native WebGL2 meshes and CPU screen patches. The scene menu also includes the live Sentinel-2 NDVI, ArcticDEM and REMA sources.
+The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, or select **Step** and press `.`, to watch a tilted TIFF tile arrive in 16-row strips. Press `G` for the projected mesh and row frontier, or `M` to switch between native WebGL2 meshes and CPU screen patches. The scene menu also includes the live Sentinel-2 NDVI, ArcticDEM and REMA sources. Paste any CORS- and Range-enabled COG into **Custom COG URL** (comma-separate one URL per band) to probe its header, fly to its footprint and stream it; hover or tap the map for an exact `lon, lat · value` readout.
 
 ## Highlights
 
@@ -21,7 +21,7 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 - `crates/rg-kernel`: 256-lane SIMD128 bytecode VM, specialized LE loaders, validity algebra, colormaps, and `SourceWindow` resampler.
 - `crates/rg-plan`: Static bipartite planner, Jacobian $\sigma_{\min}$ cross-CRS auto-overview selection, range coalescing, and offline Belady MIN simulator.
 - `crates/rg-exec`: Sans-IO `Engine`, fixed byte-budgeted arena, warm LRU cache, buffer pools, and deterministic `poll(budget)`.
-- `crates/rg-wasm`: Thin `cdylib` (`rg_submit_ir`, `rg_submit_native_3857`, `rg_submit_viewport_3857`, `rg_submit_xyz_tile`, raw C-ABI).
+- `crates/rg-wasm`: Thin `cdylib` (`rg_submit_ir`, `rg_submit_native_3857`, `rg_submit_viewport_3857`, `rg_submit_xyz_tile`, header-only `rg_submit_probe` + `rg_source_bounds_3857`, `rg_inspect_3857`, raw C-ABI).
 - `crates/rg-sim`: Deterministic simulation harness (`SimNet`) testing chunking, reordering, coalescing, warm cache, cancellation, and reprojection.
 - `js/host`: Raw-WASM Web Worker (`worker.js`) + fluent expression builder & formula parser (`expr.js`).
 - `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).

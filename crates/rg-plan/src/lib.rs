@@ -484,6 +484,11 @@ impl Plan {
         Ok(plan)
     }
 
+    /// A plan with no units or blocks (metadata-only probes complete as soon as headers load).
+    pub fn empty() -> Self {
+        Self::row_plan(Rect::new(0, 0, 0, 0))
+    }
+
     fn row_plan(window: Rect) -> Self {
         Self {
             window,

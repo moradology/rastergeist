@@ -14,6 +14,7 @@
       --accent: #38bdf8;
       --green: #34d399;
       --amber: #fbbf24;
+      --red: #f87171;
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
@@ -64,6 +65,20 @@
     .modes button[aria-pressed=true] { background:#164563; border-color:#38bdf8; }
     .proof { display:grid; grid-template-columns:auto 1fr; gap:3px 8px; margin:0; font:12px ui-monospace, monospace; }
     .proof dt {color:var(--muted)} .proof dd {margin:0; text-align:right}
+    .url-row { display:flex; gap:6px; }
+    .url-row input { flex:1; min-width:0; }
+    .url-row button, .row3 button { width:auto; padding:7px 12px; }
+    .row3 { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:end; }
+    .status.err { color:var(--red); }
+    .readout {
+      position:absolute; right:14px; bottom:14px; max-width:calc(100vw - 28px);
+      background:var(--panel); backdrop-filter:blur(10px); border:1px solid var(--border); border-radius:10px;
+      padding:6px 11px; box-shadow:0 8px 28px rgba(0,0,0,.5); pointer-events:none; white-space:nowrap;
+      font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric:tabular-nums;
+    }
+    .readout .val { color:var(--accent); font-weight:700; }
+    .readout .val.nd { color:var(--muted); font-weight:600; }
+    .readout small { display:block; color:var(--muted); font-size:10.5px; overflow:hidden; text-overflow:ellipsis; }
   </style>
 </head>
 <body>
@@ -90,7 +105,18 @@
           <option value="arctic-svalbard">Svalbard — ArcticDEM 10m (EPSG:3413 Polar N, ~58° rot)</option>
           <option value="rema-peninsula">Antarctic Peninsula — REMA 10m (EPSG:3031 Polar S, ~63° rot)</option>
           <option value="rema-erebus">Mt. Erebus — REMA 10m (EPSG:3031 Polar S, ~169° inverted)</option>
+          <option value="custom" hidden>Custom COG URL</option>
         </select>
+      </div>
+
+      <div>
+        <label for="cogUrl">Custom COG URL</label>
+        <div class="url-row">
+          <input id="cogUrl" class="mono" type="text" inputmode="url" spellcheck="false" autocomplete="off"
+            placeholder="https://…/dem.tif — comma-separate bands" aria-describedby="cogMsg" />
+          <button id="loadCogBtn" class="primary" type="button">Load</button>
+        </div>
+        <div class="status" id="cogMsg" role="status" hidden></div>
       </div>
 
       <div>
@@ -121,9 +147,11 @@
         <select id="ramp"><option value="1">NDVI</option><option value="2">Viridis</option>
           <option value="3">Magma</option><option value="0">Grayscale</option></select>
       </div>
-      <div class="row">
+      <div class="row3">
         <div><label for="vmin">vmin</label><input type="number" id="vmin" step="any" required></div>
         <div><label for="vmax">vmax</label><input type="number" id="vmax" step="any" required></div>
+        <button id="autoStretchBtn" class="secondary" type="button"
+          title="Stretch vmin/vmax to the 2–98% range of values in view">Auto</button>
       </div>
 
       <div class="check-row">
@@ -169,6 +197,11 @@
       <button id="zoomIn" title="Zoom In">+</button>
       <button id="zoomOut" title="Zoom Out">−</button>
     </div>
+
+    <div class="readout" id="readout" hidden>
+      <span id="roLonLat">—</span> · <span class="val" id="roValue">—</span>
+      <small id="roSrc"></small>
+    </div>
   </div>
 
   <script type="module">
@@ -183,6 +216,38 @@
       const x = (lon * ORIGIN_SHIFT) / 180.0;
       const y = (Math.log(Math.tan(((90.0 + lat) * Math.PI) / 360.0)) / (Math.PI / 180.0)) * (ORIGIN_SHIFT / 180.0);
       return [x, y];
+    }
+
+    const EARTH_R = 6378137;
+    function mercToLonLat(x, y) {
+      const lon = ((((x / ORIGIN_SHIFT) * 180 + 180) % 360) + 360) % 360 - 180;
+      const lat = ((2 * Math.atan(Math.exp(y / EARTH_R)) - Math.PI / 2) * 180) / Math.PI;
+      return [lon, lat];
+    }
+
+    // Comma-separated http(s) COG URLs, one per band b0, b1, … (relative URLs resolve to this page).
+    const MAX_BANDS = 16;
+    function parseCogUrls(text) {
+      const parts = String(text ?? "").split(",").map((u) => u.trim()).filter(Boolean);
+      if (!parts.length) throw Error("Paste a COG URL (comma-separate one URL per band)");
+      if (parts.length > MAX_BANDS) throw Error(`At most ${MAX_BANDS} band URLs`);
+      return parts.map((part) => {
+        let url;
+        try { url = new URL(part, location.href); } catch { throw Error(`Not a valid URL: ${part}`); }
+        if (url.protocol !== "https:" && url.protocol !== "http:") throw Error(`Only http(s) URLs: ${part}`);
+        return url.href;
+      });
+    }
+
+    function customScene(urls, expr = "b0", home = { lon: 0, lat: 0, res: 5000 }) {
+      let file = urls[0];
+      try { file = decodeURIComponent(new URL(urls[0]).pathname.split("/").pop()) || file; } catch {}
+      const bands = urls.length > 1 ? `b0…b${urls.length - 1}` : "b0";
+      return {
+        custom: true, label: `Custom COG · ${file} (${bands})`, sources: urls,
+        env: Object.fromEntries(urls.map((_, i) => ["b" + i, i])), expr, ...home,
+        vmin: 0, vmax: 1, rampKind: 2,
+      };
     }
 
     const SCENES = {
@@ -227,8 +292,12 @@
     };
 
     const hash = new URLSearchParams(location.hash.slice(1));
-    const sceneKey = Object.hasOwn(SCENES, hash.get("scene")) ? hash.get("scene") : "tilted";
-    let activeScene = SCENES[sceneKey];
+    let hashCog = null;
+    if (hash.get("scene") === "custom") {
+      try { hashCog = parseCogUrls(hash.get("cog")); } catch {}
+    }
+    const sceneKey = hashCog ? "custom" : Object.hasOwn(SCENES, hash.get("scene")) ? hash.get("scene") : "tilted";
+    let activeScene = hashCog ? customScene(hashCog) : SCENES[sceneKey];
     let mode = hash.get("mode") === "patches" ? "patches" : "native";
     let labels = [];
     let panPending = false, panQuery = false;
@@ -244,6 +313,7 @@
     const cam = { cx: INIT_X, cy: INIT_Y, res: activeScene.res };
 
     $("scene").value = sceneKey;
+    $("cogUrl").value = hashCog?.join(", ") ?? "";
     $("exprLabel").textContent = activeScene.label;
     $("exprInput").value = hash.get("expr") ?? activeScene.expr;
     $("showGrid").checked = hash.get("grid") === "1";
@@ -256,8 +326,16 @@
       $("arena").value = hash.get("arena");
     }
     const camera = hash.get("camera")?.split(",").map(Number);
-    if (camera?.length === 3 && camera.every(Number.isFinite) && camera[2] >= 2 && camera[2] <= 5000) {
+    const hashCamera = camera?.length === 3 && camera.every(Number.isFinite) && camera[2] >= 2 && camera[2] <= 5000;
+    if (hashCamera) {
       [cam.cx, cam.cy, cam.res] = camera;
+    }
+    // A shared custom link without a camera probes the header and fits the footprint once ready.
+    let fitOnReady = Boolean(hashCog) && !hashCamera;
+    if (hashCog && hashCamera) Object.assign(activeScene, homeOf(cam));
+    function homeOf({ cx, cy, res }) {
+      const [lon, lat] = mercToLonLat(cx, cy);
+      return { lon, lat, res };
     }
 
     const priorMetrics = { native: {}, patches: {} };
@@ -273,6 +351,8 @@
       Number.isFinite(savedMax) && savedMin < savedMax;
     setStyle(/^[0-3]$/.test(hash.get("ramp")) ? hash.get("ramp") : activeScene.rampKind,
       validRange ? savedMin : activeScene.vmin, validRange ? savedMax : activeScene.vmax);
+    // Custom COGs stretch vmin/vmax to the data once pixels arrive (unless the link pins a range).
+    let autoStretch = Boolean(hashCog) && !validRange;
 
     function currentStyle() {
       return { rampKind: Number($("ramp").value), vmin: $("vmin").valueAsNumber,
@@ -314,11 +394,16 @@
         resample: $("resample").value, ramp: $("ramp").value, vmin: $("vmin").value, vmax: $("vmax").value,
         camera: [cam.cx, cam.cy, cam.res].join(","),
       });
+      if (activeScene.custom) params.set("cog", activeScene.sources.join(","));
       history.replaceState(null, "", "#" + params);
     }
 
     function selectScene(key, resetCamera = true) {
       const sc = SCENES[key] || SCENES["s2-sf"];
+      endProbe();
+      flight++;
+      autoStretch = false;
+      showCogMsg("");
       activeScene = sc;
       $("fallback").hidden = true;
       setStyle(sc.rampKind, sc.vmin, sc.vmax);
@@ -420,7 +505,8 @@
     }
 
     function submitViewport(forceReplay = false, coldReload = false) {
-      if (!workerReady || !validStyle()) return;
+      // While a header probe runs, camera moves only preview; the probe's completion submits.
+      if (!workerReady || probing || !validStyle()) return;
       saveHash();
       syncSlowUi();
       panQuery=panPending; panPending=false;
@@ -454,6 +540,7 @@
 
     function scheduleSubmit(delayMs = 80) {
       drawTileGrid();
+      requestInspect();
       panPending=true;
       const [width,height]=getViewSize();
       worker.postMessage({ type: "camera", bounds: getBounds(),width,height });
@@ -468,12 +555,14 @@
     let activePointerId = null;
     let lastX = 0;
     let lastY = 0;
+    let downX = 0, downY = 0;
     wrap.addEventListener("pointerdown", (e) => {
       if (activePointerId !== null) return;
       if (e.target.closest(".hud") || e.target.closest(".zoom-ctrl")) return;
+      flight++;
       activePointerId = e.pointerId;
-      lastX = e.clientX;
-      lastY = e.clientY;
+      lastX = downX = e.clientX;
+      lastY = downY = e.clientY;
       wrap.classList.add("dragging");
       wrap.setPointerCapture(e.pointerId);
     });
@@ -490,6 +579,8 @@
     const endDrag = (e) => {
       if (e.pointerId !== activePointerId) return;
       activePointerId = null;
+      // A click/tap (no drag) inspects the pixel under it; also covers touch, which has no hover.
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) < 4) setPointer(e);
       wrap.classList.remove("dragging");
       if (submitTimer) { clearTimeout(submitTimer); submitTimer = null; }
       submitViewport(false);
@@ -501,6 +592,7 @@
     wrap.addEventListener("wheel", (e) => {
       if (e.target.closest(".hud")) return;
       e.preventDefault();
+      flight++;
       const [w, h] = getViewSize();
       const rect = wrap.getBoundingClientRect();
       const px = e.clientX - rect.left;
@@ -514,8 +606,232 @@
       scheduleSubmit(110);
     }, { passive: false });
 
-    $("zoomIn").onclick = () => { cam.res = Math.max(2.0, cam.res / 1.6); scheduleSubmit(60); };
-    $("zoomOut").onclick = () => { cam.res = Math.min(5000.0, cam.res * 1.6); scheduleSubmit(60); };
+    // value @ cursor: lon/lat is computed locally; the value comes from the worker with at most
+    // one request in flight (rAF-coalesced), so moving the mouse never queues work or redraws.
+    const readout = { pointer: null, seq: 0, inFlight: false, queued: false, raf: 0 };
+    function setPointer(e) {
+      const rect = wrap.getBoundingClientRect();
+      readout.pointer = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      requestInspect();
+    }
+    function hideReadout() {
+      readout.pointer = null;
+      $("readout").hidden = true;
+    }
+    wrap.addEventListener("pointermove", (e) => {
+      if (e.target.closest(".hud, .zoom-ctrl")) return hideReadout();
+      // While dragging, the point under the cursor travels with the map: nothing to re-read.
+      if (activePointerId === null) setPointer(e);
+    });
+    wrap.addEventListener("pointerleave", (e) => {
+      if (e.pointerType !== "touch") hideReadout();
+    });
+    function requestInspect() {
+      if (!readout.pointer || readout.raf) return;
+      readout.raf = requestAnimationFrame(() => {
+        readout.raf = 0;
+        sendInspect();
+      });
+    }
+    function sendInspect() {
+      const p = readout.pointer;
+      if (!p) return;
+      if (readout.inFlight) {
+        readout.queued = true;
+        return;
+      }
+      const [w, h] = getViewSize();
+      const x = cam.cx + (p.x - w / 2) * cam.res, y = cam.cy - (p.y - h / 2) * cam.res;
+      const inside = Math.abs(y) < ORIGIN_SHIFT;
+      const [lon, lat] = mercToLonLat(x, y);
+      $("readout").hidden = false;
+      $("roLonLat").textContent = inside
+        ? `${Math.abs(lon).toFixed(5)}°${lon < 0 ? "W" : "E"}, ${Math.abs(lat).toFixed(5)}°${lat < 0 ? "S" : "N"}`
+        : "beyond Web Mercator";
+      if (!workerReady || !inside) return showValue(null);
+      readout.inFlight = true;
+      worker.postMessage({ type: "inspect", seq: ++readout.seq, x, y });
+    }
+    function fmtValue(v) {
+      const a = Math.abs(v);
+      if (a && (a >= 1e7 || a < 1e-4)) return v.toExponential(4);
+      return String(Number(v.toPrecision(7))); // f32 carries ~7 significant digits
+    }
+    function fmtRaw(v) {
+      if (Number.isNaN(v)) return "sparse";
+      return Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(12)));
+    }
+    // Prefer the rendered texel (what you see); the engine readout adds the exact source pixel.
+    function showValue(m) {
+      const hit = m?.gpu ?? m?.exact ?? null, e = m?.exact, g = m?.gpu;
+      const el = $("roValue");
+      el.textContent = !hit ? "—" : hit.valid ? fmtValue(hit.value) : "NoData";
+      el.classList.toggle("nd", !hit?.valid);
+      $("roSrc").textContent = e
+        ? `IFD ${e.ifd} · px ${e.srcX}, ${e.srcY} · raw ${fmtRaw(e.raw)}`
+        : g ? `IFD ${g.ifd} · tile ${g.tx},${g.ty} · px ${g.col}, ${g.row}` : "no pixels loaded here";
+    }
+
+    // Header probe -> footprint -> fly-to -> stream.
+    let probing = null, probeSeq = 0, flight = 0;
+    function showCogMsg(text, isError = false) {
+      const el = $("cogMsg");
+      el.hidden = !text;
+      el.textContent = text;
+      el.classList.toggle("err", isError);
+    }
+    function endProbe() {
+      const p = probing;
+      if (!p) return null;
+      clearTimeout(p.timer);
+      probing = null;
+      $("loadCogBtn").disabled = false;
+      return p;
+    }
+    function loadCustom(input, opts = {}) {
+      let urls;
+      try {
+        urls = Array.isArray(input) ? input : parseCogUrls(input);
+      } catch (e) {
+        showCogMsg(e.message, true);
+        return;
+      }
+      if (!workerReady) return showCogMsg("Still starting the WASM worker — try again in a moment.", true);
+      endProbe();
+      flight++;
+      if (submitTimer) { clearTimeout(submitTimer); submitTimer = null; }
+      const seq = ++probeSeq;
+      probing = { seq, urls, opts,
+        timer: setTimeout(() => probeFailed(seq, "timed out after 20 s waiting for the TIFF header"), 20000) };
+      $("loadCogBtn").disabled = true;
+      showCogMsg(`Reading ${urls.length > 1 ? urls.length + " COG headers" : "COG header"}…`);
+      $("status").textContent = "Probing COG header (metadata only, no pixels)…";
+      worker.postMessage({ type: "probe", seq, sources: urls, arenaBytes: Number($("arena").value) });
+    }
+    function probeFailed(seq, message) {
+      if (probing?.seq !== seq) return;
+      endProbe();
+      const hint = /HTTP|network|CORS|Range|timed out/i.test(message)
+        ? "The server must allow CORS (Access-Control-Allow-Origin) and answer HTTP Range requests with 206."
+        : "Is the URL a GeoTIFF / Cloud-Optimized GeoTIFF?";
+      showCogMsg(`Couldn't load: ${message}. ${hint}`, true);
+      $("status").textContent = "Custom COG failed — kept the current scene.";
+      submitViewport(false); // the probe interrupted the current scene's stream
+    }
+    function probed(m) {
+      if (probing?.seq !== m.seq) return;
+      const missing = m.bounds.findIndex((b) => !b);
+      if (missing >= 0) {
+        const what = m.bounds.length > 1 ? `band b${missing}` : "the file";
+        return probeFailed(m.seq, `${what} has no usable CRS / geotransform to place it in EPSG:3857`);
+      }
+      const { urls, opts } = endProbe();
+      const b = m.bounds[0];
+      const scene = customScene(urls);
+      scene.footprint = b.slice(0, 4);
+      // One URL starts from b0; multi-band keeps the current expression if it fits the new bands.
+      const current = opts.expr ?? $("exprInput").value.trim();
+      if (opts.expr || urls.length > 1) {
+        try { compileFormula(current, scene.env); scene.expr = current; } catch {}
+      }
+      const target = fitView(b);
+      Object.assign(scene, homeOf(target));
+      activeScene = scene;
+      $("fallback").hidden = true;
+      $("scene").value = "custom";
+      $("exprLabel").textContent = scene.label;
+      $("exprInput").value = scene.expr;
+      $("cogUrl").value = urls.join(", ");
+      if (!opts.keepStyle) {
+        setStyle(scene.rampKind, scene.vmin, scene.vmax);
+        autoStretch = true;
+      }
+      const [lon0, lat0] = mercToLonLat(b[0], b[1]), [lon1, lat1] = mercToLonLat(b[2], b[3]);
+      const lons = b[2] - b[0] >= WORLD_SPAN ? "all longitudes" : `lon ${lon0.toFixed(2)}…${lon1.toFixed(2)}°`;
+      showCogMsg(`${b[4]}×${b[5]} px · lat ${lat0.toFixed(2)}…${lat1.toFixed(2)}° · ${lons} · ` +
+        (m.bytesMeta ? `${fmtBytes(m.bytesMeta)} header` : "header cached"));
+      flyTo(target, () => submitViewport($("slow").value !== "off"));
+    }
+    // Frame the footprint in the map area beside the HUD when there is room for both.
+    function fitView(b) {
+      const [w, h] = getViewSize();
+      const hudRight = document.querySelector(".hud").getBoundingClientRect().right + 14;
+      const left = w - hudRight >= 360 ? hudRight : 0;
+      const res = Math.max(2, Math.min(5000,
+        Math.max((b[2] - b[0]) / ((w - left) * 0.9), (b[3] - b[1]) / (h * 0.9))));
+      const cy = Math.max(-ORIGIN_SHIFT, Math.min(ORIGIN_SHIFT, (b[1] + b[3]) / 2));
+      return { cx: (b[0] + b[2]) / 2 - (left / 2) * res, cy, res };
+    }
+    // Ease the camera (log-scale zoom with a zoom-out bump on long hops) using preview-only
+    // camera messages, then run `done`. Any user pan/zoom cancels the flight.
+    function flyTo(target, done) {
+      const id = ++flight, from = { ...cam }, [w, h] = getViewSize();
+      const tx = from.cx + ((((target.cx - from.cx + ORIGIN_SHIFT) % WORLD_SPAN) + WORLD_SPAN) % WORLD_SPAN) - ORIGIN_SHIFT;
+      const l0 = Math.log(from.res), l1 = Math.log(target.res);
+      const hop = Math.hypot(tx - from.cx, target.cy - from.cy) / Math.min(w, h);
+      const bump = Math.max(0, Math.log(hop * 1.2 || 1) - Math.max(l0, l1));
+      const ms = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 1100;
+      const start = performance.now();
+      const step = (now) => {
+        if (id !== flight) return;
+        const t = ms ? Math.min(1, (now - start) / ms) : 1;
+        const e = t < 0.5 ? 4 * t ** 3 : 1 - (2 - 2 * t) ** 3 / 2;
+        cam.cx = from.cx + (tx - from.cx) * e;
+        cam.cy = from.cy + (target.cy - from.cy) * e;
+        cam.res = t < 1 ? Math.exp(l0 + (l1 - l0) * e + 4 * bump * e * (1 - e)) : target.res;
+        drawTileGrid();
+        worker.postMessage({ type: "camera", bounds: getBounds(), width: w, height: h });
+        if (t < 1) requestAnimationFrame(step);
+        else done();
+      };
+      requestAnimationFrame(step);
+    }
+    $("loadCogBtn").onclick = () => loadCustom($("cogUrl").value);
+    $("cogUrl").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadCustom($("cogUrl").value);
+    });
+
+    // Auto-stretch: 2–98% of valid values in view, sampled in the worker from resident data.
+    let stretchSeq = 0, stretchDue = 0, stretchNote = "";
+    // Sample only where the layer can have pixels, so small footprints still get dense samples.
+    function stretchBounds() {
+      const v = getBounds(), f = activeScene.footprint;
+      if (!f) return v;
+      const shift = Math.round(((v[0] + v[2]) / 2 - (f[0] + f[2]) / 2) / WORLD_SPAN) * WORLD_SPAN;
+      const r = [Math.max(v[0], f[0] + shift), Math.max(v[1], f[1]), Math.min(v[2], f[2] + shift), Math.min(v[3], f[3])];
+      return r[0] < r[2] && r[1] < r[3] ? r : v;
+    }
+    function requestStretch(final) {
+      const now = performance.now();
+      if (!final && now < stretchDue) return;
+      stretchDue = now + 300;
+      worker.postMessage({ type: "stretch", seq: ++stretchSeq, bounds: stretchBounds(), final });
+    }
+    function applyStretch(m) {
+      if (m.seq !== stretchSeq || !autoStretch) return;
+      if (m.final) autoStretch = false;
+      if (m.n < 16) return;
+      let { lo, hi } = m;
+      if (!(hi > lo)) {
+        const d = Math.abs(lo) * 0.01 || 1;
+        [lo, hi] = [lo - d, hi + d];
+      }
+      const dp = Math.min(12, Math.max(0, 2 - Math.floor(Math.log10(hi - lo))));
+      lo = Number(lo.toFixed(dp));
+      hi = Math.max(Number(hi.toFixed(dp)), lo + 10 ** -dp);
+      const cur = currentStyle();
+      if (!m.final && Math.abs(cur.vmin - lo) + Math.abs(cur.vmax - hi) < 0.02 * (hi - lo)) return;
+      setStyle($("ramp").value, lo, hi);
+      stretchNote = mode === "native" ? ` · auto-stretch ${lo}…${hi}` : "";
+      styleChanged();
+    }
+    $("autoStretchBtn").onclick = () => {
+      autoStretch = true;
+      requestStretch(true);
+    };
+
+    $("zoomIn").onclick = () => { flight++; cam.res = Math.max(2.0, cam.res / 1.6); scheduleSubmit(60); };
+    $("zoomOut").onclick = () => { flight++; cam.res = Math.min(5000.0, cam.res * 1.6); scheduleSubmit(60); };
     $("resetBtn").onclick = () => {
       const [x, y] = lonLatTo3857(activeScene.lon, activeScene.lat);
       cam.cx = x;
@@ -575,6 +891,18 @@
 
     worker.onmessage = (ev) => {
       const m = ev.data;
+      if (m.type === "inspect") {
+        readout.inFlight = false;
+        if (readout.pointer && m.seq === readout.seq) showValue(m);
+        if (readout.queued) {
+          readout.queued = false;
+          requestInspect();
+        }
+        return;
+      }
+      if (m.type === "stretch") return applyStretch(m);
+      if (m.type === "probed") return probed(m);
+      if (m.type === "probeError") return probeFailed(m.seq, m.message);
       if (m.proof) {
         const p = m.proof;
         $("cpu").textContent = p.wasmCpuMs.toFixed(1) + " ms";
@@ -602,7 +930,11 @@
         drawTileGrid();
         saveHash();
       }
-      if (m.type === "nativeStyled") {
+      if (m.type === "nativeStyled" && stretchNote) {
+        // Keep the stream's own status line; just note the uniform-only restyle.
+        $("status").textContent = $("status").textContent.replace(/ · auto-stretch .*$/, "") + stretchNote;
+        stretchNote = "";
+      } else if (m.type === "nativeStyled") {
         $("status").textContent = `Style updated · ${m.rows} SIMD rows · ${m.uploads} strip uploads · ${m.gets} GETs`;
       }
       if (m.type === "manifestLabels") {
@@ -611,13 +943,21 @@
       }
       if (m.type === "nativeView") {
         const deflate = ["tilted", "s2-sf"].includes($("scene").value);
-        $("codec").textContent = (deflate ? "Deflate" : "LZW") + " · " +
+        $("codec").textContent = (activeScene.custom ? "COG" : deflate ? "Deflate" : "LZW") + " · " +
           (m.rowStreaming ? "row-streaming" : "block-at-once");
       }
       if (m.type === "ready") {
         workerReady = true;
-        submitViewport($("slow").value !== "off");
+        if (fitOnReady) {
+          fitOnReady = false;
+          loadCustom(activeScene.sources, { expr: $("exprInput").value.trim(), keepStyle: validRange });
+        } else {
+          submitViewport($("slow").value !== "off");
+        }
       } else if (m.type === "progress") {
+        requestInspect();
+        // Native restyles are uniform-only, so they can track the data while it streams.
+        if (autoStretch && mode === "native") requestStretch(false);
         const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
         $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
         $("mArena").textContent = fmtBytes(m.arenaPeak);
@@ -633,6 +973,8 @@
           ? `Done — WARM CACHE HIT (0 HTTP GETs, IFD ${s.resolvedIfd}), ${s.unitsEmitted} ${mode==="native" ? "strips" : "patches"}`
           : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks, IFD ${s.resolvedIfd})`;
         for (const id of metricIds) priorMetrics[mode][id]=$(id).textContent;
+        requestInspect();
+        if (autoStretch) requestStretch(true);
       } else if (m.type === "error") {
         $("status").textContent = "Error: " + m.message;
       }

@@ -415,6 +415,93 @@ pub extern "C" fn rg_native_view_len(handle: *const EngineHandle) -> usize {
     unsafe { handle.as_ref() }.map_or(0, |h| h.view.len())
 }
 
+/// Load only the TIFF headers of `n` sources (`u32` IDs at `source_ids_ptr`), fetching no pixel
+/// blocks. Cancels the active query. Poll until `3 = Done` (or a negative failure code), then read
+/// each footprint with `rg_source_bounds_3857`. Returns the probe `QueryId`, or `0` on bad arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_probe(
+    handle: *mut EngineHandle,
+    source_ids_ptr: *const u32,
+    n: u32,
+) -> u32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    if source_ids_ptr.is_null() || n == 0 || n > 256 {
+        h.last_error = "probe needs 1..=256 source IDs".into();
+        return 0;
+    }
+    let ids: Vec<SourceId> = unsafe { std::slice::from_raw_parts(source_ids_ptr, n as usize) }
+        .iter()
+        .map(|&id| SourceId(id))
+        .collect();
+    h.engine.submit_probe(&ids).0
+}
+
+/// Write the `EPSG:3857` footprint of `source_id`'s full-resolution grid into `out_f64_6`:
+///
+/// | index | value |
+/// |---|---|
+/// | 0..=3 | `min_x, min_y, max_x, max_y` (metres; perimeter-sampled so curved polar/UTM edges are enclosed, latitude clamped to `±85.05112878°`) |
+/// | 4, 5 | `width, height` of IFD 0 in pixels |
+///
+/// `x` is unwrapped across the antimeridian with the footprint center in `[-π·R, π·R)`, so
+/// `min_x`/`max_x` may extend past `±20037508.34`. Returns `1` on success, `0` (leaving the
+/// output untouched) if metadata is not loaded yet or the CRS/geotransform is missing or invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_source_bounds_3857(
+    handle: *mut EngineHandle,
+    source_id: u32,
+    out_f64_6: *mut f64,
+) -> u32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    if out_f64_6.is_null() {
+        return 0;
+    }
+    let Some(bounds) = h.engine.source_bounds_3857(SourceId(source_id)) else {
+        return 0;
+    };
+    unsafe { out_f64_6.cast::<[f64; 6]>().write_unaligned(bounds.to_array()) };
+    1
+}
+
+/// Exact `value @ cursor`: evaluate the most recently submitted expression (or `b0` of the first
+/// loaded source) at Web Mercator `(x_3857, y_3857)` from the warm decoded block cache. Never
+/// fetches or renders. Writes `out_f64_6`:
+///
+/// | index | value |
+/// |---|---|
+/// | 0 | `valid`: `1.0` if the expression is valid and finite here, `0.0` for nodata |
+/// | 1 | `value`: expression output (`f32` VM result widened to `f64`), `NaN` when invalid |
+/// | 2, 3 | `src_x, src_y`: integer column/row of the primary input's pixel in that IFD |
+/// | 4 | `ifd_idx`: finest primary IFD whose covering rows are all resident |
+/// | 5 | `nodata_or_raw`: primary input's raw sample in full `f64` (the nodata sentinel on nodata pixels, `NaN` for sparse blocks) |
+///
+/// Returns `1` when the point is inside the primary footprint and its covering blocks are
+/// resident (including nodata pixels, distinguished by `valid == 0.0`). Returns `0`, leaving the
+/// output untouched, when outside the footprint, metadata is missing, or no block is cached.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_inspect_3857(
+    handle: *mut EngineHandle,
+    x_3857: f64,
+    y_3857: f64,
+    out_f64_6: *mut f64,
+) -> u32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    if out_f64_6.is_null() {
+        return 0;
+    }
+    let Some(hit) = h.engine.inspect_point_3857(x_3857, y_3857) else {
+        return 0;
+    };
+    unsafe { out_f64_6.cast::<[f64; 6]>().write_unaligned(hit.to_array()) };
+    1
+}
+
 /// Submit a continuous Web Mercator (`EPSG:3857`) reprojected viewport query with automatic
 /// cross-CRS overview selection (`IfdChoice::Auto`) and binary IR expression.
 /// `resample_mode`: `0 = Nearest`, `1 = Bilinear`.
