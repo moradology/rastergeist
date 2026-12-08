@@ -104,7 +104,7 @@ impl Engine {
             .arena_bytes
             .saturating_sub(self.arena_used)
             .saturating_sub(q.largest_admitted_output);
-        if spare > 0 && whole_block {
+        if spare > 0 && whole_block && self.split_block.is_none() {
             if let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
                 let middle = block.offset + prefix;
                 let buffered_tail = Vec::with_capacity((end - middle) as usize);

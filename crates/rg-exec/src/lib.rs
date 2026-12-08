@@ -5,11 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, UnitId, WorkBudget,
 };
-use cogzilla_proj::CrsModel;
 use rg_expr::{Expr, Program};
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
@@ -18,8 +18,7 @@ use rg_kernel::{
 };
 use rg_plan::{
     ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode,
-    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where,
-    optimize_block_ranges,
+    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where, optimize_block_ranges,
 };
 use thiserror::Error;
 
@@ -281,9 +280,12 @@ impl BlockState {
     #[inline]
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::Decoding { allocated_bytes, .. } | Self::Complete { allocated_bytes, .. } => {
-                *allocated_bytes
+            Self::Decoding {
+                allocated_bytes, ..
             }
+            | Self::Complete {
+                allocated_bytes, ..
+            } => *allocated_bytes,
         }
     }
 
@@ -449,7 +451,11 @@ impl QueryProgram {
 /// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
 /// single poll grows with the number of overlapping scenes.
 /// A fitted mosaic layout, optional finished analytics masks, and optional overlap DAG.
-type MosaicReady = (rg_plan::MosaicLayout, Option<Vec<ClipMask>>, Option<OverlapDag>);
+type MosaicReady = (
+    rg_plan::MosaicLayout,
+    Option<Vec<ClipMask>>,
+    Option<OverlapDag>,
+);
 
 enum StagedView {
     MosaicFit(rg_plan::MosaicFit),
@@ -1114,9 +1120,10 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } | Target::Camera { .. } | Target::Mosaic { .. } | Target::Probe => {
-                true
-            }
+            Target::Window { .. }
+            | Target::Camera { .. }
+            | Target::Mosaic { .. }
+            | Target::Probe => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
@@ -1471,7 +1478,10 @@ impl Engine {
             span.blocks.retain(|b| !stopped.contains(&b.key));
             if let (Some(start), Some(end)) = (
                 span.blocks.iter().map(|b| b.offset).min(),
-                span.blocks.iter().map(|b| b.offset + u64::from(b.len)).max(),
+                span.blocks
+                    .iter()
+                    .map(|b| b.offset + u64::from(b.len))
+                    .max(),
             ) {
                 span.start = span.start.max(start);
                 span.end = span.end.min(end);
@@ -1550,14 +1560,16 @@ impl Engine {
     }
 
     /// Host monotonic clock in milliseconds. Stamps `QueryStats::timeline`; the engine
-    /// itself never reads time, so scheduling stays deterministic.
+    /// itself never reads time, so scheduling stays deterministic. Non-finite values are ignored.
     pub fn set_clock_ms(&mut self, now_ms: f64) {
-        self.clock_ms = Some(now_ms);
+        if now_ms.is_finite() {
+            self.clock_ms = Some(now_ms);
+        }
     }
 
     /// Host-clock milliseconds since `start`, when the host supplies a clock.
     fn since(clock: Option<f64>, start: Option<f64>) -> Option<f64> {
-        Some(clock? - start?)
+        Some((clock? - start?).max(0.0))
     }
 
     /// Signal completion (or failure) of an in-flight fetch.
@@ -1695,7 +1707,9 @@ impl Engine {
     /// One planning step. Returns its work units (native pixels touched), so a
     /// poll budget bounds staged planning the way it bounds decoding.
     fn prepare_plan(&mut self) -> u64 {
-        let Some(q) = self.query.as_mut() else { return 0 };
+        let Some(q) = self.query.as_mut() else {
+            return 0;
+        };
         let mut manifest = None;
         let mut step_cost = 0u64;
         let mut preloaded = Vec::new();
@@ -1803,11 +1817,16 @@ impl Engine {
                                         Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
                                     if *analytics {
                                         // Publish the geometry now; masks follow in later polls.
-                                        rg_plan::MosaicMasks::new(layout, *camera, &self.sources, scenes)
-                                            .map(|job| {
-                                                q.staged = Some(StagedView::MosaicMasks(job));
-                                                None
-                                            })
+                                        rg_plan::MosaicMasks::new(
+                                            layout,
+                                            *camera,
+                                            &self.sources,
+                                            scenes,
+                                        )
+                                        .map(|job| {
+                                            q.staged = Some(StagedView::MosaicMasks(job));
+                                            None
+                                        })
                                     } else if q.output.format == PixelFormat::R32ui {
                                         if let Some(builder) = rg_plan::OverlapDagBuilder::new(
                                             &layout.view,
@@ -2429,7 +2448,10 @@ impl Engine {
         let mut block_count = 0;
         // A speculative drain never blocks admission. dispatch_range preempts it
         // when its connection is needed.
-        let foreground = self.fetches.len().saturating_sub(usize::from(self.drain.is_some()));
+        let foreground = self
+            .fetches
+            .len()
+            .saturating_sub(usize::from(self.drain.is_some()));
         let max_new_fetches = self
             .cfg
             .max_inflight_fetches
@@ -2438,9 +2460,7 @@ impl Engine {
         // Let fine handshakes overlap the last coarse body only after first paint
         // and after admitting every dependency of the underlay.
         if self.query.as_ref().is_some_and(|q| {
-            q.underlay_units > 0
-                && q.next_admit_idx == q.underlay_units
-                && q.resolved_units() > 0
+            q.underlay_units > 0 && q.next_admit_idx == q.underlay_units && q.resolved_units() > 0
         }) && self.can_pipeline_underlay_tail()
         {
             self.query.as_mut().unwrap().underlay_units = 0;
@@ -2473,7 +2493,8 @@ impl Engine {
                 // A cold dependency at the admission frontier must not hide a
                 // later cached tile while physical reads are queued. A frontier
                 // admits only tiles whose coverage predecessors have resolved.
-                let runnable = |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
+                let runnable =
+                    |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
                 let candidate = q
                     .resident_candidates
                     .iter()
@@ -2679,13 +2700,16 @@ impl Engine {
         // A speculative drain is preempted by the next dispatch, so only the
         // query's own GETs decide whether the coarse tail is the last one.
         let mut foreground = self.fetches.values().filter(|f| !f.is_background());
-        let (Some(FetchKind::CoalescedBlocks {
-            source,
-            start,
-            cursor,
-            expected_end,
-            ..
-        }), None) = (foreground.next(), foreground.next())
+        let (
+            Some(FetchKind::CoalescedBlocks {
+                source,
+                start,
+                cursor,
+                expected_end,
+                ..
+            }),
+            None,
+        ) = (foreground.next(), foreground.next())
         else {
             return false;
         };
@@ -2727,7 +2751,11 @@ impl Engine {
     }
 
     fn has_capacity(&self, source: SourceId, ignore: Option<FetchId>) -> bool {
-        let live = || self.fetches.iter().filter(move |(id, _)| Some(**id) != ignore);
+        let live = || {
+            self.fetches
+                .iter()
+                .filter(move |(id, _)| Some(**id) != ignore)
+        };
         if live().count() >= self.cfg.max_inflight_fetches {
             return false;
         }
@@ -2867,7 +2895,8 @@ impl Engine {
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
         let frontier = self.query.as_ref().and_then(|q| q.frontier.as_ref());
-        let fenced = |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
+        let fenced =
+            |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
         let fixed = |blocks| {
             let gap = self.cfg.coalesce_max_gap_bytes;
             let max_gap = if frontier.is_some() { gap } else { u64::MAX };
@@ -3250,8 +3279,11 @@ impl Engine {
             let bpp = q.output.format.bytes_per_pixel();
 
             debug_assert_eq!(out.len(), if histogram_only { 0 } else { h * w * bpp });
-            let ramp = (q.output.format == PixelFormat::Rgba8)
-                .then(|| q.output.ramp.unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0)));
+            let ramp = (q.output.format == PixelFormat::Rgba8).then(|| {
+                q.output
+                    .ramp
+                    .unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0))
+            });
             let clip =
                 tile.and_then(|t| q.native_hist.as_ref().map(|h| &h.masks[t.tile_id as usize]));
             let mut unit_sketch = clip
@@ -3299,14 +3331,23 @@ impl Engine {
                         }
                         QueryProgram::Rgb { programs, stretch } => {
                             let reg_r = self.frame.eval_chunk(&programs[0], views, cx0, len);
-                            let (r_f, r_m, r_s) =
-                                (self.frame.f[reg_r], self.frame.m[reg_r], self.frame.s[reg_r]);
+                            let (r_f, r_m, r_s) = (
+                                self.frame.f[reg_r],
+                                self.frame.m[reg_r],
+                                self.frame.s[reg_r],
+                            );
                             let reg_g = self.frame.eval_chunk(&programs[1], views, cx0, len);
-                            let (g_f, g_m, g_s) =
-                                (self.frame.f[reg_g], self.frame.m[reg_g], self.frame.s[reg_g]);
+                            let (g_f, g_m, g_s) = (
+                                self.frame.f[reg_g],
+                                self.frame.m[reg_g],
+                                self.frame.s[reg_g],
+                            );
                             let reg_b = self.frame.eval_chunk(&programs[2], views, cx0, len);
-                            let (b_f, b_m, b_s) =
-                                (self.frame.f[reg_b], self.frame.m[reg_b], self.frame.s[reg_b]);
+                            let (b_f, b_m, b_s) = (
+                                self.frame.f[reg_b],
+                                self.frame.m[reg_b],
+                                self.frame.s[reg_b],
+                            );
                             pack_rgb_rgba8(
                                 &r_f, &r_m, r_s, &g_f, &g_m, g_s, &b_f, &b_m, b_s, len, stretch,
                                 dst,
@@ -3320,7 +3361,10 @@ impl Engine {
                 // Reprojected path: assemble halo-padded SourceWindow per input, compute
                 // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
                 // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
-                let meta = plan.reproj_meta.as_ref().expect("reprojected plan must have reproj_meta");
+                let meta = plan
+                    .reproj_meta
+                    .as_ref()
+                    .expect("reprojected plan must have reproj_meta");
                 let mut windows: Vec<SourceWindow> = Vec::with_capacity(warps.len());
                 for warp in warps {
                     let sw = warp.src_rect.width() as usize;
@@ -3423,7 +3467,11 @@ impl Engine {
                         })
                         .collect();
 
-                    evaluate(&row_views, 0, &mut out[local_y * w * bpp..(local_y + 1) * w * bpp]);
+                    evaluate(
+                        &row_views,
+                        0,
+                        &mut out[local_y * w * bpp..(local_y + 1) * w * bpp],
+                    );
                 }
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
                 let sketch = unit_sketch.as_mut().expect("camera analytics unit");
@@ -3470,12 +3518,19 @@ impl Engine {
                             continue;
                         }
                         let len = end - x;
-                        let program = q.program.scalar().expect("camera histograms are scalar-only");
+                        let program = q
+                            .program
+                            .scalar()
+                            .expect("camera histograms are scalar-only");
                         let reg = self.frame.eval_chunk(program, &row_views, tile_x + x, len);
-                        let ranges = spans
-                            .iter()
-                            .take_while(|s| (s.start as usize) < end)
-                            .map(|s| (s.start as usize).saturating_sub(x)..(s.end as usize).min(end) - x);
+                        let ranges =
+                            spans
+                                .iter()
+                                .take_while(|s| (s.start as usize) < end)
+                                .map(|s| {
+                                    (s.start as usize).saturating_sub(x)
+                                        ..(s.end as usize).min(end) - x
+                                });
                         if histogram_only {
                             for span in ranges {
                                 strip_hist.accumulate(&self.frame, reg, span.start, span.end);
@@ -3582,7 +3637,10 @@ impl Engine {
             }
             if drop_now {
                 if let Some(removed) = self.blocks.remove(&key) {
-                    Self::release_arena_bytes(&mut self.arena_used, removed.state.allocated_bytes());
+                    Self::release_arena_bytes(
+                        &mut self.arena_used,
+                        removed.state.allocated_bytes(),
+                    );
                 }
             }
         }
@@ -3593,7 +3651,10 @@ impl Engine {
                 q.largest_admitted_output = 0;
             }
             q.completed_units.insert(unit_id);
-            q.resolve_coarse(usize::from((unit_id.0 as usize) < q.coarse_units), self.clock_ms);
+            q.resolve_coarse(
+                usize::from((unit_id.0 as usize) < q.coarse_units),
+                self.clock_ms,
+            );
             q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let (Some(native), Some(t), Some(sketch)) = (&mut q.native_hist, tile, unit_sketch) {
@@ -3626,11 +3687,15 @@ impl Engine {
             if let (Some(f), Some(plan)) = (&mut q.frontier, &q.plan) {
                 let t = tile.tile_id as usize;
                 let skipped = f.observe(t, out_rect, &data, plan);
-                if let (Some((scene, spec, invalid)), Target::Mosaic { scenes, .. }, Some(program)) =
-                    (f.completed(t), &q.target, q.program.scalar())
+                if let (
+                    Some((scene, spec, invalid)),
+                    Target::Mosaic { scenes, .. },
+                    Some(program),
+                ) = (f.completed(t), &q.target, q.program.scalar())
                 {
                     let key = (spec.primary_ifd, spec.tx, spec.ty);
-                    self.validity.insert(&scenes[scene].inputs, program, key, invalid);
+                    self.validity
+                        .insert(&scenes[scene].inputs, program, key, invalid);
                 }
                 if !skipped.is_empty() {
                     self.skip_units(skipped);

@@ -106,7 +106,9 @@ impl Dag {
     }
 
     pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             return self.constant(f32::from_bits(ab) + f32::from_bits(bb));
         }
         // Canonicalize commutative operand order for better CSE.
@@ -115,14 +117,18 @@ impl Dag {
     }
 
     pub fn sub(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             return self.constant(f32::from_bits(ab) - f32::from_bits(bb));
         }
         self.push(Node::Sub(a, b))
     }
 
     pub fn mul(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             return self.constant(f32::from_bits(ab) * f32::from_bits(bb));
         }
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
@@ -130,7 +136,9 @@ impl Dag {
     }
 
     pub fn div(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
+        if let (Node::Const(ab), Node::Const(bb)) =
+            (self.nodes[a.0 as usize], self.nodes[b.0 as usize])
+        {
             let denom = f32::from_bits(bb);
             if denom != 0.0 {
                 return self.constant(f32::from_bits(ab) / denom);
@@ -207,7 +215,9 @@ impl Dag {
     pub fn decode_ir(bytes: &[u8]) -> Result<(Self, NodeId), CompileError> {
         let mut cur = 0usize;
         let read_u8 = |c: &mut usize| -> Result<u8, CompileError> {
-            let b = *bytes.get(*c).ok_or(CompileError::InvalidIr("unexpected EOF"))?;
+            let b = *bytes
+                .get(*c)
+                .ok_or(CompileError::InvalidIr("unexpected EOF"))?;
             *c += 1;
             Ok(b)
         };
@@ -436,7 +446,9 @@ impl Dag {
                     dst,
                     a: child_regs[0],
                 },
-                Node::Clamp { lo_bits, hi_bits, .. } => Insn::Clamp {
+                Node::Clamp {
+                    lo_bits, hi_bits, ..
+                } => Insn::Clamp {
                     dst,
                     a: child_regs[0],
                     lo: f32::from_bits(lo_bits),
@@ -483,7 +495,11 @@ impl Dag {
 fn node_children(node: Node) -> Vec<NodeId> {
     match node {
         Node::Band { .. } | Node::Const(_) => Vec::new(),
-        Node::Abs(x) | Node::Sqrt(x) | Node::Log10(x) | Node::Clamp { x, .. } | Node::IsValid(x) => {
+        Node::Abs(x)
+        | Node::Sqrt(x)
+        | Node::Log10(x)
+        | Node::Clamp { x, .. }
+        | Node::IsValid(x) => {
             vec![x]
         }
         Node::Add(a, b)
@@ -780,7 +796,9 @@ impl Program {
         fn key(mut op: Insn) -> (Insn, [u32; 2]) {
             let take_bits = |v: &mut f32| std::mem::take(v).to_bits();
             let bits = match &mut op {
-                Insn::LoadBand { scale, add_offset, .. } => [take_bits(scale), take_bits(add_offset)],
+                Insn::LoadBand {
+                    scale, add_offset, ..
+                } => [take_bits(scale), take_bits(add_offset)],
                 Insn::Clamp { lo, hi, .. } => [take_bits(lo), take_bits(hi)],
                 Insn::Splat { val, .. } => [take_bits(val), 0],
                 _ => [0; 2],
@@ -844,8 +862,16 @@ mod tests {
             .iter()
             .filter(|i| matches!(i, Insn::LoadBand { .. }))
             .count();
-        assert_eq!(loads, 2, "CSE must load each band exactly once: {:?}", prog.insns);
+        assert_eq!(
+            loads, 2,
+            "CSE must load each band exactly once: {:?}",
+            prog.insns
+        );
         assert_eq!(prog.insns.len(), 5, "expected 2 loads + sub + add + div");
-        assert!(prog.num_regs <= 4, "expected tight regalloc, got {}", prog.num_regs);
+        assert!(
+            prog.num_regs <= 4,
+            "expected tight regalloc, got {}",
+            prog.num_regs
+        );
     }
 }

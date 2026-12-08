@@ -449,7 +449,10 @@ impl SceneSlots {
     }
 
     pub fn owner(&self, source: SourceId) -> usize {
-        self.source_scene.get(&source).copied().unwrap_or(usize::MAX)
+        self.source_scene
+            .get(&source)
+            .copied()
+            .unwrap_or(usize::MAX)
     }
 
     /// Pick among dispatchable candidates `(position, scene)`: the scene with
@@ -519,10 +522,19 @@ mod tests {
         let mut slots = SceneSlots::new(scenes.iter());
         assert_eq!((slots.owner(SourceId(2)), slots.owner(SourceId(3))), (0, 1));
         // Scene 0 has two live GETs and scene 1 none: scene 1 wins.
-        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [0, 0].into_iter()), Some(4));
+        assert_eq!(
+            slots.choose([(0, 0), (4, 1)].into_iter(), [0, 0].into_iter()),
+            Some(4)
+        );
         // Equal service: the cursor moves past scene 1, so scene 0 is next.
-        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(0));
-        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(4));
+        assert_eq!(
+            slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()),
+            Some(0)
+        );
+        assert_eq!(
+            slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()),
+            Some(4)
+        );
         assert_eq!(slots.choose([].into_iter(), [].into_iter()), None);
     }
 

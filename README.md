@@ -8,7 +8,7 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 ## Highlights
 
 - **Push-incremental sub-block streaming:** Monotone row-watermark decoders (`Uncompressed`, streaming `DEFLATE` + TIFF Predictors 2 & 3, `Zstd`) start computing and emitting fragments *before* compressed tiles or HTTP responses finish downloading.
-- **Early-stop inflate:** each block is decoded only to the last row any output reads, then its HTTP range is cancelled. A 64-row window in a 1024-row tile inflates 6% of the rows and downloads 7% of the bytes ([benchmark](#early-stop-streaming-inflate)).
+- **Early-stop inflate:** each block is decoded only to the last row any output reads, then its HTTP range is cancelled. A 64-row window in a 1024-row tile inflates 6.25% of the rows (14.8× faster warm completion) and stops engine ingestion after 7% of the compressed stream ([benchmark](#early-stop-streaming-inflate)).
 - **Primitive SSA DAG + CSE + 256-lane SIMD128 VM:** Compose expressions from primitives (`+`, `-`, `*`, `/`, `>`, `<`, `where`, `clamp`, `abs`, `sqrt`, `log10`, `coalesce`); CSE deduplicates band loads and repeated subexpressions automatically with an explicit 3-state validity algebra (never `NaN`-as-nodata).
 - **Exact liveness & Belady's MIN arena:** Static bipartite graph (`source blocks ↔ output units`) with atomic consumer-side admission, engine-wide warm LRU cache, reusable block/fragment buffer pools, and streaming HTTP range coalescing ($O(1)$ gap discard).
 - **Zero `wasm-bindgen`, zero frameworks:** Thin raw `extern "C"` WASM boundary (`+simd128,+bulk-memory`, `wasm-opt -O3`) driven by a Web Worker with a single 64 KiB ingest slab and dual-texture zero-copy WebGL2 `texSubImage2D` compositing.
@@ -205,8 +205,10 @@ below, and 24 pass/fail gates.
 
 - **From streaming (either mode):** the first strip arrives 3.9× sooner than the whole-tile
   decoder over HTTP/1.1 and about 9.6× sooner warm.
-- **From early stop:** completion is 3.5× sooner over HTTP/1.1 and 14.8× sooner warm, with
-  16× fewer rows inflated and 93.4% fewer bytes on the wire.
+- **From early stop:** completion is 3.5× sooner over simulated HTTP/1.1 and 14.8× sooner warm, with
+  16× fewer rows inflated and 93.4% fewer engine-received bytes (ideal cancel; real HTTP/1.1 links
+  also carry up to ~1 BDP of bytes already in flight when an abort fires, and incur a TCP+TLS reset
+  on the cancelled connection).
 
 **Same tile, 64×64 windows at different depths (early stop / full-tile)**
 
@@ -225,7 +227,7 @@ whole-tile decode.
 Screen patches draw a 192×128 coarse pass from an overview, then a 768×512 full-resolution
 pass centred where four tiles meet near 79°N.
 
-| Link | Path / decoder | First strip | TTFC (coarse) | Fine complete | Rows | Wire |
+| Link | Path / decoder | First strip | Coarse done | Fine complete | Rows | Engine-received |
 |---|---|--:|--:|--:|--:|--:|
 | warm | patches, early stop | 4.83 ±0.10 ms | **5.87 ±0.13 ms** | **40.6 ±0.32 ms** | **3315** | local |
 | warm | patches, full-tile | 4.82 ±0.05 ms | 8.96 ±0.08 ms | 51.1 ±0.37 ms | 5120 | local |
@@ -233,12 +235,12 @@ pass centred where four tiles meet near 79°N.
 | HTTP/1.1 | patches, full-tile | 194.3 ms | 328.5 ms | 1180.8 ms | 5120 | 5180 KiB |
 | HTTP/1.1 | native tiles, early stop on or off † | 86.2 ms | 975.7 ms | 1828.0 ms | 8192 | 8340 KiB |
 
-- Early stop reaches coarse coverage 1.49× sooner over HTTP/1.1 (1.53× warm) and finishes
-  the fine view 1.27× sooner, with 35% fewer rows and 23% fewer bytes. The first strip is
-  unchanged.
+- Early stop finishes the coarse query 1.49× sooner over simulated HTTP/1.1 (1.53× warm) and
+  finishes the fine view 1.27× sooner, with 35% fewer rows and 23% fewer engine-received bytes
+  (ideal cancel). The first strip is unchanged.
 - The early-stop patches are bit-identical to the full-tile patches.
 - † Native GPU tiles are exempt from early stop, so on and off are identical. Their times
-  come from the engine's own `timeline`; their TTFC is `coarse_coverage_ms`.
+  come from the engine's own `timeline`; their coarse milestone is `coarse_coverage_ms`.
 
 **Panning down after an early stop (one engine, warm cache, HTTP/1.1)**
 

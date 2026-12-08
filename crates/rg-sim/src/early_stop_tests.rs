@@ -20,7 +20,13 @@ fn pixel(x: u32, y: u32) -> u16 {
     smooth as u16 + ((h >> 27) as u16) + ((x + 3 * y) % 7) as u16
 }
 
-fn cog_file(width: u32, height: u32, tile: u32, codec: Compression, predictor: Predictor) -> Vec<u8> {
+fn cog_file(
+    width: u32,
+    height: u32,
+    tile: u32,
+    codec: Compression,
+    predictor: Predictor,
+) -> Vec<u8> {
     let spec = GeoTiffSpec {
         width,
         height,
@@ -148,7 +154,11 @@ fn engine_for(file: &[u8], cog: Option<CogIndex>, cfg: Config) -> (Engine, SimNe
 
 fn run_window(engine: &mut Engine, net: &mut SimNet, window: Rect) -> QueryStats {
     let (canvas, stats) = net.run_query(engine, window_query(window)).unwrap();
-    assert_eq!(mismatched_rows(window, &canvas), Vec::<u32>::new(), "{window:?}");
+    assert_eq!(
+        mismatched_rows(window, &canvas),
+        Vec::<u32>::new(),
+        "{window:?}"
+    );
     stats
 }
 
@@ -207,7 +217,12 @@ fn window_early_stop_is_bit_exact_for_every_codec_and_predictor() {
                 let saved = if early_stop { saved_per_block } else { 0 };
                 assert_eq!(es.rows_saved, 2 * saved, "{} {window:?}", codec.name);
                 assert_eq!(es.early_stop_blocks, if saved > 0 { 2 } else { 0 });
-                assert_eq!(es.rows_decoded, 2 * (256 - u64::from(saved)), "{}", codec.name);
+                assert_eq!(
+                    es.rows_decoded,
+                    2 * (256 - u64::from(saved)),
+                    "{}",
+                    codec.name
+                );
                 assert_eq!(es.partial_refetches, 0);
             }
         }
@@ -218,7 +233,13 @@ fn window_early_stop_is_bit_exact_for_every_codec_and_predictor() {
 fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
     // A reprojected viewport reads a halo row below its footprint for bilinear taps.
     // Early stop must reproduce the whole-block result bit for bit.
-    let file = cog_file(512, 512, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        512,
+        512,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     for (resample, halo) in [(ResampleMode::Bilinear, 1), (ResampleMode::Nearest, 0)] {
         let target = ReprojTarget {
@@ -240,7 +261,11 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
         )
         .unwrap();
         for unit in &plan.units {
-            for (dep, warp) in unit.deps.iter().zip(std::iter::repeat(&unit.warps.as_ref().unwrap()[0])) {
+            for (dep, warp) in unit
+                .deps
+                .iter()
+                .zip(std::iter::repeat(&unit.warps.as_ref().unwrap()[0]))
+            {
                 let block = &plan.blocks[&dep.block];
                 assert!(block.needed_rows >= dep.row_end);
                 // Every source row a tap can read (src_rect includes the halo) is decoded.
@@ -248,7 +273,10 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
                 assert!(block.needed_rows >= last_row);
             }
         }
-        assert!(plan.blocks.values().all(|b| b.needed_rows < 256), "test must early-stop");
+        assert!(
+            plan.blocks.values().all(|b| b.needed_rows < 256),
+            "test must early-stop"
+        );
 
         let mut outputs = Vec::new();
         for early_stop in [true, false] {
@@ -267,7 +295,10 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
             assert_eq!(stats.early_stop.early_stop_blocks > 0, early_stop);
             outputs.push(canvas);
         }
-        assert!(outputs[0] == outputs[1], "{resample:?} early stop changed pixels");
+        assert!(
+            outputs[0] == outputs[1],
+            "{resample:?} early stop changed pixels"
+        );
     }
 }
 
@@ -277,7 +308,13 @@ fn native_display_blocks_keep_the_whole_horizon_and_histogram_only_reads_valid_r
     // sample those textures), so even a bottom-edge tile whose valid rect ends inside the
     // block keeps the full horizon. HistogramOnly units of resident tiles count valid
     // pixels only and stop above the TIFF padding.
-    let file = cog_file(300, 300, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        300,
+        300,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     let sources = BTreeMap::from([(SRC, cog)]);
     let tiles: Vec<_> = [(0, 0), (1, 0), (0, 1), (1, 1)]
@@ -288,7 +325,12 @@ fn native_display_blocks_keep_the_whole_horizon_and_histogram_only_reads_valid_r
             primary_ifd: 0,
             tx,
             ty,
-            valid_rect: Rect::new(tx * 256, ty * 256, (tx * 256 + 256).min(300), (ty * 256 + 256).min(300)),
+            valid_rect: Rect::new(
+                tx * 256,
+                ty * 256,
+                (tx * 256 + 256).min(300),
+                (ty * 256 + 256).min(300),
+            ),
         })
         .collect();
     for mode in [NativeTileMode::Display, NativeTileMode::HistogramOnly] {
@@ -320,7 +362,13 @@ fn histogram_only_analytics_after_a_shallow_window_reads_every_row() {
     // A 16-row window early-stops the only block. A native analytics query that treats
     // the tile as GPU-resident runs HistogramOnly units over all 256 rows: the partial
     // cache entry must be re-fetched, never read past its horizon.
-    let file = cog_file(256, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        256,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let camera = Camera3857 {
         bounds: [0., 0., 256., 256.],
         width: 256,
@@ -514,14 +562,23 @@ impl Host {
             let id = *self.live.keys().next().expect("idle without a live GET");
             self.feed(engine, id, chunk);
         }
-        assert_eq!(mismatched_rows(self.window, &self.canvas), Vec::<u32>::new());
+        assert_eq!(
+            mismatched_rows(self.window, &self.canvas),
+            Vec::<u32>::new()
+        );
         self.done.take().unwrap()
     }
 }
 
 #[test]
 fn single_block_range_is_cancelled_once_its_horizon_is_decoded() {
-    let file = cog_file(1024, 1024, 1024, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        1024,
+        1024,
+        1024,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     let block_len = u64::from(cog.full_res().tile_byte_counts[0]);
     let mut engine = Engine::new(Config::default());
@@ -535,9 +592,15 @@ fn single_block_range_is_cancelled_once_its_horizon_is_decoded() {
     assert_eq!(cancelled, id);
     let start = parse_cog(&host.file).unwrap().full_res().tile_offsets[0];
     let delivered = delivered - start;
-    assert!(delivered * 8 < block_len, "{delivered}/{block_len} bytes before cancel");
+    assert!(
+        delivered * 8 < block_len,
+        "{delivered}/{block_len} bytes before cancel"
+    );
     let es = stats.early_stop;
-    assert_eq!((es.early_stop_blocks, es.rows_saved, es.rows_decoded), (1, 960, 64));
+    assert_eq!(
+        (es.early_stop_blocks, es.rows_saved, es.rows_decoded),
+        (1, 960, 64)
+    );
     assert_eq!(es.fetches_cancelled, 1);
     assert_eq!(es.bytes_cancelled, block_len - delivered);
     assert_eq!(stats.bytes_ingested_blocks, delivered);
@@ -550,7 +613,10 @@ fn reorder_tiles(file: &[u8], first: usize) -> (Vec<u8>, CogIndex) {
     let mut out = file.to_vec();
     let mut offsets: Vec<u64> = ifd.tile_offsets.to_vec();
     for idx in [first, 1 - first] {
-        let (off, len) = (ifd.tile_offsets[idx] as usize, ifd.tile_byte_counts[idx] as usize);
+        let (off, len) = (
+            ifd.tile_offsets[idx] as usize,
+            ifd.tile_byte_counts[idx] as usize,
+        );
         offsets[idx] = out.len() as u64;
         let bytes = file[off..off + len].to_vec();
         out.extend(bytes);
@@ -563,7 +629,13 @@ fn reorder_tiles(file: &[u8], first: usize) -> (Vec<u8>, CogIndex) {
 fn coalesced_range_is_never_cancelled_while_any_block_needs_rows() {
     // One column, two 256-row tiles in one GET. The window needs all of tile 0 and the
     // first 16 rows of tile 1.
-    let base = cog_file(256, 512, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let base = cog_file(
+        256,
+        512,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let window = Rect::new(0, 0, 256, 272);
     for first in [0usize, 1] {
         let (file, cog) = reorder_tiles(&base, first);
@@ -597,7 +669,13 @@ fn coalesced_range_is_never_cancelled_while_any_block_needs_rows() {
 
 #[test]
 fn in_flight_horizon_grows_for_a_deeper_query_without_a_refetch() {
-    let file = cog_file(256, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        256,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     let mut engine = Engine::new(Config::default());
     engine.register_source_index(SRC, cog);
@@ -618,14 +696,26 @@ fn in_flight_horizon_grows_for_a_deeper_query_without_a_refetch() {
 
 #[test]
 fn a_block_stopped_below_a_new_horizon_is_decoded_again_from_its_first_byte() {
-    let file = cog_file(256, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        256,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     let mut engine = Engine::new(Config::default());
     engine.register_source_index(SRC, cog);
     let mut host = Host::new(file);
     host.submit(&mut engine, Rect::new(0, 0, 256, 16));
     let first = host.run(&mut engine, 200);
-    assert_eq!((first.early_stop.early_stop_blocks, first.early_stop.fetches_cancelled), (1, 1));
+    assert_eq!(
+        (
+            first.early_stop.early_stop_blocks,
+            first.early_stop.fetches_cancelled
+        ),
+        (1, 1)
+    );
     // Same view again: the partial block suffices, no GET.
     host.submit(&mut engine, Rect::new(0, 4, 256, 16));
     let warm = host.run(&mut engine, 200);
@@ -643,7 +733,13 @@ fn a_query_arriving_mid_stop_keeps_the_stopped_block_out_of_the_new_decoder() {
     // The shallow block stops while its GET still streams the next tile; a deeper query
     // then needs the stopped block. Its fresh decoder must start at the block's first
     // byte, never from the old GET's remaining bytes.
-    let base = cog_file(256, 512, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let base = cog_file(
+        256,
+        512,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let (file, cog) = reorder_tiles(&base, 1);
     let tile1 = cog.full_res().tile_offsets[1];
     let tile1_len = u64::from(cog.full_res().tile_byte_counts[1]);
@@ -664,7 +760,13 @@ fn a_query_arriving_mid_stop_keeps_the_stopped_block_out_of_the_new_decoder() {
 
 #[test]
 fn native_tile_never_inherits_a_partial_window_block() {
-    let file = cog_file(256, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        256,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     let mut engine = Engine::new(Config::default());
     engine.register_source_index(SRC, cog);
@@ -672,7 +774,11 @@ fn native_tile_never_inherits_a_partial_window_block() {
     host.submit(&mut engine, Rect::new(0, 0, 256, 32));
     let shallow = host.run(&mut engine, 300);
     assert_eq!(shallow.early_stop.rows_saved, 224);
-    assert_eq!(host.cancels.len(), 1, "the shallow window cancelled its tail");
+    assert_eq!(
+        host.cancels.len(),
+        1,
+        "the shallow window cancelled its tail"
+    );
     host.cancels.clear();
 
     engine.submit_native(NativeQuerySpec {
@@ -711,7 +817,11 @@ fn native_tile_never_inherits_a_partial_window_block() {
             let y = row_start + i as u32;
             for (x, px) in row.chunks_exact(4).enumerate() {
                 let want = r32ui::encode(f32::from(pixel(x as u32, y)));
-                assert_eq!(u32::from_le_bytes(px.try_into().unwrap()), want, "({x}, {y})");
+                assert_eq!(
+                    u32::from_le_bytes(px.try_into().unwrap()),
+                    want,
+                    "({x}, {y})"
+                );
             }
         }
         rows += count;
@@ -721,7 +831,13 @@ fn native_tile_never_inherits_a_partial_window_block() {
 
 #[test]
 fn timeline_follows_the_host_clock() {
-    let file = cog_file(256, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        256,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let mut engine = Engine::new(Config::default());
     engine.register_source_index(SRC, parse_cog(&file).unwrap());
     let mut host = Host::new(file);
@@ -738,7 +854,10 @@ fn timeline_follows_the_host_clock() {
     let first = t.first_emit_ms.unwrap();
     assert!(first > 0.0 && first <= t.complete_ms.unwrap());
     assert_eq!(t.complete_ms, Some(now - 100.0));
-    assert_eq!(t.coarse_coverage_ms, None, "a window query has no coarse prefix");
+    assert_eq!(
+        t.coarse_coverage_ms, None,
+        "a window query has no coarse prefix"
+    );
 }
 
 #[test]
@@ -777,9 +896,14 @@ fn camera_timeline_stamps_coarse_coverage_before_fine_completion() {
         })
         .unwrap();
     let t = stats.timeline;
-    let coarse = t.coarse_coverage_ms.expect("camera plans have a coarse prefix");
+    let coarse = t
+        .coarse_coverage_ms
+        .expect("camera plans have a coarse prefix");
     assert_eq!(t.first_emit_ms, Some(0.0));
-    assert!(coarse < fine_started.unwrap(), "coarse coverage at {coarse}");
+    assert!(
+        coarse < fine_started.unwrap(),
+        "coarse coverage at {coarse}"
+    );
     assert!(coarse < t.complete_ms.unwrap());
 }
 
@@ -788,7 +912,13 @@ fn a_shared_range_stops_counting_as_foreground_once_its_new_blocks_stop() {
     // Two side-by-side tiles in one GET for a 16-row strip. A narrower replacement view
     // adopts the GET for tile 0 only. Once tile 0 reaches its horizon, the remaining bytes
     // serve only the old view, so the new view completes without waiting for them.
-    let file = cog_file(512, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        512,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     let tile0_end = cog.full_res().tile_offsets[0] + u64::from(cog.full_res().tile_byte_counts[0]);
     let mut engine = Engine::new(Config::default());
@@ -806,11 +936,17 @@ fn a_shared_range_stops_counting_as_foreground_once_its_new_blocks_stop() {
         fed += 256;
     }
     let stats = host.done.take().unwrap();
-    assert_eq!(mismatched_rows(host.window, &host.canvas), Vec::<u32>::new());
+    assert_eq!(
+        mismatched_rows(host.window, &host.canvas),
+        Vec::<u32>::new()
+    );
     assert_eq!(stats.early_stop.early_stop_blocks, 1);
     // Done arrived long before tile 0's last byte.
     let start = parse_cog(&host.file).unwrap().full_res().tile_offsets[0];
-    assert!(start + 64 + fed < tile0_end / 2, "waited for {fed} skipped bytes");
+    assert!(
+        start + 64 + fed < tile0_end / 2,
+        "waited for {fed} skipped bytes"
+    );
 }
 
 #[test]
@@ -818,7 +954,13 @@ fn multiplexed_first_paint_never_splits_an_early_stop_block() {
     // Over HTTP/2 the first visible tile may get two readers: a prefix GET for its first
     // row band and a suffix GET for the rest. A block that stops at its horizon must not
     // get the suffix reader. With early stop off the same view still splits.
-    let file = cog_file(512, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        512,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let cog = parse_cog(&file).unwrap();
     let ifd = cog.full_res();
     let tile0 = (ifd.tile_offsets[0], u64::from(ifd.tile_byte_counts[0]));
@@ -833,15 +975,24 @@ fn multiplexed_first_paint_never_splits_an_early_stop_block() {
         engine.set_transport(SRC, 0, rg_exec::Transport::Multiplexed);
         let mut host = Host::new(file.clone());
         host.submit(&mut engine, window);
-        let gets: Vec<(u64, u64)> = host.live.values().map(|&(start, end, _)| (start, end)).collect();
-        let suffix = gets.iter().any(|&(start, _)| !block_starts.contains(&start));
+        let gets: Vec<(u64, u64)> = host
+            .live
+            .values()
+            .map(|&(start, end, _)| (start, end))
+            .collect();
+        let suffix = gets
+            .iter()
+            .any(|&(start, _)| !block_starts.contains(&start));
         assert_eq!(suffix, !early_stop, "{gets:?}");
         if early_stop {
             // The first tile has its own GET, ending at its last byte.
             assert!(gets.contains(&(tile0.0, tile0.0 + tile0.1)), "{gets:?}");
         }
         let stats = host.run(&mut engine, 1024);
-        assert_eq!(stats.early_stop.early_stop_blocks, if early_stop { 2 } else { 0 });
+        assert_eq!(
+            stats.early_stop.early_stop_blocks,
+            if early_stop { 2 } else { 0 }
+        );
     }
 }
 
@@ -851,7 +1002,13 @@ fn a_partial_block_survives_an_admission_that_cannot_proceed() {
     // the shallow view's fragment, so the deeper view cannot be admitted: the cached
     // partial block must stay (uncounted) rather than be dropped for a re-fetch that
     // cannot start. A shallow view submitted next is then served without any GET.
-    let file = cog_file(256, 256, 256, Compression::Deflate, Predictor::HorizontalInt);
+    let file = cog_file(
+        256,
+        256,
+        256,
+        Compression::Deflate,
+        Predictor::HorizontalInt,
+    );
     let mut engine = Engine::new(Config {
         arena_bytes: 256 * 256 * 2 + 256 * 16 * 4,
         ..Config::default()
@@ -865,15 +1022,24 @@ fn a_partial_block_survives_an_admission_that_cannot_proceed() {
     assert_eq!(host.held.len(), 1);
 
     host.submit(&mut engine, Rect::new(0, 0, 256, 256));
-    assert!(host.live.is_empty(), "admission is blocked by the held fragment");
+    assert!(
+        host.live.is_empty(),
+        "admission is blocked by the held fragment"
+    );
     host.hold = false;
     host.submit(&mut engine, Rect::new(0, 0, 256, 16));
     for token in std::mem::take(&mut host.held) {
         engine.release(token);
     }
     host.poll(&mut engine);
-    let warm = host.done.take().expect("served from the cached partial block");
-    assert_eq!(mismatched_rows(host.window, &host.canvas), Vec::<u32>::new());
+    let warm = host
+        .done
+        .take()
+        .expect("served from the cached partial block");
+    assert_eq!(
+        mismatched_rows(host.window, &host.canvas),
+        Vec::<u32>::new()
+    );
     assert_eq!(warm.http_block_fetches, 0);
     assert_eq!(warm.early_stop.partial_refetches, 0);
     assert!(host.live.is_empty() && host.cancels.len() == 1);

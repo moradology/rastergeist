@@ -31,6 +31,8 @@ pub enum FormatError {
     Codec(#[from] cogzilla_codec::CodecError),
     #[error("DEFLATE decompression error: {0}")]
     Deflate(#[from] flate2::DecompressError),
+    #[error("invalid TIFF DEFLATE stream: {0}")]
+    DeflateStream(&'static str),
     #[error("TIFF block dimensions exceed available memory")]
     BlockTooLarge,
     #[error("decoder cannot continue after an invalid block")]
@@ -214,6 +216,7 @@ impl StreamBlockDecoder {
             Compression::Deflate => Ok(Self::Deflate(DeflateDecoder {
                 decompressor: Decompress::new(true),
                 output,
+                stream_end: false,
             })),
             Compression::Zstd => Ok(Self::Zstd(ZstdDecoder::new(output))),
             Compression::Lzw => Ok(Self::Lzw(LzwBlockDecoder::new(output))),
@@ -247,8 +250,12 @@ impl StreamBlockDecoder {
     pub fn with_stop_row(mut self, stop_row: Option<u32>) -> Self {
         if !matches!(self, Self::Jpeg(_)) {
             let out = self.output_mut();
-            debug_assert_eq!(out.written, 0, "stop_row must be set before decoding starts");
-            out.set_stop_row(stop_row);
+            debug_assert_eq!(
+                out.written, 0,
+                "stop_row must be set before decoding starts"
+            );
+            let clamped = stop_row.map(|r| r.max(out.watermark));
+            out.set_stop_row(clamped);
         }
         self
     }
@@ -409,16 +416,16 @@ impl JpegBlockDecoder {
             is_stripped: false,
             ycbcr: None,
         };
-        let decoded = decode_tile_rows_exact_unmasked(&self.compressed, &layout, None, spec.height)?;
+        let decoded =
+            decode_tile_rows_exact_unmasked(&self.compressed, &layout, None, spec.height)?;
         self.compressed.clear();
         self.compressed.shrink_to_fit();
 
         let pixels = (spec.width as usize) * (spec.height as usize);
         if decoded.bands.len() < spp {
-            return Err(FormatError::Codec(cogzilla_codec::CodecError::Jpeg(format!(
-                "JPEG decoded {} bands, expected {spp}",
-                decoded.bands.len()
-            ))));
+            return Err(FormatError::Codec(cogzilla_codec::CodecError::Jpeg(
+                format!("JPEG decoded {} bands, expected {spp}", decoded.bands.len()),
+            )));
         }
 
         if spp == 1 {
@@ -523,6 +530,7 @@ impl UncompressedDecoder {
 pub struct DeflateDecoder {
     output: BlockOutput,
     decompressor: Decompress,
+    stream_end: bool,
 }
 
 impl DeflateDecoder {
@@ -543,8 +551,42 @@ impl DeflateDecoder {
             if produced > 0 {
                 self.output.advance_watermark()?;
             }
-            if status == Status::StreamEnd || (consumed == 0 && produced == 0) {
+            if status == Status::StreamEnd {
+                self.stream_end = true;
                 break;
+            }
+            if consumed == 0 && produced == 0 {
+                break;
+            }
+        }
+        // For full-height blocks, continue consuming the zlib trailer (Adler-32)
+        // regardless of chunk boundaries; reject any extra decompressed output.
+        if self.output.stop_row >= self.output.spec.height
+            && self.output.written == self.output.limit
+            && !self.stream_end
+        {
+            while !input.is_empty() && !self.stream_end {
+                let before_in = self.decompressor.total_in();
+                let before_out = self.decompressor.total_out();
+                let mut probe = [0u8; 1];
+                let status =
+                    self.decompressor
+                        .decompress(input, &mut probe, FlushDecompress::None)?;
+                let consumed = (self.decompressor.total_in() - before_in) as usize;
+                let produced = (self.decompressor.total_out() - before_out) as usize;
+                if produced > 0 {
+                    return Err(FormatError::DeflateStream(
+                        "DEFLATE stream produced bytes beyond block size",
+                    ));
+                }
+                input = &input[consumed..];
+                if status == Status::StreamEnd {
+                    self.stream_end = true;
+                    break;
+                }
+                if consumed == 0 {
+                    break;
+                }
             }
         }
         Ok(self.output.watermark)
@@ -553,7 +595,7 @@ impl DeflateDecoder {
     fn finish(&mut self) -> Result<u32, FormatError> {
         if self.output.written < self.output.limit {
             let before_out = self.decompressor.total_out();
-            let _ = self.decompressor.decompress(
+            let status = self.decompressor.decompress(
                 &[],
                 &mut self.output.buf[self.output.written..self.output.limit],
                 FlushDecompress::Finish,
@@ -563,8 +605,33 @@ impl DeflateDecoder {
             if produced > 0 {
                 self.output.advance_watermark()?;
             }
+            if status == Status::StreamEnd {
+                self.stream_end = true;
+            }
         }
-        self.output.finish()
+        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+            let before_out = self.decompressor.total_out();
+            let mut probe = [0u8; 1];
+            let status = self
+                .decompressor
+                .decompress(&[], &mut probe, FlushDecompress::Finish)?;
+            let produced = (self.decompressor.total_out() - before_out) as usize;
+            if produced > 0 {
+                return Err(FormatError::DeflateStream(
+                    "DEFLATE stream produced bytes beyond block size",
+                ));
+            }
+            if status == Status::StreamEnd {
+                self.stream_end = true;
+            }
+        }
+        let rows = self.output.finish()?;
+        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+            return Err(FormatError::DeflateStream(
+                "truncated DEFLATE stream (missing trailer before EOF)",
+            ));
+        }
+        Ok(rows)
     }
 }
 

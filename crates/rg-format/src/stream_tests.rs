@@ -679,8 +679,7 @@ fn encode_any(codec: Compression, bytes: &[u8]) -> Vec<u8> {
     match codec {
         Compression::None => bytes.to_vec(),
         Compression::Deflate => {
-            let mut z =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
             z.write_all(bytes).unwrap();
             z.finish().unwrap()
         }
@@ -709,10 +708,17 @@ fn run_stop(
     for part in bytes.chunks(chunk) {
         seen += part.len();
         let next = dec.push_bytes(part).unwrap();
-        assert!((watermark..=horizon).contains(&next), "{next} > horizon {horizon}");
+        assert!(
+            (watermark..=horizon).contains(&next),
+            "{next} > horizon {horizon}"
+        );
         for row in watermark..next {
             let start = row as usize * stride;
-            assert_eq!(dec.row_bytes(row), &expected[start..start + stride], "row {row}");
+            assert_eq!(
+                dec.row_bytes(row),
+                &expected[start..start + stride],
+                "row {row}"
+            );
         }
         watermark = next;
         marks.push(next);
@@ -740,8 +746,7 @@ fn early_stop_is_bit_exact_for_every_codec_and_predictor() {
                 let stride = spec.row_stride_bytes().unwrap();
                 for stop in [0, 1, 7, 16, 40] {
                     for chunk in CHUNKS {
-                        let (dec, _, stopped_at) =
-                            run_stop(spec, &bytes, &raw, chunk, Some(stop));
+                        let (dec, _, stopped_at) = run_stop(spec, &bytes, &raw, chunk, Some(stop));
                         assert!(dec.is_stopped(), "{codec:?} stop {stop}");
                         assert_eq!(dec.watermark(), stop);
                         // Uncompressed and DEFLATE stop exactly at the horizon's byte.
@@ -804,6 +809,27 @@ fn whole_block_horizon_still_validates_the_trailer() {
         dec.push_bytes(&bytes[..bytes.len() / 2]).unwrap();
         assert!(dec.finish().is_err(), "{codec:?}");
     }
+    // Full-height DEFLATE must reject a missing or corrupt Adler-32 trailer even when
+    // all pixel rows filled before the trailer chunk arrived (chunk-boundary invariant).
+    let s = spec(Compression::Deflate, 32, 16);
+    let raw = samples(s.total_decoded_bytes().unwrap());
+    let bytes = encode_any(Compression::Deflate, &raw);
+    for stop in [None, Some(16), Some(17)] {
+        // Missing 4-byte Adler-32 trailer.
+        let mut missing = StreamBlockDecoder::new(s).unwrap().with_stop_row(stop);
+        missing.push_bytes(&bytes[..bytes.len() - 4]).unwrap();
+        assert!(missing.finish().is_err(), "missing trailer stop={stop:?}");
+
+        // Corrupt trailer delivered in a separate push after payload bytes.
+        let mut corrupt = bytes.clone();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        let mut dec = StreamBlockDecoder::new(s).unwrap().with_stop_row(stop);
+        let res = dec
+            .push_bytes(&corrupt[..corrupt.len() - 4])
+            .and_then(|_| dec.push_bytes(&corrupt[corrupt.len() - 4..]))
+            .and_then(|_| dec.finish());
+        assert!(res.is_err(), "corrupt split trailer stop={stop:?}");
+    }
 }
 
 #[test]
@@ -817,7 +843,9 @@ fn stopped_decoder_ignores_trailing_input_and_finishes_without_trailer() {
         };
         let raw = samples(spec.total_decoded_bytes().unwrap());
         let bytes = encode_any(codec, &predict(spec, &raw));
-        let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(8));
+        let mut dec = StreamBlockDecoder::new(spec)
+            .unwrap()
+            .with_stop_row(Some(8));
         let mut fed = 0;
         for part in bytes.chunks(64) {
             fed += part.len();
@@ -849,7 +877,9 @@ fn horizon_grows_monotonically_until_the_decoder_stops() {
         let stride = spec.row_stride_bytes().unwrap();
 
         // Raised before reaching it: the decoder continues to the larger horizon.
-        let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(4));
+        let mut dec = StreamBlockDecoder::new(spec)
+            .unwrap()
+            .with_stop_row(Some(4));
         assert!(dec.extend_stop_row(Some(2)), "lowering is a no-op");
         assert_eq!(dec.stop_row(), 4);
         assert!(dec.extend_stop_row(Some(40)));
@@ -861,7 +891,9 @@ fn horizon_grows_monotonically_until_the_decoder_stops() {
         assert_eq!(dec.rows_bytes(0..40), &raw[..40 * stride]);
 
         // Raised to the whole block before stopping: identical to `None`.
-        let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(4));
+        let mut dec = StreamBlockDecoder::new(spec)
+            .unwrap()
+            .with_stop_row(Some(4));
         assert!(dec.extend_stop_row(None));
         for part in bytes.chunks(17) {
             dec.push_bytes(part).unwrap();
@@ -870,12 +902,17 @@ fn horizon_grows_monotonically_until_the_decoder_stops() {
         assert_eq!(dec.into_buffer(), raw);
 
         // Raised after stopping: the caller must decode again.
-        let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(4));
+        let mut dec = StreamBlockDecoder::new(spec)
+            .unwrap()
+            .with_stop_row(Some(4));
         for part in bytes.chunks(17) {
             dec.push_bytes(part).unwrap();
         }
         assert!(dec.is_stopped());
-        assert!(dec.extend_stop_row(Some(4)), "an equal horizon is satisfied");
+        assert!(
+            dec.extend_stop_row(Some(4)),
+            "an equal horizon is satisfied"
+        );
         assert!(!dec.extend_stop_row(Some(5)));
         assert!(!dec.extend_stop_row(None));
         assert_eq!(dec.stop_row(), 4);
@@ -940,7 +977,11 @@ fn zstd_stops_inside_a_single_block_at_the_horizon() {
     let compressed: Vec<u8> = samples(total);
     let raw_block: Vec<u8> = (0..total).map(|_| xorshift64(&mut noise) as u8).collect();
     let rle_block = vec![7u8; total];
-    for (name, filtered) in [("compressed", compressed), ("raw", raw_block), ("rle", rle_block)] {
+    for (name, filtered) in [
+        ("compressed", compressed),
+        ("raw", raw_block),
+        ("rle", rle_block),
+    ] {
         let bytes = ::zstd::bulk::compress(&filtered, 3).unwrap();
         assert_eq!(zstd_blocks(&bytes), 1, "{name}");
         let mut expected = filtered.clone();
@@ -948,21 +989,34 @@ fn zstd_stops_inside_a_single_block_at_the_horizon() {
             undo_horizontal_predictor(row, spec.sample_type, 1, spec.byte_order).unwrap();
         }
         for (stop, chunk) in [(16, bytes.len()), (16, 97), (1, bytes.len()), (255, 4096)] {
-            let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(stop));
+            let mut dec = StreamBlockDecoder::new(spec)
+                .unwrap()
+                .with_stop_row(Some(stop));
             for part in bytes.chunks(chunk) {
                 dec.push_bytes(part).unwrap();
             }
             assert_eq!(dec.finish().unwrap(), stop, "{name}");
-            let StreamBlockDecoder::Zstd(z) = &dec else { unreachable!() };
+            let StreamBlockDecoder::Zstd(z) = &dec else {
+                unreachable!()
+            };
             let limit = stop as usize * stride;
-            assert_eq!(z.regenerated, limit, "{name} stop {stop}: regenerated past the horizon");
-            assert_eq!(dec.rows_bytes(0..stop), &expected[..limit], "{name} stop {stop}");
+            assert_eq!(
+                z.regenerated, limit,
+                "{name} stop {stop}: regenerated past the horizon"
+            );
+            assert_eq!(
+                dec.rows_bytes(0..stop),
+                &expected[..limit],
+                "{name} stop {stop}"
+            );
             assert!(dec.into_buffer()[limit..].iter().all(|&b| b == 0));
         }
         let mut full = StreamBlockDecoder::new(spec).unwrap();
         full.push_bytes(&bytes).unwrap();
         assert_eq!(full.finish().unwrap(), 256);
-        let StreamBlockDecoder::Zstd(z) = &full else { unreachable!() };
+        let StreamBlockDecoder::Zstd(z) = &full else {
+            unreachable!()
+        };
         assert_eq!(z.regenerated, total, "{name}");
         assert_eq!(full.into_buffer(), expected);
     }
@@ -984,7 +1038,9 @@ fn lzw_cuts_a_phrase_that_crosses_the_horizon() {
         let stride = spec.row_stride_bytes().unwrap();
         for stop in 1..128 {
             for chunk in [1, 13, bytes.len()] {
-                let mut dec = StreamBlockDecoder::new(spec).unwrap().with_stop_row(Some(stop));
+                let mut dec = StreamBlockDecoder::new(spec)
+                    .unwrap()
+                    .with_stop_row(Some(stop));
                 for part in bytes.chunks(chunk) {
                     dec.push_bytes(part).unwrap();
                 }

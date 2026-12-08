@@ -559,7 +559,10 @@ impl core::fmt::Display for FrameDecoderError {
                 write!(f, "Target must have at least as many bytes as the contentsize of the frame reports")
             }
             FrameDecoderError::FrameTruncated => {
-                write!(f, "A BlockPrefix decode cut the frame short; it cannot continue")
+                write!(
+                    f,
+                    "A BlockPrefix decode cut the frame short; it cannot continue"
+                )
             }
             FrameDecoderError::DictNotProvided { dict_id } => {
                 write!(f, "Frame header specified dictionary id 0x{dict_id:X} that wasnt provided by add_dict() or reset_with_dict()")

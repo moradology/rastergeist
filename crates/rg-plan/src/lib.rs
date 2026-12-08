@@ -205,7 +205,6 @@ pub struct PlannedBlock {
     pub needed_rows: u32,
 }
 
-
 /// Offline Belady's MIN simulation report computed *before* fetching a single byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinSimReport {

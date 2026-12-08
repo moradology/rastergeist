@@ -683,9 +683,9 @@ impl OverlapDagBuilder {
                         continue;
                     }
                     let b = super::mesh_bounds(mesh);
-                    if !(0..2)
-                        .all(|k| b[k] >= self.camera.bounds[k] && b[k + 2] <= self.camera.bounds[k + 2])
-                    {
+                    if !(0..2).all(|k| {
+                        b[k] >= self.camera.bounds[k] && b[k + 2] <= self.camera.bounds[k + 2]
+                    }) {
                         continue;
                     }
                     let mut exposed = self.tiles[l].cells.clone();

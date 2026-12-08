@@ -119,7 +119,10 @@ impl NativeView {
         let grids = crate::grid::SourceGrids::new(cog);
         let proj = Projection {
             src: &src,
-            ifd: cog.ifds.get(self.resolved_ifd as usize).ok_or_else(missing)?,
+            ifd: cog
+                .ifds
+                .get(self.resolved_ifd as usize)
+                .ok_or_else(missing)?,
             grid: grids.get(self.resolved_ifd).map_err(|_| missing())?,
             refine_perimeter: false,
             points: &points,
@@ -394,7 +397,12 @@ fn tile_mask(
             // The same two-word offset the df64 vertex shader reconstructs.
             let v = mesh.vertices[usize::from(i)];
             let [dx, dy] = v.offset();
-            [mesh.origin[0] + dx, mesh.origin[1] + dy, f64::from(v.px[0]), f64::from(v.px[1])]
+            [
+                mesh.origin[0] + dx,
+                mesh.origin[1] + dy,
+                f64::from(v.px[0]),
+                f64::from(v.px[1]),
+            ]
         });
         let mut extent = EMPTY;
         for p in t {
@@ -490,8 +498,7 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     let mid = (x0 + x1) * 0.5;
     let cuts = |y: u32, a: [u32; 4], b: [u32; 4]| {
         let world = |i| {
-            let p = proj
-                .forward_exact([f64::from(r.x0 + i) + 0.5, f64::from(r.y0 + y) + 0.5])?;
+            let p = proj.forward_exact([f64::from(r.x0 + i) + 0.5, f64::from(r.y0 + y) + 0.5])?;
             Some([near(p[0], mid, WORLD), p[1]])
         };
         let first = world(0)?;
@@ -573,4 +580,3 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     fill(last, last + 1, end, end, &cuts, &mut rows)?;
     Some(rows)
 }
-

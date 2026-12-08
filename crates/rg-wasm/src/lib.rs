@@ -311,7 +311,11 @@ pub extern "C" fn rg_submit_single_band(
     let prog = Program::compile(&Expr::band(0)).unwrap();
     let ramp = pick_ramp(ramp_kind, vmin, vmax);
     let qid = h.engine.submit(QuerySpec {
-        inputs: vec![InputBinding::fixed(SourceId(source_id), ifd as u16, band as u16)],
+        inputs: vec![InputBinding::fixed(
+            SourceId(source_id),
+            ifd as u16,
+            band as u16,
+        )],
         window: Rect::new(x0, y0, x1, y1),
         reproj: None,
         resample: ResampleMode::Nearest,
@@ -359,9 +363,8 @@ pub extern "C" fn rg_submit_ir(
     let n_in = prog.num_inputs as usize;
     let source_ids: Vec<u32> = if !source_ids_ptr.is_null() {
         if (num_inputs as usize) < n_in {
-            h.last_error = format!(
-                "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
-            );
+            h.last_error =
+                format!("IR requires {n_in} inputs but only {num_inputs} source IDs were supplied");
             return 0;
         }
         unsafe { core::slice::from_raw_parts(source_ids_ptr, num_inputs as usize).to_vec() }
@@ -990,7 +993,11 @@ pub extern "C" fn rg_source_bounds_3857(
     let Some(bounds) = h.engine.source_bounds_3857(SourceId(source_id)) else {
         return 0;
     };
-    unsafe { out_f64_6.cast::<[f64; 6]>().write_unaligned(bounds.to_array()) };
+    unsafe {
+        out_f64_6
+            .cast::<[f64; 6]>()
+            .write_unaligned(bounds.to_array())
+    };
     1
 }
 
@@ -1030,7 +1037,11 @@ pub extern "C" fn rg_inspect_3857(
         return 0;
     };
     h.last_inspect_scene = hit.scene;
-    unsafe { out_f64_10.cast::<[f64; 10]>().write_unaligned(hit.to_array_ex()) };
+    unsafe {
+        out_f64_10
+            .cast::<[f64; 10]>()
+            .write_unaligned(hit.to_array_ex())
+    };
     if hit.rgb.is_some() { 2 } else { 1 }
 }
 
@@ -1132,9 +1143,8 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         return 0;
     }
     if (num_inputs as usize) < n_in {
-        h.last_error = format!(
-            "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
-        );
+        h.last_error =
+            format!("IR requires {n_in} inputs but only {num_inputs} source IDs were supplied");
         return 0;
     }
     let mut inputs = Vec::with_capacity(n_in);
@@ -1275,7 +1285,12 @@ pub extern "C" fn rg_last_resolved_ifd(handle: *const EngineHandle) -> u32 {
     if handle.is_null() {
         return 0;
     }
-    unsafe { (&*handle).last_stats.as_ref().map_or(0, |s| s.resolved_ifd as u32) }
+    unsafe {
+        (&*handle)
+            .last_stats
+            .as_ref()
+            .map_or(0, |s| s.resolved_ifd as u32)
+    }
 }
 
 /// Validate HTTP response headers (`status`, `range_start`, `has_range_start`).
@@ -1364,7 +1379,12 @@ pub extern "C" fn rg_fetch_end(handle: *mut EngineHandle, fetch_id: u64, ok: u32
 /// header or idle-body timeout), so the query's error names the actual cause
 /// instead of the generic `host fetch failed`. Invalid UTF-8 is replaced.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_fetch_fail(handle: *mut EngineHandle, fetch_id: u64, msg: *const u8, len: usize) {
+pub extern "C" fn rg_fetch_fail(
+    handle: *mut EngineHandle,
+    fetch_id: u64,
+    msg: *const u8,
+    len: usize,
+) {
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return;
     };
@@ -1650,7 +1670,8 @@ pub extern "C" fn rg_last_timeline(handle: *const EngineHandle, out_f64_3: *mut 
     let Some(t) = unsafe { &*handle }.last_stats.as_ref().map(|s| s.timeline) else {
         return 0;
     };
-    let values = [t.first_emit_ms, t.coarse_coverage_ms, t.complete_ms].map(|v| v.unwrap_or(f64::NAN));
+    let values =
+        [t.first_emit_ms, t.coarse_coverage_ms, t.complete_ms].map(|v| v.unwrap_or(f64::NAN));
     unsafe {
         out_f64_3.cast::<[f64; 3]>().write_unaligned(values);
     }
@@ -1664,7 +1685,11 @@ pub extern "C" fn rg_last_early_stop(handle: *const EngineHandle, out_u64_6: *mu
     if handle.is_null() || out_u64_6.is_null() {
         return 0;
     }
-    let Some(s) = unsafe { &*handle }.last_stats.as_ref().map(|s| s.early_stop) else {
+    let Some(s) = unsafe { &*handle }
+        .last_stats
+        .as_ref()
+        .map(|s| s.early_stop)
+    else {
         return 0;
     };
     let values = [

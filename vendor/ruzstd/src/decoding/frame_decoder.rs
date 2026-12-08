@@ -513,6 +513,9 @@ impl FrameDecoder {
                     Some(s) => s,
                     None => panic!("Bug in library"),
                 };
+                if state.truncated {
+                    return Err(err::FrameTruncated);
+                }
                 let mut block_dec = decoding::block_decoder::new();
 
                 if state.frame_header.descriptor.content_checksum_flag()

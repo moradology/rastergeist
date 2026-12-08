@@ -55,7 +55,10 @@ fn unit(h: u64) -> f64 {
 
 /// Smoothstep-interpolated value noise at `scale` pixels per cell.
 fn value_noise(x: u32, y: u32, scale: u32, seed: u64) -> f64 {
-    let (fx, fy) = (f64::from(x) / f64::from(scale), f64::from(y) / f64::from(scale));
+    let (fx, fy) = (
+        f64::from(x) / f64::from(scale),
+        f64::from(y) / f64::from(scale),
+    );
     let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
     let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
     let (sx, sy) = (tx * tx * (3. - 2. * tx), ty * ty * (3. - 2. * ty));
@@ -75,7 +78,14 @@ fn s2_pixel(x: u32, y: u32) -> u16 {
     (400. + terrain + parcel + texture + noise).clamp(0., 65535.) as u16
 }
 
-fn write_cog(width: u32, height: u32, tile: u32, bbox: [f64; 4], epsg: u16, overviews: bool) -> Vec<u8> {
+fn write_cog(
+    width: u32,
+    height: u32,
+    tile: u32,
+    bbox: [f64; 4],
+    epsg: u16,
+    overviews: bool,
+) -> Vec<u8> {
     let spec = GeoTiffSpec {
         width,
         height,
@@ -183,7 +193,12 @@ impl Host {
 
     /// Run `f` on the engine and measure it. Warm memory charges the CPU time to the
     /// clock. HTTP keeps a network-only clock, so its times are exactly reproducible.
-    fn cpu<T>(&mut self, engine: &mut Engine, cpu: &mut f64, f: impl FnOnce(&mut Engine) -> T) -> T {
+    fn cpu<T>(
+        &mut self,
+        engine: &mut Engine,
+        cpu: &mut f64,
+        f: impl FnOnce(&mut Engine) -> T,
+    ) -> T {
         engine.set_clock_ms(self.now);
         let t = Instant::now();
         let out = f(engine);
@@ -210,7 +225,11 @@ impl Host {
     fn advance(&mut self, mut dt: f64) {
         while dt > 1e-12 {
             let active = self.downloading();
-            let share = if active > 0 { self.rate() / active as f64 } else { 0. };
+            let share = if active > 0 {
+                self.rate() / active as f64
+            } else {
+                0.
+            };
             let mut step = dt;
             for s in &self.streams {
                 if s.headers_at > self.now {
@@ -259,7 +278,12 @@ impl Host {
     }
 
     /// Drive the submitted query to `Done`, passing outputs to `sink`.
-    fn run(&mut self, engine: &mut Engine, submit: impl FnOnce(&mut Engine), mut sink: impl FnMut(&Action)) -> Run {
+    fn run(
+        &mut self,
+        engine: &mut Engine,
+        submit: impl FnOnce(&mut Engine),
+        mut sink: impl FnMut(&Action),
+    ) -> Run {
         let start = self.now;
         let wire0 = self.wire_bytes;
         let mut cpu = 0.;
@@ -269,7 +293,9 @@ impl Host {
             loop {
                 let action = self.cpu(engine, &mut cpu, |e| e.poll(WorkBudget::UNLIMITED));
                 match action {
-                    Action::Fetch { id, offset, len, .. } => self.queued.push((id, offset, len)),
+                    Action::Fetch {
+                        id, offset, len, ..
+                    } => self.queued.push((id, offset, len)),
                     Action::Cancel { id } => {
                         self.queued.retain(|q| q.0 != id);
                         self.streams.retain(|s| s.id != id);
@@ -316,12 +342,14 @@ impl Host {
                         content_length: Some(len),
                         validator: None,
                     };
-                    self.cpu(engine, &mut cpu, |e| e.response_begin(id, &meta)).unwrap();
+                    self.cpu(engine, &mut cpu, |e| e.response_begin(id, &meta))
+                        .unwrap();
                 }
                 let n = chunk.min(len - fed);
                 let at = (offset + fed) as usize;
                 let bytes = self.file[at..at + n as usize].to_vec();
-                self.cpu(engine, &mut cpu, |e| e.ingest_bytes(id, &bytes)).unwrap();
+                self.cpu(engine, &mut cpu, |e| e.ingest_bytes(id, &bytes))
+                    .unwrap();
                 if let Some(s) = self.streams.iter_mut().find(|s| s.id == id) {
                     s.fed += n;
                     if s.fed == len {
@@ -345,7 +373,10 @@ impl Host {
                     }
                 })
                 .fold(f64::INFINITY, f64::min);
-            assert!(wait.is_finite(), "deadlock: engine idle with nothing in flight");
+            assert!(
+                wait.is_finite(),
+                "deadlock: engine idle with nothing in flight"
+            );
             self.advance(wait);
         }
     }
@@ -394,7 +425,11 @@ impl Dist {
 }
 
 fn num(v: f64) -> String {
-    if v < 10. { format!("{v:.2}") } else { format!("{v:.1}") }
+    if v < 10. {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.1}")
+    }
 }
 
 fn ms(v: f64) -> String {
@@ -417,7 +452,11 @@ struct Measured {
 /// the two modes so both see the same machine load; HTTP network-only time is exact, so
 /// one run each gives the clock (CPU is measured in the warm rows).
 fn measure_pair(link: Link, reps: usize, mut f: impl FnMut(bool) -> Run) -> [Measured; 2] {
-    let (warmup, reps) = if link == Link::Http { (0, 1) } else { (WARMUP, reps) };
+    let (warmup, reps) = if link == Link::Http {
+        (0, 1)
+    } else {
+        (WARMUP, reps)
+    };
     let mut runs: [Vec<Run>; 2] = [Vec::new(), Vec::new()];
     for i in 0..warmup + reps {
         for (slot, early_stop) in [(0, true), (1, false)] {
@@ -519,9 +558,19 @@ struct Tile {
 /// One 1024×1024 DEFLATE+P2 tile, its cogzilla whole-tile decode (the oracle) and the
 /// time that decode takes.
 fn single_tile() -> Tile {
-    let file = write_cog(1024, 1024, 1024, [500_000., 4_990_000., 510_240., 5_000_240.], 32633, false);
+    let file = write_cog(
+        1024,
+        1024,
+        1024,
+        [500_000., 4_990_000., 510_240., 5_000_240.],
+        32633,
+        false,
+    );
     let cog = parse_cog(&file).unwrap();
-    let block = cog.block(0, (0, 0), BandIndex::new(1).unwrap()).unwrap().unwrap();
+    let block = cog
+        .block(0, (0, 0), BandIndex::new(1).unwrap())
+        .unwrap()
+        .unwrap();
     let mut times = Vec::new();
     let mut truth = Vec::new();
     for i in 0..WARMUP + WARM_REPS {
@@ -539,7 +588,11 @@ fn single_tile() -> Tile {
     }
     for y in 0..1024 {
         for x in 0..1024 {
-            assert_eq!(truth[(y * 1024 + x) as usize], s2_pixel(x, y), "oracle at ({x}, {y})");
+            assert_eq!(
+                truth[(y * 1024 + x) as usize],
+                s2_pixel(x, y),
+                "oracle at ({x}, {y})"
+            );
         }
     }
     let compressed = u64::from(cog.ifds[0].tile_byte_counts[0]);
@@ -559,9 +612,13 @@ fn run_window(tile: &Tile, link: Link, window: Rect) -> ([Measured; 2], u32) {
         let mut e = engine(&tile.cog, early_stop);
         let mut host = Host::new(link, tile.file.clone());
         let mut canvas = Canvas::new(window.width(), window.height());
-        let run = host.run(&mut e, |e| {
-            e.submit(window_query(window));
-        }, |a| canvas.blit(a));
+        let run = host.run(
+            &mut e,
+            |e| {
+                e.submit(window_query(window));
+            },
+            |a| canvas.blit(a),
+        );
         bad = bad.max(bad_rows(window, &canvas, &tile.truth, 1024));
         run
     });
@@ -620,12 +677,20 @@ fn scenario_top(tile: &Tile, gates: &mut Gates) {
         kib(tile.compressed),
         tile.whole_decode.show()
     );
-    println!("| Link | Decoder | First strip | Complete | Engine CPU | Rows inflated | Fed | Wire |");
+    println!(
+        "| Link | Decoder | First strip | Complete | Engine CPU | Rows inflated | Fed | Wire |"
+    );
     println!("|---|---|--:|--:|--:|--:|--:|--:|");
     let mut summary = Vec::new();
     for link in [Link::Memory, Link::Http] {
         let ([early, full], bad) = run_window(tile, link, window);
-        let wire = |m: &Measured| if link == Link::Http { kib(m.run.wire_bytes) } else { "local".into() };
+        let wire = |m: &Measured| {
+            if link == Link::Http {
+                kib(m.run.wire_bytes)
+            } else {
+                "local".into()
+            }
+        };
         for (mode, m) in [("early stop", &early), ("full-tile", &full)] {
             println!(
                 "| {} | {mode} | {} | {} | {} | {} | {} | {} |",
@@ -649,7 +714,11 @@ fn scenario_top(tile: &Tile, gates: &mut Gates) {
             whole.show(),
             tile.whole_decode.show(),
             kib(tile.compressed),
-            if link == Link::Http { kib(tile.compressed) } else { "local".into() },
+            if link == Link::Http {
+                kib(tile.compressed)
+            } else {
+                "local".into()
+            },
         );
         let es = early.run.stats.early_stop;
         let speedup = full.done.median / early.done.median;
@@ -666,7 +735,10 @@ fn scenario_top(tile: &Tile, gates: &mut Gates) {
                     early.first.show(),
                     whole.show()
                 ));
-                gates.check("top-edge: CPU completion measurably faster (warm)", speedup > 2.);
+                gates.check(
+                    "top-edge: CPU completion measurably faster (warm)",
+                    speedup > 2.,
+                );
             }
             Link::Http => {
                 summary.push(format!(
@@ -695,7 +767,10 @@ fn scenario_top(tile: &Tile, gates: &mut Gates) {
                     num(t.first_emit_ms.unwrap_or(f64::NAN)),
                     num(t.complete_ms.unwrap_or(f64::NAN)),
                 ));
-                gates.check("top-edge: network bytes saved over HTTP/1.1", saved * 2 > full.run.wire_bytes);
+                gates.check(
+                    "top-edge: network bytes saved over HTTP/1.1",
+                    saved * 2 > full.run.wire_bytes,
+                );
                 gates.check("top-edge: early-cancel issued", es.fetches_cancelled == 1);
                 gates.check("top-edge: completion faster over HTTP/1.1", speedup > 2.);
                 gates.check(
@@ -705,7 +780,10 @@ fn scenario_top(tile: &Tile, gates: &mut Gates) {
             }
         }
         gates.check(
-            format!("top-edge ({}): rows inflated <= 8% (>= 10x fewer)", link.label()),
+            format!(
+                "top-edge ({}): rows inflated <= 8% (>= 10x fewer)",
+                link.label()
+            ),
             es.rows_decoded * 100 <= 8 * 1024 && es.rows_decoded * 10 <= 1024,
         );
         gates.check(format!("top-edge ({}): bit-exact", link.label()), bad == 0);
@@ -722,9 +800,15 @@ fn scenario_top(tile: &Tile, gates: &mut Gates) {
 
 fn scenario_positions(tile: &Tile, gates: &mut Gates) {
     println!("## 2. Window depth inside the tile (64×64 windows, x = 448..512)\n");
-    println!("| Rows | Rows inflated | Saved | Warm complete (ms) | HTTP complete (ms) | Wire (KiB) | Exact |");
+    println!(
+        "| Rows | Rows inflated | Saved | Warm complete (ms) | HTTP complete (ms) | Wire (KiB) | Exact |"
+    );
     println!("|---|--:|--:|--:|--:|--:|:-:|");
-    for (y0, label) in [(0, "0–64 top"), (512, "512–576 mid"), (960, "960–1024 bottom")] {
+    for (y0, label) in [
+        (0, "0–64 top"),
+        (512, "512–576 mid"),
+        (960, "960–1024 bottom"),
+    ] {
         let window = Rect::new(448, y0, 512, y0 + 64);
         let ([we, wf], b1) = run_window(tile, Link::Memory, window);
         let ([he, hf], b2) = run_window(tile, Link::Http, window);
@@ -764,7 +848,12 @@ fn scenario_polar(gates: &mut Gates) {
     let res = 10.;
     let (x0, y1) = (400_000., -1_109_040.);
     let size = 4096u32;
-    let bbox = [x0, y1 - res * f64::from(size), x0 + res * f64::from(size), y1];
+    let bbox = [
+        x0,
+        y1 - res * f64::from(size),
+        x0 + res * f64::from(size),
+        y1,
+    ];
     let file = write_cog(size, size, 1024, bbox, 3413, true);
     let cog = parse_cog(&file).unwrap();
     let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
@@ -807,32 +896,50 @@ fn scenario_polar(gates: &mut Gates) {
          whole viewport covered at coarse resolution.\n",
         file.len() as f64 / (1 << 20) as f64
     );
-    println!("| Link | Path / decoder | First strip | TTFC (coarse) | Fine complete | Rows | Fed | Wire |");
+    println!(
+        "| Link | Path / decoder | First strip | TTFC (coarse) | Fine complete | Rows | Fed | Wire |"
+    );
     println!("|---|---|--:|--:|--:|--:|--:|--:|");
     let mut canvases: BTreeMap<(bool, &str), Vec<u8>> = BTreeMap::new();
     for link in [Link::Memory, Link::Http] {
         let mut last = [None, None];
         let mut samples: [[Vec<f64>; 3]; 2] = Default::default();
-        let (warmup, reps) = if link == Link::Memory { (WARMUP, POLAR_WARM_REPS) } else { (0, 1) };
+        let (warmup, reps) = if link == Link::Memory {
+            (WARMUP, POLAR_WARM_REPS)
+        } else {
+            (0, 1)
+        };
         // Alternate the modes so both see the same machine load.
         for i in 0..warmup + reps {
             for (slot, early_stop) in [(0, true), (1, false)] {
                 let mut e = engine(&cog, early_stop);
                 let mut host = Host::new(link, file.clone());
                 let mut c1 = Canvas::new(coarse.width, coarse.height);
-                let a = host.run(&mut e, |e| {
-                    e.submit(query(&coarse));
-                }, |act| c1.blit(act));
+                let a = host.run(
+                    &mut e,
+                    |e| {
+                        e.submit(query(&coarse));
+                    },
+                    |act| c1.blit(act),
+                );
                 let mut c2 = Canvas::new(fine.width, fine.height);
-                let b = host.run(&mut e, |e| {
-                    e.submit(query(&fine));
-                }, |act| c2.blit(act));
+                let b = host.run(
+                    &mut e,
+                    |e| {
+                        e.submit(query(&fine));
+                    },
+                    |act| c2.blit(act),
+                );
                 if i < warmup {
                     continue;
                 }
                 canvases.insert((early_stop, "coarse"), c1.data);
                 canvases.insert((early_stop, "fine"), c2.data);
-                for (v, x) in samples[slot].iter_mut().zip([a.first_strip_ms, a.done_ms, a.done_ms + b.done_ms]) {
+                for (v, x) in samples[slot].iter_mut().zip([
+                    a.first_strip_ms,
+                    a.done_ms,
+                    a.done_ms + b.done_ms,
+                ]) {
                     v.push(x);
                 }
                 last[slot] = Some((a, b));
@@ -848,14 +955,29 @@ fn scenario_polar(gates: &mut Gates) {
             println!(
                 "| {} | patches, {} | {} | {} | {} | {rows} | {} | {} |",
                 link.label(),
-                if early_stop { "early stop" } else { "full-tile" },
+                if early_stop {
+                    "early stop"
+                } else {
+                    "full-tile"
+                },
                 first.show(),
                 ttfc.show(),
                 total.show(),
                 kib(fed),
-                if link == Link::Http { kib(wire) } else { "local".into() }
+                if link == Link::Http {
+                    kib(wire)
+                } else {
+                    "local".into()
+                }
             );
-            results.push((first.median, ttfc.median, total.median, rows, wire, b.stats.blocks_fetched));
+            results.push((
+                first.median,
+                ttfc.median,
+                total.median,
+                rows,
+                wire,
+                b.stats.blocks_fetched,
+            ));
         }
         let (e, f) = (results[0], results[1]);
         println!(
@@ -871,10 +993,19 @@ fn scenario_polar(gates: &mut Gates) {
                 String::new()
             }
         );
-        gates.check(format!("polar ({}): fine pass spans multiple tiles", link.label()), e.5 >= 4);
-        gates.check(format!("polar ({}): fewer rows inflated", link.label()), e.3 < f.3);
+        gates.check(
+            format!("polar ({}): fine pass spans multiple tiles", link.label()),
+            e.5 >= 4,
+        );
+        gates.check(
+            format!("polar ({}): fewer rows inflated", link.label()),
+            e.3 < f.3,
+        );
         if link == Link::Http {
-            gates.check("polar (HTTP): TTFC and fine completion sooner", e.1 < f.1 && e.2 < f.2);
+            gates.check(
+                "polar (HTTP): TTFC and fine completion sooner",
+                e.1 < f.1 && e.2 < f.2,
+            );
         }
     }
 
@@ -893,9 +1024,18 @@ fn scenario_polar(gates: &mut Gates) {
     for early_stop in [true, false] {
         let mut e = engine(&cog, early_stop);
         let mut host = Host::new(Link::Http, file.clone());
-        let run = host.run(&mut e, |e| {
-            e.submit_native_camera(vec![InputBinding::auto(SRC, 0)], camera, program(), Vec::new());
-        }, |_| {});
+        let run = host.run(
+            &mut e,
+            |e| {
+                e.submit_native_camera(
+                    vec![InputBinding::auto(SRC, 0)],
+                    camera,
+                    program(),
+                    Vec::new(),
+                );
+            },
+            |_| {},
+        );
         let t = run.stats.timeline;
         let show = |v: Option<f64>| v.map_or("n/a".into(), ms);
         println!(
@@ -920,11 +1060,17 @@ fn scenario_polar(gates: &mut Gates) {
          to full-tile patches: {}.\n",
         if exact { "yes" } else { "NO" }
     );
-    gates.check("polar: early-stop pixels identical to full-tile decoding (both passes)", exact);
+    gates.check(
+        "polar: early-stop pixels identical to full-tile decoding (both passes)",
+        exact,
+    );
     let (on, off) = (&native[0].stats, &native[1].stats);
     gates.check(
         "polar native: coarse coverage stamped by the engine, before completion",
-        on.timeline.coarse_coverage_ms.zip(on.timeline.complete_ms).is_some_and(|(c, d)| c < d),
+        on.timeline
+            .coarse_coverage_ms
+            .zip(on.timeline.complete_ms)
+            .is_some_and(|(c, d)| c < d),
     );
     gates.check(
         "polar native: exempt from early stop (identical rows, bytes and times)",
@@ -936,7 +1082,9 @@ fn scenario_polar(gates: &mut Gates) {
 }
 
 fn scenario_pan(tile: &Tile, gates: &mut Gates) {
-    println!("## 4. Pan-down continuation on one engine (warm cache kept between views, HTTP/1.1)\n");
+    println!(
+        "## 4. Pan-down continuation on one engine (warm cache kept between views, HTTP/1.1)\n"
+    );
     println!("| Step | Window | Rows inflated | Re-fetches | GETs | Wire | Time | Bad rows |");
     println!("|---|---|--:|--:|--:|--:|--:|--:|");
     let mut e = engine(&tile.cog, true);
@@ -951,9 +1099,13 @@ fn scenario_pan(tile: &Tile, gates: &mut Gates) {
     let mut wire = 0;
     for (step, window) in steps {
         let mut canvas = Canvas::new(window.width(), window.height());
-        let run = host.run(&mut e, |e| {
-            e.submit(window_query(window));
-        }, |a| canvas.blit(a));
+        let run = host.run(
+            &mut e,
+            |e| {
+                e.submit(window_query(window));
+            },
+            |a| canvas.blit(a),
+        );
         let bad = bad_rows(window, &canvas, &tile.truth, 1024);
         total_bad += bad;
         wire += run.wire_bytes;
@@ -977,7 +1129,10 @@ fn scenario_pan(tile: &Tile, gates: &mut Gates) {
         kib(wire),
         kib(tile.compressed)
     );
-    gates.check("pan-down: 100% bit-exact, 0 corrupt/missing rows", total_bad == 0);
+    gates.check(
+        "pan-down: 100% bit-exact, 0 corrupt/missing rows",
+        total_bad == 0,
+    );
 }
 
 fn main() {

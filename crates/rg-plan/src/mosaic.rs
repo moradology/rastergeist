@@ -146,7 +146,8 @@ impl Coverage {
             m.level == MeshLevel::Fine && touches(mesh_bounds(m), [p[0], p[1], p[0], p[1]])
         }) {
             for tri in m.indices.chunks_exact(3) {
-                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| m.position(m.vertices[usize::from(i)]));
+                let [a, b, c] =
+                    [tri[0], tri[1], tri[2]].map(|i| m.position(m.vertices[usize::from(i)]));
                 let sides = [(a, b), (b, c), (c, a)].map(|(a, b)| {
                     let l = (b[0] - a[0]) * (p[1] - a[1]);
                     let r = (b[1] - a[1]) * (p[0] - a[0]);
@@ -408,7 +409,11 @@ pub struct MosaicFit {
 }
 
 fn tiles_area(tiles: &[TileMesh]) -> u64 {
-    tiles.iter().map(|m| m.tile.valid_rect.area()).sum::<u64>().max(1)
+    tiles
+        .iter()
+        .map(|m| m.tile.valid_rect.area())
+        .sum::<u64>()
+        .max(1)
 }
 
 impl MosaicFit {
@@ -471,7 +476,9 @@ impl MosaicFit {
         let (camera, gpu, identity) = (self.camera, self.gpu, self.identity_band);
         let bottom = self.visible_ids.first().copied().unwrap_or(usize::MAX);
         let build = |id: usize, ranks: (usize, usize), upper: &[SceneView]| {
-            build_scene(sources, scenes, camera, gpu, identity, have, bottom, id, ranks, upper)
+            build_scene(
+                sources, scenes, camera, gpu, identity, have, bottom, id, ranks, upper,
+            )
         };
         self.last_cost = 1;
         match &mut self.stage {
@@ -827,7 +834,10 @@ impl MosaicMasks {
         exclude: ExcludeOccluded,
     ) -> Result<Self, PlanError> {
         let mut parts: Vec<(usize, Vec<TileMesh>)> = Vec::new();
-        for (mesh, &id) in std::mem::take(&mut layout.view.tiles).into_iter().zip(&layout.scene_ids) {
+        for (mesh, &id) in std::mem::take(&mut layout.view.tiles)
+            .into_iter()
+            .zip(&layout.scene_ids)
+        {
             if parts.last().is_none_or(|(last, _)| *last != id) {
                 parts.push((id, Vec::new()));
             }
@@ -904,7 +914,9 @@ impl MosaicMasks {
                 scene
                     .into_iter()
                     .zip(&view.tiles[range.clone()])
-                    .map(|(mask, mesh)| (self.exclude)(mask, mesh, cog, view.resolved_ifd, self.camera, &uppers))
+                    .map(|(mask, mesh)| {
+                        (self.exclude)(mask, mesh, cog, view.resolved_ifd, self.camera, &uppers)
+                    })
                     .collect::<Result<Vec<_>, _>>()
             });
         self.layout.view.proj_points += view.proj_points;
@@ -942,13 +954,8 @@ impl MosaicPlan {
         have: &MosaicResidency,
     ) -> Result<Self, PlanError> {
         let layout = MosaicLayout::build(sources, scenes, camera, gpu, identity_band, have)?;
-        let (plan, coarse_units) = layout.schedule(
-            sources,
-            scenes,
-            arena,
-            rows,
-            PixelFormat::R32ui,
-            |id, t| {
+        let (plan, coarse_units) =
+            layout.schedule(sources, scenes, arena, rows, PixelFormat::R32ui, |id, t| {
                 if have
                     .get(&scenes[id].inputs)
                     .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
@@ -957,8 +964,7 @@ impl MosaicPlan {
                 } else {
                     NativeTileMode::Display
                 }
-            },
-        )?;
+            })?;
         let overlap = OverlapDag::build(&layout.view, &layout.scene_ids, camera);
         Ok(Self {
             overlap,
@@ -1002,7 +1008,9 @@ mod tests {
         } else {
             CrsModel::from_epsg(epsg).unwrap()
         };
-        let (x, y) = CrsModel::Geographic.transform_point(&crs, lon, lat).unwrap();
+        let (x, y) = CrsModel::Geographic
+            .transform_point(&crs, lon, lat)
+            .unwrap();
         [x, y]
     }
 
@@ -1027,24 +1035,43 @@ mod tests {
         let scenes: Vec<_> = sources
             .keys()
             .map(|&source| MosaicScene {
-                inputs: (0..2).map(|band| InputBinding::auto(source, band)).collect(),
+                inputs: (0..2)
+                    .map(|band| InputBinding::auto(source, band))
+                    .collect(),
                 bounds: None,
             })
             .collect();
         let camera = Camera3857 {
-            bounds: [center[0] - half, center[1] - half, center[0] + half, center[1] + half],
+            bounds: [
+                center[0] - half,
+                center[1] - half,
+                center[0] + half,
+                center[1] + half,
+            ],
             width: px,
             height: px,
         };
         let layout = || {
-            MosaicLayout::build(&sources, &scenes, camera, 1 << 32, false, &Default::default())
-                .unwrap()
+            MosaicLayout::build(
+                &sources,
+                &scenes,
+                camera,
+                1 << 32,
+                false,
+                &Default::default(),
+            )
+            .unwrap()
         };
         let mut fast = layout();
         let mut reference = layout();
         let a = fast.clip_masks(camera, &sources, &scenes).unwrap();
         let b = reference
-            .clip_masks_with(camera, &sources, &scenes, camera::exclude_occluded_reference)
+            .clip_masks_with(
+                camera,
+                &sources,
+                &scenes,
+                camera::exclude_occluded_reference,
+            )
             .unwrap();
         assert_eq!(a.len(), b.len());
         let mut unoccluded = layout();
@@ -1059,14 +1086,21 @@ mod tests {
             let (w, h) = (r.width(), r.height());
             assert_eq!(rows(&a[i], w, h), rows(&b[i], w, h), "tile {i}");
             let area = |m: &ClipMask| -> u64 {
-                rows(m, w, h).iter().flatten().map(|s| u64::from(s.end - s.start)).sum()
+                rows(m, w, h)
+                    .iter()
+                    .flatten()
+                    .map(|s| u64::from(s.end - s.start))
+                    .sum()
             };
             removed += area(&c[i]) - area(&a[i]);
             counted += area(&a[i]);
             // Footprint edges cross this tile: some but not all centers removed.
             partial += usize::from(area(&a[i]) > 0 && area(&a[i]) < area(&c[i]));
         }
-        assert!(counted > 0 && partial > 0, "no footprint edge crosses a tile");
+        assert!(
+            counted > 0 && partial > 0,
+            "no footprint edge crosses a tile"
+        );
         removed
     }
 
@@ -1093,7 +1127,10 @@ mod tests {
         ];
         assert!(differential(heavy, center, half, 256) > 0);
         // A narrow slanted overlap where only the strip between the zones counts twice.
-        let narrow = vec![at(10, -5_120. + 150., -2_560., 512), at(11, -150., -2_560., 512)];
+        let narrow = vec![
+            at(10, -5_120. + 150., -2_560., 512),
+            at(11, -150., -2_560., 512),
+        ];
         assert!(differential(narrow, center, half, 256) > 0);
     }
 
@@ -1121,7 +1158,10 @@ mod tests {
             let [e, n] = project(32600 + zone, lon, lat);
             scene(32600 + zone, [e + de, n + dn], 400, 64, [RES, RES])
         };
-        let cogs = vec![at(60, lon, -2_000., 1_500.), at(1, -179.99, -1_500., 1_000.)];
+        let cogs = vec![
+            at(60, lon, -2_000., 1_500.),
+            at(1, -179.99, -1_500., 1_000.),
+        ];
         let mut moved = center;
         moved[0] += 300.;
         assert!(differential(cogs, moved, 3_000., 256) > 0);
@@ -1135,16 +1175,31 @@ mod tests {
         let cog = scene(32610, [e - 40_000., n + 40_000.], 8000, 512, [RES, RES]);
         let sources = BTreeMap::from([(SourceId(0), cog)]);
         let scenes = [MosaicScene {
-            inputs: (0..2).map(|band| InputBinding::auto(SourceId(0), band)).collect(),
+            inputs: (0..2)
+                .map(|band| InputBinding::auto(SourceId(0), band))
+                .collect(),
             bounds: None,
         }];
         let c = project(3857, lon, lat);
         let camera = Camera3857 {
-            bounds: [c[0] - 60_000., c[1] - 60_000., c[0] + 60_000., c[1] + 60_000.],
+            bounds: [
+                c[0] - 60_000.,
+                c[1] - 60_000.,
+                c[0] + 60_000.,
+                c[1] + 60_000.,
+            ],
             width: 256,
             height: 256,
         };
-        let layout = MosaicLayout::build(&sources, &scenes, camera, 1 << 32, false, &Default::default()).unwrap();
+        let layout = MosaicLayout::build(
+            &sources,
+            &scenes,
+            camera,
+            1 << 32,
+            false,
+            &Default::default(),
+        )
+        .unwrap();
         let (rx, ry) = (120_000. / 256., 120_000. / 256.);
         let mut bowed = 0;
         for mesh in &layout.view.tiles {

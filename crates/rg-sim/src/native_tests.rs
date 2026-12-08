@@ -529,11 +529,18 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
     let hit = engine
         .inspect_point_3857(f64::from(hole.0) + 0.5, 32. - f64::from(hole.1) - 0.5)
         .unwrap();
-    assert_eq!((hit.scene, hit.valid), (0, true), "lower through upper nodata");
+    assert_eq!(
+        (hit.scene, hit.valid),
+        (0, true),
+        "lower through upper nodata"
+    );
 }
 
 /// Four shifted 32x32 one-metre scenes registered up front (no metadata I/O).
-fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_plan::MosaicScene>, rg_plan::Camera3857) {
+fn staged_mosaic(
+    engine: &mut Engine,
+    net: &mut SimNet,
+) -> (Vec<rg_plan::MosaicScene>, rg_plan::Camera3857) {
     let mut scenes = Vec::new();
     for id in 0..4u32 {
         let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);
@@ -564,7 +571,14 @@ fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_increment
     let mut net = SimNet::new(11, 64, 512);
     let mut engine = Engine::new(Config::default());
     let (scenes, camera) = staged_mosaic(&mut engine, &mut net);
-    engine.submit_native_mosaic_with_sketch(scenes.clone(), camera, program.clone(), Default::default(), true, None);
+    engine.submit_native_mosaic_with_sketch(
+        scenes.clone(),
+        camera,
+        program.clone(),
+        Default::default(),
+        true,
+        None,
+    );
     // A spent host slice: no scene is fitted, no manifest is built.
     for _ in 0..3 {
         assert!(matches!(engine.poll(WorkBudget(0)), Action::Yield));
@@ -611,7 +625,10 @@ fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_increment
         })
         .unwrap();
     let sliced = sliced.unwrap();
-    assert_eq!(sliced.sketch.as_ref().unwrap().valid_count, whole.sketch.as_ref().unwrap().valid_count);
+    assert_eq!(
+        sliced.sketch.as_ref().unwrap().valid_count,
+        whole.sketch.as_ref().unwrap().valid_count
+    );
     assert!(whole.sketch.unwrap().valid_count > 0);
 }
 
@@ -623,7 +640,14 @@ fn small_poll_budgets_reach_identical_mosaic_analytics() {
         let mut net = SimNet::new(29, 17, 300).with_poll_budget(budget);
         let mut engine = Engine::new(Config::default());
         let (scenes, camera) = staged_mosaic(&mut engine, &mut net);
-        engine.submit_native_mosaic_with_sketch(scenes, camera, program.clone(), Default::default(), true, None);
+        engine.submit_native_mosaic_with_sketch(
+            scenes,
+            camera,
+            program.clone(),
+            Default::default(),
+            true,
+            None,
+        );
         let stats = net
             .drive(&mut engine, |engine, action| {
                 if let Action::NativeStrip { token, .. } = action {
@@ -634,7 +658,10 @@ fn small_poll_budgets_reach_identical_mosaic_analytics() {
             .unwrap();
         counts.push(stats.sketch.unwrap().valid_count);
     }
-    assert!(counts.iter().all(|&c| c == counts[0] && c > 0), "{counts:?}");
+    assert!(
+        counts.iter().all(|&c| c == counts[0] && c > 0),
+        "{counts:?}"
+    );
 }
 
 #[test]
@@ -2206,7 +2233,12 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
         off
     };
 
-    let bps_off = alloc(&[8u16, 8, 8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let bps_off = alloc(
+        &[8u16, 8, 8]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
     let tables_off = alloc(&jpeg_tables);
     let scale_off = alloc(
         &[1.0f64, 1.0, 0.0]
@@ -2221,10 +2253,12 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
             .collect::<Vec<_>>(),
     );
     let geokeys_off = alloc(
-        &[1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
+        &[
+            1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>(),
     );
     let tile_off = alloc(&tile_bytes);
 
