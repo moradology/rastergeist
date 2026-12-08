@@ -185,7 +185,7 @@ impl Engine {
     /// Drop an incomplete block whose bytes will not arrive. A first-paint split
     /// block has a second reader. Cancel it too so a stale GET can never feed a
     /// later decoder for the same key.
-    fn forget_block(&mut self, key: BlockKey) {
+    pub(super) fn forget_block(&mut self, key: BlockKey) {
         if let Some(cb) = self.blocks.remove(&key) {
             Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
         }
@@ -247,7 +247,12 @@ impl Engine {
                 let needed_end = blocks
                     .iter()
                     .zip(finished.iter())
-                    .filter(|(b, done)| !**done && plan.blocks.contains_key(&b.key))
+                    .filter(|(b, done)| {
+                        !**done
+                            && plan.blocks.contains_key(&b.key)
+                            // A cancelled tile's block has no remaining consumer.
+                            && q.frontier.as_ref().is_none_or(|f| !f.cancelled(plan, &b.key))
+                    })
                     .map(|(b, _)| b.offset + u64::from(b.len))
                     .max();
                 if let Some(end) = needed_end {
@@ -262,7 +267,7 @@ impl Engine {
         self.limit_detached();
     }
 
-    fn limit_detached(&mut self) {
+    pub(super) fn limit_detached(&mut self) {
         // Prefer the shortest tail across ALL generations, breaking ties by ID.
         // Leave at least one connection available for foreground work, both
         // engine-wide and in the tail's own HTTP/1.1 origin pool.
