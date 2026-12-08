@@ -749,7 +749,7 @@ export class NativeRenderer {
 
   // Only publish complete textures to the next query after the compressed
   // ranges finish successfully (edge-tile padding can still fail to decode).
-  commit() {
+  commit(width, height) {
     this.streaming = false;
     if (this.stripsSinceCommit) this.invalidatePan("commit");
     this.stripsSinceCommit = 0;
@@ -762,8 +762,9 @@ export class NativeRenderer {
       this.settled = true;
       this.rebuildDrawTiles();
     }
-    // The view settled: reserve the ring now so the first pan frame needs no allocation.
-    this.reservePan();
+    // The view settled: reserve the ring now at the actual drawable size (if provided)
+    // so the first pan frame needs no allocation and never allocates at a stale size.
+    this.reservePan(width, height);
   }
 
   // Resident tile records: [ifd, tx, ty] per tile, or [scene, ifd, tx, ty] in mosaic mode
@@ -1552,10 +1553,25 @@ export class NativeRenderer {
     const fx = (x0 - pan.ax0) * width / pan.spanX, fy = (y0 - pan.ay0) * height / pan.spanY;
     if (!Number.isFinite(fx) || !Number.isFinite(fy)) return { miss: "invalid" };
     const kx = Math.round(fx), ky = Math.round(fy);
+    const shiftX = kx ? kx * pan.spanX / width : 0, shiftY = ky ? ky * pan.spanY / height : 0;
+    const viewX0 = pan.ax0 + shiftX, viewY0 = pan.ay0 + shiftY;
+    const viewX1 = pan.ax1 + shiftX, viewY1 = pan.ay1 + shiftY;
+    const exactTolX = 1e-12 * Math.max(1, Math.abs(x0), Math.abs(x1), pan.spanX);
+    const exactTolY = 1e-12 * Math.max(1, Math.abs(y0), Math.abs(y1), pan.spanY);
+    const exactMatch = Math.abs(viewX0 - x0) <= exactTolX && Math.abs(viewX1 - x1) <= exactTolX
+      && Math.abs(viewY0 - y0) <= exactTolY && Math.abs(viewY1 - y1) <= exactTolY;
     const subpixel = !(Math.abs(fx - kx) <= PAN_EPS && Math.abs(fy - ky) <= PAN_EPS);
-    // Settling on a camera off the lattice: one exact full draw re-anchors there.
-    if (exact && subpixel) return { miss: "settle" };
+    // Settling or exact readback requires exact bounds (no PAN_EPS residual).
+    if (exact && !exactMatch) return { miss: "settle" };
     if (Math.abs(kx - pan.kx) >= width || Math.abs(ky - pan.ky) >= height) return { miss: "jump" };
+    // Polar-cap row parity: verify the translated cap scissor matches the direct
+    // cap formula for the displayed bounds (half-pixel ties near +/-CAP can differ by 1 row).
+    const tCapLo = Math.max(0, Math.min(height, pan.capLo - ky));
+    const tCapHi = Math.max(0, Math.min(height, pan.capHi - ky));
+    const scale = height / (viewY1 - viewY0);
+    const dCapLo = Math.max(0, Math.min(height, Math.ceil((-CAP - viewY0) * scale - 0.5)));
+    const dCapHi = Math.max(0, Math.min(height, Math.ceil((CAP - viewY0) * scale - 0.5)));
+    if (tCapLo !== dCapLo || tCapHi !== dCapHi) return { miss: "cap" };
     // An unchanged camera re-presents the ring (label refresh, idle frame, readback)
     // unless the host asked for a repaint, which also keeps the frame-time governor's
     // samples real. Any camera move, even below half a pixel, shifts the ring.

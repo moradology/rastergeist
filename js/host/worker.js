@@ -1884,10 +1884,8 @@ function runQuery(msg) {
         currentRun = null;
         for (const wake of stepWaiters.splice(0)) wake();
         if (nativeMode) {
-          native.commit();
-          // Settled: reserve the pan cache ring now (if the budget allows), so the first
-          // pan frame is a blit rather than an allocation.
-          native.reservePan(canvas.width, canvas.height);
+          // Settled: commit and reserve the pan cache ring once at the actual drawable size.
+          native.commit(canvas.width, canvas.height);
           requestDraw();
         }
         else if (isMap && gl && backBounds) {

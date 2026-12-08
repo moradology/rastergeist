@@ -1337,3 +1337,45 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
     }
     assert.fail("Chrome exited before reporting the pan-cache pixel comparison");
   });
+
+test("audit regressions: exact settle/readback strictness, polar-cap parity, single commit reserve", () => {
+  // 1. Exact mode must reject sub-epsilon translation (+0.0001 px) and span change (+0.0001 px).
+  const h = setup();
+  h.prime();
+  const base = h.at(1, 0);
+  const tinyShift = [base[0] + 0.0001 * h.pw, base[1], base[2] + 0.0001 * h.pw, base[3]];
+  const f1 = h.draw(tinyShift, false, false);
+  assert.equal(f1.kind, "pan");
+  const f2 = h.draw(tinyShift, false, true);
+  assert.equal(f2.kind, "full");
+  assert.equal(f2.miss, "settle");
+  assert.deepEqual(f2.bounds, tinyShift);
+
+  const tinySpan = [tinyShift[0], tinyShift[1], tinyShift[2] + 0.0001 * h.pw, tinyShift[3]];
+  const f3 = h.draw(tinySpan, false, true);
+  assert.equal(f3.kind, "full");
+  assert.equal(f3.miss, "settle");
+  assert.deepEqual(f3.bounds, tinySpan);
+  h.r.dispose();
+
+  // 2. Polar-cap 1-row scissor parity near +CAP at z=18 (Astra counterexample).
+  const cap = setup({ width: 64, height: 48 });
+  cap.r.commit(64, 48);
+  const y0 = 20037506.849878535, y1 = 20037535.513764143;
+  const x0 = 0, x1 = (y1 - y0) * (64 / 48);
+  const anchor = [x0, y0, x1, y1];
+  assert.equal(cap.r.draw(anchor, 64, 48, false).kind, "full");
+  const shifted = [x0, 20037507.44704282, x1, 20037536.110928427];
+  const capFrame = cap.r.draw(shifted, 64, 48, false);
+  assert.equal(capFrame.kind, "full", "polar-cap 1-row tie must re-anchor rather than disagree with direct cap");
+  assert.equal(capFrame.miss, "cap");
+  cap.r.dispose();
+
+  // 3. commit(w, h) reserves once at the caller's drawable size (never a stale-size double allocation).
+  const c = setup({ width: 64, height: 48 });
+  c.draw(c.at(0, 0));
+  c.r.commit(32, 24);
+  assert.equal(c.r.panCacheBytes, 32 * 24 * 4);
+  c.r.dispose();
+  assert.equal(c.g.live.size, 0);
+});
