@@ -1,6 +1,6 @@
 //! Only fixed-size references cross the boundary to unaligned Wasm loads/stores.
-use rg_core::r32ui::XOR_MASK;
 use core::arch::wasm32::*;
+use rg_core::r32ui::XOR_MASK;
 
 pub(super) type V = v128;
 pub(super) type M = v128;

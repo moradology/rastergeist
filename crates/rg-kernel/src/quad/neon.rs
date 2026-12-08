@@ -1,6 +1,6 @@
 //! Little-endian AArch64 with NEON enabled at compile time.
-use rg_core::r32ui::XOR_MASK;
 use core::arch::aarch64::*;
+use rg_core::r32ui::XOR_MASK;
 
 pub(super) type V = float32x4_t;
 pub(super) type M = uint32x4_t;

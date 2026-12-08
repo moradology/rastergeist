@@ -542,7 +542,9 @@ fn inspect_point_3857_reports_rgb_channels_and_displayed_texel() {
     let b = engine.source_bounds_3857(SourceId(1)).unwrap();
     let stretch = rg_kernel::RgbStretch::uniform(0.0, 4000.0, 2.0);
     engine.submit_native_camera_rgb(
-        (1..=3).map(|s| InputBinding::auto(SourceId(s), 0)).collect(),
+        (1..=3)
+            .map(|s| InputBinding::auto(SourceId(s), 0))
+            .collect(),
         Camera3857 {
             bounds: [b.min_x, b.min_y, b.max_x, b.max_y],
             width: 512,

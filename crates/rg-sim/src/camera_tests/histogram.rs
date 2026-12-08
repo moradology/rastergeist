@@ -826,7 +826,9 @@ fn drive_manually(
 ) -> QueryStats {
     loop {
         match engine.poll(WorkBudget::UNLIMITED) {
-            Action::Fetch { id, offset, len, .. } => {
+            Action::Fetch {
+                id, offset, len, ..
+            } => {
                 inflight.push((id, offset as usize, (offset + len) as usize));
             }
             Action::Cancel { id } => inflight.retain(|f| f.0 != id),
@@ -937,9 +939,9 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
                 let mut inflight = Vec::new();
                 loop {
                     match e.poll(WorkBudget::UNLIMITED) {
-                        Action::Fetch { id, offset, len, .. } => {
-                            inflight.push((id, offset as usize, (offset + len) as usize))
-                        }
+                        Action::Fetch {
+                            id, offset, len, ..
+                        } => inflight.push((id, offset as usize, (offset + len) as usize)),
                         Action::NativeView(_) => {}
                         Action::Idle => break,
                         other => panic!("{other:?}"),

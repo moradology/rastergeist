@@ -734,6 +734,7 @@ mod tests {
             },
             total_uses: use_positions.len() as u32,
             use_positions,
+            needed_rows: 1,
         }
     }
 

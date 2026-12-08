@@ -1130,9 +1130,8 @@ mod tests {
                 continue;
             }
             for tri in mesh.indices.chunks_exact(3) {
-                let v = [tri[0], tri[1], tri[2]].map(|idx| {
-                    mesh.position(mesh.vertices[usize::from(idx)])
-                });
+                let v = [tri[0], tri[1], tri[2]]
+                    .map(|idx| mesh.position(mesh.vertices[usize::from(idx)]));
                 let range = |d: usize| {
                     let lo = v.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min);
                     let hi = v.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max);

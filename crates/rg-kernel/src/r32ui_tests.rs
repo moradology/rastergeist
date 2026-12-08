@@ -24,7 +24,11 @@ const FLOATS: [u32; 18] = [
 ];
 
 fn scalar_word(value: f32, valid: bool) -> [u8; 4] {
-    let word = if valid { r32ui::encode(value) } else { r32ui::NODATA };
+    let word = if valid {
+        r32ui::encode(value)
+    } else {
+        r32ui::NODATA
+    };
     word.to_le_bytes()
 }
 

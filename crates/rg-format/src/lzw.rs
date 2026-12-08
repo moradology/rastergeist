@@ -119,7 +119,9 @@ impl LzwBlockDecoder {
     }
 
     pub(super) fn push_bytes(&mut self, mut input: &[u8]) -> Result<u32, FormatError> {
-        while !self.ended {
+        // Stop expanding codes once the horizon's rows are written. At most the phrase
+        // that crossed it lands past `limit`, and those bytes are never published.
+        while !self.ended && !self.output.past_horizon() {
             let Some(code) = self.code(&mut input) else {
                 break;
             };
@@ -155,12 +157,30 @@ impl LzwBlockDecoder {
                 self.insert(first);
             }
             let phrase = self.table[index];
-            self.output.written +=
-                phrase.write(&mut self.output.buf[self.output.written..], &self.table)?;
+            self.write_phrase(phrase)?;
             self.previous = phrase;
             self.previous_code = code;
         }
         self.output.advance_watermark()
+    }
+
+    /// Write `phrase` at the output cursor, never past the row horizon. A phrase that
+    /// crosses a short horizon is expanded into scratch and only its prefix up to the
+    /// horizon is stored; decoding then stops. A whole-block horizon keeps the strict
+    /// "phrase exceeds TIFF block size" check.
+    fn write_phrase(&mut self, phrase: Phrase) -> Result<(), FormatError> {
+        let out = &mut self.output;
+        let dst = &mut out.buf[out.written..out.limit];
+        if phrase.len() <= dst.len() || out.stop_row == out.spec.height {
+            out.written += phrase.write(dst, &self.table)?;
+            return Ok(());
+        }
+        let room = dst.len();
+        let mut whole = vec![0; phrase.len().max(8)];
+        phrase.write(&mut whole, &self.table)?;
+        dst.copy_from_slice(&whole[..room]);
+        out.written += room;
+        Ok(())
     }
 
     #[inline]
@@ -180,13 +200,20 @@ impl LzwBlockDecoder {
         let n = self.previous.len();
         let first = self.previous.first();
         let start = self.output.written;
-        let (previous, dst) = self.output.buf.split_at_mut(start);
+        let limit = self.output.limit;
+        let short = self.output.stop_row < self.output.spec.height;
+        let (previous, dst) = self.output.buf[..limit].split_at_mut(start);
+        // Store only the prefix up to a short horizon; decoding stops right after.
+        let len = if short { (n + 1).min(dst.len()) } else { n + 1 };
         let dst = dst
-            .get_mut(..n + 1)
+            .get_mut(..len)
             .ok_or(FormatError::Lzw("phrase exceeds TIFF block size"))?;
-        dst[..n].copy_from_slice(&previous[start - n..]);
-        dst[n] = first;
-        self.output.written += n + 1;
+        let copied = len.min(n);
+        dst[..copied].copy_from_slice(&previous[start - n..start - n + copied]);
+        if len > n {
+            dst[n] = first;
+        }
+        self.output.written += len;
         self.previous = self.insert(first);
         self.previous_code = code;
         Ok(())

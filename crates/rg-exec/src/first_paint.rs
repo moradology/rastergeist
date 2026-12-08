@@ -96,12 +96,15 @@ impl Engine {
         // Two readers can deliver the first row band in parallel. Otherwise the
         // full tile still gets its own stream. Keep headroom for a runnable output.
         let spec = plan.blocks[&key].spec;
+        // A block that stops at its row horizon is cancelled once the first rows arrive;
+        // a second reader for its suffix would only fetch bytes nobody decodes.
+        let whole_block = !self.cfg.early_stop || plan.blocks[&key].needed_rows >= spec.height;
         let available = self
             .cfg
             .arena_bytes
             .saturating_sub(self.arena_used)
             .saturating_sub(q.largest_admitted_output);
-        if spare > 0 {
+        if spare > 0 && whole_block && self.split_block.is_none() {
             if let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
                 let middle = block.offset + prefix;
                 let buffered_tail = Vec::with_capacity((end - middle) as usize);

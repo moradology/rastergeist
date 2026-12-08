@@ -1052,9 +1052,9 @@ mod tests {
                         && r.bytes_transferred * 100 <= 55 * 8_192_095
                 ),
                 // See partial_overlap_opens_both_sources_together_and_repeats_exactly.
-                "S5_partial_overlap_50pct" => assert!(
-                    r.tiles_cancelled_or_skipped == 0 && r.bytes_transferred <= 3_869_871
-                ),
+                "S5_partial_overlap_50pct" => {
+                    assert!(r.tiles_cancelled_or_skipped == 0 && r.bytes_transferred <= 3_869_871)
+                }
                 _ => unreachable!(),
             }
         }

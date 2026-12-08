@@ -31,6 +31,8 @@ pub enum FormatError {
     Codec(#[from] cogzilla_codec::CodecError),
     #[error("DEFLATE decompression error: {0}")]
     Deflate(#[from] flate2::DecompressError),
+    #[error("invalid TIFF DEFLATE stream: {0}")]
+    DeflateStream(&'static str),
     #[error("TIFF block dimensions exceed available memory")]
     BlockTooLarge,
     #[error("decoder cannot continue after an invalid block")]
@@ -153,6 +155,16 @@ impl BlockSpec {
 /// As arbitrary network byte chunks arrive, `push_bytes` advances `watermark` (number of
 /// fully decoded, predictor-reversed rows available via `row_bytes`). LZW and Zstd strictly
 /// reject streams that expand beyond `spec.total_decoded_bytes()`.
+///
+/// ## Early stop
+///
+/// A decoder may carry a row horizon (`stop_row`, see [`Self::with_stop_row`]). Once
+/// `watermark() >= stop_row` it stops inflating and predictor-reversing: later input is
+/// ignored, no byte past `stop_row * stride` is ever un-predicted, and `finish` accepts the
+/// truncated stream (trailing bytes, including checksums, are never read). A horizon at or
+/// beyond `spec.height` behaves exactly like `None`. The horizon may only grow
+/// ([`Self::extend_stop_row`]); a decoder that has already stopped cannot resume, so the
+/// caller must decode the block again from its first byte.
 pub enum StreamBlockDecoder {
     Uncompressed(UncompressedDecoder),
     Deflate(DeflateDecoder),
@@ -194,6 +206,8 @@ impl StreamBlockDecoder {
             buf,
             written: 0,
             watermark: 0,
+            stop_row: spec.height,
+            limit: total,
             failed: false,
             scratch,
         };
@@ -202,6 +216,7 @@ impl StreamBlockDecoder {
             Compression::Deflate => Ok(Self::Deflate(DeflateDecoder {
                 decompressor: Decompress::new(true),
                 output,
+                stream_end: false,
             })),
             Compression::Zstd => Ok(Self::Zstd(ZstdDecoder::new(output))),
             Compression::Lzw => Ok(Self::Lzw(LzwBlockDecoder::new(output))),
@@ -229,11 +244,60 @@ impl StreamBlockDecoder {
         }
     }
 
+    /// Set the initial row horizon before any bytes are pushed. `None`, or any value
+    /// `>= spec.height`, decodes the whole block. JPEG blocks decode whole tiles at
+    /// `finish` and ignore the horizon.
+    pub fn with_stop_row(mut self, stop_row: Option<u32>) -> Self {
+        if !matches!(self, Self::Jpeg(_)) {
+            let out = self.output_mut();
+            debug_assert_eq!(
+                out.written, 0,
+                "stop_row must be set before decoding starts"
+            );
+            let clamped = stop_row.map(|r| r.max(out.watermark));
+            out.set_stop_row(clamped);
+        }
+        self
+    }
+
+    /// Grow the row horizon monotonically to `max(current, stop_row)` (`None` means the
+    /// whole block). Returns `false` when the decoder already stopped short of the new
+    /// horizon: its discarded input cannot be recovered, so the block must be decoded
+    /// again. Never lowers the horizon.
+    pub fn extend_stop_row(&mut self, stop_row: Option<u32>) -> bool {
+        let out = self.output_mut();
+        let wanted = stop_row.map_or(out.spec.height, |r| r.min(out.spec.height));
+        if wanted <= out.stop_row {
+            return true;
+        }
+        if out.is_stopped() {
+            return false;
+        }
+        out.set_stop_row(Some(wanted));
+        true
+    }
+
+    /// Effective row horizon, clamped to `spec.height`.
+    #[inline]
+    pub fn stop_row(&self) -> u32 {
+        self.output().stop_row
+    }
+
+    /// True once the decoder reached a horizon short of the block height. A stopped
+    /// decoder ignores further input and can never publish more rows.
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.output().is_stopped()
+    }
+
     /// Push a slice of compressed (or raw) bytes from the network stream.
-    /// Returns the updated monotone row watermark (`0..=spec.height`).
+    /// Returns the updated monotone row watermark (`0..=stop_row()`).
     pub fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
         if self.output().failed {
             return Err(FormatError::FailedBlock);
+        }
+        if self.output().is_stopped() {
+            return Ok(self.output().watermark);
         }
         let (result, output) = match self {
             Self::Uncompressed(d) => (d.push_bytes(input), &mut d.output),
@@ -246,10 +310,14 @@ impl StreamBlockDecoder {
         result
     }
 
-    /// Signal end-of-block bytes and validate all rows were decoded.
+    /// Signal end-of-block bytes and validate all rows up to the horizon were decoded.
     pub fn finish(&mut self) -> Result<u32, FormatError> {
         if self.output().failed {
             return Err(FormatError::FailedBlock);
+        }
+        // The codec stopped reading at the horizon. Its trailer was never consumed.
+        if self.output().is_stopped() {
+            return Ok(self.output().watermark);
         }
         let (result, output) = match self {
             Self::Uncompressed(d) => (d.finish(), &mut d.output),
@@ -269,6 +337,16 @@ impl StreamBlockDecoder {
             Self::Zstd(d) => &d.output,
             Self::Lzw(d) => &d.output,
             Self::Jpeg(d) => &d.output,
+        }
+    }
+
+    fn output_mut(&mut self) -> &mut BlockOutput {
+        match self {
+            Self::Uncompressed(d) => &mut d.output,
+            Self::Deflate(d) => &mut d.output,
+            Self::Zstd(d) => &mut d.output,
+            Self::Lzw(d) => &mut d.output,
+            Self::Jpeg(d) => &mut d.output,
         }
     }
 
@@ -338,16 +416,16 @@ impl JpegBlockDecoder {
             is_stripped: false,
             ycbcr: None,
         };
-        let decoded = decode_tile_rows_exact_unmasked(&self.compressed, &layout, None, spec.height)?;
+        let decoded =
+            decode_tile_rows_exact_unmasked(&self.compressed, &layout, None, spec.height)?;
         self.compressed.clear();
         self.compressed.shrink_to_fit();
 
         let pixels = (spec.width as usize) * (spec.height as usize);
         if decoded.bands.len() < spp {
-            return Err(FormatError::Codec(cogzilla_codec::CodecError::Jpeg(format!(
-                "JPEG decoded {} bands, expected {spp}",
-                decoded.bands.len()
-            ))));
+            return Err(FormatError::Codec(cogzilla_codec::CodecError::Jpeg(
+                format!("JPEG decoded {} bands, expected {spp}", decoded.bands.len()),
+            )));
         }
 
         if spp == 1 {
@@ -422,6 +500,10 @@ struct BlockOutput {
     buf: Vec<u8>,
     written: usize,
     watermark: u32,
+    /// Row horizon, `<= spec.height`. Rows at or past it are never published.
+    stop_row: u32,
+    /// `stop_row * stride`: codecs never need to produce output past this byte.
+    limit: usize,
     scratch: Vec<u8>,
     failed: bool,
 }
@@ -432,7 +514,7 @@ pub struct UncompressedDecoder {
 
 impl UncompressedDecoder {
     fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
-        let remaining = self.output.buf.len().saturating_sub(self.output.written);
+        let remaining = self.output.limit.saturating_sub(self.output.written);
         let to_copy = input.len().min(remaining);
         self.output.buf[self.output.written..self.output.written + to_copy]
             .copy_from_slice(&input[..to_copy]);
@@ -448,16 +530,18 @@ impl UncompressedDecoder {
 pub struct DeflateDecoder {
     output: BlockOutput,
     decompressor: Decompress,
+    stream_end: bool,
 }
 
 impl DeflateDecoder {
     fn push_bytes(&mut self, mut input: &[u8]) -> Result<u32, FormatError> {
-        while !input.is_empty() && self.output.written < self.output.buf.len() {
+        // The output window ends at the horizon, so inflate never runs past `stop_row`.
+        while !input.is_empty() && self.output.written < self.output.limit {
             let before_in = self.decompressor.total_in();
             let before_out = self.decompressor.total_out();
             let status = self.decompressor.decompress(
                 input,
-                &mut self.output.buf[self.output.written..],
+                &mut self.output.buf[self.output.written..self.output.limit],
                 FlushDecompress::None,
             )?;
             let consumed = (self.decompressor.total_in() - before_in) as usize;
@@ -467,19 +551,53 @@ impl DeflateDecoder {
             if produced > 0 {
                 self.output.advance_watermark()?;
             }
-            if status == Status::StreamEnd || (consumed == 0 && produced == 0) {
+            if status == Status::StreamEnd {
+                self.stream_end = true;
                 break;
+            }
+            if consumed == 0 && produced == 0 {
+                break;
+            }
+        }
+        // For full-height blocks, continue consuming the zlib trailer (Adler-32)
+        // regardless of chunk boundaries; reject any extra decompressed output.
+        if self.output.stop_row >= self.output.spec.height
+            && self.output.written == self.output.limit
+            && !self.stream_end
+        {
+            while !input.is_empty() && !self.stream_end {
+                let before_in = self.decompressor.total_in();
+                let before_out = self.decompressor.total_out();
+                let mut probe = [0u8; 1];
+                let status =
+                    self.decompressor
+                        .decompress(input, &mut probe, FlushDecompress::None)?;
+                let consumed = (self.decompressor.total_in() - before_in) as usize;
+                let produced = (self.decompressor.total_out() - before_out) as usize;
+                if produced > 0 {
+                    return Err(FormatError::DeflateStream(
+                        "DEFLATE stream produced bytes beyond block size",
+                    ));
+                }
+                input = &input[consumed..];
+                if status == Status::StreamEnd {
+                    self.stream_end = true;
+                    break;
+                }
+                if consumed == 0 {
+                    break;
+                }
             }
         }
         Ok(self.output.watermark)
     }
 
     fn finish(&mut self) -> Result<u32, FormatError> {
-        if self.output.written < self.output.buf.len() {
+        if self.output.written < self.output.limit {
             let before_out = self.decompressor.total_out();
-            let _ = self.decompressor.decompress(
+            let status = self.decompressor.decompress(
                 &[],
-                &mut self.output.buf[self.output.written..],
+                &mut self.output.buf[self.output.written..self.output.limit],
                 FlushDecompress::Finish,
             )?;
             let produced = (self.decompressor.total_out() - before_out) as usize;
@@ -487,17 +605,60 @@ impl DeflateDecoder {
             if produced > 0 {
                 self.output.advance_watermark()?;
             }
+            if status == Status::StreamEnd {
+                self.stream_end = true;
+            }
         }
-        self.output.finish()
+        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+            let before_out = self.decompressor.total_out();
+            let mut probe = [0u8; 1];
+            let status = self
+                .decompressor
+                .decompress(&[], &mut probe, FlushDecompress::Finish)?;
+            let produced = (self.decompressor.total_out() - before_out) as usize;
+            if produced > 0 {
+                return Err(FormatError::DeflateStream(
+                    "DEFLATE stream produced bytes beyond block size",
+                ));
+            }
+            if status == Status::StreamEnd {
+                self.stream_end = true;
+            }
+        }
+        let rows = self.output.finish()?;
+        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+            return Err(FormatError::DeflateStream(
+                "truncated DEFLATE stream (missing trailer before EOF)",
+            ));
+        }
+        Ok(rows)
     }
 }
 
 impl BlockOutput {
+    fn set_stop_row(&mut self, stop_row: Option<u32>) {
+        self.stop_row = stop_row.map_or(self.spec.height, |r| r.min(self.spec.height));
+        // stop_row <= height, so this never exceeds the checked total size.
+        self.limit = self.stop_row as usize * self.stride;
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.stop_row < self.spec.height && self.watermark >= self.stop_row
+    }
+
+    /// True once a codec has produced every byte a short horizon needs. Codecs check
+    /// this before decoding more input; a whole-block horizon must still read its trailer.
+    #[inline]
+    pub(crate) fn past_horizon(&self) -> bool {
+        self.stop_row < self.spec.height && self.written >= self.limit
+    }
+
     fn finish(&self) -> Result<u32, FormatError> {
-        if self.watermark < self.spec.height {
+        if self.watermark < self.stop_row {
             return Err(FormatError::TruncatedBlock {
                 decoded_rows: self.watermark,
-                expected_rows: self.spec.height,
+                expected_rows: self.stop_row,
             });
         }
         Ok(self.watermark)
@@ -509,7 +670,8 @@ impl BlockOutput {
         if stride == 0 {
             return Ok(self.watermark);
         }
-        let completed_rows = ((self.written / stride) as u32).min(spec.height);
+        // Never un-predict rows at or past the horizon, even if a codec wrote them.
+        let completed_rows = ((self.written / stride) as u32).min(self.stop_row);
         if completed_rows > self.watermark {
             let spp = spec.samples_per_pixel as usize;
             match spec.predictor {
