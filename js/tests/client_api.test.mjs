@@ -9,6 +9,7 @@ import {
   ORIGIN_SHIFT, WORLD_SPAN, RAMP, RESAMPLE, isDiscreteRamp, normalizeRamp, normalizeResample,
   lonLatTo3857, mercator3857ToLonLat, zoomToResolution, resolutionToZoom, viewportBounds,
   panCamera, zoomCameraAt, parseHashState, formatHashState, splitChannelFormulas,
+  fitCamera, parseSourceUrls, MAX_SOURCES,
 } from "../rastergeist.js";
 
 class MockWorker {
@@ -587,7 +588,7 @@ describe("URL hash helpers", () => {
     const state = {
       scene: "s2-sf", mode: "patches", mesh: false, slow: "step", grid: true,
       expr: "(nir - red) / (nir + red)", arena: 16777216, resample: 0, ramp: 4,
-      vmin: -0.25, vmax: 0.75, camera: { cx: -1.5e7, cy: 4.5e6, res: 120 },
+      vmin: -0.25, vmax: 0.75, camera: { cx: -1.5e7, cy: 4.5e6, res: 120 }, cog: null,
     };
     const hash = formatHashState(state);
     assert.ok(hash.startsWith("#scene=s2-sf&mode=patches&mesh=0&slow=step&grid=1&expr="));
@@ -600,7 +601,7 @@ describe("URL hash helpers", () => {
     const empty = parseHashState("");
     assert.deepEqual(empty, {
       scene: null, mode: "native", mesh: true, slow: null, grid: false, expr: null, arena: null,
-      resample: null, ramp: null, vmin: null, vmax: null, camera: null,
+      resample: null, ramp: null, vmin: null, vmax: null, camera: null, cog: null,
     });
     assert.deepEqual(parseHashState(undefined), empty);
     const bad = parseHashState(
@@ -682,5 +683,150 @@ describe("viewport sketch", () => {
     const next = worker.last("nativeTiles3857").viewportId;
     worker.emit({ type: "done", viewportId: next, sketch: { ...sketch([0]), p98: 1.5 }, stats: {} });
     assert.equal(client.autoStretch(), null);
+  });
+});
+
+describe("inspection", () => {
+  const exact = (o = {}) => ({
+    kind: "scalar", valid: true, value: 12.5, srcX: 3, srcY: 4, ifd: 1, raw: 12, rgb: null, rgba: null, ...o,
+  });
+
+  test("inspect posts a sequenced request and prefers the drawn GPU texel", async () => {
+    const { client, worker } = await readyClient();
+    const p = client.inspect(100, -200);
+    const m = worker.last("inspect");
+    assert.deepEqual([m.x, m.y], [100, -200]);
+    const gpu = { value: 12.25, valid: true, ifd: 0, tx: 1, ty: 2, col: 5, row: 6 };
+    worker.emit({ type: "inspected", seq: m.seq, x: 100, y: -200, gpu, exact: exact() });
+    const r = await p;
+    assert.equal(r.source, "gpu");
+    assert.equal(r.kind, "scalar");
+    assert.equal(r.value, 12.25);
+    assert.equal(r.ifd, 0);
+    assert.deepEqual(r.tile, { tx: 1, ty: 2, col: 5, row: 6 });
+    assert.deepEqual([r.srcX, r.srcY, r.raw], [3, 4, 12]);
+    assert.equal(r.exact.ifd, 1);
+  });
+
+  test("engine readouts: nodata, RGB triples, and nothing resident", async () => {
+    const { client, worker } = await readyClient();
+    const a = client.inspect(1, 2), b = client.inspect(3, 4), c = client.inspect(5, 6);
+    const [ma, mb, mc] = worker.posted.filter((m) => m.type === "inspect");
+    // Replies may arrive out of order; each resolves its own request.
+    worker.emit({ type: "inspected", seq: mc.seq, x: 5, y: 6, gpu: null, exact: null });
+    worker.emit({ type: "inspected", seq: mb.seq, x: 3, y: 4, gpu: null,
+      exact: exact({ kind: "rgb", value: NaN, rgb: [100, 200, NaN], rgba: [0, 0, 0, 0], valid: false }) });
+    worker.emit({ type: "inspected", seq: ma.seq, x: 1, y: 2, gpu: null, exact: exact({ valid: false, value: NaN }) });
+    const ra = await a;
+    assert.equal(ra.source, "engine");
+    assert.equal(ra.valid, false);
+    assert.ok(Number.isNaN(ra.value));
+    assert.equal(ra.tile, null);
+    const rb = await b;
+    assert.equal(rb.kind, "rgb");
+    assert.deepEqual(rb.rgb, [100, 200, NaN]);
+    assert.deepEqual(rb.rgba, [0, 0, 0, 0]);
+    assert.equal(await c, null);
+  });
+
+  test("inspect resolves null before ready or for non-finite points; dispose rejects", async () => {
+    const { client, worker } = makeClient();
+    assert.equal(await client.inspect(0, 0), null);
+    const p0 = client.init(new MockOffscreen());
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p0;
+    assert.equal(await client.inspect(NaN, 0), null);
+    assert.equal(worker.count("inspect"), 0);
+    const p = client.inspect(0, 0);
+    client.dispose();
+    await assert.rejects(p, /disposed/);
+    await assert.rejects(client.inspect(0, 0), /disposed/);
+  });
+});
+
+describe("probe", () => {
+  afterEach(() => mock.timers.reset());
+
+  test("probe posts parsed URLs and resolves footprints", async () => {
+    const { client, worker } = await readyClient();
+    client.scheduleRender(BASE, 50);
+    const p = client.probe(" https://e.com/b4.tif , https://e.com/b8.tif ");
+    const m = worker.last("probe");
+    assert.deepEqual(m.sources, ["https://e.com/b4.tif", "https://e.com/b8.tif"]);
+    worker.emit({ type: "probed", seq: m.seq, sources: m.sources, bytesMeta: 4096, httpGets: 2,
+      bounds: [[-10, -20, 30, 40, 512, 256], null] });
+    const r = await p;
+    assert.deepEqual(r.bounds, [-10, -20, 30, 40]);
+    assert.deepEqual(r.footprints[0], { bounds: [-10, -20, 30, 40], width: 512, height: 256 });
+    assert.equal(r.footprints[1], null);
+    assert.deepEqual([r.bytesMeta, r.httpGets], [4096, 2]);
+    // A probe supersedes any pending debounced render.
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(worker.count("nativeTiles3857"), 0);
+  });
+
+  test("probe rejects on worker errors, bad URLs, and before ready", async () => {
+    const { client, worker } = await readyClient();
+    const p = client.probe("https://e.com/x.tif");
+    worker.emit({ type: "probeError", seq: worker.last("probe").seq, message: "HTTP 403 Forbidden" });
+    await assert.rejects(p, /HTTP 403 Forbidden/);
+    await assert.rejects(client.probe("ftp://e.com/x.tif"), /Only http\(s\)/);
+    await assert.rejects(client.probe(""), /Paste a COG URL/);
+    await assert.rejects(client.probe("x.tif"), /Not a valid URL/);
+    assert.equal(worker.count("probe"), 1);
+    const r = client.probe("x.tif", { base: "https://e.com/dir/" });
+    assert.deepEqual(worker.last("probe").sources, ["https://e.com/dir/x.tif"]);
+    worker.emit({ type: "probed", seq: worker.last("probe").seq, sources: [], bounds: [null], bytesMeta: 0, httpGets: 0 });
+    assert.equal((await r).bounds, null);
+
+    const fresh = makeClient();
+    await assert.rejects(fresh.client.probe("https://e.com/x.tif"), /not ready/);
+  });
+
+  test("probe times out, cancels the worker query, and ignores late replies", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, worker } = await readyClient();
+    const p = client.probe("https://e.com/x.tif", { timeoutMs: 5000 });
+    const seq = worker.last("probe").seq;
+    mock.timers.tick(5000);
+    await assert.rejects(p, /timed out after 5 s/);
+    assert.equal(worker.count("cancel"), 1);
+    worker.emit({ type: "probed", seq, sources: [], bounds: [], bytesMeta: 0, httpGets: 0 });
+  });
+
+  test("dispose rejects a pending probe", async () => {
+    const { client } = await readyClient();
+    const p = client.probe("https://e.com/x.tif", { timeoutMs: 0 });
+    client.dispose();
+    await assert.rejects(p, /disposed/);
+  });
+});
+
+describe("custom COG helpers", () => {
+  test("parseSourceUrls", () => {
+    assert.deepEqual(parseSourceUrls(["https://a/x.tif", " http://b/y.tif "]), ["https://a/x.tif", "http://b/y.tif"]);
+    assert.throws(() => parseSourceUrls(Array(MAX_SOURCES + 1).fill("https://a/x.tif").join(",")), /At most 16/);
+  });
+
+  test("fitCamera frames bounds, honours a left inset, and clamps", () => {
+    const cam = fitCamera([0, 0, 900, 450], 100, 100);
+    assert.equal(cam.res, 10);
+    assert.deepEqual([cam.cx, cam.cy], [450, 225]);
+    const inset = fitCamera([0, 0, 900, 450], 200, 100, { insetLeft: 100 });
+    assert.equal(inset.res, 10);
+    assert.equal(inset.cx, 450 - 50 * 10);
+    assert.equal(fitCamera([0, 0, 1, 1], 100, 100).res, 2);
+    assert.equal(fitCamera([-ORIGIN_SHIFT, -ORIGIN_SHIFT, ORIGIN_SHIFT, ORIGIN_SHIFT], 10, 10).res, 5000);
+    assert.throws(() => fitCamera([0, 0, 0, 1], 10, 10), RangeError);
+  });
+
+  test("hash state carries cog= URLs", () => {
+    const spaced = [new URL("https://e.com/a b.tif?x=1&y=2").href];
+    assert.deepEqual(parseHashState(formatHashState({ scene: "custom", cog: spaced })).cog, spaced);
+    const simple = ["https://e.com/a.tif", "https://e.com/b.tif"];
+    const parsed = parseHashState(formatHashState({ scene: "custom", cog: simple }));
+    assert.deepEqual(parsed.cog, simple);
+    assert.equal(parseHashState("#scene=custom&cog=javascript:alert(1)").cog, null);
+    assert.equal(parseHashState("#scene=tilted").cog, null);
   });
 });

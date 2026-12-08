@@ -264,6 +264,7 @@ dependencies = [
  "rg-format",
  "rg-kernel",
  "rg-plan",
+ "rg-wasm",
 ]
 
 [[package]]

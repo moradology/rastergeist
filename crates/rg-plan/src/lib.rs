@@ -21,6 +21,7 @@ pub use camera::{
     plan_native_view, plan_native_view_with_budget, plan_native_view_with_residency,
 };
 mod grid;
+pub use grid::source_point_to_pixel;
 mod warp;
 use grid::{GeoGrid, SourceGrids, source_grids};
 mod native;
@@ -522,6 +523,11 @@ impl Plan {
             }
         }
         Ok(plan)
+    }
+
+    /// A plan with no units or blocks (metadata-only probes complete as soon as headers load).
+    pub fn empty() -> Self {
+        Self::row_plan(Rect::new(0, 0, 0, 0))
     }
 
     fn row_plan(window: Rect) -> Self {

@@ -9,7 +9,8 @@ use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, UnitId, WorkBudget,
 };
-use rg_expr::Program;
+use cogzilla_proj::CrsModel;
+use rg_expr::{Expr, Program};
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
     ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
@@ -23,6 +24,11 @@ use thiserror::Error;
 
 mod first_paint;
 use first_paint::SplitBlock;
+
+mod inspect;
+pub use inspect::{
+    MERCATOR_CAP, MERCATOR_MAX_LAT, PointInspection, SourceBounds3857, footprint_3857,
+};
 
 mod native;
 use native::{HistogramCache, NativeHistogram, TileAnalytics};
@@ -326,8 +332,11 @@ enum Target {
         have: Vec<(u16, u32, u32)>,
         band_rows: u32,
     },
+    /// Header-only metadata probe: plans zero units and completes once every source is parsed.
+    Probe,
 }
 
+#[derive(Clone)]
 enum QueryProgram {
     Scalar(Program),
     Rgb {
@@ -430,6 +439,12 @@ pub struct Engine {
     frame: Frame,
     warp_u_scratch: Vec<f32>,
     warp_v_scratch: Vec<f32>,
+
+    /// Inputs + program of the last non-probe submission, kept after completion for
+    /// `inspect_point_3857`, plus lazily built per-source CRS models.
+    inspect_ctx: Option<(Vec<InputBinding>, QueryProgram)>,
+    identity_program: Program,
+    crs_cache: BTreeMap<SourceId, Option<CrsModel>>,
 }
 
 fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
@@ -513,11 +528,15 @@ impl Engine {
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
+            inspect_ctx: None,
+            identity_program: Program::compile(&Expr::band(0)).expect("b0 compiles"),
+            crs_cache: BTreeMap::new(),
         }
     }
 
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
         self.level_boundaries.remove(&source);
+        self.crs_cache.remove(&source);
         if self.sources.insert(source, index).is_some() {
             if let Some(q) = &self.query
                 && q.inputs.iter().any(|i| i.source == source)
@@ -864,7 +883,7 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } | Target::Camera { .. } => true,
+            Target::Window { .. } | Target::Camera { .. } | Target::Probe => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
@@ -879,6 +898,9 @@ impl Engine {
                     self.pending_meta_sources.insert(inp.source);
                 }
             }
+        }
+        if !matches!(target, Target::Probe) {
+            self.inspect_ctx = Some((inputs.clone(), program.clone()));
         }
         let mut stats = QueryStats::default();
         stats.peak_arena_bytes = self.arena_used;
@@ -1413,6 +1435,7 @@ impl Engine {
                 q.output.format,
                 self.cfg.arena_bytes,
             ),
+            Target::Probe => Ok(Plan::empty()),
             Target::Window {
                 window,
                 reproj: None,
@@ -1523,6 +1546,7 @@ impl Engine {
                 };
                 match parser.poll_parse(self.cfg.header_probe_bytes) {
                     Ok(SparseParseResult::Complete(index)) => {
+                        self.crs_cache.remove(&source);
                         self.sources.insert(source, *index);
                         self.meta_parsers.remove(&source);
                         self.pending_meta_sources.remove(&source);

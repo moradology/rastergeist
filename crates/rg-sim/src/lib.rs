@@ -858,3 +858,6 @@ mod polar_stress_tests;
 
 #[cfg(test)]
 mod registration_tests;
+
+#[cfg(test)]
+mod inspect_tests;

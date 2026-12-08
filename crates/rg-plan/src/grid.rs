@@ -205,6 +205,25 @@ impl GeoGrid {
     }
 }
 
+/// Map a point in `crs` (the source's own CRS) to fractional pixel-edge coordinates of IFD
+/// `ifd`, using the same canonical registration every renderer uses: overviews derive from IFD 0
+/// without rounding decimation factors, PixelIsPoint tiepoints are already normalized to edges,
+/// and periodic CRSs pick the copy nearest the raster. `None` for an unsupported grid (GCPs,
+/// unknown raster type, empty or singular affine) or an out-of-range IFD.
+pub fn source_point_to_pixel(
+    cog: &CogIndex,
+    ifd: u16,
+    crs: &CrsModel,
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    if usize::from(ifd) >= cog.ifds.len() {
+        return None;
+    }
+    let grid = GeoGrid::new(cog, usize::from(ifd)).ok()?;
+    Some(grid.unproject_in_crs(crs, x, y))
+}
+
 /// Choose the periodic copy closest to the footprint or viewport being projected.
 pub(super) fn nearest_world_x(crs: &CrsModel, x: f64, center: f64) -> f64 {
     let period = if crs.is_geographic() {

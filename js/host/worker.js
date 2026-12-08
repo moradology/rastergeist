@@ -20,6 +20,10 @@ let rectPtr = 0;
 let statsPtr = 0;
 let histPtr = 0;
 let srcIdsPtr = 0;
+let f64Ptr = 0; // 10 x f64 scratch for rg_inspect_3857 / rg_source_bounds_3857
+// Transport-level cause of the latest failed range request (HTTP status, Range ignored,
+// network/CORS). More useful to users than the engine's generic "host fetch failed".
+let lastNetError = "";
 
 let nextSourceId = 1;
 const urlToSourceId = new Map();
@@ -131,6 +135,7 @@ function liveCounters() {
     blockLen: s[11],
     resident: native?.tiles.size ?? 0,
     gpuBytes: native?.bytes ?? 0,
+    lookupBytes: native?.cpuBytes ?? 0,
     cells: native?.cells,
     drawMs: previewMs,
     wasmCpuMs,
@@ -380,8 +385,9 @@ function ensureWasm() {
       const sPtr = ex.rg_alloc(96);
       const hPtr = ex.rg_alloc(256);
       const idPtr = ex.rg_alloc(MAX_INPUTS * 8);
+      const dPtr = ex.rg_alloc(80);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
-      if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !eng) {
+      if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !dPtr || !eng) {
         throw new Error("WASM scratch allocation failed");
       }
       wasm = ex;
@@ -392,6 +398,7 @@ function ensureWasm() {
       statsPtr = sPtr;
       histPtr = hPtr;
       srcIdsPtr = idPtr;
+      f64Ptr = dPtr;
       handle = eng;
     })();
   }
@@ -482,6 +489,136 @@ function readSketch(style) {
   const [valid, invalid, min, max, mean, stddev, p2, p50, p98] =
     new Float64Array(memory.buffer, histPtr, 10);
   return { valid, invalid, min, max, mean, stddev, p2, p50, p98, bins: sketchBins(style) };
+}
+
+function lastErrorText() {
+  const ep = wasm.rg_last_error_ptr(handle), el = wasm.rg_last_error_len(handle);
+  return el > 0 ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el)) : "";
+}
+
+// Prefer the transport-level cause over the engine's generic fetch failure.
+function withNetCause(message) {
+  return lastNetError && /host fetch failed|Range response rejected/.test(message) ? lastNetError : message;
+}
+
+// Read `n` f64 written by an rg_* call that succeeded. Views are created after the call
+// because the call may grow (and detach) WASM memory.
+function readF64(n) {
+  return Array.from(new Float64Array(memory.buffer, f64Ptr, n));
+}
+
+// Exact engine readout from the warm block cache (never fetches, never renders).
+// Scalar layers report `value`; True-Color layers report the `rgb` channel values before the
+// stretch plus the displayed `rgba` texel.
+function exactAt(x, y) {
+  if (!wasm || !handle) return null;
+  const kind = wasm.rg_inspect_3857(handle, x, y, f64Ptr);
+  if (!kind) return null;
+  const r = readF64(10);
+  const rgb = kind === 2;
+  const packed = r[9];
+  return {
+    kind: rgb ? "rgb" : "scalar",
+    valid: r[0] === 1,
+    value: r[1],
+    srcX: r[2],
+    srcY: r[3],
+    ifd: r[4],
+    raw: r[5],
+    rgb: rgb ? [r[6], r[7], r[8]] : null,
+    rgba: rgb ? [packed & 255, (packed >>> 8) & 255, (packed >>> 16) & 255, (packed >>> 24) & 255] : null,
+  };
+}
+
+// Value @ cursor: the exact drawn R32UI texel (native GPU mode, scalar layers) plus the engine
+// readout. Pure reads: no draw is requested and no query is touched.
+function inspectAt(x, y) {
+  const gpu = nativeMode && native && !contextLost ? native.lookup(x, y) : null;
+  return { gpu, exact: exactAt(x, y) };
+}
+
+// Header-only probe: parse each source's TIFF header (no pixel blocks) and report its
+// EPSG:3857 footprint. Like any submission this supersedes the active render.
+async function probe(msg) {
+  const fail = (message) => self.postMessage({ type: "probeError", seq: msg.seq, message });
+  try {
+    if (!wasm) await ensureWasm();
+    if (contextLost) throw Error("WebGL context lost");
+    const sources = msg.sources;
+    if (!Array.isArray(sources) || !sources.length || sources.length > MAX_INPUTS) {
+      throw Error(`probe needs 1..${MAX_INPUTS} source URLs`);
+    }
+    retireRun();
+    const runId = activeRunId;
+    lastNetError = "";
+    const srcIds = sources.map((url) => getOrAssignSourceId(url, msg.sourceRevision));
+    sources.forEach((url, i) => configureTransport(url, srcIds[i]));
+    new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
+    const qid = wasm.rg_submit_probe(handle, srcIdsPtr, srcIds.length);
+    if (!qid) throw Error(lastErrorText() || "probe submission failed");
+    let httpGets = 0, bytesMeta = 0, done = false;
+    const finish = (post) => {
+      done = true;
+      if (currentRun === run) currentRun = null;
+      post();
+    };
+    const pump = () => {
+      if (runId !== activeRunId || done) return;
+      try {
+        while (true) {
+          const code = wasm.rg_poll(handle, 1_000_000n);
+          if (code === 0) break;
+          if (code === 1) {
+            wasm.rg_last_fetch_info(handle, fetchInfoPtr);
+            const dv = new DataView(memory.buffer, fetchInfoPtr, 32);
+            const fetchId = dv.getBigUint64(0, true);
+            const sourceId = Number(dv.getBigUint64(8, true));
+            httpGets++;
+            totals.httpGets++;
+            void startFetch(fetchId, sourceId, dv.getBigUint64(16, true), dv.getBigUint64(24, true), false, true);
+          } else if (code === 3) {
+            // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
+            const bounds = srcIds.map((id) => (wasm.rg_source_bounds_3857(handle, id, f64Ptr) ? readF64(6) : null));
+            finish(() => self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets }));
+            break;
+          } else if (code === 4) {
+            setTimeout(pump, 0);
+            break;
+          } else if (code === 5) {
+            wasm.rg_last_fetch_info(handle, fetchInfoPtr);
+            const fid = new DataView(memory.buffer, fetchInfoPtr, 8).getBigUint64(0, true);
+            activeControllers.get(fid)?.abort();
+            activeControllers.delete(fid);
+          } else {
+            const message = code < 0 ? withNetCause(lastErrorText() || "Engine returned failure state")
+              : `unexpected probe poll code ${code}`;
+            finish(() => {
+              abortActive();
+              fail(message);
+            });
+            break;
+          }
+        }
+      } catch (err) {
+        finish(() => {
+          abortActive();
+          fail(err.message);
+        });
+      }
+    };
+    const run = {
+      pump,
+      async waitForSlice() {},
+      measureNetwork: true,
+      onBytes(n) { bytesMeta += n; },
+      bytesPerMs: 0,
+      maxSlice: INGEST_SLAB_BYTES,
+    };
+    currentRun = run;
+    pump();
+  } catch (err) {
+    fail(err.message);
+  }
 }
 
 async function submit(msg) {
@@ -577,6 +714,14 @@ self.onmessage = async (ev) => {
     requestDraw();
     return;
   }
+  if (msg.type === "inspect") {
+    self.postMessage({ type: "inspected", seq: msg.seq, x: msg.x, y: msg.y, ...inspectAt(msg.x, msg.y) });
+    return;
+  }
+  if (msg.type === "probe") {
+    await probe(msg);
+    return;
+  }
   if (msg.type === "netStep") {
     if (stepWaiters.length) stepWaiters.shift()();
     else stepCredit++;
@@ -668,6 +813,7 @@ function runQuery(msg) {
     if (handle && wasm.rg_arena_used(handle) > msg.arenaBytes) wasm.rg_supersede_active(handle);
   }
   const runId = activeRunId;
+  lastNetError = "";
 
   const {
     type,
@@ -1121,9 +1267,9 @@ function runQuery(msg) {
         abortActive();
         const ep = wasm.rg_last_error_ptr(handle);
         const el = wasm.rg_last_error_len(handle);
-        const message = el > 0
+        const message = withNetCause(el > 0
           ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
-          : "Engine returned failure state";
+          : "Engine returned failure state");
         if (code === -2 && nativeMode) {
           self.postMessage({ type: "fallback", reason: message });
           void submit({ ...msg, type: "viewport3857", slowMo: "off" });
@@ -1199,6 +1345,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     configureTransport(url, sourceId, fetchId);
     const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
     if (wasm.rg_response_begin(handle, fetchId, resp.status, crStart !== null ? 1 : 0, crStart ?? 0n) !== 0) {
+      lastNetError = resp.status === 200
+        ? "HTTP 200: the server ignored the Range header"
+        : resp.status !== 206 ? `HTTP ${resp.status} ${resp.statusText}`.trim() : lastErrorText() || "Range response rejected";
       throw Error("Range response rejected");
     }
 
@@ -1247,8 +1396,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     }
     wasm.rg_fetch_end(handle, fetchId, 1);
     currentRun?.pump();
-  } catch {
+  } catch (err) {
     if (ctrl.signal.aborted) return;
+    // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
+    if (err?.name === "TypeError") lastNetError = `network or CORS error: ${err.message}`;
     ctrl.abort();
     wasm.rg_fetch_end(handle, fetchId, 0);
     currentRun?.pump();

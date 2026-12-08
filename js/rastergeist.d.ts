@@ -98,6 +98,27 @@ export declare function zoomCameraAt(
   minRes?: number, maxRes?: number,
 ): Camera;
 
+export interface FitCameraOptions {
+  /** Fraction of the view the footprint may fill. Default 0.9. */
+  fill?: number;
+  /** CSS pixels reserved on the left (e.g. a HUD); the footprint centers in the rest. Default 0. */
+  insetLeft?: number;
+  /** Default 2. */
+  minRes?: number;
+  /** Default 5000. */
+  maxRes?: number;
+}
+/** Camera framing EPSG:3857 `bounds` (e.g. a `probe()` footprint). Throws `RangeError` on empty bounds. */
+export declare function fitCamera(bounds: Bounds3857, width: number, height: number, opts?: FitCameraOptions): Camera;
+
+/** Max source URLs (bands) per layer. */
+export declare const MAX_SOURCES: 16;
+/**
+ * Parse comma-separated http(s) COG URLs (or an array), one per band. Relative URLs resolve
+ * against `base`. Throws `TypeError` with a user-facing message.
+ */
+export declare function parseSourceUrls(text: string | string[], base?: string | URL): string[];
+
 export type SlowMo = "off" | "net1" | "net02" | "paced" | "step";
 
 /** Validated hash state; invalid or absent fields are `null`. */
@@ -116,6 +137,8 @@ export interface HashState {
   vmax: number | null;
   /** `null` unless finite and 2 <= res <= 5000. */
   camera: Camera | null;
+  /** Custom COG source URLs (`cog=` comma-separated absolute http(s) URLs), or `null`. */
+  cog: string[] | null;
 }
 
 export interface HashStateInput {
@@ -131,6 +154,7 @@ export interface HashStateInput {
   vmin?: number | string | null;
   vmax?: number | string | null;
   camera?: Camera | [number, number, number] | null;
+  cog?: string[] | null;
 }
 
 export declare function parseHashState(hashString?: string): HashState;
@@ -362,6 +386,79 @@ export interface RastergeistEventMap {
 }
 export type RastergeistEvent = keyof RastergeistEventMap;
 
+/** Engine readout from the warm block cache (`rg_inspect_3857`). */
+export interface ExactReadout {
+  kind: "scalar" | "rgb";
+  /** Scalar: finite & valid. RGB: all three channels valid (the drawn texel is opaque). */
+  valid: boolean;
+  /** Scalar output decoded from the rendered R32UI word; NaN when invalid and for RGB. */
+  value: number;
+  /** Primary input's pixel column/row in `ifd`. */
+  srcX: number;
+  srcY: number;
+  /** Finest primary IFD whose covering rows are resident. */
+  ifd: number;
+  /** Primary input's raw sample (nodata sentinel on nodata pixels; NaN for sparse blocks). */
+  raw: number;
+  /** RGB only: channel expression outputs before the stretch (NaN per invalid channel). */
+  rgb: [number, number, number] | null;
+  /** RGB only: displayed RGBA8 texel after stretch + gamma (`[0,0,0,0]` when invalid). */
+  rgba: [number, number, number, number] | null;
+}
+/** The exact R32UI texel drawn by the native GPU path (scalar layers only). */
+export interface GpuReadout {
+  value: number;
+  valid: boolean;
+  ifd: number;
+  tx: number;
+  ty: number;
+  col: number;
+  row: number;
+}
+export interface InspectResult {
+  x: number;
+  y: number;
+  /** "gpu": the drawn native texel (scalar layers); "engine": `rg_inspect_3857` (patches mode, RGB, or no drawn tile). */
+  source: "gpu" | "engine";
+  kind: "scalar" | "rgb";
+  valid: boolean;
+  /** Scalar value (NaN for nodata and for RGB). */
+  value: number;
+  rgb: [number, number, number] | null;
+  rgba: [number, number, number, number] | null;
+  ifd: number;
+  srcX: number | null;
+  srcY: number | null;
+  raw: number | null;
+  tile: { tx: number; ty: number; col: number; row: number } | null;
+  gpu: GpuReadout | null;
+  exact: ExactReadout | null;
+}
+export interface ProbeOptions {
+  /** Default 20000; `0` disables. A timeout also cancels the worker's active query. */
+  timeoutMs?: number;
+  /** Base for relative URLs. */
+  base?: string | URL;
+  sourceRevision?: string | number;
+}
+export interface SourceFootprint {
+  /** EPSG:3857 [minX, minY, maxX, maxY]; x may extend past ±20037508 across the antimeridian. */
+  bounds: Bounds3857;
+  /** Full-resolution (IFD 0) size in pixels. */
+  width: number;
+  height: number;
+}
+export interface ProbeResult {
+  sources: string[];
+  /** Per source; `null` without a usable CRS / geotransform. */
+  footprints: (SourceFootprint | null)[];
+  /** Footprint of the first (primary) source, or `null`. */
+  bounds: Bounds3857 | null;
+  /** Header bytes fetched (0 when cached). */
+  bytesMeta: number;
+  httpGets: number;
+}
+
 export declare class RastergeistClient {
   constructor(options?: RastergeistClientOptions);
   readonly ready: boolean;
@@ -410,6 +507,16 @@ export declare class RastergeistClient {
   cancel(): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
+  /**
+   * Value at an EPSG:3857 point from already-resident data (never fetches or renders).
+   * Resolves `null` where nothing is loaded or before `ready`.
+   */
+  inspect(x: number, y: number): Promise<InspectResult | null>;
+  /**
+   * Header-only probe of `urls` (one per band): resolves EPSG:3857 footprints without fetching
+   * pixel blocks. Supersedes the active render. Rejects on HTTP/CORS/Range/TIFF errors or timeout.
+   */
+  probe(urls: string | string[], opts?: ProbeOptions): Promise<ProbeResult>;
   /** Idempotent: terminates the worker, rejects pending promises, drops listeners. */
   dispose(): void;
 }

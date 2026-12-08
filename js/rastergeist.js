@@ -129,6 +129,47 @@ export function zoomCameraAt(cam, factor, px, py, width, height, minRes = 2.0, m
   return { cx: worldX - ox * res, cy: worldY + oy * res, res };
 }
 
+/**
+ * Camera framing EPSG:3857 `bounds` (e.g. a `probe()` footprint) in a `width`×`height` view.
+ * `fill` is the fraction of the view the footprint may occupy; `insetLeft` reserves CSS pixels
+ * on the left (e.g. a HUD) and centers the footprint in the remaining area.
+ */
+export function fitCamera(bounds, width, height, opts = {}) {
+  const { fill = 0.9, insetLeft = 0, minRes = 2.0, maxRes = 5000.0 } = opts;
+  const [x0, y0, x1, y1] = bounds;
+  if (![x0, y0, x1, y1, width, height].every(Number.isFinite) || !(x1 > x0) || !(y1 > y0) ||
+      !(width > 0) || !(height > 0)) {
+    throw new RangeError("fitCamera() needs finite bounds with min < max and a positive view size");
+  }
+  const left = insetLeft > 0 && insetLeft < width ? insetLeft : 0;
+  const res = Math.max(minRes, Math.min(maxRes,
+    Math.max((x1 - x0) / ((width - left) * fill), (y1 - y0) / (height * fill))));
+  const cy = Math.max(-ORIGIN_SHIFT, Math.min(ORIGIN_SHIFT, (y0 + y1) / 2));
+  return { cx: (x0 + x1) / 2 - (left / 2) * res, cy, res };
+}
+
+/** Max source URLs (bands) per layer, matching the worker. */
+export const MAX_SOURCES = 16;
+
+/**
+ * Parse a comma-separated list of http(s) COG URLs (one per band, `b0`, `b1`, …). Relative URLs
+ * resolve against `base`. Throws `TypeError` with a user-facing message on invalid input.
+ */
+export function parseSourceUrls(text, base = undefined) {
+  const parts = (Array.isArray(text) ? text : String(text ?? "").split(","))
+    .map((u) => String(u).trim()).filter(Boolean);
+  if (!parts.length) throw new TypeError("Paste a COG URL (comma-separate one URL per band)");
+  if (parts.length > MAX_SOURCES) throw new TypeError(`At most ${MAX_SOURCES} band URLs`);
+  return parts.map((part) => {
+    let url;
+    try { url = base === undefined ? new URL(part) : new URL(part, base); } catch {
+      throw new TypeError(`Not a valid URL: ${part}`);
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") throw new TypeError(`Only http(s) URLs: ${part}`);
+    return url.href;
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // URL hash state
 // ---------------------------------------------------------------------------------------------
@@ -157,6 +198,10 @@ export function parseHashState(hashString = "") {
   if (p.has("resample")) resample = p.get("resample") === "0" ? 0 : 1;
   let vmin = num("vmin"), vmax = num("vmax");
   if (vmin === null || vmax === null || !(vmin < vmax)) vmin = vmax = null;
+  let cog = null;
+  if (p.has("cog")) {
+    try { cog = parseSourceUrls(p.get("cog")); } catch { cog = null; }
+  }
   let camera = null;
   const parts = p.get("camera")?.split(",").map((s) => (s.trim() === "" ? NaN : Number(s)));
   if (parts?.length === 3 && parts.every(Number.isFinite) && parts[2] >= 2 && parts[2] <= 5000) {
@@ -175,6 +220,7 @@ export function parseHashState(hashString = "") {
     vmin,
     vmax,
     camera,
+    cog,
   };
 }
 
@@ -196,6 +242,7 @@ export function formatHashState(state = {}) {
   put("ramp", state.ramp);
   put("vmin", state.vmin);
   put("vmax", state.vmax);
+  if (Array.isArray(state.cog) && state.cog.length) put("cog", state.cog.join(","));
   const c = state.camera;
   if (Array.isArray(c)) put("camera", c.join(","));
   else if (c) put("camera", [c.cx, c.cy, c.res].join(","));
@@ -276,6 +323,41 @@ function mergeStyle(base, patch, rgb = false) {
   return merged;
 }
 
+/** Merge the worker's GPU texel and engine readouts into one inspection result. */
+function normalizeInspection(m) {
+  const gpu = m.gpu ?? null, exact = m.exact ?? null;
+  if (!gpu && !exact) return null;
+  const primary = gpu ?? exact;
+  return {
+    x: m.x,
+    y: m.y,
+    source: gpu ? "gpu" : "engine",
+    kind: gpu ? "scalar" : exact.kind,
+    valid: primary.valid,
+    value: primary.valid ? primary.value : NaN,
+    rgb: gpu ? null : exact.rgb,
+    rgba: gpu ? null : exact.rgba,
+    ifd: primary.ifd,
+    srcX: exact?.srcX ?? null,
+    srcY: exact?.srcY ?? null,
+    raw: exact?.raw ?? null,
+    tile: gpu ? { tx: gpu.tx, ty: gpu.ty, col: gpu.col, row: gpu.row } : null,
+    gpu,
+    exact,
+  };
+}
+
+function normalizeProbe(m) {
+  const footprints = m.bounds.map((b) => b && { bounds: [b[0], b[1], b[2], b[3]], width: b[4], height: b[5] });
+  return {
+    sources: m.sources,
+    footprints,
+    bounds: footprints[0]?.bounds ?? null,
+    bytesMeta: m.bytesMeta,
+    httpGets: m.httpGets,
+  };
+}
+
 export class RastergeistClient {
   constructor(options = {}) {
     this._workerUrl = options.workerUrl ?? new URL("./host/worker.js", import.meta.url);
@@ -297,6 +379,9 @@ export class RastergeistClient {
     this.lastStyle = {};
     this._renderSeq = 0;
     this._sketch = null;
+    this._requestSeq = 0;
+    this._inspectWaiters = new Map();
+    this._probeWaiters = new Map();
   }
 
   get ready() { return this._ready; }
@@ -382,6 +467,21 @@ export class RastergeistClient {
     }
     if (m.type === "pixels") {
       this._pixelWaiters.shift()?.resolve(m);
+      return;
+    }
+    if (m.type === "inspected") {
+      const w = this._inspectWaiters.get(m.seq);
+      this._inspectWaiters.delete(m.seq);
+      w?.resolve(normalizeInspection(m));
+      return;
+    }
+    if (m.type === "probed" || m.type === "probeError") {
+      const w = this._probeWaiters.get(m.seq);
+      if (!w) return;
+      this._probeWaiters.delete(m.seq);
+      clearTimeout(w.timer);
+      if (m.type === "probed") w.resolve(normalizeProbe(m));
+      else w.reject(new Error(m.message));
       return;
     }
     if (m.type === "fallback") this._mode = "patches";
@@ -598,6 +698,53 @@ export class RastergeistClient {
     return this._post({ type: "cancel" });
   }
 
+  /**
+   * Value at an EPSG:3857 point from data that is already resident; never fetches, renders or
+   * touches the active query. Resolves `null` where nothing is loaded. In native mode scalar
+   * layers read the exact R32UI texel being drawn (`source: "gpu"`); otherwise, and always for
+   * True-Color layers, the engine evaluates the active expression from its warm block cache
+   * (`source: "engine"`).
+   */
+  inspect(x, y) {
+    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (!this._ready) return Promise.resolve(null);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return Promise.resolve(null);
+    const seq = ++this._requestSeq;
+    return new Promise((resolve, reject) => {
+      this._inspectWaiters.set(seq, { resolve, reject });
+      this._post({ type: "inspect", seq, x, y });
+    });
+  }
+
+  /**
+   * Read only the TIFF headers of `urls` (one per band; no pixel blocks) and resolve their
+   * EPSG:3857 footprints, e.g. to `fitCamera()` before rendering a new layer. Supersedes the
+   * active render (re-render afterwards). Rejects with the transport cause (HTTP status,
+   * Range not honoured, network/CORS), a TIFF error, or a timeout.
+   */
+  probe(urls, opts = {}) {
+    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (!this._ready) return Promise.reject(new Error("RastergeistClient is not ready"));
+    let sources;
+    try {
+      sources = parseSourceUrls(urls, opts.base);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    this.cancelPendingRender();
+    const seq = ++this._requestSeq;
+    const timeoutMs = opts.timeoutMs ?? 20000;
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs > 0 && Number.isFinite(timeoutMs) ? setTimeout(() => {
+        if (!this._probeWaiters.delete(seq)) return;
+        this._post({ type: "cancel" });
+        reject(new Error(`timed out after ${Math.round(timeoutMs / 1000)} s waiting for the TIFF header`));
+      }, timeoutMs) : null;
+      this._probeWaiters.set(seq, { resolve, reject, timer });
+      this._post({ type: "probe", seq, sources, sourceRevision: opts.sourceRevision });
+    });
+  }
+
   readPixels() {
     if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
     if (!this._worker) return Promise.reject(new Error("RastergeistClient is not initialized"));
@@ -621,6 +768,13 @@ export class RastergeistClient {
       w.reject(err);
     }
     for (const w of this._pixelWaiters.splice(0)) w.reject(err);
+    for (const w of this._inspectWaiters.values()) w.reject(err);
+    this._inspectWaiters.clear();
+    for (const w of this._probeWaiters.values()) {
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+    this._probeWaiters.clear();
     this._listeners.clear();
     if (this._worker) {
       this._worker.onmessage = null;

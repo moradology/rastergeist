@@ -231,6 +231,46 @@ function program(gl, fragment, feedback = false) {
   return { p, ...uniforms };
 }
 
+// Decode one R32UI tile word exactly as the data shader does (0 = nodata), widened to a double.
+const wordView = new DataView(new ArrayBuffer(4));
+export function decodeR32ui(word) {
+  if (word === 0) return NaN;
+  wordView.setUint32(0, (word ^ 0x7f800000) >>> 0, true);
+  return wordView.getFloat32(0, true);
+}
+
+// Barycentric inverse of a tile mesh. `mesh` holds [x, y, u, v] per vertex with x/y the
+// origin-relative EPSG:3857 position reconstructed from the df64 words (hi + lo) in doubles,
+// so the inversion sees the same positions the vertex shader's TwoSum draws.
+export function meshPixel(mesh, indices, ni, x, y) {
+  const v = mesh;
+  for (let i = 0; i < ni; i += 3) {
+    const a = 4 * indices[i], b = 4 * indices[i + 1], c = 4 * indices[i + 2];
+    const dx = x - v[c], dy = y - v[c + 1];
+    const det = (v[b + 1] - v[c + 1]) * (v[a] - v[c]) + (v[c] - v[b]) * (v[a + 1] - v[c + 1]);
+    if (!det) continue;
+    const l1 = ((v[b + 1] - v[c + 1]) * dx + (v[c] - v[b]) * dy) / det;
+    const l2 = ((v[c + 1] - v[a + 1]) * dx + (v[a] - v[c]) * dy) / det;
+    const l3 = 1 - l1 - l2;
+    if (l1 >= -1e-9 && l2 >= -1e-9 && l3 >= -1e-9) {
+      return [l1 * v[a + 2] + l2 * v[b + 2] + l3 * v[c + 2], l1 * v[a + 3] + l2 * v[b + 3] + l3 * v[c + 3]];
+    }
+  }
+  return null;
+}
+
+// 24 B vertices [off_hi.xy, off_lo.xy, px.uv] -> f64 [hi + lo, uv] per vertex.
+export function meshFromVertices(verts) {
+  const n = verts.length / 6, mesh = new Float64Array(4 * n);
+  for (let i = 0; i < n; i++) {
+    mesh[4 * i] = verts[6 * i] + verts[6 * i + 2];
+    mesh[4 * i + 1] = verts[6 * i + 1] + verts[6 * i + 3];
+    mesh[4 * i + 2] = verts[6 * i + 4];
+    mesh[4 * i + 3] = verts[6 * i + 5];
+  }
+  return mesh;
+}
+
 function buffer(gl, target, bytes) {
   const buf = gl.createBuffer();
   gl.bindBuffer(target, buf);
@@ -306,6 +346,11 @@ export class NativeRenderer {
     this.shared = new Map();
     this.visible = [];
     this.bytes = 0;
+    // CPU mirror for value @ cursor: each scalar tile's R32UI words plus an f64 mesh copy.
+    // Lifetime follows the GPU tile, so the GPU byte cap also bounds this memory. RGBA8
+    // (True-Color) tiles keep no mirror: their texels are stretched display bytes, so RGB
+    // inspection always goes through the engine (`rg_inspect_3857`).
+    this.cpuBytes = 0;
     this.defaultByteCap = 192 * 1024 * 1024;
     this.byteCap = this.defaultByteCap;
     this.isRgba = false;
@@ -336,7 +381,18 @@ export class NativeRenderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, lut);
   }
 
+  dropValues(t) {
+    if (t.values) this.cpuBytes -= t.values.byteLength;
+    t.values = null;
+  }
+
+  dropMesh(t) {
+    if (t.mesh) this.cpuBytes -= t.mesh.byteLength + (t.ownIndices ? t.indices.byteLength : 0);
+    t.mesh = t.indices = null;
+  }
+
   dropTexture(t) {
+    this.dropValues(t);
     if (!t.tex) return;
     this.gl.deleteTexture(t.tex);
     this.bytes -= t.textureBytes;
@@ -385,6 +441,7 @@ export class NativeRenderer {
     gl.deleteBuffer(t.ebo);
     gl.deleteVertexArray(t.vao);
     this.bytes -= t.geometryBytes;
+    this.dropMesh(t);
     this.tiles.delete(key);
   }
 
@@ -398,7 +455,7 @@ export class NativeRenderer {
         }
       }
       const words = Uint16Array.from(indices);
-      this.shared.set(n, { buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words) });
+      this.shared.set(n, { buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words), words });
     }
     return this.shared.get(n);
   }
@@ -482,6 +539,12 @@ export class NativeRenderer {
         t.ebo = grid ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
         gl.bindVertexArray(null);
+        // Own copies so the manifest blob can be released; regular grids share their indices.
+        this.dropMesh(t);
+        t.mesh = meshFromVertices(verts);
+        t.ownIndices = !grid;
+        t.indices = grid ? grid.words : idx.slice();
+        this.cpuBytes += t.mesh.byteLength + (grid ? 0 : t.indices.byteLength);
         t.geometryBytes = verts.byteLength + (grid ? 0 : idx.byteLength);
         this.bytes += t.geometryBytes;
         t.ni = ni;
@@ -580,6 +643,13 @@ export class NativeRenderer {
         t.edges.right[dst + c] = values[last + c];
       }
     }
+    if (!this.isRgba) {
+      if (!t.values) {
+        t.values = new Uint32Array(w * h);
+        this.cpuBytes += t.values.byteLength;
+      }
+      t.values.set(values, row * w);
+    }
     if (!row) t.edges.top.set(values.subarray(0, stride));
     if (row + rows === h) t.edges.bottom.set(values.subarray(-stride));
     this.neighbours(t, (other, dx, dy) => this.copyEdge(t, other, dx, dy, row, row + rows));
@@ -591,6 +661,34 @@ export class NativeRenderer {
       t.readyRows = end;
       t.flash = performance.now();
     }
+  }
+
+  // Exact scalar value under an EPSG:3857 point, as drawn: the fine level wins over the
+  // underlay, rows past the ready frontier fall through (the shader discards them), and nodata
+  // texels are opaque hits with `valid: false`. Inverts the drawn df64 mesh, so curved
+  // polar/UTM tiles resolve exactly. Always null for RGBA8 layers (see `cpuBytes`).
+  lookup(x, y) {
+    if (this.isRgba || !(Math.abs(y) < CAP)) return null;
+    const levels = this.underlayIfd == null ? [this.ifd] : [this.ifd, this.underlayIfd];
+    for (const ifd of levels) {
+      for (const t of this.tiles.values()) {
+        if (t.ifd !== ifd || !t.tex || !t.values || !t.mesh || !t.readyRows) continue;
+        const [left, bottom, right, top] = t.bbox;
+        const ly = y - t.origin[1];
+        if (ly < bottom || ly > top) continue;
+        let lx = x - t.origin[0];
+        lx -= Math.round((lx - (left + right) / 2) / WORLD) * WORLD;
+        if (lx < left || lx > right) continue;
+        const px = meshPixel(t.mesh, t.indices, t.ni, lx, ly);
+        if (!px) continue;
+        const col = Math.min(t.w - 1, Math.max(0, Math.floor(px[0])));
+        const row = Math.min(t.h - 1, Math.max(0, Math.floor(px[1])));
+        if (row >= t.readyRows) continue;
+        const value = decodeR32ui(t.values[row * t.w + col]);
+        return { value, valid: !Number.isNaN(value), ifd: t.ifd, tx: t.tx, ty: t.ty, col, row };
+      }
+    }
+    return null;
   }
 
   draw(bounds, width, height, showMesh) {

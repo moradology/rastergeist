@@ -14,6 +14,7 @@
       --accent: #38bdf8;
       --green: #34d399;
       --amber: #fbbf24;
+      --red: #f87171;
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
@@ -70,6 +71,21 @@
     .modes button[aria-pressed=true] { background:#164563; border-color:#38bdf8; }
     .proof { display:grid; grid-template-columns:auto 1fr; gap:3px 8px; margin:0; font:12px ui-monospace, monospace; }
     .proof dt {color:var(--muted)} .proof dd {margin:0; text-align:right}
+    .url-row { display:flex; gap:6px; }
+    .url-row input { flex:1; min-width:0; }
+    .url-row button { width:auto; padding:7px 12px; }
+    .status.err { color:var(--red); }
+    .readout {
+      position:absolute; right:14px; bottom:14px; max-width:calc(100vw - 28px);
+      background:var(--panel); backdrop-filter:blur(10px); border:1px solid var(--border); border-radius:10px;
+      padding:6px 11px; box-shadow:0 8px 28px rgba(0,0,0,.5); pointer-events:none; white-space:nowrap;
+      font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric:tabular-nums;
+    }
+    .readout .val { color:var(--accent); font-weight:700; }
+    .readout .val.nd { color:var(--muted); font-weight:600; }
+    .readout .swatch { display:inline-block; width:10px; height:10px; border-radius:2px; vertical-align:-1px;
+      margin-right:4px; border:1px solid var(--border); }
+    .readout small { display:block; color:var(--muted); font-size:10.5px; overflow:hidden; text-overflow:ellipsis; }
   </style>
 </head>
 <body>
@@ -98,7 +114,18 @@
           <option value="arctic-svalbard">Svalbard — ArcticDEM 10m (EPSG:3413 Polar N, ~58° rot)</option>
           <option value="rema-peninsula">Antarctic Peninsula — REMA 10m (EPSG:3031 Polar S, ~63° rot)</option>
           <option value="rema-erebus">Mt. Erebus — REMA 10m (EPSG:3031 Polar S, ~169° inverted)</option>
+          <option value="custom" hidden>Custom COG URL</option>
         </select>
+      </div>
+
+      <div>
+        <label for="cogUrl">Custom COG URL</label>
+        <div class="url-row">
+          <input id="cogUrl" class="mono" type="text" inputmode="url" spellcheck="false" autocomplete="off"
+            placeholder="https://…/dem.tif — comma-separate bands" aria-describedby="cogMsg" />
+          <button id="loadCogBtn" class="primary" type="button">Load</button>
+        </div>
+        <div class="status" id="cogMsg" role="status" hidden></div>
       </div>
 
       <div>
@@ -185,12 +212,18 @@
       <button id="zoomIn" title="Zoom In">+</button>
       <button id="zoomOut" title="Zoom Out">−</button>
     </div>
+
+    <div class="readout" id="readout" hidden>
+      <span id="roLonLat">—</span> · <span class="val" id="roValue">—</span>
+      <small id="roSrc"></small>
+    </div>
   </div>
 
   <script type="module">
     import {
       RastergeistClient, ORIGIN_SHIFT, WORLD_SPAN, lonLatTo3857, resolutionToZoom, viewportBounds,
       panCamera, zoomCameraAt, parseHashState, formatHashState, isDiscreteRamp, wheelSubmitDelay,
+      mercator3857ToLonLat, fitCamera, parseSourceUrls, compileFormula,
     } from "./rastergeist.js";
 
     const S2_BASE = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/S/EG/2026/11/S2A_10SEG_20261111_0_L2A";
@@ -261,9 +294,26 @@
       },
     };
 
+    // A pasted COG: one URL per band, bound as b0, b1, …; starts on b0 with Viridis.
+    function customScene(urls, expr = "b0", home = { lon: 0, lat: 0, res: 5000 }) {
+      let file = urls[0];
+      try { file = decodeURIComponent(new URL(urls[0]).pathname.split("/").pop()) || file; } catch {}
+      const bands = urls.length > 1 ? `b0…b${urls.length - 1}` : "b0";
+      return {
+        custom: true, label: `Custom COG · ${file} (${bands})`, sources: urls,
+        env: Object.fromEntries(urls.map((_, i) => ["b" + i, i])), expr, ...home,
+        vmin: 0, vmax: 1, rampKind: 2,
+      };
+    }
+    function homeOf({ cx, cy, res }) {
+      const [lon, lat] = mercator3857ToLonLat(cx, cy);
+      return { lon, lat, res };
+    }
+
     const hash = parseHashState(location.hash);
-    const sceneKey = Object.hasOwn(SCENES, hash.scene ?? "") ? hash.scene : "tilted";
-    let activeScene = SCENES[sceneKey];
+    const hashCog = hash.scene === "custom" ? hash.cog : null;
+    const sceneKey = hashCog ? "custom" : Object.hasOwn(SCENES, hash.scene ?? "") ? hash.scene : "tilted";
+    let activeScene = hashCog ? customScene(hashCog) : SCENES[sceneKey];
     let mode = hash.mode;
     let labels = [];
     let panPending = false, panQuery = false;
@@ -279,6 +329,7 @@
     const cam = { cx: INIT_X, cy: INIT_Y, res: activeScene.res };
 
     $("scene").value = sceneKey;
+    $("cogUrl").value = hashCog?.join(", ") ?? "";
     $("exprLabel").textContent = activeScene.label;
     $("exprInput").value = hash.expr ?? activeScene.expr;
     $("showGrid").checked = hash.grid;
@@ -289,6 +340,13 @@
       $("arena").value = String(hash.arena);
     }
     if (hash.camera) Object.assign(cam, hash.camera);
+    // A shared custom link without a camera probes the header and fits the footprint once ready.
+    let fitOnReady = Boolean(hashCog) && !hash.camera;
+    if (hashCog && hash.camera) Object.assign(activeScene, homeOf(cam));
+    // Custom COGs stretch vmin/vmax to the first native viewport sketch (P2–P98) unless the
+    // link pins a range. The sketch is #12's exact viewport histogram, so this is the same
+    // mechanism as the Auto P2–P98 button.
+    let autoStretchPending = Boolean(hashCog) && hash.vmin === null;
 
     const priorMetrics = { native: {}, patches: {} };
     const metricIds = ["mZoom", "mTime", "mGets", "mArena"];
@@ -357,10 +415,20 @@
         ctx.fillRect(i * step, canvas.height - height, Math.max(1, step - dpr), height);
       });
     }
+    // Stretch to the latest native viewport's P2–P98 (client.autoStretch) and mirror the
+    // applied range into the inputs. Returns false when there is no usable sketch yet.
+    function applyAutoStretch() {
+      if (mode !== "native" || activeScene.rgb || discreteUi()) return false;
+      const style = client.autoStretch();
+      if (!style) return false;
+      const round = (v) => Number(v.toPrecision(6));
+      setStyle($("ramp").value, round(style.vmin), round(style.vmax));
+      saveHash();
+      return true;
+    }
     $("autoStretch").onclick = () => {
       if (!viewportSketch || $("autoStretch").disabled) return;
-      setStyle($("ramp").value, viewportSketch.p2, viewportSketch.p98);
-      styleChanged();
+      applyAutoStretch();
     };
     function modeControls() {
       const gpu = mode === "native";
@@ -394,11 +462,17 @@
         arena: $("arena").value,
         resample: continuousResample, ramp: $("ramp").value, vmin: $("vmin").value, vmax: $("vmax").value,
         camera: cam,
+        cog: activeScene.custom ? activeScene.sources : null,
       }));
     }
 
     function selectScene(key, resetCamera = true) {
       const sc = SCENES[key] || SCENES["s2-sf"];
+      probeSeq++;
+      endProbe();
+      flight++;
+      autoStretchPending = false;
+      showCogMsg("");
       activeScene = sc;
       $("fallback").hidden = true;
       setStyle(sc.rampKind, sc.vmin, sc.vmax);
@@ -495,7 +569,8 @@
     }
 
     function submitViewport(forceReplay = false, coldReload = false) {
-      if (!client.ready || !validStyle()) return;
+      // While a header probe runs, camera moves only preview; the probe's completion submits.
+      if (!client.ready || probing || !validStyle()) return;
       saveHash();
       syncSlowUi();
       panQuery=panPending; panPending=false;
@@ -536,6 +611,7 @@
     let lastWheelDirection = 0;
     function scheduleSubmit(delayMs = 80, reverseWheel = false) {
       drawTileGrid();
+      requestInspect();
       panPending=true;
       lastCameraMotion = performance.now();
       const [width,height]=getViewSize();
@@ -547,13 +623,15 @@
     let activePointerId = null;
     let lastX = 0;
     let lastY = 0;
+    let downX = 0, downY = 0;
     wrap.addEventListener("pointerdown", (e) => {
       if (activePointerId !== null) return;
       if (e.target.closest(".hud") || e.target.closest(".zoom-ctrl")) return;
+      flight++;
       lastWheelDirection = 0;
       activePointerId = e.pointerId;
-      lastX = e.clientX;
-      lastY = e.clientY;
+      lastX = downX = e.clientX;
+      lastY = downY = e.clientY;
       wrap.classList.add("dragging");
       wrap.setPointerCapture(e.pointerId);
     });
@@ -570,6 +648,8 @@
     const endDrag = (e) => {
       if (e.pointerId !== activePointerId) return;
       activePointerId = null;
+      // A click/tap (no drag) inspects the pixel under it; also covers touch, which has no hover.
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) < 4) setPointer(e);
       wrap.classList.remove("dragging");
       client.flushPendingRender();
     };
@@ -580,6 +660,7 @@
     wrap.addEventListener("wheel", (e) => {
       if (e.target.closest(".hud")) return;
       e.preventDefault();
+      flight++;
       const nextRes = Math.max(2.0, Math.min(5000.0, cam.res * Math.pow(1.0018, e.deltaY)));
       if (nextRes === cam.res) return;
       const [w, h] = getViewSize();
@@ -594,8 +675,210 @@
       lastWheelDirection = direction;
     }, { passive: false });
 
-    $("zoomIn").onclick = () => { cam.res = Math.max(2.0, cam.res / 1.6); scheduleSubmit(60); };
-    $("zoomOut").onclick = () => { cam.res = Math.min(5000.0, cam.res * 1.6); scheduleSubmit(60); };
+    // value @ cursor: lon/lat is computed locally; the value comes from client.inspect() with at
+    // most one request in flight (rAF-coalesced), so moving the mouse never queues work or redraws.
+    const readout = { pointer: null, inFlight: false, queued: false, raf: 0 };
+    function setPointer(e) {
+      const rect = wrap.getBoundingClientRect();
+      readout.pointer = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      requestInspect();
+    }
+    function hideReadout() {
+      readout.pointer = null;
+      $("readout").hidden = true;
+    }
+    wrap.addEventListener("pointermove", (e) => {
+      if (e.target.closest(".hud, .zoom-ctrl")) return hideReadout();
+      // While dragging, the point under the cursor travels with the map: nothing to re-read.
+      if (activePointerId === null) setPointer(e);
+    });
+    wrap.addEventListener("pointerleave", (e) => {
+      if (e.pointerType !== "touch") hideReadout();
+    });
+    function requestInspect() {
+      if (!readout.pointer || readout.raf) return;
+      readout.raf = requestAnimationFrame(() => {
+        readout.raf = 0;
+        sendInspect();
+      });
+    }
+    function sendInspect() {
+      const p = readout.pointer;
+      if (!p) return;
+      if (readout.inFlight) {
+        readout.queued = true;
+        return;
+      }
+      const [w, h] = getViewSize();
+      const x = cam.cx + (p.x - w / 2) * cam.res, y = cam.cy - (p.y - h / 2) * cam.res;
+      const inside = Math.abs(y) < ORIGIN_SHIFT;
+      // Wrap x into the primary world copy for the lon/lat label only.
+      const [lon, lat] = mercator3857ToLonLat(((x + ORIGIN_SHIFT) % WORLD_SPAN + WORLD_SPAN) % WORLD_SPAN - ORIGIN_SHIFT, y);
+      $("readout").hidden = false;
+      $("roLonLat").textContent = inside
+        ? `${Math.abs(lon).toFixed(5)}°${lon < 0 ? "W" : "E"}, ${Math.abs(lat).toFixed(5)}°${lat < 0 ? "S" : "N"}`
+        : "beyond Web Mercator";
+      if (!client.ready || !inside) return showValue(null);
+      readout.inFlight = true;
+      client.inspect(x, y).then(showValue, () => showValue(null)).finally(() => {
+        readout.inFlight = false;
+        if (readout.queued) {
+          readout.queued = false;
+          requestInspect();
+        }
+      });
+    }
+    function fmtValue(v) {
+      const a = Math.abs(v);
+      if (a && (a >= 1e7 || a < 1e-4)) return v.toExponential(4);
+      return String(Number(v.toPrecision(7))); // f32 carries ~7 significant digits
+    }
+    function fmtRaw(v) {
+      if (v === null) return "—";
+      if (Number.isNaN(v)) return "sparse";
+      return Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(12)));
+    }
+    // Scalar: the drawn texel when native (else the engine's exact readout). True-Color: the
+    // three channel values before the stretch plus the displayed RGBA texel.
+    function showValue(r) {
+      if (!readout.pointer) return;
+      const el = $("roValue");
+      el.classList.toggle("nd", !r?.valid);
+      if (!r) {
+        el.textContent = "—";
+        $("roSrc").textContent = "no pixels loaded here";
+        return;
+      }
+      if (r.kind === "rgb") {
+        if (r.valid) {
+          const [cr, cg, cb] = r.rgba;
+          el.innerHTML = "";
+          const sw = document.createElement("span");
+          sw.className = "swatch";
+          sw.style.background = `rgb(${cr} ${cg} ${cb})`;
+          el.append(sw, `R ${fmtValue(r.rgb[0])} · G ${fmtValue(r.rgb[1])} · B ${fmtValue(r.rgb[2])}`);
+        } else {
+          el.textContent = "NoData";
+        }
+      } else {
+        el.textContent = r.valid ? fmtValue(r.value) : "NoData";
+      }
+      const src = r.exact
+        ? `IFD ${r.exact.ifd} · px ${r.srcX}, ${r.srcY} · raw ${fmtRaw(r.raw)}`
+        : `IFD ${r.ifd} · tile ${r.tile.tx},${r.tile.ty} · px ${r.tile.col}, ${r.tile.row}`;
+      const shown = r.kind === "rgb" && r.valid ? ` · shown rgb(${r.rgba.slice(0, 3).join(", ")})` : "";
+      $("roSrc").textContent = `${src}${shown} · ${r.source === "gpu" ? "drawn texel" : "engine"}`;
+    }
+
+    // Header probe -> footprint -> fly-to -> stream.
+    let probing = null, probeSeq = 0, flight = 0;
+    function showCogMsg(text, isError = false) {
+      const el = $("cogMsg");
+      el.hidden = !text;
+      el.textContent = text;
+      el.classList.toggle("err", isError);
+    }
+    function endProbe() {
+      const p = probing;
+      probing = null;
+      $("loadCogBtn").disabled = false;
+      return p;
+    }
+    function loadCustom(input, opts = {}) {
+      let urls;
+      try {
+        urls = parseSourceUrls(input, location.href);
+      } catch (e) {
+        showCogMsg(e.message, true);
+        return;
+      }
+      if (!client.ready) return showCogMsg("Still starting the WASM worker — try again in a moment.", true);
+      flight++;
+      const seq = ++probeSeq;
+      probing = { seq, urls, opts };
+      $("loadCogBtn").disabled = true;
+      showCogMsg(`Reading ${urls.length > 1 ? urls.length + " COG headers" : "COG header"}…`);
+      $("status").textContent = "Probing COG header (metadata only, no pixels)…";
+      client.probe(urls).then((r) => probed(seq, r), (e) => probeFailed(seq, e.message));
+    }
+    function probeFailed(seq, message) {
+      if (probing?.seq !== seq) return;
+      endProbe();
+      const hint = /HTTP|network|CORS|Range|timed out/i.test(message)
+        ? "The server must allow CORS (Access-Control-Allow-Origin) and answer HTTP Range requests with 206."
+        : "Is the URL a GeoTIFF / Cloud-Optimized GeoTIFF?";
+      showCogMsg(`Couldn't load: ${message}. ${hint}`, true);
+      $("status").textContent = "Custom COG failed — kept the current scene.";
+      submitViewport(false); // the probe interrupted the current scene's stream
+    }
+    function probed(seq, r) {
+      if (probing?.seq !== seq) return;
+      const missing = r.footprints.findIndex((f) => !f);
+      if (missing >= 0) {
+        const what = r.footprints.length > 1 ? `band b${missing}` : "the file";
+        return probeFailed(seq, `${what} has no usable CRS / geotransform to place it in EPSG:3857`);
+      }
+      const { urls, opts } = endProbe();
+      const fp = r.footprints[0], b = fp.bounds;
+      const scene = customScene(urls);
+      // One URL starts from b0; multi-band keeps the current expression if it fits the new bands.
+      const current = opts.expr ?? $("exprInput").value.trim();
+      if (opts.expr || urls.length > 1) {
+        try { compileFormula(current, scene.env); scene.expr = current; } catch {}
+      }
+      // Frame the footprint beside the HUD when there is room for both.
+      const [w, h] = getViewSize();
+      const hudRight = document.querySelector(".hud").getBoundingClientRect().right + 14;
+      const target = fitCamera(b, w, h, { insetLeft: w - hudRight >= 360 ? hudRight : 0 });
+      Object.assign(scene, homeOf(target));
+      activeScene = scene;
+      $("fallback").hidden = true;
+      $("scene").value = "custom";
+      $("exprLabel").textContent = scene.label;
+      $("exprInput").value = scene.expr;
+      $("cogUrl").value = urls.join(", ");
+      if (!opts.keepStyle) {
+        setStyle(scene.rampKind, scene.vmin, scene.vmax);
+        autoStretchPending = true;
+      }
+      const [lon0, lat0] = mercator3857ToLonLat(b[0], b[1]), [lon1, lat1] = mercator3857ToLonLat(b[2], b[3]);
+      const lons = b[2] - b[0] >= WORLD_SPAN ? "all longitudes" : `lon ${lon0.toFixed(2)}…${lon1.toFixed(2)}°`;
+      const stretchNote = autoStretchPending && mode !== "native" ? " · switch to Native to auto-stretch" : "";
+      showCogMsg(`${fp.width}×${fp.height} px · lat ${lat0.toFixed(2)}…${lat1.toFixed(2)}° · ${lons} · ` +
+        (r.bytesMeta ? `${fmtBytes(r.bytesMeta)} header` : "header cached") + stretchNote);
+      flyTo(target, () => submitViewport($("slow").value !== "off"));
+    }
+    // Ease the camera (log-scale zoom with a zoom-out bump on long hops) using preview-only
+    // camera updates, then run `done`. Any user pan/zoom cancels the flight.
+    function flyTo(target, done) {
+      const id = ++flight, from = { ...cam }, [w, h] = getViewSize();
+      const tx = from.cx + ((((target.cx - from.cx + ORIGIN_SHIFT) % WORLD_SPAN) + WORLD_SPAN) % WORLD_SPAN) - ORIGIN_SHIFT;
+      const l0 = Math.log(from.res), l1 = Math.log(target.res);
+      const hop = Math.hypot(tx - from.cx, target.cy - from.cy) / Math.min(w, h);
+      const bump = Math.max(0, Math.log(hop * 1.2 || 1) - Math.max(l0, l1));
+      const ms = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 1100;
+      const start = performance.now();
+      const step = (now) => {
+        if (id !== flight) return;
+        const t = ms ? Math.min(1, (now - start) / ms) : 1;
+        const e = t < 0.5 ? 4 * t ** 3 : 1 - (2 - 2 * t) ** 3 / 2;
+        cam.cx = from.cx + (tx - from.cx) * e;
+        cam.cy = from.cy + (target.cy - from.cy) * e;
+        cam.res = t < 1 ? Math.exp(l0 + (l1 - l0) * e + 4 * bump * e * (1 - e)) : target.res;
+        drawTileGrid();
+        client.setCamera(getBounds(), w, h);
+        if (t < 1) requestAnimationFrame(step);
+        else done();
+      };
+      requestAnimationFrame(step);
+    }
+    $("loadCogBtn").onclick = () => loadCustom($("cogUrl").value);
+    $("cogUrl").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadCustom($("cogUrl").value);
+    });
+
+    $("zoomIn").onclick = () => { flight++; cam.res = Math.max(2.0, cam.res / 1.6); scheduleSubmit(60); };
+    $("zoomOut").onclick = () => { flight++; cam.res = Math.min(5000.0, cam.res * 1.6); scheduleSubmit(60); };
     $("resetBtn").onclick = () => {
       const [x, y] = lonLatTo3857(activeScene.lon, activeScene.lat);
       cam.cx = x;
@@ -698,6 +981,11 @@
       viewportSketch = e.sketch;
       histogramColors = e.rampColors;
       drawHistogram();
+      // First completed viewport of a freshly loaded custom COG: stretch to its P2–P98.
+      if (autoStretchPending && e.reason === "done" && activeScene.custom) {
+        autoStretchPending = false;
+        if (applyAutoStretch()) $("status").textContent += ` · auto-stretch ${$("vmin").value}…${$("vmax").value}`;
+      }
     });
     client.on("labels", (next) => {
       labels = next;
@@ -706,17 +994,25 @@
     client.on("view", (m) => {
       showProof(m);
       const deflate = ["tilted", "s2-sf", "s2-sf-rgb", "nlcd-5070"].includes($("scene").value);
-      $("codec").textContent = (deflate ? "Deflate" : "LZW") +
+      $("codec").textContent = (activeScene.custom ? "COG" : deflate ? "Deflate" : "LZW") +
         (activeScene.rgb ? " · RGB" : "") + " · " +
         (m.rowStreaming ? "row-streaming" : "block-at-once");
     });
-    client.on("ready", () => submitViewport($("slow").value !== "off"));
+    client.on("ready", () => {
+      if (fitOnReady) {
+        fitOnReady = false;
+        loadCustom(activeScene.sources, { expr: $("exprInput").value.trim(), keepStyle: hash.vmin !== null });
+      } else {
+        submitViewport($("slow").value !== "off");
+      }
+    });
     client.on("progress", (m) => {
       showProof(m);
       const ttfp = m.firstEmitMs !== null ? m.firstEmitMs.toFixed(0) : "…";
       $("mTime").textContent = `${ttfp} / ${m.elapsedMs.toFixed(0)} ms`;
       $("mArena").textContent = fmtBytes(m.arenaPeak);
       $("status").textContent = `Streaming… ${m.fragsEmitted} ${mode==="native" ? "strips" : "patches"} (${fmtBytes(m.bytesIn)})`;
+      requestInspect();
     });
     client.on("done", (m) => {
       showProof(m);
@@ -730,6 +1026,7 @@
         ? `Done — WARM CACHE HIT (0 HTTP GETs, IFD ${s.resolvedIfd}), ${s.unitsEmitted} ${mode==="native" ? "strips" : "patches"}`
         : `Done — ${fmtBytes(s.bytesBlocks)} (${s.httpBlockFetches} GETs / ${s.blocksFetched} blks, IFD ${s.resolvedIfd})`;
       for (const id of metricIds) priorMetrics[mode][id]=$(id).textContent;
+      requestInspect();
     });
     client.on("error", (m) => {
       $("status").textContent = (m.error !== undefined ? "Worker error: " : "Error: ") + m.message;
