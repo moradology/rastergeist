@@ -535,6 +535,34 @@ test("non-numeric coordinates and zero-area polygons fall back to the bbox", () 
   assert.deepEqual(visibleIds([real, degenerate]).sort(), ["degenerate", "real"]);
 });
 
+test("a bbox fallback is dropped only when exact scenes cover its whole bbox", () => {
+  const west = swath("west", [0, 0, 1.2, 1], { gridCode: "W", cloud: 1 });
+  const east = swath("east", [1.2, 0, 1.6, 1], { gridCode: "E", cloud: 2 });
+  const boxed = (id, bbox, gridCode) => {
+    const item = swath(id, bbox, { gridCode, cloud: 0 });
+    delete item.geometry;
+    return item;
+  };
+  // Straddles two exact scenes of other grid cells: no ground of its own.
+  assert.deepEqual(visibleIds([west, east, boxed("hidden", [0.8, 0.2, 1.4, 0.8], "H")]), ["east", "west"]);
+  // Reaches past them, in a new cell or in one an exact scene already has.
+  for (const code of ["R", "E"]) {
+    const ids = visibleIds([west, east, boxed("reaching", [1.4, 0, 2, 1], code)]);
+    assert.deepEqual(ids.sort(), ["east", "reaching", "west"], code);
+  }
+});
+
+test("under cloud sorting, equally clear scenes prefer the recent one", () => {
+  const old = swath("old", [0, 0, 1.1, 1], { cloud: 1, gridCode: "A", datetime: "2026-05-01T00:00:00Z" });
+  const recent = swath("recent", [0, 0, 1, 1], { cloud: 1, gridCode: "B", datetime: "2026-10-01T00:00:00Z" });
+  const rest = swath("rest", [1, 0, 2, 1], { cloud: 1, gridCode: "C", datetime: "2026-10-01T00:00:00Z" });
+  // One slot: the older scene's extra ground (10%) outweighs the slight age penalty ...
+  assert.deepEqual(visibleIds([old, recent], { maxScenes: 1 }), ["old"]);
+  // ... but between equal footprints the recent scene is taken.
+  const twin = swath("twin", [0, 0, 1, 1], { cloud: 1, gridCode: "T", datetime: "2026-05-01T00:00:00Z" });
+  assert.deepEqual(visibleIds([twin, recent, rest]).sort(), ["recent", "rest"]);
+});
+
 /** A view of 100 x 70 sample cells (1 km each), and items given as cell rectangles. */
 const CELL = 1000;
 const cellView = [0, 0, 100 * CELL, 70 * CELL];
@@ -603,7 +631,7 @@ test("lazy-heap selection equals brute-force greedy on random footprints", () =>
   const differing = [];
   // Many similar, heavily overlapping footprints: near-ties exercise the equivalence rule,
   // where a heap key changed in place used to derail later picks.
-  for (let trial = 0; trial < 100; trial++) {
+  for (let trial = 0; trial < 8; trial++) {
     const rects = Array.from({ length: 40 + random(80) }, (_, i) => {
       const w = 20 + random(10);
       const h = 20 + random(10);

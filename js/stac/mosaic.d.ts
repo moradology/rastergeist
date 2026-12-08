@@ -278,7 +278,8 @@ export interface LazyStacCatalogOptions {
     maxGapRequests?: number;
     /**
      * Cloud cover (%) a scene may have to count as filling a gap, and the cap of the follow-up
-     * search (default: 5; never looser than the search's own cap).
+     * search; never looser than the search's own cap. Default: adaptive, the 20th percentile of
+     * the first page's cloud cover held within 5..20 (15 when the page reports none).
      */
     gapCloudCover?: number;
 }
@@ -344,8 +345,10 @@ export interface EnsureCoverageResult {
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
  *   also counts only while every item its search returned is still cached; evicting one drops it.
  * - Gap-fill discovery: when the first page is truncated and more than 0.2% of the viewport has
- *   no scene with cloud cover <= `gapCloudCover`, one follow-up search (same `limit`) queries a
- *   `MultiPoint` sample of just those holes. The padding around the viewport is not gap-filled.
+ *   no scene with cloud cover <= `gapCloudCover`, one follow-up search queries a `MultiPoint`
+ *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
+ *   the room `maxItems` leaves beside the scenes the region relies on (no room: no follow-up).
+ *   The padding around the viewport is not gap-filled.
  *   A failed or timed-out follow-up keeps the first page and marks the result `partial`; the
  *   region then covers only its exact parameters, for 30 s, before being searched again.
  * - One discovery per region: concurrent `ensureCoverage` calls whose viewport lies inside an
@@ -430,7 +433,8 @@ export declare class LazyStacCatalog {
     /**
      * The follow-up search for the parts of `view` that no clear scene covers yet: a `MultiPoint`
      * sample of those holes, older than the scenes already returned. Undefined when there are no
-     * holes worth a request. Appends to `reused` the cached scenes it relied on.
+     * holes worth a request or the cache has no room for more. Appends to `reused` the cached
+     * scenes it relied on, and records in `metas` what it derived from `first`.
      */
     private gapRequest;
     private wait;

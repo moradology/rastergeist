@@ -638,6 +638,89 @@ describe("gap-fill discovery", () => {
     assert.equal(catalog.isCovered(TAHOE), false);
   });
 
+  test("the follow-up is capped or skipped by maxItems, so page 1 survives and stays covered", async () => {
+    const page = Array.from({ length: 20 }, (_, i) => half(`W${i}`, true));
+    for (const [maxItems, followLimit] of [[39, 16], [26, 6], [20, undefined]]) {
+      const limits = [];
+      const catalog = new LazyStacCatalog({
+        limit: 20,
+        maxItems,
+        fetchImpl: async (_u, init) => {
+          const body = JSON.parse(init.body);
+          limits.push(body.limit);
+          return ok(body.intersects ? Array.from({ length: body.limit }, (_, i) => half(`E${i}`, false)) : page);
+        },
+      });
+      catalog.addItems([makeItem("unrelated", [0, 0, 1, 1])]);
+      await catalog.ensureCoverage(TAHOE);
+      assert.deepEqual(limits, followLimit === undefined ? [20] : [20, followLimit], `maxItems ${maxItems}`);
+      const ids = new Set(catalog.allItems().map((i) => i.id));
+      assert.ok(page.every((item) => ids.has(item.id)), `page 1 evicted at maxItems ${maxItems}`);
+      assert.ok(catalog.size <= maxItems);
+      assert.equal((await catalog.ensureCoverage(TAHOE)).fetched, false, `refetch at maxItems ${maxItems}`);
+    }
+  });
+
+  test("scenes the follow-up relied on are counted against maxItems and outlive unrelated ones", async () => {
+    const limits = [];
+    const catalog = new LazyStacCatalog({
+      limit: 1,
+      maxItems: 3,
+      fetchImpl: async (_u, init) => {
+        limits.push(JSON.parse(init.body).limit);
+        return ok([limits.length === 1 ? half("W", true) : makeItem("N", [-120.1, 38.7, -119.95, 39.4])]);
+      },
+    });
+    catalog.addItems([makeItem("E", [-119.95, 38.7, -119.6, 39.4])], inner(TAHOE));
+    catalog.addItems([makeItem("unrelated", [0, 0, 1, 1])]);
+    await catalog.ensureCoverage(TAHOE);
+    assert.deepEqual(limits, [1, 1]);
+    assert.deepEqual(catalog.allItems().map((i) => i.id).sort(), ["E", "N", "W"]);
+    assert.equal(catalog.isCovered(TAHOE), true);
+  });
+
+  test("the follow-up page shrinks with the uncovered share", async () => {
+    const followUp = async (east) => {
+      const limits = [];
+      const catalog = new LazyStacCatalog({
+        limit: 100,
+        fetchImpl: async (_u, init) => {
+          limits.push(JSON.parse(init.body).limit);
+          const filler = Array.from({ length: 100 }, (_, i) => makeItem(`F${i}`, [-120.6, 38.7, east, 39.4]));
+          return ok(limits.length === 1 ? filler : []);
+        },
+      });
+      await catalog.ensureCoverage(TAHOE);
+      return limits[1];
+    };
+    // Half of the viewport bare: ceil(100 * ~0.5^1.25); a sliver bare: the floor.
+    assert.equal(await followUp(-120.1), 42);
+    assert.equal(await followUp(-119.92), 16);
+  });
+
+  test("the default gap threshold follows the first page's clearest fifth, within 5..20", async () => {
+    const target = async (clouds, opts = {}, callOpts = {}) => {
+      const bodies = [];
+      const features = clouds.map((cloud, i) => {
+        const item = half(`W${i}`, true, { cloud: cloud ?? 0 });
+        if (cloud === null) delete item.properties["eo:cloud_cover"];
+        return item;
+      });
+      const catalog = new LazyStacCatalog({
+        ...opts,
+        limit: clouds.length,
+        fetchImpl: async (_u, init) => (bodies.push(JSON.parse(init.body)), ok(bodies.length === 1 ? features : [])),
+      });
+      await catalog.ensureCoverage(TAHOE, callOpts);
+      return bodies[1].query?.["eo:cloud_cover"]?.lte;
+    };
+    assert.equal(await target([40, 10, 12, 30, 45, 50]), 12);
+    assert.equal(await target([0, 1, 2]), 5);
+    assert.equal(await target([35, 40, 45]), 20);
+    assert.equal(await target([35, 40, 45], {}, { maxCloudCover: 8 }), 8);
+    assert.equal(await target([35, 40, 45], { gapCloudCover: 3 }), 3);
+  });
+
   test("a 5xx follow-up keeps page 1, reports partial, and is not re-fired until the cooldown", async () => {
     let posts = 0;
     const down = { ok: false, status: 503, statusText: "Unavailable", text: async () => "busy" };

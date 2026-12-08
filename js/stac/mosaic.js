@@ -21,6 +21,16 @@ const GAP_SAMPLES = 4096;
 const GAP_MIN_FRACTION = 0.002;
 const GAP_MAX_POINTS = 128;
 const GAP_RETRY_MS = 30000;
+// The follow-up's page shrinks with the uncovered share, down to this many items.
+const GAP_MIN_LIMIT = 16;
+const GAP_LIMIT_EXPONENT = 1.25;
+// Adaptive "clear enough" threshold: the first page's clearest fifth, held within these bounds.
+const GAP_CLOUD_QUANTILE = 0.2;
+const GAP_CLOUD_MIN = 5;
+const GAP_CLOUD_MAX = 20;
+const GAP_CLOUD_UNKNOWN = 15;
+// Under "cloud", a scene this many days older than the newest is worth half as much.
+const CLOUD_AGE_HALF_WEIGHT_DAYS = 3650;
 /** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
 export const MAX_MOSAIC_SCENES = 256;
 /** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
@@ -329,14 +339,16 @@ function markCovered(runs, covered) {
         covered.fill(1, runs[r], runs[r + 1]);
 }
 /**
- * How much a scene's newly covered area is worth, in (0, 1]: clearer scenes under `"cloud"`,
- * more recent ones (relative to the newest candidate) under `"newest"`.
+ * How much a scene's newly covered area is worth, in (0, 1]: clearer scenes under `"cloud"`
+ * (with a slight preference for recent ones), more recent ones under `"newest"`. Age is
+ * relative to the newest candidate.
  */
 function sceneWeight(meta, sortBy, newestMs) {
     const cloud = meta.cloud ?? 50;
-    if (sortBy === "cloud")
-        return 1 / (1 + cloud / CLOUD_HALF_WEIGHT);
     const ageDays = meta.timestamp === null ? 365 : (newestMs - meta.timestamp) / 86400000;
+    if (sortBy === "cloud") {
+        return 1 / ((1 + cloud / CLOUD_HALF_WEIGHT) * (1 + ageDays / CLOUD_AGE_HALF_WEIGHT_DAYS));
+    }
     return 1 / ((1 + ageDays / AGE_HALF_WEIGHT_DAYS) * (1 + cloud / 50));
 }
 /**
@@ -729,13 +741,17 @@ function orderStacItems(items, filter, metaOf, excluded) {
         });
         const exact = usable.filter((item) => metaOf(item).exact);
         const keep = new Set(coverSelect(exact, area, sortBy, metaOf, cap, VIEW_SAMPLES, VIEW_MIN_GAIN));
-        const taken = new Set(Array.from(keep, (item) => item.properties["grid:code"]));
-        const boxed = usable.filter((item) => !metaOf(item).exact);
-        for (const item of dedupeWithinGridCells(boxed, sortBy, metaOf)) {
-            const code = item.properties["grid:code"];
-            if (!code || !taken.has(code))
-                keep.add(item);
-        }
+        // A bbox fallback earns a slot only if its bbox reaches ground the exact picks leave bare.
+        const grid = sampleGrid(area, VIEW_SAMPLES);
+        const covered = new Uint8Array(grid.nx * grid.ny);
+        for (const item of keep)
+            markCovered(rasterizeCached(metaOf(item).footprint, grid), covered);
+        const boxed = usable.filter((item) => {
+            const { exact, footprint } = metaOf(item);
+            return !exact && (!footprint || countUncovered(rasterizeCached(footprint, grid), covered) > 0);
+        });
+        for (const item of dedupeWithinGridCells(boxed, sortBy, metaOf))
+            keep.add(item);
         selected = usable.filter((item) => keep.has(item)).slice(0, cap);
     }
     else {
@@ -914,8 +930,10 @@ function buildMosaicWithMeta(items, opts, metaOf) {
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
  *   also counts only while every item its search returned is still cached; evicting one drops it.
  * - Gap-fill discovery: when the first page is truncated and more than 0.2% of the viewport has
- *   no scene with cloud cover <= `gapCloudCover`, one follow-up search (same `limit`) queries a
- *   `MultiPoint` sample of just those holes. The padding around the viewport is not gap-filled.
+ *   no scene with cloud cover <= `gapCloudCover`, one follow-up search queries a `MultiPoint`
+ *   sample of just those holes. Its `limit` shrinks with the uncovered share and never exceeds
+ *   the room `maxItems` leaves beside the scenes the region relies on (no room: no follow-up).
+ *   The padding around the viewport is not gap-filled.
  *   A failed or timed-out follow-up keeps the first page and marks the result `partial`; the
  *   region then covers only its exact parameters, for 30 s, before being searched again.
  * - One discovery per region: concurrent `ensureCoverage` calls whose viewport lies inside an
@@ -974,7 +992,9 @@ export class LazyStacCatalog {
                 ? Math.floor(opts.maxGapRequests)
                 : 1;
         this.gapCloudCover =
-            typeof opts.gapCloudCover === "number" && Number.isFinite(opts.gapCloudCover) ? opts.gapCloudCover : 5;
+            typeof opts.gapCloudCover === "number" && Number.isFinite(opts.gapCloudCover)
+                ? opts.gapCloudCover
+                : undefined;
     }
     get size() {
         return this.itemsById.size;
@@ -1054,7 +1074,7 @@ export class LazyStacCatalog {
     newRegion(bounds, params, complete) {
         return { bounds: [bounds[0], bounds[1], bounds[2], bounds[3]], itemIds: new Set(), params, complete };
     }
-    cacheItems(items, region) {
+    cacheItems(items, region, metas) {
         let added = 0;
         for (const item of items) {
             if (!item || typeof item.id !== "string" || !item.id)
@@ -1066,7 +1086,7 @@ export class LazyStacCatalog {
                 added++;
             const entry = {
                 item,
-                meta: prev && prev.item === item ? prev.meta : computeItemMeta(item),
+                meta: prev && prev.item === item ? prev.meta : (metas?.get(item) ?? computeItemMeta(item)),
                 regions: prev ? prev.regions : new Set(),
             };
             this.itemsById.set(item.id, entry);
@@ -1247,8 +1267,9 @@ export class LazyStacCatalog {
         const found = [...first.features];
         let failed = false;
         const reused = [];
+        const metas = new Map();
         if (!complete && this.maxGapRequests > 0 && view[2] > view[0] && view[3] > view[1]) {
-            const followUp = this.gapRequest(params, view, first.features, reused);
+            const followUp = this.gapRequest(params, view, first.features, reused, metas);
             if (followUp) {
                 try {
                     for (const item of (await this.request(followUp, signal)).features)
@@ -1269,31 +1290,42 @@ export class LazyStacCatalog {
             if (failed)
                 region.retryAt = Date.now() + GAP_RETRY_MS;
             for (const id of reused) {
+                const entry = this.itemsById.get(id);
                 region.itemIds.add(id);
-                this.itemsById.get(id).regions.add(region);
+                entry.regions.add(region);
+                // Most recently used, so making room for this discovery evicts unrelated scenes first.
+                this.itemsById.delete(id);
+                this.itemsById.set(id, entry);
             }
         }
-        return this.result(true, false, this.cacheItems(found, region), failed);
+        return this.result(true, false, this.cacheItems(found, region, metas), failed);
     }
     /**
      * The follow-up search for the parts of `view` that no clear scene covers yet: a `MultiPoint`
      * sample of those holes, older than the scenes already returned. Undefined when there are no
-     * holes worth a request. Appends to `reused` the cached scenes it relied on.
+     * holes worth a request or the cache has no room for more. Appends to `reused` the cached
+     * scenes it relied on, and records in `metas` what it derived from `first`.
      */
-    gapRequest(params, view, first, reused) {
+    gapRequest(params, view, first, reused, metas) {
+        // No room beside the first page: a follow-up could only evict it.
+        if (this.maxItems <= first.length)
+            return undefined;
+        for (const item of first)
+            if (item)
+                metas.set(item, computeItemMeta(item));
         // An area needing more scenes than one mosaic can hold is not worth filling in.
-        const sizes = first.flatMap((item) => {
-            const b = item ? bboxTo3857(item.bbox) : undefined;
-            return b ? [groundAreaKm2(b)] : [];
-        });
+        const sizes = Array.from(metas.values()).flatMap((m) => (m.bounds3857 ? [groundAreaKm2(m.bounds3857)] : []));
         const typical = sizes.sort((a, b) => a - b)[sizes.length >> 1];
         if (typical !== undefined && groundAreaKm2(view) > MAX_MOSAIC_SCENES * typical)
             return undefined;
         const grid = sampleGrid(view, GAP_SAMPLES);
         const covered = new Uint8Array(grid.nx * grid.ny);
         // Collections without cloud cover (radar, elevation) are never filtered by it.
-        const optical = first.some((item) => item && getCloudCover(item) !== null);
-        const target = Math.min(params.cloud, this.gapCloudCover);
+        const clouds = Array.from(metas.values())
+            .flatMap((m) => (m.cloud === null ? [] : [m.cloud]))
+            .sort((a, b) => a - b);
+        const optical = clouds.length > 0;
+        const target = Math.min(params.cloud, this.gapCloudCover ?? localClearCloud(clouds));
         const interval = params.request.datetime ? parseDatetimeInterval(params.request.datetime) : null;
         const cover = (meta) => {
             if (!meta.footprint || meta.vague || (optical && (meta.cloud === null || meta.cloud > target)))
@@ -1304,9 +1336,8 @@ export class LazyStacCatalog {
                 markCovered(runs, covered);
             return gain;
         };
-        for (const item of first)
-            if (item)
-                cover(computeItemMeta(item));
+        for (const meta of metas.values())
+            cover(meta);
         // Scenes this catalog already holds from the same kind of search.
         for (const [id, entry] of this.itemsById) {
             const meta = entry.meta;
@@ -1325,6 +1356,11 @@ export class LazyStacCatalog {
                 holes.push(c);
         if (holes.length <= covered.length * GAP_MIN_FRACTION)
             return undefined;
+        const pageLimit = params.request.limit ?? this.limit;
+        const scaled = Math.ceil(pageLimit * Math.pow(holes.length / covered.length, GAP_LIMIT_EXPONENT));
+        const limit = Math.min(pageLimit, Math.max(GAP_MIN_LIMIT, scaled), this.maxItems - first.length - reused.length);
+        if (limit <= 0)
+            return undefined;
         const count = Math.min(holes.length, GAP_MAX_POINTS);
         const coordinates = Array.from({ length: count }, (_, i) => {
             const cell = holes[Math.floor(((i + 0.5) * holes.length) / count)];
@@ -1338,6 +1374,7 @@ export class LazyStacCatalog {
         const datetime = olderThan(params.request.datetime, oldestIfDescending(first));
         return {
             ...params.request,
+            limit,
             ...(query ? { query } : {}),
             ...(datetime ? { datetime } : {}),
             intersects: { type: "MultiPoint", coordinates },
@@ -1443,6 +1480,13 @@ function isComplete(page, limit) {
     return typeof matched === "number" && Number.isFinite(matched)
         ? matched <= returned
         : returned < (limit ?? Number.POSITIVE_INFINITY);
+}
+/** The cloud cover that counts as clear around here, from a page's ascending `clouds`. */
+function localClearCloud(clouds) {
+    const quantile = clouds[Math.floor((clouds.length - 1) * GAP_CLOUD_QUANTILE)];
+    if (quantile === undefined)
+        return GAP_CLOUD_UNKNOWN;
+    return Math.min(GAP_CLOUD_MAX, Math.max(GAP_CLOUD_MIN, quantile));
 }
 /** The oldest timestamp of a newest-first page, or null if the page is not ordered that way. */
 function oldestIfDescending(items) {
