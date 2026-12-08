@@ -12,16 +12,19 @@ use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 
+mod coalescing;
+pub use coalescing::{NetworkCost, Transport, optimize_block_ranges};
+
 mod camera;
 pub use camera::{
-    Camera3857, DEFAULT_GPU_BYTES, MeshLevel, MeshVertex, NativeView, TileMesh, plan_native_view,
-    plan_native_view_with_budget, plan_native_view_with_residency,
+    Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, MeshLevel, MeshVertex, NativeView, TileMesh,
+    plan_native_view, plan_native_view_with_budget, plan_native_view_with_residency,
 };
 mod grid;
 mod warp;
 use grid::{GeoGrid, SourceGrids, source_grids};
 mod native;
-pub use native::{NativeLevel, NativeTileSpec, resolve_common_grid};
+pub use native::{NativeLevel, NativeTileMode, NativeTileSpec, resolve_common_grid};
 
 #[derive(Debug, Error)]
 pub enum PlanError {
@@ -65,7 +68,7 @@ pub enum IfdChoice {
 }
 
 /// Binding of one expression input slot (`0, 1, ...`) to a `(source, ifd, band)`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputBinding {
     pub source: SourceId,
     pub ifd: u16,
@@ -156,11 +159,20 @@ pub struct PlannedUnit {
     /// Exact block-row dependencies.
     pub deps: Vec<BlockDep>,
     pub native_tile: Option<NativeTileSpec>,
+    pub histogram_only: bool,
     /// Present for reprojected/warped units; `None` for aligned zero-copy streaming units.
     pub warps: Option<Vec<UnitInputWarp>>,
 }
 
 impl PlannedUnit {
+    pub fn output_bytes(&self, format: PixelFormat) -> usize {
+        if self.histogram_only {
+            0
+        } else {
+            self.output_rect.area() as usize * format.bytes_per_pixel()
+        }
+    }
+
     /// Chunky inputs can bind distinct VM slots to the same physical block.
     pub fn block_keys(&self) -> BTreeSet<BlockKey> {
         self.deps.iter().map(|dep| dep.block).collect()
@@ -208,7 +220,8 @@ pub struct CoalescedRange {
 }
 
 /// Coalesce nearby byte ranges per source (mirrored from `cogzilla-io::coalesce_ranges`
-/// without async/`wasm-bindgen` dependencies).
+/// without async/`wasm-bindgen` dependencies). A compressed block is indivisible, so a
+/// block larger than the cap can serve contained blocks without extending the range.
 pub fn coalesce_block_ranges(
     mut reqs: Vec<CoalescedBlock>,
     gap_threshold: u64,
@@ -217,7 +230,8 @@ pub fn coalesce_block_ranges(
     if reqs.is_empty() {
         return Vec::new();
     }
-    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset));
+    // Process the outer block first even when a shorter alias has the smaller key.
+    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset, std::cmp::Reverse(r.len), r.key));
 
     let mut spans: Vec<CoalescedRange> = Vec::with_capacity(reqs.len());
     for r in reqs {
@@ -226,10 +240,9 @@ pub fn coalesce_block_ranges(
             if last.source == r.key.source {
                 let new_end = last.end.max(r_end);
                 let contained = r.offset >= last.start && r_end <= last.end;
-                if contained
-                    || (r.offset <= last.end.saturating_add(gap_threshold)
-                        && new_end.saturating_sub(last.start) <= max_span_bytes)
-                {
+                let extends_within_cap = r.offset <= last.end.saturating_add(gap_threshold)
+                    && new_end.saturating_sub(last.start) <= max_span_bytes;
+                if contained || extends_within_cap {
                     last.end = new_end;
                     last.blocks.push(r);
                     continue;
@@ -373,10 +386,11 @@ fn decoded_bytes(spec: BlockSpec) -> u128 {
 fn check_footprint(
     block_bytes: u128,
     rect: Rect,
-    format: PixelFormat,
+    format: Option<PixelFormat>,
     budget: usize,
 ) -> Result<(), PlanError> {
-    let needed = block_bytes + u128::from(rect.area()) * format.bytes_per_pixel() as u128;
+    let needed = block_bytes
+        + u128::from(rect.area()) * format.map_or(0, PixelFormat::bytes_per_pixel) as u128;
     if needed > budget as u128 {
         return Err(PlanError::BudgetInfeasible {
             needed: usize::try_from(needed).unwrap_or(usize::MAX),
@@ -501,7 +515,7 @@ impl Plan {
                     vis,
                     (clamped.x0, clamped.y0),
                     band_h,
-                    format,
+                    Some(format),
                     arena_budget,
                     None,
                 )?;
@@ -529,7 +543,7 @@ impl Plan {
         vis: Rect,
         origin: (u32, u32),
         band_h: u32,
-        format: PixelFormat,
+        format: Option<PixelFormat>,
         arena_budget: usize,
         native_tile: Option<NativeTileSpec>,
     ) -> Result<(), PlanError> {
@@ -623,6 +637,7 @@ impl Plan {
                 deps,
                 warps: None,
                 native_tile,
+                histogram_only: format.is_none(),
             });
             y = y_end;
         }
@@ -903,7 +918,7 @@ impl Plan {
                     });
                 }
 
-                check_footprint(min_unit_bytes, out_rect, format, arena_budget)?;
+                check_footprint(min_unit_bytes, out_rect, Some(format), arena_budget)?;
 
                 units.push(PlannedUnit {
                     id: unit_id,
@@ -911,6 +926,7 @@ impl Plan {
                     output_rect: out_rect,
                     deps,
                     native_tile: None,
+                    histogram_only: false,
                     warps: Some(warps),
                 });
             }

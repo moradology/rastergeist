@@ -13,22 +13,29 @@ use rg_expr::Program;
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{ColorRamp, Frame, Histogram, ResampleMode, RowView, SourceWindow, decode_sample_f64};
 use rg_plan::{
-    CoalescedBlock, InputBinding, MinSimReport, Plan, PlanError, ReprojTarget,
-    coalesce_block_ranges,
+    ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode, Plan,
+    PlanError, ReprojTarget, coalesce_block_ranges, optimize_block_ranges,
 };
 use thiserror::Error;
 
+mod first_paint;
+use first_paint::SplitBlock;
+
 mod native;
+use native::{HistogramCache, NativeHistogram};
+mod network;
 mod retention;
 pub use native::{NativeQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::RangeUse;
-pub use rg_plan::{Camera3857, NativeTileSpec};
+pub use rg_plan::{Camera3857, NativeTileSpec, NetworkCost, Transport};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
     #[error("expression input count does not match the supplied bindings")]
     InvalidInputs,
+    #[error("source {0:?} was replaced during the query")]
+    SourceReplaced(SourceId),
     #[error("format error: {0}")]
     Format(#[from] FormatError),
     #[error("plan error: {0}")]
@@ -62,7 +69,7 @@ pub struct Config {
     pub header_probe_bytes: u64,
     /// Maximum byte gap between two admitted blocks to merge into one coalesced HTTP GET.
     pub coalesce_max_gap_bytes: u64,
-    /// Maximum total span length of a single coalesced HTTP GET.
+    /// Maximum span of a merged block GET. An indivisible larger block may also serve contained ranges.
     pub coalesce_max_span_bytes: u64,
     /// Retain completed blocks in the engine-wide warm LRU cache across queries (default: true).
     pub retain_warm: bool,
@@ -122,7 +129,7 @@ pub struct QueryStats {
     pub peak_arena_bytes: usize,
     pub resolved_ifd: u16,
     pub min_sim: Option<MinSimReport>,
-    /// Final deterministically merged histogram (unit-index order) if requested.
+    /// Final histogram reduced in unit order for windows or physical tile/row order for cameras.
     pub histogram: Option<Histogram>,
 }
 
@@ -254,6 +261,7 @@ enum FetchKind {
         source: SourceId,
         offset: u64,
         buf: Vec<u8>,
+        len: u64,
     },
     /// A single HTTP range covering 1 or more coalesced blocks from the same source.
     /// Incoming chunks are demuxed directly into each block's streaming decoder; gap bytes
@@ -271,6 +279,23 @@ enum FetchKind {
 }
 
 impl FetchKind {
+    fn source(&self) -> SourceId {
+        match self {
+            Self::Metadata { source, .. } | Self::CoalescedBlocks { source, .. } => *source,
+        }
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        match self {
+            Self::Metadata { len, buf, .. } => len.saturating_sub(buf.len() as u64),
+            Self::CoalescedBlocks {
+                expected_end,
+                cursor,
+                ..
+            } => expected_end.saturating_sub(*cursor),
+        }
+    }
+
     fn is_background(&self) -> bool {
         matches!(
             self,
@@ -311,10 +336,16 @@ struct ActiveQuery {
     plan: Option<Plan>,
     pending_view: Option<Vec<u8>>,
     next_admit_idx: usize,
+    resident_candidates: BTreeSet<usize>,
+    prioritize_levels: bool,
     admitted_units: BTreeSet<UnitId>,
+    physical_offsets: BTreeSet<(SourceId, u64)>,
+    /// Exclusive coarse admission limit. Zero opens admission to fine units.
     underlay_units: usize,
+    awaiting_first_headers: Option<(FetchId, usize)>,
     completed_units: BTreeSet<UnitId>,
     ready_queue: VecDeque<UnitId>,
+    native_hist: Option<NativeHistogram>,
     hist_partials: BTreeMap<UnitId, Histogram>,
     stats: QueryStats,
     failed: Option<ExecError>,
@@ -323,6 +354,9 @@ struct ActiveQuery {
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
     cfg: Config,
+    network: network::Network,
+    fixed_coalescing: bool,
+    split_block: Option<SplitBlock>,
     native_gpu_bytes: u64,
     next_query_id: u32,
     next_fetch_id: u64,
@@ -331,6 +365,7 @@ pub struct Engine {
 
     /// Engine-wide metadata cache & sparse parsers.
     sources: BTreeMap<SourceId, CogIndex>,
+    level_boundaries: BTreeMap<SourceId, Vec<u64>>,
     validators: BTreeMap<SourceId, String>,
     meta_parsers: BTreeMap<SourceId, SparseCogParser>,
     pending_meta_sources: BTreeSet<SourceId>,
@@ -346,6 +381,8 @@ pub struct Engine {
 
     /// Active fetches & pending actions.
     fetches: BTreeMap<FetchId, FetchKind>,
+    pending_meta_ranges: VecDeque<(SourceId, u64, u64)>,
+    planned_ranges: VecDeque<CoalescedRange>,
     drain: Option<FetchId>,
     draining_enabled: bool,
     pending_actions: VecDeque<Action>,
@@ -353,6 +390,7 @@ pub struct Engine {
     /// Active query.
     query: Option<ActiveQuery>,
     native_stats: NativeStats,
+    histogram_cache: HistogramCache,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -360,16 +398,65 @@ pub struct Engine {
     warp_v_scratch: Vec<f32>,
 }
 
+fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
+    if cog.ifds.len() < 2 {
+        return Vec::new();
+    }
+    // Most COGs store each level in a disjoint region. For those, keep only
+    // one boundary per level and avoid allocating a second full tile index.
+    let mut extents: Vec<_> = cog
+        .ifds
+        .iter()
+        .filter_map(|meta| {
+            let mut offsets = meta
+                .tile_offsets
+                .iter()
+                .zip(&meta.tile_byte_counts)
+                .filter(|(_, len)| **len > 0)
+                .map(|(&offset, _)| offset);
+            let first = offsets.next()?;
+            Some(offsets.fold((first, first), |(lo, hi), off| (lo.min(off), hi.max(off))))
+        })
+        .collect();
+    extents.sort_unstable();
+    if extents.windows(2).all(|pair| pair[0].1 < pair[1].0) {
+        return extents.into_iter().skip(1).map(|(lo, _)| lo).collect();
+    }
+
+    let mut offsets: Vec<_> = cog
+        .ifds
+        .iter()
+        .enumerate()
+        .flat_map(|(ifd, meta)| {
+            meta.tile_offsets
+                .iter()
+                .zip(&meta.tile_byte_counts)
+                .filter(|(_, len)| **len > 0)
+                .map(move |(&offset, _)| (offset, ifd))
+        })
+        .collect();
+    offsets.sort_unstable();
+    offsets
+        .windows(2)
+        .filter(|pair| pair[0].1 != pair[1].1)
+        .map(|pair| pair[1].0)
+        .collect()
+}
+
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg,
+            network: network::Network::default(),
+            fixed_coalescing: false,
+            split_block: None,
             native_gpu_bytes: rg_plan::DEFAULT_GPU_BYTES,
             next_query_id: 1,
             next_fetch_id: 1,
             next_frag_token: 1,
             tick: 0,
             sources: BTreeMap::new(),
+            level_boundaries: BTreeMap::new(),
             validators: BTreeMap::new(),
             meta_parsers: BTreeMap::new(),
             pending_meta_sources: BTreeSet::new(),
@@ -381,11 +468,14 @@ impl Engine {
             frag_buf_pool: Vec::new(),
             pool_bytes: 0,
             fetches: BTreeMap::new(),
+            pending_meta_ranges: VecDeque::new(),
+            planned_ranges: VecDeque::new(),
             drain: None,
             draining_enabled: true,
             pending_actions: VecDeque::new(),
             query: None,
             native_stats: NativeStats::default(),
+            histogram_cache: HistogramCache::default(),
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -393,7 +483,42 @@ impl Engine {
     }
 
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
-        self.sources.insert(source, index);
+        self.level_boundaries.remove(&source);
+        if self.sources.insert(source, index).is_some() {
+            if let Some(q) = &self.query
+                && q.inputs.iter().any(|i| i.source == source)
+            {
+                let query = q.id;
+                self.teardown_active_query();
+                self.pending_actions.push_back(Action::Failed {
+                    query,
+                    err: ExecError::SourceReplaced(source),
+                });
+            }
+            self.histogram_cache.invalidate(source);
+            self.validators.remove(&source);
+            // Retained or draining GETs for the old revision must not feed new decoders.
+            let stale: Vec<_> = self
+                .fetches
+                .iter()
+                .filter(|(_, f)| f.source() == source)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in stale {
+                self.discard_fetch(id, true);
+            }
+            if self.split_block_key().is_some_and(|k| k.source == source) {
+                self.clear_split_block();
+            }
+            self.blocks.retain(|key, block| {
+                if key.source != source {
+                    return true;
+                }
+                Self::release_arena_bytes(&mut self.arena_used, block.state.allocated_bytes());
+                false
+            });
+            self.assert_arena_accounting();
+        }
     }
 
     pub fn arena_used(&self) -> usize {
@@ -414,7 +539,8 @@ impl Engine {
                 .map(|b| b.state.allocated_bytes())
                 .sum::<usize>()
                 + self.unreleased_frags.values().sum::<usize>()
-                + self.pool_bytes,
+                + self.pool_bytes
+                + self.split_block_bytes(),
         );
     }
 
@@ -443,8 +569,31 @@ impl Engine {
         self.native_gpu_bytes = bytes;
     }
 
-    /// Tune range coalescing, concurrency, and metadata probe size for the active transport
-    /// (e.g. aggressive gap/span coalescing on HTTP/1.1 S3 vs tighter gaps on HTTP/2+ multiplexed origins).
+    /// Associate a source with its host-assigned origin and update that pool's transport.
+    /// All sources on the origin share its timing estimates. The current manual or
+    /// adaptive coalescing policy is preserved.
+    pub fn set_transport(&mut self, source: SourceId, origin: u32, transport: Transport) {
+        self.network.configure(source, origin, transport);
+    }
+
+    /// Resume cost-based scheduling with the current limits and learned origin estimates.
+    pub fn use_adaptive_coalescing(&mut self) {
+        self.fixed_coalescing = false;
+    }
+
+    pub fn network_estimate(&self, source: SourceId) -> Option<NetworkCost> {
+        self.network
+            .origin(source)
+            .map(|origin| self.network.estimate(origin))
+    }
+
+    /// Supply request-to-first-byte RTT and monotonic body start/end timestamps
+    /// before fetch_end. Stale fetch IDs and unreliable short samples are ignored.
+    pub fn observe_fetch(&mut self, id: FetchId, rtt_ms: u32, start_ms: u64, end_ms: u64) {
+        self.network.observe(id, rtt_ms, start_ms, end_ms);
+    }
+
+    /// Switch all sources back to explicit gap, span, concurrency, and probe limits.
     pub fn set_coalescing(
         &mut self,
         max_gap_bytes: u64,
@@ -452,8 +601,12 @@ impl Engine {
         max_inflight: usize,
         header_probe_bytes: u64,
     ) {
+        self.fixed_coalescing = true;
+        if let Some(q) = &mut self.query {
+            q.awaiting_first_headers = None;
+        }
         self.cfg.coalesce_max_gap_bytes = max_gap_bytes;
-        self.cfg.coalesce_max_span_bytes = max_span_bytes.max(64 * 1024);
+        self.cfg.coalesce_max_span_bytes = max_span_bytes;
         self.cfg.max_inflight_fetches = max_inflight.max(1);
         if header_probe_bytes >= 16 * 1024 {
             self.cfg.header_probe_bytes = header_probe_bytes;
@@ -505,13 +658,26 @@ impl Engine {
         program: Program,
         have: Vec<(u16, u32, u32)>,
     ) -> QueryId {
+        self.submit_native_camera_with_histogram(inputs, camera, program, have, None)
+    }
+
+    /// Optionally count expression results at visible native pixel centers of the resolved IFD.
+    /// Resident tiles contribute analytics without emitting display strips.
+    pub fn submit_native_camera_with_histogram(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<(u16, u32, u32)>,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
         self.start_query(
             inputs,
             program,
             OutputSpec {
                 format: PixelFormat::R32ui,
                 ramp: None,
-                histogram: None,
+                histogram,
             },
             ResampleMode::Nearest,
             Target::Camera { camera, have },
@@ -527,7 +693,8 @@ impl Engine {
             .flat_map(|q| {
                 q.plan.iter().flat_map(|plan| &plan.units).filter_map(|u| {
                     let t = u.native_tile?;
-                    (u.output_rect.y1 == t.valid_rect.height()
+                    (!u.histogram_only
+                        && u.output_rect.y1 == t.valid_rect.height()
                         && q.completed_units.contains(&u.id)
                         && u.deps.iter().all(|d| {
                             self.blocks
@@ -592,10 +759,15 @@ impl Engine {
             plan: None,
             pending_view: None,
             next_admit_idx: 0,
+            resident_candidates: BTreeSet::new(),
+            prioritize_levels: false,
             admitted_units: BTreeSet::new(),
+            physical_offsets: BTreeSet::new(),
             underlay_units: 0,
+            awaiting_first_headers: None,
             completed_units: BTreeSet::new(),
             ready_queue: VecDeque::new(),
+            native_hist: None,
             hist_partials: BTreeMap::new(),
             stats,
             failed,
@@ -609,6 +781,16 @@ impl Engine {
             self.reconcile_ranges();
         }
         id
+    }
+
+    fn release_dispatch(&mut self, id: FetchId) {
+        if let Some(q) = &mut self.query {
+            if q.awaiting_first_headers
+                .is_some_and(|(first, _)| first == id)
+            {
+                q.awaiting_first_headers = None;
+            }
+        }
     }
 
     /// Validate HTTP response headers against the strict range & validator-pinning contract.
@@ -646,6 +828,8 @@ impl Engine {
                 ));
             }
         }
+        self.release_dispatch(id);
+        self.network.begin(id, source);
         Ok(())
     }
 
@@ -655,6 +839,8 @@ impl Engine {
     /// block's `StreamBlockDecoder::push_bytes` and gap bytes are discarded in O(1).
     /// Blocks complete and advance row watermarks *mid-response* while later blocks are still in flight.
     pub fn ingest_bytes(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
+        self.release_dispatch(id);
+        self.network.ingest(id, chunk.len());
         let is_meta = matches!(self.fetches.get(&id), Some(FetchKind::Metadata { .. }));
         if is_meta {
             if let Some(FetchKind::Metadata { buf, .. }) = self.fetches.get_mut(&id) {
@@ -678,10 +864,13 @@ impl Engine {
         Ok(())
     }
 
+    /// Demux one chunk of a coalesced GET into each overlapping block decoder.
+    /// Gap bytes are discarded in O(1).
     fn ingest_blocks(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
-        let (overlaps, finished, background) = {
+        let (chunk_start, overlaps, background) = {
             let Some(FetchKind::CoalescedBlocks {
                 cursor,
+                expected_end,
                 blocks,
                 finished,
                 usage,
@@ -691,10 +880,17 @@ impl Engine {
                 return Ok(());
             };
             let chunk_start = *cursor;
-            let chunk_end = chunk_start + (chunk.len() as u64);
+            let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
+            if chunk_end > *expected_end {
+                return Err(ExecError::RangeContract(
+                    id,
+                    "body exceeds requested range".into(),
+                ));
+            }
             *cursor = chunk_end;
 
-            let mut overlaps: Vec<(usize, BlockKey, usize, usize, bool)> = Vec::new();
+            // (index, key, slice start, slice end, finishes block, finishes this GET's share)
+            let mut overlaps: Vec<(usize, BlockKey, usize, usize, bool, bool)> = Vec::new();
             for (idx, blk) in blocks.iter().enumerate() {
                 if finished[idx] {
                     continue;
@@ -707,10 +903,12 @@ impl Engine {
                     let s = (ov_start - chunk_start) as usize;
                     let e = (ov_end - chunk_start) as usize;
                     let completes_now = chunk_end >= blk_end;
-                    overlaps.push((idx, blk.key, s, e, completes_now));
+                    // A first-paint prefix GET owns only part of its block.
+                    let share_done = chunk_end >= blk_end.min(*expected_end);
+                    overlaps.push((idx, blk.key, s, e, completes_now, share_done));
                 }
             }
-            (overlaps, finished, matches!(usage, RangeUse::Detached))
+            (chunk_start, overlaps, matches!(usage, RangeUse::Detached))
         };
 
         if !background && let Some(q) = self.query.as_mut() {
@@ -718,62 +916,28 @@ impl Engine {
         }
 
         let mut advanced_keys = Vec::new();
-        for (idx, key, s, e, completes_now) in overlaps {
-            let mut wm_advanced = false;
-            if let Some(cb) = self.blocks.get_mut(&key) {
-                cb.bytes_seen += (e - s) as u64;
-                self.tick += 1;
-                cb.last_ingest = self.tick;
-                let prev_wm = cb.state.watermark();
-                if let BlockState::Decoding { decoder, .. } = &mut cb.state {
-                    let decoded = decoder.push_bytes(&chunk[s..e]).and_then(|wm| {
-                        if completes_now {
-                            decoder.finish()
-                        } else {
-                            Ok(wm)
-                        }
-                    });
-                    let new_wm = match decoded {
-                        Ok(wm) => wm,
-                        Err(err) => {
-                            if !background && let Some(q) = self.query.as_mut() {
-                                q.failed = Some(ExecError::FetchFailed(id, err.to_string()));
-                            }
-                            self.discard_fetch(id, true);
-                            return Err(ExecError::Format(err));
-                        }
-                    };
-                    if new_wm > prev_wm {
-                        wm_advanced = true;
+        for (idx, key, s, e, completes_now, share_done) in overlaps {
+            let advanced = match self.ingest_block_slice(
+                key,
+                chunk_start + s as u64,
+                &chunk[s..e],
+                completes_now,
+            ) {
+                Ok(advanced) => advanced,
+                Err(err) => {
+                    if !background && let Some(q) = self.query.as_mut() {
+                        q.failed = Some(ExecError::FetchFailed(id, err.to_string()));
                     }
+                    self.discard_fetch(id, true);
+                    return Err(ExecError::Format(err));
                 }
-                if completes_now && matches!(cb.state, BlockState::Decoding { .. }) {
-                    let cur_spec = cb.state.spec();
-                    if let BlockState::Decoding {
-                        decoder,
-                        allocated_bytes,
-                    } = std::mem::replace(
-                        &mut cb.state,
-                        BlockState::Complete {
-                            spec: cur_spec,
-                            buf: Vec::new(),
-                            allocated_bytes: 0,
-                        },
-                    ) {
-                        let spec = decoder.spec();
-                        let buf = decoder.into_buffer();
-                        cb.state = BlockState::Complete {
-                            spec,
-                            buf,
-                            allocated_bytes,
-                        };
-                    }
-                }
-            }
-            if completes_now {
+            };
+            if share_done
+                && let Some(FetchKind::CoalescedBlocks { finished, .. }) = self.fetches.get_mut(&id)
+            {
                 finished[idx] = true;
             }
-            if wm_advanced || completes_now {
+            if advanced {
                 advanced_keys.push(key);
             }
         }
@@ -792,8 +956,59 @@ impl Engine {
         Ok(())
     }
 
+    fn decode_block_chunk(
+        &mut self,
+        key: BlockKey,
+        data: &[u8],
+        completes_now: bool,
+    ) -> Result<bool, FormatError> {
+        let mut wm_advanced = false;
+        if let Some(cb) = self.blocks.get_mut(&key) {
+            cb.bytes_seen += data.len() as u64;
+            self.tick += 1;
+            cb.last_ingest = self.tick;
+            let prev_wm = cb.state.watermark();
+            if let BlockState::Decoding { decoder, .. } = &mut cb.state {
+                let new_wm = decoder.push_bytes(data).and_then(|wm| {
+                    if completes_now {
+                        decoder.finish()
+                    } else {
+                        Ok(wm)
+                    }
+                })?;
+                if new_wm > prev_wm {
+                    wm_advanced = true;
+                }
+            }
+            if completes_now && matches!(cb.state, BlockState::Decoding { .. }) {
+                let cur_spec = cb.state.spec();
+                if let BlockState::Decoding {
+                    decoder,
+                    allocated_bytes,
+                } = std::mem::replace(
+                    &mut cb.state,
+                    BlockState::Complete {
+                        spec: cur_spec,
+                        buf: Vec::new(),
+                        allocated_bytes: 0,
+                    },
+                ) {
+                    let spec = decoder.spec();
+                    let buf = decoder.into_buffer();
+                    cb.state = BlockState::Complete {
+                        spec,
+                        buf,
+                        allocated_bytes,
+                    };
+                }
+            }
+        }
+        Ok(wm_advanced || completes_now)
+    }
+
     /// Signal completion (or failure) of an in-flight fetch.
     pub fn fetch_end(&mut self, id: FetchId, result: Result<(), String>) {
+        self.release_dispatch(id);
         let Some(kind) = self.fetches.get(&id) else {
             return;
         };
@@ -829,17 +1044,21 @@ impl Engine {
             {
                 q.failed = Some(err);
             }
+            // Also retires the network sample as unsuccessful.
             self.discard_fetch(id, false);
             return;
         }
         if self.drain == Some(id) {
             self.drain = None;
         }
+        // Only complete bodies feed the per-origin bandwidth estimate.
+        self.network.end(id, true);
         // ingest_bytes finalized each decoder exactly at its block boundary.
         if let Some(FetchKind::Metadata {
             source,
             offset,
             buf,
+            ..
         }) = self.fetches.remove(&id)
             && let Some(parser) = self.meta_parsers.get_mut(&source)
         {
@@ -922,7 +1141,13 @@ impl Engine {
     fn prepare_plan(&mut self) {
         let Some(q) = self.query.as_mut() else { return };
         let mut manifest = None;
-        let plan_res = match &q.target {
+        let adaptive = !self.fixed_coalescing
+            && q.inputs
+                .iter()
+                .any(|i| self.network.origin(i.source).is_some());
+        q.prioritize_levels = matches!(q.target, Target::Camera { .. })
+            || adaptive && matches!(q.target, Target::Native { .. });
+        let plan_res = match &mut q.target {
             Target::Camera { camera, have } => rg_plan::plan_native_view_with_residency(
                 &self.sources,
                 &q.inputs,
@@ -930,7 +1155,7 @@ impl Engine {
                 self.native_gpu_bytes,
                 have,
             )
-            .and_then(|view| {
+            .and_then(|mut view| {
                 self.native_stats.tiles_visible = view.tiles.len() as u64;
                 self.native_stats.mesh_verts =
                     view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
@@ -940,16 +1165,45 @@ impl Engine {
                     .map(|t| (t.indices.len() / 3) as u64)
                     .sum();
                 self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
-                self.native_stats.proj_points = view.proj_points;
                 let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                let plan = Plan::build_native_rows(
+                if let Some(bins) = q.output.histogram {
+                    // Underlay tiles get empty masks, so coarse units never count.
+                    let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
+                    let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
+                        self.histogram_cache.select(
+                            &q.inputs,
+                            &q.program,
+                            bins,
+                            self.cfg.streaming_band_rows,
+                        )
+                    });
+                    q.native_hist = Some(NativeHistogram::new(
+                        masks,
+                        &tiles,
+                        &mut self.histogram_cache,
+                        layer,
+                    ));
+                }
+                self.native_stats.proj_points = view.proj_points;
+                let resident: BTreeSet<_> = have.iter().copied().collect();
+                let plan = Plan::build_selected_native_rows(
                     &self.sources,
                     &q.inputs,
                     &tiles,
-                    have,
                     self.cfg.streaming_band_rows,
                     q.output.format,
                     self.cfg.arena_bytes,
+                    |t| {
+                        if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
+                            NativeTileMode::Display
+                        } else if q.native_hist.as_ref().is_some_and(|h| {
+                            !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
+                        }) {
+                            NativeTileMode::HistogramOnly
+                        } else {
+                            NativeTileMode::Skip
+                        }
+                    },
                 )?;
                 q.underlay_units = plan
                     .units
@@ -967,8 +1221,24 @@ impl Engine {
                 have,
                 band_rows,
             } => {
+                // Establish coarse-first admission before computing liveness. Preserve
+                // caller order within each level, even when IFD indices are unordered.
+                if let Some(cog) = q
+                    .inputs
+                    .first()
+                    .filter(|_| adaptive)
+                    .and_then(|i| self.sources.get(&i.source))
+                {
+                    tiles.sort_by_key(|tile| {
+                        let area = cog
+                            .ifds
+                            .get(usize::from(tile.primary_ifd))
+                            .map(|ifd| u64::from(ifd.width) * u64::from(ifd.height));
+                        (area, tile.primary_ifd)
+                    });
+                }
                 self.native_stats.tiles_visible = tiles.len() as u64;
-                Plan::build_native_rows(
+                let plan = Plan::build_native_rows(
                     &self.sources,
                     &q.inputs,
                     tiles,
@@ -976,7 +1246,20 @@ impl Engine {
                     *band_rows,
                     q.output.format,
                     self.cfg.arena_bytes,
-                )
+                );
+                if adaptive {
+                    if let (Ok(plan), Some(finest)) = (&plan, tiles.last()) {
+                        q.underlay_units = plan
+                            .units
+                            .iter()
+                            .take_while(|unit| {
+                                unit.native_tile
+                                    .is_some_and(|t| t.primary_ifd != finest.primary_ifd)
+                            })
+                            .count();
+                    }
+                }
+                plan
             }
             Target::Window {
                 reproj: Some(target),
@@ -1023,10 +1306,39 @@ impl Engine {
             .as_ref()
             .and_then(|m| m.resolved_ifds.first().copied())
             .unwrap_or_else(|| q.inputs.first().map_or(0, |i| i.ifd));
+        // GPU-resident and off-screen tiles have no plan units. Keep a
+        // sparse index of physical IFD transitions for those gaps too.
+        if adaptive {
+            for input in &q.inputs {
+                if let Some(cog) = self.sources.get(&input.source) {
+                    self.level_boundaries
+                        .entry(input.source)
+                        .or_insert_with(|| physical_level_boundaries(cog));
+                }
+            }
+        }
         for (key, pb) in &plan.blocks {
+            if q.prioritize_levels {
+                q.physical_offsets.insert((key.source, pb.offset));
+            }
             if let Some(cb) = self.blocks.get_mut(key) {
                 cb.remaining_uses = pb.total_uses;
             }
+        }
+        if !self.blocks.is_empty() {
+            q.resident_candidates.extend(
+                plan.units
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, unit)| {
+                        unit.deps.iter().all(|dep| {
+                            self.blocks
+                                .get(&dep.block)
+                                .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                        })
+                    })
+                    .map(|(index, _)| index),
+            );
         }
         q.plan = Some(plan);
         if let Some((ifd, blob)) = manifest {
@@ -1059,6 +1371,11 @@ impl Engine {
                     self.pending_meta_sources.remove(&source);
                     continue;
                 }
+                if self.pending_meta_ranges.iter().any(|r| r.0 == source)
+                    || self.fetches.values().any(|f| f.source() == source)
+                {
+                    continue;
+                }
                 let Some(parser) = self.meta_parsers.get_mut(&source) else {
                     continue;
                 };
@@ -1075,24 +1392,7 @@ impl Engine {
                             if len == 0 {
                                 continue;
                             }
-                            let fid = self.alloc_fetch_id();
-                            self.fetches.insert(
-                                fid,
-                                FetchKind::Metadata {
-                                    source,
-                                    offset: start,
-                                    buf: Vec::with_capacity(len as usize),
-                                },
-                            );
-                            self.pending_actions.push_back(Action::Fetch {
-                                id: fid,
-                                source,
-                                offset: start,
-                                len,
-                            });
-                        }
-                        if let Some(act) = self.pending_actions.pop_front() {
-                            return act;
+                            self.pending_meta_ranges.push_back((source, start, len));
                         }
                     }
                     Err(e) => {
@@ -1105,6 +1405,35 @@ impl Engine {
                     }
                 }
             }
+        }
+
+        if !self.pending_meta_ranges.is_empty() {
+            if let Some(idx) = self
+                .pending_meta_ranges
+                .iter()
+                .position(|r| self.can_dispatch(r.0))
+            {
+                let (source, offset, len) = self.pending_meta_ranges.remove(idx).unwrap();
+                self.preempt_drain_for(source);
+                let id = self.alloc_fetch_id();
+                self.fetches.insert(
+                    id,
+                    FetchKind::Metadata {
+                        source,
+                        offset,
+                        len,
+                        buf: Vec::with_capacity(len as usize),
+                    },
+                );
+                self.pending_actions.push_back(Action::Fetch {
+                    id,
+                    source,
+                    offset,
+                    len,
+                });
+                return self.pending_actions.pop_front().unwrap();
+            }
+            return Action::Idle;
         }
 
         if self
@@ -1131,42 +1460,67 @@ impl Engine {
             return Action::NativeView(blob);
         }
 
-        // Phase 3: Atomic consumer-side admission + streaming range coalescing.
-        if let Err(err) = self.admit_units() {
-            let query = self.query.as_ref().unwrap().id;
-            self.teardown_active_query();
-            return Action::Failed { query, err };
-        }
-        if let Some(act) = self.pending_actions.pop_front() {
-            return act;
+        let mut remaining = budget.0;
+        loop {
+            // Phase 3: Atomic consumer-side admission + streaming range coalescing.
+            if let Err(err) = self.admit_units() {
+                let query = self.query.as_ref().unwrap().id;
+                self.teardown_active_query();
+                return Action::Failed { query, err };
+            }
+            self.isolate_first_paint();
+            // Admission or dispatch may preempt the speculative drain. Hand its Cancel
+            // to the host before the GET that needs the freed connection.
+            if let Some(act) = self.dispatch_range() {
+                self.pending_actions.push_back(act);
+            }
+            if let Some(act) = self.pending_actions.pop_front() {
+                return act;
+            }
+            // The network is occupied or waiting for headers. Use the CPU budget now.
+            if remaining == 0 {
+                break;
+            }
+            match self.execute_next_ready_unit(&mut remaining) {
+                // A histogram-only unit consumed budget without emitting an
+                // output. Admission and completion still run on this poll.
+                Some(Action::Yield) => continue,
+                Some(action) => return action,
+                None => break,
+            }
         }
 
-        // Phase 4: Execute next ready unit.
+        let has_ready = self
+            .query
+            .as_ref()
+            .is_some_and(|q| !q.ready_queue.is_empty());
+        if remaining == 0 && has_ready {
+            return Action::Yield;
+        }
         if budget.0 == 0 {
-            let has_ready = self
-                .query
-                .as_ref()
-                .is_some_and(|q| !q.ready_queue.is_empty());
-            return if has_ready { Action::Yield } else { Action::Idle };
+            return Action::Idle;
         }
 
-        if let Some(emit_action) = self.execute_next_ready_unit() {
-            return emit_action;
-        }
-
-        // Phase 5: Completion + deterministic unit-index histogram merge.
+        // Phase 4: Completion and deterministic histogram reduction.
         let is_done = self.query.as_ref().is_some_and(|q| {
             q.plan
                 .as_ref()
                 .is_some_and(|p| q.completed_units.len() == p.units.len())
         });
-        if is_done && self.fetches.values().all(FetchKind::is_background) {
+        if is_done
+            && self.planned_ranges.is_empty()
+            && self.fetches.values().all(FetchKind::is_background)
+        {
             let mut q = self.query.take().unwrap();
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let Some((hmin, hmax, hbins)) = q.output.histogram {
                 let mut merged = Histogram::new(hmin, hmax, hbins);
-                for partial in q.hist_partials.values() {
-                    merged.merge(partial);
+                if let Some(native) = q.native_hist {
+                    native.finish(&mut self.histogram_cache, &mut merged);
+                } else {
+                    for partial in q.hist_partials.values() {
+                        merged.merge(partial);
+                    }
                 }
                 q.stats.histogram = Some(merged);
             }
@@ -1194,56 +1548,112 @@ impl Engine {
     }
 
     fn admit_units(&mut self) -> Result<(), ExecError> {
-        let mut to_fetch: Vec<CoalescedBlock> = Vec::new();
+        let mut batches: Vec<(Option<u16>, Vec<CoalescedBlock>)> = Vec::new();
+        let mut block_count = 0;
+        // A speculative drain never blocks admission. dispatch_range preempts it
+        // when its connection is needed.
         let foreground = self.fetches.len().saturating_sub(usize::from(self.drain.is_some()));
-        let max_new_fetches = self.cfg.max_inflight_fetches.saturating_sub(foreground);
+        let max_new_fetches = self
+            .cfg
+            .max_inflight_fetches
+            .saturating_sub(foreground + self.planned_ranges.len());
+
+        // Let fine handshakes overlap the last coarse body only after first paint
+        // and after admitting every dependency of the underlay.
+        if self.query.as_ref().is_some_and(|q| {
+            q.underlay_units > 0
+                && q.next_admit_idx == q.underlay_units
+                && !q.completed_units.is_empty()
+        }) && self.can_pipeline_underlay_tail()
+        {
+            self.query.as_mut().unwrap().underlay_units = 0;
+        }
 
         // Admit units atomically while arena has room, collecting newly needed blocks for coalescing.
-        let max_blocks_this_wave = max_new_fetches * 8;
-        loop {
-            let (unit_id, order_idx, missing_blocks, frag_bytes, all_deps) = {
-                let Some(q) = self.query.as_ref() else {
-                    break;
+        let max_blocks_this_wave = max_new_fetches.saturating_mul(8);
+        'admit: loop {
+            let (index, unit_id, order_idx, level, missing, headroom, all_deps) = {
+                let Some(q) = self.query.as_mut() else { break };
+                let Some(plan) = q.plan.as_ref() else { break };
+                let limit = if q.completed_units.len() < q.underlay_units {
+                    q.underlay_units
+                } else {
+                    plan.units.len()
                 };
-                let Some(plan) = q.plan.as_ref() else {
-                    break;
-                };
-                // Finish coarse coverage before fine ranges compete for bandwidth.
-                if q.next_admit_idx == q.underlay_units
-                    && q.completed_units.len() < q.underlay_units
-                {
+                if q.next_admit_idx >= limit {
                     break;
                 }
-                if q.next_admit_idx >= plan.units.len() {
-                    break;
+                let next = &plan.units[q.next_admit_idx];
+                if q.admitted_units.contains(&next.id) || q.completed_units.contains(&next.id) {
+                    q.next_admit_idx += 1;
+                    continue;
                 }
-                let unit = &plan.units[q.next_admit_idx];
-                let all_deps = unit.block_keys();
-                let missing = all_deps
-                    .iter()
-                    .filter(|key| !self.blocks.contains_key(key))
+                // A cold dependency at the admission frontier must not hide a
+                // later cached tile while physical reads are queued.
+                let candidate = q
+                    .resident_candidates
+                    .first()
                     .copied()
-                    .collect::<Vec<_>>();
-                let frag_bytes =
-                    (unit.output_rect.area() as usize) * q.output.format.bytes_per_pixel();
-                (unit.id, unit.order_idx, missing, frag_bytes, all_deps)
+                    .filter(|&index| !self.planned_ranges.is_empty() && index < limit);
+                let index = candidate.unwrap_or(q.next_admit_idx);
+                let unit = &plan.units[index];
+                if candidate.is_some()
+                    && !unit.deps.iter().all(|dep| {
+                        self.blocks
+                            .get(&dep.block)
+                            .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                    })
+                {
+                    q.resident_candidates.remove(&index);
+                    continue;
+                }
+                let all_deps = unit.block_keys();
+                let mut missing = Vec::new();
+                for key in all_deps.iter().filter(|key| !self.blocks.contains_key(key)) {
+                    if block_count >= max_blocks_this_wave {
+                        break 'admit;
+                    }
+                    let pb = &plan.blocks[key];
+                    let pos = pb
+                        .use_positions
+                        .partition_point(|&idx| idx < unit.order_idx);
+                    let remaining = &pb.use_positions[pos..];
+                    let uses = if q.completed_units.is_empty() {
+                        remaining.len()
+                    } else {
+                        remaining
+                            .iter()
+                            .filter(|&&i| !q.completed_units.contains(&plan.units[i].id))
+                            .count()
+                    } as u32;
+                    missing.push((
+                        CoalescedBlock {
+                            key: *key,
+                            offset: pb.offset,
+                            len: pb.compressed_len,
+                        },
+                        pb.spec,
+                        uses,
+                    ));
+                }
+                let frag_bytes = unit.output_bytes(q.output.format);
+                (
+                    index,
+                    unit.id,
+                    unit.order_idx,
+                    unit.native_tile
+                        .filter(|_| q.prioritize_levels)
+                        .map(|t| t.primary_ifd),
+                    missing,
+                    frag_bytes.max(q.largest_admitted_output),
+                    all_deps,
+                )
             };
 
-            if !missing_blocks.is_empty() && to_fetch.len() >= max_blocks_this_wave {
-                break;
-            }
-            let needed_block_bytes: usize = {
-                let plan = self.query.as_ref().unwrap().plan.as_ref().unwrap();
-                missing_blocks
-                    .iter()
-                    .try_fold(0usize, |sum, k| {
-                        sum.checked_add(plan.blocks[k].spec.total_decoded_bytes()?)
-                            .ok_or(FormatError::BlockTooLarge)
-                    })?
-            };
-            // Execution is serial: reserving every future strip here would starve unrelated
-            // tiles of fetch capacity. Allow one output alongside all pinned physical blocks.
-            let headroom = frag_bytes.max(self.query.as_ref().unwrap().largest_admitted_output);
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _)| {
+                sum.checked_add(spec.total_decoded_bytes()?)
+                    .ok_or(FormatError::BlockTooLarge)
+            })?;
             let total_needed = needed_block_bytes.saturating_add(headroom);
 
             // Protect this unit's already-resident deps so eviction never drops a block we assume is present!
@@ -1253,20 +1663,13 @@ impl Engine {
                 }
             }
 
-            for key in missing_blocks {
-                let (pb_offset, pb_len, pb_spec, remaining_from_here) = {
-                    let plan = self.query.as_ref().unwrap().plan.as_ref().unwrap();
-                    let pb = &plan.blocks[&key];
-                    let pos = pb.use_positions.partition_point(|&idx| idx < order_idx);
-                    let rem = (pb.use_positions.len() - pos) as u32;
-                    (pb.offset, pb.compressed_len, pb.spec, rem)
-                };
+            for (block, pb_spec, remaining_from_here) in missing {
                 let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
                 let decoder = StreamBlockDecoder::with_buffer(pb_spec, buf)?;
                 self.tick += 1;
                 self.blocks.insert(
-                    key,
+                    block.key,
                     CachedBlock {
                         bytes_seen: 0,
                         last_ingest: 0,
@@ -1281,15 +1684,15 @@ impl Engine {
                 );
                 self.arena_used += alloc_bytes;
                 self.arena_peak = self.arena_peak.max(self.arena_used);
-                to_fetch.push(CoalescedBlock {
-                    key,
-                    offset: pb_offset,
-                    len: pb_len,
-                });
+                if let Some((_, batch)) = batches.last_mut().filter(|(class, _)| *class == level) {
+                    batch.push(block);
+                } else {
+                    batches.push((level, vec![block]));
+                }
+                block_count += 1;
                 if let Some(q) = self.query.as_mut() {
                     q.stats.blocks_fetched += 1;
-                    q.stats.peak_arena_bytes =
-                        q.stats.peak_arena_bytes.max(self.arena_used);
+                    q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
                 }
             }
 
@@ -1301,40 +1704,33 @@ impl Engine {
                 }
             }
 
-            let is_ready_now = {
-                let q = self.query.as_mut().unwrap();
-                q.largest_admitted_output = q.largest_admitted_output.max(frag_bytes);
+            let Some(q) = self.query.as_mut() else { break };
+            let Some(plan) = q.plan.as_ref() else { break };
+            q.largest_admitted_output = headroom;
+            if index == q.next_admit_idx {
                 q.next_admit_idx += 1;
-                q.admitted_units.insert(unit_id);
-                let plan = q.plan.as_ref().unwrap();
-                let unit = &plan.units[unit_id.0 as usize];
-                unit.deps.iter().all(|dep| {
-                    self.blocks
-                        .get(&dep.block)
-                        .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
-                })
-            };
-
-            if is_ready_now {
-                if let Some(q) = self.query.as_mut() {
-                    q.ready_queue.push_back(unit_id);
-                }
+            }
+            q.resident_candidates.remove(&index);
+            q.admitted_units.insert(unit_id);
+            if plan.units[index].deps.iter().all(|dep| {
+                self.blocks
+                    .get(&dep.block)
+                    .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+            }) {
+                q.ready_queue.push_back(unit_id);
             }
         }
 
-        // Coalesce newly admitted blocks per source into merged streaming HTTP ranges!
-        if !to_fetch.is_empty() {
-            let mut spans = coalesce_block_ranges(
-                to_fetch,
-                self.cfg.coalesce_max_gap_bytes,
-                self.cfg.coalesce_max_span_bytes,
-            );
-            if let Some(q) = self
+        // Each batch is a single primary level in coarse-first admission order.
+        for (_, blocks) in batches {
+            let mut spans = self.schedule_ranges(blocks);
+            if let Some(plan) = self
                 .query
                 .as_ref()
-                .filter(|q| matches!(q.target, Target::Camera { .. }))
+                .filter(|q| q.prioritize_levels)
+                .and_then(|q| q.plan.as_ref())
             {
-                let blocks = &q.plan.as_ref().unwrap().blocks;
+                let blocks = &plan.blocks;
                 spans.sort_by_key(|s| {
                     s.blocks
                         .iter()
@@ -1342,40 +1738,231 @@ impl Engine {
                         .min()
                 });
             }
-            if let Some(id) = self.drain
-                && self.fetches.len() + spans.len() > self.cfg.max_inflight_fetches
-            {
-                self.discard_fetch(id, true);
+            self.planned_ranges.extend(spans);
+        }
+        Ok(())
+    }
+
+    fn can_pipeline_underlay_tail(&self) -> bool {
+        if self.fixed_coalescing || !self.planned_ranges.is_empty() {
+            return false;
+        }
+        // A speculative drain is preempted by the next dispatch, so only the
+        // query's own GETs decide whether the coarse tail is the last one.
+        let mut foreground = self.fetches.values().filter(|f| !f.is_background());
+        let (Some(FetchKind::CoalescedBlocks {
+            source,
+            start,
+            cursor,
+            expected_end,
+            ..
+        }), None) = (foreground.next(), foreground.next())
+        else {
+            return false;
+        };
+        cursor > start
+            && self.can_dispatch(*source)
+            && self
+                .network
+                .underlay_tail_bytes(*source)
+                .is_some_and(|limit| expected_end - cursor <= limit)
+    }
+
+    /// Whether a new GET to `source` fits the global and per-origin limits.
+    /// The speculative drain does not count: dispatch preempts it.
+    fn can_dispatch(&self, source: SourceId) -> bool {
+        self.has_capacity(source, self.drain)
+    }
+
+    fn has_capacity(&self, source: SourceId, ignore: Option<FetchId>) -> bool {
+        let live = || self.fetches.iter().filter(move |(id, _)| Some(**id) != ignore);
+        if live().count() >= self.cfg.max_inflight_fetches {
+            return false;
+        }
+        if self.fixed_coalescing {
+            return true;
+        }
+        let Some(origin) = self.network.origin(source) else {
+            return true;
+        };
+        match self.network.estimate(origin).transport {
+            Transport::Multiplexed => true,
+            Transport::Http1 { connections } => {
+                live()
+                    .filter(|(_, f)| self.network.origin(f.source()) == Some(origin))
+                    .count()
+                    < connections.max(1)
             }
-            for span in spans {
-                let fid = self.alloc_fetch_id();
-                let len = span.end - span.start;
-                let n = span.blocks.len();
-                self.fetches.insert(
-                    fid,
-                    FetchKind::CoalescedBlocks {
-                        source: span.source,
-                        start: span.start,
-                        cursor: span.start,
-                        expected_end: span.end,
-                        blocks: span.blocks,
-                        finished: vec![false; n],
-                        usage: RangeUse::Foreground,
-                        drain_policy: self.cfg.drain_policy,
-                    },
-                );
-                self.pending_actions.push_back(Action::Fetch {
-                    id: fid,
-                    source: span.source,
-                    offset: span.start,
-                    len,
-                });
-                if let Some(q) = self.query.as_mut() {
-                    q.stats.http_block_fetches += 1;
+        }
+    }
+
+    /// Whether keeping `drain` still leaves a connection in its origin's HTTP/1.1
+    /// pool for foreground GETs. Multiplexed and unregistered origins share only
+    /// the engine-wide limit.
+    fn origin_has_room_for_drain(&self, drain: FetchId) -> bool {
+        if self.fixed_coalescing {
+            return true;
+        }
+        let Some(origin) = self
+            .fetches
+            .get(&drain)
+            .and_then(|f| self.network.origin(f.source()))
+        else {
+            return true;
+        };
+        match self.network.estimate(origin).transport {
+            Transport::Multiplexed => true,
+            Transport::Http1 { connections } => {
+                let foreground = self
+                    .fetches
+                    .values()
+                    .filter(|f| !f.is_background())
+                    .filter(|f| self.network.origin(f.source()) == Some(origin))
+                    .count();
+                foreground + 1 < connections.max(1)
+            }
+        }
+    }
+
+    /// Cancel the speculative drain if a foreground GET to `source` needs its slot.
+    fn preempt_drain_for(&mut self, source: SourceId) {
+        if let Some(id) = self.drain
+            && !self.has_capacity(source, None)
+        {
+            self.discard_fetch(id, true);
+        }
+    }
+
+    /// Initial tail budget for a new GET: the origin's registered transport when
+    /// known. The host may still override it per response via `set_fetch_drain_policy`.
+    fn initial_drain_policy(&self, source: SourceId) -> DrainPolicy {
+        match self.network_estimate(source).map(|net| net.transport) {
+            Some(Transport::Multiplexed) => DrainPolicy::MULTIPLEXED,
+            Some(Transport::Http1 { .. }) => DrainPolicy::default(),
+            None => self.cfg.drain_policy,
+        }
+    }
+
+    fn dispatch_range(&mut self) -> Option<Action> {
+        let q = self.query.as_ref()?;
+        if q.awaiting_first_headers
+            .is_some_and(|(_, immediate)| immediate == 0)
+        {
+            return None;
+        }
+        let index = self
+            .planned_ranges
+            .iter()
+            .position(|s| self.can_dispatch(s.source))?;
+        let span = self.planned_ranges.remove(index)?;
+        let len = span.end - span.start;
+        let count = self.planned_ranges.len() + 1;
+        let mut head_start = None;
+        if !self.fixed_coalescing
+            && self.split_block.is_none()
+            && q.stats.http_block_fetches == 0
+            && q.ready_queue.is_empty()
+            && q.inputs.len() == 1
+            && count <= self.cfg.max_inflight_fetches
+        {
+            if let Some(net) = self.network_estimate(span.source) {
+                // Keep enough body bytes in the leading group to fill the link
+                // while sibling requests wait for their first byte.
+                let mut bytes = len;
+                for (immediate, sibling) in self.planned_ranges.iter().enumerate() {
+                    if net.can_stagger(bytes, count) {
+                        head_start = Some(immediate);
+                        break;
+                    }
+                    if net.transport == Transport::Multiplexed {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(sibling.end - sibling.start);
                 }
             }
         }
-        Ok(())
+        self.preempt_drain_for(span.source);
+        let drain_policy = self.initial_drain_policy(span.source);
+        let id = self.alloc_fetch_id();
+        let q = self.query.as_mut().unwrap();
+        if let Some(immediate) = head_start {
+            q.awaiting_first_headers = Some((id, immediate));
+        } else if let Some((_, immediate)) = &mut q.awaiting_first_headers {
+            *immediate -= 1;
+        }
+        q.stats.http_block_fetches += 1;
+        self.fetches.insert(
+            id,
+            FetchKind::CoalescedBlocks {
+                source: span.source,
+                start: span.start,
+                cursor: span.start,
+                expected_end: span.end,
+                finished: vec![false; span.blocks.len()],
+                blocks: span.blocks,
+                usage: RangeUse::Foreground,
+                drain_policy,
+            },
+        );
+        Some(Action::Fetch {
+            id,
+            source: span.source,
+            offset: span.start,
+            len,
+        })
+    }
+
+    fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
+        let cap = self.cfg.coalesce_max_span_bytes;
+        if self.fixed_coalescing {
+            return coalesce_block_ranges(blocks, self.cfg.coalesce_max_gap_bytes, cap);
+        }
+        let mut pools = BTreeMap::<_, Vec<_>>::new();
+        for block in blocks {
+            pools
+                .entry(self.network.origin(block.key.source))
+                .or_default()
+                .push(block);
+        }
+        let mut spans = Vec::new();
+        for (origin, blocks) in pools {
+            spans.extend(if let Some(origin) = origin {
+                let pending = self
+                    .fetches
+                    .values()
+                    .map(|f| (f.source(), f.remaining_bytes()))
+                    .chain(
+                        self.planned_ranges
+                            .iter()
+                            .map(|s| (s.source, s.end - s.start)),
+                    )
+                    .filter(|(source, _)| self.network.origin(*source) == Some(origin));
+                let (count, bytes) =
+                    pending.fold((0, 0u64), |(n, b), (_, len)| (n + 1, b.saturating_add(len)));
+                optimize_block_ranges(
+                    blocks,
+                    self.network.estimate(origin),
+                    count,
+                    bytes,
+                    cap,
+                    |source, start, end| {
+                        let planned = &self.query.as_ref().unwrap().physical_offsets;
+                        planned
+                            .range((source, start)..(source, end))
+                            .next()
+                            .is_some()
+                            || self.level_boundaries.get(&source).is_some_and(|bounds| {
+                                bounds
+                                    .get(bounds.partition_point(|&off| off < start))
+                                    .is_some_and(|&off| off < end)
+                            })
+                    },
+                )
+            } else {
+                coalesce_block_ranges(blocks, self.cfg.coalesce_max_gap_bytes, cap)
+            });
+        }
+        spans
     }
 
     fn evict_for(
@@ -1466,23 +2053,25 @@ impl Engine {
         let Some(plan) = q.plan.as_ref() else {
             return;
         };
-        let Some(waiting) = plan.block_to_units.get(&key) else {
+        let Some(block) = plan.blocks.get(&key) else {
             return;
         };
-        for &uid in waiting {
-            if !q.admitted_units.contains(&uid)
-                || q.completed_units.contains(&uid)
-                || q.ready_queue.contains(&uid)
-            {
+        for &index in &block.use_positions {
+            let unit = &plan.units[index];
+            let uid = unit.id;
+            if q.completed_units.contains(&uid) || q.ready_queue.contains(&uid) {
                 continue;
             }
-            let unit = &plan.units[uid.0 as usize];
             let all_ready = unit.deps.iter().all(|dep| {
                 self.blocks
                     .get(&dep.block)
                     .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
             });
             if all_ready {
+                if !q.admitted_units.contains(&uid) {
+                    q.resident_candidates.insert(index);
+                    continue;
+                }
                 if matches!(q.target, Target::Camera { .. }) {
                     // Several tiles may become ready in one coalesced ingest. Their unit IDs
                     // follow the manifest's center-out order, independent of TIFF byte offsets.
@@ -1495,13 +2084,13 @@ impl Engine {
         }
     }
 
-    fn execute_next_ready_unit(&mut self) -> Option<Action> {
+    fn execute_next_ready_unit(&mut self, remaining: &mut u64) -> Option<Action> {
         let unit_id = *self.query.as_ref()?.ready_queue.front()?;
         let out_size = {
             let q = self.query.as_ref()?;
             let plan = q.plan.as_ref()?;
             let unit = &plan.units[unit_id.0 as usize];
-            (unit.output_rect.area() as usize) * q.output.format.bytes_per_pixel()
+            unit.output_bytes(q.output.format)
         };
         // Held tokens can occupy the output headroom between polls. Keep the unit queued
         // while waiting for release, and reclaim only unpinned blocks and idle pooled buffers.
@@ -1510,11 +2099,16 @@ impl Engine {
         }
         let q = self.query.as_mut()?;
         q.ready_queue.pop_front();
-        let tile = q.plan.as_ref()?.units[unit_id.0 as usize].native_tile;
-        let mut strip = tile.map(|_| StripData::new(out_size));
+        let unit = &q.plan.as_ref()?.units[unit_id.0 as usize];
+        let tile = unit.native_tile;
+        let histogram_only = unit.histogram_only;
+        let mut strip = tile
+            .filter(|_| !histogram_only)
+            .map(|_| StripData::new(out_size));
         let mut fragment = Vec::new();
         let out = match strip.as_mut() {
             Some(data) => data.bytes_mut(),
+            None if histogram_only => &mut [][..],
             None => {
                 fragment = self.take_frag_buf(out_size);
                 fragment.as_mut_slice()
@@ -1532,20 +2126,29 @@ impl Engine {
             let h = unit.output_rect.height() as usize;
             let bpp = q.output.format.bytes_per_pixel();
 
-            debug_assert_eq!(out.len(), h * w * bpp);
+            debug_assert_eq!(out.len(), if histogram_only { 0 } else { h * w * bpp });
             let ramp = (q.output.format == PixelFormat::Rgba8)
                 .then(|| q.output.ramp.unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0)));
+            let clip =
+                tile.and_then(|t| q.native_hist.as_ref().map(|h| &h.masks[t.tile_id as usize]));
             let mut unit_hist = q
                 .output
                 .histogram
+                .filter(|_| !matches!(clip, Some(ClipMask::Empty)))
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
 
-            let r32ui_only = q.output.format == PixelFormat::R32ui && unit_hist.is_none();
+            // Histogram units always run the VM so every counted lane is the value the
+            // VM would display. The fused path serves display-only R32UI strips.
+            let r32ui_only = q.output.format == PixelFormat::R32ui
+                && unit_hist.is_none()
+                && !histogram_only;
             let fused = if r32ui_only {
                 rg_kernel::R32uiPlan::compile(&q.program)
             } else {
                 None
             };
+            let camera_hist = clip.is_some() && unit_hist.is_some();
+            debug_assert!(!histogram_only || camera_hist);
             let mut evaluate = |views: &[RowView<'_>], x0: usize, row: &mut [u8]| {
                 if fused.as_ref().is_some_and(|p| p.write_row(views, x0, row)) {
                     return;
@@ -1673,6 +2276,82 @@ impl Engine {
 
                     evaluate(&row_views, 0, &mut out[local_y * w * bpp..(local_y + 1) * w * bpp]);
                 }
+            } else if let Some(clip) = clip.filter(|_| camera_hist) {
+                let hist = unit_hist.as_mut().expect("camera histogram unit");
+                // Native camera histogram: count only the clip mask's visible pixel
+                // centres, one row at a time in left-to-right order, so the f64 sum of
+                // each strip is independent of how its bytes arrived.
+                let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
+                let mut strip_hist = rg_kernel::HistogramStrip::new(hist);
+                let mut row_views = vec![RowView::Invalid; q.inputs.len()];
+                for local_y in 0..h {
+                    let full = [0..w as u32];
+                    let mut spans = match clip {
+                        ClipMask::Rows(rows) => rows.row(unit.output_rect.y0 as usize + local_y),
+                        ClipMask::Empty => &[],
+                        ClipMask::Full => &full[..],
+                    };
+                    if histogram_only && spans.is_empty() {
+                        continue;
+                    }
+                    for dep in &unit.deps {
+                        let cb = &self.blocks[&dep.block];
+                        let spec = cb.state.spec();
+                        let row = dep.row_start + local_y as u32;
+                        row_views[dep.input_idx as usize] = RowView::Raw {
+                            bytes: cb.state.row_bytes(row),
+                            sample_type: spec.sample_type,
+                            byte_order: spec.byte_order,
+                            samples_per_pixel: spec.samples_per_pixel,
+                            band_offset: dep.band_offset,
+                            nodata: spec.nodata,
+                        };
+                    }
+                    let row_out_base = local_y * w * bpp;
+                    let mut x = 0usize;
+                    while x < w {
+                        let end = (x + LANES).min(w);
+                        while spans.first().is_some_and(|s| s.end as usize <= x) {
+                            spans = &spans[1..];
+                        }
+                        if histogram_only && spans.first().is_none_or(|s| s.start as usize >= end) {
+                            x = end;
+                            continue;
+                        }
+                        let len = end - x;
+                        let reg = self.frame.eval_chunk(&q.program, &row_views, tile_x + x, len);
+                        let ranges = spans
+                            .iter()
+                            .take_while(|s| (s.start as usize) < end)
+                            .map(|s| (s.start as usize).saturating_sub(x)..(s.end as usize).min(end) - x);
+                        if histogram_only {
+                            for span in ranges {
+                                strip_hist.accumulate(&self.frame, reg, span.start, span.end);
+                            }
+                            x = end;
+                            continue;
+                        }
+                        let dst = &mut out[row_out_base + x * bpp..row_out_base + end * bpp];
+                        match q.output.format {
+                            PixelFormat::R32ui => {
+                                strip_hist.pack_r32ui(&self.frame, reg, len, ranges, dst);
+                            }
+                            format => {
+                                for span in ranges {
+                                    strip_hist.accumulate(&self.frame, reg, span.start, span.end);
+                                }
+                                match format {
+                                    PixelFormat::Rgba8 => {
+                                        self.frame.pack_rgba8(reg, len, ramp.as_ref().unwrap(), dst)
+                                    }
+                                    PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
+                                    PixelFormat::R32ui => unreachable!(),
+                                }
+                            }
+                        }
+                        x = end;
+                    }
+                }
             } else {
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
                 let mut row_views = vec![RowView::Invalid; q.inputs.len()];
@@ -1705,7 +2384,7 @@ impl Engine {
                 }
             }
 
-            if tile.is_some() && self.native_stats.first_strip_block_len == 0 {
+            if !histogram_only && tile.is_some() && self.native_stats.first_strip_block_len == 0 {
                 if let Some(dep) = unit
                     .deps
                     .iter()
@@ -1751,25 +2430,32 @@ impl Engine {
             }
         }
 
-        let token = self.alloc_frag_token();
-        self.unreleased_frags.insert(token, out_size);
-
         if let Some(q) = self.query.as_mut() {
             q.admitted_units.remove(&unit_id);
             if q.admitted_units.is_empty() {
                 q.largest_admitted_output = 0;
             }
             q.completed_units.insert(unit_id);
-            q.stats.units_emitted += 1;
+            q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let Some(h) = unit_hist {
-                q.hist_partials.insert(unit_id, h);
+                if let (Some(native), Some(t)) = (&mut q.native_hist, tile) {
+                    native.add_strip(t, out_rect.y0, out_rect.y1, h);
+                } else {
+                    q.hist_partials.insert(unit_id, h);
+                }
             }
-            if q.stats.first_emit_at_block_bytes.is_none() {
+            if !histogram_only && q.stats.first_emit_at_block_bytes.is_none() {
                 q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
             }
         }
 
+        if histogram_only {
+            *remaining = remaining.saturating_sub(out_rect.area());
+            return Some(Action::Yield);
+        }
+        let token = self.alloc_frag_token();
+        self.unreleased_frags.insert(token, out_size);
         if let (Some(tile), Some(data)) = (tile, strip) {
             self.native_stats.strips += 1;
             self.native_stats.rows += u64::from(out_rect.height());

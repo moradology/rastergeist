@@ -44,6 +44,7 @@ pub struct TileMesh {
     /// Error used for subdivision selection. Excludes perimeter edges whose
     /// optional refinement stopped at its depth or u16 vertex limit.
     pub(super) refinement_error: f64,
+    pub(super) covers_tile: bool,
 }
 
 impl TileMesh {
@@ -146,6 +147,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 indices: vec![],
                 error: 0.,
                 refinement_error: 0.,
+                covers_tile: true,
             },
             vertices: BTreeMap::new(),
             samples: BTreeMap::new(),
@@ -391,6 +393,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
         }
         if beyond_cap(probes.clone()) {
+            self.mesh.covers_tile = false;
             return Ok(());
         }
         let ref_x = center.world.map_or(self.mesh.origin[0], |p| {

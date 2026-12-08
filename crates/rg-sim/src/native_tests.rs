@@ -863,6 +863,254 @@ fn tiles_progress_independently_while_each_row_sequence_is_contiguous() {
 }
 
 #[test]
+fn warm_tile_behind_cold_admission_frontier_emits_while_ranges_are_queued() {
+    let files = [single(128, 16, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut engine = register(
+        &files,
+        Config {
+            max_inflight_fetches: 1,
+            coalesce_max_span_bytes: 512,
+            ..Config::default()
+        },
+    );
+    let spec = |tiles: &[(u32, u32)]| query(&cog, tiles, vec![binding(0, 0)], Expr::band(0));
+    engine.submit_native(spec(&[(7, 7)]));
+    let (id, _, range) = fetch(&mut engine);
+    engine.ingest_bytes(id, &files[0][range]).unwrap();
+    engine.fetch_end(id, Ok(()));
+    let Action::NativeStrip { token, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!()
+    };
+    engine.release(token);
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Done { .. }
+    ));
+
+    let mut tiles: Vec<_> = (0..10).map(|n| (n % 8, n / 8)).collect();
+    tiles.push((7, 7));
+    engine.submit_native(spec(&tiles));
+    let _pending = fetch(&mut engine);
+    // Eight cold blocks filled the admission wave. Tile (7,7) is ready
+    // behind two more cold tiles while the only connection is occupied.
+    let Action::NativeStrip { tx, ty, token, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!("resident unit blocked by queued ranges")
+    };
+    assert_eq!((tx, ty), (7, 7));
+    engine.release(token);
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+}
+
+#[test]
+fn eight_global_slots_dispatch_only_six_block_ranges_to_one_h1_origin() {
+    let files = [single(128, 16, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut engine = register(
+        &files,
+        Config {
+            max_inflight_fetches: 8,
+            coalesce_max_span_bytes: 512,
+            ..Config::default()
+        },
+    );
+    engine.set_transport(SourceId(0), 1, rg_exec::Transport::Http1 { connections: 6 });
+    let tiles: Vec<_> = (0..8).map(|x| (x, 0)).collect();
+    engine.submit_native(query(&cog, &tiles, vec![binding(0, 0)], Expr::band(0)));
+    let active: Vec<_> = (0..6).map(|_| fetch(&mut engine)).collect();
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+    let (id, _, range) = active.into_iter().next().unwrap();
+    engine.ingest_bytes(id, &files[0][range]).unwrap();
+    engine.fetch_end(id, Ok(()));
+    let _refill = fetch(&mut engine);
+    let Action::NativeStrip { token, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!()
+    };
+    engine.release(token);
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+}
+
+#[test]
+fn manual_policy_survives_transport_updates_until_explicitly_resumed() {
+    use rg_exec::Transport;
+    let files = [single(128, 16, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut engine = register(&files, Config::default());
+    let source = SourceId(0);
+    let other = SourceId(9);
+    engine.set_transport(source, 4, Transport::Multiplexed);
+    engine.set_coalescing(0, 1024, 8, 65536);
+    engine.set_transport(other, 5, Transport::Http1 { connections: 1 });
+    engine.set_transport(source, 4, Transport::Multiplexed);
+    let spec = query(
+        &cog,
+        &[(0, 0), (1, 0), (2, 0), (3, 0)],
+        vec![binding(0, 0)],
+        Expr::band(0),
+    );
+    for expected_len in [1024, 512] {
+        engine.submit_native(spec.clone());
+        let (id, _, range) = fetch(&mut engine);
+        assert_eq!(range.len(), expected_len);
+        engine.cancel_active();
+        assert!(
+            matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { id: cancelled } if cancelled == id)
+        );
+        assert_eq!(
+            engine.network_estimate(source).unwrap().transport,
+            Transport::Multiplexed
+        );
+        assert_eq!(
+            engine.network_estimate(other).unwrap().transport,
+            Transport::Http1 { connections: 1 }
+        );
+        engine.use_adaptive_coalescing();
+    }
+}
+
+#[test]
+fn multiplexed_first_tile_matches_whole_block_pixels_in_both_body_orders() {
+    // The first visible tile sits between two siblings in physical order.
+    for codec in [Compression::None, Compression::Deflate] {
+        let files = [single(256, 64, 7, codec)];
+        let cog = parse_cog(&files[0]).unwrap();
+        let spec = query(
+            &cog,
+            &[(1, 0), (0, 0), (2, 0)],
+            vec![binding(0, 0)],
+            Expr::band(0),
+        );
+        let ifd = cog.full_res();
+        let first = ifd.tile_offsets[1] as usize;
+        let end = first + ifd.tile_byte_counts[1] as usize;
+        for tail_first in [false, true] {
+            let cfg = Config {
+                max_inflight_fetches: 4,
+                ..Config::default()
+            };
+            let mut engine = register(&files, cfg);
+            engine.set_transport(SourceId(0), 0, rg_exec::Transport::Multiplexed);
+            engine.submit_native(spec.clone());
+            let mut gets: Vec<_> = (0..4).map(|_| fetch(&mut engine)).collect();
+            assert_eq!(gets[0].2.start, first);
+            assert_eq!(gets[0].2.end, gets[1].2.start);
+            assert_eq!(gets[1].2.end, end);
+            assert_eq!(gets[2].2.end, first);
+            assert_eq!(gets[3].2.start, end);
+            if tail_first {
+                gets.swap(0, 1);
+            }
+            for (i, (id, _, range)) in gets.into_iter().enumerate() {
+                for chunk in files[0][range].chunks(37) {
+                    engine.ingest_bytes(id, chunk).unwrap();
+                }
+                engine.fetch_end(id, Ok(()));
+                if i == 0 && tail_first {
+                    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+                }
+            }
+            let mut rows = [0; 3];
+            loop {
+                match engine.poll(WorkBudget::UNLIMITED) {
+                    Action::NativeStrip {
+                        tx,
+                        row_start,
+                        row_count,
+                        data,
+                        token,
+                        ..
+                    } => {
+                        let oracle = cog
+                            .block(0, (tx, 0), BandIndex::new(1).unwrap())
+                            .unwrap()
+                            .unwrap()
+                            .decode_from_slice(&files[0])
+                            .unwrap();
+                        let row = &mut rows[tx as usize];
+                        assert_eq!(*row, row_start);
+                        *row += row_count;
+                        assert_eq!(data.len(), row_count as usize * 64 * 4);
+                        for (i, texel) in data.chunks_exact(4).enumerate() {
+                            let sample = oracle.sample(row_start as usize * 64 + i).unwrap();
+                            let SampleValue::U16(v) = sample.value else {
+                                panic!()
+                            };
+                            let word = u32::from_le_bytes(texel.try_into().unwrap());
+                            assert_eq!(r32ui::decode(word), sample.valid.then(|| f32::from(v)));
+                        }
+                        engine.release(token);
+                    }
+                    Action::Done { stats, .. } => {
+                        assert_eq!(rows, [64; 3]);
+                        assert_eq!(stats.bytes_ingested_blocks, stats.total_planned_block_bytes);
+                        assert!(stats.peak_arena_bytes <= cfg.arena_bytes);
+                        break;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_tile_split_respects_slots_and_arena_and_releases_abandoned_tail() {
+    let files = [single(128, 64, 7, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let spec = query(&cog, &[(0, 0), (1, 0)], vec![binding(0, 0)], Expr::band(0));
+    let tile_bytes = 64 * 64 * 2;
+    let min_arena = 2 * tile_bytes + 16 * 64 * 8;
+    for (slots, arena_bytes, expected) in [
+        (1, 2 * min_arena, vec![2 * tile_bytes]),
+        (2, 2 * min_arena, vec![tile_bytes; 2]),
+        (3, min_arena, vec![tile_bytes; 2]),
+        (3, 2 * min_arena, vec![1024, tile_bytes - 1024, tile_bytes]),
+    ] {
+        let mut engine = register(
+            &files,
+            Config {
+                arena_bytes,
+                max_inflight_fetches: slots,
+                ..Config::default()
+            },
+        );
+        engine.set_transport(SourceId(0), 0, rg_exec::Transport::Multiplexed);
+        // Both explicit cancellation and a truncated prefix must discard out-of-order bytes.
+        for truncate in [false, true] {
+            engine.submit_native(spec.clone());
+            let gets: Vec<_> = expected
+                .iter()
+                .map(|&len| {
+                    let get = fetch(&mut engine);
+                    assert_eq!(get.2.len(), len);
+                    get
+                })
+                .collect();
+            assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+            if gets.len() == 3 {
+                let (tail_id, _, tail) = &gets[1];
+                engine
+                    .ingest_bytes(*tail_id, &files[0][tail.clone()])
+                    .unwrap();
+                engine.fetch_end(*tail_id, Ok(()));
+            }
+            if truncate {
+                engine.fetch_end(gets[0].0, Ok(()));
+                assert!(matches!(
+                    engine.poll(WorkBudget::UNLIMITED),
+                    Action::Failed { .. }
+                ));
+            } else {
+                engine.cancel_active();
+            }
+            while matches!(engine.poll(WorkBudget::UNLIMITED), Action::Cancel { .. }) {}
+            assert_eq!(engine.arena_used(), 0);
+            assert!(engine.arena_peak() <= arena_bytes);
+        }
+    }
+}
+
+#[test]
 fn superseded_ranges_feed_only_the_new_strip_and_fragment_programs() {
     let files = [single(128, 64, 7, Compression::None)];
     let cog = parse_cog(&files[0]).unwrap();
@@ -1092,6 +1340,174 @@ fn failed_or_over_budget_background_decoders_are_reclaimed() {
         assert_eq!(engine.arena_used(), 64 * 64 * 2);
         assert!(stats.peak_arena_bytes <= budget);
     }
+}
+
+#[test]
+fn multiplexed_cold_window_and_pan_match_every_source_pixel() {
+    let source = SourceId(0);
+    let file = single(256, 64, 13, Compression::Deflate);
+    let cog = parse_cog(&file).unwrap();
+    for seed in [4, 13, 29] {
+        let mut engine = Engine::new(Config::default());
+        engine.set_transport(source, 1, rg_exec::Transport::Multiplexed);
+        let mut net = SimNet::new(seed, 1, 1536);
+        net.add_source(source, file.clone(), "v1");
+        for y0 in [0, 128] {
+            let (pixels, stats) = net
+                .run_query(
+                    &mut engine,
+                    QuerySpec {
+                        inputs: vec![InputBinding::fixed(source, 0, 0)],
+                        window: Rect::new(0, y0, 192, y0 + 128),
+                        reproj: None,
+                        resample: rg_kernel::ResampleMode::Nearest,
+                        program: Program::compile(&Expr::band(0)).unwrap(),
+                        output: rg_exec::OutputSpec {
+                            format: PixelFormat::F32,
+                            ramp: None,
+                            histogram: None,
+                        },
+                    },
+                )
+                .unwrap();
+            assert_eq!(stats.http_block_fetches, 4); // Two rows plus two spare streams for first paint.
+            assert_eq!(stats.bytes_ingested_blocks, stats.total_planned_block_bytes);
+            for ty in 0..2 {
+                for tx in 0..3 {
+                    let oracle = cog
+                        .block(0, (tx, ty + y0 / 64), BandIndex::new(1).unwrap())
+                        .unwrap()
+                        .unwrap()
+                        .decode_from_slice(&file)
+                        .unwrap();
+                    for i in 0..64 * 64 {
+                        let sample = oracle.sample(i).unwrap();
+                        let SampleValue::U16(v) = sample.value else {
+                            panic!()
+                        };
+                        let expected = if sample.valid { f32::from(v) } else { f32::NAN };
+                        let x = tx as usize * 64 + i % 64;
+                        let y = ty as usize * 64 + i / 64;
+                        let pos = (y * 192 + x) * 4;
+                        assert_eq!(&pixels[pos..pos + 4], &expected.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reversed_overview_pipelines_fine_handshake_without_sharing_the_coarse_link() {
+    // The last fine tile, a 32 KiB gap, then a single overview tile.
+    let mut file = single(416, 208, 0, Compression::None);
+    let mut cog = parse_cog(&file).unwrap();
+    let coarse_file = single(208, 208, 1, Compression::None);
+    let mut coarse = parse_cog(&coarse_file).unwrap().ifds[0].clone();
+    let coarse_len = coarse.tile_byte_counts[0] as usize;
+    let payload = coarse.tile_offsets[0] as usize;
+    let fine = cog.full_res();
+    let fine_start = *fine.tile_offsets.last().unwrap() as usize;
+    let fine_end = fine_start + *fine.tile_byte_counts.last().unwrap() as usize;
+    let coarse_start = fine_end + 32 * 1024;
+    file.resize(coarse_start, 0);
+    file.extend_from_slice(&coarse_file[payload..payload + coarse_len]);
+    coarse.tile_offsets = vec![coarse_start as u64].into();
+    cog.ifds = vec![fine.clone(), coarse].into();
+
+    let mut spec = query(&cog, &[(1, 1)], vec![binding(0, 0)], Expr::band(0));
+    spec.tiles.push(NativeTileSpec {
+        tile_id: 11,
+        primary_ifd: 1,
+        tx: 0,
+        ty: 0,
+        valid_rect: Rect::new(0, 0, 208, 208),
+    });
+
+    // One tick transfers one byte at 5 Mbps. Use integer time for exact event ordering.
+    const RTT: usize = 62_500; // 100 ms
+    const CHUNK: usize = 16 * 1024;
+    let run = |adaptive| {
+        let mut engine = Engine::new(Config::default());
+        engine.register_source_index(SourceId(0), cog.clone());
+        engine.set_coalescing(256 * 1024, 4 << 20, 6, 128 * 1024);
+        engine.set_transport(SourceId(0), 0, rg_exec::Transport::Http1 { connections: 6 });
+        if adaptive {
+            engine.use_adaptive_coalescing();
+        }
+        engine.submit_native(spec.clone());
+        let mut now = 0;
+        let mut first_strip = None;
+        let mut gets = Vec::new();
+        let mut requests = std::collections::VecDeque::new();
+        loop {
+            match engine.poll(WorkBudget::UNLIMITED) {
+                Action::Fetch {
+                    id, offset, len, ..
+                } => {
+                    let range = offset as usize..(offset + len) as usize;
+                    gets.push((now, range.clone()));
+                    requests.push_back((id, range, Some(now + RTT)));
+                }
+                Action::NativeStrip { token, ifd, .. } => {
+                    first_strip.get_or_insert((ifd, now));
+                    engine.release(token);
+                }
+                Action::Idle => {
+                    let (id, range, headers_at) = requests.front_mut().expect("stalled");
+                    if let Some(headers_at) = headers_at.take() {
+                        // A second body becoming available before the first one
+                        // drained would make our full-bandwidth transfer time invalid.
+                        assert!(now <= headers_at, "coarse and fine bodies overlap");
+                        now = headers_at;
+                        engine
+                            .response_begin(
+                                *id,
+                                &ResponseMeta {
+                                    status: 206,
+                                    content_range_start: Some(range.start as u64),
+                                    content_range_end_inclusive: Some(range.end as u64 - 1),
+                                    content_length: Some(range.len() as u64),
+                                    validator: None,
+                                },
+                            )
+                            .unwrap();
+                    } else {
+                        let n = CHUNK.min(range.len());
+                        engine
+                            .ingest_bytes(*id, &file[range.start..range.start + n])
+                            .unwrap();
+                        range.start += n;
+                        now += n;
+                        if range.start == range.end {
+                            engine.fetch_end(*id, Ok(()));
+                            requests.pop_front();
+                        }
+                    }
+                }
+                Action::Done { stats, .. } => {
+                    assert_eq!(gets.len() as u32, stats.http_block_fetches);
+                    if adaptive {
+                        assert_eq!(first_strip, Some((1, RTT + CHUNK))); // 126.2144 ms
+                        assert_eq!(gets.len(), 2);
+                        assert_eq!(gets[0], (0, coarse_start..file.len()));
+                        assert_eq!(gets[1].1, fine_start..fine_end);
+                        let coarse_end = RTT + coarse_len;
+                        // Earliest chunk boundary at which the tail fits inside an RTT.
+                        assert!((coarse_end..coarse_end + CHUNK).contains(&(gets[1].0 + RTT)));
+                        assert!(gets[1].0 < coarse_end);
+                        assert_eq!(stats.bytes_ingested_blocks, stats.total_planned_block_bytes);
+                    } else {
+                        assert_eq!(gets, [(0, fine_start..file.len())]);
+                    }
+                    return now;
+                }
+                unexpected => panic!("{unexpected:?}"),
+            }
+        }
+    };
+    let baseline = run(false);
+    assert!(run(true) < baseline);
 }
 
 #[test]

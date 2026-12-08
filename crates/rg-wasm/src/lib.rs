@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, TileCoord, tile_bounds_3857};
 use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, WorkBudget};
-use rg_exec::{Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta, StripData};
+use rg_exec::{
+    Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta,
+    StripData, Transport,
+};
 use rg_expr::{Expr, Program};
 use rg_kernel::{ColorRamp, ResampleMode};
 use rg_plan::{InputBinding, ReprojTarget};
@@ -17,6 +20,7 @@ use rg_plan::{InputBinding, ReprojTarget};
 pub struct EngineHandle {
     engine: Engine,
     view: Vec<u8>,
+    native_histogram: Option<(f32, f32, usize)>,
     last_fetch: Option<[u64; 4]>,
     emits: BTreeMap<u64, EmitBuf>,
     latest_emit: Option<u64>,
@@ -74,12 +78,15 @@ pub extern "C" fn rg_free(ptr: *mut u8, len: usize) {
 pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) -> *mut EngineHandle {
     let cfg = Config {
         arena_bytes,
+        // Multiplexed origins can use more streams than an HTTP/1.1 pool.
+        max_inflight_fetches: 8,
         streaming_band_rows: streaming_band_rows.max(1),
         ..Config::default()
     };
     Box::into_raw(Box::new(EngineHandle {
         engine: Engine::new(cfg),
         view: Vec::new(),
+        native_histogram: None,
         last_fetch: None,
         emits: BTreeMap::new(),
         latest_emit: None,
@@ -188,6 +195,54 @@ pub extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
     }
     pick_ramp(kind, 0.0, 1.0).fill_lut(unsafe { &mut *out_ptr.cast::<[u8; 1024]>() });
     1024
+}
+
+fn transport(connections: u32) -> Transport {
+    match connections {
+        0 => Transport::Multiplexed,
+        n => Transport::Http1 {
+            connections: n as usize,
+        },
+    }
+}
+
+/// Associate a source with an origin and update the shared pool's transport.
+/// `connections = 0` selects multiplexed HTTP/2+. Positive values set the HTTP/1
+/// connection limit. The current manual or adaptive coalescing policy is preserved.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_transport(
+    handle: *mut EngineHandle,
+    source: u32,
+    origin: u32,
+    connections: u32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine
+            .set_transport(SourceId(source), origin, transport(connections));
+    }
+}
+
+/// Submit RTT and monotonic body timestamps (integer milliseconds) for a network response.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_observe_fetch(
+    handle: *mut EngineHandle,
+    fetch_id: u64,
+    rtt_ms: u32,
+    start_ms: u64,
+    end_ms: u64,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine
+            .observe_fetch(FetchId(fetch_id), rtt_ms, start_ms, end_ms);
+    }
+}
+
+/// Resume adaptive coalescing using the registered transports and learned timings.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_use_adaptive_coalescing(handle: *mut EngineHandle) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.engine.use_adaptive_coalescing();
+    }
 }
 
 /// Tune range coalescing, concurrency, and header probe size for HTTP/1.1 vs HTTP/2+ transports.
@@ -378,6 +433,19 @@ pub extern "C" fn rg_set_native_gpu_budget(handle: *mut EngineHandle, bytes: u32
     }
 }
 
+/// Configure viewport analytics for subsequent native camera submissions.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_native_histogram(
+    handle: *mut EngineHandle,
+    min: f32,
+    max: f32,
+    num_bins: u32,
+) {
+    if let Some(h) = unsafe { handle.as_mut() } {
+        h.native_histogram = (num_bins > 0).then_some((min, max, num_bins as usize));
+    }
+}
+
 /// Submit native TIFF tiles for a Mercator camera. Bindings are (source,band)
 /// pairs. Resident keys are (primary IFD,tx,ty) triples scoped to this layer.
 #[unsafe(no_mangle)]
@@ -442,7 +510,7 @@ pub extern "C" fn rg_submit_native_3857(
         }
     }
     h.engine
-        .submit_native_camera(
+        .submit_native_camera_with_histogram(
             inputs,
             rg_plan::Camera3857 {
                 bounds: [min_x, min_y, max_x, max_y],
@@ -451,6 +519,7 @@ pub extern "C" fn rg_submit_native_3857(
             },
             prog,
             keys,
+            h.native_histogram,
         )
         .0
 }
