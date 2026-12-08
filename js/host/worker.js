@@ -5,7 +5,7 @@
 
 import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker } from "./fetch_timing.mjs";
-import { createTexture, NativeBudgetError, linkProgram, GpuLedger } from "./gl_native.js";
+import { createTexture, NativeBudgetError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE } from "./gl_native.js";
 import { headlessGL, relayRendererClass } from "./relay.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
@@ -148,6 +148,13 @@ let replay = 0;
 let testHooks = false;
 let lastDrawMs = 0;
 let panDrawPending = false;
+// Pan-cache settle: a pan frame snapped to whole pixels shows the camera up to half a
+// pixel off. SETTLE_MS after the last camera move, one exact frame re-anchors it.
+const SETTLE_MS = 100;
+let settleTimer = 0, settleDue = false;
+// A camera message that re-sends the current camera asks for a full repaint (other
+// redraws of an unchanged camera re-present the pan cache).
+let repaintDue = false;
 let previewMs = 0;
 let wasmCpuMs = 0;
 // Relay mode: the host owns the WebGL2 context (e.g. a MapLibre custom layer).
@@ -179,7 +186,9 @@ function sizeNative(maxDrawable = Infinity) {
   // Keep room for a tile working set. Apply the quality multiplier *after*
   // fitting the base size, so it still saves work on a budget-limited display.
   const base = fitScale(fullWidth, fullHeight, byteCap / 16);
-  const free = Math.min(maxDrawable, byteCap - (ledger.bytes - bufferBytes));
+  // The pan cache ring is optional and yields to the drawable and the tiles: leave it
+  // out of the free budget (the renderer re-fits or drops it at the new size).
+  const free = Math.min(maxDrawable, byteCap - (ledger.bytes - bufferBytes - (native?.panCacheBytes ?? 0)));
   const scale = Math.min(base * scales[level], fitScale(fullWidth, fullHeight, free / 8));
   const width = snap(Math.max(1, Math.floor(fullWidth * scale)), fullWidth);
   const height = snap(Math.max(1, Math.floor(fullHeight * scale)), fullHeight);
@@ -206,10 +215,14 @@ function setLevel(next) {
   requestDraw();
 }
 
-function observeFrame(cost, period) {
+// `cheap`: a pan-cache frame that shaded only edge strips. It can register a slow
+// frame, but never counts toward a quality upgrade: blits would raise quality that
+// the next full frame (zoom, settle) then has to shed again.
+function observeFrame(cost, period, cheap = false) {
   frameMs = cost;
   slowFrames = cost > (period > 25 ? period * 1.25 : Math.max(16.6, period + 1)) ? slowFrames + 1 : 0;
-  fastFrames = cost < 12 ? fastFrames + 1 : 0;
+  if (!cheap) fastFrames = cost < 12 ? fastFrames + 1 : 0;
+  else if (cost >= 12) fastFrames = 0;
   // Hysteresis: a step that shrinks the drawing buffer needs one more slow frame.
   const needed = level + 1 < scales.length && scales[level + 1] !== scales[level] ? 3 : 2;
   if (slowFrames >= needed && level < 3) setLevel(level + 1);
@@ -224,10 +237,10 @@ function pollGpuTime() {
   if (!timerExt) return;
   if (gl.getParameter(timerExt.GPU_DISJOINT_EXT)) return discardQueries();
   while (queries.length && gl.getQueryParameter(queries[0].query, gl.QUERY_RESULT_AVAILABLE)) {
-    const { query, qualityLevel, upload, cpu } = queries.shift();
+    const { query, qualityLevel, upload, cpu, cheap } = queries.shift();
     const ms = gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6;
     gl.deleteQuery(query);
-    if (qualityLevel === level && ms > 0) observeFrame(Math.max(ms, cpu) + upload, vsync);
+    if (qualityLevel === level && ms > 0) observeFrame(Math.max(ms, cpu) + upload, vsync, cheap);
   }
 }
 function uploadBudgetSpent(paced) {
@@ -237,7 +250,27 @@ function uploadBudgetSpent(paced) {
   // synchronously consume a range without providing a display frame clock.
   return capabilities.tested && frameUploads > 0 && uploadMs + stripMs >= budget;
 }
+function scheduleSettle(epoch) {
+  if (settleTimer) return;
+  settleTimer = setTimeout(() => {
+    settleTimer = 0;
+    // An exact frame since (e.g. a readback) may already have settled the view.
+    if (generation !== epoch || !nativeMode || !native?.frame.snapped) return;
+    settleDue = true;
+    requestDraw();
+  }, SETTLE_MS);
+}
+// A camera move cancels a pending settle, including one whose timer already fired
+// but whose frame has not run yet: the resumed drag must not draw the exact camera.
+function cancelSettle() {
+  clearTimeout(settleTimer);
+  settleTimer = 0;
+  settleDue = false;
+}
+
 function resetFrames() {
+  cancelSettle();
+  repaintDue = false;
   if (framePending) globalThis.cancelAnimationFrame?.(frameId);
   framePending = false;
   clearTimeout(labelTimer);
@@ -257,6 +290,9 @@ function resize(width, height) {
   if (relay) return; // The host's drawable is not part of this worker's budget.
   if (canvas.width === width && canvas.height === height) return;
   resizes++;
+  // The pan cache ring matches the drawable size. Free it before the drawing buffer
+  // grows, so the ledger peak never holds the old ring and the larger buffer at once.
+  native?.releasePan("resize");
   // Assign only changed axes (each assignment reallocates the drawing buffer).
   // Shrink first when rotating: the intermediate buffer counts against the budget.
   function set(axis, size) {
@@ -333,15 +369,20 @@ function drawFrame(epoch, requested) {
   const query = timerExt && queries.length < 4 ? gl.createQuery() : null;
   if (query) gl.beginQuery(timerExt.TIME_ELAPSED_EXT, query);
   let frame;
+  // Once panning stops, the next frame draws the exact camera (see scheduleSettle).
+  const exact = settleDue, repaint = repaintDue;
+  settleDue = repaintDue = false;
   try {
-    frame = native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
+    frame = native.draw(curBounds, canvas.width, canvas.height, meshOverlay, { exact, repaint });
   } finally {
     if (query) {
       gl.endQuery(timerExt.TIME_ELAPSED_EXT);
-      queries.push({ query, qualityLevel: level, upload: uploadWork, cpu: performance.now() - start });
+      queries.push({ query, qualityLevel: level, upload: uploadWork, cpu: performance.now() - start,
+        cheap: frame?.kind === "pan" });
     }
   }
   const { flashing } = frame;
+  if (frame.snapped) scheduleSettle(epoch);
   lastDrawMs = performance.now() - start;
   const work = lastDrawMs + uploadWork, interval = start - lastFrameStart;
   const backlogged = requested <= lastFrameEnd + vsync && interval < 250;
@@ -355,7 +396,7 @@ function drawFrame(epoch, requested) {
     // the time before the request and require a missed display interval.
     const wait = Math.min(interval, start - requested);
     const delayed = backlogged && wait > 1.25 * vsync && (intervals.length >= 3 || wait > 42);
-    observeFrame(Math.max(work, delayed ? wait : 0), vsync);
+    observeFrame(Math.max(work, delayed ? wait : 0), vsync, frame.kind === "pan");
   }
   lastFrameStart = start;
   if (panDrawPending) {
@@ -402,6 +443,8 @@ function liveCounters() {
     drawMs: previewMs,
     wasmCpuMs,
     sliceYields: slice.yields, maxTurnMs: slice.maxTurnMs, resizes,
+    // GPU pan cache: ring-shifted frames, full redraws, saved shading area, ring bytes.
+    ...(native ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
   };
 }
 
@@ -1123,6 +1166,7 @@ self.onmessage = async (ev) => {
       // Blank the display and labels but keep resident tiles: the next
       // render of the same area is still warm (no refetch, no reupload).
       frameCleared = true;
+      native?.releasePan("clear");
       labelsDue = 0;
       self.postMessage({ type: "manifestLabels", labels: [] });
       requestDraw();
@@ -1138,6 +1182,8 @@ self.onmessage = async (ev) => {
       abortActive();
     }
     panDrawPending = nativeMode;
+    cancelSettle();
+    if (curBounds && msg.bounds?.every((v, i) => v === curBounds[i])) repaintDue = true;
     curBounds = msg.bounds;
     if (msg.width && msg.height) {
       if (nativeMode) {
@@ -1207,7 +1253,7 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "readPixels" && nativeMode && native && !hidden && contextState === "active") {
     if (frameCleared) drawFrame(generation, performance.now());
-    else native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
+    else native.draw(curBounds, canvas.width, canvas.height, meshOverlay, true);
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     self.postMessage({
@@ -1363,8 +1409,9 @@ function runQuery(msg) {
     if (byteCap < 1032) return fallback(msg, "GPU budget cannot fit the native LUT and tile");
     sizeNative();
     try {
+      // Relay hosts draw on their own context; only the standalone canvas caches pans.
       native ??= relay ? new RelayRenderer(gl, createTex, capabilities, ledger, relay)
-        : new NativeRenderer(gl, createTex, capabilities, ledger);
+        : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true });
     } catch (error) {
       capabilities.reason = error.message;
       return fallback(msg, error.message);
@@ -1839,7 +1886,11 @@ function runQuery(msg) {
         done = true;
         currentRun = null;
         for (const wake of stepWaiters.splice(0)) wake();
-        if (nativeMode) { native.commit(); requestDraw(); }
+        if (nativeMode) {
+          // Settled: commit and reserve the pan cache ring once at the actual drawable size.
+          native.commit(canvas.width, canvas.height);
+          requestDraw();
+        }
         else if (isMap && gl && backBounds) {
           // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
           const tmp = frontTex;
