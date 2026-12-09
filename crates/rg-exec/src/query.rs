@@ -203,6 +203,10 @@ impl RunState {
                 for pos in f.take_released() {
                     units.transition(pos, UnitState::Eligible);
                 }
+                // Coarse units the frontier holds back never gate the fine stage.
+                units.deferred_coarse = (0..units.coarse)
+                    .filter(|&pos| units.state(pos) == UnitState::Gated)
+                    .collect();
             }
             None => {
                 for pos in 0..plan.units.len() {
@@ -231,10 +235,18 @@ impl RunState {
         self.units.coarse > 0 && self.units.resolved_coarse == self.units.coarse
     }
 
-    /// Executed or cancelled units of the coarse prefix.
+    /// Executed or cancelled units of the coarse prefix, counting those of
+    /// tiles that waited on coverage evidence when the frontier was built: a
+    /// coarse tile waiting on an upper coarse tile, or released when that
+    /// witness fails, must not cost the fine stage a round trip. Released, it
+    /// is still admitted ahead of every non-resident fine unit (lowest eligible
+    /// position first); a cached (resident) fine unit that is eligible may run
+    /// ahead of it while physical ranges are queued.
     pub(crate) fn resolved_coarse(&self) -> usize {
         match self.admission {
-            Admission::Underlay { .. } => self.units.resolved_coarse,
+            Admission::Underlay { .. } => {
+                self.units.resolved_coarse + self.units.deferred_coarse.len()
+            }
             Admission::UnderlayPipelined { .. } | Admission::Open => 0,
         }
     }
@@ -297,6 +309,17 @@ pub(crate) struct ActiveQuery {
     pub(crate) retained_rows: BTreeMap<u32, u32>,
     /// The host supplies complete textures' words for viewport analytics.
     pub(crate) resident_words: bool,
+    /// This query's mosaic manifest has been published to the host.
+    pub(crate) mosaic_published: bool,
+    /// Manifest tile IDs the host dropped from its mosaic manifest, as
+    /// reported by [`Engine::drop_mosaic_tiles`] before the frontier was
+    /// built (sorted, deduplicated). Never coverage witnesses. Later reports
+    /// go straight to the frontier.
+    pub(crate) dropped_tiles: Vec<u32>,
+    /// The host called [`Engine::drop_mosaic_tiles`] (possibly with no IDs)
+    /// for this manifest. Until it does, silence cannot be told from "no
+    /// coarse tile dropped", so no coarse tile witnesses another.
+    pub(crate) coarse_drop_ack: bool,
     pub(crate) phase: QueryPhase,
 }
 
@@ -367,6 +390,9 @@ pub(crate) struct UnitTable {
     done: usize,
     resolved: usize,
     resolved_coarse: usize,
+    /// Coarse-prefix units a frontier gated at plan installation and that
+    /// have not resolved since (see [`RunState::resolved_coarse`]).
+    deferred_coarse: BTreeSet<usize>,
     liveness: Liveness,
     /// Native tile of each unit (histogram-only units included).
     unit_tiles: Vec<Option<u32>>,
@@ -466,6 +492,7 @@ impl UnitTable {
             done: 0,
             resolved: 0,
             resolved_coarse: 0,
+            deferred_coarse: BTreeSet::new(),
             liveness: Liveness::default(),
             unit_tiles: Vec::new(),
             strips_left: BTreeMap::new(),
@@ -636,6 +663,7 @@ impl UnitTable {
                 self.liveness.consume(pos, to == Done);
                 self.resolved += 1;
                 self.resolved_coarse += usize::from(pos < self.coarse);
+                self.deferred_coarse.remove(&pos);
             }
         }
     }
@@ -734,6 +762,9 @@ impl Engine {
             submitted_ms: self.clock_ms,
             retained_rows: BTreeMap::new(),
             resident_words: self.resident_words,
+            mosaic_published: false,
+            dropped_tiles: Vec::new(),
+            coarse_drop_ack: false,
             phase,
         });
         if self

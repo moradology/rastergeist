@@ -801,7 +801,29 @@ fn config_commands_and_palette() {
         s.command(Cmd::ResidentStats),
         [Event::Reply(Reply::ResidentStats([0; 4]))]
     );
+    // No published mosaic manifest: a drop report is refused (nothing is
+    // recorded), and no mosaic constrains the drawable.
+    assert_eq!(
+        s.command(Cmd::DropMosaicTiles {
+            query: QueryId(1),
+            tiles: vec![],
+        }),
+        [Event::Reply(Reply::DropMosaicTiles(false))]
+    );
+    assert_eq!(
+        s.command(Cmd::MosaicDrawFlags),
+        [Event::Reply(Reply::MosaicDrawFlags(0))]
+    );
     for cmd in [
+        Cmd::DropMosaicTiles {
+            query: QueryId(3),
+            tiles: vec![0, 7, u32::MAX],
+        },
+        Cmd::DropMosaicTiles {
+            query: QueryId(3),
+            tiles: vec![],
+        },
+        Cmd::MosaicDrawFlags,
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
         Cmd::ClearNativeResidency,

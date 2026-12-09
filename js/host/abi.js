@@ -123,8 +123,11 @@ const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
-  residentStats: 30,
+  residentStats: 30, dropMosaicTiles: 31, mosaicDrawFlags: 32,
 };
+
+/** `mosaicDrawFlags()` bits (rg-session `Reply::MosaicDrawFlags`). */
+export const MOSAIC_NEEDS_DRAW_FLOOR = 1, MOSAIC_COARSE_PREVIEW = 2;
 
 const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
 
@@ -324,6 +327,26 @@ export class Abi {
   /** Answer a `residentAnalytics` record with rows of the committed texture. Throws if stale. */
   supplyResidentAnalytics(query, tile, y, words) {
     this.run(cmd(40).u32(query).u32(tile).u32(y).wordArray(words));
+  }
+  /**
+   * Report manifest tile IDs the renderer dropped from `query`'s published mosaic manifest
+   * (coarse tiles over MAX_TEXTURE_SIZE or skipped by the residency plan). The engine never
+   * counts them as overlap witnesses. Send it once per mosaic manifest, before polling again,
+   * even with no IDs: that acknowledgment is what lets coarse tiles witness other coarse tiles.
+   * Returns false (the engine recorded nothing) for a stale query, a query without a published
+   * mosaic manifest or an ID outside it.
+   */
+  dropMosaicTiles(query, tiles) {
+    return this.one(cmd(42).u32(query).words(tiles), EV.dropMosaicTiles).view.getUint32(0, true) !== 0;
+  }
+  /**
+   * Draw constraints of the last published mosaic manifest: `MOSAIC_NEEDS_DRAW_FLOOR` (draw at
+   * least 1/`MOSAIC_MIN_DRAW_FRACTION` of the planned camera on each axis; set while its
+   * overlap DAG is pending, may clear later, never sets again) and `MOSAIC_COARSE_PREVIEW`
+   * (its coarse tiles alone leave no hole below that floor).
+   */
+  mosaicDrawFlags() {
+    return this.one(cmd(43), EV.mosaicDrawFlags).view.getUint32(0, true);
   }
   completedTiles(cap) {
     const { view, len } = this.one(cmd(24).u32(cap), EV.completedTiles);

@@ -368,6 +368,17 @@ impl Session {
                     s.retained_rows,
                 ]))];
             }
+            Cmd::MosaicDrawFlags => {
+                let s = self.engine.native_stats();
+                return vec![Event::Reply(Reply::MosaicDrawFlags(
+                    (u32::from(s.mosaic_needs_draw_floor) * crate::cmd::MOSAIC_NEEDS_DRAW_FLOOR)
+                        | (u32::from(s.mosaic_coarse_preview) * crate::cmd::MOSAIC_COARSE_PREVIEW),
+                ))];
+            }
+            Cmd::DropMosaicTiles { query, tiles } => {
+                let accepted = self.engine.drop_mosaic_tiles(query, &tiles);
+                return vec![Event::Reply(Reply::DropMosaicTiles(accepted))];
+            }
             Cmd::SupplyResidentAnalytics {
                 query,
                 tile,

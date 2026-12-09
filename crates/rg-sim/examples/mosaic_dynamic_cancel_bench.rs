@@ -1,4 +1,4 @@
-//! Deterministic 5-Scenario Dynamic Coverage Early-Cancellation & Partial-Order Benchmark.
+//! Deterministic 6-Scenario Dynamic Coverage Early-Cancellation & Partial-Order Benchmark.
 //!
 //! Simulates an 80 ms RTT / 200 Mbps (25 MB/s) / 6-connection HTTP/1.1 S3 link across:
 //! - S1: Stacked Cloud-Free Sentinel-2 (4 overlapping COGs with `nodata=65535`, top 100% valid)
@@ -6,6 +6,8 @@
 //! - S3: Disjoint 4-Quadrant Mosaic (4 non-overlapping COGs across UTM 10N / 11N)
 //! - S4: Mixed Overlap + Disjoint (2 stacked West UTM 10N + 2 stacked East UTM 11N)
 //! - S5: Partial-Overlap Offset Scene (upper scene shifted 50% east: half of lower scene protrudes, half covered)
+//! - S6: Rescaled Non-Matching Overlap (upper at 25 m/px over a 20 m/px lower: no exact witness; the
+//!   viewport cuts the lower's outer tile ring, so only the neighbours' consumer strips are on screen)
 //!
 //! For every scenario, verifies bit-exact pixel rendering against an independent source-truth
 //! oracle (including explicit verification of the 1-px nodata pinhole in S2 and boundary/protruding
@@ -299,6 +301,19 @@ fn build_s5() -> (Vec<SceneFixture>, Camera3857) {
     (fixtures, camera_centered_on_utm(32610, bottom, 9_500.0))
 }
 
+fn build_s6() -> (Vec<SceneFixture>, Camera3857) {
+    let bottom = [742_000.0, 4_302_000.0, 762_480.0, 4_322_480.0];
+    // 25 m/px on the same center: a different grid, so no mesh is congruent.
+    let top = [739_440.0, 4_299_440.0, 765_040.0, 4_325_040.0];
+    let fixtures = vec![
+        make_scene(0, "s6_bottom_20m", 32610, bottom, NodataPattern::None),
+        make_scene(1, "s6_top_25m", 32610, top, NodataPattern::None),
+    ];
+    // The camera ends inside the lower's outer ring of tiles: each inner
+    // tile has neighbours that extend off screen.
+    (fixtures, camera_centered_on_utm(32610, bottom, 11_000.0))
+}
+
 #[derive(Clone, Debug)]
 struct PendingReq {
     id: FetchId,
@@ -521,8 +536,9 @@ struct ScenarioReport {
     scene_first_data_ms: BTreeMap<usize, f64>,
 }
 
-fn config() -> Config {
+fn config(dynamic_coverage: bool) -> Config {
     Config {
+        dynamic_coverage,
         max_inflight_fetches: MAX_H1_CONNS,
         coalesce_max_gap_bytes: 256 * 1024,
         coalesce_max_span_bytes: 4 * 1024 * 1024,
@@ -594,49 +610,110 @@ fn verify_exactness(
     (missing, wrong, pinhole_ok)
 }
 
+#[cfg(test)]
 fn run_scenario(
     name: &'static str,
     fixtures: &[SceneFixture],
     camera: Camera3857,
     extra_probes: &[[f64; 2]],
 ) -> ScenarioReport {
+    run_scenario_with(name, fixtures, camera, extra_probes, true)
+}
+
+fn run_scenario_with(
+    name: &'static str,
+    fixtures: &[SceneFixture],
+    camera: Camera3857,
+    extra_probes: &[[f64; 2]],
+    dynamic: bool,
+) -> ScenarioReport {
+    run_scenario_dropping(
+        name,
+        fixtures,
+        camera,
+        extra_probes,
+        dynamic,
+        HostDrops::None,
+    )
+}
+
+/// How the simulated host reports the coarse tiles it drops from a mosaic
+/// manifest (`rg_mosaic_drop_coarse_tiles`).
+// Only the tests simulate older or dropping hosts.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq)]
+enum HostDrops {
+    /// An older host that never reports, not even "none dropped".
+    Silent,
+    /// The current protocol with nothing dropped: an empty report on receipt
+    /// of the manifest.
+    None,
+    /// Scene `scene`'s coarse tiles are dropped, as a GPU budget or texture
+    /// size limit would. Reported on receipt of the manifest, or, with
+    /// `late`, acknowledged empty then and reported only once the engine has
+    /// planned the manifest and issued its first block fetch (before any
+    /// block data).
+    Scene { scene: usize, late: bool },
+}
+
+fn run_scenario_dropping(
+    name: &'static str,
+    fixtures: &[SceneFixture],
+    camera: Camera3857,
+    extra_probes: &[[f64; 2]],
+    dynamic: bool,
+    drop: HostDrops,
+) -> ScenarioReport {
     let mut link = Http11Link::new(fixtures);
-    let mut engine = Engine::new(config());
+    let mut engine = Engine::new(config(dynamic));
     let prog = Program::compile(&Expr::band(0)).unwrap();
-    engine.submit_native_mosaic(
+    let query = engine.submit_native_mosaic(
         fixtures.iter().map(scene_spec).collect(),
         camera,
         prog,
         BTreeMap::new(),
     );
+    let mut pending_drop: Option<Vec<u32>> = None;
 
     let mut tiles = BTreeMap::<u32, TileInfo>::new();
     let mut sharp_meshes = Vec::new();
     let mut pixels = Pixels::new();
     let mut strips = 0u64;
     let mut simd_rows = 0u64;
-    let mut coarse_at: Option<f64> = None;
-
-    // For coarse coverage tracking: record when all scenes that have coarse tiles
-    // have either completed their coarse tiles OR (for stacked scenes) at least one
-    // full-viewport upper scene has completed its coarse tiles.
-    let mut scene_set = BTreeSet::new();
-    let mut coarse_done_scenes = BTreeSet::new();
+    // Coarse coverage: when the last streamed tile of every scene's coarse
+    // level (or of all its tiles, without one) completed. A cancelled coarse
+    // tile is hidden by upper coarse data that arrived before it was cancelled.
+    let mut completed_at = BTreeMap::<u32, f64>::new();
+    // The published manifest's drawable floor: conservatively set while its
+    // overlap DAG is pending, it may only clear afterwards, never rise again.
+    let mut floor: Option<bool> = None;
 
     loop {
-        match engine.poll(WorkBudget::UNLIMITED) {
+        let action = engine.poll(WorkBudget::UNLIMITED);
+        if let Some(was) = floor {
+            let now = engine.native_stats().mosaic_needs_draw_floor;
+            assert!(was || !now, "{name}: the draw floor rose again");
+            floor = Some(now);
+        }
+        match action {
             Action::Fetch {
                 id,
                 source,
                 offset,
                 len,
-            } => link.enqueue(id, source, offset, len),
+            } => {
+                if let Some(ids) = pending_drop.take() {
+                    assert!(engine.drop_mosaic_tiles(query, &ids), "{name}: late drop");
+                }
+                link.enqueue(id, source, offset, len);
+            }
             Action::Cancel { id } => link.cancel(id),
             Action::NativeView(blob) => {
                 link.meta_done = true;
+                floor = Some(engine.native_stats().mosaic_needs_draw_floor);
                 let word = |p: usize| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap());
-                assert_eq!((word(0), word(4)), (0x52474d32, 2));
-                let (header, record) = (32, 84);
+                assert_eq!((word(0), word(4)), (0x52474d32, 3));
+                let (header, record) = (32, 88);
                 let count = word(header - 24) as usize;
                 let vertex_start = header + record * count;
                 // MeshVertex: offset hi.xy, offset lo.xy, pixel.xy.
@@ -677,7 +754,6 @@ fn run_scenario(
                                 .collect(),
                         });
                     }
-                    scene_set.insert(sid);
                     tiles.insert(
                         word(p),
                         TileInfo {
@@ -691,6 +767,25 @@ fn run_scenario(
                             rows: 0,
                         },
                     );
+                }
+                let mut report = Vec::new();
+                if let HostDrops::Scene { scene, late } = drop {
+                    let ids: Vec<u32> = tiles
+                        .iter()
+                        .filter(|(_, t)| t.scene == scene && t.coarse)
+                        .map(|(&id, _)| id)
+                        .collect();
+                    assert!(!ids.is_empty(), "{name}: scene {scene} has no coarse tiles");
+                    if late {
+                        pending_drop = Some(ids);
+                    } else {
+                        report = ids;
+                    }
+                }
+                // Every current host acknowledges the manifest's drops, even
+                // when it drops none, before polling again.
+                if drop != HostDrops::Silent {
+                    assert!(engine.drop_mosaic_tiles(query, &report), "{name}: drop");
                 }
             }
             Action::NativeStrip {
@@ -718,38 +813,31 @@ fn run_scenario(
                     buf[start + 2 * i + 1] = ok;
                 }
                 t.rows += row_count;
+                if t.rows == t.h {
+                    completed_at.insert(tile_id, link.now_ms);
+                }
                 strips += 1;
                 simd_rows += u64::from(row_count);
                 engine.release(token);
             }
-            Action::Done { .. } => {
-                if coarse_at.is_none() {
-                    coarse_at = Some(link.now_ms);
-                }
-                break;
-            }
+            Action::Done { .. } => break,
             Action::Idle => assert!(link.step_one(&mut engine).unwrap(), "deadlock in {name}"),
             Action::Yield => continue,
             Action::Failed { err, .. } => panic!("{name}: {err}"),
             Action::Emit { .. } => unreachable!(),
         }
-
-        if coarse_at.is_none() && !scene_set.is_empty() {
-            for &sid in &scene_set {
-                let group = || tiles.values().filter(|t| t.scene == sid);
-                let has_coarse = group().any(|t| t.coarse);
-                if group()
-                    .filter(|t| !has_coarse || t.coarse)
-                    .all(|t| t.rows == t.h)
-                {
-                    coarse_done_scenes.insert(sid);
-                }
-            }
-            if coarse_done_scenes.len() == scene_set.len() {
-                coarse_at = Some(link.now_ms);
-            }
-        }
     }
+    let scenes: BTreeSet<_> = tiles.values().map(|t| t.scene).collect();
+    let coarse_at = scenes
+        .iter()
+        .flat_map(|&sid| {
+            let group = || tiles.iter().filter(move |(_, t)| t.scene == sid);
+            let has_coarse = group().any(|(_, t)| t.coarse);
+            group()
+                .filter(move |(_, t)| !has_coarse || t.coarse)
+                .filter_map(|(id, _)| completed_at.get(id).copied())
+        })
+        .fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
 
     let tiles_total = tiles.len();
     let tiles_completed = tiles.values().filter(|t| t.rows == t.h).count();
@@ -814,26 +902,34 @@ fn world_point(f: &SceneFixture, x: f64, y: f64) -> [f64; 2] {
 }
 
 fn run_all() -> Vec<ScenarioReport> {
+    run_all_with(true)
+}
+
+/// The same scenarios with dynamic coverage on or off.
+fn run_all_with(dynamic: bool) -> Vec<ScenarioReport> {
     let (s1_fix, s1_cam) = build_s1();
     let (s2_fix, s2_cam) = build_s2();
     let s2_probe = world_point(&s2_fix[2], 200.5, 200.5);
     let (s3_fix, s3_cam) = build_s3();
     let (s4_fix, s4_cam) = build_s4();
     let (s5_fix, s5_cam) = build_s5();
+    let (s6_fix, s6_cam) = build_s6();
 
     vec![
-        run_scenario("S1_stacked_4x", &s1_fix, s1_cam, &[]),
-        run_scenario("S2_cloud_hole_1px", &s2_fix, s2_cam, &[s2_probe]),
-        run_scenario("S3_disjoint_4quad", &s3_fix, s3_cam, &[]),
-        run_scenario("S4_mixed_2x2", &s4_fix, s4_cam, &[]),
-        run_scenario("S5_partial_overlap_50pct", &s5_fix, s5_cam, &[]),
+        run_scenario_with("S1_stacked_4x", &s1_fix, s1_cam, &[], dynamic),
+        run_scenario_with("S2_cloud_hole_1px", &s2_fix, s2_cam, &[s2_probe], dynamic),
+        run_scenario_with("S3_disjoint_4quad", &s3_fix, s3_cam, &[], dynamic),
+        run_scenario_with("S4_mixed_2x2", &s4_fix, s4_cam, &[], dynamic),
+        run_scenario_with("S5_partial_overlap_50pct", &s5_fix, s5_cam, &[], dynamic),
+        run_scenario_with("S6_rescaled_no_exact", &s6_fix, s6_cam, &[], dynamic),
     ]
 }
 
 fn main() {
     let reports = run_all();
+    let baseline = run_all_with(false);
     println!(
-        "{:<24} {:>8} {:>8} {:>6} {:>10} {:>7} {:>8} {:>9} {:>7} {:>6}",
+        "{:<24} {:>8} {:>8} {:>6} {:>10} {:>7} {:>8} {:>9} {:>7} {:>6} {:>9} {:>10}",
         "Scenario",
         "Coarse",
         "Sharp",
@@ -843,12 +939,14 @@ fn main() {
         "SimdRows",
         "SkipTiles",
         "Missing",
-        "Wrong"
+        "Wrong",
+        "OffSharp",
+        "OffBytes"
     );
-    println!("{}", "-".repeat(104));
-    for r in &reports {
+    println!("{}", "-".repeat(125));
+    for (r, off) in reports.iter().zip(&baseline) {
         println!(
-            "{:<24} {:>8.1} {:>8.1} {:>6} {:>10} {:>7} {:>8} {:>4}/{:<4} {:>7} {:>6}",
+            "{:<24} {:>8.1} {:>8.1} {:>6} {:>10} {:>7} {:>8} {:>4}/{:<4} {:>7} {:>6} {:>9.1} {:>10}",
             r.name,
             r.coarse_ms,
             r.sharp_ms,
@@ -860,10 +958,14 @@ fn main() {
             r.tiles_total,
             r.missing_pixels,
             r.wrong_pixels,
+            off.sharp_ms,
+            off.bytes_transferred,
         );
-        assert_eq!(r.missing_pixels, 0, "{}: missing pixels!", r.name);
-        assert_eq!(r.wrong_pixels, 0, "{}: wrong pixels!", r.name);
-        assert!(r.pinhole_ok, "{}: 1-px nodata pinhole failed!", r.name);
+        for r in [r, off] {
+            assert_eq!(r.missing_pixels, 0, "{}: missing pixels!", r.name);
+            assert_eq!(r.wrong_pixels, 0, "{}: wrong pixels!", r.name);
+            assert!(r.pinhole_ok, "{}: 1-px nodata pinhole failed!", r.name);
+        }
     }
 }
 
@@ -974,7 +1076,8 @@ mod tests {
         // The lower scene's easternmost column is covered by the upper, but it
         // carries the lower footprint's refined perimeter, so no upper mesh is
         // congruent with it, and it extends past the viewport, so the screen
-        // grid cannot certify the whole tile either. Every tile streams.
+        // grid cannot certify it either. An inner covered column needs the
+        // consumer strip of its exposed western neighbour. Every tile streams.
         for &(rows, height) in first.tile_rows.values() {
             assert_eq!(rows, height, "visible tile or uncertified covered tile");
         }
@@ -1018,8 +1121,9 @@ mod tests {
     }
 
     #[test]
-    fn all_five_scenarios_are_pixel_exact_including_1px_pinhole() {
-        for r in run_all() {
+    fn all_six_scenarios_are_pixel_exact_including_1px_pinhole() {
+        let baseline = run_all_with(false);
+        for (i, r) in run_all().into_iter().enumerate() {
             assert_eq!(r.missing_pixels, 0, "{}: missing pixels", r.name);
             assert_eq!(r.wrong_pixels, 0, "{}: wrong pixels", r.name);
             assert!(r.pinhole_ok, "{}: 1-px pinhole failed", r.name);
@@ -1029,22 +1133,43 @@ mod tests {
                     .values()
                     .all(|&(rows, height)| rows == 0 || rows == height)
             );
-            if r.name == "S1_stacked_4x" {
-                assert_eq!(r.tiles_cancelled_or_skipped * 4, r.tiles_total * 3);
-                assert_eq!(
-                    r.scene_first_data_ms.keys().copied().collect::<Vec<_>>(),
-                    [3]
-                );
-            }
+            let off = &baseline[i];
+            assert_eq!((off.missing_pixels, off.wrong_pixels), (0, 0));
+            // Never slower and never more bytes than without dynamic coverage.
+            assert!(
+                r.sharp_ms <= off.sharp_ms,
+                "{}: {} > {}",
+                r.name,
+                r.sharp_ms,
+                off.sharp_ms
+            );
+            assert!(r.bytes_transferred <= off.bytes_transferred);
+            let ratio = |on: f64, off: f64| on / off;
+            let bytes = ratio(r.bytes_transferred as f64, off.bytes_transferred as f64);
+            let sharp = ratio(r.sharp_ms, off.sharp_ms);
             match r.name {
+                // Every lower tile is cancelled, coarse ones by the top
+                // scene's coarse tiles (the host drops none here).
                 "S1_stacked_4x" => {
-                    // Coarse and fine levels coalesce into separate GETs.
-                    assert!(r.http_gets <= 6 && r.bytes_transferred * 100 <= 25 * 11_056_416)
+                    assert_eq!(r.tiles_cancelled_or_skipped, 60);
+                    assert!(
+                        r.tile_rows
+                            .iter()
+                            .all(|(&(scene, ..), &(rows, _))| scene == 3 || rows == 0)
+                    );
+                    assert!(bytes <= 0.21 && sharp <= 0.46, "{bytes} {sharp}");
+                    assert!(r.coarse_ms < off.coarse_ms);
                 }
+                // The bottom level is cancelled (its coarse tiles by the
+                // middle's), and the middle fine tiles beside the top's hole:
+                // their exact witnesses need valid data only in each
+                // neighbour's consumer band. The top's coarse tiles carry the
+                // hole too, so the middle's coarse tiles wait one round trip
+                // for that failed witness: coarse coverage comes later, but
+                // they never hold back the fine stage.
                 "S2_cloud_hole_1px" => {
-                    // A congruent witness must cover each whole neighbour, so the
-                    // hole keeps every middle tile next to it.
-                    assert!(r.sharp_ms <= 540. && r.bytes_transferred * 100 <= 64 * 6_173_651)
+                    assert_eq!(r.tiles_cancelled_or_skipped, 31);
+                    assert!(bytes <= 0.47 && sharp <= 0.76, "{bytes} {sharp}");
                 }
                 "S3_disjoint_4quad" => {
                     assert_eq!(
@@ -1063,17 +1188,98 @@ mod tests {
                         (2421, 5022)
                     );
                 }
-                "S4_mixed_2x2" => assert!(
-                    r.tiles_cancelled_or_skipped == 32
-                        && r.http_gets <= 10
-                        && r.bytes_transferred * 100 <= 55 * 8_192_095
-                ),
+                // The lower scene of each stack, coarse tiles included.
+                "S4_mixed_2x2" => {
+                    assert_eq!(r.tiles_cancelled_or_skipped, 32);
+                    assert!(bytes <= 0.50 && sharp <= 0.72, "{bytes} {sharp}");
+                    assert!(r.coarse_ms < off.coarse_ms);
+                }
                 // See partial_overlap_opens_both_sources_together_and_repeats_exactly.
-                "S5_partial_overlap_50pct" => assert!(
-                    r.tiles_cancelled_or_skipped == 0 && r.bytes_transferred <= 3_869_871
-                ),
+                "S5_partial_overlap_50pct" => {
+                    assert_eq!(r.tiles_cancelled_or_skipped, 0);
+                    assert_eq!(
+                        (r.sharp_ms, r.bytes_transferred),
+                        (off.sharp_ms, off.bytes_transferred)
+                    );
+                }
+                // No exact witness on a rescaled grid. The screen grid cancels
+                // the inner 2x2 lower tiles: their neighbours extend off screen,
+                // but only those neighbours' consumer strips must be covered.
+                "S6_rescaled_no_exact" => {
+                    assert_eq!(r.tiles_cancelled_or_skipped, 4);
+                    assert!(r.tile_rows.iter().filter(|&(_, &(rows, _))| rows == 0).all(
+                        |(&(scene, TileCoord { ifd, tx, ty }), _)| {
+                            scene == 0 && ifd == 0 && (1..=2).contains(&tx) && (1..=2).contains(&ty)
+                        }
+                    ));
+                    assert!(bytes <= 0.91 && sharp <= 0.97, "{bytes} {sharp}");
+                }
                 _ => unreachable!(),
             }
         }
+    }
+
+    // The host drops the top scene's coarse tiles (GPU budget or texture
+    // size). Reported on receipt of the manifest or only after the engine
+    // planned it, they never witness: the next scene's coarse tiles stream
+    // in full, instead of leaving the streaming preview a hole, and still
+    // cancel the coarse tiles below them. Fine coverage is unaffected.
+    #[test]
+    fn coarse_tiles_the_host_drops_never_cancel_lower_coarse_tiles() {
+        let (fixtures, camera) = build_s1();
+        let normal = run_scenario("S1", &fixtures, camera, &[]);
+        let coarse = |r: &ScenarioReport, scene| {
+            r.tile_rows
+                .iter()
+                .filter(move |&(&(s, key), _)| s == scene && key.ifd != 0)
+                .map(|(_, &rows)| rows)
+                .collect::<Vec<_>>()
+        };
+        assert!(coarse(&normal, 2).iter().all(|&(rows, _)| rows == 0));
+        for late in [false, true] {
+            let host = HostDrops::Scene { scene: 3, late };
+            let r = run_scenario_dropping("S1", &fixtures, camera, &[], true, host);
+            assert_eq!((r.missing_pixels, r.wrong_pixels), (0, 0));
+            assert!(r.pinhole_ok);
+            let streamed = coarse(&r, 2);
+            assert!(!streamed.is_empty());
+            assert!(
+                streamed.iter().all(|&(rows, h)| rows == h),
+                "late={late}: {streamed:?}"
+            );
+            for scene in [0, 1] {
+                assert!(coarse(&r, scene).iter().all(|&(rows, _)| rows == 0));
+            }
+            // The dropped tiles still stream: only the host leaves them out.
+            assert!(coarse(&r, 3).iter().all(|&(rows, h)| rows == h));
+            // Every lower fine tile is still cancelled.
+            assert_eq!(
+                r.tiles_cancelled_or_skipped,
+                normal.tiles_cancelled_or_skipped - 4
+            );
+        }
+    }
+
+    // An older host never reports its drops, so the engine cannot tell
+    // "none dropped" from silence: no coarse tile witnesses another, and
+    // every coarse tile streams (the PR #34 behavior). Fine tiles below the
+    // top scene are still cancelled.
+    #[test]
+    fn a_silent_host_never_has_lower_coarse_tiles_cancelled() {
+        let (fixtures, camera) = build_s1();
+        let acked = run_scenario("S1", &fixtures, camera, &[]);
+        let r = run_scenario_dropping("S1", &fixtures, camera, &[], true, HostDrops::Silent);
+        assert_eq!((r.missing_pixels, r.wrong_pixels), (0, 0));
+        assert!(r.pinhole_ok);
+        let coarse: Vec<_> = r
+            .tile_rows
+            .iter()
+            .filter(|&(&(_, key), _)| key.ifd != 0)
+            .map(|(_, &rows)| rows)
+            .collect();
+        assert!(!coarse.is_empty());
+        assert!(coarse.iter().all(|&(rows, h)| rows == h), "{coarse:?}");
+        assert_eq!(r.tiles_cancelled_or_skipped, 48);
+        assert!(r.tiles_cancelled_or_skipped < acked.tiles_cancelled_or_skipped);
     }
 }

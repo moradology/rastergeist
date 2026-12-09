@@ -115,6 +115,8 @@ pub struct Config {
     /// cancel HTTP ranges whose blocks all reached theirs (default: true). `false` decodes
     /// whole blocks, the full-tile baseline.
     pub early_stop: bool,
+    /// Cancel mosaic tiles once streamed upper data provably hides them (default: true).
+    pub dynamic_coverage: bool,
 }
 
 impl Default for Config {
@@ -129,6 +131,7 @@ impl Default for Config {
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
             early_stop: true,
+            dynamic_coverage: true,
         }
     }
 }
@@ -530,6 +533,53 @@ impl Engine {
     /// Live counters, retained through completion and reset at the next submission.
     pub fn native_stats(&self) -> &NativeStats {
         &self.native_stats
+    }
+
+    /// The host dropped these tiles of the active query's mosaic manifest (a
+    /// coarse tile over its texture size or GPU budget): they are never drawn,
+    /// so never coverage witnesses. Hosts report drops when they receive the
+    /// manifest, before polling again; the manifest is published before its
+    /// overlap DAG, so no witness has counted yet. A report before the
+    /// frontier is built is recorded for it; a later one revokes the tiles'
+    /// evidence at once and releases the tiles waiting on them, so their units
+    /// are admitted (and fetched) on the next poll. Repeated IDs are ignored.
+    /// Any accepted call, even with no IDs, acknowledges the drop protocol:
+    /// only then, if it came before the frontier was built, may coarse tiles
+    /// witness other coarse tiles. Returns `false` (recording nothing) for
+    /// another query, a query without a published mosaic manifest, or an ID
+    /// outside it.
+    pub fn drop_mosaic_tiles(&mut self, query: QueryId, tiles: &[u32]) -> bool {
+        let visible = self.native_stats.tiles_visible;
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        if q.id != query || !q.mosaic_published || tiles.iter().any(|&t| u64::from(t) >= visible) {
+            return false;
+        }
+        q.coarse_drop_ack = true;
+        let skipped = match q.phase.run_mut() {
+            // The frontier ignores repeated IDs itself.
+            Some(run) => match &mut run.frontier {
+                Some(f) => {
+                    let skipped = f.drop_tiles(tiles, &run.plan, &run.units);
+                    let released = f.take_released();
+                    self.release_units(released);
+                    skipped
+                }
+                // Planned without a frontier: nothing waits on a witness.
+                None => Vec::new(),
+            },
+            None => {
+                q.dropped_tiles.extend_from_slice(tiles);
+                q.dropped_tiles.sort_unstable();
+                q.dropped_tiles.dedup();
+                Vec::new()
+            }
+        };
+        if !skipped.is_empty() {
+            self.skip_units(skipped);
+        }
+        true
     }
 
     /// Validate HTTP response headers against the strict range & validator-pinning contract.

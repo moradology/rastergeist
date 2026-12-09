@@ -159,7 +159,7 @@ impl Host {
 
     fn install(&mut self, blob: &[u8], scenes: Option<&[Group]>, single: &Group) {
         let w = |i: usize| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
-        let (head, stride) = if scenes.is_some() { (8, 84) } else { (0, 80) };
+        let (head, stride) = if scenes.is_some() { (8, 88) } else { (0, 80) };
         self.view.clear();
         for i in 0..w(head) as usize {
             let p = head + 24 + i * stride;

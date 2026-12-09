@@ -1166,6 +1166,20 @@ test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache 
     assert.equal(bridge.terminated, true);
   });
 
+test("end to end: a relay-mode worker rejects native mosaics, whose coverage floor it cannot hold",
+  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
+    const { bridge, settle } = await realRelay(t, "mosaic");
+    await settle();
+    const seen = [], forward = bridge.onmessage;
+    bridge.onmessage = (e) => { seen.push(e.data); forward?.(e); };
+    bridge.postMessage({ type: "nativeMosaic3857", scenes: [{ url: "https://tiles.test/a.tif" }, { url: "https://tiles.test/b.tif" }] });
+    await sleep(20);
+    bridge.onmessage = forward;
+    const error = seen.find((m) => m.type === "error");
+    assert.match(error?.message ?? "", /not supported in relay mode/);
+    assert.ok(!seen.some((m) => m.type === "relay" && m.ops?.some?.((op) => op.kind === "scenes")));
+  });
+
 test("end to end: relayResync after a context restore re-sends the LUT and every visible tile",
   { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
     const { layer, gl, map, settle, probeAt } = await realRelay(t, "resync");

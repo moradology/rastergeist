@@ -7,9 +7,11 @@ const VERTEX_BYTES = 24; // vec2 offset high, vec2 offset low, vec2 pixel
 const BG = [0.043, 0.059, 0.090];
 const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
 const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
-// Mosaic manifests (rg_plan MOSAIC_MAGIC, version 2) prefix the single-view
-// header with [magic, version] and append each record's painter scene index.
+// Mosaic geometry (rg_mesh MOSAIC_MAGIC, MOSAIC_VERSION; the blob inside the Manifest v3
+// envelope) prefixes the single-view header with [magic, version] and appends each record's
+// painter scene index and gutter owner band (x | y << 16): 88-byte records.
 const MOSAIC_MAGIC = 0x52474d32;
+const MOSAIC_VERSION = 3;
 // Manifest v3 (rg_exec::manifest_v3): [magic, seq, n, n x [op, a, b, c, d], ...geometry blob].
 // Rust's residency ledger decides every evict/alloc/commit and owns the resident set; this
 // renderer executes them in order and never searches, budgets or reports what it holds.
@@ -64,13 +66,27 @@ vec4 lutColor(int index) {
   return texelFetch(u_lut, ivec2(index, 0), 0);
 }`;
 // Scalar R32UI reconstruction: nodata/ready-aware bilinear taps and the
-// anisotropic screen-footprint integral. Needs u_tile, u_size, u_ready, u_max_taps
-// and decode() (COLOR_LOOKUP_GLSL) in scope.
-export const SCALAR_SAMPLING_GLSL = `vec2 tap(ivec2 at, float weight) {
+// anisotropic screen-footprint integral. Needs v_px, u_tile, u_size, u_ready,
+// u_max_taps and decode() (COLOR_LOOKUP_GLSL) in scope.
+//
+// Owner band contract (rg-mosaic overlap.rs consumer_strip): a gutter texel left of
+// x = 0 contributes only while the fragment's owning texel has x < u_band.x, one
+// right of the tile only while x >= width - u_band.x, and likewise in y; a corner
+// texel needs both. Zero (the default) leaves an axis uncapped. So a donor tile's
+// gutter changes no fragment outside its neighbours' bands, at any drawable size
+// and whatever the derivatives, with or without mosaic cancellation.
+export const SCALAR_SAMPLING_GLSL = `uniform ivec2 u_band;
+bool outsideBand(ivec2 at) {
+  ivec2 size = ivec2(u_size), own = clamp(ivec2(floor(v_px)), ivec2(0), size - 1);
+  bool farX = (at.x < 0 && own.x >= u_band.x) || (at.x >= size.x && own.x < size.x - u_band.x);
+  bool farY = (at.y < 0 && own.y >= u_band.y) || (at.y >= size.y && own.y < size.y - u_band.y);
+  return (u_band.x > 0 && farX) || (u_band.y > 0 && farY);
+}
+vec2 tap(ivec2 at, float weight) {
   uint word = texelFetch(u_tile, at + 1, 0).r;
   // Gutter validity comes from the neighbour's own arrived strip.
   bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
-  if (word == 0u || (interior && float(at.y) >= u_ready)) return vec2(0.);
+  if (word == 0u || (interior && float(at.y) >= u_ready) || (!interior && outsideBand(at))) return vec2(0.);
   return vec2(decode(word) * weight, weight);
 }
 vec2 bilinear(ivec2 i, vec2 f) {
@@ -733,6 +749,10 @@ export class NativeRenderer {
     this.sceneKeys = null;
     this.sceneOrder = new Map();
     this.viewSerial = 0;
+    // View serials of manifests some of whose coarse tiles this renderer skipped
+    // (MAX_TEXTURE_SIZE or a Manifest v3 SKIP) or that Rust later evicted: their coarse
+    // level has holes, so it may not preview them (the worker's paint mode).
+    this.coarseDroppedViews = new Set();
     this.settled = false;
     // Manifest v3 executor: last applied sequence number, `group/ifd/tx/ty` -> tile key
     // (so evict/commit commands can name tiles), and counters tests assert on.
@@ -749,8 +769,9 @@ export class NativeRenderer {
   resetSequence() { this.lastSeq = 0; }
 
   // Select single-view (null) or mosaic mode with each scene's binding key, bottom first.
-  // Call before the query's manifest arrives.
-  setScenes(keys) {
+  // Call before the query's manifest arrives. `eligible[i] === false` marks a scene whose
+  // catalog bounds miss the camera.
+  setScenes(keys, eligible = null) {
     const mosaic = Array.isArray(keys);
     if (mosaic !== Boolean(this.sceneKeys)) this.clear();
     const next = mosaic ? keys.map(String) : null;
@@ -759,10 +780,20 @@ export class NativeRenderer {
       this.invalidatePan("scenes");
     }
     this.sceneKeys = next;
+    const installed = this.sceneOrder;
     this.sceneOrder = new Map();
-    // Default to the last occurrence of duplicate keys; the manifest updates
-    // each active key with the planner's actual resolved painter index.
-    this.sceneKeys?.forEach((key, i) => { this.sceneOrder.set(key, i); });
+    // A repeated binding paints at its last index whose bounds reach the camera,
+    // as the planner keeps it there (A/B/A: the top A owns every valid A pixel
+    // and may certify B as hidden). Each manifest then sets the index the
+    // planner actually used, per tile.
+    this.sceneKeys?.forEach((key, i) => {
+      if (eligible?.[i] !== false || !this.sceneOrder.has(key)) this.sceneOrder.set(key, i);
+    });
+    // Until the next manifest, a repeated binding keeps the index the installed
+    // one gave it, while that index still holds the same binding.
+    for (const [key, i] of installed ?? []) {
+      if (this.sceneKeys?.[i] === key && this.sceneOrder.has(key)) this.sceneOrder.set(key, i);
+    }
     for (const t of this.tiles.values()) t.scene = undefined;
     this.pendingView = mosaic;
     if (mosaic) this.captureFallback(t => this.drawable(t));
@@ -903,6 +934,7 @@ export class NativeRenderer {
   }
 
   evict(key, t) {
+    if (t.level && t.view !== undefined) this.coarseDroppedViews.add(t.view);
     if (t.gkey !== undefined) this.groupIndex.delete(t.gkey);
     this.dropTexture(t);
     this.dropGeometry(t);
@@ -934,22 +966,6 @@ export class NativeRenderer {
     }
     t.geometryBytes = 0;
     t.cells = undefined;
-  }
-
-  // Background trim. Tiles win over the pan cache, so its ring is released first.
-  trim(bounds) {
-    this.releasePan("trim");
-    for (const [key, t] of this.tiles) {
-      const level = this.sceneKeys ? !this.drawable(t) || t.level !== 0 : t.ifd !== this.ifd;
-      if (level || !(bounds ? intersects(t, bounds) : this.visible.includes(t))) {
-        this.evict(key, t);
-      }
-    }
-    for (let i = 0; i < this.visible.length; i++) {
-      if (!this.visible[i]?.tex) this.visible[i] = null;
-    }
-    this.underlayIfd = null;
-    this.rebuildDrawTiles();
   }
 
   // Snapshot the previous painter order before changing the stack or manifest.
@@ -1015,8 +1031,9 @@ export class NativeRenderer {
   // The cached pixels depend on the painter groups (scene and level, in draw order)
   // of the tiles they show, not on the order inside a group: the planner's meshes
   // pair shared edges, so same-level tiles never overlap. A resident pan re-inserts
-  // its tiles in manifest order without changing the signature. Tiles with no
-  // ready rows discard every fragment and are left out.
+  // its tiles in manifest order without changing the signature. Each tile's gutter
+  // owner band is part of its entry: the sampler's band changes its pixels. Tiles
+  // with no ready rows discard every fragment and are left out.
   panSignature(list) {
     const preview = this.sceneKeys ? (this.pendingView || !this.settled ? "P|" : "S|") : "";
     let signature = preview, group = null, keys = [];
@@ -1029,7 +1046,7 @@ export class NativeRenderer {
         group = g;
         keys = [];
       }
-      keys.push(t.key);
+      keys.push(t.key + "#" + (t.band?.[0] ?? 0) + "x" + (t.band?.[1] ?? 0));
     }
     flush();
     return signature;
@@ -1045,6 +1062,47 @@ export class NativeRenderer {
     if (notify && this.pan?.valid && this.panSignature(this.paintTiles) !== this.pan.signature) {
       this.invalidatePan("fallback");
     }
+  }
+
+  // Coarse tiles only, in painter order: a mosaic's preview below its coverage
+  // floor. The worker asks for this only when no coarse tile was omitted on
+  // fine evidence or cancelled through the padded screen grid (only exact
+  // coarse witnesses, valid at any size) and none was dropped here
+  // (coarseDroppedViews), so no fine tile's proof is at stake and hidden coarse
+  // tiles leave no hole. Settled frames drop underlays from drawTiles, so
+  // collect the current manifest's from the resident set. Fallback underlays
+  // still painted stay beneath them, but only those of a view `previewView(view)`
+  // certifies the same way and that lost no coarse tile.
+  previewTiles(previewView = () => false) {
+    if (!this.sceneKeys) return [];
+    const order = this.sceneOrder, current = [];
+    for (const t of this.tiles.values()) {
+      if (t.level !== 0 && t.tex && t.view === this.viewSerial && order.has(t.prefix)) current.push(t);
+    }
+    current.sort((a, b) => (a.scene ?? order.get(a.prefix)) - (b.scene ?? order.get(b.prefix)));
+    const fallback = this.showsFallback ? this.fallbackTiles.filter(t => t.level !== 0 && t.tex &&
+      !this.coarseDroppedViews.has(t.view) && previewView(t.view)) : [];
+    return fallback.concat(current);
+  }
+
+  // View serials of resident tiles: the manifests whose tiles may still paint.
+  liveViews() {
+    const views = new Set();
+    for (const t of this.tiles.values()) if (t.view !== undefined) views.add(t.view);
+    return views;
+  }
+
+  // Whether frames paint fallback tiles of an earlier manifest below the current ones.
+  get showsFallback() {
+    return Boolean(this.sceneKeys) && this.paintTiles !== this.drawTiles;
+  }
+
+  // Stop painting fallback tiles. They stay resident until Rust's ledger evicts them.
+  releaseFallback() {
+    if (!this.fallbackTiles.length) return;
+    this.fallbackTiles = [];
+    this.updateSceneHistory();
+    this.updatePaintOrder();
   }
 
   pruneFallback(t, notify = true) {
@@ -1080,8 +1138,8 @@ export class NativeRenderer {
   }
 
   /** Install a manifest synchronously (see `manifestSteps`). */
-  manifest(bytes) {
-    for (const _ of this.manifestSteps(bytes));
+  manifest(bytes, onDropped = null) {
+    for (const _ of this.manifestSteps(bytes, onDropped));
   }
 
   /**
@@ -1091,11 +1149,17 @@ export class NativeRenderer {
    * Until it completes, `installing` is true and `draw()` must not be called:
    * evicted tiles may still be referenced by the previous draw list. The
    * WebGL drawing buffer is preserved, so the last frame stays on screen.
+   * A mosaic manifest calls `onDropped(ids)` with the manifest tile IDs of every
+   * coarse tile it skips (a Manifest v3 SKIP or over MAX_TEXTURE_SIZE), once,
+   * before the first yield, even when it skips none (`ids` empty), so the host
+   * can tell the engine before it polls again: the engine must never count an
+   * undrawn tile as a coverage witness, and counts no coarse witness at all
+   * until the host acknowledges (`Abi.dropMosaicTiles`).
    */
-  *manifestSteps(bytes) {
+  *manifestSteps(bytes, onDropped = null) {
     this.installing = true;
     try {
-      yield* this._installManifest(bytes);
+      yield* this._installManifest(bytes, onDropped);
     } finally {
       this.installing = false;
     }
@@ -1146,7 +1210,7 @@ export class NativeRenderer {
     return { allocs, resumes };
   }
 
-  *_installManifest(bytes) {
+  *_installManifest(bytes, onDropped = null) {
     this.syncDrawable();
     this.streaming = true;
     const plan = this._readV3(bytes);
@@ -1154,10 +1218,10 @@ export class NativeRenderer {
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
     const mosaic = bytes.byteLength >= 8 && word(0) === MOSAIC_MAGIC;
-    if (mosaic && word(4) !== 2) throw Error("Unsupported mosaic manifest version " + word(4));
+    if (mosaic && word(4) !== MOSAIC_VERSION) throw Error("Unsupported mosaic manifest version " + word(4));
     if (mosaic !== Boolean(this.sceneKeys)) throw Error("Manifest does not match the renderer's mosaic mode");
     // Header word offsets below are relative to `head`; records start at `head + 24`.
-    const head = mosaic ? 8 : 0, stride = mosaic ? 84 : 80, first = head + 24;
+    const head = mosaic ? 8 : 0, stride = mosaic ? 88 : 80, first = head + 24;
     const count = word(head), vertexBase = first + stride * count;
     const indexBase = vertexBase + VERTEX_BYTES * word(head + 20);
     const prefixOf = (p) => {
@@ -1177,7 +1241,8 @@ export class NativeRenderer {
         if (word(p + 72) === 1) { this.skipped.add(word(p)); continue; }
         throw new GpuAllocationError("Padded native tile exceeds MAX_TEXTURE_SIZE");
       }
-      entries.push({ key: this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12)), w, h, cells: word(p + 76) });
+      entries.push({ key: this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12)), w, h, cells: word(p + 76),
+        origin: [dv.getFloat64(p + 24, true), dv.getFloat64(p + 32, true)] });
     }
     // Tile residency wins over the pan cache: release the ring before applying
     // Manifest v3 allocations if keeping it could exceed byteCap.
@@ -1199,7 +1264,10 @@ export class NativeRenderer {
       const t = this.tiles.get(entry.key);
       if (!t) continue;
       if (t.w !== entry.w || t.h !== entry.h) this.evict(entry.key, t);
-      else if (t.cells !== entry.cells) this.dropGeometry(t);
+      // A regular grid's vertices are offsets from its origin: the planner's
+      // shared IFD anchor, or a tile-local fallback at the same `cells`.
+      else if (t.cells !== entry.cells || t.origin?.[0] !== entry.origin[0] ||
+        t.origin?.[1] !== entry.origin[1]) this.dropGeometry(t);
     }
     this.cells = word(head + 4);
     this.underlayIfd = null;
@@ -1208,6 +1276,14 @@ export class NativeRenderer {
     this.visible = [];
     if (mosaic) this.captureFallback(t => wanted.has(t.key));
     this.viewSerial++;
+    // Forget views no resident tile belongs to any more.
+    const live = this.liveViews();
+    for (const v of this.coarseDroppedViews) if (!live.has(v)) this.coarseDroppedViews.delete(v);
+    if (mosaic && this.skipped.size) this.coarseDroppedViews.add(this.viewSerial);
+    // Always, even with nothing dropped: the engine cannot tell an empty report
+    // from an older host's silence, and lets coarse tiles witness other coarse
+    // tiles only once acknowledged.
+    if (mosaic) onDropped?.([...this.skipped]);
     this.settled = false;
     yield;
     for (let i = 0; i < count; i++) {
@@ -1311,7 +1387,15 @@ export class NativeRenderer {
       }
       t.retainedRows = t.genRows = kept;
       t.level = word(p + 72);
+      // Only mosaic painters cap gutter consumers (see SCALAR_SAMPLING_GLSL).
+      const band = mosaic ? word(p + 84) : 0, bx = band & 0xffff, by = band >>> 16;
+      // A replacement manifest may move a resident tile's owner band (its pixels
+      // change with no new texels or geometry): the cached view is stale.
+      if (t.band && (t.band[0] !== bx || t.band[1] !== by) && this.panShows(t)) this.invalidatePan("band");
+      t.band = [bx, by];
       if (mosaic) {
+        // Paint where the planner placed this scene: with a repeated binding it
+        // picks among the occurrences whose bounds reach the camera.
         const scene = word(p + 80);
         t.scene = scene;
         this.sceneOrder.set(prefix, scene);
@@ -1444,12 +1528,14 @@ export class NativeRenderer {
       for (const t of this.drawTiles) {
         const ox = t.origin[0], oy = t.origin[1];
         if (oy + t.bbox[3] < bounds[1] || oy + t.bbox[1] > bounds[3]) continue;
+        // Label the world-space bounds center: a regular tile's origin is its IFD's anchor.
+        const cx = ox + (t.bbox[0] + t.bbox[2]) / 2, cy = oy + (t.bbox[1] + t.bbox[3]) / 2;
         const last = Math.floor((bounds[2] - ox - t.bbox[0]) / WORLD);
         for (let k = Math.ceil((bounds[0] - ox - t.bbox[2]) / WORLD); k <= last; k++) {
           const label = this.labelPool[count] ??= {};
           label.key = t.key;
-          label.x = ox + k * WORLD;
-          label.y = oy;
+          label.x = cx + k * WORLD;
+          label.y = cy;
           label.rows = t.readyRows;
           label.h = t.h;
           this.labels[count++] = label;
@@ -1521,8 +1607,16 @@ export class NativeRenderer {
   // re-presents the ring. `options.exact` (or `true`) asks for the exact camera: hosts
   // pass it once motion settles, and for readbacks. `options.repaint` shades an
   // unchanged camera in full: the worker asks when a host re-sends the same camera.
+  // `options.paint === false` clears to the background without drawing tiles (a
+  // mosaic whose drawable is below its coverage floor); `options.paint ===
+  // "coarse"` instead paints only the coarse tiles over it (previewTiles(), with
+  // `options.previewView`), a preview no fine tile contributes to. Both bypass and
+  // invalidate the ring, so no retained pixel of a fine tile is shown either, and
+  // neither counts as a full draw or a quality sample (frame kind "floor").
   draw(bounds, width, height, showMesh, options = false) {
     const exact = options === true || Boolean(options?.exact), repaint = Boolean(options?.repaint);
+    const paint = options?.paint === "coarse" ? "coarse" : options?.paint !== false;
+    const previewView = options?.previewView;
     this.syncDrawable();
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
     // A lost context draws nothing: drop the ring and report the frame, no GL work.
@@ -1537,6 +1631,10 @@ export class NativeRenderer {
     stats.frames++;
     stats.viewPx += width * height;
     let bypass = !pan.enabled ? "disabled" : pan.failed;
+    if (paint !== true) {
+      this.invalidatePan("floor");
+      bypass = "floor";
+    }
     // Tiles always win: a manifest or resize that left the ring over budget drops it.
     if (pan.tex && this.gpuBytes > this.byteCap) {
       stats.budgetEvictions++;
@@ -1569,7 +1667,7 @@ export class NativeRenderer {
       pan.last = "direct";
       pan.snapped = false;
       this.frame.miss = bypass;
-      return this.drawDirect(bounds, width, height, showMesh, now);
+      return this.drawDirect(bounds, width, height, showMesh, now, paint, previewView);
     }
     try {
       return this.drawCached(bounds, width, height, showMesh, exact, repaint, moved, now, target);
@@ -1585,7 +1683,9 @@ export class NativeRenderer {
   }
 
   // Legacy path: shade every view pixel straight into the bound framebuffer.
-  drawDirect(bounds, width, height, showMesh, now) {
+  // `paint` as for draw(): true, false (background only) or "coarse" (with
+  // `previewView` as for previewTiles()).
+  drawDirect(bounds, width, height, showMesh, now, paint = true, previewView = undefined) {
     const gl = this.gl;
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
@@ -1604,14 +1704,19 @@ export class NativeRenderer {
     const dataPass = this.isRgba ? this.rgbaData : this.data;
     const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
     this.drawBounds = bounds;
+    // The data and mesh-overlay passes of a preview both see only coarse tiles.
+    const preview = paint === "coarse" ? this.previewTiles(previewView) : null;
     for (let i = 0; i < (showMesh ? 2 : 1); i++) {
       const pass = i === 0 ? dataPass : this.overlay;
       this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
-      flashing = this.drawPassTiles(pass, dataPass, mx, my, bounds, now) || flashing;
+      if (paint) flashing = this.drawPassTiles(pass, dataPass, mx, my, bounds, now, preview) || flashing;
     }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
+    // A floor frame (a clear, or a coarse preview over it) is neither a full
+    // draw nor a quality sample.
+    if (paint !== true) return this.finishFrame("floor", 0, bounds, flashing, false);
     this.panStats.fullDraws++;
     this.panStats.shadedPx += width * height;
     return this.finishFrame("direct", width * height, bounds, flashing, false);
@@ -1816,11 +1921,12 @@ export class NativeRenderer {
 
   // Draw every world copy of every tile that meets `cull` = [x0, y0, x1, y1], relative
   // to the camera center (mx, my). Returns whether an overlay strip is still flashing.
-  drawPassTiles(pass, dataPass, mx, my, cull, now) {
+  // `list` overrides the tiles of both passes (a coarse preview).
+  drawPassTiles(pass, dataPass, mx, my, cull, now, list = null) {
     const gl = this.gl;
     const x0 = cull[0], y0 = cull[1], x1 = cull[2], y1 = cull[3];
     let flashing = false;
-    const tiles = pass === dataPass ? (this.paintTiles ?? this.drawTiles) : this.drawTiles;
+    const tiles = list ?? (pass === dataPass ? (this.paintTiles ?? this.drawTiles) : this.drawTiles);
     for (let j = 0; j < tiles.length; j++) {
       const t = tiles[j];
       const ox = t.origin[0], oy = t.origin[1];
@@ -1837,6 +1943,7 @@ export class NativeRenderer {
       if (pass === dataPass) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, t.tex);
+        if (!this.isRgba) gl.uniform2i(pass.u_band, t.band?.[0] ?? 0, t.band?.[1] ?? 0);
       } else {
         const glow = Math.max(0, 1 - (now - t.flash) / 300);
         flashing ||= glow > 0;
