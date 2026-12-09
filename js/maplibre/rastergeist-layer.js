@@ -392,11 +392,17 @@ export class RastergeistLayer {
     return composeInspection(ll[0], ll[1], x, y, this._lookup(x, y), null);
   }
 
-  /** Probe the source headers and resolve its footprint as `[[west, south], [east, north]]` (or null). */
+  /**
+   * Probe the source headers and resolve its footprint as `[[west, south], [east, north]]` (or null).
+   * A probe superseded by a newer plan or probe (e.g. the camera moved) rejects at once with
+   * `error.superseded === true`.
+   */
   async getSourceBounds({ timeoutMs = 20000 } = {}) {
     if (!this._source) return null;
     if (!this._worker || !this._ready) await this._whenReady(timeoutMs);
     const reply = await this._request({ type: "probe", sources: this._source.urls }, timeoutMs);
+    // Whatever superseded the probe is already running: re-planning would cut it off.
+    if (reply?.superseded) throw Object.assign(new Error(reply.message), { superseded: true });
     this._plan(true); // A probe supersedes the active render.
     if (!reply || reply.type !== "probed") {
       if (reply?.message) throw new Error(reply.message);
@@ -804,7 +810,9 @@ export class RastergeistLayer {
     const seq = ++this._seq;
     return new Promise((resolve) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
-        if (this._waiters.delete(seq)) resolve(null);
+        if (!this._waiters.delete(seq)) return;
+        if (msg.type === "probe") this._post({ type: "cancelProbe", seq });
+        resolve(null);
       }, timeoutMs) : 0;
       this._waiters.set(seq, { resolve, timer });
       this._post({ ...msg, seq });
@@ -872,7 +880,11 @@ export class RastergeistLayer {
         this._emitTelemetry();
         break;
       }
+      case "mode":
+        break; // A relayed host has no screen-patch fallback (the worker reports an error instead).
       case "nativeStyled":
+        // Refused before the first plan: the next plan carries the style.
+        if (m.applied === false) return;
         if (t.sketch && m.bins) t.sketch = { ...t.sketch, bins: [...m.bins], rampColors: m.rampColors ?? t.sketch.rampColors };
         this._emit("styled", m);
         break;

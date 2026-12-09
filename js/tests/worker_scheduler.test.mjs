@@ -353,3 +353,27 @@ test("a stale-generation frame callback neither clears the new frame request nor
   assert.equal(h.frames.size, 1, "and the next request schedules again");
   assert.deepEqual(h.events.filter((e) => e.type === "error"), []);
 });
+
+test("a superseded probe is answered, and a stale probe cancel leaves the newer render alone", async (t) => {
+  const h = await worker(t);
+  await h.send({ type: "probe", seq: 7, sources: query.sources });
+  await h.send({ ...query, viewportId: 1 });
+  assert.deepEqual(h.events.filter((e) => e.type === "probeError").map((e) => [e.seq, e.superseded]), [[7, true]]);
+  await h.send({ type: "cancelProbe", seq: 7 });
+  for (let i = 0; i < 500 && !h.count("done"); i++) { await flush(); h.frame(); }
+  assert.equal(h.count("done"), 1);
+  assert.equal(h.count("cancelled"), 0);
+});
+
+test("nativeStyle is always answered, and a patches fallback owns the mode", async (t) => {
+  const h = await worker(t);
+  const acks = () => h.events.filter((e) => e.type === "nativeStyled").map((e) => [e.seq, e.applied, e.viewportId]);
+  await h.send({ type: "nativeStyle", seq: 1, style: { vmin: 1 } });
+  await h.send({ ...query, viewportId: 1 });
+  await h.send({ type: "nativeStyle", seq: 2, style: { vmin: 2 } });
+  await h.send({ ...query, viewportId: 2, gpuBytes: 1024 }); // too small for native: falls back
+  await h.send({ type: "nativeStyle", seq: 3, style: { vmin: 3 } });
+  assert.deepEqual(acks(), [[1, false, undefined], [2, true, 1], [3, false, 2]]);
+  assert.deepEqual(h.events.filter((e) => e.type === "mode"), [{ type: "mode", mode: "patches", viewportId: 2 }]);
+  assert.equal(h.count("fallback"), 1);
+});

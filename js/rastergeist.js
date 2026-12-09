@@ -16,6 +16,11 @@
 //   key). The key is dropped whenever the worker's query may no longer match it:
 //   `cancel()`, `probe()`, a reverse-wheel `setCamera()`, and worker `error`/`fallback`/
 //   failed-context messages.
+// * A native restyle enters the key when the worker acknowledges it (`nativeStyled.applied`);
+//   until then dedup compares against the key with the unacknowledged restyles overlaid. A
+//   restyle refused because the render fell back to patches is re-rendered.
+// * A failed `init()` is terminal: queued and scheduled renders are dropped, pending requests
+//   reject and the worker is terminated.
 // * `cancel({ clear: true })` also blanks the display: the worker aborts the query, draws only
 //   the background and posts empty labels until the next render, but keeps resident tiles, so
 //   re-rendering the same area is still warm.
@@ -384,6 +389,14 @@ function sameKey(a, b) {
   return a.base === b.base && a.style === b.style && a.mesh === b.mesh;
 }
 
+/** `key` after the worker merges a posted `nativeStyle` into its query. */
+function restyledKey(key, posted) {
+  const styleObj = { ...key.styleObj, ...posted };
+  if (hasOwn(posted, "rampKind") && !hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = null;
+  if (hasOwn(posted, "rampKind") && !hasOwn(posted, "discrete")) styleObj.discrete = null;
+  return { ...key, styleObj, style: objectKey(styleObj, null) };
+}
+
 /** Next-animation-frame scheduler (falls back to a ~60 Hz timer); returns a canceller. */
 function onNextFrame(fn) {
   if (typeof globalThis.requestAnimationFrame === "function") {
@@ -502,6 +515,10 @@ export class RastergeistClient {
     this._pending = null;
     // Dedup key of the last submitted render (see the module header), or null.
     this._lastKey = null;
+    // Posted `nativeStyle` messages awaiting their ack: { seq, posted, renderId }.
+    this._restyles = [];
+    // The init failure, once terminal.
+    this._failure = null;
     this._initWaiter = null;
     this._pixelWaiters = [];
     this._queued = null;
@@ -518,6 +535,8 @@ export class RastergeistClient {
 
   get ready() { return this._ready; }
   get disposed() { return this._disposed; }
+  /** True once `init()` has failed; the client then only accepts `dispose()`. */
+  get failed() { return this._failure !== null; }
   get mode() { return this._mode; }
   get renderer() { return this._renderer; }
   /** ID of the latest submitted render; echoed as `viewportId` on its `done`/`styled`/`sketch`. */
@@ -533,6 +552,7 @@ export class RastergeistClient {
 
   init(canvas, opts = {}) {
     if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this._failure) return Promise.reject(this._failure);
     if (this._worker) return Promise.reject(new Error("RastergeistClient is already initialized"));
     let offscreen = canvas;
     try {
@@ -620,8 +640,10 @@ export class RastergeistClient {
     }
     if (m.type === "inspected") {
       const w = this._inspectWaiters.get(m.seq);
+      if (!w) return;
       this._inspectWaiters.delete(m.seq);
-      w?.resolve(normalizeInspection(m));
+      clearTimeout(w.timer);
+      w.resolve(normalizeInspection(m));
       return;
     }
     if (m.type === "probed" || m.type === "probeError") {
@@ -630,10 +652,17 @@ export class RastergeistClient {
       this._probeWaiters.delete(m.seq);
       clearTimeout(w.timer);
       if (m.type === "probed") w.resolve(normalizeProbe(m));
-      else w.reject(new Error(m.message));
+      else {
+        const error = new Error(m.message);
+        if (m.superseded) error.superseded = true;
+        w.reject(error);
+      }
       return;
     }
-    if (m.type === "fallback") this._mode = "patches";
+    if (m.type === "mode" || m.type === "fallback") {
+      this._adoptMode(m.type === "mode" ? m.mode : "patches", m.viewportId);
+    }
+    if (m.type === "nativeStyled" && !this._onStyleAck(m)) return;
     if (m.type === "context") {
       this._contextState = m.state ?? null;
       // A failed context dropped the query; lost/restoring keep it (the worker resubmits it).
@@ -644,12 +673,9 @@ export class RastergeistClient {
     if (m.type === "error" || m.type === "fallback") this._lastKey = null;
     if (m.type === "error") {
       const err = new Error(m.message);
-      if (this._initWaiter) {
-        const w = this._initWaiter;
-        this._initWaiter = null;
-        w.reject(err);
-      }
-      for (const w of this._pixelWaiters.splice(0)) w.reject(err);
+      // Before `ready` the only errors are init failures.
+      if (this._initWaiter) this._fail(err);
+      else for (const w of this._pixelWaiters.splice(0)) w.reject(err);
     }
     const event = WORKER_EVENT[m.type];
     if (!event) return;
@@ -693,13 +719,73 @@ export class RastergeistClient {
     this._lastKey = null;
     const message = e?.message ?? String(e);
     const err = new Error("Worker error: " + message);
-    if (this._initWaiter) {
-      const w = this._initWaiter;
-      this._initWaiter = null;
+    if (this._initWaiter) this._fail(err);
+    else {
+      for (const w of this._pixelWaiters.splice(0)) w.reject(err);
+      this._rejectInspections(err);
+    }
+    this._emit("error", { type: "error", message, error: e });
+  }
+
+  /** Enter the terminal Failed state (init never completed). */
+  _fail(err) {
+    this._failure = err;
+    this._queued = null;
+    this._lastKey = null;
+    this._takePending()?.resolve({ status: "error", renderId: this._renderSeq, error: err });
+    this._rejectAll(err);
+    this._terminate();
+  }
+
+  _rejectInspections(err) {
+    for (const w of this._inspectWaiters.values()) {
+      clearTimeout(w.timer);
       w.reject(err);
     }
+    this._inspectWaiters.clear();
+  }
+
+  _rejectAll(err) {
+    const init = this._initWaiter;
+    this._initWaiter = null;
+    init?.reject(err);
     for (const w of this._pixelWaiters.splice(0)) w.reject(err);
-    this._emit("error", { type: "error", message, error: e });
+    this._rejectInspections(err);
+    for (const w of this._probeWaiters.values()) {
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+    this._probeWaiters.clear();
+  }
+
+  _terminate() {
+    if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
+    if (!this._worker) return;
+    this._worker.onmessage = null;
+    this._worker.onerror = null;
+    this._worker.terminate();
+    this._worker = null;
+  }
+
+  /** The worker owns the render mode; a report about a superseded render is ignored. */
+  _adoptMode(mode, viewportId) {
+    if (viewportId !== undefined && viewportId !== this._renderSeq) return;
+    this._mode = mode;
+    // Re-renders from `lastRenderOpts` (restyle, clearCache) must not go back to the old mode.
+    if (this.lastRenderOpts) this.lastRenderOpts = { ...this.lastRenderOpts, mode };
+  }
+
+  /** Settle a `nativeStyle` ack; false when the style was refused (no `styled` event). */
+  _onStyleAck(m) {
+    const i = m.seq === undefined ? 0 : this._restyles.findIndex((r) => r.seq === m.seq);
+    const [sent] = i < 0 ? [] : this._restyles.splice(i, 1);
+    const current = sent?.renderId === this._renderSeq;
+    if (m.applied === true && current) this._restyleKey(sent.posted);
+    if (m.applied !== false) return true;
+    // Refused because the render fell back to patches: re-render with the new style. A newer
+    // or pending render already carries it.
+    if (current && this._mode === "patches" && this.lastRenderOpts && !this._pending) this.render(this.lastRenderOpts);
+    return false;
   }
 
   setCamera(bounds, width, height, opts) {
@@ -806,6 +892,7 @@ export class RastergeistClient {
 
   _submit(opts, forceSubmit = false) {
     if (this._disposed) return { status: "disposed", renderId: this._renderSeq };
+    if (this._failure) return { status: "error", renderId: this._renderSeq, error: this._failure };
     const { msg, mode, style } = this._buildRenderMessage(opts); // throws synchronously on formula errors
     const key = renderKey(msg);
     this._mode = mode;
@@ -818,7 +905,7 @@ export class RastergeistClient {
     if (opts.type === "xyzTile" || opts.type === "run") saved.type = opts.type;
     this.lastRenderOpts = saved;
     const force = forceSubmit || !this._dedupe || Boolean(opts.force || opts.forceReplay || opts.coldReload);
-    const last = this._lastKey;
+    const last = this._expectedKey();
     if (!force && last && sameKey(last, key)) {
       return { status: "deduped", renderId: this._renderSeq };
     }
@@ -842,6 +929,7 @@ export class RastergeistClient {
    */
   scheduleRender(optsOrFactory, delayOrOptions) {
     if (this._disposed) return Promise.resolve({ status: "disposed", renderId: this._renderSeq });
+    if (this._failure) return Promise.resolve({ status: "error", renderId: this._renderSeq, error: this._failure });
     const o = typeof delayOrOptions === "object" && delayOrOptions !== null ? delayOrOptions : { delayMs: delayOrOptions };
     const delayMs = o.delayMs ?? this._debounceMs;
     let pending = this._pending;
@@ -908,14 +996,17 @@ export class RastergeistClient {
     this._lastKey = null;
   }
 
-  /** Mirror a posted `nativeStyle` into the dedup key exactly as the worker merges it. */
+  /** Mirror an applied `nativeStyle` into the dedup key exactly as the worker merged it. */
   _restyleKey(posted) {
-    const last = this._lastKey;
-    if (!last) return;
-    const styleObj = { ...last.styleObj, ...posted };
-    if (hasOwn(posted, "rampKind") && !hasOwn(posted, "paletteBytes")) styleObj.paletteBytes = null;
-    if (hasOwn(posted, "rampKind") && !hasOwn(posted, "discrete")) styleObj.discrete = null;
-    this._lastKey = { ...last, styleObj, style: objectKey(styleObj, null) };
+    if (this._lastKey) this._lastKey = restyledKey(this._lastKey, posted);
+  }
+
+  /** The dedup key once the in-flight restyles of the latest render are applied. */
+  _expectedKey() {
+    let key = this._lastKey;
+    if (!key) return null;
+    for (const r of this._restyles) if (r.renderId === this._renderSeq) key = restyledKey(key, r.posted);
+    return key;
   }
 
   setStyle(style = {}) {
@@ -937,8 +1028,10 @@ export class RastergeistClient {
     if (this._mode === "native" && !restretch) {
       if (this._ready) {
         const posted = rgb ? { ...merged, discrete: false } : { ...merged };
-        this._post({ type: "nativeStyle", style: posted });
-        this._restyleKey(posted);
+        const seq = ++this._requestSeq;
+        this._restyles = this._restyles.filter((r) => r.renderId === this._renderSeq);
+        this._restyles.push({ seq, posted, renderId: this._renderSeq });
+        this._post({ type: "nativeStyle", seq, style: posted });
       } else if (this._queued && this.lastRenderOpts) {
         // Not ready yet: rebuild the queued render with the new style so the
         // first posted frame uses it instead of the pre-edit stretch.
@@ -983,6 +1076,7 @@ export class RastergeistClient {
     this.cancelPendingRender();
     this._queued = null;
     this._lastKey = null;
+    this._restyles = [];
     const clear = Boolean(opts?.clear);
     if (clear) {
       this._sketch = null;
@@ -996,15 +1090,21 @@ export class RastergeistClient {
    * touches the active query. Resolves `null` where nothing is loaded. In native mode scalar
    * layers read the exact R32UI texel being drawn (`source: "gpu"`); otherwise, and always for
    * True-Color layers, the engine evaluates the active expression from its warm block cache
-   * (`source: "engine"`).
+   * (`source: "engine"`). Rejects on a worker error, a failed `init()`, `dispose()` or after
+   * `timeoutMs` (default 5000; `0` disables).
    */
-  inspect(x, y) {
+  inspect(x, y, opts = {}) {
     if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this._failure) return Promise.reject(this._failure);
     if (!this._ready) return Promise.resolve(null);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return Promise.resolve(null);
     const seq = ++this._requestSeq;
+    const timeoutMs = opts.timeoutMs ?? 5000;
     return new Promise((resolve, reject) => {
-      this._inspectWaiters.set(seq, { resolve, reject });
+      const timer = timeoutMs > 0 && Number.isFinite(timeoutMs) ? setTimeout(() => {
+        if (this._inspectWaiters.delete(seq)) reject(new Error(`inspect() timed out after ${timeoutMs} ms`));
+      }, timeoutMs) : null;
+      this._inspectWaiters.set(seq, { resolve, reject, timer });
       this._post({ type: "inspect", seq, x, y });
     });
   }
@@ -1013,10 +1113,12 @@ export class RastergeistClient {
    * Read only the TIFF headers of `urls` (one per band; no pixel blocks) and resolve their
    * EPSG:3857 footprints, e.g. to `fitCamera()` before rendering a new layer. Supersedes the
    * active render (re-render afterwards). Rejects with the transport cause (HTTP status,
-   * Range not honoured, network/CORS), a TIFF error, or a timeout.
+   * Range not honoured, network/CORS), a TIFF error, or a timeout; a probe superseded by a newer
+   * render, probe or `cancel()` rejects at once with `error.superseded === true`.
    */
   probe(urls, opts = {}) {
     if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this._failure) return Promise.reject(this._failure);
     if (!this._ready) return Promise.reject(new Error("RastergeistClient is not ready"));
     let sources;
     try {
@@ -1026,12 +1128,13 @@ export class RastergeistClient {
     }
     this.cancelPendingRender();
     this._lastKey = null; // the probe supersedes the worker's active query
+    this._restyles = []; // a late ack must not re-render over the probe
     const seq = ++this._requestSeq;
     const timeoutMs = opts.timeoutMs ?? 20000;
     return new Promise((resolve, reject) => {
       const timer = timeoutMs > 0 && Number.isFinite(timeoutMs) ? setTimeout(() => {
         if (!this._probeWaiters.delete(seq)) return;
-        this._post({ type: "cancel" });
+        this._post({ type: "cancelProbe", seq });
         reject(new Error(`timed out after ${Math.round(timeoutMs / 1000)} s waiting for the TIFF header`));
       }, timeoutMs) : null;
       this._probeWaiters.set(seq, { resolve, reject, timer });
@@ -1041,6 +1144,7 @@ export class RastergeistClient {
 
   readPixels() {
     if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this._failure) return Promise.reject(this._failure);
     if (!this._worker) return Promise.reject(new Error("RastergeistClient is not initialized"));
     if (!this._testHooks) return Promise.reject(new Error("readPixels() requires testHooks: true"));
     return new Promise((resolve, reject) => {
@@ -1052,31 +1156,12 @@ export class RastergeistClient {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
-    if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
     this._ready = false;
     this._takePending()?.resolve({ status: "disposed", renderId: this._renderSeq });
     this._queued = null;
     this._lastKey = null;
-    const err = new Error("RastergeistClient disposed");
-    if (this._initWaiter) {
-      const w = this._initWaiter;
-      this._initWaiter = null;
-      w.reject(err);
-    }
-    for (const w of this._pixelWaiters.splice(0)) w.reject(err);
-    for (const w of this._inspectWaiters.values()) w.reject(err);
-    this._inspectWaiters.clear();
-    for (const w of this._probeWaiters.values()) {
-      clearTimeout(w.timer);
-      w.reject(err);
-    }
-    this._probeWaiters.clear();
+    this._rejectAll(new Error("RastergeistClient disposed"));
     this._listeners.clear();
-    if (this._worker) {
-      this._worker.onmessage = null;
-      this._worker.onerror = null;
-      this._worker.terminate();
-      this._worker = null;
-    }
+    this._terminate();
   }
 }

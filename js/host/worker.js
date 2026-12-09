@@ -706,12 +706,15 @@ function retireRun() {
     }
     native.streaming = false;
   }
-  currentRun?.releaseGate?.();
+  const retired = currentRun;
+  retired?.releaseGate?.();
   currentRun = null;
   sketchReady = false;
   activeRunId++;
   stepCredit=0;
   for (const wake of stepWaiters.splice(0)) wake();
+  // A retired probe never reaches its own completion: answer its waiter now.
+  retired?.superseded?.();
 }
 
 function abortActive() {
@@ -890,6 +893,13 @@ async function probe(msg) {
     };
     const run = {
       pump,
+      probeSeq: msg.seq,
+      superseded() {
+        if (done) return;
+        done = true;
+        const message = "Probe superseded by a newer request";
+        self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
+      },
       async waitForSlice() {},
       measureNetwork: true,
       onBytes(n) { bytesMeta += n; },
@@ -938,8 +948,15 @@ function fallback(msg, reason, qid = 0) {
     self.postMessage({ type: "error", message: "Native mosaic unavailable: " + reason, ...stamp });
     return;
   }
+  // The retained query is patches from here on: a later restyle or resubmission must not treat it
+  // as native. It is mutated in place because submit() compares it by identity. It may carry a
+  // newer style than `msg` (a planBudget retry runs a copy).
+  const patches = { type: "viewport3857", slowMo: "off" };
+  const next = { ...(lastQuery ?? msg), ...patches };
+  if (lastQuery) Object.assign(lastQuery, patches);
+  self.postMessage({ type: "mode", mode: "patches", viewportId: msg.viewportId });
   self.postMessage({ type: "fallback", reason, ...stamp });
-  runQuery({ ...msg, type: "viewport3857", slowMo: "off" });
+  runQuery(next);
 }
 
 function openContext() {
@@ -1101,7 +1118,12 @@ self.onmessage = async (ev) => {
         restoreContext();
       });
     }
-    await ensureWasm();
+    try {
+      await ensureWasm();
+    } catch (e) {
+      self.postMessage({ type: "error", message: "WASM init failed: " + e.message });
+      return;
+    }
     reportReady("ready");
     return;
   }
@@ -1133,10 +1155,15 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "cancelled", cleared: Boolean(msg.clear) });
     return;
   }
+  if (msg.type === "cancelProbe") {
+    // A timed-out probe may already have been superseded; never abort anything else.
+    if (currentRun && currentRun.probeSeq === msg.seq) abortActive();
+    return;
+  }
   if (msg.type === "camera") {
     // Reversing while every request is still waiting for headers costs no body
     // progress. Once any response starts, let the replacement match its blocks.
-    if (msg.reverseWheel && currentRun && activeControllers.size &&
+    if (msg.reverseWheel && currentRun && currentRun.probeSeq === undefined && activeControllers.size &&
         [...activeControllers.values()].every(ctrl => !ctrl.receivedHeaders)) {
       abortActive();
     }
@@ -1156,25 +1183,34 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "nativeStyle") {
-    if (NATIVE_TYPES.includes(lastQuery?.type)) {
-      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes")) {
-        lastQuery.paletteBytes = null;
-      }
-      if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete")) {
-        lastQuery.discrete = null;
-      }
-      Object.assign(lastQuery, msg.style);
-      if (native && contextState === "active" && !hidden && nativeMode) {
+    // Always answered. `applied` means the retained query now carries this style (drawn now, or
+    // on its next resubmission); false means there is no native query to restyle.
+    const reply = (applied, extra) => self.postMessage({ type: "nativeStyled", applied, seq: msg.seq,
+      qid: submittedQid, viewportId: lastQuery?.viewportId, ...extra });
+    if (!NATIVE_TYPES.includes(lastQuery?.type)) return reply(false);
+    if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes")) {
+      lastQuery.paletteBytes = null;
+    }
+    if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete")) {
+      lastQuery.discrete = null;
+    }
+    Object.assign(lastQuery, msg.style);
+    let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
+    if (native && contextState === "active" && !hidden && nativeMode) {
+      try {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
         updateStyle(lastQuery);
         const bins = sketchReady ? sketchBins(lastQuery) : null;
         const styleMs = performance.now() - start;
-        self.postMessage({ type: "nativeStyled", bins, rampColors, styleMs, qid: submittedQid, viewportId: lastQuery.viewportId, rows: liveCounters().rows - before.rows,
-          uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets });
+        drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
+          uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets };
+      } catch (error) {
+        reply(false);
+        throw error;
       }
     }
-    return;
+    return reply(true, drawn);
   }
   if (msg.type === "mesh") {
     if (lastQuery) lastQuery.mesh = msg.enabled;

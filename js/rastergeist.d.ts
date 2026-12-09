@@ -292,7 +292,7 @@ export interface RenderOptions extends StyleOptions {
  * - `skipped`: a `scheduleRender` factory returned null/undefined.
  * - `cancelled`: a pending `scheduleRender` was dropped by `cancelPendingRender`/`cancel`/`probe`.
  * - `disposed`: the client is disposed.
- * - `error`: building the request threw (formula/option error); see `error`.
+ * - `error`: building the request threw (formula/option error) or `init` had failed; see `error`.
  */
 export type RenderStatus = "submitted" | "queued" | "deduped" | "skipped" | "cancelled" | "disposed" | "error";
 export interface RenderResult {
@@ -432,6 +432,9 @@ export interface TileLabel { key: string; x: number; y: number; rows: number; h:
 export interface ManifestLabelsMessage { type: "manifestLabels"; labels: TileLabel[]; }
 export interface StyledMessage {
   type: "nativeStyled";
+  /** The worker's native query carries the style; `styled` never fires for a refused one. */
+  applied?: boolean;
+  qid?: number;
   rows: number;
   uploads: number;
   gets: number;
@@ -552,7 +555,7 @@ export interface InspectResult {
   exact: ExactReadout | null;
 }
 export interface ProbeOptions {
-  /** Default 20000; `0` disables. A timeout also cancels the worker's active query. */
+  /** Default 20000; `0` disables. A timeout cancels this probe only, never a newer render. */
   timeoutMs?: number;
   /** Base for relative URLs. */
   base?: string | URL;
@@ -576,10 +579,22 @@ export interface ProbeResult {
   httpGets: number;
 }
 
+/** `probe()` rejection when a newer render, probe or `cancel()` replaced it. */
+export interface SupersededError extends Error { superseded: true; }
+export interface InspectOptions {
+  /** Default 5000; `0` disables. */
+  timeoutMs?: number;
+}
+
 export declare class RastergeistClient {
   constructor(options?: RastergeistClientOptions);
   readonly ready: boolean;
   readonly disposed: boolean;
+  /**
+   * True once `init()` has failed (terminal): queued renders are dropped, `requestRender` and
+   * `scheduleRender` report status "error", and `init`/`inspect`/`probe` reject with the cause.
+   */
+  readonly failed: boolean;
   readonly mode: RenderMode;
   readonly renderer: "webgl2" | "2d" | null;
   /** True when the last render used the 3-band True-Color (RGB) path. */
@@ -655,12 +670,14 @@ export declare class RastergeistClient {
   readPixels(): Promise<PixelsMessage>;
   /**
    * Value at an EPSG:3857 point from already-resident data (never fetches or renders).
-   * Resolves `null` where nothing is loaded or before `ready`.
+   * Resolves `null` where nothing is loaded or before `ready`. Rejects on a worker error, a failed
+   * `init`, `dispose` or a timeout.
    */
-  inspect(x: number, y: number): Promise<InspectResult | null>;
+  inspect(x: number, y: number, opts?: InspectOptions): Promise<InspectResult | null>;
   /**
    * Header-only probe of `urls` (one per band): resolves EPSG:3857 footprints without fetching
-   * pixel blocks. Supersedes the active render. Rejects on HTTP/CORS/Range/TIFF errors or timeout.
+   * pixel blocks. Supersedes the active render. Rejects on HTTP/CORS/Range/TIFF errors or timeout,
+   * and with a `SupersededError` when replaced.
    */
   probe(urls: string | string[], opts?: ProbeOptions): Promise<ProbeResult>;
   /** Idempotent: terminates the worker, rejects pending promises, drops listeners. */

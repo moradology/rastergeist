@@ -923,6 +923,31 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
     assert.equal(await h.layer.inspect([0, 89.9]), null, "beyond the Mercator cap");
   });
 
+  test("a superseded getSourceBounds rejects at once without re-planning", async (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    const pending = h.layer.getSourceBounds();
+    await sleep(0);
+    const { seq } = h.worker.last("probe");
+    const posted = h.worker.posted.length;
+    h.worker.emit({ type: "probeError", seq, superseded: true, message: "Probe superseded" });
+    await assert.rejects(pending, (e) => e.superseded === true);
+    assert.equal(h.worker.posted.length, posted);
+  });
+
+  test("a getSourceBounds timeout cancels only its probe; refused restyles and mode reports are quiet", async (t) => {
+    const h = setup(t);
+    assert.equal(await h.layer.getSourceBounds({ timeoutMs: 5 }), null);
+    assert.equal(h.worker.last("cancelProbe").seq, h.worker.last("probe").seq);
+    assert.equal(h.worker.of("cancel").length, 0);
+    const styled = [];
+    h.layer.on("styled", (m) => styled.push(m));
+    h.worker.emit({ type: "mode", mode: "patches", viewportId: 1 });
+    h.worker.emit({ type: "nativeStyled", applied: false, qid: 0 });
+    h.worker.emit({ type: "nativeStyled", applied: true, qid: 0, bins: null });
+    assert.equal(styled.length, 1);
+  });
+
   test("getSourceBounds / fitToSource probe the TIFF footprint; telemetry callback fires", async (t) => {
     const seen = [];
     const h = setup(t, { layer: { onTelemetry: (s) => seen.push(s) } });

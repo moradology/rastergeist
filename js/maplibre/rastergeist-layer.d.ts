@@ -305,7 +305,10 @@ export declare class RastergeistLayer {
   setUrl(url: string | readonly string[], options?: Omit<SourceSpec, "url" | "urls">): this;
   setSource(source: SourceSpec | string | readonly string[]): this;
   getSource(): { urls: string[]; formula: string | null; rgb: string[] | null; gamma: number } | null;
-  /** Probe the TIFF headers and resolve the footprint as `[[west, south], [east, north]]`. */
+  /**
+   * Probe the TIFF headers and resolve the footprint as `[[west, south], [east, north]]`. Rejects
+   * at once with `error.superseded === true` when a newer plan or probe replaces it.
+   */
   getSourceBounds(options?: { timeoutMs?: number }): Promise<[[number, number], [number, number]] | null>;
   /** `map.fitBounds` to the source footprint. */
   fitToSource(options?: FitOptions): Promise<[[number, number], [number, number]] | null>;

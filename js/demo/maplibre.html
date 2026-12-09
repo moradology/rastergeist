@@ -618,7 +618,7 @@
         const bounds = await layer.fitToSource({ padding: cameraPadding(), duration: 1400 });
         if (!bounds) toast("The COG has no usable georeferencing; showing it where the camera is");
       } catch (error) {
-        toast(error.message);
+        if (!error.superseded) toast(error.message); // the user moved on: nothing failed
       }
     }
     $("loadUrl").addEventListener("click", loadCustom);
@@ -665,7 +665,7 @@
       try {
         const b = await layer.fitToSource({ padding: cameraPadding(), duration: 1200 });
         if (!b) toast("No georeferenced footprint for this COG", "info");
-      } catch (error) { toast(error.message); }
+      } catch (error) { if (!error.superseded) toast(error.message); }
     });
     $("basemap").addEventListener("change", () => setBasemap($("basemap").value));
     $("mesh").addEventListener("change", () => layer.setMeshOverlay($("mesh").checked));

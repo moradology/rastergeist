@@ -887,8 +887,29 @@ describe("probe", () => {
     const seq = worker.last("probe").seq;
     mock.timers.tick(5000);
     await assert.rejects(p, /timed out after 5 s/);
-    assert.equal(worker.count("cancel"), 1);
+    assert.deepEqual(worker.last("cancelProbe"), { type: "cancelProbe", seq });
+    assert.equal(worker.count("cancel"), 0);
     worker.emit({ type: "probed", seq, sources: [], bounds: [], bytesMeta: 0, httpGets: 0 });
+  });
+
+  test("a superseded probe rejects at once", async () => {
+    const { client, worker } = await readyClient();
+    const p = client.probe("https://e.com/x.tif");
+    client.render(BASE);
+    worker.emit({ type: "probeError", seq: worker.last("probe").seq, superseded: true, message: "Probe superseded" });
+    await assert.rejects(p, (e) => e.superseded === true && /superseded/.test(e.message));
+    assert.equal(client.requestRender(BASE).status, "deduped");
+  });
+
+  test("a probe timeout does not abort a newer render", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, worker } = await readyClient();
+    const p = client.probe("https://e.com/x.tif", { timeoutMs: 5000 });
+    client.render(BASE);
+    mock.timers.tick(5000);
+    await assert.rejects(p, /timed out/);
+    assert.equal(worker.count("cancel"), 0);
+    assert.equal(client.requestRender(BASE).status, "deduped");
   });
 
   test("dispose rejects a pending probe", async () => {
@@ -896,6 +917,114 @@ describe("probe", () => {
     const p = client.probe("https://e.com/x.tif", { timeoutMs: 0 });
     client.dispose();
     await assert.rejects(p, /disposed/);
+  });
+});
+
+describe("failed init", () => {
+  for (const [name, fail] of [
+    ["error message", (w) => w.emit({ type: "error", message: "WebGL2 init failed: x" })],
+    ["worker crash", (w) => w.fail("WebGL2 init failed: x")],
+  ]) {
+    test(`${name} is terminal and drops queued renders`, async () => {
+      const { client, worker } = makeClient();
+      const init = client.init(new MockOffscreen());
+      assert.equal(client.requestRender(BASE).status, "queued");
+      const scheduled = client.scheduleRender({ ...BASE, vmax: 2 }, 10_000);
+      fail(worker);
+      await assert.rejects(init, /WebGL2 init failed/);
+      assert.equal((await scheduled).status, "error");
+      assert.equal(client.failed, true);
+      assert.equal(client.ready, false);
+      assert.equal(worker.terminated, true);
+      assert.equal(worker.count("nativeTiles3857"), 0);
+      const later = client.requestRender(BASE);
+      assert.equal(later.status, "error");
+      assert.match(later.error.message, /WebGL2 init failed/);
+      assert.equal((await client.scheduleRender(BASE)).status, "error");
+      assert.equal(client.render(BASE), false);
+      for (const p of [client.init(new MockOffscreen()), client.inspect(0, 0), client.probe("https://e.com/x.tif")]) {
+        await assert.rejects(p, /WebGL2 init failed/);
+      }
+      client.dispose();
+    });
+  }
+});
+
+describe("inspect failures", () => {
+  afterEach(() => mock.timers.reset());
+
+  test("a worker error rejects pending inspections", async () => {
+    const { client, worker } = await readyClient();
+    const p = client.inspect(0, 0);
+    worker.fail("crash");
+    await assert.rejects(p, /crash/);
+    assert.equal(client.failed, false);
+  });
+
+  test("a missing reply times out", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, worker } = await readyClient();
+    const p = client.inspect(0, 0);
+    mock.timers.tick(5000);
+    await assert.rejects(p, /timed out after 5000 ms/);
+    worker.emit({ type: "inspected", seq: worker.last("inspect").seq, x: 0, y: 0, gpu: null, exact: null });
+  });
+});
+
+describe("render mode and restyle acks", () => {
+  const ack = (worker, applied) => {
+    const { seq } = worker.last("nativeStyle");
+    worker.emit({ type: "nativeStyled", applied, seq, qid: 1, viewportId: worker.posted.findLast((m) => m.viewportId).viewportId });
+  };
+  const fallback = (worker, viewportId) => {
+    worker.emit({ type: "mode", mode: "patches", viewportId });
+    worker.emit({ type: "fallback", reason: "budget", viewportId });
+  };
+
+  test("a style update during the native→patches fallback is not lost", async () => {
+    const { client, worker } = await readyClient();
+    const styled = [];
+    client.on("styled", (m) => styled.push(m));
+    client.render({ ...BASE, mode: "native" });
+    client.setStyle({ vmin: 5, vmax: 9 }); // in flight while the worker falls back
+    fallback(worker, client.renderId);
+    ack(worker, false);
+    assert.equal(client.mode, "patches");
+    assert.equal(worker.count("viewport3857"), 1);
+    const m = worker.last("viewport3857");
+    assert.deepEqual([m.vmin, m.vmax], [5, 9]);
+    assert.equal(styled.length, 0);
+    // Later restyles stay in patches mode.
+    client.setStyle({ vmax: 8 });
+    assert.equal(worker.count("viewport3857"), 2);
+    assert.equal(worker.count("nativeTiles3857"), 1);
+  });
+
+  test("the key takes a restyle once applied, and dedups correctly while it is in flight", async () => {
+    const { client, worker } = await readyClient();
+    client.render(BASE);
+    client.setStyle({ vmax: 9 });
+    assert.equal(client.requestRender({ ...BASE, vmax: 9 }).status, "deduped");
+    ack(worker, true);
+    assert.equal(client.requestRender({ ...BASE, vmax: 9 }).status, "deduped");
+    client.setStyle({ vmax: 7 });
+    ack(worker, false); // refused in native mode: no re-render, and the key keeps the old style
+    assert.equal(worker.count("nativeTiles3857"), 1);
+    assert.equal(client.requestRender({ ...BASE, vmax: 7 }).status, "submitted");
+  });
+
+  test("a refused restyle after cancel() renders nothing; stale mode reports are ignored", async () => {
+    const { client, worker } = await readyClient();
+    client.render(BASE);
+    const stale = client.renderId;
+    client.render({ ...BASE, bounds: [1, 1, 2, 2] });
+    fallback(worker, stale);
+    assert.equal(client.mode, "native");
+    client.setStyle({ vmax: 9 });
+    const { seq } = worker.last("nativeStyle");
+    client.cancel();
+    worker.emit({ type: "nativeStyled", applied: false, seq, qid: 0 });
+    assert.equal(worker.count("nativeTiles3857"), 2);
   });
 });
 
