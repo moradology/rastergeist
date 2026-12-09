@@ -114,6 +114,14 @@ const EV = {
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27,
 };
 
+const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
+
+/** `Event::Terminal` body: query, kind (0 render, 1 probe), outcome, `by`, error code. */
+export function decodeTerminal(view) {
+  const u32 = (i) => view.getUint32(4 * i, true);
+  return { query: u32(0), kind: u32(1) ? "probe" : "render", outcome: OUTCOMES[u32(2)], by: u32(3) || null, code: u32(4) };
+}
+
 /** Decode one binary `PollRecord` (layout in crates/rg-session/src/record.rs). */
 export function decodePoll(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -172,6 +180,8 @@ export class Abi {
   constructor(exports, handle = 0) {
     this.x = exports;
     this.handle = handle;
+    /** Called for every `Event::Terminal` a command returns (see `decodeTerminal`). */
+    this.onTerminal = null;
     this.inCap = 4096;
     this.inPtr = exports.rg_alloc(this.inCap);
     this.outPtr = exports.rg_alloc(OUT_CAP);
@@ -196,7 +206,10 @@ export class Abi {
       const text = dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, OUT_CAP));
       throw new AbiError(text.replace(/\0[\s\S]*$/, ""), n);
     }
-    return parseEvents(out.slice());
+    const events = parseEvents(out.slice());
+    // `Superseded` / `Cancelled` end a run without a poll: surface them to the host.
+    if (this.onTerminal) for (const e of events) if (e.tag === EV.terminal) this.onTerminal(decodeTerminal(e.view));
+    return events;
   }
 
   one(writer, tag) {
