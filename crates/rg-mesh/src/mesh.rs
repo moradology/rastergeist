@@ -80,6 +80,14 @@ impl MeshTopology {
     }
 }
 
+/// How completely a mesh's faces cover its physical tile. A mesh with nothing
+/// visible is never built (`Empty`); `Partial` is sticky.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileCoverage {
+    Partial,
+    Whole,
+}
+
 /// Geometry for one physical TIFF tile at the selected subdivision level.
 pub struct TileMesh {
     pub tile: NativeTileSpec,
@@ -93,7 +101,10 @@ pub struct TileMesh {
     pub indices: Vec<u16>,
     /// Maximum sampled error in framebuffer pixels, including capped perimeter edges.
     pub error: f64,
-    pub(super) covers_tile: bool,
+    /// Whether the emitted faces tile the whole physical tile. Sticky `Partial`
+    /// once any positive-area face was discarded or clipped. Only `Whole`
+    /// authorizes whole-tile clip shortcuts.
+    pub(super) coverage: TileCoverage,
     /// Gutter owner band per texture axis: a fragment may read a gutter texel
     /// only while its owning texel lies within this many texels of that
     /// gutter's edge. Zero leaves the axis uncapped. Mosaic manifests carry
@@ -139,9 +150,13 @@ impl TileMesh {
             vertices,
             indices,
             error: 0.,
-            covers_tile: true,
+            coverage: TileCoverage::Whole,
             gutter_band: [0; 2],
         }
+    }
+
+    pub fn coverage(&self) -> TileCoverage {
+        self.coverage
     }
 
     /// The f64 Mercator position the df64 vertex shader reconstructs.
@@ -200,7 +215,7 @@ struct MeshDraft {
     /// Error used for subdivision selection. Excludes perimeter edges whose
     /// optional refinement stopped at its depth or u16 vertex limit.
     refinement_error: f64,
-    covers_tile: bool,
+    coverage: TileCoverage,
     /// Largest visible rendered position error of any emitted triangle
     /// against the fresh projection at its packed UVs (packing + shader).
     origin_error: f64,
@@ -249,7 +264,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 indices: vec![],
                 error: 0.,
                 refinement_error: 0.,
-                covers_tile: true,
+                coverage: TileCoverage::Whole,
                 origin_error: 0.,
                 reach: Some([0.; 2]),
             },
@@ -263,6 +278,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             perimeter_tolerance: (0.0001 * resolution[0].min(resolution[1])).max(0.0002),
             perimeter: Vec::new(),
         }
+    }
+
+    /// Record that positive-area faces were dropped or clipped away.
+    pub(super) fn discard_area(&mut self) {
+        self.draft.coverage = TileCoverage::Partial;
     }
 
     /// Emit the grid, or ring, of one domain. The perimeter is still pending.
@@ -319,7 +339,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             indices,
             error,
             refinement_error,
-            covers_tile,
+            coverage,
             reach,
             ..
         } = self.draft;
@@ -338,7 +358,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             vertices,
             indices,
             error,
-            covers_tile,
+            coverage,
             gutter_band,
         };
         Some((mesh, refinement_error))
@@ -571,7 +591,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
         }
         if beyond_cap(probes.clone()) {
-            self.draft.covers_tile = false;
+            self.discard_area();
             return Ok(());
         }
         let ref_x = center.world.map_or(self.draft.origin[0], |p| {

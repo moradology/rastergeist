@@ -55,17 +55,49 @@ impl ValidityCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rg_core::{BlockKey, UnitId, r32ui};
-    use rg_mosaic::{Host, MosaicFrontier, OverlapDag};
-    use rg_plan::Plan;
     use crate::query::UnitTable;
+    use rg_core::{BlockKey, UnitId, r32ui};
+    use rg_mosaic::{Host, MosaicFrontier, OverlapDag, UnprimedFrontier};
+    use rg_plan::Plan;
+    use rg_plan::{
+        Camera3857, MeshLevel, MeshVertex, NativeOutput, NativeTileSpec, PlanKind, PlannedUnit,
+        TileMesh, UnitKind,
+    };
     use std::collections::{BTreeMap, BTreeSet};
     use std::ops::Range;
     use std::sync::Arc;
-    use rg_plan::{
-        Camera3857, MeshLevel, MeshVertex, NativeOutput, NativeTileSpec, PlanKind,
-        PlannedUnit, TileMesh, UnitKind,
-    };
+
+    /// Construct and preload in one step, as the engine does.
+    fn primed(
+        dag: impl Into<Arc<OverlapDag>>,
+        plan: &Plan,
+        pinned: impl Fn(usize) -> bool,
+        known: impl Fn(usize) -> Option<Option<Rect>>,
+        coarse_units: usize,
+    ) -> Option<MosaicFrontier> {
+        primed_resumed(
+            dag,
+            plan,
+            pinned,
+            known,
+            |_| false,
+            Host::default(),
+            coarse_units,
+        )
+    }
+
+    fn primed_resumed(
+        dag: impl Into<Arc<OverlapDag>>,
+        plan: &Plan,
+        pinned: impl Fn(usize) -> bool,
+        known: impl Fn(usize) -> Option<Option<Rect>>,
+        is_resumed: impl Fn(usize) -> bool,
+        host: Host<'_>,
+        coarse_units: usize,
+    ) -> Option<MosaicFrontier> {
+        UnprimedFrontier::new_with_resumed(dag, plan, pinned, known, is_resumed, host, coarse_units)
+            .map(|u| u.preload(plan, &UnitTable::for_plan(plan, false, 0)).0)
+    }
 
     const VALID: [u8; 4] = r32ui::encode(0.).to_le_bytes();
 
@@ -81,7 +113,7 @@ mod tests {
     ) -> (Option<MosaicFrontier>, Plan) {
         let (dag, plan) = make_dag(top_level, lower_level, congruent);
         (
-            dag.and_then(|d| MosaicFrontier::new(d, &plan, |_| false, |_| None, 0)),
+            dag.and_then(|d| primed(d, &plan, |_| false, |_| None, 0)),
             plan,
         )
     }
@@ -195,7 +227,14 @@ mod tests {
             u.id = UnitId(idx as u32);
         }
         assert!(
-            MosaicFrontier::new(frontier.unwrap().dag().clone(), &plan, |_| false, |_| None, 0).is_none()
+            primed(
+                frontier.unwrap().dag().clone(),
+                &plan,
+                |_| false,
+                |_| None,
+                0
+            )
+            .is_none()
         );
     }
 
@@ -207,7 +246,7 @@ mod tests {
         let successors = dag.successors(4).to_vec();
         // Pinning releases tile 1 in the first query only.
         let new = |pinned: Option<usize>| {
-            MosaicFrontier::new(dag.clone(), &plan, |t| Some(t) == pinned, |_| None, 0).unwrap()
+            primed(dag.clone(), &plan, |t| Some(t) == pinned, |_| None, 0).unwrap()
         };
         let mut pinned = new(Some(1));
         let mut first = new(None);
@@ -290,7 +329,7 @@ mod tests {
                 coarse_preview,
                 ..Host::default()
             };
-            MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0)
+            primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0)
         };
         // Without a certified coarse preview, coarse tiles 1-3 may be
         // cancelled through the padded screen grid: the host holds the floor.
@@ -400,8 +439,7 @@ mod tests {
             coarse_preview: true,
             drops_unreported: false,
         };
-        let f =
-            MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
+        let f = primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
         (f, plan)
     }
 
@@ -434,8 +472,7 @@ mod tests {
             drops_unreported: true,
             ..Host::default()
         };
-        let f =
-            MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
+        let f = primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
         assert!(f.is_none(), "nothing waits: the standard scheduler runs");
         // Acknowledged (even with no drops), the same stack defers.
         let mut f = stack_frontier(3, &[]).0.unwrap();
@@ -513,7 +550,7 @@ mod tests {
         // Screen-grid edges only (preview not certified): every edge counts.
         let (dag, plan) = stack(MeshLevel::Underlay, 4, true);
         assert!((0..3).all(|t| dag.screen_edge(t)));
-        let mut f = MosaicFrontier::new_with_resumed(
+        let mut f = primed_resumed(
             dag,
             &plan,
             |_| false,
@@ -551,16 +588,8 @@ mod tests {
                 dropped: if at_creation { &[1] } else { &[] },
                 ..Host::default()
             };
-            let mut f = MosaicFrontier::new_with_resumed(
-                dag,
-                &plan,
-                |_| false,
-                |_| None,
-                |_| false,
-                host,
-                0,
-            )
-            .unwrap();
+            let mut f =
+                primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0).unwrap();
             let mut table = UnitTable::for_plan(&plan, false, 0);
             if !at_creation {
                 assert!(f.drop_tiles(&[1], &plan, &table).is_empty());
@@ -638,7 +667,7 @@ mod tests {
             }
             let scenes = tiles.map(|t| t.1);
             let dag = OverlapDag::build(&meshes, &scenes, camera).unwrap();
-            let mut f = MosaicFrontier::new(dag, &plan, |_| false, |_| None, 1).unwrap();
+            let mut f = primed(dag, &plan, |_| false, |_| None, 1).unwrap();
             assert!(!f.ready_set().contains(&1));
             let mut data = VALID.repeat(32 * 32);
             if hole {
@@ -693,7 +722,7 @@ mod tests {
             let (Some(dag), plan) = make_dag(MeshLevel::Fine, MeshLevel::Fine, exact) else {
                 panic!("expected dag");
             };
-            let mut f = MosaicFrontier::new_with_resumed(
+            let unprimed = UnprimedFrontier::new_with_resumed(
                 dag,
                 &plan,
                 |_| false,
@@ -704,7 +733,8 @@ mod tests {
             )
             .expect("frontier");
             let mut table = UnitTable::for_plan(&plan, false, 0);
-            assert!(f.preload(&plan, &table).is_empty());
+            let (mut f, released) = unprimed.preload(&plan, &table);
+            assert!(released.is_empty());
             for (i, unit) in plan.units[4..].iter().enumerate() {
                 table.force(4 + i, crate::query::UnitState::Done);
                 let r = unit.output_rect;
@@ -753,12 +783,12 @@ mod tests {
         let fine = MeshLevel::Fine;
         let (dag, mut plan) = make_dag(fine, fine, false);
         // Tile 1 still counts for analytics. It must run immediately.
-        let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |t| t == 1, |_| None, 0).unwrap();
+        let mut f = primed(dag.unwrap(), &plan, |t| t == 1, |_| None, 0).unwrap();
         assert!(f.ready_set().contains(&1) && !f.ready_set().contains(&0));
         // A resident upper texture streams no validity: tiles under it wait on nothing.
         make_histogram_only(&mut plan.units[4..]);
         let (dag, _) = make_dag(fine, fine, false);
-        assert!(MosaicFrontier::new(dag.unwrap(), &plan, |_| false, |_| None, 0).is_none());
+        assert!(primed(dag.unwrap(), &plan, |_| false, |_| None, 0).is_none());
     }
 
     #[test]
@@ -769,15 +799,17 @@ mod tests {
         make_histogram_only(&mut plan.units[4..]);
         let (dag, _) = make_dag(fine, fine, false);
         let known = |t| (t == 4).then_some(None);
-        let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
+        let unprimed = UnprimedFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
+        let (mut f, released) = unprimed.preload(&plan, &UnitTable::for_plan(&plan, false, 0));
         assert!(!f.ready_set().contains(&0) && !f.ready_set().contains(&1));
-        assert_eq!(f.preload(&plan, &UnitTable::for_plan(&plan, false, 0)), vec![1..2, 0..1]);
+        assert_eq!(released, vec![1..2, 0..1]);
         assert_eq!(f.completed(4, &UnitTable::for_plan(&plan, false, 0)), None);
         // A pinhole recorded in the resident texture keeps its lower tile.
         let (dag, _) = make_dag(fine, fine, false);
         let known = |t| (t == 4).then_some(Some(Rect::new(12, 12, 13, 13)));
-        let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
-        assert_eq!(f.preload(&plan, &UnitTable::for_plan(&plan, false, 0)), vec![1..2]);
+        let unprimed = UnprimedFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
+        let (mut f, released) = unprimed.preload(&plan, &UnitTable::for_plan(&plan, false, 0));
+        assert_eq!(released, vec![1..2]);
         assert!(f.ready_set().contains(&0));
     }
 
@@ -843,9 +875,9 @@ mod tests {
         let fine = MeshLevel::Fine;
         // Tiles 0..4 occupy the first four units, the upper tile the rest.
         let (dag, plan) = make_dag(fine, fine, false);
-        assert!(MosaicFrontier::new(dag.unwrap(), &plan, |_| false, |_| None, 4).is_none());
+        assert!(primed(dag.unwrap(), &plan, |_| false, |_| None, 4).is_none());
         let (dag, plan) = make_dag(fine, fine, false);
-        assert!(MosaicFrontier::new(dag.unwrap(), &plan, |_| false, |_| None, 0).is_some());
+        assert!(primed(dag.unwrap(), &plan, |_| false, |_| None, 0).is_some());
     }
 
     fn planned_block(key: BlockKey, use_positions: Vec<usize>) -> rg_plan::PlannedBlock {
@@ -876,8 +908,8 @@ mod tests {
     #[test]
     fn a_block_that_fed_an_executed_unit_is_not_cancelled() {
         use crate::{CoalescedBlock, Config, Engine};
-        use rg_transport::{DrainPolicy, Fetch, FetchOwner};
         use rg_core::FetchId;
+        use rg_transport::{DrainPolicy, Fetch, FetchOwner};
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let key = BlockKey {
             source: SourceId(1),
@@ -910,26 +942,27 @@ mod tests {
         let f = frontier.unwrap();
         q.install_plan(plan, Some(f));
         // The upper unit already executed with every row it needed.
-        q.phase.run_mut().unwrap().units.force(4, crate::query::UnitState::Done);
+        q.phase
+            .run_mut()
+            .unwrap()
+            .units
+            .force(4, crate::query::UnitState::Done);
         let id = FetchId(7);
-        engine.fetches.insert(
-            id,
-            {
-                let mut f = Fetch::blocks(
-                    key.source,
-                    0..10,
-                    vec![CoalescedBlock {
-                        key,
-                        offset: 0,
-                        len: 10,
-                    }],
-                    FetchOwner::Foreground,
-                    DrainPolicy::default(),
-                );
-                f.cursor = 5;
-                f
-            },
-        );
+        engine.fetches.insert(id, {
+            let mut f = Fetch::blocks(
+                key.source,
+                0..10,
+                vec![CoalescedBlock {
+                    key,
+                    offset: 0,
+                    len: 10,
+                }],
+                FetchOwner::Foreground,
+                DrainPolicy::default(),
+            );
+            f.cursor = 5;
+            f
+        });
         engine.skip_units(vec![0..1]);
         // The truncation check still applies to this GET.
         assert!(!engine.fetches[&id].is_background());
@@ -994,15 +1027,18 @@ mod tests {
         );
         engine.notify_watermark_advanced(key);
         let q = engine.query.as_ref().unwrap();
-        assert!(q.is_resident(4), "the live unit becomes a resident candidate");
+        assert!(
+            q.is_resident(4),
+            "the live unit becomes a resident candidate"
+        );
         assert!(!q.is_resident(0), "a skipped unit must never be admitted");
     }
 
     #[test]
     fn dead_ranges_are_released_only_when_every_unfinished_block_is_dead() {
         use crate::{Action, CoalescedBlock, Config, Engine};
-        use rg_transport::{DrainPolicy, Fetch, FetchOwner};
         use rg_core::FetchId;
+        use rg_transport::{DrainPolicy, Fetch, FetchOwner};
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let mut engine = Engine::new(Config::default());
         // Deterministically cancel instead of draining a short warm-cache tail.
@@ -1128,14 +1164,25 @@ mod tests {
         // The bottom strip lands first, then every other strip but one.
         let order: Vec<_> = strips.clone().rev().collect();
         for &pos in &order[..order.len() - 1] {
-            engine.query.as_mut().unwrap().phase.run_mut().unwrap().units.force(pos, UnitState::Done);
+            engine
+                .query
+                .as_mut()
+                .unwrap()
+                .phase
+                .run_mut()
+                .unwrap()
+                .units
+                .force(pos, UnitState::Done);
             assert!(!engine.completed_native_tiles().any(|t| t == 4));
         }
         let q = engine.query.as_mut().unwrap();
         assert_eq!(q.phase.run().unwrap().units.strips_left(4), 1);
-        q.phase.run_mut().unwrap().units.force(*order.last().unwrap(), UnitState::Done);
+        q.phase
+            .run_mut()
+            .unwrap()
+            .units
+            .force(*order.last().unwrap(), UnitState::Done);
         assert_eq!(q.phase.run().unwrap().units.strips_left(4), 0);
         assert!(engine.completed_native_tiles().any(|t| t == 4));
     }
 }
-

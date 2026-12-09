@@ -1,4 +1,4 @@
-use crate::clip::ClipRows;
+use crate::clip::ClipRowsBuilder;
 use crate::*;
 
 // In EPSG:3413 and 3031 the pole is the coordinate origin. The inverse
@@ -48,7 +48,7 @@ impl PolarClip {
         mesh: &TileMesh,
         proj: &Projection,
         exact: &impl Fn(Point) -> bool,
-        out: &mut ClipRows,
+        out: &mut ClipRowsBuilder,
     ) {
         let r = mesh.tile.valid_rect;
         let a = proj.ifd.pixel_to_crs;
@@ -98,7 +98,8 @@ impl PolarClip {
                 }
                 let classify = |i: u32| {
                     let pixel = [f64::from(r.x0 + i) + 0.5, py];
-                    let (x, y) = a.forward(pixel[0], pixel[1]);
+                    // `a` only brackets: GeoGrid owns the exact edge position.
+                    let (x, y) = proj.grid.project_edge(pixel[0], pixel[1]);
                     let rr = x * x + y * y;
                     // Resolve inverse/forward roundoff at the actual camera edge,
                     // including centers coincident with a meridian over an entire row.

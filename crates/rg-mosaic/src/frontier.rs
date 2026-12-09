@@ -147,11 +147,19 @@ pub struct MosaicFrontier {
     overviews: BTreeMap<usize, Overview>,
 }
 
-impl MosaicFrontier {
+/// Alias for the unit ranges a preload proves hidden before admission starts.
+pub type InitialReleases = Vec<Range<usize>>;
+
+/// A frontier whose resident-texture validity has not been applied yet. It can
+/// only be turned into a usable [`MosaicFrontier`] by [`Self::preload`], which
+/// consumes it, so preloading cannot be skipped or replayed.
+pub struct UnprimedFrontier(MosaicFrontier);
+
+impl UnprimedFrontier {
     /// `pinned(tile)` marks lower tiles that must execute regardless of
     /// coverage, e.g. because footprint-precedence analytics still count them.
     /// `known(tile)` returns the invalid-texel bounds recorded for a resident
-    /// texture, if any. Call [`Self::preload`] once before admission.
+    /// texture, if any. Call [`Self::preload`] before admission.
     ///
     /// Without a [`Host`] the host acknowledged that it dropped nothing.
     pub fn new(
@@ -176,6 +184,42 @@ impl MosaicFrontier {
     /// only a suffix because the host already holds their prefix rows, and
     /// the host's drops and preview certificate (`host`).
     pub fn new_with_resumed(
+        dag: impl Into<Arc<OverlapDag>>,
+        plan: &Plan,
+        pinned: impl Fn(usize) -> bool,
+        known: impl Fn(usize) -> Option<Option<Rect>>,
+        is_resumed: impl Fn(usize) -> bool,
+        host: Host<'_>,
+        coarse_units: usize,
+    ) -> Option<Self> {
+        MosaicFrontier::build(dag, plan, pinned, known, is_resumed, host, coarse_units).map(Self)
+    }
+
+    /// See [`MosaicFrontier::needs_draw_floor`].
+    pub fn needs_draw_floor(&self) -> bool {
+        self.0.needs_draw_floor()
+    }
+
+    /// The shared overlap graph (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn dag(&self) -> &Arc<OverlapDag> {
+        &self.0.dag
+    }
+
+    /// Apply the recorded validity of resident textures, exactly once.
+    /// Returns the primed frontier and the unit ranges this already proves hidden.
+    pub fn preload(
+        mut self,
+        plan: &Plan,
+        table: &impl StripProgress,
+    ) -> (MosaicFrontier, InitialReleases) {
+        let skipped = self.0.apply_preload(plan, table);
+        (self.0, skipped)
+    }
+}
+
+impl MosaicFrontier {
+    fn build(
         dag: impl Into<Arc<OverlapDag>>,
         plan: &Plan,
         pinned: impl Fn(usize) -> bool,
@@ -472,9 +516,9 @@ impl MosaicFrontier {
         self.propagate(events, plan, table)
     }
 
-    /// Apply the recorded validity of resident textures. Returns the unit
-    /// ranges this already proves hidden.
-    pub fn preload(&mut self, plan: &Plan, table: &impl StripProgress) -> Vec<Range<usize>> {
+    /// Apply the recorded validity of resident textures (once, via
+    /// [`UnprimedFrontier::preload`]).
+    fn apply_preload(&mut self, plan: &Plan, table: &impl StripProgress) -> Vec<Range<usize>> {
         let mut events = Vec::new();
         for t in 0..self.known.len() {
             if self.resumed[t] {

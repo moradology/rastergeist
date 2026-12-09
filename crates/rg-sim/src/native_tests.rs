@@ -6,6 +6,7 @@ use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
+use rg_plan::NativeTileMode;
 use rg_plan::{InputBinding, PlanError, resolve_common_grid};
 
 fn fixture(
@@ -531,7 +532,11 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
     let hit = engine
         .inspect_point_3857(f64::from(hole.0) + 0.5, 32. - f64::from(hole.1) - 0.5)
         .unwrap();
-    assert_eq!((hit.scene, hit.valid), (0, true), "lower through upper nodata");
+    assert_eq!(
+        (hit.scene, hit.valid),
+        (0, true),
+        "lower through upper nodata"
+    );
 }
 
 #[test]
@@ -613,7 +618,10 @@ fn cold_mosaic_caches_the_histogram_of_every_scene() {
 }
 
 /// Four shifted 32x32 one-metre scenes registered up front (no metadata I/O).
-fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_mosaic::MosaicScene>, rg_plan::Camera3857) {
+fn staged_mosaic(
+    engine: &mut Engine,
+    net: &mut SimNet,
+) -> (Vec<rg_mosaic::MosaicScene>, rg_plan::Camera3857) {
     let mut scenes = Vec::new();
     for id in 0..4u32 {
         let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);
@@ -644,7 +652,14 @@ fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_increment
     let mut net = SimNet::new(11, 64, 512);
     let mut engine = Engine::new(Config::default());
     let (scenes, camera) = staged_mosaic(&mut engine, &mut net);
-    engine.submit_native_mosaic_with_sketch(scenes.clone(), camera, program.clone(), Default::default(), true, None);
+    engine.submit_native_mosaic_with_sketch(
+        scenes.clone(),
+        camera,
+        program.clone(),
+        Default::default(),
+        true,
+        None,
+    );
     // A spent host slice: no scene is fitted, no manifest is built.
     for _ in 0..3 {
         assert!(matches!(engine.poll(WorkBudget(0)), Action::Yield));
@@ -691,7 +706,10 @@ fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_increment
         })
         .unwrap();
     let sliced = sliced.unwrap();
-    assert_eq!(sliced.sketch.as_ref().unwrap().valid_count(), whole.sketch.as_ref().unwrap().valid_count());
+    assert_eq!(
+        sliced.sketch.as_ref().unwrap().valid_count(),
+        whole.sketch.as_ref().unwrap().valid_count()
+    );
     assert!(whole.sketch.unwrap().valid_count() > 0);
 }
 
@@ -703,7 +721,14 @@ fn small_poll_budgets_reach_identical_mosaic_analytics() {
         let mut net = SimNet::new(29, 17, 300).with_poll_budget(budget);
         let mut engine = Engine::new(Config::default());
         let (scenes, camera) = staged_mosaic(&mut engine, &mut net);
-        engine.submit_native_mosaic_with_sketch(scenes, camera, program.clone(), Default::default(), true, None);
+        engine.submit_native_mosaic_with_sketch(
+            scenes,
+            camera,
+            program.clone(),
+            Default::default(),
+            true,
+            None,
+        );
         let stats = net
             .drive(&mut engine, |engine, action| {
                 if let Action::NativeStrip { token, .. } = action {
@@ -714,7 +739,10 @@ fn small_poll_budgets_reach_identical_mosaic_analytics() {
             .unwrap();
         counts.push(stats.sketch.unwrap().valid_count());
     }
-    assert!(counts.iter().all(|&c| c == counts[0] && c > 0), "{counts:?}");
+    assert!(
+        counts.iter().all(|&c| c == counts[0] && c > 0),
+        "{counts:?}"
+    );
 }
 
 #[test]
@@ -1029,6 +1057,54 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
 }
 
 #[test]
+fn failed_native_row_push_leaves_finish_uncorrupted() {
+    let file = single(128, 64, 9, Compression::None);
+    let primary = parse_cog(&file).unwrap();
+    let inputs = vec![binding(0, 0)];
+    let spec = query(&primary, &[(0, 0), (1, 0)], inputs.clone(), Expr::band(1));
+    let sources = BTreeMap::from([(SourceId(0), primary)]);
+    // A budget no strip can fit in: every push must fail atomically.
+    let mut planner = rg_plan::NativeRowPlanner::new(&sources, 16, PixelFormat::R32ui, 1);
+    for &tile in &spec.tiles {
+        assert!(
+            planner
+                .push(&inputs, tile, NativeTileMode::Display)
+                .is_err()
+        );
+        assert_eq!(planner.unit_count(), 0);
+    }
+    let plan = planner.finish();
+    assert!(plan.units.is_empty());
+    assert!(plan.blocks.is_empty(), "failed push left blocks behind");
+    assert!(plan.block_to_units.is_empty());
+
+    // A failure after earlier successes keeps exactly the successful units.
+    let ok = rg_plan::NativeRowPlanner::new(&sources, 16, PixelFormat::R32ui, 1 << 20);
+    let mut planner = ok;
+    planner
+        .push(&inputs, spec.tiles[0], NativeTileMode::Display)
+        .unwrap();
+    let before = planner.unit_count();
+    let mut bad = spec.tiles[1];
+    bad.valid_rect = Rect::new(0, 0, 1, 1);
+    assert!(planner.push(&inputs, bad, NativeTileMode::Display).is_err());
+    assert_eq!(planner.unit_count(), before);
+    let plan = planner.finish();
+    for (key, block) in &plan.blocks {
+        assert_eq!(block.total_uses as usize, block.use_positions.len());
+        assert!(
+            block.use_positions.iter().all(|&p| p < plan.units.len()),
+            "{key:?}"
+        );
+        assert!(
+            plan.block_to_units[key]
+                .iter()
+                .all(|u| (u.0 as usize) < plan.units.len())
+        );
+    }
+}
+
+#[test]
 fn resident_tiles_skip_fetch_eval_and_output() {
     let files = [single(128, 64, 13, Compression::None)];
     let mut spec = query(
@@ -1037,7 +1113,18 @@ fn resident_tiles_skip_fetch_eval_and_output() {
         vec![binding(0, 0)],
         Expr::band(0),
     );
-    spec.have = vec![TileCoord { ifd: 0, tx: 1, ty: 0 }, TileCoord { ifd: 0, tx: 0, ty: 0 }];
+    spec.have = vec![
+        TileCoord {
+            ifd: 0,
+            tx: 1,
+            ty: 0,
+        },
+        TileCoord {
+            ifd: 0,
+            tx: 0,
+            ty: 0,
+        },
+    ];
     let mut engine = Engine::new(Config::default());
     engine.submit_native(spec.clone());
     let Action::Done { stats, .. } = engine.poll(WorkBudget::UNLIMITED) else {
@@ -1604,7 +1691,11 @@ fn near_complete_range_warms_cache_after_foreground_done() {
         .unwrap();
 
     let mut resident = spec.clone();
-    resident.have = vec![TileCoord { ifd: 0, tx: 0, ty: 0 }];
+    resident.have = vec![TileCoord {
+        ifd: 0,
+        tx: 0,
+        ty: 0,
+    }];
     let second = engine.submit_native(resident);
     assert!(
         matches!(engine.poll(WorkBudget::UNLIMITED), Action::Done { query, .. } if query == second)
@@ -2287,7 +2378,12 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
         off
     };
 
-    let bps_off = alloc(&[8u16, 8, 8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let bps_off = alloc(
+        &[8u16, 8, 8]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
     let tables_off = alloc(&jpeg_tables);
     let scale_off = alloc(
         &[1.0f64, 1.0, 0.0]
@@ -2302,10 +2398,12 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
             .collect::<Vec<_>>(),
     );
     let geokeys_off = alloc(
-        &[1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
+        &[
+            1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>(),
     );
     let tile_off = alloc(&tile_bytes);
 
@@ -2446,7 +2544,14 @@ fn mosaic_planner_step_count_and_budget_parity() {
             })
             .collect()
     };
-    for ((a, b), mesh) in ready.masks.as_ref().unwrap().iter().zip(&reference).zip(&layout.view.tiles) {
+    for ((a, b), mesh) in ready
+        .masks
+        .as_ref()
+        .unwrap()
+        .iter()
+        .zip(&reference)
+        .zip(&layout.view.tiles)
+    {
         let h = mesh.tile.valid_rect.height();
         assert_eq!(rows(a, h), rows(b, h));
     }

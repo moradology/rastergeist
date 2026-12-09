@@ -16,9 +16,9 @@ use std::cell::Cell;
 mod clip;
 pub mod cover;
 mod polar_clip;
-pub use clip::{ClipMask, ClipRows, clip_masks};
+pub use clip::{ClipMask, ClipRows, ClipRowsBuilder, clip_masks};
 mod mesh;
-pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileMesh};
+pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileCoverage, TileMesh};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera3857 {
@@ -449,6 +449,20 @@ impl LevelOutcome {
 /// Tiles (underlay first), fine grid cells, and the fine and underlay resident skips.
 type FineWithUnderlay = (Vec<TileMesh>, u32, ResidentSkips, ResidentSkips);
 
+/// Result of the paired fine + underlay phase.
+enum PairedOutcome {
+    Paired(FineWithUnderlay),
+    /// The underlay is unusable (over budget, or every tile hidden). The
+    /// fine-only fallback must still report how a hidden underlay was hidden
+    /// (a camera-pixel proof needs the floor; fine evidence is a hole in the
+    /// coarse level).
+    FineOnlyRequired {
+        hidden_underlay: ResidentSkips,
+    },
+    /// The fine level alone exceeds the paired budget; try it unpaired.
+    OverBudget,
+}
+
 struct LevelSearch<'a> {
     cog: &'a CogIndex,
     src: &'a CrsModel,
@@ -459,10 +473,6 @@ struct LevelSearch<'a> {
     pieces: &'a [Bounds],
     footprints: &'a [Footprint],
     occlusion: Option<&'a dyn MeshOcclusion>,
-    /// How the last [`Self::fine_with_underlay`] hid every underlay tile: the
-    /// fine-only fallback must still report it (a camera-pixel proof needs
-    /// the floor; fine evidence is a hole in the coarse level).
-    hidden_underlay: Cell<ResidentSkips>,
 }
 
 impl LevelSearch<'_> {
@@ -498,34 +508,42 @@ impl LevelSearch<'_> {
     }
 
     /// Phase 1: the fine level plus an underlay (from the next-coarser level)
-    /// sharing the budget. `None` if either does not fit or the underlay is empty.
+    /// sharing the budget.
     fn fine_with_underlay(
         &self,
         fine_idx: u16,
         underlay_idx: u16,
         gpu_bytes: u64,
-    ) -> Result<Option<FineWithUnderlay>, PlanError> {
+    ) -> Result<PairedOutcome, PlanError> {
         let Some((fine, cells, fine_skips)) = self
             .build(fine_idx, MeshLevel::Fine, true, gpu_bytes)?
             .fit()
         else {
-            return Ok(None);
+            return Ok(PairedOutcome::OverBudget);
         };
         let remaining = gpu_bytes - fine.iter().map(TileMesh::gpu_bytes).sum::<u64>();
         let underlay = self.build(underlay_idx, MeshLevel::Underlay, true, remaining)?;
         let Some((mut tiles, _, underlay_skips)) = underlay.fit() else {
-            return Ok(None);
+            return Ok(PairedOutcome::FineOnlyRequired {
+                hidden_underlay: ResidentSkips::default(),
+            });
         };
         if tiles.is_empty() {
-            self.hidden_underlay.set(ResidentSkips {
-                screen: underlay_skips.screen,
-                coarse_holes: underlay_skips.coarse_holes,
-                ..ResidentSkips::default()
+            return Ok(PairedOutcome::FineOnlyRequired {
+                hidden_underlay: ResidentSkips {
+                    screen: underlay_skips.screen,
+                    coarse_holes: underlay_skips.coarse_holes,
+                    ..ResidentSkips::default()
+                },
             });
-            return Ok(None);
         }
         tiles.extend(fine);
-        Ok(Some((tiles, cells, fine_skips, underlay_skips)))
+        Ok(PairedOutcome::Paired((
+            tiles,
+            cells,
+            fine_skips,
+            underlay_skips,
+        )))
     }
 
     /// Phase 2: the fine level alone. `None` if it is over budget.
@@ -619,7 +637,6 @@ pub fn plan_native_view_from_rank(
         pieces: &pieces,
         footprints: &[],
         occlusion,
-        hidden_underlay: Cell::new(ResidentSkips::default()),
     };
     let (footprints, ratio) = {
         let proj = base.projection(0)?;
@@ -653,17 +670,29 @@ pub fn plan_native_view_from_rank(
     for i in target.min(last).max(ranks.min)..=last {
         let (_, idx, level) = &levels[i];
         // Optional geometry must never displace a fine level that fits alone.
-        search.hidden_underlay.set(ResidentSkips::default());
         let paired = match levels.get(i + 1) {
             Some(&(_, underlay, _)) => search.fine_with_underlay(*idx, underlay, gpu_bytes),
-            None => Ok(None),
+            None => Ok(PairedOutcome::OverBudget),
+        };
+        let fine_only = |hidden_underlay| -> Result<_, PlanError> {
+            Ok(search
+                .fine_only(*idx, gpu_bytes)?
+                .map(|(tiles, cells, skips)| (tiles, cells, skips, hidden_underlay)))
         };
         let (mut tiles, fine_cells, fine_skips, mut underlay_skips) = match paired {
-            Ok(Some(pair)) => pair,
-            Ok(None) | Err(PlanError::GeometryLimit) => match search.fine_only(*idx, gpu_bytes)? {
-                Some((tiles, cells, skips)) => (tiles, cells, skips, search.hidden_underlay.get()),
-                None => continue,
-            },
+            Ok(PairedOutcome::Paired(pair)) => pair,
+            Ok(PairedOutcome::FineOnlyRequired { hidden_underlay }) => {
+                match fine_only(hidden_underlay)? {
+                    Some(plan) => plan,
+                    None => continue,
+                }
+            }
+            Ok(PairedOutcome::OverBudget) | Err(PlanError::GeometryLimit) => {
+                match fine_only(ResidentSkips::default())? {
+                    Some(plan) => plan,
+                    None => continue,
+                }
+            }
             Err(err) => return Err(err),
         };
         let coarser: Vec<_> = levels
