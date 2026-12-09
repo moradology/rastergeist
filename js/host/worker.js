@@ -12,6 +12,17 @@ import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
 } from "./scheduler.js";
+import {
+  MOSAIC_COARSE_PREVIEW, MOSAIC_MIN_DRAW_FRACTION, MOSAIC_NEEDS_DRAW_FLOOR, POLL,
+} from "./protocol.js";
+import {
+  F64_SCRATCH_BYTES, FETCH_INFO_BYTES, HIST_BYTES, RECT_BYTES, STATS_BYTES,
+  lastErrorText as engineErrorText, nativeStripDescriptor, readEarlyStop, readEmitRect, readF64 as readWasmF64,
+  readFetchId, readFetchInfo, readNativeStats, readRunStats, readSketchSummary, readTimeline, readU32,
+  residentAnalyticsRequest, u32View, writeU32,
+} from "./wasm_abi.js";
+import { MAX_INPUTS, MAX_MOSAIC_INPUTS, MAX_MOSAIC_SCENES } from "../limits.js";
+import { cameraIntersects } from "../geo/mercator.js";
 
 const RelayRenderer = relayRendererClass(NativeRenderer);
 // Optional codec modules (blosc.wasm, ...) are fetched on first use, never with rg_wasm.wasm.
@@ -19,10 +30,8 @@ const codecs = createCodecRegistry({ load: fetchModule });
 
 const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
-const MAX_INPUTS = 16;
-// rg_submit_native_mosaic_3857 accepts up to 256 painter scenes of up to 256 inputs each.
-const MAX_MOSAIC_SCENES = 256;
-const MAX_MOSAIC_INPUTS = 4096;
+// MAX_INPUTS, MAX_MOSAIC_SCENES, MAX_MOSAIC_INPUTS: ../limits.js
+// (rg_submit_native_mosaic_3857 accepts up to 256 painter scenes of up to 256 inputs each).
 const NATIVE_TYPES = ["nativeTiles3857", "nativeMosaic3857"];
 
 // Normalize `scenes` (bottom first): each is { url, band?, revision?, bounds3857? } or
@@ -152,10 +161,8 @@ let fullWidth = 1, fullHeight = 1, dpr = 1;
 // (identical registration, bit-identical meshes) need no floor.
 // displayedPlan is the plan of the drawable mosaic tiles (null when none are);
 // pendingPlan is the active run's plan until its manifest installs.
-// Keep in sync with rg_geo::MOSAIC_MIN_DRAW_FRACTION.
-const MOSAIC_MIN_DRAW_FRACTION = 8;
-// rg_mosaic_draw_flags bits (crates/rg-wasm/src/lib.rs).
-const MOSAIC_NEEDS_DRAW_FLOOR = 1, MOSAIC_COARSE_PREVIEW = 2;
+// MOSAIC_MIN_DRAW_FRACTION (keep in sync with rg_geo::MOSAIC_MIN_DRAW_FRACTION) and the
+// rg_mosaic_draw_flags bits live in ./protocol.js.
 let displayedPlan = null, pendingPlan = null;
 // Until its manifest says otherwise, a plan is assumed to rely on padded
 // proofs, and its coarse level is not trusted to preview it.
@@ -212,24 +219,7 @@ function retractLabels() {
   labelsPainted = false;
   self.postMessage({ type: "manifestLabels", labels: [] });
 }
-// rg_plan's Camera3857::intersects: the camera clipped to the Mercator cap and
-// reduced to at most two pieces in [-CAP, CAP], against periodic bounds `b`.
-function cameraIntersects([x0, y0, x1, y1], b) {
-  const CAP = Math.PI * 6378137, WORLD = 2 * CAP;
-  const lo = Math.max(y0, -CAP), hi = Math.min(y1, CAP);
-  if (lo >= hi) return false;
-  let pieces;
-  if (x1 - x0 >= WORLD) pieces = [[-CAP, lo, CAP, hi]];
-  else {
-    let x = x0 % WORLD;
-    x = x >= CAP ? x - WORLD : x < -CAP ? x + WORLD : x;
-    const end = x + (x1 - x0);
-    pieces = [[x, lo, Math.min(end, CAP), hi]];
-    if (end > CAP) pieces.push([-CAP, lo, end - WORLD, hi]);
-  }
-  return pieces.some(p => b[1] <= p[3] && b[3] >= p[1] &&
-    Math.ceil((p[0] - b[2]) / WORLD) <= Math.floor((p[2] - b[0]) / WORLD));
-}
+// cameraIntersects (rg_plan's Camera3857::intersects) lives in ../geo/mercator.js.
 // The plan of each installed manifest, by the renderer's view serial
 // (NativeRenderer.viewSerial, each tile's `view`). The renderer keeps a
 // manifest's tiles resident after it settles or is replaced, and may paint
@@ -652,7 +642,7 @@ function drawFrame(epoch, requested) {
 
 function liveCounters() {
   wasm.rg_native_stats(handle, statsPtr);
-  const s = Array.from(new BigUint64Array(memory.buffer, statsPtr, 12), Number);
+  const s = readNativeStats(memory, statsPtr);
   return {
     warpCalls: s[0],
     warpPx: s[1],
@@ -931,12 +921,12 @@ function ensureWasm() {
         );
       }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
-      const fPtr = ex.rg_alloc(32);
-      const rPtr = ex.rg_alloc(40);
-      const sPtr = ex.rg_alloc(96);
-      const hPtr = ex.rg_alloc(256);
+      const fPtr = ex.rg_alloc(FETCH_INFO_BYTES);
+      const rPtr = ex.rg_alloc(RECT_BYTES);
+      const sPtr = ex.rg_alloc(STATS_BYTES);
+      const hPtr = ex.rg_alloc(HIST_BYTES);
       const idPtr = ex.rg_alloc(MAX_INPUTS * 8);
-      const dPtr = ex.rg_alloc(80);
+      const dPtr = ex.rg_alloc(F64_SCRATCH_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !fPtr || !rPtr || !sPtr || !hPtr || !idPtr || !dPtr || !eng) {
         throw new Error("WASM scratch allocation failed");
@@ -984,7 +974,7 @@ function retireRun() {
     if (ptr) {
       try {
         const count = wasm.rg_native_completed_tiles(handle, ptr, capacity);
-        for (const id of new Uint32Array(memory.buffer, ptr, count)) {
+        for (const id of u32View(memory, ptr, count)) {
           const t = native.visible[id];
           if (t && t.genRows === t.h) t.complete = true;
         }
@@ -1057,25 +1047,23 @@ function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, 
 
 function sketchBins({ vmin, vmax }) {
   const n = wasm.rg_last_sketch_rebin(handle, vmin, vmax, histPtr, 64);
-  return Array.from(new Uint32Array(memory.buffer, histPtr, n));
+  return readU32(memory, histPtr, n);
 }
 
 function readSketch(style) {
   if (!wasm.rg_last_sketch_summary(handle, histPtr)) return null;
-  const [valid, invalid, min, max, mean, stddev, p2, p50, p98] =
-    new Float64Array(memory.buffer, histPtr, 10);
+  const [valid, invalid, min, max, mean, stddev, p2, p50, p98] = readSketchSummary(memory, histPtr);
   return { valid, invalid, min, max, mean, stddev, p2, p50, p98, bins: sketchBins(style) };
 }
 
 function lastErrorText() {
-  const ep = wasm.rg_last_error_ptr(handle), el = wasm.rg_last_error_len(handle);
-  return el > 0 ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el)) : "";
+  return engineErrorText(wasm, memory, handle);
 }
 
 // Read `n` f64 written by an rg_* call that succeeded. Views are created after the call
 // because the call may grow (and detach) WASM memory.
 function readF64(n) {
-  return Array.from(new Float64Array(memory.buffer, f64Ptr, n));
+  return readWasmF64(memory, f64Ptr, n);
 }
 
 // Exact engine readout from the warm block cache (never fetches, never renders).
@@ -1131,7 +1119,7 @@ async function probe(msg) {
     const runId = activeRunId;
     const srcIds = sources.map((url) => getOrAssignSourceId(url, msg.sourceRevision));
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
-    new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
+    writeU32(memory, srcIdsPtr, srcIds);
     const qid = wasm.rg_submit_probe(handle, srcIdsPtr, srcIds.length);
     if (!qid) throw Error(lastErrorText() || "probe submission failed");
     let httpGets = 0, bytesMeta = 0, done = false;
@@ -1145,26 +1133,24 @@ async function probe(msg) {
       try {
         while (true) {
           const code = wasm.rg_poll(handle, 1_000_000n);
-          if (code === 0) break;
-          if (code === 1) {
+          if (code === POLL.IDLE) break;
+          if (code === POLL.FETCH) {
             wasm.rg_last_fetch_info(handle, fetchInfoPtr);
-            const dv = new DataView(memory.buffer, fetchInfoPtr, 32);
-            const fetchId = dv.getBigUint64(0, true);
-            const sourceId = Number(dv.getBigUint64(8, true));
+            const { fetchId, sourceId, offset, len } = readFetchInfo(memory, fetchInfoPtr);
             httpGets++;
             totals.httpGets++;
-            void startFetch(fetchId, sourceId, dv.getBigUint64(16, true), dv.getBigUint64(24, true), false, true);
-          } else if (code === 3) {
+            void startFetch(fetchId, sourceId, offset, len, false, true);
+          } else if (code === POLL.DONE) {
             // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
             const bounds = srcIds.map((id) => (wasm.rg_source_bounds_3857(handle, id, f64Ptr) ? readF64(6) : null));
             finish(() => self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets }));
             break;
-          } else if (code === 4) {
+          } else if (code === POLL.YIELD) {
             setTimeout(pump, 0);
             break;
-          } else if (code === 5) {
+          } else if (code === POLL.CANCEL) {
             wasm.rg_last_fetch_info(handle, fetchInfoPtr);
-            const fid = new DataView(memory.buffer, fetchInfoPtr, 8).getBigUint64(0, true);
+            const fid = readFetchId(memory, fetchInfoPtr);
             activeControllers.get(fid)?.abort();
             activeControllers.delete(fid);
           } else {
@@ -1866,7 +1852,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   wasm.rg_set_budget(handle, arenaBytes, bandRows);
   sources.forEach((url, i) => configureTransport(url, srcIds[i]));
 
-  if (!mosaic) new Uint32Array(memory.buffer, srcIdsPtr, srcIds.length).set(srcIds);
+  if (!mosaic) writeU32(memory, srcIdsPtr, srcIds);
 
   const t0 = performance.now();
   wasmCpuMs = 0;
@@ -1884,14 +1870,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         new Uint8Array(memory.buffer, irPtrs[c], rgbIrBytes[c].byteLength).set(rgbIrBytes[c]);
       }
-      new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+      writeU32(memory, srcIdsPtr, bindings);
       if (nativeMode) {
         const have = native.have();
         const size = have.length * 4;
         const ptr = wasm.rg_alloc(size);
         try {
           if (size && !ptr) throw Error("Failed to allocate native resident list");
-          if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+          if (size) writeU32(memory, ptr, have);
           qid = wasm.rg_submit_native_3857_rgb(
             handle,
             srcIdsPtr,
@@ -1983,13 +1969,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
                 handle, bindingPtr, srcIds.length, countPtr, mosaic.counts.length, envelopePtr,
                 ...bounds, width, height, irPtr, irBytes.byteLength, havePtr, have.length / 4)))));
       } else if (nativeMode) {
-        new Uint32Array(memory.buffer, srcIdsPtr, bindings.length).set(bindings);
+        writeU32(memory, srcIdsPtr, bindings);
         const have = native.have();
         const size = have.length * 4;
         const ptr = wasm.rg_alloc(size);
         try {
           if (size && !ptr) throw Error("Failed to allocate native resident list");
-          if (size) new Uint32Array(memory.buffer, ptr, have.length).set(have);
+          if (size) writeU32(memory, ptr, have);
           wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
           qid = wasm.rg_submit_native_3857(handle, srcIdsPtr, srcIds.length, ...bounds, width, height,
             irPtr, irBytes.byteLength, ptr, have.length / 3);
@@ -1998,7 +1984,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
       } else if (isMap) {
         const bandsPtr = msg.inputs ? srcIdsPtr + 4 * srcIds.length : 0;
-        if (bandsPtr) new Uint32Array(memory.buffer, bandsPtr, srcIds.length).set(msg.inputs.map(i => i.band ?? 0));
+        if (bandsPtr) u32View(memory, bandsPtr, srcIds.length).set(msg.inputs.map(i => i.band ?? 0));
         qid = wasm.rg_submit_viewport_3857_with_bands(
           handle,
           srcIdsPtr,
@@ -2057,10 +2043,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   if (qid === 0) {
-    const ep = wasm.rg_last_error_ptr(handle);
-    const el = wasm.rg_last_error_len(handle);
-    const message = new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el));
-    throw Error(message);
+    throw Error(lastErrorText());
   }
 
   let firstEmitMs = null;
@@ -2223,7 +2206,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       // A finished overlap DAG with only exact edges releases the floor the
       // published manifest conservatively held while it was being built.
       if (viewSeen && runPlan?.needsDrawFloor && readDrawFlags(runPlan)) requestDraw();
-      if (code === 0) {
+      if (code === POLL.IDLE) {
         // A zero-budget Idle may hide ready work or completion.
         if (spent) {
           if (dirty) presentFrame(!isMap);
@@ -2231,12 +2214,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           queuePump();
         }
         break;
-      } else if (code === 1) {
+      } else if (code === POLL.FETCH) {
         issueFetch();
-      } else if (code === 2) {
+      } else if (code === POLL.EMIT_RECT) {
         const token = wasm.rg_last_emit_rect(handle, rectPtr);
-        const r = new Uint32Array(memory.buffer, rectPtr, 4);
-        const [x, y, w, h] = [r[0], r[1], r[2], r[3]];
+        const [x, y, w, h] = readEmitRect(memory, rectPtr);
         const ptr = wasm.rg_last_emit_ptr(handle);
         const len = wasm.rg_last_emit_len(handle);
         try { slice.measure(() => uploadFragment(x, y, w, h, ptr, len)); }
@@ -2265,7 +2247,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             arenaPeak: wasm.rg_arena_peak(handle),
           });
         }
-      } else if (code === 6) {
+      } else if (code === POLL.NATIVE_VIEW) {
         viewSeen = true;
         const ptr = wasm.rg_native_view_ptr(handle), len = wasm.rg_native_view_len(handle);
         // Own the bytes: installation may span turns while readers ingest
@@ -2292,10 +2274,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           dispatchOnly();
           break;
         }
-      } else if (code === 8) {
+      } else if (code === POLL.RESIDENT_ANALYTICS) {
         slice.measure(() => {
           if (!wasm.rg_resident_analytics_request(handle, rectPtr)) throw Error("Missing resident analytics request");
-          const [id, y, rows, w] = new Uint32Array(memory.buffer, rectPtr, 4);
+          const [id, y, rows, w] = residentAnalyticsRequest(memory, rectPtr);
           const tile = native.visible[id];
           if (!tile?.complete || !tile.values || tile.w !== w || y + rows > tile.h) {
             throw Error("Resident analytics differ from committed texture");
@@ -2306,17 +2288,17 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           // Use the existing slab, with a temporary buffer only for a very wide row.
           let accepted;
           if (words.byteLength <= INGEST_SLAB_BYTES) {
-            new Uint32Array(memory.buffer, ingestPtr, words.length).set(words);
+            writeU32(memory, ingestPtr, words);
             accepted = supply(ingestPtr);
           } else {
             accepted = withWasmArray(Uint32Array, words, supply);
           }
           if (!accepted) throw Error("Stale resident analytics strip");
         });
-      } else if (code === 7) {
+      } else if (code === POLL.NATIVE_STRIP) {
         const token = wasm.rg_last_native_strip(handle, rectPtr);
         try {
-          const desc = new Uint32Array(memory.buffer, rectPtr, 10);
+          const desc = nativeStripDescriptor(memory, rectPtr);
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = wasm.rg_last_emit_len(handle);
           const format = desc[9];
@@ -2367,7 +2349,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           gateUploads();
           break;
         }
-      } else if (code === 3) {
+      } else if (code === POLL.DONE) {
         done = true;
         currentRun = null;
         for (const wake of stepWaiters.splice(0)) wake();
@@ -2393,16 +2375,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         const elapsedMs = performance.now() - t0;
         wasm.rg_last_stats(handle, statsPtr);
-        const sv = new DataView(memory.buffer, statsPtr, 64);
         const stats = {
-          bytesMeta: Number(sv.getBigUint64(0, true)),
-          bytesBlocks: Number(sv.getBigUint64(8, true)),
-          totalPlannedBytes: Number(sv.getBigUint64(16, true)),
-          firstEmitBlockBytes: Number(sv.getBigUint64(24, true)),
-          unitsEmitted: Number(sv.getBigUint64(32, true)),
-          blocksFetched: Number(sv.getBigUint64(40, true)),
-          httpBlockFetches: Number(sv.getBigUint64(48, true)),
-          peakArenaBytes: Number(sv.getBigUint64(56, true)),
+          ...readRunStats(memory, statsPtr),
           resolvedIfd: wasm.rg_last_resolved_ifd(handle),
           residentCoveredTilesSkipped: wasm.rg_resident_tiles_skipped(handle),
           residentHiddenTiles: wasm.rg_resident_hidden_tiles(handle),
@@ -2410,21 +2384,15 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // Row-horizon early stop: blocks settled short of their height, rows never
         // inflated, and HTTP ranges cancelled once every block they carried was done.
         if (wasm.rg_last_early_stop?.(handle, statsPtr)) {
-          const es = new BigUint64Array(memory.buffer, statsPtr, 6);
-          stats.earlyStopBlocks = Number(es[0]);
-          stats.rowsSaved = Number(es[1]);
-          stats.rowsDecoded = Number(es[2]);
-          stats.fetchesCancelled = Number(es[3]);
-          stats.bytesCancelled = Number(es[4]);
-          stats.partialRefetches = Number(es[5]);
+          Object.assign(stats, readEarlyStop(memory, statsPtr));
         }
         if (wasm.rg_last_timeline?.(handle, statsPtr)) {
-          const [first, coarse, complete] = new Float64Array(memory.buffer, statsPtr, 3);
+          const [first, coarse, complete] = readTimeline(memory, statsPtr);
           const ms = (v) => (Number.isNaN(v) ? null : v);
           stats.timeline = { firstEmitMs: ms(first), coarseCoverageMs: ms(coarse), completeMs: ms(complete) };
         }
         const nbins = wasm.rg_last_histogram(handle, histPtr, 64);
-        const histogram = Array.from(new Uint32Array(memory.buffer, histPtr, nbins));
+        const histogram = readU32(memory, histPtr, nbins);
         const sketch = nativeMode ? readSketch(msg) : null;
         sketchReady = !!sketch;
         self.postMessage({
@@ -2439,7 +2407,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           histogram,
         });
         break;
-      } else if (code === 4) {
+      } else if (code === POLL.YIELD) {
         // More CPU work (a planning step or decoding) is ready. Keep going
         // while this turn's slice has room; otherwise resume next turn.
         if (!slice.exhausted) continue;
@@ -2447,7 +2415,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         dirty = false;
         queuePump();
         break;
-      } else if (code === 5) {
+      } else if (code === POLL.CANCEL) {
         cancelFetch();
       } else {
         failRun(code);
@@ -2461,11 +2429,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 
   function issueFetch() {
     wasm.rg_last_fetch_info(handle, fetchInfoPtr);
-    const dv = new DataView(memory.buffer, fetchInfoPtr, 32);
-    const fetchId = dv.getBigUint64(0, true);
-    const sourceId = Number(dv.getBigUint64(8, true));
-    const offset = dv.getBigUint64(16, true);
-    const len = dv.getBigUint64(24, true);
+    const { fetchId, sourceId, offset, len } = readFetchInfo(memory, fetchInfoPtr);
     httpGets++;
     totals.httpGets++;
     fetchedUrls.add(sourceIdToUrl.get(sourceId));
@@ -2474,7 +2438,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 
   function cancelFetch() {
     wasm.rg_last_fetch_info(handle, fetchInfoPtr);
-    const fid = new DataView(memory.buffer, fetchInfoPtr, 8).getBigUint64(0, true);
+    const fid = readFetchId(memory, fetchInfoPtr);
     const ctrl = activeControllers.get(fid);
     if (ctrl) {
       ctrl.abort();
@@ -2485,12 +2449,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   function failRun(code) {
     done = true;
     abortActive();
-    const ep = wasm.rg_last_error_ptr(handle);
-    const el = wasm.rg_last_error_len(handle);
-    const message = el > 0
-      ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
-      : "Engine returned failure state";
-    if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
+    const message = lastErrorText() || "Engine returned failure state";
+    if (nativeMode && (code === POLL.GRID_MISMATCH || message.includes("no common IFD fits the native GPU budget"))) {
       fallback(msg, message, liveCamera());
       return;
     }
@@ -2505,8 +2465,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       const start = performance.now();
       const code = wasm.rg_poll(handle, 0n);
       slice.charge(performance.now() - start);
-      if (code === 1) issueFetch();
-      else if (code === 5) cancelFetch();
+      if (code === POLL.FETCH) issueFetch();
+      else if (code === POLL.CANCEL) cancelFetch();
       else if (code < 0) failRun(code);
       else break;
     }

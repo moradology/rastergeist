@@ -28,15 +28,19 @@
 
 import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
 import { wheelSubmitDelay } from "./host/wheel.js";
+import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/mercator.js";
+import { MAX_MOSAIC_SCENES, MAX_SOURCES } from "./limits.js";
 
 export { compileFormula, ExprBuilder, ExprRef, wheelSubmitDelay };
+// Shared Web Mercator math (./geo/mercator.js) and input caps (./limits.js), re-exported as
+// part of this module's public API.
+export { ORIGIN_SHIFT, lonLatTo3857, mercator3857ToLonLat, MAX_MOSAIC_SCENES, MAX_SOURCES };
 
 // ---------------------------------------------------------------------------------------------
 // Web Mercator, ramps & resampling
 // ---------------------------------------------------------------------------------------------
 
-export const ORIGIN_SHIFT = 20037508.342789244;
-export const WORLD_SPAN = ORIGIN_SHIFT * 2;
+export const WORLD_SPAN = WORLD;
 const Z0_RESOLUTION = 156543.03392804097;
 
 export const RAMP = Object.freeze({ grayscale: 0, ndvi: 1, viridis: 2, magma: 3, nlcd: 4, worldcover: 5 });
@@ -111,18 +115,6 @@ function normalizeGamma(gamma) {
   return g;
 }
 
-export function lonLatTo3857(lon, lat) {
-  const x = (lon * ORIGIN_SHIFT) / 180.0;
-  const y = (Math.log(Math.tan(((90.0 + lat) * Math.PI) / 360.0)) / (Math.PI / 180.0)) * (ORIGIN_SHIFT / 180.0);
-  return [x, y];
-}
-
-export function mercator3857ToLonLat(x, y) {
-  const lon = (x / ORIGIN_SHIFT) * 180.0;
-  const lat = (Math.atan(Math.exp((y / ORIGIN_SHIFT) * Math.PI)) * 360.0) / Math.PI - 90.0;
-  return [lon, lat];
-}
-
 export function zoomToResolution(zoom) {
   return Z0_RESOLUTION / Math.pow(2, zoom);
 }
@@ -171,8 +163,7 @@ export function fitCamera(bounds, width, height, opts = {}) {
   return { cx: (x0 + x1) / 2 - (left / 2) * res, cy, res };
 }
 
-/** Max source URLs (bands) per layer, matching the worker. */
-export const MAX_SOURCES = 16;
+// MAX_SOURCES (max source URLs/bands per layer, matching the worker): ./limits.js.
 
 /**
  * Parse a comma-separated list of http(s) COG URLs (one per band, `b0`, `b1`, …). Relative URLs
@@ -294,8 +285,7 @@ const WORKER_EVENT = {
   cancelled: "cancelled",
 };
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
-/** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
-export const MAX_MOSAIC_SCENES = 256;
+// MAX_MOSAIC_SCENES (max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`): ./limits.js.
 
 /**
  * Validate `mosaic` scenes (bottom first). Each scene is a URL string, `{ url, band?, bounds3857? }`

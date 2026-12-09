@@ -2,40 +2,13 @@
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
  */
+import { ORIGIN_SHIFT, bounds3857ToBbox4326, epsg3857ToLonLat, lonLatTo3857Clamped as lonLatTo3857, } from "../geo/mercator.js";
+// MAX_MOSAIC_SCENES mirrors `MAX_MOSAIC_SCENES` and MAX_SCENE_INPUTS mirrors `MAX_SOURCES` in
+// `js/rastergeist.js`; all are defined once in `js/limits.js`.
+import { MAX_MOSAIC_SCENES, MAX_SCENE_INPUTS } from "../limits.js";
+// Shared Web Mercator math (`js/geo/mercator.js`) and caps, re-exported as part of this module's API.
+export { MAX_MOSAIC_SCENES, MAX_SCENE_INPUTS, bounds3857ToBbox4326, epsg3857ToLonLat, lonLatTo3857, };
 export const EARTH_SEARCH_V1_ENDPOINT = "https://earth-search.aws.element84.com/v1/search";
-const ORIGIN_SHIFT = 20037508.342789244;
-const MAX_MERCATOR_LAT = 85.0511287798066;
-/** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
-export const MAX_MOSAIC_SCENES = 256;
-/** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
-export const MAX_SCENE_INPUTS = 16;
-export function lonLatTo3857(lon, lat) {
-    const x = (lon * ORIGIN_SHIFT) / 180.0;
-    if (lat === 0)
-        return [x, 0];
-    if (lat >= MAX_MERCATOR_LAT)
-        return [x, ORIGIN_SHIFT];
-    if (lat <= -MAX_MERCATOR_LAT)
-        return [x, -ORIGIN_SHIFT];
-    const y = (Math.log(Math.tan(((90.0 + lat) * Math.PI) / 360.0)) /
-        (Math.PI / 180.0)) *
-        (ORIGIN_SHIFT / 180.0);
-    return [x, y];
-}
-export function epsg3857ToLonLat(x, y) {
-    const lon = (x / ORIGIN_SHIFT) * 180.0;
-    const latRad = 2.0 * Math.atan(Math.exp((y / ORIGIN_SHIFT) * Math.PI)) - Math.PI / 2.0;
-    const lat = (latRad * 180.0) / Math.PI;
-    return [
-        Math.max(-180, Math.min(180, lon)),
-        Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat)),
-    ];
-}
-export function bounds3857ToBbox4326(bounds3857) {
-    const [west, south] = epsg3857ToLonLat(bounds3857[0], bounds3857[1]);
-    const [east, north] = epsg3857ToLonLat(bounds3857[2], bounds3857[3]);
-    return [west, south, east, north];
-}
 export function bboxesIntersect(a, b) {
     return a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
 }

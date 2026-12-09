@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 ./scripts/build-codec-wasm.sh
 
 rm -rf dist
-mkdir -p dist/host dist/stac dist/maplibre dist/wasm dist/fixtures
+mkdir -p dist/host dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
 
 cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
@@ -14,8 +14,9 @@ cp js/demo/stac-mosaic.html dist/stac-mosaic.html
 cp js/demo/maplibre.html dist/maplibre.html
 cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts js/maplibre/internals.js js/maplibre/internals.d.ts dist/maplibre/
 cp js/host/worker.js dist/host/worker.js
-cp js/rastergeist.js js/rastergeist.d.ts dist/
-cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js js/host/relay.js js/host/codecs.js dist/host/
+cp js/rastergeist.js js/rastergeist.d.ts js/limits.js js/limits.d.ts dist/
+cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
+cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js js/host/relay.js js/host/codecs.js js/host/protocol.js js/host/wasm_abi.js dist/host/
 cp js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
@@ -34,7 +35,7 @@ for p in [Path("dist/index.html"), Path("dist/stream.html"), Path("dist/stac-mos
     p.write_text(s)
 r = Path("dist/rastergeist.js")
 rs = r.read_text()
-for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js"]:
+for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./limits.js", "./geo/mercator.js"]:
     assert f'"{a}"' in rs, a
     rs = rs.replace(f'"{a}"', f'"{a}?v={v}"')
 r.write_text(rs)
@@ -46,11 +47,24 @@ assert "new Worker(" not in sm, "stac-mosaic must drive the worker through raste
 assert "cancel({ clear: true })" in sm and "style.visibility" not in sm, "stac-mosaic clears frames via the worker"
 w = Path("dist/host/worker.js")
 ws = w.read_text()
-for module in ["gl_native.js", "fetch_timing.mjs", "scheduler.js", "relay.js"]:
+for module in ["gl_native.js", "fetch_timing.mjs", "scheduler.js", "relay.js", "protocol.js", "wasm_abi.js"]:
+    assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
+for module in ["../limits.js", "../geo/mercator.js"]:
+    assert f'"{module}"' in ws, module
+    ws = ws.replace(f'"{module}"', f'"{module}?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
 w.write_text(ws)
+for path, modules in [
+    (Path("dist/host/gl_native.js"), ["../geo/mercator.js"]),
+    (Path("dist/stac/mosaic.js"), ["../limits.js", "../geo/mercator.js"]),
+]:
+    text = path.read_text()
+    for module in modules:
+        assert f'"{module}"' in text, (path, module)
+        text = text.replace(f'"{module}"', f'"{module}?v={v}"')
+    path.write_text(text)
 PY
 
 echo "Built static GitHub Pages bundle in dist/ (v=${VER}):"
-ls -lh dist dist/host dist/stac dist/wasm
+ls -lh dist dist/host dist/geo dist/stac dist/wasm

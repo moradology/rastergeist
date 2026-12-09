@@ -91,15 +91,20 @@ const server = http.createServer((req, res) => {
     // The MapLibre custom layer module (js/maplibre/*); basename() keeps requests inside it.
     return serveFile(req, res, path.join(ROOT, "js/maplibre", path.basename(urlPath)));
   }
-  if (urlPath === "/rastergeist.js" || urlPath === "/rastergeist.d.ts") {
+  if (urlPath === "/rastergeist.js" || urlPath === "/rastergeist.d.ts" ||
+      urlPath === "/limits.js" || urlPath === "/limits.d.ts") {
     return serveFile(req, res, path.join(ROOT, "js", path.basename(urlPath)));
+  }
+  if (urlPath.startsWith("/geo/")) {
+    return serveFile(req, res, path.join(ROOT, "js/geo", path.basename(urlPath)));
   }
   if (urlPath === "/stac-mosaic" || urlPath === "/stac-mosaic.html") {
     return serveFile(req, res, path.join(__dirname, "stac-mosaic.html"));
   }
   if (urlPath.startsWith("/host/")) {
-    const name = path.basename(urlPath);
-    return serveFile(req, res, path.join(ROOT, "js/host", name));
+    const hostRoot = path.join(ROOT, "js/host");
+    const target = path.resolve(hostRoot, urlPath.slice("/host/".length));
+    if (target.startsWith(hostRoot + path.sep)) return serveFile(req, res, target);
   }
   if (urlPath.startsWith("/stac/")) {
     const name = path.basename(urlPath);

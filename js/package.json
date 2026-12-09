@@ -48,7 +48,13 @@
   "files": [
     "rastergeist.js",
     "rastergeist.d.ts",
+    "limits.js",
+    "limits.d.ts",
+    "geo/mercator.js",
+    "geo/mercator.d.ts",
     "host/worker.js",
+    "host/protocol.js",
+    "host/wasm_abi.js",
     "host/expr.js",
     "host/expr.d.ts",
     "host/codecs.js",
