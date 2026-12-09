@@ -853,6 +853,178 @@ test("stack reports enduring rank inversions among retained scenes and resets on
 });
 
 // ---------------------------------------------------------------------------------------------
+// P2-PR-02: gap-fill extent, catalogGeneration/revision commit guard, unified residual planner
+// ---------------------------------------------------------------------------------------------
+
+describe("gap-fill extent is separate from the snapped page", () => {
+  const CELL = (2 * 20037508.342789244) / 2 ** MAX_STAC_GRID_LEVEL;
+  // Two disjoint 900 m squares inside one finest-level cell (padding included).
+  const [ox, oy] = [Math.ceil(tx0 / CELL) * CELL, Math.ceil(ty0 / CELL) * CELL];
+  const square = (dx) => [ox + dx, oy + 300, ox + dx + 900, oy + 1200];
+  const V1 = square(300);
+  const V2 = square(1300);
+  const sceneAround = (id, v, pad = 50) =>
+    makeItem(id, [...[[v[0] - pad, v[1] - pad], [v[2] + pad, v[3] + pad]].flatMap(([x, y]) => {
+      const lon = (x / 20037508.342789244) * 180;
+      const lat = (Math.atan(Math.exp((y / 20037508.342789244) * Math.PI)) * 360) / Math.PI - 90;
+      return [lon, lat];
+    })]);
+
+  test("a disjoint viewport in the same cell reuses the page but assesses its own holes", async () => {
+    const posts = [];
+    const catalog = new LazyStacCatalog({
+      limit: 1,
+      fetchImpl: async (_, init) => {
+        const body = JSON.parse(init.body);
+        posts.push(body);
+        return ok([body.bbox ? sceneAround("one", V1) : sceneAround("two", V2)]);
+      },
+    });
+    const q = { maxCloudCover: 50 };
+    await catalog.ensureCoverage(V1, q);
+    assert.equal(posts.length, 1, "the first page already covers V1: no gap-fill needed");
+    assert.equal(catalog.isCovered(V1, q), true);
+    // Old behaviour: covered === true, zero POSTs, nothing visible.
+    assert.equal(catalog.isCovered(V2, q), false, "V2's holes were never assessed");
+    const result = await catalog.ensureCoverage(V2, q);
+    assert.equal(result.fetched, true);
+    assert.equal(posts.length, 2);
+    assert.equal(posts.filter((p) => p.bbox).length, 1, "the snapped page is reused, not re-POSTed");
+    assert.equal(posts[1].intersects.type, "MultiPoint");
+    assert.deepEqual(catalog.visibleItems(V2).map((i) => i.id), ["two"]);
+    assert.equal(catalog.isCovered(V2, q), true);
+    assert.equal(catalog.isCovered(V1, q), true);
+    assert.equal((await catalog.ensureCoverage(V2, q)).fetched, false);
+    assert.equal(posts.length, 2);
+  });
+
+  test("identical concurrent assessments share one gap POST", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, limit: 1 });
+    const first = catalog.ensureCoverage(V1);
+    await flush();
+    calls[0].respond([sceneAround("one", V1)]);
+    await first;
+    const a = catalog.ensureCoverage(V2);
+    const b = catalog.ensureCoverage(V2);
+    await flush();
+    assert.equal(calls.length, 2);
+    calls[1].respond([sceneAround("two", V2)]);
+    await Promise.all([a, b]);
+    assert.equal(calls.length, 2);
+  });
+});
+
+describe("catalogGeneration and item revision commit guard", () => {
+  test("a collection switch while discover() resumes never leaks items into the new catalog", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, collections: ["a"] });
+    // Switch collections exactly between the response arriving and discover() resuming.
+    const request = catalog.request.bind(catalog);
+    catalog.request = async (...args) => {
+      const page = await request(...args);
+      catalog.setCollections(["b"]);
+      return page;
+    };
+    const pending = catalog.ensureCoverage(TAHOE);
+    await flush();
+    calls[0].respond([makeItem("from-a")]);
+    await assert.rejects(pending, (err) => err.name === "AbortError");
+    assert.equal(catalog.size, 0);
+    assert.equal(catalog.regionCount, 0);
+    assert.deepEqual(catalog.visibleItems(TAHOE), []);
+    assert.equal(catalog.isCovered(TAHOE), false);
+  });
+
+  test("an item moved while gap-fill is in flight does not certify the ground it vacated", async () => {
+    const { calls, fetchImpl } = deferredFetch();
+    const catalog = new LazyStacCatalog({ fetchImpl, limit: 1, padFraction: 0 });
+    const sliver = bboxTo3857([-120.0, 39.0, -119.99, 39.01]);
+    // X is already cached and covers the middle of the eastern half.
+    catalog.addItems([makeItem("X", [-120.1, 38.7, -119.95, 39.4])], sliver);
+    // A second seed keeps the grid lattice finer once X's own seed is invalidated by the move.
+    catalog.addItems([makeItem("Y", [-120.2, 39.1, -120.19, 39.11])], bboxTo3857([-120.2, 39.1, -120.19, 39.11]));
+    const pending = catalog.ensureCoverage(TAHOE, { maxCloudCover: 50 });
+    await flush();
+    calls[0].respond([makeItem("W", [-120.6, 38.7, -120.1, 39.4])]);
+    await flush();
+    assert.equal(calls.length, 2, "gap-fill is in flight");
+    // Same id, new place: X no longer covers what the claim relied on.
+    catalog.addItems([makeItem("X", [10, 10, 11, 11])]);
+    calls[1].respond([]);
+    await pending;
+    assert.equal(catalog.isCovered(TAHOE, { maxCloudCover: 50 }), false);
+  });
+});
+
+describe("unified residual pan-delta planner", () => {
+  test("a failed truncated residual strip honours its cooldown on immediate refreshes", async () => {
+    const [x0, y0] = lonLatTo3857(-121, 38.5);
+    const [x1, y1] = lonLatTo3857(-119, 39.5);
+    const wide = [x0, y0, x1, y1];
+    const seedView = [x0, y0, x0 + (x1 - x0) * 0.3, y1];
+    const posts = [];
+    let seeding = true;
+    const catalog = new LazyStacCatalog({
+      limit: 1,
+      padFraction: 0,
+      fetchImpl: async (_, init) => {
+        const body = JSON.parse(init.body);
+        posts.push(body);
+        if (!body.bbox) throw new Error("gap POST failed");
+        return new Response(JSON.stringify({
+          type: "FeatureCollection",
+          features: [makeItem("strip", [-120.05, 38.8, -119.85, 39.3])],
+          numberMatched: seeding ? 1 : 2,
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+    await catalog.ensureCoverage(seedView); // complete: the western part is covered
+    seeding = false;
+    posts.length = 0;
+    const first = await catalog.ensureCoverage(wide);
+    const afterFirst = posts.length;
+    assert.ok(afterFirst >= 2 && posts.some((p) => !p.bbox), "residual bbox POSTs plus a failed gap POST");
+    const again = [await catalog.ensureCoverage(wide), await catalog.ensureCoverage(wide)];
+    // Old behaviour: every refresh re-POSTed the residual and its failing gap-fill.
+    assert.equal(posts.length, afterFirst, "cooldown: no further POSTs");
+    assert.deepEqual([first.partial, ...again.map((r) => r.partial)], [true, true, true]);
+    assert.deepEqual(again.map((r) => r.fetched), [false, false]);
+  });
+
+  test("two identical child waiters joining a truncated parent start one child POST", async () => {
+    const west = makeItem("west", [-130, 30, -110, 45]);
+    const east = makeItem("east", [10, 30, 30, 45]);
+    const world = [-20037508.342789244, -20037508.342789244, 20037508.342789244, 20037508.342789244];
+    const eastView = [1500000, 3800000, 2800000, 5200000];
+    let releaseParent;
+    let posts = 0;
+    const catalog = new LazyStacCatalog({
+      limit: 1,
+      padFraction: 0,
+      fetchImpl: async (_, init) => {
+        posts++;
+        const [w] = JSON.parse(init.body).bbox;
+        if (w < 0) {
+          await new Promise((r) => { releaseParent = r; });
+          return ok([west]);
+        }
+        return ok([east]);
+      },
+    });
+    // numberMatched is absent, so limit 1 with one item reads as truncated.
+    const parent = catalog.ensureCoverage(world);
+    const a = catalog.ensureCoverage(eastView);
+    const b = catalog.ensureCoverage(eastView);
+    await flush();
+    releaseParent();
+    await Promise.all([parent, a, b]);
+    assert.equal(posts, 2, "one parent POST plus one shared child POST");
+    assert.deepEqual(catalog.visibleItems(eastView).map((i) => i.id), ["east"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 // mosaic.ts <-> mosaic.js / mosaic.d.ts parity
 // ---------------------------------------------------------------------------------------------
 

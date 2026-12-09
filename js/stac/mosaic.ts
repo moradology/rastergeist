@@ -1387,6 +1387,18 @@ export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
   rankKey?: string | number;
   /** Restrict the cached items to those matching these search parameters (see `visibleItems`). */
   query?: CoverageQuery;
+  /**
+   * One viewport's own painter stack (from an earlier build's `painterStack`; `null` starts
+   * fresh). When given, the build neither reads nor writes the catalog-wide stack, so builds for
+   * other viewports cannot destabilize this one. Absent: the catalog-wide stack is used.
+   */
+  painterStack?: PainterStack | null;
+}
+
+/** The sticky ranking a build leaves behind: painter order by scene key, and its ranking identity. */
+export interface PainterStack {
+  key: string;
+  pins: ReadonlyMap<string, number>;
 }
 
 export interface SceneStackInfo {
@@ -1411,6 +1423,8 @@ export interface SceneStackInfo {
 
 export interface BuiltVisibleMosaic extends BuiltMosaic {
   stack: SceneStackInfo;
+  /** Pass to the next build of the same viewport as `painterStack` to keep its ranking sticky. */
+  painterStack: PainterStack;
 }
 
 /** Counts use the grid of the request. A zoom-out can count child cells when
@@ -1581,6 +1595,24 @@ function rowRuns(rects: Rect[]): Rect[] {
   return out;
 }
 
+/** The overlap of `a` and `b` when it has area, else undefined. */
+function intersectRects(a: readonly number[], b: readonly number[]): Rect | undefined {
+  const out: Rect = [Math.max(a[0]!, b[0]!), Math.max(a[1]!, b[1]!), Math.min(a[2]!, b[2]!), Math.min(a[3]!, b[3]!)];
+  return out[2] > out[0] && out[3] > out[1] ? out : undefined;
+}
+
+/** Whether gap-fill has looked at `area` of a truncated region: yes, no, or only through a failed attempt. */
+function assessedState(region: CoveredRegion, area: Rect): "yes" | "no" | "partial" {
+  if (!region.assessed) return "yes";
+  const now = Date.now();
+  for (const a of region.assessed) {
+    if (!bboxContains(a.rect, area)) continue;
+    if (a.retryAt === undefined) return "yes";
+    if (now < a.retryAt) return "partial";
+  }
+  return "no";
+}
+
 function emptyDelta(): StacCellDelta {
   return { cellsHit: 0, cellsQueried: 0, cellsShared: 0, cellsSaved: 0 };
 }
@@ -1597,12 +1629,36 @@ interface CoveredRegion {
   complete: boolean;
   /** Set when the follow-up failed: the region stops counting as covered at this time. */
   retryAt?: number;
+  /**
+   * Truncated regions only: the viewport areas whose holes gap-fill has assessed. The first page
+   * answers for the whole snapped request rectangle, but only these parts were checked for holes.
+   */
+  assessed?: Array<{ rect: Rect; retryAt?: number }>;
+  /** Oldest timestamp of the first page (the cursor for gap-fill follow-ups), if it was ordered. */
+  cursor?: number | null;
 }
 
 interface CachedItem {
   item: StacItem;
   meta: ItemMeta;
   regions: Set<CoveredRegion>;
+  /** Changes whenever the cache replaces this item, so claims built on the old one can be voided. */
+  revision: number;
+}
+
+/** Remembered gap-assessment areas per truncated region. */
+const MAX_ASSESSED = 16;
+
+interface SearchOutcome {
+  added: number;
+  complete: boolean;
+  partial: boolean;
+}
+
+/** A truncated region whose first page is reusable but whose `view` has not been assessed. */
+interface AssessTask {
+  region: CoveredRegion;
+  view: Rect;
 }
 
 interface InFlightSearch {
@@ -1618,6 +1674,8 @@ interface InFlightSearch {
   /** Its gap-fill follow-up failed, so only the first page was found. */
   partial: boolean;
   promise: Promise<number>;
+  /** Set for a gap-assessment of a cached truncated page rather than a bbox discovery. */
+  assess?: AssessTask;
 }
 
 /**
@@ -1676,6 +1734,9 @@ export class LazyStacCatalog {
   };
   private pins = new Map<string, number>();
   private pinKey = "";
+  /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
+  private catalogGeneration = 0;
+  private revisionSeq = 0;
   private rerankRequested = false;
   private recentDelta = emptyDelta();
   private totalDelta = emptyDelta();
@@ -1747,6 +1808,7 @@ export class LazyStacCatalog {
 
   /** Aborts every in-flight search (waiters reject with an `AbortError`) and empties the cache. */
   clear(): void {
+    this.catalogGeneration++;
     this.abort();
     this.rerank();
     this.rerankRequested = false;
@@ -1782,8 +1844,11 @@ export class LazyStacCatalog {
     // Mirrors ensureCoverage: a truncated search answers only for the exact (padded) cells it was.
     return views.every((view) => {
       const level = gridLevel(view);
-      if (!this.coverage(view, level, params).missing.length) return true;
-      return this.padFraction > 0 && !this.coverage(this.padded(view), level, params).missing.length;
+      const own = this.coverage(view, level, params, false, view);
+      if (!own.missing.length) return !own.assess.length;
+      if (!(this.padFraction > 0)) return false;
+      const wide = this.coverage(this.padded(view), level, params, false, view);
+      return !wide.missing.length && !wide.assess.length;
     });
   }
 
@@ -1810,9 +1875,13 @@ export class LazyStacCatalog {
 
   /**
    * The view's cells at the finest level any claim needs, and which of them are still missing.
-   * `partial` is set when only a region whose gap-fill follow-up failed answers for the view.
+   * Complete regions are subtracted first; what remains is the residual, and each residual
+   * rectangle (or the whole view) may be answered by a truncated search of exactly that
+   * rectangle. `partial` is set when only a region whose gap-fill follow-up failed answers.
+   * `assess` lists truncated first pages that answer for the cells but whose gap-fill never
+   * looked at `assessView` (the viewport itself, without padding).
    */
-  private coverage(view: Rect, target: number, params: SearchParams, force = false) {
+  private coverage(view: Rect, target: number, params: SearchParams, force = false, assessView: Rect = view) {
     this.expireRetries();
     const targetCells = cellRect(view, target);
     const envelope = cellBounds(targetCells, target);
@@ -1830,33 +1899,19 @@ export class LazyStacCatalog {
       }
     }
     for (const s of this.inFlight) {
+      if (s.assess) continue;
       if (s.params.key === params.key && bboxesIntersect(envelope, cellBounds(s.cells, s.level))) {
         level = Math.max(level, Math.min(limit, s.level));
       }
     }
     const cells = atLevel(targetCells, target, level);
     let missing = [cells];
-    if (force) return { cells, missing, level, partial: false };
+    const assess: AssessTask[] = [];
+    if (force) return { cells, missing, level, partial: false, assess };
     const touched = new Set<CoveredRegion>();
-    // A region whose discovery fully succeeded is preferred over a partial one.
-    let partialMatch: CoveredRegion | undefined;
     for (let i = this.fetchedRegions.length - 1; i >= 0 && missing.length; i--) {
       const r = this.fetchedRegions[i]!;
-      if (!r.complete) {
-        const exactMatch =
-          r.params.key === params.key &&
-          (r.level === undefined
-            ? rectsEqual(r.bounds, view)
-            : r.level === level && r.cells?.length === 1 && rectsEqual(r.cells[0]!, cells));
-        if (exactMatch && r.retryAt !== undefined) {
-          partialMatch ??= r;
-        } else if (exactMatch) {
-          missing = [];
-          touched.add(r);
-        }
-        continue;
-      }
-      if (!regionCovers(r, params) || !bboxesIntersect(envelope, r.bounds)) continue;
+      if (!r.complete || !regionCovers(r, params) || !bboxesIntersect(envelope, r.bounds)) continue;
       const before = cellCount(missing);
       if (r.level === undefined && bboxContains(r.bounds, view)) {
         missing = []; // addItems() may explicitly seed an exact sub-cell viewport.
@@ -1868,15 +1923,49 @@ export class LazyStacCatalog {
       if (cellCount(missing) < before) touched.add(r);
     }
     let partial = false;
-    if (missing.length && partialMatch) {
-      missing = [];
-      partial = true;
-      touched.add(partialMatch);
+    if (missing.length) {
+      // One residual planner for every claim: a truncated search answers only its exact rectangle.
+      const exact = (rect: Rect): CoveredRegion | undefined => {
+        let retry: CoveredRegion | undefined;
+        for (let i = this.fetchedRegions.length - 1; i >= 0; i--) {
+          const r = this.fetchedRegions[i]!;
+          if (r.complete || r.params.key !== params.key || r.level !== level) continue;
+          if (r.cells?.length !== 1 || !rectsEqual(r.cells[0]!, rect)) continue;
+          if (r.retryAt === undefined) return r;
+          retry ??= r;
+        }
+        return retry;
+      };
+      const answer = (r: CoveredRegion): void => {
+        touched.add(r);
+        if (r.retryAt !== undefined) {
+          partial = true;
+          return;
+        }
+        const area = intersectRects(assessView, r.bounds);
+        if (!area || this.maxGapRequests <= 0) return;
+        const state = assessedState(r, area);
+        if (state === "partial") partial = true;
+        else if (state === "no") assess.push({ region: r, view: area });
+      };
+      const whole = exact(cells);
+      if (whole) {
+        answer(whole);
+        missing = [];
+      } else {
+        const rest: Rect[] = [];
+        for (const run of rowRuns(missing)) {
+          const r = exact(run);
+          if (r) answer(r);
+          else rest.push(run);
+        }
+        missing = rest;
+      }
     }
     if (touched.size) {
       this.fetchedRegions = [...this.fetchedRegions.filter((r) => !touched.has(r)), ...Array.from(touched).reverse()];
     }
-    return { cells, missing, level, partial };
+    return { cells, missing, level, partial, assess };
   }
 
   /**
@@ -1908,10 +1997,12 @@ export class LazyStacCatalog {
     return { bounds: [bounds[0], bounds[1], bounds[2], bounds[3]], itemIds: new Set<string>(), params, complete };
   }
 
+  /** `existing`: `region` is already registered, so only link its items. */
   private cacheItems(
     items: readonly StacItem[],
     region: CoveredRegion | undefined,
     metas?: ReadonlyMap<StacItem, ItemMeta>,
+    existing = false,
   ): number {
     let added = 0;
     for (const item of items) {
@@ -1934,6 +2025,7 @@ export class LazyStacCatalog {
         item,
         meta,
         regions: prev ? prev.regions : new Set<CoveredRegion>(),
+        revision: prev && prev.item === item ? prev.revision : ++this.revisionSeq,
       };
       this.itemsById.set(key, entry);
       if (region) {
@@ -1941,7 +2033,7 @@ export class LazyStacCatalog {
         entry.regions.add(region);
       }
     }
-    if (region) this.addRegion(region);
+    if (region && !existing) this.addRegion(region);
     this.evictItems();
     return added;
   }
@@ -1963,41 +2055,73 @@ export class LazyStacCatalog {
     let partial = false;
     const relied: InFlightSearch[] = [];
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
-    const planPieces = (force: boolean) => {
+    // The single residual planner: initial planning and the re-plan after a joined search turns
+    // out truncated both subtract complete coverage, honour exact residual cooldowns, and join
+    // an in-flight reservation before starting one.
+    const plan = (force: boolean) => {
       const waits: Promise<number>[] = [];
       const sharedNonExact: InFlightSearch[] = [];
       const toStart: Array<{ cells: Rect; level: number; view: Rect }> = [];
+      const toAssess: AssessTask[] = [];
+      const counts = { hit: 0, shared: 0, queried: 0 };
       for (const view of views) {
         const targetLevel = gridLevel(view);
-        let grid = this.coverage(view, targetLevel, params, force);
+        let grid = this.coverage(view, targetLevel, params, force, view);
         if (this.padFraction && grid.missing.length) {
-          grid = this.coverage(this.padded(view), targetLevel, params, force);
+          grid = this.coverage(this.padded(view), targetLevel, params, force, view);
         }
         if (grid.partial) partial = true;
         let missing = grid.missing;
-        delta.cellsHit += cellCount([grid.cells]) - cellCount(missing);
+        counts.hit += cellCount([grid.cells]) - cellCount(missing);
+        for (const task of grid.assess) {
+          const running = [...this.inFlight].find(
+            (s) => s.assess?.region === task.region && bboxContains(s.assess.view, task.view),
+          );
+          if (running) {
+            relied.push(running);
+            waits.push(this.wait(running, opts.signal));
+          } else if (!toAssess.some((t) => t.region === task.region && bboxContains(t.view, task.view))) {
+            toAssess.push(task);
+          }
+        }
         for (const search of this.inFlight) {
           if (!missing.length) break;
-          if (search.params.key !== params.key) continue;
+          if (search.assess || search.params.key !== params.key) continue;
           const isExact = search.level === grid.level && rectsEqual(search.cells, grid.cells);
           const rest = subtractCells(missing, atLevel(search.cells, search.level, grid.level));
           const shared = cellCount(missing) - cellCount(rest);
           if (!shared) continue;
-          delta.cellsShared += shared;
+          counts.shared += shared;
           if (!isExact) sharedNonExact.push(search);
           relied.push(search);
           waits.push(this.wait(search, opts.signal));
           missing = rest;
         }
-        delta.cellsQueried += cellCount(missing);
+        counts.queried += cellCount(missing);
         for (const cells of rowRuns(missing)) {
           toStart.push({ cells, level: grid.level, view });
         }
       }
-      return { waits, sharedNonExact, toStart };
+      return { waits, sharedNonExact, toStart, toAssess, counts };
+    };
+    const launch = (planned: ReturnType<typeof plan>) => {
+      for (const task of planned.toAssess) {
+        const search = this.startAssess(params, task, timeoutMs);
+        if (!search) continue;
+        relied.push(search);
+        planned.waits.push(this.wait(search, opts.signal));
+      }
+      for (const { cells, level, view } of planned.toStart) {
+        const search = this.startSearch(params, cells, level, view, timeoutMs);
+        relied.push(search);
+        planned.waits.push(this.wait(search, opts.signal));
+      }
     };
 
-    const first = planPieces(Boolean(opts.force));
+    let planned = plan(Boolean(opts.force));
+    delta.cellsHit += planned.counts.hit;
+    delta.cellsShared += planned.counts.shared;
+    delta.cellsQueried += planned.counts.queried;
     if (delta.cellsShared) this.sharedCalls++;
     delta.cellsSaved = delta.cellsHit + delta.cellsShared;
     this.recentDelta = delta;
@@ -2005,40 +2129,27 @@ export class LazyStacCatalog {
     this.totalDelta.cellsQueried += delta.cellsQueried;
     this.totalDelta.cellsShared += delta.cellsShared;
     this.totalDelta.cellsSaved += delta.cellsSaved;
-    if (!first.toStart.length && !first.waits.length) {
+    launch(planned);
+    if (!planned.toStart.length && !planned.waits.length) {
       this.cacheOnlyCalls++;
       return this.result(false, false, 0, delta, partial);
     }
-    for (const { cells, level, view } of first.toStart) {
-      const search = this.startSearch(params, cells, level, view, timeoutMs);
-      relied.push(search);
-      first.waits.push(this.wait(search, opts.signal));
-    }
-    let added = (await Promise.all(first.waits)).reduce((sum, n) => sum + n, 0);
+    let added = (await Promise.all(planned.waits)).reduce((sum, n) => sum + n, 0);
 
-    // If we joined a broader in-flight search that turned out to be truncated,
-    // re-evaluate coverage now that its completeness is known and query any gaps.
-    if (first.sharedNonExact.some((s) => !s.complete)) {
+    // If we joined a broader in-flight search that turned out to be truncated, plan again now
+    // that its completeness is known: the same planner joins or starts what is still missing.
+    for (let pass = 0; pass < 4 && planned.sharedNonExact.some((s) => !s.complete); pass++) {
       if (opts.signal?.aborted) throw abortReason(opts.signal);
-      const followWaits: Promise<number>[] = [];
-      let followQueried = 0;
-      for (const view of views) {
-        const targetLevel = gridLevel(view);
-        const grid = this.coverage(view, targetLevel, params, false);
-        if (!grid.missing.length) continue;
-        followQueried += cellCount(grid.missing);
-        for (const cells of rowRuns(grid.missing)) {
-          const search = this.startSearch(params, cells, grid.level, view, timeoutMs);
-          relied.push(search);
-          followWaits.push(this.wait(search, opts.signal));
-        }
-      }
-      if (followWaits.length) {
-        delta.cellsQueried += followQueried;
+      planned = plan(false);
+      const queried = planned.counts.queried;
+      if (queried) {
+        delta.cellsQueried += queried;
         this.recentDelta = { ...delta };
-        this.totalDelta.cellsQueried += followQueried;
-        added += (await Promise.all(followWaits)).reduce((sum, n) => sum + n, 0);
+        this.totalDelta.cellsQueried += queried;
       }
+      launch(planned);
+      if (!planned.waits.length) break;
+      added += (await Promise.all(planned.waits)).reduce((sum, n) => sum + n, 0);
     }
     if (relied.some((search) => search.partial)) partial = true;
     return this.result(true, delta.cellsShared > 0, added, delta, partial);
@@ -2097,12 +2208,17 @@ export class LazyStacCatalog {
       return value;
     });
     const sticky = opts.sticky === true;
-    const sameRank = this.pinKey === key;
-    const pins = sticky && sameRank ? this.pins : undefined;
+    // An explicit painter stack belongs to one viewport; the catalog-wide one is the legacy default.
+    const isolated = opts.painterStack !== undefined;
+    const prev: PainterStack = isolated
+      ? (opts.painterStack ?? { key: "", pins: new Map<string, number>() })
+      : { key: this.pinKey, pins: this.pins };
+    const sameRank = prev.key === key;
+    const pins = sticky && sameRank ? prev.pins : undefined;
     // Scenes are chosen to cover the viewport; the caller's filter can still name another area.
     const coverFilter = filter && { coverageBounds3857: viewportBounds3857, ...filter };
     const built = buildMosaicWithMeta(visible, coverFilter ? { ...opts, filter: coverFilter } : opts, this.metaOf, pins);
-    const reason = this.rerankRequested ? "rerank" : !this.pinKey ? "initial" :
+    const reason = this.rerankRequested ? "rerank" : !prev.key ? "initial" :
       !sameRank ? "rank-change" : sticky ? "pan" : "ranked";
     const stack: SceneStackInfo = { mode: sticky ? "sticky" : "ranked", reason,
       kept: 0, pinned: 0, appended: 0, dropped: 0, outranked: 0,
@@ -2135,13 +2251,15 @@ export class LazyStacCatalog {
     stack.kept = stack.pinned = stack.pinnedIds.length;
     if (!stack.pinned) stack.mode = "ranked";
     stack.appended = stack.appendedIds.length;
-    for (const id of this.pins.keys()) if (!next.has(id)) stack.dropped++;
-    if (next.size || this.pins.size) {
-      this.pinKey = key;
-      this.rerankRequested = false;
+    for (const id of prev.pins.keys()) if (!next.has(id)) stack.dropped++;
+    const touched = next.size > 0 || prev.pins.size > 0;
+    const painterStack: PainterStack = { key: touched ? key : prev.key, pins: next };
+    if (!isolated) {
+      if (touched) this.rerankRequested = false;
+      this.pinKey = painterStack.key;
+      this.pins = next;
     }
-    this.pins = next;
-    return { ...built, stack };
+    return { ...built, stack, painterStack };
   }
 
   /** Discard the previous stack. The next build uses the current ranking from scratch. */
@@ -2217,6 +2335,43 @@ export class LazyStacCatalog {
       Math.min(bounds[3], view[3]),
     ];
     const req: StacSearchRequest = { ...params.request, bbox: bounds3857ToBbox4326(bounds) };
+    return this.launch(params, cells, level, timeoutMs, undefined, (signal) =>
+      this.discover(params, cells, level, gapView, req, signal),
+    );
+  }
+
+  /**
+   * A truncated first page already cached for exactly these cells answers for `task.view` once
+   * its holes were assessed. Starts that assessment (a gap-fill follow-up) when it needs a
+   * request; records it at once and returns undefined when it does not.
+   */
+  private startAssess(params: SearchParams, task: AssessTask, timeoutMs: number): InFlightSearch | undefined {
+    const { region, view } = task;
+    const reused = new Map<string, number>();
+    const metas = new Map<StacItem, ItemMeta>();
+    const page: StacItem[] = [];
+    for (const id of region.itemIds) {
+      const entry = this.itemsById.get(id);
+      if (entry) page.push(entry.item);
+    }
+    const request = this.gapRequest(params, view, page, region.cursor ?? null, reused, metas);
+    if (!request) {
+      this.markAssessed(region, view);
+      return undefined;
+    }
+    return this.launch(params, region.cells![0]!, region.level!, timeoutMs, task, (signal) =>
+      this.assessRegion(region, view, request, reused, metas, signal),
+    );
+  }
+
+  private launch(
+    params: SearchParams,
+    cells: Rect,
+    level: number,
+    timeoutMs: number,
+    assess: AssessTask | undefined,
+    run: (signal: AbortSignal) => Promise<SearchOutcome>,
+  ): InFlightSearch {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
@@ -2234,7 +2389,8 @@ export class LazyStacCatalog {
       settled: false,
       complete: false,
       partial: false,
-      promise: this.discover(params, cells, level, gapView, req, controller.signal)
+      ...(assess ? { assess } : {}),
+      promise: run(controller.signal)
         .then((found) => {
           search.complete = found.complete;
           search.partial = found.partial;
@@ -2283,15 +2439,19 @@ export class LazyStacCatalog {
     view: Rect,
     req: StacSearchRequest,
     signal: AbortSignal,
-  ): Promise<{ added: number; complete: boolean; partial: boolean }> {
+  ): Promise<SearchOutcome> {
+    const generation = this.catalogGeneration;
     const first = await this.request(req, signal);
+    this.assertLive(generation, signal);
     const complete = isComplete(first, req.limit);
+    const cursor = oldestIfDescending(first.features);
     const found = [...first.features];
     let failed = false;
-    const reused: string[] = [];
+    const reused = new Map<string, number>();
     const metas = new Map<StacItem, ItemMeta>();
-    if (!complete && this.maxGapRequests > 0 && view[2] > view[0] && view[3] > view[1]) {
-      const followUp = this.gapRequest(params, view, first.features, reused, metas);
+    const gapEnabled = this.maxGapRequests > 0 && view[2] > view[0] && view[3] > view[1];
+    if (!complete && gapEnabled) {
+      const followUp = this.gapRequest(params, view, first.features, cursor, reused, metas);
       if (followUp) {
         try {
           for (const item of (await this.request(followUp, signal)).features) found.push(item);
@@ -2301,42 +2461,107 @@ export class LazyStacCatalog {
         }
       }
     }
+    // One synchronous commit: nothing below the guard awaits. A catalog that was reset (or a
+    // search that was aborted) while this resumed must not receive anything; a gap-fill timeout
+    // deliberately still commits the first page.
+    this.assertLive(generation, signal);
     // Cached scenes that made the follow-up smaller or unnecessary are part of the claim:
-    // evicting one invalidates the region, and one already evicted voids it.
-    const claim = reused.every((id) => this.itemsById.has(id));
+    // evicting or replacing one invalidates the region, and one already changed voids it.
+    const claim = this.reusedHolds(reused);
     const region = claim ? this.newRegion(cellBounds(cells, level), params, complete) : undefined;
     if (region) {
       region.cells = [cells];
       region.level = level;
-      if (failed) region.retryAt = Date.now() + GAP_RETRY_MS;
-      for (const id of reused) {
-        const entry = this.itemsById.get(id)!;
-        region.itemIds.add(id);
-        entry.regions.add(region);
-        // Most recently used, so making room for this discovery evicts unrelated scenes first.
-        this.itemsById.delete(id);
-        this.itemsById.set(id, entry);
+      if (!complete) {
+        region.assessed = [{ rect: view }];
+        region.cursor = cursor;
       }
+      if (failed) region.retryAt = Date.now() + GAP_RETRY_MS;
+      this.linkReused(region, reused);
     }
     return { added: this.cacheItems(found, region, metas), complete, partial: failed };
+  }
+
+  /** Throws when the catalog was reset since `generation` or `signal` aborted for any reason but its deadline. */
+  private assertLive(generation: number, signal: AbortSignal): void {
+    if (generation !== this.catalogGeneration) throw namedError("AbortError", "STAC catalog changed during search");
+    if (signal.aborted && !isTimeoutError(signal.reason)) throw signal.reason;
+  }
+
+  /** True while every cached scene a claim relied on is still the one it was planned against. */
+  private reusedHolds(reused: ReadonlyMap<string, number>): boolean {
+    for (const [id, revision] of reused) if (this.itemsById.get(id)?.revision !== revision) return false;
+    return true;
+  }
+
+  private linkReused(region: CoveredRegion, reused: ReadonlyMap<string, number>): void {
+    for (const id of reused.keys()) {
+      const entry = this.itemsById.get(id)!;
+      region.itemIds.add(id);
+      entry.regions.add(region);
+      // Most recently used, so making room for this discovery evicts unrelated scenes first.
+      this.itemsById.delete(id);
+      this.itemsById.set(id, entry);
+    }
+  }
+
+  private markAssessed(region: CoveredRegion, rect: Rect, retryAt?: number): void {
+    const now = Date.now();
+    const kept = (region.assessed ?? []).filter(
+      (a) => (a.retryAt === undefined || a.retryAt > now) && !(rectsEqual(a.rect, rect)),
+    );
+    kept.push(retryAt === undefined ? { rect } : { rect, retryAt });
+    region.assessed = kept.slice(-MAX_ASSESSED);
+  }
+
+  /** Gap-fill the holes of `view` beside the cached first page of `region`. */
+  private async assessRegion(
+    region: CoveredRegion,
+    view: Rect,
+    request: StacSearchRequest,
+    reused: Map<string, number>,
+    metas: Map<StacItem, ItemMeta>,
+    signal: AbortSignal,
+  ): Promise<SearchOutcome> {
+    const generation = this.catalogGeneration;
+    const found: StacItem[] = [];
+    let failed = false;
+    try {
+      for (const item of (await this.request(request, signal)).features) found.push(item);
+    } catch {
+      if (signal.aborted && !isTimeoutError(signal.reason)) throw signal.reason;
+      failed = true;
+    }
+    this.assertLive(generation, signal);
+    if (!this.fetchedRegions.includes(region)) {
+      // The page this assessment extended is gone; keep the scenes, claim nothing.
+      return { added: this.cacheItems(found, undefined, metas), complete: false, partial: failed };
+    }
+    if (this.reusedHolds(reused)) {
+      this.markAssessed(region, view, failed ? Date.now() + GAP_RETRY_MS : undefined);
+      this.linkReused(region, reused);
+    }
+    return { added: this.cacheItems(found, region, metas, true), complete: false, partial: failed };
   }
 
   /**
    * The follow-up search for the parts of `view` that no clear scene covers yet: a `MultiPoint`
    * sample of those holes, older than the scenes already returned. Undefined when there are no
-   * holes worth a request or the cache has no room for more. Appends to `reused` the cached
-   * scenes it relied on, and records in `metas` what it derived from `first`.
+   * holes worth a request or the cache has no room for more. Records in `reused` the cached
+   * scenes it relied on (with their revisions), and in `metas` what it derived from `first`.
+   * `cursor` is the oldest timestamp of the first page.
    */
   private gapRequest(
     params: SearchParams,
     view: Rect,
     first: readonly StacItem[],
-    reused: string[],
+    cursor: number | null,
+    reused: Map<string, number>,
     metas: Map<StacItem, ItemMeta>,
   ): StacSearchRequest | undefined {
     // No room beside the first page: a follow-up could only evict it.
     if (this.maxItems <= first.length) return undefined;
-    for (const item of first) if (item) metas.set(item, computeItemMeta(item));
+    for (const item of first) if (item) metas.set(item, this.metaOf(item));
     // An area needing more scenes than one mosaic can hold is not worth filling in.
     const sizes = Array.from(metas.values()).flatMap((m) =>
       m.boundsParts3857.length ? [m.boundsParts3857.reduce((sum, b) => sum + groundAreaKm2(b), 0)] : [],
@@ -2366,7 +2591,7 @@ export class LazyStacCatalog {
       if (!meta.boundsParts3857.some((b) => bboxesIntersect(b, view))) continue;
       if (![...entry.regions].some((r) => r.params.familyKey === params.familyKey)) continue;
       if (interval && (meta.timeStart === null || meta.timeEnd! < interval[0] || meta.timeStart > interval[1])) continue;
-      if (cover(meta)) reused.push(id);
+      if (cover(meta)) reused.set(id, entry.revision);
     }
 
     const holes: number[] = [];
@@ -2377,7 +2602,7 @@ export class LazyStacCatalog {
     const limit = Math.min(
       pageLimit,
       Math.max(GAP_MIN_LIMIT, scaled),
-      this.maxItems - first.length - reused.length,
+      this.maxItems - first.length - reused.size,
     );
     if (limit <= 0) return undefined;
     const count = Math.min(holes.length, GAP_MAX_POINTS);
@@ -2394,7 +2619,7 @@ export class LazyStacCatalog {
       optical && Number.isFinite(target)
         ? { ...(params.request.query ?? {}), "eo:cloud_cover": { lte: target } }
         : params.request.query;
-    const datetime = olderThan(params.request.datetime, oldestIfDescending(first));
+    const datetime = olderThan(params.request.datetime, cursor);
     return {
       ...params.request,
       limit,

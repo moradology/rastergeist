@@ -325,6 +325,17 @@ export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
     rankKey?: string | number;
     /** Restrict the cached items to those matching these search parameters (see `visibleItems`). */
     query?: CoverageQuery;
+    /**
+     * One viewport's own painter stack (from an earlier build's `painterStack`; `null` starts
+     * fresh). When given, the build neither reads nor writes the catalog-wide stack, so builds for
+     * other viewports cannot destabilize this one. Absent: the catalog-wide stack is used.
+     */
+    painterStack?: PainterStack | null;
+}
+/** The sticky ranking a build leaves behind: painter order by scene key, and its ranking identity. */
+export interface PainterStack {
+    key: string;
+    pins: ReadonlyMap<string, number>;
 }
 export interface SceneStackInfo {
     mode: "sticky" | "ranked";
@@ -347,6 +358,8 @@ export interface SceneStackInfo {
 }
 export interface BuiltVisibleMosaic extends BuiltMosaic {
     stack: SceneStackInfo;
+    /** Pass to the next build of the same viewport as `painterStack` to keep its ranking sticky. */
+    painterStack: PainterStack;
 }
 /** Counts use the grid of the request. A zoom-out can count child cells when
  * combining cached coverage from different levels (up to two levels deeper). */
@@ -429,6 +442,9 @@ export declare class LazyStacCatalog {
     private readonly metaOf;
     private pins;
     private pinKey;
+    /** Bumped by `clear()`: a discovery started under an older generation must not commit. */
+    private catalogGeneration;
+    private revisionSeq;
     private rerankRequested;
     private recentDelta;
     private totalDelta;
@@ -470,7 +486,11 @@ export declare class LazyStacCatalog {
     private expireRetries;
     /**
      * The view's cells at the finest level any claim needs, and which of them are still missing.
-     * `partial` is set when only a region whose gap-fill follow-up failed answers for the view.
+     * Complete regions are subtracted first; what remains is the residual, and each residual
+     * rectangle (or the whole view) may be answered by a truncated search of exactly that
+     * rectangle. `partial` is set when only a region whose gap-fill follow-up failed answers.
+     * `assess` lists truncated first pages that answer for the cells but whose gap-fill never
+     * looked at `assessView` (the viewport itself, without padding).
      */
     private coverage;
     /**
@@ -480,6 +500,7 @@ export declare class LazyStacCatalog {
      */
     addItems(items: readonly StacItem[], coveredBounds3857?: readonly [number, number, number, number], query?: CoverageQuery): number;
     private newRegion;
+    /** `existing`: `region` is already registered, so only link its items. */
     private cacheItems;
     ensureCoverage(viewportBounds3857: readonly [number, number, number, number], opts?: EnsureCoverageOptions): Promise<EnsureCoverageResult>;
     /**
@@ -496,6 +517,13 @@ export declare class LazyStacCatalog {
     private searchParams;
     private result;
     private startSearch;
+    /**
+     * A truncated first page already cached for exactly these cells answers for `task.view` once
+     * its holes were assessed. Starts that assessment (a gap-fill follow-up) when it needs a
+     * request; records it at once and returns undefined when it does not.
+     */
+    private startAssess;
+    private launch;
     /** One counted POST that rejects as soon as `signal` aborts, even if `fetchImpl` ignores it. */
     private request;
     /**
@@ -504,11 +532,20 @@ export declare class LazyStacCatalog {
      * nothing.
      */
     private discover;
+    /** Throws when the catalog was reset since `generation` or `signal` aborted for any reason but its deadline. */
+    private assertLive;
+    /** True while every cached scene a claim relied on is still the one it was planned against. */
+    private reusedHolds;
+    private linkReused;
+    private markAssessed;
+    /** Gap-fill the holes of `view` beside the cached first page of `region`. */
+    private assessRegion;
     /**
      * The follow-up search for the parts of `view` that no clear scene covers yet: a `MultiPoint`
      * sample of those holes, older than the scenes already returned. Undefined when there are no
-     * holes worth a request or the cache has no room for more. Appends to `reused` the cached
-     * scenes it relied on, and records in `metas` what it derived from `first`.
+     * holes worth a request or the cache has no room for more. Records in `reused` the cached
+     * scenes it relied on (with their revisions), and in `metas` what it derived from `first`.
+     * `cursor` is the oldest timestamp of the first page.
      */
     private gapRequest;
     private wait;
