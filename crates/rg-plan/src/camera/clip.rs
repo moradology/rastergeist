@@ -113,17 +113,8 @@ impl NativeView {
         range: Range<usize>,
     ) -> Result<Vec<ClipMask>, PlanError> {
         let pieces = camera.pieces()?;
-        let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
         let points = Cell::new(0);
-        let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
-        let grids = crate::grid::SourceGrids::new(cog);
-        let proj = Projection {
-            src: &src,
-            ifd: cog.ifds.get(self.resolved_ifd as usize).ok_or_else(missing)?,
-            grid: grids.get(self.resolved_ifd).map_err(|_| missing())?,
-            refine_perimeter: false,
-            points: &points,
-        };
+        let proj = Projection::for_ifd(cog, self.resolved_ifd, &points)?;
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }

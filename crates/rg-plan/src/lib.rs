@@ -13,8 +13,9 @@ use thiserror::Error;
 
 mod camera;
 pub use camera::{
-    Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, MeshLevel, MeshVertex, NativeView, TileMesh,
-    plan_native_view, plan_native_view_with_budget, plan_native_view_with_residency,
+    Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel, MeshTopology,
+    MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
+    plan_native_view_with_residency,
 };
 mod grid;
 pub use grid::source_point_to_pixel;

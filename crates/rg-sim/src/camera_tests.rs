@@ -5,7 +5,7 @@ use cogzilla_tiff::{CogIndex, parse_cog};
 use rg_core::TileCoord;
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
-use rg_plan::{Camera3857, InputBinding, plan_native_view};
+use rg_plan::{Camera3857, InputBinding, MeshTopology, plan_native_view};
 
 const CAP: f64 = 20_037_508.342_789_244;
 const WORLD: f64 = 2. * CAP;
@@ -278,8 +278,8 @@ fn native_camera_refines_uniformly_and_reports_an_unattainable_tolerance() {
             Ok(v) => {
                 assert!(!v.tiles.is_empty());
                 for m in &v.tiles {
-                    let n = m.cells as usize;
-                    assert_eq!(m.cells, v.mesh_cells);
+                    let n = m.topology.to_wire() as usize;
+                    assert_eq!(m.topology.to_wire(), v.mesh_cells);
                     assert_eq!(m.vertices.len(), (n + 1) * (n + 1));
                     for (i, vertex) in m.vertices.iter().enumerate() {
                         assert_eq!(
@@ -679,12 +679,16 @@ fn regular_classifier_falls_back_on_hidden_tm_cap_crossing() {
     let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
     let view = plan_native_view(&sources, &[binding()], camera).unwrap();
     assert!(view.tiles.iter().any(|m| {
-        m.cells & 0x8000_0000 != 0
+        matches!(m.topology, MeshTopology::Explicit(_))
             && m.vertices
                 .iter()
                 .any(|v| (m.origin[1] + v.offset()[1] - CAP).abs() <= 1e-3)
     }));
-    assert!(view.tiles.iter().any(|m| [8, 16, 32].contains(&m.cells)));
+    assert!(
+        view.tiles
+            .iter()
+            .any(|m| matches!(m.topology, MeshTopology::SharedGrid(8 | 16 | 32)))
+    );
     check(cog, camera);
 }
 

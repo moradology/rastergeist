@@ -590,12 +590,10 @@ impl MosaicFit {
             view.row_streaming &= v.row_streaming;
             view.mesh_cells = view.mesh_cells.max(v.mesh_cells);
             resolved.insert(id, v.resolved_ifd);
-            for mut mesh in v.tiles {
-                mesh.tile.tile_id = view.tiles.len() as u32;
-                scene_ids.push(id);
-                view.tiles.push(mesh);
-            }
+            scene_ids.resize(scene_ids.len() + v.tiles.len(), id);
+            view.tiles.extend(v.tiles);
         }
+        view.assign_tile_ids();
         MosaicLayout {
             view,
             scene_ids,

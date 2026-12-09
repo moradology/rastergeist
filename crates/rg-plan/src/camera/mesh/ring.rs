@@ -77,7 +77,7 @@ impl PolarRing {
         let (pole, cap) = proj.concentric_polar_cap()?;
         let radius = |y| {
             proj.points.set(proj.points.get() + 1);
-            let (x, y) = CrsModel::Epsg3857.transform_point(proj.src, 0., y)?;
+            let (x, y) = CrsModel::Epsg3857.transform_point(&proj.src, 0., y)?;
             Some((x - pole[0]).hypot(y - pole[1]))
         };
         let ring = Self {
@@ -86,20 +86,20 @@ impl PolarRing {
             inner: radius(cap)?,
             outer: radius(-cap)?,
         };
-        let (u, v) = proj.grid.unproject_in_crs(proj.src, pole[0], pole[1]);
+        let (u, v) = proj.grid.unproject_in_crs(&proj.src, pole[0], pole[1]);
         let rect = proj.rect();
         let [lo, hi] = radius_range(ring.polar_corners(proj, rect), contains(rect, [u, v]));
         (lo <= ring.inner || hi >= ring.outer).then_some(ring)
     }
 
     pub(super) fn build(&self, b: &mut Builder, n: u32) -> Result<(), PlanError> {
-        let r = b.mesh.tile.valid_rect;
+        let r = b.draft.tile.valid_rect;
         let rect = [r.x0, r.y0, r.x1, r.y1].map(f64::from);
         let poly = self.polar_corners(b.proj, rect);
         let (pu, pv) = b
             .proj
             .grid
-            .unproject_in_crs(b.proj.src, self.pole[0], self.pole[1]);
+            .unproject_in_crs(&b.proj.src, self.pole[0], self.pole[1]);
         let encloses = contains(rect, [pu, pv]);
         let [lo, hi] = radius_range(poly, encloses);
         if hi <= self.inner || lo >= self.outer {
@@ -157,7 +157,8 @@ impl PolarRing {
             )
         };
         let radial = |i| (self.inner * (i as f64 * dr).exp()).min(outer);
-        let (grid, src) = (b.proj.grid, b.proj.src);
+        let proj = b.proj;
+        let (grid, src) = (&proj.grid, &proj.src);
         for j in first..last {
             let (a, z) = (radial(j), radial(j + 1));
             let inner_cap = (j == 0).then_some(self.cap_y);

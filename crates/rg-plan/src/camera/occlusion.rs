@@ -457,17 +457,8 @@ pub(crate) fn exclude_occluded(
     let Some(extent) = mask_extent(&mask, w, h).filter(|_| !hit.is_empty()) else {
         return Ok(mask);
     };
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
     let points = Cell::new(0);
-    let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
-    let grids = crate::grid::SourceGrids::new(cog);
-    let proj = Projection {
-        src: &src,
-        ifd: cog.ifds.get(usize::from(ifd)).ok_or_else(missing)?,
-        grid: grids.get(ifd).map_err(|_| missing())?,
-        refine_perimeter: false,
-        points: &points,
-    };
+    let proj = Projection::for_ifd(cog, ifd, &points)?;
     let mut classifier = Classifier {
         proj: &proj,
         rect: r,
@@ -518,16 +509,8 @@ pub(crate) fn exclude_occluded_reference(
     if hit.is_empty() || matches!(mask, ClipMask::Empty) {
         return Ok(mask);
     }
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
     let points = Cell::new(0);
-    let grids = crate::grid::SourceGrids::new(cog);
-    let proj = Projection {
-        src: &src,
-        ifd: &cog.ifds[usize::from(ifd)],
-        grid: grids.get(ifd).unwrap(),
-        refine_perimeter: false,
-        points: &points,
-    };
+    let proj = Projection::for_ifd(cog, ifd, &points)?;
     let (w, h) = (r.width(), r.height());
     let visible = |x: u32, y: u32| {
         let Some(p) = proj.forward_exact([f64::from(r.x0 + x) + 0.5, f64::from(r.y0 + y) + 0.5])

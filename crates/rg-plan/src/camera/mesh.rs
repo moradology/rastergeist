@@ -27,12 +27,57 @@ impl MeshVertex {
     }
 }
 
+/// Content key of explicitly indexed geometry. The high bit is always set,
+/// which keeps keys disjoint from grid dimensions on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GeometryKey(u32);
+
+impl GeometryKey {
+    /// FNV-1a over the wire representation of the geometry.
+    fn of(origin: Point, vertices: &[MeshVertex], indices: &[u16]) -> Self {
+        let mut hash = 0x811c9dc5u32;
+        for byte in origin
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .chain((vertices.len() as u32).to_le_bytes())
+            .chain(
+                vertices
+                    .iter()
+                    .flat_map(|v| v.off_hi.into_iter().chain(v.off_lo).chain(v.px))
+                    .flat_map(|v| v.to_le_bytes()),
+            )
+            .chain(indices.iter().flat_map(|i| i.to_le_bytes()))
+        {
+            hash = (hash ^ u32::from(byte)).wrapping_mul(0x01000193);
+        }
+        Self(hash | 0x8000_0000)
+    }
+}
+
+/// How the renderer obtains a tile's index buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshTopology {
+    /// Row-major grid of this dimension, sharing one index buffer per size.
+    SharedGrid(u8),
+    /// Per-tile indices, cached under their content key.
+    Explicit(GeometryKey),
+}
+
+impl MeshTopology {
+    /// The manifest record word on which `gl_native.js` keys its geometry cache.
+    pub fn to_wire(&self) -> u32 {
+        match *self {
+            Self::SharedGrid(n) => u32::from(n),
+            Self::Explicit(key) => key.0,
+        }
+    }
+}
+
 /// Geometry for one physical TIFF tile at the selected subdivision level.
 pub struct TileMesh {
     pub tile: NativeTileSpec,
     pub level: MeshLevel,
-    /// Shared grid dimension, or a high-bit content key for explicitly indexed geometry.
-    pub cells: u32,
+    pub topology: MeshTopology,
     /// Mercator metres, retained in f64 when the mesh is packed.
     pub origin: Point,
     /// Outward-rounded `[left, bottom, right, top]` offsets from the origin.
@@ -41,9 +86,6 @@ pub struct TileMesh {
     pub indices: Vec<u16>,
     /// Maximum sampled error in framebuffer pixels, including capped perimeter edges.
     pub error: f64,
-    /// Error used for subdivision selection. Excludes perimeter edges whose
-    /// optional refinement stopped at its depth or u16 vertex limit.
-    pub(super) refinement_error: f64,
     pub(super) covers_tile: bool,
 }
 
@@ -70,13 +112,12 @@ impl TileMesh {
         Self {
             tile,
             level,
-            cells: 1,
+            topology: MeshTopology::SharedGrid(1),
             origin,
             bounds,
             vertices,
             indices,
             error: 0.,
-            refinement_error: 0.,
             covers_tile: true,
         }
     }
@@ -85,27 +126,6 @@ impl TileMesh {
     pub fn position(&self, v: MeshVertex) -> [f64; 2] {
         let [dx, dy] = v.offset();
         [self.origin[0] + dx, self.origin[1] + dy]
-    }
-
-    fn geometry_key(&self) -> u32 {
-        // FNV-1a over the wire representation. The high bit reserves 8/16/32 for grids.
-        let mut hash = 0x811c9dc5u32;
-        for byte in self
-            .origin
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .chain((self.vertices.len() as u32).to_le_bytes())
-            .chain(
-                self.vertices
-                    .iter()
-                    .flat_map(|v| v.off_hi.into_iter().chain(v.off_lo).chain(v.px))
-                    .flat_map(|v| v.to_le_bytes()),
-            )
-            .chain(self.indices.iter().flat_map(|i| i.to_le_bytes()))
-        {
-            hash = (hash ^ u32::from(byte)).wrapping_mul(0x01000193);
-        }
-        hash | 0x8000_0000
     }
 
     // Conservative for regular grids whose index buffer is shared in WebGL.
@@ -135,14 +155,41 @@ struct Face {
     reference_x: f64,
 }
 
+/// Per-level settings shared by every tile's builder.
+#[derive(Clone, Copy)]
+pub(super) struct MeshConfig<'a> {
+    /// Subdivisions per tile edge before any adaptive refinement.
+    pub cells: u8,
+    pub role: MeshLevel,
+    /// Refine the raster outline so that paired levels share it.
+    pub refine_perimeter: bool,
+    pub camera: Camera3857,
+    pub pieces: &'a [Bounds],
+}
+
+/// A builder's output before it has a level and a topology.
+struct MeshDraft {
+    tile: NativeTileSpec,
+    origin: Point,
+    bounds: [f32; 4],
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u16>,
+    error: f64,
+    /// Error used for subdivision selection. Excludes perimeter edges whose
+    /// optional refinement stopped at its depth or u16 vertex limit.
+    refinement_error: f64,
+    covers_tile: bool,
+}
+
 struct Builder<'a, 'b> {
     proj: &'a Projection<'b>,
-    mesh: TileMesh,
+    config: MeshConfig<'a>,
+    draft: MeshDraft,
+    /// Grid dimension while the geometry can still use the shared index buffer.
+    shared_grid: Option<u8>,
     vertices: BTreeMap<(u64, u64, i32), u16>,
     samples: BTreeMap<(u64, u64), Sample>,
-    camera: Camera3857,
     resolution: Point,
-    pieces: &'a [Bounds],
     visible: bool,
     rebase_caps: bool,
     perimeter_tolerance: f64,
@@ -155,9 +202,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         proj: &'a Projection<'b>,
         tile: NativeTileSpec,
         domain: &Domain,
-        n: u32,
-        camera: Camera3857,
-        pieces: &'a [Bounds],
+        config: MeshConfig<'a>,
     ) -> Self {
         let r = tile.valid_rect;
         let (w, h) = (f64::from(r.width()), f64::from(r.height()));
@@ -170,17 +215,12 @@ impl<'a, 'b> Builder<'a, 'b> {
                 .unwrap_or([0., 0.])
                 .map(|v| snap(v, *step)),
         };
-        let resolution = camera.resolution();
+        let resolution = config.camera.resolution();
         Self {
             proj,
-            mesh: TileMesh {
+            config,
+            draft: MeshDraft {
                 tile,
-                level: MeshLevel::Fine,
-                cells: if matches!(domain, Domain::Regular(_)) {
-                    n
-                } else {
-                    0
-                },
                 origin,
                 bounds: EMPTY.map(|x| x as f32),
                 vertices: vec![],
@@ -189,11 +229,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 refinement_error: 0.,
                 covers_tile: true,
             },
+            shared_grid: matches!(domain, Domain::Regular(_)).then_some(config.cells),
             vertices: BTreeMap::new(),
             samples: BTreeMap::new(),
-            camera,
             resolution,
-            pieces,
             visible: false,
             rebase_caps: false,
             // Keep substantial zoom headroom when reusing this mesh between manifests.
@@ -202,15 +241,78 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
     }
 
-    fn finish(mut self) -> Option<TileMesh> {
-        self.flush_perimeter();
+    /// Emit the grid, or ring, of one domain. The perimeter is still pending.
+    fn tessellate(&mut self, domain: &Domain) -> Result<(), PlanError> {
+        let n = self.config.cells;
+        if let Domain::Ring(ring) = domain {
+            return ring.build(self, u32::from(n));
+        }
+        let r = self.draft.tile.valid_rect;
+        let (w, h) = (f64::from(r.width()), f64::from(r.height()));
+        let origin_x = self.draft.origin[0];
+        let mut grid = vec![];
+        for y in 0..=n {
+            for x in 0..=n {
+                let p = self.sample([
+                    w * f64::from(x) / f64::from(n),
+                    h * f64::from(y) / f64::from(n),
+                ]);
+                // Preseed ordinary grids in row-major order to share a GL index buffer.
+                if matches!(domain, Domain::Regular(_)) && side(p) == 0 {
+                    self.vertex(p, origin_x)?;
+                }
+                grid.push(p);
+            }
+        }
+        let n = usize::from(n);
+        let stride = n + 1;
+        for y in 0..n {
+            for x in 0..n {
+                let i = y * stride + x;
+                let c = [grid[i], grid[i + 1], grid[i + stride + 1], grid[i + stride]];
+                for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
+                    if matches!(domain, Domain::Seam(_)) {
+                        self.adaptive(t, 0)?;
+                    } else {
+                        self.triangle(t)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The finished mesh and its subdivision-selection error, if visible.
+    fn finish(self) -> Option<(TileMesh, f64)> {
         if !self.visible {
             return None;
         }
-        if self.mesh.cells == 0 {
-            self.mesh.cells = self.mesh.geometry_key();
-        }
-        Some(self.mesh)
+        let MeshDraft {
+            tile,
+            origin,
+            bounds,
+            vertices,
+            indices,
+            error,
+            refinement_error,
+            covers_tile,
+        } = self.draft;
+        let topology = match self.shared_grid {
+            Some(n) => MeshTopology::SharedGrid(n),
+            None => MeshTopology::Explicit(GeometryKey::of(origin, &vertices, &indices)),
+        };
+        let mesh = TileMesh {
+            tile,
+            level: self.config.role,
+            topology,
+            origin,
+            bounds,
+            vertices,
+            indices,
+            error,
+            covers_tile,
+        };
+        Some((mesh, refinement_error))
     }
 
     fn project(proj: &Projection, tile: NativeTileSpec, uv: Point) -> Sample {
@@ -225,7 +327,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         *self
             .samples
             .entry((uv[0].to_bits(), uv[1].to_bits()))
-            .or_insert_with(|| Self::project(self.proj, self.mesh.tile, uv))
+            .or_insert_with(|| Self::project(self.proj, self.draft.tile, uv))
     }
     fn middle(&mut self, a: Sample, b: Sample) -> Sample {
         self.sample([(a.uv[0] + b.uv[0]) * 0.5, (a.uv[1] + b.uv[1]) * 0.5])
@@ -233,7 +335,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn centroid(&mut self, [a, b, c]: [Sample; 3]) -> Sample {
         Self::project(
             self.proj,
-            self.mesh.tile,
+            self.draft.tile,
             [
                 (a.uv[0] + b.uv[0] + c.uv[0]) / 3.,
                 (a.uv[1] + b.uv[1] + c.uv[1]) / 3.,
@@ -249,18 +351,18 @@ impl<'a, 'b> Builder<'a, 'b> {
             return Ok(i);
         }
         // WebGL2 reserves the all-ones index for fixed primitive restart.
-        if self.mesh.vertices.len() >= usize::from(u16::MAX) {
+        if self.draft.vertices.len() >= usize::from(u16::MAX) {
             return Err(PlanError::GeometryLimit);
         }
-        let i = self.mesh.vertices.len() as u16;
+        let i = self.draft.vertices.len() as u16;
         self.vertices.insert(key, i);
-        let oy = self.mesh.origin[1];
+        let oy = self.draft.origin[1];
         // Tiles of a regular IFD have different origins, all on a common dyadic
         // grid. Wherever a coordinate's f64 ULP is at least that step, its
         // offset is exact in f64 and in hi + lo, so a shared vertex
         // reconstructs to the same f64 point in every incident tile.
         let world = [x + f64::from(k) * WORLD, y];
-        let offset = [world[0] - self.mesh.origin[0], world[1] - oy];
+        let offset = [world[0] - self.draft.origin[0], world[1] - oy];
         let off_hi = offset.map(|d| d as f32);
         let mut off_lo: [f32; 2] =
             std::array::from_fn(|i| (offset[i] - f64::from(off_hi[i])) as f32);
@@ -273,13 +375,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         if y.abs() == CAP && (oy + packed[1] - y).abs() > 1e-3 {
             self.rebase_caps = true;
         }
-        self.mesh.vertices.push(MeshVertex {
+        self.draft.vertices.push(MeshVertex {
             off_hi,
             off_lo,
             px: p.uv.map(|v| v as f32),
         });
         // Round the packed culling box outwards so it contains the split vertices.
-        let b = &mut self.mesh.bounds;
+        let b = &mut self.draft.bounds;
         for (axis, hi) in off_hi.into_iter().enumerate() {
             let d = packed[axis];
             b[axis] = b[axis].min(if f64::from(hi) > d {
@@ -295,7 +397,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     // rounding gl_Position is affine inside each triangle. Bound its visible
     // contribution, since distant clipped vertices can be millions of pixels away.
     fn shader_error(&self, idx: [u16; 3], actual: [Point; 3], bounds: Bounds) -> f64 {
-        let [x0, y0, x1, y1] = self.camera.bounds;
+        let [x0, y0, x1, y1] = self.config.camera.bounds;
         if bounds[1] > y1 || bounds[3] < y0 {
             return 0.;
         }
@@ -306,8 +408,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let center = [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
         let half = [
-            f64::from(self.camera.width) * 0.5,
-            f64::from(self.camera.height) * 0.5,
+            f64::from(self.config.camera.width) * 0.5,
+            f64::from(self.config.camera.height) * 0.5,
         ];
         let scale = [(2. / (x1 - x0)) as f32, (2. / (y1 - y0)) as f32];
         let mut worst = 0_f64;
@@ -317,8 +419,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         for copy in 0..=if many { 0 } else { (last - first) as i32 } {
             let shift = (first + f64::from(copy)) * WORLD;
             let delta = [
-                self.mesh.origin[0] + shift - center[0],
-                self.mesh.origin[1] - center[1],
+                self.draft.origin[0] + shift - center[0],
+                self.draft.origin[1] - center[1],
             ];
             let ideal = actual.map(|p| {
                 [
@@ -327,7 +429,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 ]
             });
             let screen: [Point; 3] = idx.map(|i| {
-                let v = self.mesh.vertices[usize::from(i)];
+                let v = self.draft.vertices[usize::from(i)];
                 std::array::from_fn(|axis| {
                     let hi = delta[axis] as f32;
                     let lo = (delta[axis] - f64::from(hi)) as f32;
@@ -395,11 +497,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         (corner, oracle)
     }
     fn world_of(&self, i: u16) -> Point {
-        let v = self.mesh.vertices[usize::from(i)].offset();
-        [self.mesh.origin[0] + v[0], self.mesh.origin[1] + v[1]]
+        let v = self.draft.vertices[usize::from(i)].offset();
+        [self.draft.origin[0] + v[0], self.draft.origin[1] + v[1]]
     }
     fn on_outer_edge(&self, a: Sample, b: Sample) -> bool {
-        let r = self.mesh.tile.valid_rect;
+        let r = self.draft.tile.valid_rect;
         (a.uv[0] == b.uv[0]
             && ((r.x0 == 0 && a.uv[0] == 0.)
                 || (r.x1 == self.proj.grid.width && a.uv[0] == f64::from(r.width()))))
@@ -418,7 +520,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let mid = [self.middle(a, b), self.middle(b, c), self.middle(c, a)];
         let center = self.centroid(t);
         let probes = t.into_iter().chain(mid).chain([center]);
-        if self.mesh.cells != 0 {
+        if self.shared_grid.is_some() {
             // A shared grid cannot discard, wrap or clip individual triangles.
             // Classify all seven probes before publishing any part of this tile.
             let mut raw = EMPTY;
@@ -427,7 +529,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     return Err(PlanError::GeometryLimit);
                 };
                 extend(&mut raw, p);
-                if p[1].abs() > CAP || (p[0] - self.mesh.origin[0]).abs() >= CAP {
+                if p[1].abs() > CAP || (p[0] - self.draft.origin[0]).abs() >= CAP {
                     return Err(PlanError::GeometryLimit);
                 }
             }
@@ -438,11 +540,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
         }
         if beyond_cap(probes.clone()) {
-            self.mesh.covers_tile = false;
+            self.draft.covers_tile = false;
             return Ok(());
         }
-        let ref_x = center.world.map_or(self.mesh.origin[0], |p| {
-            wrap_near(p[0], self.mesh.origin[0], WORLD)
+        let ref_x = center.world.map_or(self.draft.origin[0], |p| {
+            wrap_near(p[0], self.draft.origin[0], WORLD)
         });
         let valid = probes.clone().all(|p| p.world.is_some());
         let mut bounds = EMPTY;
@@ -463,10 +565,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             indices: idx,
             reference_x: ref_x,
         };
-        if self.proj.refine_perimeter && (0..3).any(|i| self.on_outer_edge(t[i], t[(i + 1) % 3])) {
+        if self.config.refine_perimeter && (0..3).any(|i| self.on_outer_edge(t[i], t[(i + 1) % 3]))
+        {
             // Reserve this triangle's position; flush_perimeter refines it last.
-            self.perimeter.push((self.mesh.indices.len(), face));
-            self.mesh.indices.extend(idx);
+            self.perimeter.push((self.draft.indices.len(), face));
+            self.draft.indices.extend(idx);
         } else {
             self.emit(face, mid, center, 0., false);
         }
@@ -549,19 +652,19 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         // Preserve row-major triangle order (and shared GL index buffers) when
         // the scale-aware probes choose no extra vertices.
-        let count = self.mesh.vertices.len();
-        let indices = std::mem::take(&mut self.mesh.indices);
-        self.mesh.indices.reserve(indices.len());
+        let count = self.draft.vertices.len();
+        let indices = std::mem::take(&mut self.draft.indices);
+        self.draft.indices.reserve(indices.len());
         let mut start = 0;
         for (at, face) in std::mem::take(&mut self.perimeter) {
-            self.mesh.indices.extend_from_slice(&indices[start..at]);
+            self.draft.indices.extend_from_slice(&indices[start..at]);
             self.refine_edge(face, 0);
             start = at + 3;
         }
-        self.mesh.indices.extend_from_slice(&indices[start..]);
-        if self.mesh.vertices.len() != count {
+        self.draft.indices.extend_from_slice(&indices[start..]);
+        if self.draft.vertices.len() != count {
             // No longer the shared grid: publish explicit indices under a content key.
-            self.mesh.cells = 0;
+            self.shared_grid = None;
         }
     }
 
@@ -600,11 +703,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             );
         }
         error += self.shader_error(idx, actual, bounds);
-        self.mesh.error = self.mesh.error.max(error);
+        self.draft.error = self.draft.error.max(error);
         if !capped {
-            self.mesh.refinement_error = self.mesh.refinement_error.max(error);
+            self.draft.refinement_error = self.draft.refinement_error.max(error);
         }
-        self.mesh.indices.extend(idx);
+        self.draft.indices.extend(idx);
         if !self.visible {
             // Project a one-source-texel support pad through this triangle's
             // affine map. This includes diagonal neighbours on rotated grids.
@@ -618,7 +721,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     + self.resolution[axis] * error
             };
             let (ex, ey) = (pad(0), pad(1));
-            self.visible = self.pieces.iter().any(|&view| {
+            self.visible = self.config.pieces.iter().any(|&view| {
                 let mid = (view[0] + view[2]) * 0.5;
                 let k = ((ref_x - mid) / WORLD).round();
                 [k - 1., k, k + 1.].iter().any(|copy| {
@@ -772,73 +875,111 @@ fn two_cap_origin(y: f64) -> f64 {
     (f64::from(WORLD as f32) - CAP).copysign(y)
 }
 
+/// Tessellate one tile, falling back from `domain` to adaptive seam charts
+/// until one holds. Returns the mesh and its subdivision-selection error.
 pub(super) fn build(
     proj: &Projection,
     tile: NativeTileSpec,
     domain: &Domain,
-    n: u32,
-    camera: Camera3857,
-    pieces: &[Bounds],
-) -> Result<Option<TileMesh>, PlanError> {
-    let r = tile.valid_rect;
-    let (w, h) = (f64::from(r.width()), f64::from(r.height()));
-    let mut b = Builder::new(proj, tile, domain, n, camera, pieces);
-    let origin = b.mesh.origin;
-    if let Domain::Ring(ring) = domain {
-        ring.build(&mut b, n)?;
-        return Ok(b.finish());
-    }
-    let mut grid = vec![];
-    for y in 0..=n {
-        for x in 0..=n {
-            let p = b.sample([
-                w * f64::from(x) / f64::from(n),
-                h * f64::from(y) / f64::from(n),
-            ]);
-            // Preseed ordinary grids in row-major order to share a GL index buffer.
-            if matches!(domain, Domain::Regular(_)) && side(p) == 0 {
-                b.vertex(p, origin[0])?;
-            }
-            grid.push(p);
-        }
-    }
-    let stride = n as usize + 1;
-    for y in 0..n as usize {
-        for x in 0..n as usize {
-            let i = y * stride + x;
-            let c = [grid[i], grid[i + 1], grid[i + stride + 1], grid[i + stride]];
-            for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
-                if matches!(domain, Domain::Seam(_)) {
-                    b.adaptive(t, 0)?;
-                } else if let Err(err) = b.triangle(t) {
-                    // A regular grid fits in u16 even at n=32. Its only geometry
-                    // limit here is a chart discontinuity found by the probes.
-                    return match err {
-                        PlanError::GeometryLimit => build(
-                            proj,
-                            tile,
-                            &Domain::Seam(seam_origin(origin)),
-                            n,
-                            camera,
-                            pieces,
-                        ),
-                        other => Err(other),
-                    };
+    config: MeshConfig,
+) -> Result<Option<(TileMesh, f64)>, PlanError> {
+    let mut fallback = None;
+    loop {
+        let current = fallback.as_ref().unwrap_or(domain);
+        let mut b = Builder::new(proj, tile, current, config);
+        let origin = b.draft.origin;
+        let next = match (b.tessellate(current), current) {
+            // A regular grid fits in u16 even at n=32. Its only geometry
+            // limit here is a chart discontinuity found by the probes.
+            (Err(PlanError::GeometryLimit), Domain::Regular(_)) => seam_origin(origin),
+            (Err(err), _) => return Err(err),
+            (Ok(()), _) => {
+                b.flush_perimeter();
+                if !b.rebase_caps || matches!(current, Domain::Ring(_)) {
+                    return Ok(b.finish());
                 }
+                let rebased = [origin[0], two_cap_origin(origin[1])];
+                // Rebasing is idempotent: retrying the same chart cannot help.
+                if matches!(current, Domain::Seam(_)) && rebased == origin {
+                    return Err(PlanError::GeometryLimit);
+                }
+                rebased
             }
-        }
+        };
+        fallback = Some(Domain::Seam(next));
     }
-    b.flush_perimeter();
-    if b.rebase_caps {
-        let origin = [origin[0], two_cap_origin(origin[1])];
-        return build(proj, tile, &Domain::Seam(origin), n, camera, pieces);
-    }
-    Ok(b.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `gl_native.js` caches geometry by the record's last word, so these bytes
+    // are a contract: grid dimension, or a high-bit FNV-1a key of the payload.
+    #[test]
+    fn manifest_mesh_wire_bytes_are_stable() {
+        let tile = NativeTileSpec {
+            tile_id: 7,
+            primary_ifd: 2,
+            tx: 3,
+            ty: 4,
+            valid_rect: Rect::new(0, 0, 256, 256),
+        };
+        let vertex = |off_hi, off_lo, px| MeshVertex { off_hi, off_lo, px };
+        let vertices = vec![
+            vertex([0., 0.], [0., 0.], [0., 0.]),
+            vertex([10., 0.], [0.5, 0.], [256., 0.]),
+            vertex([0., -10.], [0., -0.25], [0., 256.]),
+        ];
+        let mut mesh = TileMesh::from_parts(
+            tile,
+            MeshLevel::Underlay,
+            [1000.5, -2000.25],
+            vertices,
+            vec![0, 1, 2],
+        );
+        mesh.bounds = [0., -10.25, 10.5, 0.];
+        let key = GeometryKey::of(mesh.origin, &mesh.vertices, &mesh.indices);
+        for (topology, word) in [
+            (MeshTopology::SharedGrid(8), 8_u32),
+            (MeshTopology::SharedGrid(16), 16),
+            (MeshTopology::SharedGrid(32), 32),
+            (MeshTopology::Explicit(key), 0x9140_bbf9),
+        ] {
+            mesh.topology = topology;
+            let view = NativeView {
+                tiles: vec![mesh],
+                mesh_cells: 16,
+                max_err_micro_px: 0,
+                row_streaming: true,
+                resolved_ifd: 2,
+                proj_points: 0,
+            };
+            let bytes = view.pack();
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let word: String = word.to_le_bytes().map(|b| format!("{b:02x}")).concat();
+            let expected = [
+                // header
+                "010000001000000000000000010000000200000003000000",
+                // record: ids and size, origin, ranges, bounds, level, topology
+                "070000000200000003000000040000000001000000010000",
+                "0000000000448f400000000000419fc0",
+                "00000000030000000000000003000000",
+                "00000000000024c10000284100000000",
+                "01000000",
+                &word,
+                // vertices
+                "000000000000000000000000000000000000000000000000",
+                "00002041000000000000003f000000000000804300000000",
+                "00000000000020c100000000000080be0000000000008043",
+                // indices
+                "000001000200",
+            ]
+            .concat();
+            assert_eq!(hex, expected);
+            mesh = view.tiles.into_iter().next().unwrap();
+        }
+    }
 
     #[test]
     fn low_word_clamp_keeps_reconstructed_cap_vertices_inside() {
@@ -881,10 +1022,9 @@ mod tests {
         let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
         let points = Cell::new(0);
         let proj = Projection {
-            src: &src,
+            src: Cow::Borrowed(&src),
             ifd: &cog.ifds[0],
-            grid: grids.get(0).unwrap(),
-            refine_perimeter: true,
+            grid: Cow::Borrowed(grids.get(0).unwrap()),
             points: &points,
         };
         let tile = NativeTileSpec {
@@ -900,12 +1040,19 @@ mod tests {
                 width: 100,
                 height: 100,
             };
-            let mut b = Builder::new(&proj, tile, &Domain::Regular(2f64.powi(-20)), 8, camera, &[]);
+            let config = MeshConfig {
+                cells: 8,
+                role: MeshLevel::Fine,
+                refine_perimeter: true,
+                camera,
+                pieces: &[],
+            };
+            let mut b = Builder::new(&proj, tile, &Domain::Regular(2f64.powi(-20)), config);
             let corners = [[0., 0.], [512., 0.], [128., 128.]].map(|uv| b.sample(uv));
             let reference_x = corners[0].world.unwrap()[0];
             let indices = corners.map(|p| b.vertex(p, reference_x).unwrap());
             if full {
-                b.mesh.vertices.resize(
+                b.draft.vertices.resize(
                     usize::from(u16::MAX),
                     MeshVertex {
                         off_hi: [0.; 2],
@@ -914,7 +1061,7 @@ mod tests {
                     },
                 );
             }
-            let count = b.mesh.vertices.len();
+            let count = b.draft.vertices.len();
             b.refine_edge(
                 Face {
                     corners,
@@ -924,15 +1071,15 @@ mod tests {
                 },
                 if full { 0 } else { 24 },
             );
-            assert_eq!(b.mesh.vertices.len(), count);
-            assert_eq!(b.mesh.indices, indices);
+            assert_eq!(b.draft.vertices.len(), count);
+            assert_eq!(b.draft.indices, indices);
             let midpoint = proj.forward([256., 0.]).unwrap();
             let chord = mix(corners[0].world.unwrap(), corners[1].world.unwrap(), 0.5);
             let error =
                 (midpoint[0] - chord[0]).hypot(midpoint[1] - chord[1]) / camera.resolution()[0];
             assert!(error > 0.25);
-            assert!(b.mesh.error + 1e-6 >= error && b.mesh.error.is_finite());
-            assert_eq!(b.mesh.refinement_error, 0.);
+            assert!(b.draft.error + 1e-6 >= error && b.draft.error.is_finite());
+            assert_eq!(b.draft.refinement_error, 0.);
         }
     }
 }

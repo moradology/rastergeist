@@ -5,7 +5,7 @@ use super::*;
 impl Builder<'_, '_> {
     fn cap_side(&self, p: Sample) -> i8 {
         if p.world.is_none() && self.proj.src.is_geographic() {
-            let r = self.mesh.tile.valid_rect;
+            let r = self.draft.tile.valid_rect;
             let (_, lat) = self
                 .proj
                 .grid
@@ -76,7 +76,7 @@ impl Builder<'_, '_> {
             return inside;
         }
         let target = f64::from(sign) * CAP;
-        let r = self.mesh.tile.valid_rect;
+        let r = self.draft.tile.valid_rect;
         let ordinate = |p: Sample| {
             self.proj
                 .grid
@@ -85,7 +85,7 @@ impl Builder<'_, '_> {
         };
         // In these two CRSs a cap is an affine level set in source pixel space,
         // even for rotated TIFFs or an endpoint beyond a geographic pole.
-        let level = match self.proj.src {
+        let level = match *self.proj.src {
             CrsModel::Epsg3857 => Some(target),
             CrsModel::Geographic => Some(f64::from(sign) * MAX_LAT),
             _ => None,

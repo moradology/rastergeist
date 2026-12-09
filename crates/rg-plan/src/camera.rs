@@ -2,6 +2,7 @@
 use super::*;
 use cogzilla_tiff::IfdMeta;
 use rg_core::mercator::{Bounds, CAP, EMPTY, MAX_LAT, WORLD, extend, wrap_near};
+use std::borrow::Cow;
 use std::cell::Cell;
 
 mod clip;
@@ -12,7 +13,7 @@ pub(crate) use occlusion::{Occluder, exclude_occluded};
 #[cfg(test)]
 pub(crate) use occlusion::{exclude_occluded_reference, footprint_bounds};
 mod mesh;
-pub use mesh::{MeshVertex, TileMesh};
+pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileMesh};
 
 type Point = [f64; 2];
 
@@ -81,10 +82,9 @@ impl Camera3857 {
 }
 
 struct Projection<'a> {
-    src: &'a CrsModel,
+    src: Cow<'a, CrsModel>,
     ifd: &'a IfdMeta,
-    grid: &'a GeoGrid,
-    refine_perimeter: bool,
+    grid: Cow<'a, GeoGrid>,
     points: &'a Cell<u64>,
 }
 /// A source pixel-edge grid viewed through one display projection. Native
@@ -136,7 +136,20 @@ pub(super) trait ViewProjection {
     }
 }
 
-impl Projection<'_> {
+impl<'a> Projection<'a> {
+    /// A self-contained projection of one resolved IFD, for analytics clipping.
+    fn for_ifd(cog: &'a CogIndex, ifd: u16, points: &'a Cell<u64>) -> Result<Self, PlanError> {
+        let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
+        let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
+        let grids = SourceGrids::new(cog);
+        Ok(Self {
+            src: Cow::Owned(src),
+            ifd: cog.ifds.get(usize::from(ifd)).ok_or_else(missing)?,
+            grid: Cow::Owned(grids.get(ifd).map_err(|_| missing())?.clone()),
+            points,
+        })
+    }
+
     /// The general checked transform, without the display-band polar
     /// shortcut. Histogram clip masks classify pixel centers with it so their
     /// exact edge ties do not depend on the mesh's faster approximation.
@@ -152,7 +165,7 @@ impl Projection<'_> {
 
 impl ViewProjection for Projection<'_> {
     fn grid(&self) -> &GeoGrid {
-        self.grid
+        &self.grid
     }
     fn wrap_x(&self, x: f64, reference: f64) -> f64 {
         wrap_near(x, reference, WORLD)
@@ -160,7 +173,7 @@ impl ViewProjection for Projection<'_> {
     fn forward(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
         let (x, y) = self.grid.project_edge(p[0], p[1]);
-        if let CrsModel::PolarStereographic(ps) = self.src {
+        if let CrsModel::PolarStereographic(ps) = &*self.src {
             if let Some(world) = mesh::polar_mercator(ps, x, y) {
                 return Some(world);
             }
@@ -174,7 +187,7 @@ impl ViewProjection for Projection<'_> {
             return None;
         };
         // A translated datum moves the WGS84 cap off the source pole.
-        if matches!(self.src, CrsModel::DatumShifted { .. }) {
+        if matches!(*self.src, CrsModel::DatumShifted { .. }) {
             return None;
         }
         Some((
@@ -237,7 +250,7 @@ impl ViewProjection for Projection<'_> {
         }
         let radius = WORLD / std::f64::consts::TAU;
         let max_lat = MAX_LAT.to_radians();
-        if let CrsModel::DatumShifted { helmert, .. } = self.src {
+        if let CrsModel::DatumShifted { helmert, .. } = &*self.src {
             // Longitude is also the ECEF azimuth. Bound its change by the
             // Helmert translation and rotation relative to the smallest
             // horizontal radius in the TM latitude interval.
@@ -271,10 +284,10 @@ impl ViewProjection for Projection<'_> {
 
     fn inverse(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
-        let (x, y) = CrsModel::Epsg3857.transform_point(self.src, p[0], p[1])?;
+        let (x, y) = CrsModel::Epsg3857.transform_point(&self.src, p[0], p[1])?;
         // Unproject in the canonical pixel-edge grid, on the periodic copy
         // nearest the raster.
-        let (x, y) = self.grid.unproject_in_crs(self.src, x, y);
+        let (x, y) = self.grid.unproject_in_crs(&self.src, x, y);
         let uv = [x, y];
         if !uv.iter().all(|v| v.is_finite()) {
             return None;
@@ -549,7 +562,7 @@ pub fn plan_native_view_with_residency(
     gpu_bytes: u64,
     have: &[TileCoord],
 ) -> Result<NativeView, PlanError> {
-    plan_native_view_from_rank(
+    let (mut view, _, _) = plan_native_view_from_rank(
         sources,
         inputs,
         camera,
@@ -557,8 +570,9 @@ pub fn plan_native_view_with_residency(
         have,
         0..usize::MAX,
         None,
-    )
-    .map(|(view, _, _)| view)
+    )?;
+    view.assign_tile_ids();
+    Ok(view)
 }
 
 /// Upper mosaic layers which can hide, or still need gutter taps from, a lower tile.
@@ -569,7 +583,8 @@ pub(super) trait MeshOcclusion {
 
 // Ranks index compatible IFDs from fine to coarse. Return their actual
 // decimation factors so a fixed IFD or missing intermediate overview keeps
-// its physical scale. `ranks.end` is inclusive of `usize::MAX`.
+// its physical scale. `ranks.end` is inclusive of `usize::MAX`. Tile IDs are
+// left for the caller, which assembles the manifest.
 pub(super) fn plan_native_view_from_rank(
     sources: &BTreeMap<SourceId, CogIndex>,
     inputs: &[InputBinding],
@@ -588,17 +603,16 @@ pub(super) fn plan_native_view_from_rank(
     let points = Cell::new(0);
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
-    let projection = |idx: u16, refine_perimeter: bool| -> Result<Projection<'_>, PlanError> {
+    let projection = |idx: u16| -> Result<Projection<'_>, PlanError> {
         let grid = cache.require(primary, idx)?;
         Ok(Projection {
-            src: &src,
+            src: Cow::Borrowed(&src),
             ifd: &cog.ifds[usize::from(idx)],
-            grid,
-            refine_perimeter,
+            grid: Cow::Borrowed(grid),
             points: &points,
         })
     };
-    let proj = projection(0, false)?;
+    let proj = projection(0)?;
     let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&proj, p)).collect();
     let ratio = coverage_scale(&proj, &footprints, camera.resolution());
     let mut levels = vec![];
@@ -624,12 +638,13 @@ pub(super) fn plan_native_view_from_rank(
         let (_, idx, level) = &levels[i];
         let build_level = |idx, role, paired, budget| {
             level_meshes(
-                &projection(idx, paired)?,
+                &projection(idx)?,
                 idx,
                 camera,
                 &pieces,
                 &footprints,
                 role,
+                paired,
                 budget,
                 occlusion,
             )
@@ -704,9 +719,6 @@ pub(super) fn plan_native_view_from_rank(
                 }
             }
         }
-        for (id, mesh) in tiles.iter_mut().enumerate() {
-            mesh.tile.tile_id = id as u32;
-        }
         let err = tiles.iter().map(|m| m.error).fold(0., f64::max);
         return Ok((
             NativeView {
@@ -731,6 +743,7 @@ fn level_meshes(
     pieces: &[Bounds],
     footprints: &[Footprint],
     role: MeshLevel,
+    refine_perimeter: bool,
     budget: u64,
     occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
@@ -773,6 +786,13 @@ fn level_meshes(
     }
     let domain = mesh::Domain::for_ifd(proj);
     for cells in [8, 16, 32] {
+        let config = mesh::MeshConfig {
+            cells,
+            role,
+            refine_perimeter,
+            camera,
+            pieces,
+        };
         let mut tiles = vec![];
         let mut err = 0f64;
         let mut bytes = 0;
@@ -780,7 +800,7 @@ fn level_meshes(
             let x = tx * ifd.tile_width;
             let y = ty * ifd.tile_height;
             let tile = NativeTileSpec {
-                tile_id: 0, // assigned after sorting the retained meshes
+                tile_id: 0, // assigned at manifest assembly
                 primary_ifd: idx,
                 tx,
                 ty,
@@ -791,14 +811,13 @@ fn level_meshes(
                     y.saturating_add(ifd.tile_height).min(ifd.height),
                 ),
             };
-            mesh::build(proj, tile, &domain, cells, camera, pieces)
+            mesh::build(proj, tile, &domain, config)
         };
         for (ty, tx) in candidates.clone() {
-            if let Some(mut m) = build(tx, ty)? {
-                m.level = role;
+            if let Some((m, refinement_error)) = build(tx, ty)? {
                 // Cull and charge only after accounting for the projection
                 // tolerance of this tessellation, including hidden tiles.
-                err = err.max(m.refinement_error);
+                err = err.max(refinement_error);
                 if occlusion.is_some_and(|c| c.hidden(&m)) {
                     continue;
                 }
@@ -836,13 +855,12 @@ fn level_meshes(
                 }
             }
             for (x, y) in gutters {
-                if let Some(mut m) = build(x, y)? {
-                    m.level = role;
+                if let Some((m, refinement_error)) = build(x, y)? {
                     bytes += m.gpu_bytes();
                     if bytes > budget {
                         return Ok(None);
                     }
-                    err = err.max(m.refinement_error);
+                    err = err.max(refinement_error);
                     tiles.push(m);
                 }
             }
@@ -858,7 +876,7 @@ fn level_meshes(
             let [rx, ry] = camera.resolution();
             let distance = |m: &TileMesh| {
                 let mut center = m.origin;
-                if m.cells & 0x8000_0000 != 0 {
+                if matches!(m.topology, MeshTopology::Explicit(_)) {
                     for (i, coordinate) in center.iter_mut().enumerate() {
                         *coordinate += (f64::from(m.bounds[i]) + f64::from(m.bounds[i + 2])) * 0.5;
                     }
@@ -866,13 +884,20 @@ fn level_meshes(
                 ((wrap_near(center[0], cx, WORLD) - cx) / rx).hypot((center[1] - cy) / ry)
             };
             tiles.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
-            return Ok(Some((tiles, cells)));
+            return Ok(Some((tiles, u32::from(cells))));
         }
     }
     Err(PlanError::GeometryLimit)
 }
 
 impl NativeView {
+    /// Number the tiles of an assembled manifest in painter order.
+    pub(super) fn assign_tile_ids(&mut self) {
+        for (id, mesh) in self.tiles.iter_mut().enumerate() {
+            mesh.tile.tile_id = id as u32;
+        }
+    }
+
     /// Little endian. Six u32 header words (last = total vertex count), 80-byte
     /// records, 24-byte vertices (offset hi.xy, offset lo.xy, pixel.xy) and
     /// tile-local u16 indices. Record offsets count vertices and indices
@@ -934,7 +959,7 @@ impl NativeView {
                 out.extend(v.to_le_bytes());
             }
             out.extend((m.level as u32).to_le_bytes());
-            out.extend(m.cells.to_le_bytes());
+            out.extend(m.topology.to_wire().to_le_bytes());
             if let Some(ids) = scenes {
                 out.extend((ids[i] as u32).to_le_bytes());
             }
@@ -1000,10 +1025,9 @@ mod tests {
         let grids = SourceGrids::new(&cog);
         let points = Cell::new(0);
         let proj = Projection {
-            src: &CrsModel::Geographic,
+            src: Cow::Borrowed(&CrsModel::Geographic),
             ifd: &cog.ifds[0],
-            grid: grids.get(0).unwrap(),
-            refine_perimeter: false,
+            grid: Cow::Borrowed(grids.get(0).unwrap()),
             points: &points,
         };
         let screen = [[0., 0.], [0., CAP]];

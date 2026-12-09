@@ -16,7 +16,7 @@ impl PolarClip {
         let [x0, y0, x1, y1] = camera.bounds;
         let project = |x, y| {
             proj.points.set(proj.points.get() + 1);
-            CrsModel::Epsg3857.transform_point(proj.src, x, y)
+            CrsModel::Epsg3857.transform_point(&proj.src, x, y)
         };
         let r = |y| project(0., y).map(|(x, y)| x.hypot(y));
         let mut radii = [r(y0.clamp(-CAP, CAP))?, r(y1.clamp(-CAP, CAP))?];
