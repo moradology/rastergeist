@@ -85,10 +85,6 @@ impl RowSink {
         self.spec
     }
 
-    pub(crate) fn stride(&self) -> usize {
-        self.stride
-    }
-
     /// Size of the whole decoded block in bytes.
     pub(crate) fn capacity(&self) -> usize {
         self.buf.len()
