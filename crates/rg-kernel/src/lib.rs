@@ -10,8 +10,7 @@ pub use quad::R32uiPlan;
 mod sketch;
 pub use sketch::DdSketch;
 
-use cogzilla_codec::ByteOrder;
-use rg_core::{F32Reg, LANES, Mask, SampleType, Summary};
+use rg_core::{ByteOrder, F32Reg, LANES, Mask, SampleType, Summary};
 use rg_expr::{Insn, MAX_REGS, Program};
 
 /// Deterministic streaming histogram + scalar statistics accumulator (dual output port).

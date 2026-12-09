@@ -715,7 +715,8 @@ mod tests {
     }
 
     fn planned_block(key: BlockKey, use_positions: Vec<usize>) -> rg_plan::PlannedBlock {
-        use cogzilla_codec::{ByteOrder, Compression, PlanarConfig, Predictor};
+        use cogzilla_codec::{Compression, PlanarConfig, Predictor};
+        use rg_core::ByteOrder;
         rg_plan::PlannedBlock {
             key,
             offset: u64::from(key.block_idx) * 10,

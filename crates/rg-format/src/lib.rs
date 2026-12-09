@@ -8,12 +8,13 @@ pub use lzw::LzwBlockDecoder;
 pub use zstd::ZstdDecoder;
 
 use cogzilla_codec::{
-    BandData, BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor,
+    BandData, BlockLayout, Compression, PlanarConfig, Predictor,
     decode_tile_rows_exact_unmasked,
 };
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::{CogIndex, IfdMeta, SparseParseResult, TileLocation, parse_cog_sparse_batch};
 use flate2::{Decompress, FlushDecompress, Status};
+use rg_core::ByteOrder;
 use thiserror::Error;
 
 pub use cogzilla_codec::{
@@ -90,6 +91,20 @@ impl SparseCogParser {
     }
 }
 
+fn from_tiff_byte_order(order: TiffByteOrder) -> ByteOrder {
+    match order {
+        TiffByteOrder::Little => ByteOrder::Little,
+        TiffByteOrder::Big => ByteOrder::Big,
+    }
+}
+
+fn to_tiff_byte_order(order: ByteOrder) -> TiffByteOrder {
+    match order {
+        ByteOrder::Little => TiffByteOrder::Little,
+        ByteOrder::Big => TiffByteOrder::Big,
+    }
+}
+
 /// Descriptor for decoding a single TIFF tile or strip.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockSpec {
@@ -119,7 +134,7 @@ impl BlockSpec {
             planar_config: ifd.planar_config,
             compression: ifd.compression,
             predictor: ifd.predictor,
-            byte_order: ifd.layout.byte_order,
+            byte_order: from_tiff_byte_order(ifd.layout.byte_order),
             photometric: ifd.photometric,
             nodata,
         }
@@ -331,7 +346,7 @@ impl JpegBlockDecoder {
             planar_config: PlanarConfig::Chunky,
             compression: Compression::Jpeg,
             predictor: Predictor::None,
-            byte_order: spec.byte_order,
+            byte_order: to_tiff_byte_order(spec.byte_order),
             photometric: spec.photometric,
             extra_samples: Vec::new(),
             jpeg_tables: self.jpeg_tables.take(),

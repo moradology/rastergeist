@@ -2,8 +2,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cogzilla_codec::{ByteOrder, Compression, PlanarConfig, Predictor};
+use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use cogzilla_raster::SampleType;
+use rg_core::ByteOrder;
 use rg_format::{BlockSpec, StreamBlockDecoder};
 
 struct CountingAllocator;

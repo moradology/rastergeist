@@ -29,6 +29,13 @@ pub struct BlockKey {
     pub block_idx: u32,
 }
 
+/// Byte order of multi-byte samples in a decoded block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ByteOrder {
+    Little,
+    Big,
+}
+
 /// Half-open pixel rectangle `[x0, x1) × [y0, y1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rect {

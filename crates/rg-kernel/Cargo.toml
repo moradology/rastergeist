@@ -8,4 +8,3 @@ license.workspace = true
 [dependencies]
 rg-core.workspace = true
 rg-expr.workspace = true
-cogzilla-codec.workspace = true

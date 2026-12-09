@@ -209,7 +209,6 @@ dependencies = [
 name = "rg-expr"
 version = "0.1.0"
 dependencies = [
- "rg-core",
  "thiserror",
 ]
 
@@ -233,7 +232,6 @@ dependencies = [
 name = "rg-kernel"
 version = "0.1.0"
 dependencies = [
- "cogzilla-codec",
  "rg-core",
  "rg-expr",
 ]
