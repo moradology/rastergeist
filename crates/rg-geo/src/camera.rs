@@ -6,16 +6,14 @@ use std::cell::Cell;
 mod clip;
 mod occlusion;
 mod polar_clip;
-pub use clip::{ClipMask, ClipRows};
+pub use clip::{ClipMask, ClipRows, clip_masks, clip_masks_range};
 #[cfg(test)]
 pub(crate) use occlusion::exclude_occluded_reference;
 pub(crate) use occlusion::{Occluder, exclude_occluded, footprint_bounds};
 mod mesh;
-pub use mesh::{MeshVertex, TileMesh};
 
 pub const CAP: f64 = 20_037_508.342_789_244;
 const WORLD: f64 = 2.0 * CAP;
-type Point = [f64; 2];
 type Bounds = [f64; 4];
 
 #[derive(Clone, Copy, Debug)]
@@ -513,36 +511,6 @@ fn coverage_scale(proj: &impl ViewProjection, footprints: &[Footprint], resoluti
     ratio
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum MeshLevel {
-    Fine = 0,
-    Underlay = 1,
-}
-
-impl MeshLevel {
-    /// A data-dependent witness must belong to the same rendering stage, so
-    /// coarse fill never waits for fine data across scenes. Only fine tiles
-    /// qualify: the host may drop any coarse tile from a manifest (texture
-    /// size or GPU budget) without telling the engine.
-    pub fn may_cover(self, lower: Self) -> bool {
-        self == lower && self == Self::Fine
-    }
-}
-
-pub const DEFAULT_GPU_BYTES: u64 = 192 << 20;
-/// "2MGR" little endian: a versioned mosaic manifest.
-pub const MOSAIC_MAGIC: u32 = 0x5247_4d32;
-
-pub struct NativeView {
-    pub tiles: Vec<TileMesh>,
-    pub mesh_cells: u32,
-    pub max_err_micro_px: u32,
-    pub row_streaming: bool,
-    pub resolved_ifd: u16,
-    pub proj_points: u64,
-}
-
 pub fn plan_native_view(
     sources: &BTreeMap<SourceId, CogIndex>,
     inputs: &[InputBinding],
@@ -625,7 +593,7 @@ pub(super) fn plan_native_view_from_rank(
     let cog = sources
         .get(&primary)
         .ok_or(PlanError::MissingSource(primary))?;
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
+    let src = CrsModel::from_geo_keys(&cog.geo_keys).map_err(|e| PlanError::Proj(e.to_string()))?;
     let points = Cell::new(0);
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
@@ -925,91 +893,6 @@ fn level_meshes(
         }
     }
     Err(PlanError::GeometryLimit)
-}
-
-impl NativeView {
-    /// Little endian. Six u32 header words (last = total vertex count), 80-byte
-    /// records, 24-byte vertices (offset hi.xy, offset lo.xy, pixel.xy) and
-    /// tile-local u16 indices. Record offsets count vertices and indices
-    /// respectively. Bounds are relative to the f64 tile origin.
-    pub fn pack(&self) -> Vec<u8> {
-        self.pack_records(None)
-    }
-
-    /// Mosaic v2 prepends a magic and version to the header above and appends
-    /// a painter scene index to each tile record (84 bytes). The level word has
-    /// the same meaning in both formats.
-    pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
-        assert_eq!(scenes.len(), self.tiles.len());
-        self.pack_records(Some(scenes))
-    }
-
-    fn pack_records(&self, scenes: Option<&[usize]>) -> Vec<u8> {
-        let mut out = vec![];
-        if scenes.is_some() {
-            out.extend(MOSAIC_MAGIC.to_le_bytes());
-            out.extend(2_u32.to_le_bytes());
-        }
-        let mut vert_start = 0;
-        let mut idx_start = 0;
-        for v in [
-            self.tiles.len() as u32,
-            self.mesh_cells,
-            self.max_err_micro_px,
-            self.row_streaming as u32,
-            u32::from(self.resolved_ifd),
-            self.tiles.iter().map(|m| m.vertices.len() as u32).sum(),
-        ] {
-            out.extend(v.to_le_bytes());
-        }
-        for (i, m) in self.tiles.iter().enumerate() {
-            let t = m.tile;
-            for v in [
-                t.tile_id,
-                u32::from(t.primary_ifd),
-                t.tx,
-                t.ty,
-                t.valid_rect.width(),
-                t.valid_rect.height(),
-            ] {
-                out.extend(v.to_le_bytes());
-            }
-            for v in m.origin {
-                out.extend(v.to_le_bytes());
-            }
-            for v in [
-                vert_start,
-                m.vertices.len() as u32,
-                idx_start,
-                m.indices.len() as u32,
-            ] {
-                out.extend(v.to_le_bytes());
-            }
-            for v in m.bounds {
-                out.extend(v.to_le_bytes());
-            }
-            out.extend((m.level as u32).to_le_bytes());
-            out.extend(m.cells.to_le_bytes());
-            if let Some(ids) = scenes {
-                out.extend((ids[i] as u32).to_le_bytes());
-            }
-            vert_start += m.vertices.len() as u32;
-            idx_start += m.indices.len() as u32;
-        }
-        for m in &self.tiles {
-            for v in &m.vertices {
-                for word in v.off_hi.into_iter().chain(v.off_lo).chain(v.px) {
-                    out.extend(word.to_le_bytes());
-                }
-            }
-        }
-        for m in &self.tiles {
-            for v in &m.indices {
-                out.extend(v.to_le_bytes());
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]

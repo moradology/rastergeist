@@ -141,7 +141,7 @@ let fullWidth = 1, fullHeight = 1, dpr = 1;
 // Mosaic coverage proofs pad by one planned camera pixel. With the >= 4
 // subpixel bits OpenGL ES 3.0 guarantees, vertex snapping stays within half a
 // planned pixel only while each drawable pixel spans at most 8 planned pixels
-// (rg_plan::MOSAIC_MIN_DRAW_FRACTION). Neither budget nor quality governor may
+// (rg_geo::MOSAIC_MIN_DRAW_FRACTION). Neither budget nor quality governor may
 // shrink the drawable below that while a mosaic manifest is displayed or about
 // to be. Plans are { bounds, width, height } as submitted to the engine.
 // displayedPlan is the plan of the drawable mosaic tiles (null when none are);
@@ -1503,7 +1503,7 @@ self.onmessage = async (ev) => {
   }
   if (relay && msg.type === "nativeMosaic3857") {
     // A relayed host draws at its own resolution, so the worker cannot hold
-    // a mosaic's coverage floor (rg_plan::MOSAIC_MIN_DRAW_FRACTION) there.
+    // a mosaic's coverage floor (rg_geo::MOSAIC_MIN_DRAW_FRACTION) there.
     self.postMessage({ type: "error", message: "Native mosaics are not supported in relay mode" });
     return;
   }

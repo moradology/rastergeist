@@ -28,7 +28,8 @@ use rg_core::{FetchId, SourceId, WorkBudget};
 use rg_exec::{Action, Config, Engine, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
-use rg_plan::{Camera3857, InputBinding};
+use rg_geo::Camera3857;
+use rg_plan::InputBinding;
 
 const RTT_MS: f64 = 80.0;
 const BW_BYTES_PER_MS: f64 = 25_000.0; // 200 Mbps (25 MB/s) S3 link
@@ -829,7 +830,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rg_plan::{MeshLevel, MosaicPlan};
+    use rg_geo::MosaicPlan;
+    use rg_plan::MeshLevel;
     use std::sync::OnceLock;
 
     fn fixtures() -> &'static (Vec<MosaicFixture>, Camera3857) {
@@ -853,7 +855,7 @@ mod tests {
             ],
         };
         let edge = |camera| {
-            let view = rg_plan::plan_native_view(&sources, &inputs, camera).unwrap();
+            let view = rg_geo::plan_native_view(&sources, &inputs, camera).unwrap();
             let bank = |tx: u32, u: f32| {
                 let m = view
                     .tiles
@@ -1345,7 +1347,7 @@ mod tests {
         assert_eq!(levels(&tight), [1, 2]);
         let mut pinned = scenes.clone();
         pinned[1].inputs[0] = InputBinding::fixed(edge.source_id, 2, 0);
-        let build_pinned = |scenes: &[rg_plan::MosaicScene], camera| {
+        let build_pinned = |scenes: &[rg_geo::MosaicScene], camera| {
             MosaicPlan::build(
                 &src,
                 scenes,

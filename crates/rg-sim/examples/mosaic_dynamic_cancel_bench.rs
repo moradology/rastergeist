@@ -23,7 +23,8 @@ use rg_core::{FetchId, SourceId, WorkBudget, r32ui};
 use rg_exec::{Action, Config, Engine, MosaicScene, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
-use rg_plan::{Camera3857, InputBinding};
+use rg_geo::Camera3857;
+use rg_plan::InputBinding;
 
 const RTT_MS: f64 = 80.0;
 const BW_BYTES_PER_MS: f64 = 25_000.0; // 200 Mbps (25 MB/s)

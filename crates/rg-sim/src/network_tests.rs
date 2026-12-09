@@ -21,11 +21,7 @@ fn row_blocks(gaps: &[u64]) -> Vec<CoalescedBlock> {
     (0..=gaps.len())
         .map(|i| {
             let block = CoalescedBlock {
-                key: BlockKey {
-                    source: SourceId(1),
-                    ifd: 0,
-                    block_idx: i as u32,
-                },
+                key: BlockKey::tiff(SourceId(1), 0, i as u32),
                 offset,
                 len: 64 * 1024,
             };
@@ -38,7 +34,7 @@ fn row_blocks(gaps: &[u64]) -> Vec<CoalescedBlock> {
 fn layout(blocks: Vec<CoalescedBlock>, net: NetworkCost, active: usize, cap: u64) -> Vec<Vec<u32>> {
     optimize_block_ranges(blocks, net, active, 0, cap, |_, _, _| false)
         .into_iter()
-        .map(|span| span.blocks.into_iter().map(|b| b.key.block_idx).collect())
+        .map(|span| span.blocks.into_iter().map(|b| b.key.chunk as u32).collect())
         .collect()
 }
 

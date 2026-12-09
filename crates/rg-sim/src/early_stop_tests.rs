@@ -8,7 +8,8 @@ use rg_exec::{Config, NativeQuerySpec, NativeTileSpec, OutputSpec};
 use rg_expr::{Expr, Program};
 use rg_format::{TiffCompression as Compression, TiffPredictor as Predictor};
 use rg_kernel::ResampleMode;
-use rg_plan::{Camera3857, InputBinding, NativeTileMode, Plan, ReprojTarget};
+use rg_geo::{Camera3857, ReprojTarget};
+use rg_plan::{InputBinding, NativeTileMode};
 use std::sync::Arc;
 
 const SRC: SourceId = SourceId(0);
@@ -253,7 +254,7 @@ fn bilinear_halo_and_nearest_reprojection_match_whole_block_decoding() {
             patch_size: 64,
             resample_halo: halo,
         };
-        let plan = Plan::build_reprojected(
+        let (plan, _) = rg_geo::build_reprojected(
             &BTreeMap::from([(SRC, cog.clone())]),
             &[InputBinding::fixed(SRC, 0, 0)],
             &target,
@@ -334,7 +335,7 @@ fn native_display_blocks_keep_the_whole_horizon_and_histogram_only_reads_valid_r
         })
         .collect();
     for mode in [NativeTileMode::Display, NativeTileMode::HistogramOnly] {
-        let plan = Plan::build_selected_native_rows(
+        let plan = rg_geo::build_selected_native_rows(
             &sources,
             &[InputBinding::fixed(SRC, 0, 0)],
             &tiles,
@@ -347,7 +348,7 @@ fn native_display_blocks_keep_the_whole_horizon_and_histogram_only_reads_valid_r
         assert_eq!(plan.blocks.len(), 4);
         for block in plan.blocks.values() {
             // Bottom-edge tiles hold 300 - 256 = 44 valid rows above the padding.
-            let valid = if block.key.block_idx >= 2 { 44 } else { 256 };
+            let valid = if block.key.chunk >= 2 { 44 } else { 256 };
             let want = match mode {
                 NativeTileMode::Display => block.spec.height,
                 _ => valid,

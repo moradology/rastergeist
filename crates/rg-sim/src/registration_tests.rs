@@ -17,10 +17,8 @@ use rg_core::{PixelFormat, Rect};
 use rg_exec::{Config, ExecError, NativeQuerySpec, OutputSpec};
 use rg_expr::{Expr, Program};
 use rg_kernel::ResampleMode;
-use rg_plan::{
-    Camera3857, InputBinding, MeshLevel, NativeTileSpec, Plan, PlanError, ReprojTarget,
-    plan_native_view, resolve_common_grid,
-};
+use rg_geo::{Camera3857, ReprojTarget, plan_native_view, resolve_common_grid};
+use rg_plan::{InputBinding, MeshLevel, NativeTileSpec, PlanError};
 
 /// Decode a little-endian R32UI output word as a `(value, validity)` pair.
 fn texel(word: &[u8]) -> (f32, f32) {
@@ -599,13 +597,7 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
     ];
     assert!(
         matches!(
-            Plan::build(
-                &unaligned_sources,
-                &fixed_inputs,
-                Rect::new(0, 0, 64, 64),
-                16,
-                4 << 20
-            ),
+            rg_geo::build_aligned(&unaligned_sources, &fixed_inputs, Rect::new(0, 0, 64, 64), 16, 4 << 20),
             Err(PlanError::GridMismatch { .. })
         ),
         "Plan::build must reject unaligned Point vs Area with GridMismatch"
@@ -689,7 +681,7 @@ fn odd_overview_2505_edge_tile_457_native_and_screen_execution() {
     // Verify invalid band returns PlanError::InvalidBand cleanly in Screen Patches (no panic/trap!).
     let mut engine2 = Engine::new(Config::default());
     engine2.register_source_index(SourceId(0), cog);
-    let err = Plan::build_reprojected(
+    let err = rg_geo::build_reprojected(
         &BTreeMap::from([(SourceId(0), parse_cog(&bytes).unwrap())]),
         &[InputBinding::fixed(SourceId(0), 0, 1)],
         &ReprojTarget {
@@ -958,7 +950,7 @@ fn unordered_overviews_and_nominal_odd_ifd_bounds() {
         resample_halo: 0,
     };
     assert_eq!(
-        rg_plan::select_overview_for_target(&cog, &CrsModel::Epsg3857, &target),
+        rg_geo::select_overview_for_target(&cog, &CrsModel::Epsg3857, &target),
         1
     );
     let id = SourceId(7);
@@ -1022,7 +1014,7 @@ fn overview_footprint_owns_both_lower_edges_and_excludes_upper_edges() {
             resample_halo: 1,
         };
         let inputs = vec![InputBinding::fixed(SourceId(1), 1, 0)];
-        let plan = Plan::build_reprojected(&sources, &inputs, &target, 1 << 20).unwrap();
+        let (plan, _) = rg_geo::build_reprojected(&sources, &inputs, &target, 1 << 20).unwrap();
         assert_eq!(!plan.blocks.is_empty(), valid);
         for b in plan.blocks.values() {
             assert_eq!(b.spec.nodata, Some(100. + 1e-9));
@@ -1086,7 +1078,7 @@ fn arctic_mesh_perimeter_interpolates_ifd0_edges() {
                 width,
                 height: width,
             };
-            let view = rg_plan::plan_native_view_with_budget(
+            let view = rg_geo::plan_native_view_with_budget(
                 &sources,
                 &[InputBinding::auto(SourceId(1), 0)],
                 camera,

@@ -220,7 +220,8 @@ mod tests {
     use rg_exec::{Config, OutputSpec};
     use rg_expr::{Expr, Program};
     use rg_kernel::{ColorRamp, ResampleMode};
-    use rg_plan::{InputBinding, ReprojTarget};
+    use rg_geo::ReprojTarget;
+    use rg_plan::InputBinding;
     use std::path::PathBuf;
 
     fn read_fixture_or_synth(name: &str, synth: impl FnOnce() -> Vec<u8>) -> Vec<u8> {

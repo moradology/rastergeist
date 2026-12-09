@@ -3,7 +3,7 @@
 use super::*;
 use crate::registration_tests::shader::fragments;
 use cogzilla_proj::CrsModel;
-use rg_plan::{Camera3857, MosaicResidency, MosaicScene, ResidentPixels};
+use rg_geo::{Camera3857, MosaicResidency, MosaicScene, ResidentPixels};
 
 type Key = (u32, u16, u32, u32); // physical source, IFD, tile x, tile y
 type Textures = BTreeMap<Key, Vec<u32>>;

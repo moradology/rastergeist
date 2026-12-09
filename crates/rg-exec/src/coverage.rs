@@ -1,8 +1,8 @@
 //! Per-query mosaic frontier and validity from the emitted R32UI strips.
 use rg_core::{BlockKey, Rect, SourceId, r32ui};
 use rg_expr::Program;
-use rg_plan::InputBinding;
-use rg_plan::{MeshLevel, OverlapDag, Plan, ScreenMask};
+use rg_geo::{OverlapDag, ScreenMask};
+use rg_plan::{InputBinding, MeshLevel, Plan};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
@@ -587,9 +587,8 @@ impl MosaicFrontier {
 mod tests {
     use super::*;
     use rg_core::UnitId;
-    use rg_plan::{
-        Camera3857, MeshLevel, MeshVertex, NativeTileSpec, NativeView, PlannedUnit, TileMesh,
-    };
+    use rg_geo::Camera3857;
+    use rg_plan::{MeshLevel, MeshVertex, NativeTileSpec, NativeView, PlannedUnit, TileMesh};
 
     const VALID: [u8; 4] = r32ui::encode(0.).to_le_bytes();
 
@@ -638,7 +637,6 @@ mod tests {
             units: vec![],
             blocks: BTreeMap::new(),
             block_to_units: BTreeMap::new(),
-            reproj_meta: None,
         };
         for (id, [x, y, right, top]) in rects.into_iter().enumerate() {
             let (w, h) = (right - x, top - y);
@@ -860,7 +858,7 @@ mod tests {
         use cogzilla_codec::{ByteOrder, Compression, PlanarConfig, Predictor};
         rg_plan::PlannedBlock {
             key,
-            offset: u64::from(key.block_idx) * 10,
+            offset: key.chunk * 10,
             compressed_len: 10,
             spec: rg_format::BlockSpec {
                 width: 1,
@@ -886,11 +884,7 @@ mod tests {
         use crate::{CoalescedBlock, Config, Engine, FetchKind};
         use rg_core::FetchId;
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
-        let key = BlockKey {
-            source: SourceId(1),
-            ifd: 0,
-            block_idx: 0,
-        };
+        let key = BlockKey::tiff(SourceId(1), 0, 0);
         for pos in [0, 4] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
@@ -973,7 +967,6 @@ mod tests {
                 units: vec![],
                 blocks: BTreeMap::new(),
                 block_to_units: BTreeMap::new(),
-                reproj_meta: None,
             };
             for (id, (level, _, [x, y, r, t], n)) in tiles.into_iter().enumerate() {
                 let tile = NativeTileSpec {
@@ -1058,11 +1051,7 @@ mod tests {
         );
         let q = engine.query.as_mut().unwrap();
         let mut f = frontier.unwrap();
-        let keys = [0, 1, 2, 3].map(|block_idx| BlockKey {
-            source: SourceId(1),
-            ifd: 0,
-            block_idx,
-        });
+        let keys = [0, 1, 2, 3].map(|block_idx| BlockKey::tiff(SourceId(1), 0, block_idx));
         for (key, uses) in [
             (keys[0], vec![2]),
             (keys[1], vec![0]),
@@ -1098,7 +1087,7 @@ mod tests {
                     .iter()
                     .map(|&key| CoalescedBlock {
                         key,
-                        offset: u64::from(key.block_idx) * 10,
+                        offset: key.chunk * 10,
                         len: 10,
                     })
                     .collect(),

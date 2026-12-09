@@ -14,7 +14,8 @@ use rg_exec::{
 };
 use rg_expr::{Expr, Program};
 use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
-use rg_plan::{InputBinding, ReprojTarget};
+use rg_geo::ReprojTarget;
+use rg_plan::InputBinding;
 
 /// Opaque handle to a Rastergeist `Engine` instance inside WASM linear memory.
 pub struct EngineHandle {
@@ -517,7 +518,7 @@ pub extern "C" fn rg_submit_native_3857(
     h.engine
         .submit_native_camera_with_histogram(
             inputs,
-            rg_plan::Camera3857 {
+            rg_geo::Camera3857 {
                 bounds: [min_x, min_y, max_x, max_y],
                 width,
                 height,
@@ -647,14 +648,14 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
                 (!bounds.iter().all(|v| v.is_nan())).then_some(bounds)
             });
             let (group, tail) = inputs.split_at(count as usize);
-            scenes.push(rg_plan::MosaicScene {
+            scenes.push(rg_geo::MosaicScene {
                 inputs: group.to_vec(),
                 bounds,
             });
             inputs = tail;
         }
-        let mut resident = rg_plan::MosaicResidency::new();
-        let mut pixels = rg_plan::ResidentPixels {
+        let mut resident = rg_geo::MosaicResidency::new();
+        let mut pixels = rg_geo::ResidentPixels {
             bilinear: false,
             ..Default::default()
         };
@@ -683,7 +684,7 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
         Ok(h.engine
             .submit_native_mosaic_with_pixels(
                 scenes,
-                rg_plan::Camera3857 {
+                rg_geo::Camera3857 {
                     bounds: [min_x, min_y, max_x, max_y],
                     width,
                     height,
@@ -820,7 +821,7 @@ pub extern "C" fn rg_submit_native_3857_rgb(
     h.engine
         .submit_native_camera_rgb(
             inputs,
-            rg_plan::Camera3857 {
+            rg_geo::Camera3857 {
                 bounds: [min_x, min_y, max_x, max_y],
                 width,
                 height,

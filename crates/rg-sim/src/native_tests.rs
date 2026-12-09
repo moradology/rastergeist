@@ -6,7 +6,8 @@ use rg_core::{PixelFormat, Rect, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
-use rg_plan::{InputBinding, PlanError, resolve_common_grid};
+use rg_geo::resolve_common_grid;
+use rg_plan::{InputBinding, PlanError};
 
 fn fixture(
     size: u32,
@@ -221,7 +222,7 @@ fn identity_geotiff_preserves_bits_in_odd_corner_strips_and_warped_patches() {
     use cogzilla_proj::CrsModel;
     use rg_exec::OutputSpec;
     use rg_kernel::ResampleMode;
-    use rg_plan::ReprojTarget;
+    use rg_geo::ReprojTarget;
 
     // The bottom-right tile stores 32x32 samples but only 21x19 belong to the image.
     const W: u32 = 53;
@@ -357,7 +358,7 @@ fn separate_deflate_cogs_match_whole_block_ndvi_on_padded_corner() {
 
 #[test]
 fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
-    use rg_plan::{Camera3857, MosaicResidency, MosaicScene};
+    use rg_geo::{Camera3857, MosaicResidency, MosaicScene};
 
     // Each physical source has a different signal and nodata pattern.
     let biases = [1, 11, 21, 31, 41, 51];
@@ -451,7 +452,7 @@ fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
 
 #[test]
 fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter() {
-    use rg_plan::{Camera3857, MosaicScene};
+    use rg_geo::{Camera3857, MosaicScene};
     // Two 32x32 one-metre grids. The upper one is shifted 16 m east, so the
     // lower owns x < 16, the upper x in [16, 48), and they overlap in [16, 32).
     let biases = [1u16, 11];
@@ -537,10 +538,7 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
 }
 
 /// Four shifted 32x32 one-metre scenes registered up front (no metadata I/O).
-fn staged_mosaic(
-    engine: &mut Engine,
-    net: &mut SimNet,
-) -> (Vec<rg_plan::MosaicScene>, rg_plan::Camera3857) {
+fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_geo::MosaicScene>, rg_geo::Camera3857) {
     let mut scenes = Vec::new();
     for id in 0..4u32 {
         let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);
@@ -552,12 +550,12 @@ fn staged_mosaic(
         }
         engine.register_source_index(SourceId(id), cog);
         net.add_source(SourceId(id), bytes, "v1");
-        scenes.push(rg_plan::MosaicScene {
+        scenes.push(rg_geo::MosaicScene {
             inputs: vec![binding(id, 0)],
             bounds: None,
         });
     }
-    let camera = rg_plan::Camera3857 {
+    let camera = rg_geo::Camera3857 {
         bounds: [0., 0., 48., 32.],
         width: 48,
         height: 32,
@@ -666,7 +664,7 @@ fn small_poll_budgets_reach_identical_mosaic_analytics() {
 
 #[test]
 fn repeated_painter_uses_one_physical_gpu_allocation_and_one_stream() {
-    use rg_plan::{Camera3857, MosaicPlan, MosaicScene};
+    use rg_geo::{Camera3857, MosaicPlan, MosaicScene};
     let file = single(32, 32, 11, Compression::Deflate);
     let source = SourceId(0);
     let sources = BTreeMap::from([(source, parse_cog(&file).unwrap())]);
@@ -956,7 +954,7 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
         [0, 1]
     );
     assert!(level.row_streaming);
-    let plan = rg_plan::Plan::build_native_rows(
+    let plan = rg_geo::build_native_rows(
         &sources,
         &inputs,
         &spec.tiles,
@@ -966,7 +964,7 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
         1 << 20,
     )
     .unwrap();
-    assert_eq!(plan.units[0].deps[1].block.ifd, 1);
+    assert_eq!(plan.units[0].deps[1].block.level, 1);
     let fixed = [inputs[0], InputBinding::fixed(SourceId(1), 0, 0)];
     assert!(matches!(
         resolve_common_grid(&sources, &fixed, 0),
@@ -1103,6 +1101,23 @@ fn held_tokens_backpressure_cancel_and_restart_at_exact_budget() {
         matches!(too_small.poll(WorkBudget::UNLIMITED), Action::Failed {
         err: ExecError::Plan(PlanError::BudgetInfeasible { needed, .. }), .. } if needed == BLOCK+STRIP)
     );
+}
+
+#[test]
+fn r16ui_output_fails_cleanly_instead_of_reaching_vm() {
+    let files = [single(64, 64, 2, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
+    spec.output_format = PixelFormat::R16ui;
+    let mut engine = register(&files, Config::default());
+    engine.submit_native(spec);
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Failed {
+            err: ExecError::UnsupportedFormat(PixelFormat::R16ui),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -2327,7 +2342,7 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
 
 #[test]
 fn pan_delta_reads_only_the_uncovered_column() {
-    use rg_plan::{Camera3857, MosaicResidency, MosaicScene, ResidentPixels};
+    use rg_geo::{Camera3857, MosaicResidency, MosaicScene, ResidentPixels};
 
     // A 64x32 strip over a 64x32 viewport, two disjoint blocks per column.
     // Give the panned lower scene its own byte source and declare nodata: only
