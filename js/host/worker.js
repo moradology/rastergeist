@@ -1602,7 +1602,7 @@ self.onmessage = async (ev) => {
   // Mid-install the draw list may reference evicted tiles and the plan's floor is not yet
   // promoted; frames are paused then, and so is readback.
   if (testHooks && msg.type === "readPixels" &&
-      (surface.name !== "active" || !nativeMode || !native || native.installing)) {
+      (surface.name !== "active" || !nativeMode || !native || native.installing || gl?.isContextLost?.() === true)) {
     self.postMessage({ type: "pixelsUnavailable", reason: "Native framebuffer unavailable" });
     return;
   }
@@ -2064,7 +2064,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   const pumpOnce = () => {
-    if (!run.active || run.gated) return;
+    if (!run.active || run.gated || gl?.isContextLost?.() === true) return;
     // No poll may run (and no strip may upload) until the manifest is installed.
     if (run.job && !installManifest()) {
       dispatchOnly();
@@ -2075,7 +2075,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       return;
     }
     let dirty = false;
-    while (true) {
+    while (run.active && gl?.isContextLost?.() !== true) {
       // Frame-slice scheduler: engine decoding plus GL uploads in this turn
       // are charged to `slice`. Once it is spent, poll with a zero CPU budget:
       // the engine still hands out queued Fetch/Cancel actions (so requests
@@ -2183,6 +2183,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           // Renderers that own textures track each tile's row frontier (relays forward strips).
           const tile = native.visible?.[desc[1]], frontier = tile?.genRows ?? 0;
           const uploaded = native.upload(desc, pixels);
+          if (gl?.isContextLost?.() === true) return;
           if (uploaded) display.touch();
           const work = performance.now() - start;
           slice.charge(work);
@@ -2192,6 +2193,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           frameUploads++;
           if (testHooks && gl) {
             const error = gl.getError();
+            if (error === (typeof gl.CONTEXT_LOST_WEBGL === "number" ? gl.CONTEXT_LOST_WEBGL : 0x9242)) return;
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
           }
           totals.stripUploads++;
@@ -2368,6 +2370,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     try {
       pumpOnce();
     } catch (err) {
+      if (gl?.isContextLost?.() === true) return;
       if (err instanceof GpuAllocationError) return failAllocation(err);
       retire("abort"); // the engine's Cancelled terminal ends the run
       if (run.viewed) {

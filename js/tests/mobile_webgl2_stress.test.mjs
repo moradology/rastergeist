@@ -311,6 +311,45 @@ test("five mid-stream losses retire all objects, stale frames, paced gates and r
   assert.equal(h.g.live.size, 0);
 });
 
+test("a strip upload racing ahead of webglcontextlost never reports CONTEXT_LOST_WEBGL", async t => {
+  const fault = {}, h = await worker(t, fault);
+  h.g.uploadCost = 6;
+  h.g.gl.CONTEXT_LOST_WEBGL = 0x9242;
+  h.g.gl.getError = () => (fault.lost ? 0x9242 : h.g.errors);
+  // First: context is already lost before pump() resumes on a frame wakeup.
+  await h.send({ ...query, slowMo: "paced", coldReload: true });
+  await h.until(() => h.count("progress") >= 1);
+  fault.lost = true;
+  h.frame();
+  await flush();
+  assert.deepEqual(h.events.filter(e => e.type === "error"), []);
+  h.lose();
+  fault.lost = false;
+  h.restore();
+  await h.until(() => h.count("done") === 1);
+
+  // Second: context is lost during native.upload before webglcontextlost fires.
+  const texSubImage2D = h.g.gl.texSubImage2D.bind(h.g.gl);
+  let tripped = false;
+  h.g.gl.texSubImage2D = (...args) => {
+    texSubImage2D(...args);
+    if (!tripped && h.g.uploads >= 1) {
+      tripped = true;
+      fault.lost = true;
+    }
+  };
+  await h.send({ ...query, slowMo: "paced", coldReload: true });
+  for (let i = 0; i < 200 && !tripped; i++) { await flush(); h.frame(); }
+  assert.ok(tripped);
+  assert.deepEqual(h.events.filter(e => e.type === "error"), []);
+  h.lose();
+  fault.lost = false;
+  h.restore();
+  await h.until(() => h.count("done") === 2);
+  h.lose();
+  assert.equal(h.g.live.size, 0);
+});
+
 test("hidden drops every tile, and showing again re-streams them from the engine's warm cache", async t => {
   const h = await worker(t);
   await h.run({});
