@@ -182,6 +182,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "rg-codec-blosc"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "ruzstd",
+]
+
+[[package]]
+name = "rg-codec-blosc-wasm"
+version = "0.1.0"
+dependencies = [
+ "rg-codec-blosc",
+]
+
+[[package]]
 name = "rg-core"
 version = "0.1.0"
 dependencies = [

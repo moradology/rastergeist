@@ -1,0 +1,18 @@
+[package]
+name = "rg-codec-blosc-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "blosc.wasm: stateless lazy-codec ABI around rg-codec-blosc"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["zlib", "zstd"]
+zlib = ["rg-codec-blosc/zlib"]
+zstd = ["rg-codec-blosc/zstd"]
+
+[dependencies]
+rg-codec-blosc = { path = "../rg-codec-blosc", default-features = false }
