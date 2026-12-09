@@ -4,6 +4,7 @@ exclude = ["vendor/ruzstd"]
 members = [
     "crates/rg-core",
     "crates/rg-format",
+    "crates/rg-georef",
     "crates/rg-expr",
     "crates/rg-kernel",
     "crates/rg-plan",
@@ -23,6 +24,7 @@ license = "MIT"
 # Internal workspace crates
 rg-core = { path = "crates/rg-core" }
 rg-format = { path = "crates/rg-format" }
+rg-georef = { path = "crates/rg-georef" }
 rg-expr = { path = "crates/rg-expr" }
 rg-kernel = { path = "crates/rg-kernel" }
 rg-plan = { path = "crates/rg-plan" }

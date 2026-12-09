@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 rg-core.workspace = true
 rg-format.workspace = true
+rg-georef.workspace = true
 rg-expr.workspace = true
 rg-kernel.workspace = true
 rg-plan.workspace = true

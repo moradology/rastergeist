@@ -200,6 +200,7 @@ dependencies = [
  "rg-core",
  "rg-expr",
  "rg-format",
+ "rg-georef",
  "rg-kernel",
  "rg-plan",
  "rg-transport",
@@ -230,6 +231,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rg-georef"
+version = "0.1.0"
+dependencies = [
+ "cogzilla-codec",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "rg-core",
+ "thiserror",
+]
+
+[[package]]
 name = "rg-kernel"
 version = "0.1.0"
 dependencies = [
@@ -247,6 +260,7 @@ dependencies = [
  "cogzilla-tiff",
  "rg-core",
  "rg-format",
+ "rg-georef",
  "thiserror",
 ]
 

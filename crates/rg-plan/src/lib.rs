@@ -9,7 +9,6 @@ use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, TileLocation};
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, TileCoord, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
-use thiserror::Error;
 
 mod camera;
 mod cover;
@@ -18,115 +17,20 @@ pub use camera::{
     MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
     plan_native_view_with_residency,
 };
-mod grid;
-pub use grid::source_point_to_pixel;
 mod mosaic;
 pub use mosaic::{
     MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner, MosaicReady, MosaicResidency,
     MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder, ScreenMask, Step, StepOutcome,
 };
-mod warp;
-use grid::{GeoGrid, SourceGrids, source_grids};
 mod native;
-pub use native::{
-    NativeLevel, NativeRowPlanner, NativeTileMode, NativeTileSpec, resolve_common_grid,
+mod warp;
+pub use native::NativeRowPlanner;
+// Georeferencing lives in `rg-georef`; re-exported so downstream crates keep their paths.
+use rg_georef::{GeoGrid, SourceGrids, overview_levels, source_grids};
+pub use rg_georef::{
+    IfdChoice, InputBinding, NativeLevel, NativeTileMode, NativeTileSpec, PlanError,
+    ResolvedBinding, resolve_common_grid, select_overview, source_point_to_pixel,
 };
-
-#[derive(Debug, Error)]
-pub enum PlanError {
-    #[error("query has no input bands")]
-    NoInputs,
-    #[error("source {0:?} metadata missing")]
-    MissingSource(SourceId),
-    #[error("source {0:?} IFD {1} out of range")]
-    InvalidIfd(SourceId, u16),
-    #[error("source {0:?} missing recognizable EPSG/CRS for reprojection")]
-    MissingSourceCrs(SourceId),
-    #[error("CRS error: {0}")]
-    Proj(#[from] cogzilla_proj::ProjError),
-    #[error("native grid mismatch for source {source_id:?} at primary IFD {primary_ifd}: {reason}")]
-    GridMismatch {
-        source_id: SourceId,
-        primary_ifd: u16,
-        reason: &'static str,
-    },
-    #[error("source {0:?} binding needs an explicit IFD; overview selection is unresolved")]
-    UnresolvedIfd(SourceId),
-    #[error("source {0:?} IFD {1} has no band {2}")]
-    InvalidBand(SourceId, u16, u16),
-    #[error("invalid native tile: {0}")]
-    InvalidNativeTile(&'static str),
-    #[error("invalid native camera")]
-    InvalidCamera,
-    #[error("native mesh exceeds the 0.25 framebuffer-pixel geometry limit")]
-    GeometryLimit,
-    #[error("no common IFD fits the native GPU budget")]
-    GpuBudget,
-    #[error("query window is empty")]
-    EmptyWindow,
-    #[error("minimum unit footprint ({needed} bytes) exceeds arena budget ({budget} bytes)")]
-    BudgetInfeasible { needed: usize, budget: usize },
-}
-
-/// How to select an overview IFD for an input source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum IfdChoice {
-    Fixed(u16),
-    Auto,
-}
-
-/// Request to bind one expression input slot (`0, 1, ...`) to a `(source, band)`.
-/// Planners turn it into a [`ResolvedBinding`] once the IFD is known.
-///
-/// Equality and order compare requests: `Auto` differs from `Fixed(0)`, because
-/// camera and reprojected planning may resolve it to another IFD.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct InputBinding {
-    pub source: SourceId,
-    /// 0-based band index within the source IFD.
-    pub band: u16,
-    pub ifd: IfdChoice,
-}
-
-impl InputBinding {
-    pub const fn fixed(source: SourceId, ifd: u16, band: u16) -> Self {
-        Self {
-            source,
-            band,
-            ifd: IfdChoice::Fixed(ifd),
-        }
-    }
-
-    pub const fn auto(source: SourceId, band: u16) -> Self {
-        Self {
-            source,
-            band,
-            ifd: IfdChoice::Auto,
-        }
-    }
-
-    /// The physical binding of a `Fixed` request. `Auto` has none until a
-    /// planner selects a level, so it is an error here.
-    pub const fn resolved(&self) -> Result<ResolvedBinding, PlanError> {
-        match self.ifd {
-            IfdChoice::Fixed(ifd) => Ok(ResolvedBinding {
-                source: self.source,
-                band: self.band,
-                ifd,
-            }),
-            IfdChoice::Auto => Err(PlanError::UnresolvedIfd(self.source)),
-        }
-    }
-}
-
-/// An input slot bound to a physical `(source, ifd, band)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ResolvedBinding {
-    pub source: SourceId,
-    /// 0-based band index within the source IFD.
-    pub band: u16,
-    pub ifd: u16,
-}
 
 /// Optional target grid for CRS reprojection / arbitrary affine warps.
 #[derive(Debug, Clone)]
@@ -287,22 +191,6 @@ pub struct MinSimReport {
     pub predicted_refetches: usize,
 }
 
-/// Select the coarsest overview IFD in `cog` whose pixel scale is still `<= target_scale * 1.15`.
-pub fn select_overview(cog: &CogIndex, target_scale: f64) -> u16 {
-    let grids = SourceGrids::new(cog);
-    cog.ifds
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, _)| {
-            let grid = grids.get(idx as u16).ok()?;
-            let a = grid.pixel_to_crs;
-            let scale = a.a.hypot(a.d).max(a.b.hypot(a.e));
-            (scale > 0. && scale <= target_scale * 1.15).then_some((scale, idx as u16))
-        })
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map_or(0, |(_, idx)| idx)
-}
-
 /// Select the coarsest compatible overview IFD in `cog` for a reprojected `target` using the
 /// local Jacobian in **source IFD0 pixels per destination pixel** (CRS-agnostic: works identically
 /// for EPSG:4326 degrees, UTM meters, Albers, rotated grids, and Web Mercator `cos(lat)` stretch).
@@ -337,7 +225,7 @@ fn select_cached_overview(grids: &SourceGrids, src_crs: &CrsModel, target: &Repr
         target,
         inverse,
     };
-    let ratio = camera::target_scale(
+    let ratio = rg_georef::target_scale(
         &view,
         [0., 0., f64::from(target.width), f64::from(target.height)],
     );
@@ -355,14 +243,14 @@ struct TargetProjection<'a> {
     inverse: Affine2D,
 }
 
-impl camera::ViewProjection for TargetProjection<'_> {
+impl rg_georef::ViewProjection for TargetProjection<'_> {
     fn grid(&self) -> &GeoGrid {
         self.grid
     }
     fn forward(&self, p: [f64; 2]) -> Option<[f64; 2]> {
         let (x, y) = self.grid.project_edge(p[0], p[1]);
         let (x, y) = self.src_crs.transform_point(&self.target.dst_crs, x, y)?;
-        let x = grid::nearest_world_x(&self.target.dst_crs, x, self.center_x);
+        let x = rg_georef::nearest_world_x(&self.target.dst_crs, x, self.center_x);
         Some(self.inverse.forward(x, y).into())
     }
     fn inverse(&self, p: [f64; 2]) -> Option<[f64; 2]> {
@@ -370,25 +258,6 @@ impl camera::ViewProjection for TargetProjection<'_> {
         let (x, y) = self.target.dst_crs.transform_point(self.src_crs, x, y)?;
         Some(self.grid.unproject_in_crs(self.src_crs, x, y).into())
     }
-}
-
-fn overview_levels(grids: &SourceGrids) -> Vec<(f64, u16)> {
-    let cog = grids.cog;
-    let mut levels: Vec<_> = cog
-        .ifds
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.samples_per_pixel == cog.ifds[0].samples_per_pixel)
-        .filter_map(|(idx, _)| {
-            grids
-                .get(idx as u16)
-                .ok()
-                .map(|grid| (grid.decimation(), idx as u16))
-        })
-        .collect();
-    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
-    levels.dedup_by(|a, b| a.0 == b.0);
-    levels
 }
 
 /// Which builder produced a plan, with any plan-wide execution context.
@@ -509,7 +378,7 @@ impl Plan {
                 let cog = grids[&binding.source].cog;
                 let grid = grids[&binding.source].require(binding.source, binding.ifd)?;
                 let same_crs = (cog.geo_keys == primary_cog.geo_keys)
-                    || native::equivalent_crs(primary_cog, cog);
+                    || rg_georef::equivalent_crs(primary_cog, cog);
                 if !same_crs || !primary_grid.same_pixel_edge_grid(grid) {
                     return Err(PlanError::GridMismatch {
                         source_id: binding.source,
@@ -1060,46 +929,5 @@ impl Plan {
         };
         let pos = pb.use_positions.partition_point(|&idx| idx <= after);
         pb.use_positions.get(pos).copied().unwrap_or(usize::MAX)
-    }
-}
-
-#[cfg(test)]
-mod binding_tests {
-    use super::*;
-
-    #[test]
-    fn requests_and_physical_bindings_dedupe_by_their_own_identity() {
-        let s = SourceId(1);
-        let requests = BTreeSet::from([
-            InputBinding::auto(s, 0),
-            InputBinding::auto(s, 0),
-            InputBinding::fixed(s, 0, 0),
-            InputBinding::fixed(s, 0, 0),
-        ]);
-        // `Auto` is its own request, not an alias of IFD 0.
-        assert_eq!(
-            Vec::from_iter(requests),
-            [InputBinding::fixed(s, 0, 0), InputBinding::auto(s, 0)]
-        );
-        assert!(matches!(
-            InputBinding::auto(s, 0).resolved(),
-            Err(PlanError::UnresolvedIfd(id)) if id == s
-        ));
-
-        let physical = |ifd, band| InputBinding::fixed(s, ifd, band).resolved().unwrap();
-        let resolved = BTreeSet::from([
-            physical(1, 0),
-            ResolvedBinding {
-                source: s,
-                band: 0,
-                ifd: 1,
-            },
-            physical(0, 1),
-            physical(0, 0),
-        ]);
-        assert_eq!(
-            Vec::from_iter(resolved),
-            [physical(0, 0), physical(1, 0), physical(0, 1)]
-        );
     }
 }

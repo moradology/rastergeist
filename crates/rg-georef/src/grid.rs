@@ -1,25 +1,29 @@
 //! GeoTIFF registration and the pixel-edge coordinate system shared by all renderers.
-use super::*;
+use crate::{InputBinding, PlanError};
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::Affine2D;
+use cogzilla_tiff::CogIndex;
+use rg_core::SourceId;
 use rg_core::mercator::{WORLD, wrap_near};
-
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 
 /// A plan's canonical pixel-edge grids for one source. Fixed-level queries
 /// never need to construct the other grids in the pyramid.
-pub(super) struct SourceGrids<'a> {
-    pub(super) cog: &'a CogIndex,
+pub struct SourceGrids<'a> {
+    pub cog: &'a CogIndex,
     grids: Vec<OnceCell<Result<GeoGrid, &'static str>>>,
 }
 
 impl<'a> SourceGrids<'a> {
-    pub(super) fn new(cog: &'a CogIndex) -> Self {
+    pub fn new(cog: &'a CogIndex) -> Self {
         Self {
             cog,
             grids: (0..cog.ifds.len()).map(|_| OnceCell::new()).collect(),
         }
     }
 
-    pub(super) fn get(&self, idx: u16) -> Result<&GeoGrid, &'static str> {
+    pub fn get(&self, idx: u16) -> Result<&GeoGrid, &'static str> {
         self.grids
             .get(usize::from(idx))
             .ok_or("IFD out of range")?
@@ -28,7 +32,7 @@ impl<'a> SourceGrids<'a> {
             .map_err(|s| *s)
     }
 
-    pub(super) fn require(&self, source_id: SourceId, idx: u16) -> Result<&GeoGrid, PlanError> {
+    pub fn require(&self, source_id: SourceId, idx: u16) -> Result<&GeoGrid, PlanError> {
         if usize::from(idx) >= self.grids.len() {
             return Err(PlanError::InvalidIfd(source_id, idx));
         }
@@ -40,7 +44,7 @@ impl<'a> SourceGrids<'a> {
     }
 }
 
-pub(super) fn source_grids<'a>(
+pub fn source_grids<'a>(
     sources: &'a BTreeMap<SourceId, CogIndex>,
     inputs: &[InputBinding],
 ) -> Result<BTreeMap<SourceId, SourceGrids<'a>>, PlanError> {
@@ -57,7 +61,7 @@ pub(super) fn source_grids<'a>(
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct GeoGrid {
+pub struct GeoGrid {
     pub width: u32,
     pub height: u32,
     pub pixel_to_crs: Affine2D,
@@ -86,7 +90,7 @@ fn rescale(value: f64, from: u32, to: u32) -> f64 {
 }
 
 impl GeoGrid {
-    fn new(cog: &CogIndex, idx: usize) -> Result<Self, &'static str> {
+    pub fn new(cog: &CogIndex, idx: usize) -> Result<Self, &'static str> {
         if !matches!(cog.geo_keys.raster_type.unwrap_or(1), 1 | 2) {
             return Err("unknown GTRasterTypeGeoKey");
         }
@@ -170,7 +174,7 @@ impl GeoGrid {
         )
     }
 
-    pub(crate) fn unproject_in_crs(&self, crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
+    pub fn unproject_in_crs(&self, crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
         self.unproject(nearest_world_x(crs, x, self.center_x), y)
     }
 
@@ -226,7 +230,7 @@ pub fn source_point_to_pixel(
 }
 
 /// Choose the periodic copy closest to the footprint or viewport being projected.
-pub(super) fn nearest_world_x(crs: &CrsModel, x: f64, center: f64) -> f64 {
+pub fn nearest_world_x(crs: &CrsModel, x: f64, center: f64) -> f64 {
     let period = if crs.is_geographic() {
         360.
     } else if crs.is_web_mercator() {

@@ -44,7 +44,7 @@ const FLOOR: f64 = 1e-2;
 /// The full-resolution pixel-edge rectangle of an upper mosaic scene.
 pub(crate) struct Occluder {
     src: CrsModel,
-    grid: crate::grid::GeoGrid,
+    grid: rg_georef::GeoGrid,
     /// Conservative Mercator box of the scene's planned geometry.
     bbox: Bounds,
 }
@@ -64,7 +64,7 @@ impl Occluder {
         if bbox[0] > bbox[2] {
             return Ok(None);
         }
-        let grid = crate::grid::SourceGrids::new(cog)
+        let grid = rg_georef::SourceGrids::new(cog)
             .get(0)
             .map_err(|_| PlanError::InvalidNativeTile("missing IFD0 grid for mosaic analytics"))?
             .clone();
