@@ -567,6 +567,38 @@ fn native_camera_grid_mismatch_propagates_typed_poll_code_before_block_io() {
     assert_eq!(err.poll_code(), -2);
 }
 
+#[test]
+fn mid_query_source_replacement_fails_query_and_replaces_entry() {
+    let mut engine = Engine::new(Config::default());
+    let cog = parse_cog(GRADIENT).unwrap();
+    engine.register_source_index(SourceId(1), cog.clone());
+    let old_bounds = engine.source_bounds_3857(SourceId(1)).unwrap();
+    engine.submit_native_camera(
+        vec![binding()],
+        view(1032., 1968., 64, 64, 1.),
+        Program::compile(&Expr::band(0)).unwrap(),
+        vec![],
+    );
+    // Derive the per-source CRS cache before replacing the entry.
+    let _ = engine.inspect_point_3857(1032., 1968.);
+    let mut shifted = cog;
+    for d in std::sync::Arc::make_mut(&mut shifted.ifds) {
+        d.pixel_to_crs.c += 1000.;
+        d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+    }
+    engine.register_source_index(SourceId(1), shifted);
+    let Action::Failed { err, .. } = engine.poll(WorkBudget::UNLIMITED) else {
+        panic!("expected SourceReplaced failure");
+    };
+    assert!(matches!(
+        err,
+        rg_exec::ExecError::SourceReplaced(SourceId(1))
+    ));
+    assert!(engine.has_source_metadata(SourceId(1)));
+    assert_ne!(engine.source_bounds_3857(SourceId(1)).unwrap(), old_bounds);
+    assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
+}
+
 mod histogram;
 mod deep_zoom;
 

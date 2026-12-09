@@ -107,9 +107,7 @@ impl Engine {
         for id in metadata {
             self.discard_fetch(id, true);
         }
-        self.meta_parsers.clear();
-        self.pending_meta_sources.clear();
-        self.pending_meta_ranges.clear();
+        self.sources.drop_parsing();
     }
 
     /// Hard cancel, including detached streams still draining after query completion.
@@ -209,9 +207,7 @@ impl Engine {
         self.query = None;
         self.histogram_cache.release_leases();
         self.reset_block_uses();
-        self.meta_parsers.clear();
-        self.pending_meta_sources.clear();
-        self.pending_meta_ranges.clear();
+        self.sources.drop_parsing();
         self.discard_unissued_fetches();
         for id in self.fetches.keys().copied().collect::<Vec<_>>() {
             self.discard_fetch(id, true);

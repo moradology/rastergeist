@@ -360,9 +360,8 @@ impl Engine {
         };
         if needs_sources {
             for inp in &inputs {
-                if !self.sources.contains_key(&inp.source) {
-                    self.meta_parsers.entry(inp.source).or_default();
-                    self.pending_meta_sources.insert(inp.source);
+                if !self.sources.is_ready(inp.source) {
+                    self.sources.want_parse(inp.source);
                 }
             }
         }
@@ -419,7 +418,7 @@ impl Engine {
             failed,
         });
         if self.fetches.values().any(FetchKind::is_background) {
-            if self.pending_meta_sources.is_empty()
+            if !self.sources.any_poll_needed()
                 && self.query.as_ref().is_some_and(|q| q.failed.is_none())
             {
                 self.prepare_plan(1);
@@ -556,7 +555,7 @@ impl Engine {
                 let buf = self.take_block_buf(alloc_bytes);
                 let jpeg_tables = self
                     .sources
-                    .get(&block.key.source)
+                    .index(block.key.source)
                     .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
                 let decoder =

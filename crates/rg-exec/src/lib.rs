@@ -32,7 +32,6 @@ mod planning;
 mod query;
 use query::{deps_ready, ActiveQuery, QueryProgram, StagedView, Target, UnitState};
 mod sources;
-use sources::physical_level_boundaries;
 mod coverage;
 use coverage::{MosaicFrontier, ValidityCache};
 mod first_paint;
@@ -226,11 +225,7 @@ pub struct Engine {
     tick: u64,
 
     /// Engine-wide metadata cache & sparse parsers.
-    sources: BTreeMap<SourceId, CogIndex>,
-    level_boundaries: BTreeMap<SourceId, Vec<u64>>,
-    validators: BTreeMap<SourceId, String>,
-    meta_parsers: BTreeMap<SourceId, SparseCogParser>,
-    pending_meta_sources: BTreeSet<SourceId>,
+    sources: sources::SourceTable,
 
     /// Engine-wide decoded block cache + arena accounting + reusable buffer pools.
     blocks: BTreeMap<BlockKey, CachedBlock>,
@@ -243,7 +238,6 @@ pub struct Engine {
 
     /// Active fetches & pending actions.
     fetches: BTreeMap<FetchId, FetchKind>,
-    pending_meta_ranges: VecDeque<(SourceId, u64, u64)>,
     planned_ranges: VecDeque<CoalescedRange>,
     drain: Option<FetchId>,
     draining_enabled: bool,
@@ -266,7 +260,6 @@ pub struct Engine {
     /// Painter-ordered binding groups (one for a single layer), bottom to top.
     inspect_ctx: Option<(Vec<Vec<InputBinding>>, QueryProgram)>,
     identity_program: Program,
-    crs_cache: BTreeMap<SourceId, Option<CrsModel>>,
 }
 
 impl Engine {
@@ -280,11 +273,7 @@ impl Engine {
             next_fetch_id: 1,
             next_frag_token: 1,
             tick: 0,
-            sources: BTreeMap::new(),
-            level_boundaries: BTreeMap::new(),
-            validators: BTreeMap::new(),
-            meta_parsers: BTreeMap::new(),
-            pending_meta_sources: BTreeSet::new(),
+            sources: sources::SourceTable::default(),
             blocks: BTreeMap::new(),
             arena_used: 0,
             arena_peak: 0,
@@ -293,7 +282,6 @@ impl Engine {
             frag_buf_pool: Vec::new(),
             pool_bytes: 0,
             fetches: BTreeMap::new(),
-            pending_meta_ranges: VecDeque::new(),
             planned_ranges: VecDeque::new(),
             drain: None,
             draining_enabled: true,
@@ -307,7 +295,6 @@ impl Engine {
             warp_v_scratch: Vec::new(),
             inspect_ctx: None,
             identity_program: Program::compile(&Expr::band(0)).expect("b0 compiles"),
-            crs_cache: BTreeMap::new(),
         }
     }
 
@@ -671,15 +658,11 @@ impl Engine {
             FetchKind::CoalescedBlocks { source, start, .. } => (*source, *start),
         };
         if let Some(ref v) = meta.validator {
-            if let Some(pinned) = self.validators.get(&source) {
-                if pinned != v {
-                    return Err(ExecError::RangeContract(
-                        id,
-                        format!("source validator changed: pinned={pinned}, got={v}"),
-                    ));
-                }
-            } else {
-                self.validators.insert(source, v.clone());
+            if let Err(pinned) = self.sources.pin_validator(source, v) {
+                return Err(ExecError::RangeContract(
+                    id,
+                    format!("source validator changed: pinned={pinned}, got={v}"),
+                ));
             }
         }
         if let Some(rs) = meta.content_range_start {
@@ -780,10 +763,8 @@ impl Engine {
             buf,
             ..
         }) = self.fetches.remove(&id)
-            && let Some(parser) = self.meta_parsers.get_mut(&source)
         {
-            parser.push_chunk(offset, buf);
-            self.pending_meta_sources.insert(source);
+            self.sources.push_chunk(source, offset, buf);
         }
     }
 
@@ -854,14 +835,9 @@ impl Engine {
         }
 
         // Phase 1: Sans-IO sparse metadata discovery.
-        if !self.pending_meta_sources.is_empty() {
-            let sources: Vec<SourceId> = self.pending_meta_sources.iter().copied().collect();
-            for source in sources {
-                if self.sources.contains_key(&source) {
-                    self.pending_meta_sources.remove(&source);
-                    continue;
-                }
-                if self.pending_meta_ranges.iter().any(|r| r.0 == source)
+        if self.sources.any_poll_needed() {
+            for source in self.sources.poll_needed_ids() {
+                if self.sources.has_queued(source)
                     || self.fetches.values().any(|f| f.source() == source)
                 {
                     continue;
@@ -872,25 +848,15 @@ impl Engine {
                     .as_ref()
                     .and_then(|q| q.mosaic_slots.as_ref())
                     .map_or(budget, |s| s.probe_bytes(source, budget));
-                let Some(parser) = self.meta_parsers.get_mut(&source) else {
+                let Some(parser) = self.sources.parser_mut(source) else {
                     continue;
                 };
                 match parser.poll_parse(probe) {
                     Ok(SparseParseResult::Complete(index)) => {
-                        self.crs_cache.remove(&source);
-                        self.sources.insert(source, *index);
-                        self.meta_parsers.remove(&source);
-                        self.pending_meta_sources.remove(&source);
+                        self.sources.install(source, *index);
                     }
                     Ok(SparseParseResult::NeedsRanges(ranges)) => {
-                        self.pending_meta_sources.remove(&source);
-                        for (start, end) in ranges {
-                            let len = end.saturating_sub(start);
-                            if len == 0 {
-                                continue;
-                            }
-                            self.pending_meta_ranges.push_back((source, start, len));
-                        }
+                        self.sources.queue_ranges(source, ranges);
                     }
                     Err(e) => {
                         let qid = self.query.as_ref().unwrap().id;
@@ -904,11 +870,10 @@ impl Engine {
             }
         }
 
-        if !self.pending_meta_ranges.is_empty() {
-            if let Some(idx) =
-                self.fair_position(self.pending_meta_ranges.iter().map(|r| r.0).collect())
-            {
-                let (source, offset, len) = self.pending_meta_ranges.remove(idx).unwrap();
+        let queued = self.sources.queued_sources();
+        if !queued.is_empty() {
+            if let Some(idx) = self.fair_position(queued) {
+                let (source, offset, len) = self.sources.take_queued(idx).unwrap();
                 self.preempt_drain_for(source);
                 let id = self.alloc_fetch_id();
                 self.fetches.insert(
@@ -1285,7 +1250,7 @@ impl Engine {
                                 .range((source, start)..(source, end))
                                 .next()
                                 .is_some()
-                            || self.level_boundaries.get(&source).is_some_and(|bounds| {
+                            || self.sources.level_boundaries(source).is_some_and(|bounds| {
                                 bounds
                                     .get(bounds.partition_point(|&off| off < start))
                                     .is_some_and(|&off| off < end)

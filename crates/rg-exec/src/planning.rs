@@ -51,7 +51,7 @@ impl Engine {
                             Err(e) => break 'step Err(e),
                         },
                     };
-                    let outcome = match planner.step(&self.sources, scenes, have, budget) {
+                    let outcome = match planner.step(self.sources.indices(), scenes, have, budget) {
                         Ok(outcome) => outcome,
                         Err(e) => break 'step Err(e),
                     };
@@ -111,7 +111,7 @@ impl Engine {
                             .is_some_and(|keys| keys.contains(&t.coord()))
                     };
                     let (plan, coarse_units) = layout.schedule(
-                        &self.sources,
+                        self.sources.indices(),
                         scenes,
                         self.cfg.arena_bytes,
                         self.cfg.streaming_band_rows,
@@ -172,7 +172,7 @@ impl Engine {
                 let staged = match q.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
                     _ => rg_plan::plan_native_view_with_residency(
-                        &self.sources,
+                        self.sources.indices(),
                         &q.inputs,
                         *camera,
                         self.native_gpu_bytes,
@@ -204,7 +204,7 @@ impl Engine {
                     let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
                     if let (true, Some(program)) = (*analytics, q.program.scalar()) {
                         // Underlay tiles get empty masks, so coarse units never count.
-                        let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
+                        let masks = view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
                         let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
                             self.histogram_cache.select(
                                 &q.inputs,
@@ -223,7 +223,7 @@ impl Engine {
                     self.native_stats.proj_points = view.proj_points;
                     let resident: BTreeSet<_> = have.iter().copied().collect();
                     let plan = Plan::build_selected_native_rows(
-                        &self.sources,
+                        self.sources.indices(),
                         &q.inputs,
                         &tiles,
                         self.cfg.streaming_band_rows,
@@ -264,7 +264,7 @@ impl Engine {
                     .inputs
                     .first()
                     .filter(|_| adaptive)
-                    .and_then(|i| self.sources.get(&i.source))
+                    .and_then(|i| self.sources.index(i.source))
                 {
                     tiles.sort_by_key(|tile| {
                         let area = cog
@@ -276,7 +276,7 @@ impl Engine {
                 }
                 self.native_stats.tiles_visible = tiles.len() as u64;
                 let plan = Plan::build_native_rows(
-                    &self.sources,
+                    self.sources.indices(),
                     &q.inputs,
                     tiles,
                     have,
@@ -302,7 +302,7 @@ impl Engine {
                 reproj: Some(target),
                 ..
             } => Plan::build_reprojected_with_format(
-                &self.sources,
+                self.sources.indices(),
                 &q.inputs,
                 target,
                 q.output.format,
@@ -320,7 +320,7 @@ impl Engine {
                 .collect::<Result<Vec<_>, _>>()
                 .and_then(|inputs| {
                     Plan::build_with_format(
-                        &self.sources,
+                        self.sources.indices(),
                         &inputs,
                         *window,
                         self.cfg.streaming_band_rows,
@@ -374,11 +374,7 @@ impl Engine {
         // sparse index of physical IFD transitions for those gaps too.
         if adaptive {
             for input in &q.inputs {
-                if let Some(cog) = self.sources.get(&input.source) {
-                    self.level_boundaries
-                        .entry(input.source)
-                        .or_insert_with(|| physical_level_boundaries(cog));
-                }
+                self.sources.ensure_level_boundaries(input.source);
             }
         }
         for (key, pb) in &plan.blocks {

@@ -153,9 +153,8 @@ fn lane0(frame: &Frame, reg: usize) -> Option<f32> {
 /// the program at the first level whose covering rows are all decoded.
 #[allow(clippy::too_many_arguments)]
 fn inspect(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &crate::sources::SourceTable,
     blocks: &BTreeMap<BlockKey, CachedBlock>,
-    crs_cache: &mut BTreeMap<SourceId, Option<CrsModel>>,
     frame: &mut Frame,
     inputs: &[InputBinding],
     program: &QueryProgram,
@@ -168,15 +167,8 @@ fn inspect(
     // Each input's CRS model and point in that CRS (`None` outside the projection's domain).
     let mut points = Vec::with_capacity(inputs.len());
     for b in inputs {
-        let cog = sources.get(&b.source)?;
-        let crs = crs_cache
-            .entry(b.source)
-            .or_insert_with(|| {
-                cog.has_geo_transform()
-                    .then(|| CrsModel::from_geo_keys(&cog.geo_keys).ok())
-                    .flatten()
-            })
-            .clone();
+        let cog = sources.index(b.source)?;
+        let crs = sources.crs(b.source)?;
         let point = crs.and_then(|crs| {
             let p = CrsModel::Epsg3857.transform_point(&crs, x, y)?;
             Some((crs, p))
@@ -316,13 +308,13 @@ impl Engine {
 
     /// Whether `source`'s TIFF header has been parsed into the metadata cache.
     pub fn has_source_metadata(&self, source: SourceId) -> bool {
-        self.sources.contains_key(&source)
+        self.sources.is_ready(source)
     }
 
     /// `EPSG:3857` footprint of `source` (see [`footprint_3857`]); `None` until its metadata is
     /// loaded or if the CRS/geotransform is missing or unsupported.
     pub fn source_bounds_3857(&self, source: SourceId) -> Option<SourceBounds3857> {
-        footprint_3857(self.sources.get(&source)?)
+        footprint_3857(self.sources.index(source)?)
     }
 
     /// Evaluate the most recently submitted expression (or `b0` of the lowest loaded `SourceId`
@@ -342,7 +334,7 @@ impl Engine {
             Some((groups, program)) => (groups.as_slice(), program),
             None => {
                 fallback = (
-                    [vec![InputBinding::auto(*self.sources.keys().next()?, 0)]],
+                    [vec![InputBinding::auto(self.sources.first_ready()?, 0)]],
                     QueryProgram::Scalar(self.identity_program.clone()),
                 );
                 (fallback.0.as_slice(), &fallback.1)
@@ -355,7 +347,6 @@ impl Engine {
             let Some(mut hit) = inspect(
                 &self.sources,
                 &self.blocks,
-                &mut self.crs_cache,
                 &mut self.frame,
                 inputs,
                 program,
