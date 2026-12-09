@@ -3,9 +3,10 @@
 
 pub mod locate;
 mod lzw;
+pub mod tiff;
 mod zstd;
 
-pub use locate::{CogLocator, Locator, cog_to_image_meta};
+pub use locate::{CogLocator, Locator, OmeLocator, cog_to_image_meta};
 pub use lzw::LzwBlockDecoder;
 pub use zstd::ZstdDecoder;
 
@@ -19,7 +20,8 @@ use flate2::{Decompress, FlushDecompress, Status};
 use thiserror::Error;
 
 pub use cogzilla_codec::{
-    ByteOrder as TiffByteOrder, Compression as TiffCompression, Predictor as TiffPredictor,
+    ByteOrder as TiffByteOrder, Compression as TiffCompression, PlanarConfig as TiffPlanarConfig,
+    Predictor as TiffPredictor,
 };
 pub use cogzilla_tiff::{
     CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation,

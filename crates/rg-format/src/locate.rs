@@ -4,6 +4,7 @@
 //! variant on [`Locator`], exposing a normalized 5D [`ImageMeta`] (`[T, C, Z, Y, X]`)
 //! and resolving `(level, chunk)` to a [`BlockLoc`].
 
+pub use crate::tiff::OmeLocator;
 use cogzilla_tiff::CogIndex;
 use rg_core::{AxesDesc, BlockLoc, ImageMeta, LevelMeta, ObjectFetchMode, ObjectId};
 
@@ -99,11 +100,12 @@ pub fn cog_to_image_meta(cog: &CogIndex) -> ImageMeta {
 
 /// Monomorphic container locator enum shared by the planner and executor.
 ///
-/// New container formats (`OmeTiff`, `ZarrV2`, `ZarrV3`) plug in as additional
+/// New container formats (`ZarrV2`, `ZarrV3`) plug in as additional
 /// variants without introducing dynamic dispatch.
 #[derive(Debug, Clone)]
 pub enum Locator {
     Cog(CogLocator),
+    OmeTiff(OmeLocator),
 }
 
 impl Locator {
@@ -111,6 +113,7 @@ impl Locator {
     pub fn meta(&self) -> &ImageMeta {
         match self {
             Self::Cog(c) => c.meta(),
+            Self::OmeTiff(o) => o.meta(),
         }
     }
 
@@ -118,6 +121,7 @@ impl Locator {
     pub fn locate(&self, level: u16, chunk: u64) -> BlockLoc {
         match self {
             Self::Cog(c) => c.locate(level, chunk),
+            Self::OmeTiff(o) => o.locate(level, chunk),
         }
     }
 
@@ -125,6 +129,7 @@ impl Locator {
     pub fn as_cog(&self) -> Option<&CogIndex> {
         match self {
             Self::Cog(c) => Some(c.index()),
+            Self::OmeTiff(_) => None,
         }
     }
 }
