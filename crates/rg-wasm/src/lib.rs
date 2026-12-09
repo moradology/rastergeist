@@ -1109,6 +1109,37 @@ pub unsafe extern "C" fn rg_native_row_frontiers(
     })
 }
 
+/// Report manifest tile IDs the host dropped from the active query's mosaic
+/// manifest (`count` u32 IDs at `tiles`): coarse tiles whose padded texture
+/// exceeds the maximum texture size or that the GPU budget skipped. The
+/// engine never counts them as overlap witnesses, so lower coarse tiles
+/// waiting on them are released (and fetched) instead of cancelled. Call it
+/// once the dropped set is known, before polling again after rg_poll returned
+/// 6: before the manifest's overlap DAG can finish, so before any witness
+/// counts. Later reports are still applied. Returns 0 (recording nothing)
+/// for a stale query, a query without a mosaic manifest, an ID outside the
+/// manifest or an invalid buffer. Call it even when nothing was dropped
+/// (`count` 0, `tiles` may be null): that acknowledgment is what lets coarse
+/// tiles witness other coarse tiles. A host that never calls it (an older
+/// host) gets no coarse witnesses, so no coarse tile is cancelled.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_mosaic_drop_coarse_tiles(
+    handle: *mut EngineHandle,
+    query: u32,
+    tiles: *const u32,
+    count: u32,
+) -> u32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    let tiles = ffi_or!(h, unsafe { ffi_slice(tiles, count as usize) }, 0);
+    u32::from(h.engine.drop_mosaic_tiles(rg_core::QueryId(query), tiles))
+}
+
 /// Write [tile, first row, row count, width] after rg_poll returns 8.
 ///
 /// # Safety

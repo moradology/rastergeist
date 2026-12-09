@@ -1084,10 +1084,11 @@ export class NativeRenderer {
   }
 
   // Coarse tiles only, in painter order: a mosaic's preview below its coverage
-  // floor. Overlap proofs never cancel a coarse tile, and the worker asks for
-  // this only when no coarse tile was omitted on fine evidence and none was
-  // dropped here (coarseDropped), so no fine tile's proof is at stake and
-  // hidden coarse tiles leave no hole. Settled frames drop underlays from
+  // floor. The worker asks for this only when no coarse tile was omitted on
+  // fine evidence or cancelled through the padded screen grid (only exact
+  // coarse witnesses, valid at any size) and none was dropped here
+  // (coarseDropped), so no fine tile's proof is at stake and hidden coarse
+  // tiles leave no hole. Settled frames drop underlays from
   // drawTiles, so collect the current manifest's from residency. Fallback
   // underlays still painted stay beneath them, but only those of a view
   // `previewView(view)` certifies the same way and that lost no coarse tile.
@@ -1156,8 +1157,8 @@ export class NativeRenderer {
   }
 
   /** Install a manifest synchronously (see `manifestSteps`). */
-  manifest(bytes, fitFramebuffer, reserve = 0) {
-    for (const _ of this.manifestSteps(bytes, fitFramebuffer, reserve));
+  manifest(bytes, fitFramebuffer, reserve = 0, onDropped = null) {
+    for (const _ of this.manifestSteps(bytes, fitFramebuffer, reserve, onDropped));
   }
 
   /**
@@ -1169,17 +1170,23 @@ export class NativeRenderer {
    * WebGL drawing buffer is preserved, so the last frame stays on screen.
    * `reserve` bytes are charged on top of the current drawable, e.g. to grow
    * it to a minimum size after installation. Offscreen tiles are evicted for them.
+   * A mosaic manifest calls `onDropped(ids)` with the manifest tile IDs of
+   * every coarse tile it skips (over MAX_TEXTURE_SIZE or the GPU budget),
+   * once, before the first yield, even when it skips none (`ids` empty), so
+   * the host can tell the engine before it polls again: the engine must never
+   * count an undrawn tile as a coverage witness, and counts no coarse
+   * witness at all until the host acknowledges (rg_mosaic_drop_coarse_tiles).
    */
-  *manifestSteps(bytes, fitFramebuffer, reserve = 0) {
+  *manifestSteps(bytes, fitFramebuffer, reserve = 0, onDropped = null) {
     this.installing = true;
     try {
-      yield* this._installManifest(bytes, fitFramebuffer, reserve);
+      yield* this._installManifest(bytes, fitFramebuffer, reserve, onDropped);
     } finally {
       this.installing = false;
     }
   }
 
-  *_installManifest(bytes, fitFramebuffer, reserve = 0) {
+  *_installManifest(bytes, fitFramebuffer, reserve = 0, onDropped = null) {
     this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1282,6 +1289,10 @@ export class NativeRenderer {
     const live = this.liveViews();
     for (const v of this.coarseDroppedViews) if (!live.has(v)) this.coarseDroppedViews.delete(v);
     if (mosaic && this.skipped.size) this.coarseDroppedViews.add(this.viewSerial);
+    // Always, even with nothing dropped: the engine cannot tell an empty
+    // report from an older host's silence, and lets coarse tiles witness
+    // other coarse tiles only once acknowledged.
+    if (mosaic) onDropped?.([...this.skipped]);
     this.settled = false;
     yield;
     for (let i = 0; i < count; i++) {

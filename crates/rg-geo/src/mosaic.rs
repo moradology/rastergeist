@@ -286,6 +286,9 @@ impl SceneView {
     /// registration that hides it. Settled frames draw no underlays: a coarse
     /// upper cannot hide a fine lower. A witness with another outline counts
     /// (as a padded proof) only while both meshes' errors fit one camera pixel.
+    /// The overlap DAG applies the same level rule (`MeshLevel::may_cover`).
+    /// A coarse upper the host later drops is covered by the host's preview
+    /// rule (see [`MosaicLayout::coarse_preview`]).
     fn registered_witness(&self, tile: &TileMesh, same_grid: bool) -> Option<Witness> {
         if !same_grid || self.coverage.is_none() {
             return None;
@@ -945,7 +948,17 @@ pub struct MosaicLayout {
     /// No coarse tile is omitted on evidence other than a planned coarse tile
     /// of a higher scene on the same registration. Painting only the coarse
     /// level (a preview below the floor) then leaves no hole where a hidden
-    /// coarse tile relied on fine pixels. Overlap DAGs never cancel coarse tiles.
+    /// coarse tile relied on fine pixels. Dynamic overlap cancellation keeps
+    /// this: while it holds, a coarse tile is cancelled only by exact coarse
+    /// witnesses, never through the padded screen grid (rg-exec's frontier).
+    ///
+    /// The host may still drop the upper coarse witness of a statically
+    /// omitted coarse tile (texture size or GPU budget). The omission is final
+    /// for this manifest, but the host voids the preview of any manifest it
+    /// dropped a coarse tile from, and settled frames draw no coarse tiles:
+    /// the gap shows only in streaming frames, until fine data covers it.
+    /// Dynamic cancellations avoid even that, as the host reports its drops
+    /// before any coarse witness can count.
     pub coarse_preview: bool,
     pub view: NativeView,
     /// Painter index of each manifest tile.

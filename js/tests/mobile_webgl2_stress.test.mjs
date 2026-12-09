@@ -137,7 +137,8 @@ test("32 MiB ceiling includes transient allocations, shared geometry and LUT dur
 });
 
 // `drawFlags` rewrites the engine's rg_mosaic_draw_flags (null drops the export).
-async function worker(t, fault = {}, { drawFlags } = {}) {
+// `exports(original)` returns export overrides; an undefined value drops one.
+async function worker(t, fault = {}, { drawFlags, exports: overrides } = {}) {
   const g = gpu(fault), events = [], frames = new Map(), held = [];
   let serial = 0, hold = false;
   const scope = { location: base, postMessage: e => events.push(structuredClone(e)) };
@@ -187,15 +188,20 @@ async function worker(t, fault = {}, { drawFlags } = {}) {
     return new Response(source, { status: 206, headers: { "Content-Range": `bytes ${start}-${end-1}/${file.length}` } });
   });
   t.mock.method(performance, "addEventListener", () => {});
-  if (drawFlags !== undefined) {
+  if (drawFlags !== undefined || overrides) {
     const instantiate = WebAssembly.instantiateStreaming.bind(WebAssembly);
     t.mock.method(WebAssembly, "instantiateStreaming", async (...args) => {
       const result = await instantiate(...args);
       const exports = result.instance.exports;
-      if (!exports.rg_mosaic_draw_flags) return result;
       const wrapped = { ...exports };
-      if (drawFlags) wrapped.rg_mosaic_draw_flags = handle => drawFlags(exports.rg_mosaic_draw_flags(handle));
-      else delete wrapped.rg_mosaic_draw_flags;
+      if (drawFlags !== undefined && exports.rg_mosaic_draw_flags) {
+        if (drawFlags) wrapped.rg_mosaic_draw_flags = handle => drawFlags(exports.rg_mosaic_draw_flags(handle));
+        else delete wrapped.rg_mosaic_draw_flags;
+      }
+      for (const [name, value] of Object.entries(overrides?.(exports) ?? {})) {
+        if (value) wrapped[name] = value;
+        else delete wrapped[name];
+      }
       return { ...result, instance: { exports: wrapped } };
     });
   }
@@ -509,6 +515,107 @@ test("a repeated binding paints at its last painter index, as planned", () => {
   assert.deepEqual(r.drawTiles.map(t => t.key), ["B|0/0/0", "A|0/0/0"]);
   r.dispose();
   assert.equal(g.bytes, 0);
+});
+
+test("the renderer reports each coarse tile it drops, once, before its first yield", () => {
+  const g = gpu(), gl = g.gl;
+  const install = (cap, edit) => {
+    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+    r.layer("mosaic", "b0");
+    r.setScenes(["A", "B"]);
+    if (cap) r.byteCap = cap;
+    // Painter order: A's coarse (1) and fine (0) tiles, then B's (3, 2).
+    const bytes = mosaicManifest([{ scene: 0 }, { scene: 0, tx: 9, level: 1 },
+      { scene: 1, tx: 1 }, { scene: 1, tx: 8, level: 1 }]);
+    edit?.(new DataView(bytes.buffer));
+    const reports = [];
+    const job = r.manifestSteps(bytes, null, 0, ids => reports.push(ids));
+    assert.equal(job.next().done, false);
+    // Before any tile is created: the engine hears of it before it polls again.
+    const early = structuredClone(reports);
+    for (const _ of job);
+    return { r, early, reports };
+  };
+  // Only B's (upper) coarse tile exceeds MAX_TEXTURE_SIZE (4096 in the mock).
+  const wide = install(0, dv => dv.setUint32(32 + 88 * 3 + 16, 5000, true));
+  assert.deepEqual(wide.early, [[3]]);
+  assert.deepEqual(wide.reports, [[3]]);
+  assert.ok(wide.r.visible[1]?.tex && !wide.r.visible[3]);
+  // A budget with room for the fine tiles only skips coarse tiles lowest scene first.
+  const fine = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  fine.layer("mosaic", "b0");
+  fine.setScenes(["A", "B"]);
+  fine.manifest(mosaicManifest([{ scene: 0 }, { scene: 1, tx: 1 }]));
+  const cap = fine.gpuBytes;
+  fine.dispose();
+  const tight = install(cap);
+  assert.deepEqual(tight.early, [[1, 3]]);
+  assert.deepEqual(tight.reports, [[1, 3]]);
+  // Nothing dropped: an empty report, the acknowledgment older hosts never send.
+  const none = install(0);
+  assert.deepEqual(none.early, [[]]);
+  assert.deepEqual(none.reports, [[]]);
+  none.r.dispose();
+  for (const { r } of [wide, tight]) r.dispose();
+});
+
+test("coarse witnesses need the host's drop acknowledgment; reported drops stream the lower coarse tile", async t => {
+  // Two copies of one raster: the upper coarse tile is an exact witness for
+  // the lower one. At 128 KiB the renderer draws both, and the worker
+  // acknowledges with an empty report, so the engine cancels the lower one.
+  // At 80 KiB the planner keeps both, but the renderer, which also holds the
+  // drawable and its floor, skips both. The worker reports them before
+  // polling again, so the engine fetches the lower coarse tile rather than
+  // cancelling it behind an upper tile that is never drawn. An engine told
+  // nothing (an old host without the export) cannot tell silence from "none
+  // dropped": it never lets a coarse tile witness, so it streams both.
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const run = async (t, report, gpuBytes) => {
+    const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes };
+    delete mosaic.sources;
+    const calls = [];
+    const h = await worker(t, {}, { exports: e => ({
+      rg_mosaic_drop_coarse_tiles: report && ((handle, qid, ptr, count) => {
+        calls.push({ ptr, ids: [...new Uint32Array(e.memory.buffer, ptr, count)], views: h.count("nativeView") });
+        return e.rg_mosaic_drop_coarse_tiles(handle, qid, ptr, count);
+      }),
+    }) });
+    await h.run(mosaic);
+    await h.send({ type: "readPixels" });
+    const pixels = h.events.at(-1), done = h.events.findLast(e => e.type === "done");
+    h.lose();
+    return { calls, pixels, done };
+  };
+  const units = r => r.done.stats.unitsEmitted, rows = r => r.done.proof.rows;
+  let acked, silent, reported;
+  await t.test("acknowledged, none dropped", async t => {
+    const r = acked = await run(t, true, 128 * 1024);
+    assert.equal(r.pixels.coarseDropped, false);
+    assert.equal(r.pixels.tiles.filter(tile => tile.level === 1).length, 2, "both coarse tiles drawn");
+    // Reported while installing the manifest, before its nativeView event.
+    assert.deepEqual(r.calls, [{ ptr: 0, ids: [], views: 0 }]);
+  });
+  await t.test("silent host, none dropped", async t => {
+    const r = silent = await run(t, false, 128 * 1024);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.pixels.coarseDropped, false);
+  });
+  await t.test("reported drops", async t => {
+    const r = reported = await run(t, true, 80 * 1024);
+    assert.equal(r.pixels.coarseDropped, true, "the renderer skipped the planned underlays");
+    assert.deepEqual(r.pixels.tiles.filter(tile => tile.level === 1), []);
+    assert.equal(r.calls.length, 1, JSON.stringify(r.calls));
+    assert.equal(r.calls[0].views, 0);
+    assert.equal(r.calls[0].ids.length, 2, "both coarse tiles");
+    assert.equal(r.pixels.painted, true);
+  });
+  // Only the acknowledged empty report lets the upper coarse tile cancel the
+  // lower one; silence and reported drops both stream it in full.
+  for (const r of [silent, reported]) {
+    assert.ok(units(r) > units(acked), `${units(r)} vs ${units(acked)} units`);
+    assert.ok(rows(r) > rows(acked), `${rows(r)} vs ${rows(acked)} rows`);
+  }
+  assert.equal(units(silent), units(reported));
 });
 
 test("mosaic tiles share the ledger, key residency by scene and resolve the drawn painter", () => {
