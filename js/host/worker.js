@@ -700,6 +700,10 @@ function ensureWasm() {
       const resp = await fetch(wasmUrl);
       const { instance } = await WebAssembly.instantiateStreaming(resp, {});
       const ex = instance.exports;
+      const abi = ex.rg_abi_version?.();
+      if (abi !== 1) {
+        throw new Error(`rg_wasm ABI mismatch: expected 1, got ${abi ?? "none"} (rebuild rg_wasm.wasm)`);
+      }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const fPtr = ex.rg_alloc(32);
       const rPtr = ex.rg_alloc(40);
