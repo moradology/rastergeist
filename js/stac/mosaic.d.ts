@@ -2,11 +2,10 @@
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
  */
+import { bounds3857ToBbox4326, epsg3857ToLonLat, lonLatTo3857Clamped as lonLatTo3857 } from "../geo/mercator.js";
+import { MAX_MOSAIC_SCENES, MAX_SCENE_INPUTS } from "../limits.js";
+export { MAX_MOSAIC_SCENES, MAX_SCENE_INPUTS, bounds3857ToBbox4326, epsg3857ToLonLat, lonLatTo3857, };
 export declare const EARTH_SEARCH_V1_ENDPOINT = "https://earth-search.aws.element84.com/v1/search";
-/** Max painter scenes per mosaic; mirrors `MAX_MOSAIC_SCENES` in `js/rastergeist.js`. */
-export declare const MAX_MOSAIC_SCENES = 256;
-/** Max band inputs per mosaic scene; mirrors `MAX_SOURCES` in `js/rastergeist.js`. */
-export declare const MAX_SCENE_INPUTS = 16;
 export interface RasterBandInfo {
     nodata?: number | string | null;
     data_type?: string;
@@ -185,9 +184,6 @@ export interface BuiltMosaic {
     /** Number of scenes retained in `scenes`. */
     filteredCount: number;
 }
-export declare function lonLatTo3857(lon: number, lat: number): [number, number];
-export declare function epsg3857ToLonLat(x: number, y: number): [number, number];
-export declare function bounds3857ToBbox4326(bounds3857: readonly [number, number, number, number]): [number, number, number, number];
 export declare function bboxesIntersect(a: readonly [number, number, number, number], b: readonly [number, number, number, number]): boolean;
 export declare function bboxContains(outer: readonly [number, number, number, number], inner: readonly [number, number, number, number]): boolean;
 /**

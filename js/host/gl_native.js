@@ -1,7 +1,7 @@
+import { CAP, WORLD } from "../geo/mercator.js";
+
 // The packed manifest is little endian. World-copy selection and camera-relative
 // origins use JS doubles. Native texels stay integer words through upload and fetch.
-const CAP = Math.PI * 6378137;
-const WORLD = 2 * CAP;
 // Low words cost 8 B/vertex: 648 B for an 8-cell grid, ~0.06% of a 512² R32UI texture.
 const VERTEX_BYTES = 24; // vec2 offset high, vec2 offset low, vec2 pixel
 const BG = [0.043, 0.059, 0.090];
