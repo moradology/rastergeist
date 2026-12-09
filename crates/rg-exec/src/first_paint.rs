@@ -85,7 +85,7 @@ impl Engine {
     pub(super) fn isolate_first_paint(&mut self) {
         let Some(q) = self.query.as_ref() else { return };
         // A speculative drain does not reserve a stream. Dispatch preempts it.
-        let foreground = self.fetches.len() - usize::from(self.drain.is_some());
+        let foreground = self.fetches.len() - usize::from(self.fetches.draining().is_some());
         let spare = self
             .cfg
             .max_inflight_fetches

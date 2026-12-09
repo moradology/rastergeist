@@ -7,6 +7,11 @@ mod coalescing;
 pub use coalescing::{NetworkCost, Transport, optimize_block_ranges};
 mod network;
 pub use network::Network;
+mod fetch;
+pub use fetch::{
+    BlockShare, BlockSlice, DrainPolicy, Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable,
+    Ingest, RangeContract, ResponseMeta, demux,
+};
 
 #[cfg(test)]
 mod coalescing_tests;

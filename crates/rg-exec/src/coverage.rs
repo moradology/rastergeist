@@ -869,8 +869,8 @@ mod tests {
 
     #[test]
     fn a_block_that_fed_an_executed_unit_is_not_cancelled() {
-        use crate::retention::{DrainPolicy, RangeUse};
-        use crate::{CoalescedBlock, Config, Engine, FetchKind};
+        use crate::{CoalescedBlock, Config, Engine};
+        use rg_transport::{DrainPolicy, Fetch, FetchOwner};
         use rg_core::FetchId;
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let key = BlockKey {
@@ -909,19 +909,20 @@ mod tests {
         let id = FetchId(7);
         engine.fetches.insert(
             id,
-            FetchKind::CoalescedBlocks {
-                source: key.source,
-                start: 0,
-                cursor: 5,
-                expected_end: 10,
-                blocks: vec![CoalescedBlock {
-                    key,
-                    offset: 0,
-                    len: 10,
-                }],
-                finished: vec![false],
-                usage: RangeUse::Foreground,
-                drain_policy: DrainPolicy::default(),
+            {
+                let mut f = Fetch::blocks(
+                    key.source,
+                    0..10,
+                    vec![CoalescedBlock {
+                        key,
+                        offset: 0,
+                        len: 10,
+                    }],
+                    FetchOwner::Foreground,
+                    DrainPolicy::default(),
+                );
+                f.cursor = 5;
+                f
             },
         );
         engine.skip_units(vec![0..1]);
@@ -994,8 +995,8 @@ mod tests {
 
     #[test]
     fn dead_ranges_are_released_only_when_every_unfinished_block_is_dead() {
-        use crate::retention::{DrainPolicy, RangeUse};
-        use crate::{Action, CoalescedBlock, Config, Engine, FetchKind};
+        use crate::{Action, CoalescedBlock, Config, Engine};
+        use rg_transport::{DrainPolicy, Fetch, FetchOwner};
         use rg_core::FetchId;
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let mut engine = Engine::new(Config::default());
@@ -1044,12 +1045,10 @@ mod tests {
         q.frontier = Some(f);
         q.install_plan(plan);
         let coalesced = |start, cursor, end, blocks: &[BlockKey], finished: Vec<bool>| {
-            FetchKind::CoalescedBlocks {
-                source: keys[0].source,
-                start,
-                cursor,
-                expected_end: end,
-                blocks: blocks
+            let mut f = Fetch::blocks(
+                keys[0].source,
+                start..end,
+                blocks
                     .iter()
                     .map(|&key| CoalescedBlock {
                         key,
@@ -1057,10 +1056,16 @@ mod tests {
                         len: 10,
                     })
                     .collect(),
-                finished,
-                usage: RangeUse::Foreground,
-                drain_policy: DrainPolicy::default(),
+                FetchOwner::Foreground,
+                DrainPolicy::default(),
+            );
+            f.cursor = cursor;
+            if let rg_transport::FetchBody::Blocks { shares, .. } = &mut f.body {
+                for (share, done) in shares.iter_mut().zip(finished) {
+                    share.done = done;
+                }
             }
+            f
         };
         let id = FetchId(99);
         engine.fetches.insert(

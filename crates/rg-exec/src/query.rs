@@ -98,7 +98,6 @@ pub(crate) struct ActiveQuery {
     pub(crate) physical_offsets: BTreeSet<(SourceId, u64)>,
     /// Exclusive coarse admission limit. Zero opens admission to fine units.
     pub(crate) underlay_units: usize,
-    pub(crate) awaiting_first_headers: Option<(FetchId, usize)>,
     pub(crate) native_hist: Option<NativeHistogram>,
     pub(crate) hist_partials: BTreeMap<UnitId, Histogram>,
     pub(crate) stats: QueryStats,
@@ -538,13 +537,12 @@ impl Engine {
             prioritize_levels: false,
             physical_offsets: BTreeSet::new(),
             underlay_units: 0,
-            awaiting_first_headers: None,
             native_hist: None,
             hist_partials: BTreeMap::new(),
             stats,
             failed,
         });
-        if self.fetches.values().any(FetchKind::is_background) {
+        if self.fetches.values().any(rg_transport::Fetch::is_background) {
             if !self.sources.any_poll_needed()
                 && self.query.as_ref().is_some_and(|q| q.failed.is_none())
             {
@@ -568,7 +566,7 @@ impl Engine {
         let mut block_count = 0;
         // A speculative drain never blocks admission. dispatch_range preempts it
         // when its connection is needed.
-        let foreground = self.fetches.len().saturating_sub(usize::from(self.drain.is_some()));
+        let foreground = self.fetches.len().saturating_sub(usize::from(self.fetches.draining().is_some()));
         let max_new_fetches = self
             .cfg
             .max_inflight_fetches
@@ -746,22 +744,16 @@ impl Engine {
         // A speculative drain is preempted by the next dispatch, so only the
         // query's own GETs decide whether the coarse tail is the last one.
         let mut foreground = self.fetches.values().filter(|f| !f.is_background());
-        let (Some(FetchKind::CoalescedBlocks {
-            source,
-            start,
-            cursor,
-            expected_end,
-            ..
-        }), None) = (foreground.next(), foreground.next())
-        else {
+        let (Some(fetch), None) = (foreground.next(), foreground.next()) else {
             return false;
         };
-        cursor > start
-            && self.can_dispatch(*source)
+        fetch.shares().len() > 0
+            && fetch.cursor > fetch.range.start
+            && self.can_dispatch(fetch.source)
             && self
                 .network
-                .underlay_tail_bytes(*source)
-                .is_some_and(|limit| expected_end - cursor <= limit)
+                .underlay_tail_bytes(fetch.source)
+                .is_some_and(|limit| fetch.remaining_bytes() <= limit)
     }
 
     pub(crate) fn notify_watermark_advanced(&mut self, key: BlockKey) {

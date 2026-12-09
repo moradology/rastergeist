@@ -138,56 +138,6 @@ impl CachedBlock {
     }
 }
 
-pub(crate) enum FetchKind {
-    Metadata {
-        source: SourceId,
-        offset: u64,
-        buf: Vec<u8>,
-        len: u64,
-    },
-    /// A single HTTP range covering 1 or more coalesced blocks from the same source.
-    /// Incoming chunks are demuxed directly into each block's streaming decoder; gap bytes
-    /// are discarded in O(1) without ever being buffered.
-    CoalescedBlocks {
-        source: SourceId,
-        start: u64,
-        cursor: u64,
-        expected_end: u64,
-        blocks: Vec<CoalescedBlock>,
-        finished: Vec<bool>,
-        usage: RangeUse,
-        drain_policy: DrainPolicy,
-    },
-}
-
-impl FetchKind {
-    pub(crate) fn source(&self) -> SourceId {
-        match self {
-            Self::Metadata { source, .. } | Self::CoalescedBlocks { source, .. } => *source,
-        }
-    }
-
-    pub(crate) fn remaining_bytes(&self) -> u64 {
-        match self {
-            Self::Metadata { len, buf, .. } => len.saturating_sub(buf.len() as u64),
-            Self::CoalescedBlocks {
-                expected_end,
-                cursor,
-                ..
-            } => expected_end.saturating_sub(*cursor),
-        }
-    }
-
-    pub(crate) fn is_background(&self) -> bool {
-        matches!(
-            self,
-            Self::CoalescedBlocks {
-                usage: RangeUse::Detached,
-                ..
-            }
-        )
-    }
-}
 impl Engine {
     /// Remaining planned uses of `key` in the active query.
     pub(crate) fn remaining_uses(&self, key: &BlockKey) -> u32 {
@@ -236,61 +186,22 @@ impl Engine {
     /// Demux one chunk of a coalesced GET into each overlapping block decoder.
     /// Gap bytes are discarded in O(1).
     pub(crate) fn ingest_blocks(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
-        let (chunk_start, overlaps, background) = {
-            let Some(FetchKind::CoalescedBlocks {
-                cursor,
-                expected_end,
-                blocks,
-                finished,
-                usage,
-                ..
-            }) = self.fetches.get_mut(&id)
-            else {
-                return Ok(());
-            };
-            let chunk_start = *cursor;
-            let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
-            if chunk_end > *expected_end {
-                return Err(ExecError::RangeContract(
-                    id,
-                    "body exceeds requested range".into(),
-                ));
-            }
-            *cursor = chunk_end;
-
-            // (index, key, slice start, slice end, finishes block, finishes this GET's share)
-            let mut overlaps: Vec<(usize, BlockKey, usize, usize, bool, bool)> = Vec::new();
-            for (idx, blk) in blocks.iter().enumerate() {
-                if finished[idx] {
-                    continue;
-                }
-                let blk_start = blk.offset;
-                let blk_end = blk.offset + (blk.len as u64);
-                let ov_start = chunk_start.max(blk_start);
-                let ov_end = chunk_end.min(blk_end);
-                if ov_start < ov_end {
-                    let s = (ov_start - chunk_start) as usize;
-                    let e = (ov_end - chunk_start) as usize;
-                    let completes_now = chunk_end >= blk_end;
-                    // A first-paint prefix GET owns only part of its block.
-                    let share_done = chunk_end >= blk_end.min(*expected_end);
-                    overlaps.push((idx, blk.key, s, e, completes_now, share_done));
-                }
-            }
-            (chunk_start, overlaps, matches!(usage, RangeUse::Detached))
-        };
-
-        if !background && let Some(q) = self.query.as_mut() {
-            q.stats.bytes_ingested_blocks += chunk.len() as u64;
+        let ingest = self
+            .fetches
+            .ingest(id, chunk, self.query.is_some())
+            .map_err(|e| ExecError::RangeContract(id, e.0))?;
+        let background = self.fetches.get(&id).is_some_and(Fetch::is_background);
+        if let Some(q) = self.query.as_mut() {
+            q.stats.bytes_ingested_blocks += ingest.block_bytes;
         }
 
         let mut advanced_keys = Vec::new();
-        for (idx, key, s, e, completes_now, share_done) in overlaps {
+        for slice in ingest.slices {
             let advanced = match self.ingest_block_slice(
-                key,
-                chunk_start + s as u64,
-                &chunk[s..e],
-                completes_now,
+                slice.key,
+                slice.offset,
+                &chunk[slice.range.clone()],
+                slice.completes_block,
             ) {
                 Ok(advanced) => advanced,
                 Err(err) => {
@@ -301,13 +212,11 @@ impl Engine {
                     return Err(ExecError::Format(err));
                 }
             };
-            if share_done
-                && let Some(FetchKind::CoalescedBlocks { finished, .. }) = self.fetches.get_mut(&id)
-            {
-                finished[idx] = true;
+            if slice.finishes_share {
+                self.fetches.mark_share_done(id, slice.share);
             }
             if advanced {
-                advanced_keys.push(key);
+                advanced_keys.push(slice.key);
             }
         }
 
@@ -316,10 +225,7 @@ impl Engine {
         }
         // Once the last shared block has arrived, the rest of its coalesced GET is
         // speculative. Apply the same drain limits as at a query boundary.
-        if let Some(FetchKind::CoalescedBlocks { cursor, usage, .. }) = self.fetches.get_mut(&id)
-            && matches!(usage, RangeUse::SharedUntil(end) if *cursor >= *end)
-        {
-            *usage = RangeUse::Detached;
+        if self.fetches.release_shared_if_reached(id) {
             self.reconcile_ranges();
         }
         Ok(())
@@ -437,45 +343,37 @@ impl Engine {
         let mut unissued = Vec::new();
         let query = self.query.as_ref();
         let liveness = query.map(|q| q.units.liveness());
-        for (&id, fetch) in &mut self.fetches {
-            let FetchKind::CoalescedBlocks {
-                blocks,
-                finished,
-                cursor,
-                usage,
-                ..
-            } = fetch
-            else {
+        for (&id, fetch) in self.fetches.iter_mut() {
+            let cursor = fetch.cursor;
+            let FetchBody::Blocks { shares, owner, .. } = &mut fetch.body else {
                 continue;
             };
-            if matches!(usage, RangeUse::Detached)
-                || !blocks
+            if matches!(owner, FetchOwner::Detached | FetchOwner::Draining)
+                || !shares
                     .iter()
-                    .zip(finished.iter())
-                    .any(|(b, done)| !done && dead.contains(&b.key))
+                    .any(|s| !s.done && dead.contains(&s.block.key))
             {
                 continue;
             }
-            let live_end = blocks
+            let live_end = shares
                 .iter()
-                .zip(finished.iter())
-                .filter(|(b, done)| {
-                    !**done && liveness.is_none_or(|l| !l.cancelled(&b.key))
+                .filter(|s| {
+                    !s.done && liveness.is_none_or(|l| !l.cancelled(&s.block.key))
                 })
-                .map(|(b, _)| b.offset + u64::from(b.len))
+                .map(|s| s.block.offset + u64::from(s.block.len))
                 .max();
-            let end = match usage {
-                RangeUse::SharedUntil(end) => *end,
+            let end = match owner {
+                FetchOwner::SharedUntil(end) => *end,
                 _ => u64::MAX,
             };
             match live_end {
-                Some(live) if live > *cursor => {
+                Some(live) if live > cursor => {
                     if live < end {
-                        *usage = RangeUse::SharedUntil(live);
+                        *owner = FetchOwner::SharedUntil(live);
                     }
                 }
                 _ => {
-                    *usage = RangeUse::Detached;
+                    *owner = FetchOwner::Detached;
                     changed = true;
                     if self
                         .pending_actions
@@ -515,7 +413,7 @@ impl Engine {
             || needed > self.cfg.arena_bytes
         {
             // Reclaim the single speculative reservation before useful cached blocks.
-            if let Some(id) = self.drain {
+            if let Some(id) = self.fetches.draining() {
                 self.discard_fetch(id, true);
                 continue;
             }

@@ -25,7 +25,7 @@ use rg_plan::{
 use thiserror::Error;
 
 mod blocks;
-use blocks::{BlockState, CachedBlock, Feed, FetchKind, Residency};
+use blocks::{BlockState, CachedBlock, Feed, Residency};
 mod cache;
 mod eval;
 mod planning;
@@ -46,8 +46,8 @@ use native::{HistogramCache, NativeHistogram, SceneSlots, TileAnalytics};
 mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
-use retention::RangeUse;
 pub use rg_plan::{Camera3857, MosaicResidency, MosaicScene, NativeTileSpec};
+use rg_transport::{Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable};
 pub use rg_transport::{
     CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
     coalesce_block_ranges_where, optimize_block_ranges,
@@ -203,15 +203,7 @@ pub enum Action {
     Idle,
 }
 
-/// HTTP response header metadata checked by `Engine::response_begin` (sans-IO range contract).
-#[derive(Debug, Clone)]
-pub struct ResponseMeta {
-    pub status: u16,
-    pub content_range_start: Option<u64>,
-    pub content_range_end_inclusive: Option<u64>,
-    pub content_length: Option<u64>,
-    pub validator: Option<String>,
-}
+pub use rg_transport::ResponseMeta;
 
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
@@ -237,9 +229,8 @@ pub struct Engine {
     pool_bytes: usize,
 
     /// Active fetches & pending actions.
-    fetches: BTreeMap<FetchId, FetchKind>,
+    fetches: FetchTable,
     planned_ranges: VecDeque<CoalescedRange>,
-    drain: Option<FetchId>,
     draining_enabled: bool,
     pending_actions: VecDeque<Action>,
 
@@ -281,9 +272,8 @@ impl Engine {
             block_buf_pool: Vec::new(),
             frag_buf_pool: Vec::new(),
             pool_bytes: 0,
-            fetches: BTreeMap::new(),
+            fetches: FetchTable::default(),
             planned_ranges: VecDeque::new(),
-            drain: None,
             draining_enabled: true,
             pending_actions: VecDeque::new(),
             query: None,
@@ -360,9 +350,7 @@ impl Engine {
         header_probe_bytes: u64,
     ) {
         self.fixed_coalescing = true;
-        if let Some(q) = &mut self.query {
-            q.awaiting_first_headers = None;
-        }
+        self.fetches.clear_head_start();
         self.cfg.coalesce_max_gap_bytes = max_gap_bytes;
         self.cfg.coalesce_max_span_bytes = max_span_bytes;
         self.cfg.max_inflight_fetches = max_inflight.max(1);
@@ -632,49 +620,16 @@ impl Engine {
         &self.native_stats
     }
 
-    fn release_dispatch(&mut self, id: FetchId) {
-        if let Some(q) = &mut self.query {
-            if q.awaiting_first_headers
-                .is_some_and(|(first, _)| first == id)
-            {
-                q.awaiting_first_headers = None;
-            }
-        }
-    }
-
     /// Validate HTTP response headers against the strict range & validator-pinning contract.
     pub fn response_begin(&mut self, id: FetchId, meta: &ResponseMeta) -> Result<(), ExecError> {
-        let Some(kind) = self.fetches.get(&id) else {
-            return Ok(());
-        };
-        if meta.status != 206 {
-            return Err(ExecError::RangeContract(
-                id,
-                format!("expected HTTP 206 Partial Content, got {}", meta.status),
-            ));
+        let sources = &mut self.sources;
+        let source = self
+            .fetches
+            .response_begin(id, meta, |source, v| sources.pin_validator(source, v))
+            .map_err(|e| ExecError::RangeContract(id, e.0))?;
+        if let Some(source) = source {
+            self.network.begin(id, source);
         }
-        let (source, expected_start) = match kind {
-            FetchKind::Metadata { source, offset, .. } => (*source, *offset),
-            FetchKind::CoalescedBlocks { source, start, .. } => (*source, *start),
-        };
-        if let Some(ref v) = meta.validator {
-            if let Err(pinned) = self.sources.pin_validator(source, v) {
-                return Err(ExecError::RangeContract(
-                    id,
-                    format!("source validator changed: pinned={pinned}, got={v}"),
-                ));
-            }
-        }
-        if let Some(rs) = meta.content_range_start {
-            if rs != expected_start {
-                return Err(ExecError::RangeContract(
-                    id,
-                    format!("Content-Range start {rs} != requested {expected_start}"),
-                ));
-            }
-        }
-        self.release_dispatch(id);
-        self.network.begin(id, source);
         Ok(())
     }
 
@@ -684,15 +639,14 @@ impl Engine {
     /// block's `StreamBlockDecoder::push_bytes` and gap bytes are discarded in O(1).
     /// Blocks complete and advance row watermarks *mid-response* while later blocks are still in flight.
     pub fn ingest_bytes(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
-        self.release_dispatch(id);
         self.network.ingest(id, chunk.len());
-        let is_meta = matches!(self.fetches.get(&id), Some(FetchKind::Metadata { .. }));
-        if is_meta {
-            if let Some(FetchKind::Metadata { buf, .. }) = self.fetches.get_mut(&id) {
-                buf.extend_from_slice(chunk);
-            }
+        if self.fetches.get(&id).is_some_and(Fetch::is_metadata) {
+            let ingest = self
+                .fetches
+                .ingest(id, chunk, self.query.is_some())
+                .map_err(|e| ExecError::RangeContract(id, e.0))?;
             if let Some(q) = self.query.as_mut() {
-                q.stats.bytes_ingested_metadata += chunk.len() as u64;
+                q.stats.bytes_ingested_metadata += ingest.metadata_bytes;
             }
             return Ok(());
         }
@@ -711,38 +665,18 @@ impl Engine {
 
     /// Signal completion (or failure) of an in-flight fetch.
     pub fn fetch_end(&mut self, id: FetchId, result: Result<(), String>) {
-        self.release_dispatch(id);
-        let Some(kind) = self.fetches.get(&id) else {
+        self.fetches.mark_streaming(id);
+        let Some(fetch) = self.fetches.get(&id) else {
             return;
         };
-        let error = match (result, kind) {
-            (Err(msg), _) => Some(ExecError::FetchFailed(id, msg)),
-            (
-                Ok(()),
-                FetchKind::CoalescedBlocks {
-                    start,
-                    cursor,
-                    expected_end,
-                    ..
-                },
-            ) if cursor < expected_end => Some(ExecError::RangeContract(
-                id,
-                format!(
-                    "truncated 206 body: got {}/{} bytes",
-                    cursor.saturating_sub(*start),
-                    expected_end.saturating_sub(*start)
-                ),
-            )),
-            (Ok(()), FetchKind::CoalescedBlocks { finished, .. }) if finished.contains(&false) => {
-                Some(ExecError::RangeContract(
-                    id,
-                    "range ended with unfinished blocks".into(),
-                ))
-            }
-            _ => None,
+        let error = match result {
+            Err(msg) => Some(ExecError::FetchFailed(id, msg)),
+            Ok(()) => fetch
+                .end_error()
+                .map(|msg| ExecError::RangeContract(id, msg)),
         };
         if let Some(err) = error {
-            if !kind.is_background()
+            if !fetch.is_background()
                 && let Some(q) = self.query.as_mut()
             {
                 q.failed = Some(err);
@@ -751,20 +685,17 @@ impl Engine {
             self.discard_fetch(id, false);
             return;
         }
-        if self.drain == Some(id) {
-            self.drain = None;
-        }
         // Only complete bodies feed the per-origin bandwidth estimate.
         self.network.end(id, true);
         // ingest_bytes finalized each decoder exactly at its block boundary.
-        if let Some(FetchKind::Metadata {
+        if let Some(Fetch {
             source,
-            offset,
-            buf,
+            range,
+            body: FetchBody::Metadata { buf },
             ..
         }) = self.fetches.remove(&id)
         {
-            self.sources.push_chunk(source, offset, buf);
+            self.sources.push_chunk(source, range.start, buf);
         }
     }
 
@@ -876,15 +807,8 @@ impl Engine {
                 let (source, offset, len) = self.sources.take_queued(idx).unwrap();
                 self.preempt_drain_for(source);
                 let id = self.alloc_fetch_id();
-                self.fetches.insert(
-                    id,
-                    FetchKind::Metadata {
-                        source,
-                        offset,
-                        len,
-                        buf: Vec::with_capacity(len as usize),
-                    },
-                );
+                self.fetches
+                    .insert(id, Fetch::metadata(source, offset..offset + len));
                 self.pending_actions.push_back(Action::Fetch {
                     id,
                     source,
@@ -899,7 +823,7 @@ impl Engine {
         if self
             .fetches
             .values()
-            .any(|f| matches!(f, FetchKind::Metadata { .. }))
+            .any(Fetch::is_metadata)
         {
             return Action::Idle;
         }
@@ -987,7 +911,7 @@ impl Engine {
         });
         if is_done
             && self.planned_ranges.is_empty()
-            && self.fetches.values().all(FetchKind::is_background)
+            && self.fetches.values().all(Fetch::is_background)
         {
             let mut q = self.query.take().unwrap();
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
@@ -1060,7 +984,7 @@ impl Engine {
     /// Whether a new GET to `source` fits the global and per-origin limits.
     /// The speculative drain does not count: dispatch preempts it.
     fn can_dispatch(&self, source: SourceId) -> bool {
-        self.has_capacity(source, self.drain)
+        self.has_capacity(source, self.fetches.draining())
     }
 
     fn has_capacity(&self, source: SourceId, ignore: Option<FetchId>) -> bool {
@@ -1115,7 +1039,7 @@ impl Engine {
 
     /// Cancel the speculative drain if a foreground GET to `source` needs its slot.
     fn preempt_drain_for(&mut self, source: SourceId) {
-        if let Some(id) = self.drain
+        if let Some(id) = self.fetches.draining()
             && !self.has_capacity(source, None)
         {
             self.discard_fetch(id, true);
@@ -1133,10 +1057,8 @@ impl Engine {
     }
 
     fn dispatch_range(&mut self) -> Option<Action> {
-        let q = self.query.as_ref()?;
-        if q.awaiting_first_headers
-            .is_some_and(|(_, immediate)| immediate == 0)
-        {
+        self.query.as_ref()?;
+        if self.fetches.dispatch_gated() {
             return None;
         }
         let index = self.fair_position(self.planned_ranges.iter().map(|s| s.source).collect())?;
@@ -1172,25 +1094,21 @@ impl Engine {
         let drain_policy = self.initial_drain_policy(span.source);
         let id = self.alloc_fetch_id();
         let q = self.query.as_mut().unwrap();
-        if let Some(immediate) = head_start {
-            q.awaiting_first_headers = Some((id, immediate));
-        } else if let Some((_, immediate)) = &mut q.awaiting_first_headers {
-            *immediate -= 1;
-        }
         q.stats.http_block_fetches += 1;
-        self.fetches.insert(
-            id,
-            FetchKind::CoalescedBlocks {
-                source: span.source,
-                start: span.start,
-                cursor: span.start,
-                expected_end: span.end,
-                finished: vec![false; span.blocks.len()],
-                blocks: span.blocks,
-                usage: RangeUse::Foreground,
-                drain_policy,
-            },
+        let mut fetch = Fetch::blocks(
+            span.source,
+            span.start..span.end,
+            span.blocks,
+            FetchOwner::Foreground,
+            drain_policy,
         );
+        if head_start.is_some() {
+            self.fetches.clear_head_start();
+            fetch.phase = FetchPhase::AwaitingHeaders { head_start };
+        } else {
+            self.fetches.spend_head_start();
+        }
+        self.fetches.insert(id, fetch);
         Some(Action::Fetch {
             id,
             source: span.source,
