@@ -3,6 +3,7 @@
 //! dual output ports (display + deterministic histogram), `cogzilla-proj` reprojection,
 //! and monotone row-watermark readiness.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cogzilla_tiff::{CogIndex, SparseParseResult};
@@ -1668,7 +1669,8 @@ impl Engine {
                     // Strip validity is read from the R32UI nodata word.
                     if let Some(dag) = dag {
                         let masks = q.native_hist.as_ref().map(|h| &h.masks);
-                        let validity = &self.validity;
+                        // Lookups refresh recency, from within an `Fn` callback.
+                        let validity = RefCell::new(&mut self.validity);
                         let tiles = &layout.view.tiles;
                         let ids = &layout.scene_ids;
                         q.frontier = MosaicFrontier::new(
@@ -1681,7 +1683,7 @@ impl Engine {
                                 let s = tiles[t].tile;
                                 resident(ids[t], &s)
                                     .then(|| {
-                                        validity.get(
+                                        validity.borrow_mut().get(
                                             &scenes[ids[t]].inputs,
                                             program,
                                             (s.primary_ifd, s.tx, s.ty),
@@ -2174,6 +2176,8 @@ impl Engine {
                 }
                 q.stats.histogram = Some(merged);
             }
+            // After `finish`, which fills the leased layers.
+            self.histogram_cache.release_leases();
             self.reset_block_uses();
             q.stats.native = self.native_stats;
             return Action::Done {

@@ -532,6 +532,83 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
     assert_eq!((hit.scene, hit.valid), (0, true), "lower through upper nodata");
 }
 
+#[test]
+fn cold_mosaic_caches_the_histogram_of_every_scene() {
+    use rg_plan::{Camera3857, MosaicResidency, MosaicScene};
+    // Three abutting 32x32 one-metre grids, so every tile counts in full.
+    let mut net = SimNet::new(79, 17, 121);
+    let mut engine = Engine::new(Config::default());
+    let mut scenes = Vec::new();
+    for id in 0..3u32 {
+        let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);
+        let mut cog = parse_cog(&bytes).unwrap();
+        for d in std::sync::Arc::make_mut(&mut cog.ifds).iter_mut() {
+            d.pixel_to_crs.c += f64::from(id) * 32.;
+            d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+        }
+        engine.register_source_index(SourceId(id), cog);
+        net.add_source(SourceId(id), bytes, "v1");
+        scenes.push(MosaicScene {
+            inputs: vec![binding(id, 0)],
+            bounds: None,
+        });
+    }
+    let camera = Camera3857 {
+        bounds: [0., 0., 96., 32.],
+        width: 96,
+        height: 32,
+    };
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let mut have = MosaicResidency::new();
+    let mut run = |have: &mut MosaicResidency| {
+        engine.submit_native_mosaic_with_sketch(
+            scenes.clone(),
+            camera,
+            program.clone(),
+            have.clone(),
+            true,
+            None,
+        );
+        let mut tile_scenes = Vec::new();
+        net.drive(&mut engine, |engine, action| {
+            match action {
+                Action::NativeView(blob) => {
+                    let word = |p| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
+                    tile_scenes = (0..word(8)).map(|i| word(32 + 84 * i + 80)).collect();
+                }
+                Action::NativeStrip {
+                    tile_id,
+                    ifd,
+                    tx,
+                    ty,
+                    token,
+                    ..
+                } => {
+                    have.entry(scenes[tile_scenes[tile_id as usize]].inputs.clone())
+                        .or_default()
+                        .insert((ifd, tx, ty));
+                    engine.release(token);
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap()
+    };
+    let cold = run(&mut have);
+    assert_eq!(cold.native.tiles_scheduled, 12);
+    // Resident textures need work only for histograms missing from the cache.
+    let warm = run(&mut have);
+    assert_eq!(
+        (warm.native.tiles_scheduled, warm.http_block_fetches),
+        (0, 0)
+    );
+    assert_eq!(
+        warm.sketch.unwrap().valid_count,
+        cold.sketch.unwrap().valid_count
+    );
+}
+
 /// Four shifted 32x32 one-metre scenes registered up front (no metadata I/O).
 fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_plan::MosaicScene>, rg_plan::Camera3857) {
     let mut scenes = Vec::new();

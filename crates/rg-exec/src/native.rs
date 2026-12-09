@@ -2,7 +2,10 @@ use rg_core::{PixelFormat, SourceId};
 use rg_expr::Program;
 use rg_kernel::{DdSketch, Histogram, RgbStretch};
 use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Explicit tile request. Resident keys are scoped to the caller's expression and sources.
 #[derive(Clone, Debug)]
@@ -110,6 +113,9 @@ const HISTOGRAM_CACHE_BYTES: usize = 4 << 20;
 pub(super) struct HistogramCache {
     // A layer ID is the clock tick at which its query signature was first seen.
     layers: BTreeMap<u64, HistogramLayer>,
+    /// Layers selected by the active query. Their records outlive their tiles
+    /// until `release_leases`, so the query's `NativeHistogram` can fill them.
+    pub(super) leased: BTreeSet<u64>,
     tiles: BTreeMap<CacheKey, (Arc<TileAnalytics>, u64)>,
     lru: BTreeMap<u64, CacheKey>,
     clock: u64,
@@ -126,6 +132,7 @@ impl HistogramLayer {
 }
 
 impl HistogramCache {
+    /// Find or create the layer for a query signature and lease it.
     pub(super) fn select(
         &mut self,
         inputs: &[InputBinding],
@@ -140,20 +147,9 @@ impl HistogramCache {
                 && l.inputs == inputs
                 && l.program.same_bytecode(program)
         }) {
+            self.leased.insert(id);
             return id;
         }
-        // Drop signatures left empty by a cancelled or wholly clipped query.
-        self.layers.retain(|id, layer| {
-            let keep = self
-                .tiles
-                .range((*id, (0, 0, 0))..)
-                .next()
-                .is_some_and(|(k, _)| k.0 == *id);
-            if !keep {
-                self.bytes -= layer.bytes();
-            }
-            keep
-        });
         self.clock += 1;
         let id = self.clock;
         let layer = HistogramLayer {
@@ -165,9 +161,30 @@ impl HistogramCache {
         if layer.bytes() < HISTOGRAM_CACHE_BYTES {
             self.bytes += layer.bytes();
             self.layers.insert(id, layer);
+            self.leased.insert(id);
             self.trim();
         }
         id
+    }
+
+    /// End the active query's leases, dropping signatures it left empty
+    /// (cancelled, wholly clipped, or evicted while leased).
+    pub(super) fn release_leases(&mut self) {
+        for id in std::mem::take(&mut self.leased) {
+            if !self.has_tiles(id)
+                && let Some(layer) = self.layers.remove(&id)
+            {
+                self.bytes -= layer.bytes();
+            }
+        }
+        self.trim();
+    }
+
+    fn has_tiles(&self, id: u64) -> bool {
+        self.tiles
+            .range((id, (0, 0, 0))..)
+            .next()
+            .is_some_and(|(k, _)| k.0 == id)
     }
 
     fn cost(h: &TileAnalytics) -> usize {
@@ -205,15 +222,13 @@ impl HistogramCache {
 
     fn trim(&mut self) {
         while self.bytes > HISTOGRAM_CACHE_BYTES {
-            let (_, key) = self.lru.pop_first().unwrap();
+            // Only leased layer records may remain: they are never evicted.
+            let Some((_, key)) = self.lru.pop_first() else {
+                break;
+            };
             let (old, _) = self.tiles.remove(&key).unwrap();
             self.bytes -= Self::cost(&old);
-            if self
-                .tiles
-                .range((key.0, (0, 0, 0))..)
-                .next()
-                .is_none_or(|(k, _)| k.0 != key.0)
-            {
+            if !self.leased.contains(&key.0) && !self.has_tiles(key.0) {
                 self.bytes -= self.layers.remove(&key.0).unwrap().bytes();
             }
         }
@@ -233,6 +248,7 @@ impl HistogramCache {
                 false
             });
             self.bytes -= layer.bytes();
+            self.leased.remove(id);
             false
         });
     }
@@ -391,7 +407,7 @@ fn probe_shares(
         |a: [f64; 4], b: [f64; 4]| a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3];
     let mut shares = BTreeMap::new();
     for (scene, bounds) in &extents {
-        let mut sources = std::collections::BTreeSet::new();
+        let mut sources = BTreeSet::new();
         if let Some(b) = bounds {
             for (other, a) in &extents {
                 if a.is_some_and(|a| contains(a, *b) || contains(*b, a)) {
@@ -591,6 +607,75 @@ mod tests {
         assert!(cache.lookup(k1).is_none());
         assert!(cache.lookup(k3).is_some());
         cache.invalidate(SourceId(2));
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn trim_never_evicts_a_layer_referenced_by_a_live_native_histogram() {
+        let mut cache = HistogramCache::default();
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        let n = 300_000; // one fits, two exceed 4 MiB
+        let layer = |cache: &mut HistogramCache, id| {
+            cache.select(
+                &[InputBinding::auto(SourceId(id), 0)],
+                &program,
+                Some((0., 1., n)),
+                16,
+            )
+        };
+        let tile = NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 1, 1),
+        };
+        let analytics = || TileAnalytics {
+            histogram: Some(Histogram::new(0., 1., n)),
+            ..Default::default()
+        };
+        let a = layer(&mut cache, 1);
+        cache.insert((a, (0, 0, 0)), Arc::new(analytics()));
+        // One cached tile and one still to be computed.
+        let fresh = NativeTileSpec {
+            tile_id: 1,
+            tx: 1,
+            ..tile
+        };
+        let mut native = NativeHistogram::new(
+            vec![ClipMask::Full, ClipMask::Full],
+            &[tile, fresh],
+            &mut cache,
+            Some(a),
+        );
+        // Another layer's tile evicts every tile of `a`, but not `a` itself.
+        let b = layer(&mut cache, 2);
+        cache.insert((b, (0, 0, 0)), Arc::new(analytics()));
+        assert!(cache.lookup((a, (0, 0, 0))).is_none());
+        assert!(cache.layers.contains_key(&a));
+        // So the live reduction can still publish into it.
+        native.add_strip(fresh, 0, 1, analytics());
+        native.finish(&mut cache, &mut analytics());
+        assert!(cache.lookup((a, (0, 0, 1))).is_some());
+        assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
+        // Released, an emptied layer is dropped like any other.
+        cache.insert((b, (0, 0, 0)), Arc::new(analytics()));
+        assert!(cache.layers.contains_key(&a));
+        cache.release_leases();
+        assert!(!cache.layers.contains_key(&a));
+        assert!(cache.layers.contains_key(&b));
+    }
+
+    #[test]
+    fn selecting_a_layer_keeps_earlier_empty_leases_until_release() {
+        let mut cache = HistogramCache::default();
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        let ids = [1, 2, 3].map(|id| {
+            cache.select(&[InputBinding::auto(SourceId(id), 0)], &program, None, 16)
+        });
+        assert!(ids.iter().all(|id| cache.layers.contains_key(id)));
+        cache.release_leases();
+        assert!(cache.layers.is_empty() && cache.leased.is_empty());
         assert_eq!(cache.bytes, 0);
     }
 }

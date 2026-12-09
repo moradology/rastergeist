@@ -93,6 +93,7 @@ impl Engine {
             self.teardown_active_query();
             return;
         }
+        self.histogram_cache.release_leases();
         self.reset_block_uses();
 
         self.discard_unissued_fetches();
@@ -208,6 +209,7 @@ impl Engine {
 
     pub(super) fn teardown_active_query(&mut self) {
         self.query = None;
+        self.histogram_cache.release_leases();
         self.reset_block_uses();
         self.meta_parsers.clear();
         self.pending_meta_sources.clear();
@@ -389,6 +391,33 @@ mod tests {
             engine.limit_detached();
             assert_eq!(engine.drain, survivor);
             assert_eq!(engine.fetches.len(), 1 + usize::from(survivor.is_some()));
+        }
+    }
+
+    #[test]
+    fn every_query_exit_releases_histogram_leases() {
+        let mut engine = Engine::new(Config::default());
+        let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        let exits: [fn(&mut Engine); 4] = [
+            |e| {
+                assert!(matches!(
+                    e.poll(crate::WorkBudget::UNLIMITED),
+                    Action::Done { .. }
+                ));
+            },
+            Engine::supersede_active,
+            Engine::cancel_active,
+            |e| {
+                e.submit_probe(&[]);
+                assert!(e.histogram_cache.leased.is_empty(), "replacement");
+            },
+        ];
+        for (i, exit) in exits.into_iter().enumerate() {
+            engine.submit_probe(&[]);
+            engine.histogram_cache.select(&[], &program, None, 16);
+            assert_eq!(engine.histogram_cache.leased.len(), 1);
+            exit(&mut engine);
+            assert!(engine.histogram_cache.leased.is_empty(), "exit {i}");
         }
     }
 
