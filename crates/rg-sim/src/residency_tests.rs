@@ -32,9 +32,74 @@ struct Host {
     /// Current manifest: tile id -> (group, coord, height).
     view: BTreeMap<u32, (Group, TileCoord, u32)>,
     rows: BTreeMap<u32, u32>,
+    /// Manifest v3 executor state: last sequence number and the tiles it allocated.
+    seq: u32,
+    resident: BTreeSet<(Group, TileCoord)>,
+    evicted: usize,
+    /// `(group id, key)` as named by commands, to resolve `group` words.
+    groups: BTreeMap<u32, Group>,
 }
 
 impl Host {
+    /// Execute a v3 manifest as `gl_native.js` does and return its geometry.
+    fn execute_v3<'a>(
+        &mut self,
+        blob: &'a [u8],
+        scenes: Option<&[Group]>,
+        single: &Group,
+    ) -> &'a [u8] {
+        use rg_exec::manifest_v3::*;
+        let d = decode(blob).expect("v3 manifest");
+        assert!(d.seq > self.seq, "sequence must be strictly increasing");
+        self.seq = d.seq;
+        self.install(d.geometry, scenes, single);
+        let key = |groups: &BTreeMap<u32, Group>, g: u32, ifd: u32, tx, ty| {
+            (
+                groups[&g].clone(),
+                TileCoord {
+                    ifd: ifd as u16,
+                    tx,
+                    ty,
+                },
+            )
+        };
+        let mut rank = 0;
+        for [op, a, b, c, e] in d.commands {
+            let at = match op {
+                OP_COMMIT => 0,
+                OP_EVICT => 1,
+                _ => 2,
+            };
+            assert!(at >= rank, "commands must be COMMIT* EVICT* (SKIP|ALLOC)*");
+            rank = at;
+            match op {
+                OP_COMMIT => {
+                    let (g, coord) = key(&self.groups, a, b, c, e);
+                    if self.resident.contains(&(g.clone(), coord)) {
+                        self.complete.entry(g).or_default().insert(coord);
+                    }
+                }
+                OP_EVICT => {
+                    let (g, coord) = key(&self.groups, a, b, c, e);
+                    assert!(
+                        self.resident.remove(&(g.clone(), coord)),
+                        "evicted a tile the host never allocated"
+                    );
+                    self.complete.entry(g).or_default().remove(&coord);
+                    self.evicted += 1;
+                }
+                OP_SKIP => assert!(self.view.contains_key(&a)),
+                OP_ALLOC => {
+                    let (g, coord, _) = self.view[&a].clone();
+                    self.groups.insert(b, g.clone());
+                    self.resident.insert((g, coord));
+                }
+                _ => panic!("unknown op {op}"),
+            }
+        }
+        d.geometry
+    }
+
     fn install(&mut self, blob: &[u8], scenes: Option<&[Group]>, single: &Group) {
         let w = |i: usize| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
         let (head, stride) = if scenes.is_some() { (8, 84) } else { (0, 80) };
@@ -100,7 +165,13 @@ fn run(
     let mut strips = 0;
     let result = net.drive(engine, |e, action| {
         match action {
-            Action::NativeView(blob) => host.install(&blob, scenes, single),
+            Action::NativeView(blob) => {
+                if rg_exec::manifest_v3::decode(&blob).is_some() {
+                    host.execute_v3(&blob, scenes, single);
+                } else {
+                    host.install(&blob, scenes, single);
+                }
+            }
             Action::NativeStrip {
                 tile_id,
                 row_count,
@@ -270,4 +341,93 @@ fn mosaic_queries_with_reordered_and_dropped_scenes_match_the_ledger() {
     }
     assert!(aborted >= 1, "no query was superseded mid-stream");
     assert_eq!(engine.shadow_residency_overflows(), 0);
+}
+
+/// Manifest v3: a host that only executes Rust's commands (no eviction search of
+/// its own) stays in lockstep with the ledger across pans, zooms and superseded
+/// queries (camera), and under a budget that forces evictions (mosaic).
+#[test]
+fn manifest_v3_camera_commands_keep_a_command_only_host_in_lockstep() {
+    let single: Group = vec![InputBinding::auto(SourceId(1), 0)];
+    let mut engine = Engine::new(Config::default());
+    engine.set_manifest_version(3);
+    let mut net = SimNet::new(5, 37, 509);
+    engine.register_source_index(SourceId(1), parse_cog(GRADIENT).unwrap());
+    net.add_source(SourceId(1), GRADIENT.to_vec(), "g");
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let mut host = Host::default();
+    let sequence = [
+        (1042., 1957., 100, 1., Some(1)),
+        (1042., 1957., 100, 1., None),
+        (1090., 1957., 100, 1., None),
+        (1090., 2010., 100, 1., Some(1)),
+        (1000., 1990., 100, 1., None),
+        (1042., 1957., 300, 2., None),
+        (1042., 1957., 100, 1., Some(1)),
+        (1042., 1957., 100, 1., None),
+        (1500., 1500., 64, 8., None),
+    ];
+    let mut last = 0;
+    for (i, &(x, y, size, res, abort)) in sequence.iter().enumerate() {
+        engine.submit_native_camera(
+            single.clone(),
+            view(x, y, size, res),
+            program.clone(),
+            host.have_single(&single),
+        );
+        run(&mut engine, &mut net, &mut host, None, &single, abort);
+        assert!(host.seq > last, "step {i}: no v3 manifest");
+        last = host.seq;
+        assert_eq!(engine.shadow_residency_mismatches(), 0, "step {i}");
+        assert_eq!(engine.shadow_residency_overflows(), 0, "step {i}");
+    }
+}
+
+#[test]
+fn manifest_v3_mosaic_budget_evictions_are_executed_not_searched() {
+    let mut engine = Engine::new(Config::default());
+    engine.set_manifest_version(3);
+    let mut net = SimNet::new(9, 41, 700);
+    let mut scenes = Vec::new();
+    for id in 0..3u32 {
+        let mut cog = parse_cog(GRADIENT).unwrap();
+        for d in std::sync::Arc::make_mut(&mut cog.ifds).iter_mut() {
+            d.pixel_to_crs.c += f64::from(id) * 600.;
+            d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+        }
+        engine.register_source_index(SourceId(id), cog);
+        net.add_source(SourceId(id), GRADIENT.to_vec(), "g");
+        scenes.push(MosaicScene {
+            inputs: vec![InputBinding::auto(SourceId(id), 0)],
+            bounds: None,
+        });
+    }
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let mut host = Host::default();
+    let none = Group::new();
+    // Each scene alone, one after another, under a budget for about one and a half.
+    let mut cap = 0;
+    let mut last = 0;
+    for (i, scene) in [0usize, 1, 2, 0, 1].into_iter().enumerate() {
+        let set = [scenes[scene].clone()];
+        let groups: Vec<Group> = vec![set[0].inputs.clone()];
+        let cam = view(1042. + 600. * scene as f64, 1957., 100, 1.);
+        engine.submit_native_mosaic(
+            set.to_vec(),
+            cam,
+            program.clone(),
+            host.have_mosaic(&groups),
+        );
+        run(&mut engine, &mut net, &mut host, Some(&groups), &none, None);
+        assert!(host.seq > last, "step {i}: no v3 manifest");
+        last = host.seq;
+        if i == 0 {
+            cap = engine.shadow_gpu_bytes() * 3 / 2;
+            engine.set_native_residency_cap(cap);
+        }
+        assert_eq!(engine.shadow_residency_mismatches(), 0, "step {i}");
+        assert_eq!(engine.shadow_residency_overflows(), 0, "step {i}");
+        assert!(engine.shadow_gpu_bytes() <= cap || i == 0, "step {i}");
+    }
+    assert!(host.evicted > 0, "the budget never forced an eviction");
 }

@@ -38,6 +38,7 @@ use query::{
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
+pub mod manifest_v3;
 mod residency;
 use residency::ResidencyLedger;
 use rg_mosaic::MosaicFrontier;
@@ -253,6 +254,7 @@ pub struct Engine {
     validity: ValidityCache,
     /// Shadow of the host's native tile residency and GPU budget (decisions only).
     residency: ResidencyLedger,
+    manifest_version: u32,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -295,6 +297,7 @@ impl Engine {
             histogram_cache: HistogramCache::default(),
             validity: ValidityCache::default(),
             residency: ResidencyLedger::default(),
+            manifest_version: 2,
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -337,6 +340,18 @@ impl Engine {
     /// shadow ledger charges them against the budget as `gl_native.js` does.
     pub fn set_native_fixed_gpu_bytes(&mut self, bytes: u64) {
         self.residency.set_fixed_bytes(bytes);
+    }
+
+    /// The host renderer's real GPU budget (`byteCap`). Manifest v3 decisions are
+    /// made against it; 0 falls back to the planning budget (shadow mode).
+    pub fn set_native_residency_cap(&mut self, bytes: u64) {
+        self.residency.set_cap(bytes);
+    }
+
+    /// Manifest version for native views: 3 emits explicit `evict`/`alloc`/`commit`
+    /// commands ([`manifest_v3`]); anything else keeps the v2 blob.
+    pub fn set_manifest_version(&mut self, version: u32) {
+        self.manifest_version = version;
     }
 
     /// Camera/mosaic submits whose host `have` disagreed with the shadow
@@ -549,6 +564,14 @@ impl Engine {
     /// Planning is incremental: while a query's plan is staged, each poll
     /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
+        let action = self.poll_inner(budget);
+        if matches!(action, Action::NativeView(_)) {
+            self.residency.delivered();
+        }
+        action
+    }
+
+    fn poll_inner(&mut self, budget: WorkBudget) -> Action {
         if self.query.as_ref().is_some_and(ActiveQuery::is_failed) {
             let q = self.exit_query(QueryExit::Failed).unwrap();
             if let QueryPhase::Failed(err) = q.phase {
@@ -559,6 +582,7 @@ impl Engine {
             // A manifest for a cancelled query is never delivered.
             self.pending_actions
                 .retain(|action| !matches!(action, Action::NativeView(_)));
+            self.residency.rollback();
         }
         if let Some(act) = self.pending_actions.pop_front() {
             return act;

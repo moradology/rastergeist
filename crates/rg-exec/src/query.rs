@@ -635,6 +635,8 @@ impl Engine {
         resample: ResampleMode,
         target: Target,
     ) -> QueryId {
+        // A v3 manifest that never reached the host leaves the ledger as it was.
+        self.residency.rollback();
         self.settle_residency();
         self.compare_residency(&inputs, &program, &output, &target);
         self.detach_query();

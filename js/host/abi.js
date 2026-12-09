@@ -241,6 +241,12 @@ export class Abi {
   // ---- configuration ----------------------------------------------------------------
   setBudget(arenaBytes, bandRows) { this.run(cmd(1).u64(arenaBytes).u32(bandRows)); }
   setNativeGpuBudget(bytes) { this.run(cmd(2).u64(bytes)); }
+  /** GPU bytes the renderer holds outside tiles (LUT, drawable, ...): exact input to Rust's residency ledger. */
+  setNativeFixedGpuBytes(bytes) { this.run(cmd(37).u64(bytes)); }
+  /** The renderer's real byte cap; Manifest v3 decisions are made against it. 0 = planning budget. */
+  setNativeResidencyCap(bytes) { this.run(cmd(38).u64(bytes)); }
+  /** 3 = ordered evict/alloc/commit commands ahead of the geometry; anything else = the v2 blob. */
+  setManifestVersion(version) { this.run(cmd(39).u32(version)); }
   setTransport(source, origin, connections) { this.run(cmd(3).u32(source).u32(origin).u32(connections)); }
   observeFetch(fetchId, rttMs, startMs, endMs) {
     this.run(cmd(4).u64(fetchId).u32(rttMs).u64(startMs).u64(endMs));

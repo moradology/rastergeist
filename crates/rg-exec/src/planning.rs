@@ -110,7 +110,7 @@ impl Engine {
                             .or_else(|| planner.layout())
                             .expect("a fitted mosaic has a layout");
                         self.native_stats.observe_view(&layout.view);
-                        manifest = Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
+                        let blob = layout.view.pack_scenes(&layout.scene_ids);
                         let entries: Vec<_> = layout
                             .view
                             .tiles
@@ -121,7 +121,10 @@ impl Engine {
                                 residency::ViewEntry::from_mesh(group, m)
                             })
                             .collect();
-                        let _ = self.residency.begin_view(q.id, self.native_gpu_bytes, &entries);
+                        let cap = self.residency.cap_or(self.native_gpu_bytes);
+                        let v3 = self.manifest_version >= 3;
+                        let blob = self.residency.plan_view(q.id, cap, &entries, v3, blob);
+                        manifest = Some((0, Some(blob)));
                     }
                     if outcome.ready.is_none() {
                         stage.staged = Some(StagedView::Mosaic(planner));
@@ -240,14 +243,17 @@ impl Engine {
                     )
                     .map(|view| {
                         self.native_stats.observe_camera_view(&view);
-                        manifest = Some((view.resolved_ifd, Some(view.pack())));
+                        let blob = view.pack();
                         let group = self.residency.group(&q.inputs);
                         let entries: Vec<_> = view
                             .tiles
                             .iter()
                             .map(|m| residency::ViewEntry::from_mesh(group, m))
                             .collect();
-                        let _ = self.residency.begin_view(q.id, self.native_gpu_bytes, &entries);
+                        let cap = self.residency.cap_or(self.native_gpu_bytes);
+                        let v3 = self.manifest_version >= 3;
+                        let blob = self.residency.plan_view(q.id, cap, &entries, v3, blob);
+                        manifest = Some((view.resolved_ifd, Some(blob)));
                         if *analytics && q.program.scalar().is_some() {
                             stage.staged = Some(StagedView::Camera(view));
                             None
