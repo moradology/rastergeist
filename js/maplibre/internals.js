@@ -661,9 +661,13 @@ export class SharedTileRenderer extends NativeRenderer {
         this.byteCap = op.byteCap ?? this.byteCap;
         this.manifest(op.bytes);
         const c = op.check;
-        if (c && (c.tiles !== this.tiles.size || c.bytes !== this.bytes)) {
-          throw new MirrorDriftError(`tile cache drift: worker ${c.tiles} tiles / ${c.bytes} B, ` +
-            `host ${this.tiles.size} tiles / ${this.bytes} B`);
+        if (c) {
+          const host = { tiles: this.tiles.size, bytes: this.bytes, gpuBytes: this.gpuBytes, ifd: this.ifd ?? null };
+          const drift = Object.keys(host).filter((k) => c[k] !== host[k]);
+          if (drift.length) {
+            throw new MirrorDriftError("tile cache drift: " +
+              drift.map((k) => `${k} worker ${c[k]} / host ${host[k]}`).join(", "));
+          }
         }
         return;
       }

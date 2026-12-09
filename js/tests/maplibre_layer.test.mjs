@@ -734,6 +734,58 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.layer.onRemove(h.map, h.gl);
   });
 
+  test("webglcontextlost posts relaySuspend; setSource while lost waits for the restore", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    assert.equal(h.worker.posted.at(-1).type, "relaySuspend");
+    const posted = h.worker.posted.length;
+    h.layer.setSource({ url: "https://example.test/other.tif" });
+    assert.equal(h.worker.posted.length, posted, "nothing wakes the suspended worker");
+    h.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    const [resync, query] = h.worker.posted.slice(posted);
+    assert.deepEqual([resync.type, resync.resubmit, query.type], ["relayResync", false, "nativeTiles3857"]);
+    assert.deepEqual(query.sources, ["https://example.test/other.tif"]);
+  });
+
+  test("_fail() terminates the worker and settles pending requests; nothing is posted afterwards", async (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    const pending = h.layer.inspect([VIEW.lng, VIEW.lat], { timeoutMs: 0 });
+    h.worker.onerror({ message: "boom" });
+    assert.equal(h.worker.terminated, true);
+    assert.equal(await pending, null);
+    const posted = h.worker.posted.length;
+    await sleep(450); // past any debounced re-plan: FakeWorker throws on postMessage after terminate
+    h.map.fire("webglcontextlost");
+    h.map.fire("webglcontextrestored");
+    h.layer.setSource({ url: "https://example.test/other.tif" });
+    assert.equal(await h.layer.getSourceBounds(), null, "no wait for a worker that is gone");
+    assert.equal(h.worker.posted.length, posted);
+    assert.equal(h.layer.getTelemetry().state, "failed");
+  });
+
+  test("the manifest fingerprint covers tiles, bytes, gpuBytes and ifd, and names what drifted", (t) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    for (const field of ["tiles", "bytes", "gpuBytes", "ifd"]) {
+      const h = setup(t);
+      const errors = [];
+      h.layer.on("error", (e) => errors.push(e));
+      feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
+      const ops = h.mirror.flush({ emit() {} });
+      ops.find((op) => op.op === "manifest").check[field] += 1;
+      h.worker.emit({ type: "relay", epoch: h.init.epoch, ops, bytes: 0 });
+      h.layer.render(h.gl, h.cam.matrix);
+      assert.equal(errors.length, 1, field);
+      assert.match(errors[0].message, new RegExp(`^tile cache drift: ${field} worker \\d+ / host \\d+$`));
+      assert.match(warn.mock.calls.at(-1).arguments[0], new RegExp(field));
+      assert.ok(h.worker.last("relayResync"), "drift resynchronizes");
+    }
+  });
+
   test("a failing GLSL self-test is reported, not thrown, and leaves no GPU objects behind", (t) => {
     const errors = [];
     const gl = new MockWebGL2({ selfTestPixel: [0, 0, 0, 0] });
@@ -1008,7 +1060,7 @@ const wasmPath = [new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url),
   new URL("../../target/wasm32-unknown-unknown/release/rg_wasm.wasm", import.meta.url)].find((u) => existsSync(u));
 
 /** The real relay worker + WASM engine on seam_3857.tif, bridged to a layer on the strict GL mock. */
-async function realRelay(t, tag) {
+async function realRelay(t, tag, { interrupt = null } = {}) {
   const wasm = await readFile(wasmPath);
   const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -1026,10 +1078,25 @@ async function realRelay(t, tag) {
   // Bridge: layer <-> worker scope, asynchronously like a real MessagePort.
   const bridge = {
     onmessage: null, onerror: null, terminated: false, posted: [],
-    postMessage(msg) { this.posted.push(msg); if (!this.terminated) queueMicrotask(() => scope.onmessage({ data: msg })); },
+    postMessage(msg) {
+      // A near-zero frame slice makes the pump yield right after the manifest, before any strip.
+      if (interrupt && msg.type === "nativeTiles3857") msg = { ...msg, sliceMs: 1e-9 };
+      this.posted.push(msg);
+      if (!this.terminated) queueMicrotask(() => scope.onmessage({ data: msg }));
+    },
     terminate() { this.terminated = true; },
   };
-  scope.postMessage = (msg) => queueMicrotask(() => { if (!bridge.terminated) bridge.onmessage?.({ data: msg }); });
+  const emitted = [];
+  scope.postMessage = (msg) => {
+    emitted.push(msg);
+    if (interrupt && msg.type === "nativeView") {
+      const data = interrupt.message;
+      interrupt.mark = emitted.length;
+      interrupt = null;
+      queueMicrotask(() => { scope.onmessage({ data }); });
+    }
+    queueMicrotask(() => { if (!bridge.terminated) bridge.onmessage?.({ data: msg }); });
+  };
   const gl = new MockWebGL2({ width: 512, height: 512 });
   const map = new FakeMap({ zoom: 21 });
   // seam_3857.tif: four 32x32 tiles covering x 1000..1064 m, y 1936..2000 m (1 m pixels). The camera
@@ -1065,7 +1132,7 @@ async function realRelay(t, tag) {
     } while ((layer.getTelemetry().queuedUploads || !layer.getTelemetry().activeTiles) && performance.now() < deadline);
     return layer.getTelemetry();
   }
-  return { layer, gl, map, cam, bridge, raf, first, settle, probeAt: toLngLat(1041.5, 1957.5) };
+  return { layer, gl, map, cam, bridge, emitted, raf, first, settle, probeAt: toLngLat(1041.5, 1957.5) };
 }
 
 test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache mirrors it exactly",
@@ -1117,6 +1184,45 @@ test("end to end: relayResync after a context restore re-sends the LUT and every
     assert.equal(after.contextRestores, 1);
     const out = await layer.inspect(probeAt);
     assert.equal(out.value, out.exact.value, "restored texels match the engine");
+  });
+
+/** A real relay run that receives `message` after its manifest and before its first strip. */
+async function interruptedRelay(t, tag, message) {
+  const interrupt = { message, mark: 0 };
+  const relay = await realRelay(t, tag, { interrupt });
+  relay.layer.render(relay.gl, relay.cam.matrix);
+  const deadline = performance.now() + 3000;
+  while (!interrupt.mark && performance.now() < deadline) await sleep(1);
+  assert.ok(interrupt.mark, "the run reached its manifest");
+  await sleep(250); // beyond two pace-gate watchdog periods
+  assert.deepEqual(strips(relay.emitted), [], "no strip was relayed");
+  return { ...relay, mark: interrupt.mark };
+}
+
+const streamed = (messages) => messages.filter((m) => ["relay", "progress", "done", "error"].includes(m.type));
+const strips = (messages) => messages.flatMap((m) => (m.type === "relay" ? m.ops : [])).filter((op) => op.op === "strip");
+
+test("end to end: relayResync { resubmit: false } retires the active run; no stale strip is uploaded",
+  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
+    const { emitted, mark } = await interruptedRelay(t, "retire", { type: "relayResync", epoch: 99, resubmit: false });
+    const after = streamed(emitted.slice(mark));
+    assert.deepEqual(after.filter((m) => m.type !== "relay"), [], "no error, progress or done from the retired run");
+    // The manifest batch may still flush after the interrupt; the mirror's clear must come last.
+    assert.equal(after.flatMap((m) => m.ops.map((op) => op.op)).at(-1), "clear");
+  });
+
+test("end to end: relaySuspend stops the relay pump until relayResync restarts the query",
+  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
+    const { bridge, emitted, mark } = await interruptedRelay(t, "suspend", { type: "relaySuspend" });
+    bridge.postMessage({ ...bridge.posted.findLast((m) => m.type === "nativeTiles3857") }); // recorded, not run
+    await sleep(50);
+    assert.deepEqual(streamed(emitted.slice(mark)).filter((m) => m.type !== "relay"), []);
+    bridge.postMessage({ type: "relayResync", epoch: 99, resubmit: true });
+    const deadline = performance.now() + 3000;
+    while (!emitted.slice(mark).some((m) => m.type === "done") && performance.now() < deadline) await sleep(5);
+    assert.ok(emitted.slice(mark).some((m) => m.type === "done"));
+    assert.ok(strips(emitted.slice(mark)).length >= 4);
+    assert.ok(!emitted.some((m) => m.type === "error"));
   });
 
 // ==========================================================================================

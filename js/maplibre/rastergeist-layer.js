@@ -92,6 +92,7 @@ export class RastergeistLayer {
     this._caps = null;
     this._ready = false;
     this._lost = false;
+    this._replanOnRestore = false;
     this._failed = null;
     this._epoch = 1;
     this._queue = [];
@@ -212,17 +213,7 @@ export class RastergeistLayer {
     for (const [type, fn] of this._mapHandlers) map?.off?.(type, fn);
     this._mapHandlers = [];
     this._disposeGpu();
-    if (this._worker) {
-      this._worker.onmessage = null;
-      this._worker.onerror = null;
-      this._worker.terminate();
-      this._worker = null;
-    }
-    for (const w of this._waiters.values()) {
-      clearTimeout(w.timer);
-      w.resolve(null);
-    }
-    this._waiters.clear();
+    this._terminateWorker();
     this._queue = [];
     this._queueHead = this._queuedBytes = 0;
     this._ready = false;
@@ -270,7 +261,8 @@ export class RastergeistLayer {
     this._t.sketch = null;
     // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
     // byte window and mirror), drop the host cache, then stream the new source.
-    if (this._worker && this._ready) this._resync("source changed", false);
+    // A lost context has no cache or queue, and a resync would wake the suspended worker.
+    if (this._worker && this._ready && !this._lost) this._resync("source changed", false);
     this._plan(true);
     this._requestRepaint();
     return this;
@@ -526,6 +518,7 @@ export class RastergeistLayer {
     this._queue = [];
     this._queueHead = this._queuedBytes = this._pendingAck = 0;
     this._t.contextLosses++;
+    this._post({ type: "relaySuspend" }); // No frames, so no acks: stop streaming until the resync.
     this._emit("context", { state: "lost" });
     this._emitTelemetry();
   }
@@ -543,7 +536,11 @@ export class RastergeistLayer {
       return;
     }
     this._t.contextRestores++;
-    this._resync("context restored");
+    // A plan refused while lost means the worker's last query is stale: send a new one instead.
+    const replan = this._replanOnRestore;
+    this._replanOnRestore = false;
+    this._resync("context restored", !replan);
+    if (replan) this._plan(true);
     this._emit("context", { state: "restored" });
     this._requestRepaint();
   }
@@ -587,6 +584,13 @@ export class RastergeistLayer {
 
   _fail(error) {
     this._failed = error;
+    // Nothing will be drawn or acknowledged again: stop the worker before listeners run.
+    clearTimeout(this._planTimer);
+    this._terminateWorker();
+    this._ready = false;
+    this._queue = [];
+    this._queueHead = this._queuedBytes = this._pendingAck = 0;
+    this._t.inFlight = false;
     this._t.errors++;
     this._t.lastError = error.message;
     this._emit("error", { message: error.message, error, fatal: true });
@@ -594,6 +598,7 @@ export class RastergeistLayer {
   }
 
   _onRenderError(error) {
+    if (error instanceof MirrorDriftError) console.warn(`RastergeistLayer "${this.id}": ${error.message}`);
     this._t.errors++;
     this._t.lastError = error.message;
     this._emit("error", { message: error.message, error });
@@ -706,6 +711,7 @@ export class RastergeistLayer {
   _plan(force = false) {
     clearTimeout(this._planTimer);
     this._planTimer = 0;
+    if (this._lost) this._replanOnRestore = true;
     if (!this._ready || !this._source || !this._matrix || this._lost || this._failed) return false;
     const [width, height] = this._viewport;
     const plan = planViewport(this._matrix, width, height, { maxExtent: this._maxPitchExtent });
@@ -798,6 +804,20 @@ export class RastergeistLayer {
     });
   }
 
+  _terminateWorker() {
+    if (this._worker) {
+      this._worker.onmessage = null;
+      this._worker.onerror = null;
+      this._worker.terminate();
+      this._worker = null;
+    }
+    for (const w of this._waiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve(null);
+    }
+    this._waiters.clear();
+  }
+
   _post(msg, transfer) {
     if (!this._worker) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
@@ -821,6 +841,7 @@ export class RastergeistLayer {
 
   _whenReady(timeoutMs) {
     if (this._ready) return Promise.resolve(true);
+    if (this._failed) return Promise.resolve(false);
     return new Promise((resolve) => {
       const timer = setTimeout(() => { off(); resolve(false); }, timeoutMs);
       const off = this.on("ready", () => { clearTimeout(timer); off(); resolve(true); });

@@ -919,11 +919,12 @@ async function submit(msg) {
     restorePending = true;
     return restoreContext();
   }
-  if (contextState !== "active" || hidden) return;
+  // A suspended relay only records the query: `relayResync` restarts it.
+  if (contextState !== "active" || hidden || relay?.suspended) return;
   const epoch = generation;
   try {
     if (!wasm) await ensureWasm();
-    if (msg !== lastQuery || epoch !== generation || hidden) return;
+    if (msg !== lastQuery || epoch !== generation || hidden || relay?.suspended) return;
     if (NATIVE_TYPES.includes(msg.type) && capabilities.reason) {
       fallback(msg, capabilities.reason);
     } else runQuery(msg);
@@ -1002,7 +1003,7 @@ function reportReady(type) {
 
 function relaySink(epoch, window) {
   const sink = {
-    epoch, window, inflight: 0, ops: [], transfer: [], bytes: 0, queued: false,
+    epoch, window, inflight: 0, ops: [], transfer: [], bytes: 0, queued: false, suspended: false,
     op(op, transfer = [], bytes = 0) {
       // Count before flushing so a long synchronous pump gates mid-batch.
       this.ops.push(op);
@@ -1064,9 +1065,21 @@ self.onmessage = async (ev) => {
     if (relay.inflight <= relay.window) currentRun?.onFrame?.();
     return;
   }
+  if (relay && msg.type === "relaySuspend") {
+    // The host has no context to replay into (and will send no acks). Stop streaming until
+    // `relayResync`. Only a render run has a pace gate; a header probe may finish.
+    relay.suspended = true;
+    if (currentRun?.gate) abortActive();
+    return;
+  }
   if (relay && msg.type === "relayResync") {
     // The host lost its GPU cache (context loss, replay error). Start a new epoch from
     // an empty mirror so the engine re-emits every visible tile from its warm cache.
+    // Retire the run before clearing: its pump must not upload into the emptied mirror, and
+    // retiring finishes a half-installed manifest. `resubmit: false` also aborts its fetches.
+    if (msg.resubmit === false) abortActive();
+    else retireRun();
+    relay.suspended = false;
     relay.epoch = msg.epoch;
     relay.ops = [];
     relay.transfer = [];
