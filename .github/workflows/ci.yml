@@ -82,6 +82,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # mosaic.js and mosaic.d.ts are committed tsc output. Emit into a scratch directory so
+      # the committed files are compared, never overwritten. The install also lets the
+      # RG_TYPESCRIPT parity test in stac_catalog.test.mjs run below instead of skipping.
+      - name: Verify js/stac/mosaic.js and mosaic.d.ts match mosaic.ts
+        run: |
+          npm install --no-save --no-package-lock typescript@6.0.3
+          out=$(mktemp -d)
+          npx --no-install tsc -p js/stac/tsconfig.json --outDir "$out"
+          diff -u js/stac/mosaic.js "$out/mosaic.js"
+          diff -u js/stac/mosaic.d.ts "$out/mosaic.d.ts"
       # Every node:test suite (worker, wheel, fetch timing, geometry cache) drives the
       # built dist/ bundle and real WASM. Suites without a node:test import are WebGL2
       # page scripts for Playwright, so they are left out.
