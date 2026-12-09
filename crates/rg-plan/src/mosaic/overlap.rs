@@ -1,5 +1,6 @@
 //! Conservative footprints in the coordinate system of the packed display mesh.
 use super::{Camera3857, MeshLevel, Point, TileMesh};
+use crate::cover::{OcclusionRule, SeamEdges, neighbours};
 use rg_core::Rect;
 use rg_core::mercator::{WORLD, extend, touches};
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,18 +217,11 @@ impl TileFootprint {
     }
 }
 
-type Edge = ([u64; 2], [u64; 2]);
-
-fn edge_key(a: Point, b: Point) -> (Edge, i64) {
-    let (a, b) = (a.map(f64::to_bits), b.map(f64::to_bits));
-    if a < b { ((a, b), 1) } else { ((b, a), -1) }
-}
-
 #[derive(Default)]
 struct Outline {
     // Oppositely oriented edges with bit-identical positions cancel exactly,
     // including tile seams. Values carry the screen endpoints in key order.
-    edges: BTreeMap<Edge, (i64, [Point; 2])>,
+    edges: SeamEdges<[u64; 2], Point>,
     pad: Point,
 }
 
@@ -235,17 +229,11 @@ impl Outline {
     fn add(&mut self, tri: &Triangle) {
         for i in 0..3 {
             let j = (i + 1) % 3;
-            let (edge, sign) = edge_key(tri.pos[i], tri.pos[j]);
-            let screen = if sign > 0 {
-                [tri.xy[i], tri.xy[j]]
-            } else {
-                [tri.xy[j], tri.xy[i]]
-            };
-            let entry = self.edges.entry(edge).or_insert((0, screen));
-            entry.0 += sign;
-            if entry.0 == 0 {
-                self.edges.remove(&edge);
-            }
+            self.edges.add(
+                tri.pos[i].map(f64::to_bits),
+                tri.pos[j].map(f64::to_bits),
+                [tri.xy[i], tri.xy[j]],
+            );
         }
         for k in 0..2 {
             self.pad[k] = self.pad[k].max(tri.pad[k]);
@@ -255,7 +243,7 @@ impl Outline {
     fn interior(self) -> ScreenMask {
         let mut barriers = ScreenMask::default();
         let mut crossings = vec![[0i64; GRID + 1]; GRID];
-        for (count, [a, b]) in self.edges.into_values() {
+        for (count, [a, b]) in self.edges.into_edges() {
             barriers.outer(&[a, b], self.pad);
             for (y, row) in crossings.iter_mut().enumerate() {
                 let mid = y as f64 + 0.5;
@@ -458,41 +446,30 @@ fn exact_regions(meshes: &[TileMesh], tiles: &mut [TileFootprint]) -> Vec<Vec<Ex
             Rect::new(0, 0, spec.valid_rect.width(), spec.valid_rect.height()),
         )];
         let mut needed = lower.raster_cells.clone();
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let (Some(x), Some(y)) = (
-                    spec.tx.checked_add_signed(dx),
-                    spec.ty.checked_add_signed(dy),
-                ) else {
-                    continue;
-                };
-                let Some(&n) = positions.get(&(lower.scene, spec.primary_ifd, x, y)) else {
-                    continue;
-                };
-                let neighbour = &tiles[n];
-                // Under minification the taps reach past the first texel.
-                let band = |size: u32, reach: u32, delta| match delta {
-                    -1 => (size.saturating_sub(reach), size),
-                    1 => (0, reach.min(size)),
-                    _ => (0, size),
-                };
-                let [rx, ry] = neighbour.gutter_reach;
-                let (x0, x1) = band(neighbour.spec.valid_rect.width(), rx, dx);
-                let (y0, y1) = band(neighbour.spec.valid_rect.height(), ry, dy);
-                let gutter = neighbour.invalid_cells(Rect::new(x0, y0, x1, y1));
-                if !gutter.empty() {
-                    // The host may draw below half the camera resolution
-                    // (framebuffer budget), where taps reach farther still.
-                    // A congruent witness must therefore cover the whole
-                    // neighbour.
-                    let r = neighbour.spec.valid_rect;
-                    regions.push((n, Rect::new(0, 0, r.width(), r.height())));
-                    for (row, mask) in needed.0.iter_mut().zip(gutter.0) {
-                        *row |= mask;
-                    }
+        for (dx, dy, x, y) in neighbours(spec.tx, spec.ty) {
+            let Some(&n) = positions.get(&(lower.scene, spec.primary_ifd, x, y)) else {
+                continue;
+            };
+            let neighbour = &tiles[n];
+            // Under minification the taps reach past the first texel.
+            let band = |size: u32, reach: u32, delta| match delta {
+                -1 => (size.saturating_sub(reach), size),
+                1 => (0, reach.min(size)),
+                _ => (0, size),
+            };
+            let [rx, ry] = neighbour.gutter_reach;
+            let (x0, x1) = band(neighbour.spec.valid_rect.width(), rx, dx);
+            let (y0, y1) = band(neighbour.spec.valid_rect.height(), ry, dy);
+            let gutter = neighbour.invalid_cells(Rect::new(x0, y0, x1, y1));
+            if !gutter.empty() {
+                // The host may draw below half the camera resolution
+                // (framebuffer budget), where taps reach farther still.
+                // A congruent witness must therefore cover the whole
+                // neighbour.
+                let r = neighbour.spec.valid_rect;
+                regions.push((n, Rect::new(0, 0, r.width(), r.height())));
+                for (row, mask) in needed.0.iter_mut().zip(gutter.0) {
+                    *row |= mask;
                 }
             }
         }
@@ -693,8 +670,10 @@ impl OverlapDagBuilder {
             for (tri, indices) in tile.triangles.iter().zip(mesh.indices.chunks_exact(3)) {
                 let shared = std::array::from_fn(|i| {
                     let j = (i + 1) % 3;
-                    let (edge, sign) = edge_key(tri.pos[i], tri.pos[j]);
-                    if outline.edges.get(&edge).map(|e| e.0) != Some(sign) {
+                    let net = outline
+                        .edges
+                        .net(tri.pos[i].map(f64::to_bits), tri.pos[j].map(f64::to_bits));
+                    if net != 1 {
                         return false;
                     }
                     let packed = |idx: u16| {
@@ -818,7 +797,7 @@ impl PartialDag {
         let lower_scene = self.dag.tiles[l].scene;
         let lower_level = self.dag.tiles[l].level;
         for (&(s, level), inside) in &self.dag.interiors {
-            if s > lower_scene && level.may_cover(lower_level) {
+            if s > lower_scene && OcclusionRule::Witness.admits(level, lower_level) {
                 exposed.subtract(inside);
             }
         }
@@ -827,7 +806,7 @@ impl PartialDag {
         }
         for u in (l + 1)..self.dag.tiles.len() {
             if self.dag.tiles[u].scene > lower_scene
-                && self.dag.tiles[u].level.may_cover(lower_level)
+                && OcclusionRule::Witness.admits(self.dag.tiles[u].level, lower_level)
                 && self.dag.tiles[u]
                     .needed_cells
                     .intersects(&self.dag.tiles[l].needed_cells)

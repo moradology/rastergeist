@@ -3,6 +3,7 @@ use super::*;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 mod overlap;
 pub use overlap::{OverlapDag, OverlapDagBuilder, ScreenMask};
+use crate::cover::{Conservativeness, OcclusionRule, Seam, SeamEdges, mesh_box};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -101,9 +102,7 @@ fn opaque(cog: &CogIndex) -> bool {
 type Point = [f64; 2];
 
 fn mesh_bounds(mesh: &TileMesh) -> Bounds {
-    let [x, y] = mesh.origin;
-    let [l, b, r, t] = mesh.bounds.map(f64::from);
-    [x + l, y + b, x + r, y + t]
+    mesh_box(mesh, Conservativeness::Vertices)
 }
 
 /// Boundaries of the *fine* mesh. Match edges by native pixel topology; a
@@ -116,7 +115,7 @@ struct Coverage {
 
 impl Coverage {
     fn new(view: &NativeView, camera: Camera3857) -> Self {
-        let mut edges = BTreeMap::new();
+        let mut edges = SeamEdges::default();
         let mut barriers = Vec::new();
         let mut barrier = |a: Point, b: Point| {
             barriers.push([
@@ -142,18 +141,20 @@ impl Coverage {
             for tri in m.indices.chunks_exact(3) {
                 let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| vertices[usize::from(i)]);
                 for ((u, p), (v, q)) in [(a, b), (b, c), (c, a)] {
-                    if let Some((prev_q, prev_p)) = edges.remove(&(v, u)) {
-                        if p != prev_p || q != prev_q {
-                            barrier(p, q);
-                            barrier(prev_p, prev_q);
+                    match edges.add_unique(u, v, [p, q]) {
+                        Seam::Open => {}
+                        Seam::Cancelled { prev, new } => {
+                            if prev != new {
+                                barrier(new[0], new[1]);
+                                barrier(prev[0], prev[1]);
+                            }
                         }
-                    } else if let Some((old_p, old_q)) = edges.insert((u, v), (p, q)) {
-                        barrier(old_p, old_q);
+                        Seam::Stacked([old_p, old_q]) => barrier(old_p, old_q),
                     }
                 }
             }
         }
-        for (a, b) in edges.into_values() {
+        for (_, [a, b]) in edges.into_edges() {
             barrier(a, b);
         }
         Self {
@@ -229,9 +230,7 @@ impl SceneView {
             c.covers(&self.view, mesh_bounds(tile))
                 || (same_grid
                     && self.view.tiles.iter().any(|upper| {
-                        // Settled frames draw no underlays: a coarse upper
-                        // cannot hide a fine lower.
-                        (upper.level == MeshLevel::Fine || tile.level == MeshLevel::Underlay)
+                        OcclusionRule::Geometric.admits(upper.level, tile.level)
                             && upper.tile.coord() == tile.tile.coord()
                     }))
         })
@@ -1269,7 +1268,7 @@ mod tests {
         let (rx, ry) = (120_000. / 256., 120_000. / 256.);
         let mut bowed = 0;
         for mesh in &layout.view.tiles {
-            let b = camera::footprint_bounds(mesh, camera);
+            let b = mesh_box(mesh, Conservativeness::Footprint(camera));
             let v = mesh_bounds(mesh);
             assert!(b[0] <= v[0] - mesh.error * rx && b[2] >= v[2] + mesh.error * rx);
             assert!(b[1] <= v[1] - mesh.error * ry && b[3] >= v[3] + mesh.error * ry);

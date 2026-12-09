@@ -12,6 +12,7 @@ use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 
 mod camera;
+mod cover;
 pub use camera::{
     Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel, MeshTopology,
     MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,

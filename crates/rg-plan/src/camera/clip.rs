@@ -304,7 +304,7 @@ fn tile_mask(
                 && (x1 - x0 >= WORLD || (x0..=x1).contains(&wrap_near(x, mid, WORLD)))
         })
     };
-    let bbox = std::array::from_fn(|i| mesh.origin[i % 2] + f64::from(mesh.bounds[i]));
+    let bbox = crate::cover::mesh_box(mesh, crate::cover::Conservativeness::Vertices);
     let pad = camera
         .resolution()
         .map(|s| 0.5 * s + 8. * f64::EPSILON * WORLD);

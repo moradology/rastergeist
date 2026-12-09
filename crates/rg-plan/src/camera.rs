@@ -12,7 +12,7 @@ pub use clip::{ClipMask, ClipRows};
 pub(crate) use clip::clip_masks;
 pub(crate) use occlusion::{Occluder, exclude_occluded};
 #[cfg(test)]
-pub(crate) use occlusion::{exclude_occluded_reference, footprint_bounds};
+pub(crate) use occlusion::exclude_occluded_reference;
 mod mesh;
 pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileMesh};
 
@@ -38,7 +38,7 @@ impl Camera3857 {
         }))
     }
 
-    fn resolution(self) -> Point {
+    pub(crate) fn resolution(self) -> Point {
         [
             (self.bounds[2] - self.bounds[0]) / f64::from(self.width),
             (self.bounds[3] - self.bounds[1]) / f64::from(self.height),
@@ -554,10 +554,10 @@ pub enum MeshLevel {
 }
 
 impl MeshLevel {
-    /// A data-dependent witness must belong to the same rendering stage.
-    /// In particular, coarse fill cannot wait for fine data across scenes.
+    /// Whether a data-dependent witness at `self` may stand in for `lower`
+    /// ([`OcclusionRule::Witness`](cover::OcclusionRule::Witness)).
     pub fn may_cover(self, lower: Self) -> bool {
-        self == lower
+        cover::OcclusionRule::Witness.admits(self, lower)
     }
 }
 
@@ -976,23 +976,15 @@ fn level_meshes(
             let mut kept: BTreeSet<_> = tiles.iter().map(|t| (t.tile.tx, t.tile.ty)).collect();
             let mut gutters = BTreeSet::new();
             for t in &tiles {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let (Some(x), Some(y)) = (
-                            t.tile.tx.checked_add_signed(dx),
-                            t.tile.ty.checked_add_signed(dy),
-                        ) else {
-                            continue;
-                        };
-                        if !kept.contains(&(x, y))
-                            && regions
-                                .iter()
-                                .any(|(xs, ys)| xs.contains(&x) && ys.contains(&y))
-                            && c.needs_gutter(t, dx, dy)
-                        {
-                            kept.insert((x, y));
-                            gutters.insert((x, y));
-                        }
+                for (dx, dy, x, y) in cover::neighbours(t.tile.tx, t.tile.ty) {
+                    if !kept.contains(&(x, y))
+                        && regions
+                            .iter()
+                            .any(|(xs, ys)| xs.contains(&x) && ys.contains(&y))
+                        && c.needs_gutter(t, dx, dy)
+                    {
+                        kept.insert((x, y));
+                        gutters.insert((x, y));
                     }
                 }
             }
