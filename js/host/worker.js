@@ -15,6 +15,7 @@ import { SCALES, TAP_LEVELS, initialQuality, reduceQuality } from "./quality.js"
 import { FrameClock } from "./frame_clock.js";
 import { Patches } from "./patches.js";
 import { Abi, AbiError, MOSAIC_COARSE_PREVIEW, MOSAIC_NEEDS_DRAW_FLOOR } from "./abi.js";
+import { cameraIntersects } from "../geo/mercator.js";
 
 
 const timings = timingTracker(performance);
@@ -272,24 +273,6 @@ function meetsFloor(plan = display.plan) {
 function retractLabels() {
   display.labelsPainted = false;
   self.postMessage({ type: "manifestLabels", labels: [] });
-}
-// rg_core's Camera3857::intersects: the camera clipped to the Mercator cap and reduced to at
-// most two pieces in [-CAP, CAP], against periodic bounds `b`.
-function cameraIntersects([x0, y0, x1, y1], b) {
-  const CAP = Math.PI * 6378137, WORLD = 2 * CAP;
-  const lo = Math.max(y0, -CAP), hi = Math.min(y1, CAP);
-  if (lo >= hi) return false;
-  let pieces;
-  if (x1 - x0 >= WORLD) pieces = [[-CAP, lo, CAP, hi]];
-  else {
-    let x = x0 % WORLD;
-    x = x >= CAP ? x - WORLD : x < -CAP ? x + WORLD : x;
-    const end = x + (x1 - x0);
-    pieces = [[x, lo, Math.min(end, CAP), hi]];
-    if (end > CAP) pieces.push([-CAP, lo, end - WORLD, hi]);
-  }
-  return pieces.some(p => b[1] <= p[3] && b[3] >= p[1] &&
-    Math.ceil((p[0] - b[2]) / WORLD) <= Math.floor((p[2] - b[0]) / WORLD));
 }
 // The manifest just installed now paints: it brings its plan's floor.
 function displayPlan(plan) {

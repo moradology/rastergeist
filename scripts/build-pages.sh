@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 ./scripts/build-wasm.sh
 
 rm -rf dist
-mkdir -p dist/host dist/stac dist/maplibre dist/wasm dist/fixtures
+mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
 
 cp js/demo/map.html dist/index.html
 cp js/demo/index.html dist/stream.html
@@ -14,7 +14,9 @@ cp js/demo/maplibre.html dist/maplibre.html
 cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts js/maplibre/internals.js js/maplibre/internals.d.ts dist/maplibre/
 cp js/host/worker.js dist/host/worker.js
 cp js/rastergeist.js js/rastergeist.d.ts dist/
+cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
 cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
+cp js/host/gl/programs.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js dist/host/gl/
 cp js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
@@ -32,7 +34,7 @@ for p in [Path("dist/index.html"), Path("dist/stream.html"), Path("dist/stac-mos
     p.write_text(s)
 r = Path("dist/rastergeist.js")
 rs = r.read_text()
-for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js"]:
+for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./geo/mercator.js"]:
     assert f'"{a}"' in rs, a
     rs = rs.replace(f'"{a}"', f'"{a}?v={v}"')
 r.write_text(rs)
@@ -46,10 +48,28 @@ w = Path("dist/host/worker.js")
 ws = w.read_text()
 for module in ["gl_native.js", "fetch_timing.mjs", "scheduler.js", "relay.js",
                "quality.js", "frame_clock.js", "patches.js", "abi.js"]:
+    assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
+assert '"../geo/mercator.js"' in ws, "worker mercator import"
+ws = ws.replace('"../geo/mercator.js"', f'"../geo/mercator.js?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
 w.write_text(ws)
+# Nested modules: every relative import of the shared Mercator math and the host/gl
+# submodules is cache-busted, and must exist (a renamed import fails the build here).
+for path, modules in [
+    (Path("dist/host/gl_native.js"), ["../geo/mercator.js", "./gl/programs.js", "./gl/manifest_codec.js",
+                                      "./gl/coverage.js", "./gl/pan_cache.js"]),
+    (Path("dist/host/gl/pan_cache.js"), ["../../geo/mercator.js", "./programs.js", "./coverage.js"]),
+    (Path("dist/host/gl/coverage.js"), ["../../geo/mercator.js"]),
+    (Path("dist/maplibre/internals.js"), ["../geo/mercator.js"]),
+    (Path("dist/stac/mosaic.js"), ["../geo/mercator.js"]),
+]:
+    text = path.read_text()
+    for module in modules:
+        assert f'"{module}"' in text, (path, module)
+        text = text.replace(f'"{module}"', f'"{module}?v={v}"')
+    path.write_text(text)
 PY
 
 echo "Built static GitHub Pages bundle in dist/ (v=${VER}):"
-ls -lh dist dist/host dist/stac dist/wasm
+ls -lh dist dist/host dist/host/gl dist/geo dist/stac dist/wasm
