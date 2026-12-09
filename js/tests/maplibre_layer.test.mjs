@@ -1406,3 +1406,130 @@ test("SwiftShader WebGL2 pixel oracle: premultiplied opacity, nodata/unarrived t
     assert.ok(near(h.discreteWest, [128, 128, 128, 255]) && near(h.discreteEast, [128, 128, 128, 255]),
       "categorical rasters are never hillshaded");
   });
+
+describe("P2-PR-06 layer hardening", () => {
+  const SKETCH = (p2, p98) => ({ valid: 100, invalid: 0, min: 0, max: 50, mean: 20, stddev: 5, p2, p50: 20, p98, bins: [1] });
+  const OTHER = "https://example.test/other.tif";
+
+  test("setSource() is atomic: a rejected candidate changes nothing and cannot be activated by a pan", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const before = h.layer.getSource(), style = h.layer.getStyle(), posts = h.worker.posted.length;
+    assert.throws(() => h.layer.setSource({ url: OTHER, range: [9, 2], colormap: "magma" }), RangeError);
+    assert.throws(() => h.layer.setSource({ url: OTHER, colormap: "nope-not-a-map" }));
+    assert.deepEqual(h.layer.getSource(), before);
+    assert.deepEqual(h.layer.getStyle(), style);
+    assert.equal(h.worker.posted.length, posts, "nothing posted (no resync, no plan)");
+    h.layer._plan(true);
+    assert.deepEqual(h.worker.last("nativeTiles3857").sources, before.urls);
+  });
+
+  test("setRange('auto') during a newer plan never applies the previous plan's sketch", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const a = h.worker.last("nativeTiles3857").viewportId;
+    h.worker.emit({ type: "done", viewportId: a, sketch: SKETCH(1, 9), stats: {} });
+    h.layer._plan(true); // plan B starts
+    const b = h.worker.last("nativeTiles3857").viewportId;
+    h.layer.setRange("auto");
+    assert.equal(h.layer.getStyle().autoRange, true, "still armed");
+    assert.deepEqual(h.layer.getStyle().range, [0, 4000], "A's range was not applied");
+    h.worker.emit({ type: "done", viewportId: b, sketch: SKETCH(2, 8), stats: {} });
+    assert.deepEqual(h.layer.getStyle().range, [2, 8]);
+    assert.equal(h.layer.getStyle().autoRange, false);
+  });
+
+  test("switching source while context-lost: the old plan's done cannot bake its range into the new source", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan(true);
+    const old = h.worker.last("nativeTiles3857").viewportId;
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    h.layer.setSource({ url: OTHER, range: "auto" });
+    h.worker.emit({ type: "done", viewportId: old, sketch: SKETCH(1, 9), stats: {} });
+    h.worker.emit({ type: "progress", viewportId: old, bytesIn: 77, httpGets: 3 });
+    assert.deepEqual(h.layer.getStyle().range, [0, 4000]);
+    assert.equal(h.layer.getStyle().autoRange, true);
+    assert.equal(h.layer.getTelemetry().sketch, null);
+    assert.equal(h.layer.getTelemetry().bytesFetched, 0, "stale progress ignored");
+    h.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    const q = h.worker.last("nativeTiles3857");
+    assert.deepEqual(q.sources, [OTHER]);
+    h.worker.emit({ type: "done", viewportId: q.viewportId, sketch: SKETCH(3, 4), stats: {} });
+    assert.deepEqual(h.layer.getStyle().range, [3, 4]);
+  });
+
+  test("a relay startup failure is terminal: the layer fails and detaches its worker", (t) => {
+    const h = setup(t, { ready: false });
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e));
+    h.worker.emit({ type: "error", message: "Relay init failed: no wasm", fatal: true, startup: true });
+    assert.equal(h.layer.getTelemetry().state, "failed");
+    assert.equal(h.worker.terminated, true);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].fatal, true);
+  });
+
+  test("even an unflagged pre-ready error is terminal", (t) => {
+    const h = setup(t, { ready: false });
+    h.worker.emit({ type: "error", message: "Relay init failed: x" });
+    assert.equal(h.layer.getTelemetry().state, "failed");
+    assert.equal(h.worker.terminated, true);
+  });
+
+  test("a pending readiness wait settles when startup fails", async (t) => {
+    const h = setup(t, { ready: false });
+    const wait = h.layer._whenReady(60000);
+    h.worker.emit({ type: "error", message: "WASM init failed", fatal: true });
+    assert.equal(await wait, false);
+  });
+
+  test("transport death settles probe waiters too", async (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    const probe = h.layer.getSourceBounds({ timeoutMs: 0 });
+    h.worker.onerror({ message: "boom" });
+    assert.equal(await probe, null);
+    assert.equal(h.layer._waiters.size, 0);
+  });
+
+  test("recovery keeps its attempt count across replayed manifests: a manifest-then-bad-strip loop is fatal", (t) => {
+    const h = setup(t);
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e));
+    const [tile] = tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom), nx: 1, ny: 1 });
+    const bad = { op: "strip", desc: [1, 9, 0, 9, 9, 0, 1, 64, 64, 3], values: new Uint32Array(64) };
+    let epoch = h.init.epoch, resyncs = 0;
+    const mirror = h.mirror; // its manifest sequence keeps advancing, so each replayed manifest applies
+    for (let i = 0; i < 8 && h.layer.getTelemetry().state !== "failed"; i++) {
+      feed(mirror, [tile], { style: i === 0 });
+      const manifest = mirror.flush({ emit() {} }).filter((op) => op.op === "manifest");
+      h.worker.emit({ type: "relay", epoch, ops: [...manifest, bad], bytes: 0 });
+      h.layer.render(h.gl, h.cam.matrix);
+      const r = h.worker.last("relayResync");
+      if (r && r.epoch !== epoch) { epoch = r.epoch; resyncs++; }
+    }
+    assert.equal(h.layer.getTelemetry().state, "failed");
+    assert.ok(resyncs <= 3, `gave up after ${resyncs} resyncs`);
+  });
+
+  test("a recovery that applies and draws a replayed batch ends cleanly (streak resets)", (t) => {
+    const h = setup(t);
+    const tiles = tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) });
+    h.worker.emit({ type: "relay", epoch: h.init.epoch, bytes: 0, ops: [
+      { op: "strip", desc: [1, 9, 0, 9, 9, 0, 1, 64, 64, 3], values: new Uint32Array(64) }] });
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.layer._recovery?.attempt, 1);
+    const epoch = h.worker.last("relayResync").epoch;
+    const mirror = relayMirror(h.init.capabilities, epoch);
+    feed(mirror, tiles);
+    h.worker.emit({ type: "relay", epoch, ops: mirror.flush({ emit() {} }), bytes: 0 });
+    drain(h);
+    assert.equal(h.layer._recovery, null);
+    assert.notEqual(h.layer.getTelemetry().state, "failed");
+  });
+});

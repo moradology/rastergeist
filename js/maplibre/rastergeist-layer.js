@@ -92,6 +92,7 @@ export class RastergeistLayer {
     this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
     this._listeners = new Map();
     this._source = null;
+    this._sourceRev = 0; // advanced whenever a source change is accepted, even while context-lost
     const cmap = normalizeColormap(o.colormap ?? o.ramp ?? "viridis", { discrete: o.discrete });
     const rgb = o.rgb !== undefined && o.rgb !== null && o.rgb !== false;
     // RGB strips carry no viewport sketch, so "auto" cannot apply: 8-bit stretch by default.
@@ -101,6 +102,8 @@ export class RastergeistLayer {
       colormap: cmap.name, vmin: range.vmin ?? 0, vmax: range.vmax ?? 1, autoRange: range.auto,
       resample: normalizeResample(o.filter ?? o.resample ?? "bilinear"),
     };
+    // Range intent: manual | awaitingSketch(rev) | applied(rev, range). `_style.autoRange` mirrors "awaiting".
+    this._range = range.auto ? { kind: "awaitingSketch", rev: this._sourceRev } : { kind: "manual" };
     this._opacity = 1;
     this.setOpacity(o.opacity ?? 1);
     this._hillshade = normalizeHillshade(DEFAULT_HILLSHADE, o.hillshade ?? { enabled: false });
@@ -131,11 +134,13 @@ export class RastergeistLayer {
     this._lastPlan = null;
     this._seq = 0;
     this._viewportId = 0;
+    this._planRev = 0; // source revision the latest plan (`_viewportId`) was built for
+    this._sketchStamp = null; // { rev, viewportId } of `_t.sketch`
+    this._recovery = null; // { epoch, attempt } while replaying after a failed batch
     this._waiters = new Map();
     this._mapHandlers = [];
     this._lastEmit = -Infinity;
     this._stats = null;
-    this._errorStreak = 0;
     this._t = {
       bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
       repaintsRequested: 0, plans: 0, contextLosses: 0, contextRestores: 0, resyncs: 0, errors: 0,
@@ -231,7 +236,10 @@ export class RastergeistLayer {
     this._guard.save();
     try {
       if (pending) this._drainUploads();
-      if (this._renderer && renderer.drawTiles.length) flashing = this._draw(m, width, height);
+      if (this._renderer && renderer.drawTiles.length) {
+        flashing = this._draw(m, width, height);
+        this._noteHealthy();
+      }
     } catch (error) {
       this._onRenderError(error);
     } finally {
@@ -277,28 +285,33 @@ export class RastergeistLayer {
    * Resident tiles of the previous source are evicted; the new one streams immediately.
    */
   setSource(source) {
+    // Validate the whole candidate (source, colormap, filter, range) into locals first: a throw
+    // leaves the layer exactly as it was.
     const next = normalizeSource(source);
     const wasRgb = Boolean(this._source?.rgb);
-    this._source = next;
+    let colormap = null, resample = null, range = null;
     if (source && typeof source === "object") {
       if (source.colormap !== undefined || source.ramp !== undefined) {
-        Object.assign(this._style, this._colormapStyle(source.colormap ?? source.ramp, source));
+        colormap = this._colormapStyle(source.colormap ?? source.ramp, source);
       }
       if (source.filter !== undefined || source.resample !== undefined) {
-        this._style.resample = normalizeResample(source.filter ?? source.resample);
+        resample = normalizeResample(source.filter ?? source.resample);
       }
       // Range: an explicit `range` wins. Without one, RGB sources stretch [0, 255]; a scalar source
       // keeps the current scalar stretch, or goes "auto" when switching away from RGB.
-      let range;
       if (source.range !== undefined) range = normalizeRange(source.range);
       else if (next.rgb) range = normalizeRange(RGB_DEFAULT_RANGE);
-      else if (wasRgb || this._style.autoRange) range = normalizeRange("auto");
-      if (range) {
-        this._style.autoRange = !next.rgb && range.auto;
-        if (!range.auto) Object.assign(this._style, { vmin: range.vmin, vmax: range.vmax });
-      }
+      else if (wasRgb || this._range.kind === "awaitingSketch") range = normalizeRange("auto");
     }
+    // Commit.
+    this._source = next;
+    this._sourceRev++;
+    if (colormap) Object.assign(this._style, colormap);
+    if (resample !== null) this._style.resample = resample;
+    if (range) this._setRange(next.rgb || !range.auto ? { kind: "manual" } : { kind: "awaitingSketch", rev: this._sourceRev }, range);
+    else if (this._range.kind === "awaitingSketch") this._range = { kind: "awaitingSketch", rev: this._sourceRev };
     this._t.sketch = null;
+    this._sketchStamp = null;
     // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
     // byte window and residency ledger), drop the host cache, then stream the new source.
     // A lost context has no cache or queue, and a resync would wake the suspended worker.
@@ -306,6 +319,25 @@ export class RastergeistLayer {
     this._plan(true);
     this._requestRepaint();
     return this;
+  }
+
+  /** Commit a range intent (`state`) and, for a fixed range, its values. */
+  _setRange(state, range) {
+    this._range = state;
+    this._style.autoRange = state.kind === "awaitingSketch";
+    if (state.kind === "manual" && !range.auto) Object.assign(this._style, { vmin: range.vmin, vmax: range.vmax });
+  }
+
+  /** The sketch of the current source's latest completed plan, or null. */
+  _currentSketch() {
+    const k = this._sketchStamp;
+    return k && k.rev === this._sourceRev && k.viewportId === this._viewportId ? this._t.sketch : null;
+  }
+
+  /** A render-scoped worker message belongs to the latest plan of the current source. */
+  _isCurrent(m, strict) {
+    if (m.viewportId === undefined) return !strict;
+    return m.viewportId === this._viewportId && this._planRev === this._sourceRev;
   }
 
   /** Current source (normalized URLs and expression). */
@@ -335,13 +367,14 @@ export class RastergeistLayer {
   /** Stretch: `setRange(min, max)`, `setRange([min, max])` or `setRange("auto")` (viewport P2–P98). */
   setRange(min, max) {
     const range = normalizeRange(max === undefined ? min : [min, max]);
-    this._style.autoRange = range.auto;
     if (range.auto) {
-      if (this._t.sketch) this._applyAutoRange(this._t.sketch);
+      this._setRange({ kind: "awaitingSketch", rev: this._sourceRev }, range);
+      // Only a sketch of the current source's latest plan may apply; otherwise wait for its `done`.
+      const sketch = this._currentSketch();
+      if (sketch) this._applyAutoRange(sketch);
       return this;
     }
-    this._style.vmin = range.vmin;
-    this._style.vmax = range.vmax;
+    this._setRange({ kind: "manual" }, range);
     if (this._source?.rgb) this._plan(true); // RGB stretch is baked into RGBA8 strips by the worker.
     else this._sendStyle({ vmin: range.vmin, vmax: range.vmax });
     return this;
@@ -640,7 +673,10 @@ export class RastergeistLayer {
     this._t.errors++;
     this._t.lastError = error.message;
     this._emit("error", { message: error.message, error });
-    if (++this._errorStreak > 3) {
+    // The attempt count survives replayed manifests: only a batch that applies *and draws*
+    // (see `_noteHealthy`) ends the recovery.
+    const attempt = (this._recovery?.attempt ?? 0) + 1;
+    if (attempt > 3) {
       this._fail(new Error(`Tile cache could not be resynchronized: ${error.message}`));
       return;
     }
@@ -648,6 +684,7 @@ export class RastergeistLayer {
     this._queue = [];
     this._queueHead = this._queuedBytes = 0;
     this._resync(error.message);
+    this._recovery = { epoch: this._epoch, attempt };
   }
 
   /**
@@ -656,6 +693,7 @@ export class RastergeistLayer {
    * residency ledger. `resubmit` re-runs its last query; `false` when the caller posts a new one.
    */
   _resync(reason, resubmit = true) {
+    this._recovery = null; // a deliberate resync (source change, context restore) is not a retry
     this._epoch++;
     this._queue = [];
     this._queueHead = this._queuedBytes = this._pendingAck = 0;
@@ -673,7 +711,7 @@ export class RastergeistLayer {
     const renderer = this._renderer, gl = this._gl;
     this._guard.prepareUploads();
     gl.activeTexture(gl.TEXTURE0);
-    let bytes = 0, ops = 0;
+    let bytes = 0, ops = 0, strips = 0;
     while (this._queueHead < this._queue.length) {
       if (ops > 0 && (bytes >= budget.bytes || performance.now() - start >= budget.ms)) break;
       const item = this._queue[this._queueHead];
@@ -682,7 +720,7 @@ export class RastergeistLayer {
       this._pendingAck += item.wire;
       renderer.apply(item.op);
       if (item.op.op === "strip") this._t.strips++;
-      if (item.op.op === "manifest") this._errorStreak = 0;
+      if (item.op.op === "strip") strips++;
       bytes += item.cost;
       ops++;
     }
@@ -693,11 +731,19 @@ export class RastergeistLayer {
       this._queue = this._queue.slice(this._queueHead);
       this._queueHead = 0;
     }
+    const rec = this._recovery;
+    if (strips && rec && rec.epoch === this._epoch) rec.sawStrip = true;
     const t = this._t;
     t.uploadedBytes += bytes;
     t.uploadedOps += ops;
     t.maxUploadBytesPerFrame = Math.max(t.maxUploadBytesPerFrame, bytes);
     t.lastUploadMs = performance.now() - start;
+  }
+
+  /** Recovery ends only once a replayed strip applied, the queue drained and a frame drew. */
+  _noteHealthy() {
+    const rec = this._recovery;
+    if (rec && rec.epoch === this._epoch && rec.sawStrip && this._queueHead >= this._queue.length) this._recovery = null;
   }
 
   _draw(m, width, height) {
@@ -757,6 +803,7 @@ export class RastergeistLayer {
     const key = plan.bounds.map((v) => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
     if (!force && key === this._lastPlan) return false;
     this._lastPlan = key;
+    this._planRev = this._sourceRev;
     this._lastPlanAt = performance.now();
     const s = this._source, st = this._style;
     const msg = {
@@ -814,6 +861,7 @@ export class RastergeistLayer {
     this._style.vmin = sketch.p2;
     this._style.vmax = sketch.p98;
     this._style.autoRange = false;
+    this._range = { kind: "applied", rev: this._sourceRev, range: [sketch.p2, sketch.p98] };
     this._sendStyle({ vmin: sketch.p2, vmax: sketch.p98 });
     return true;
   }
@@ -881,8 +929,10 @@ export class RastergeistLayer {
     if (this.ready) return Promise.resolve(true);
     if (this._failed) return Promise.resolve(false);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => { off(); resolve(false); }, timeoutMs);
-      const off = this.on("ready", () => { clearTimeout(timer); off(); resolve(true); });
+      const done = (ok) => { clearTimeout(timer); off(); offErr(); resolve(ok); };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      const off = this.on("ready", () => done(true));
+      const offErr = this.on("error", (e) => { if (e?.fatal) done(false); });
     });
   }
 
@@ -915,17 +965,18 @@ export class RastergeistLayer {
         break;
       }
       case "nativeView":
-        if (m.viewportId !== this._viewportId) return; // superseded plan
+        if (!this._isCurrent(m, true)) return; // superseded plan or source
         t.inFlight = true;
         this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
         break;
       case "progress":
+        if (!this._isCurrent(m, false)) return;
         this._run = { bytes: m.bytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
         this._emit("progress", m);
         break;
       case "done": {
         // A late result must neither end the current plan nor restretch it.
-        if (m.viewportId !== this._viewportId) return;
+        if (!this._isCurrent(m, true)) return;
         t.done++;
         t.inFlight = false;
         this._run = { bytes: m.totalBytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
@@ -934,7 +985,9 @@ export class RastergeistLayer {
           ifd: m.stats?.resolvedIfd ?? null };
         if (m.sketch) {
           t.sketch = { ...m.sketch, bins: [...(m.sketch.bins ?? [])], rampColors: m.rampColors ?? [] };
-          if (this._style.autoRange) this._applyAutoRange(m.sketch);
+          this._sketchStamp = { rev: this._sourceRev, viewportId: m.viewportId };
+          const r = this._range;
+          if (r.kind === "awaitingSketch" && r.rev === this._sourceRev) this._applyAutoRange(m.sketch);
         }
         this._emit("done", m);
         this._emitTelemetry();
@@ -945,6 +998,7 @@ export class RastergeistLayer {
       case "nativeStyled":
         // Refused before the first plan: the next plan carries the style.
         if (m.applied === false) return;
+        if (!this._isCurrent(m, false)) return;
         if (t.sketch && m.bins) t.sketch = { ...t.sketch, bins: [...m.bins], rampColors: m.rampColors ?? t.sketch.rampColors };
         this._emit("styled", m);
         break;
@@ -960,7 +1014,12 @@ export class RastergeistLayer {
       }
       case "error":
         // Errors without a viewportId (worker init) belong to no plan and always surface.
-        if (m.viewportId !== undefined && m.viewportId !== this._viewportId) return;
+        if (m.viewportId !== undefined && !this._isCurrent(m, true)) return;
+        // A pre-ready failure (relay/WASM startup) or an explicit fatal one is terminal.
+        if (m.viewportId === undefined && (m.fatal === true || this._state === "starting" || this._state === "starting-lost")) {
+          this._fail(new Error(m.message));
+          return;
+        }
         t.errors++;
         t.inFlight = false;
         t.lastError = m.message;

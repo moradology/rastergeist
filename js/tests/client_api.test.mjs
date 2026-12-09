@@ -1058,3 +1058,81 @@ describe("custom COG helpers", () => {
     assert.equal(parseHashState("#scene=tilted").cog, null);
   });
 });
+
+describe("revision-scoped messages, ready flush order and transport death", () => {
+  test("a delayed nativeView of a superseded render cannot flip the mode back to native", async () => {
+    const { client, worker } = await readyClient();
+    const a = client.requestRender({ ...BASE, mode: "native" }).renderId;
+    const b = client.requestRender({ ...BASE, bounds: [0, 0, 50, 50], mode: "patches" }).renderId;
+    assert.notEqual(a, b);
+    worker.emit({ type: "nativeView", viewportId: a, qid: 1 });
+    assert.equal(client.mode, "patches");
+    assert.equal(client.lastRenderOpts.mode, "patches");
+  });
+
+  test("a delayed error of a superseded render keeps the newer render's dedup key and rejects no waiters", async () => {
+    const { client, worker } = await readyClient();
+    const events = [];
+    client.on("error", (m) => events.push(m));
+    const a = client.requestRender({ ...BASE }).renderId;
+    client.requestRender({ ...BASE, bounds: [0, 0, 50, 50] });
+    worker.emit({ type: "error", viewportId: a, message: "stale" });
+    assert.equal(client.requestRender({ ...BASE, bounds: [0, 0, 50, 50] }).status, "deduped");
+    assert.deepEqual(events, [], "a superseded render's error is not surfaced");
+    // The current render's own error still clears the key.
+    worker.emit({ type: "error", viewportId: client.renderId, message: "real" });
+    assert.equal(client.requestRender({ ...BASE, bounds: [0, 0, 50, 50] }).status, "submitted");
+  });
+
+  test("stale done/progress/styled/mode messages are dropped; worker-wide errors still surface", async () => {
+    const { client, worker } = await readyClient();
+    const seen = [];
+    for (const e of ["done", "progress", "styled", "error"]) client.on(e, () => seen.push(e));
+    const a = client.requestRender({ ...BASE, mode: "native" }).renderId;
+    client.requestRender({ ...BASE, bounds: [0, 0, 50, 50], mode: "native" });
+    worker.emit({ type: "done", viewportId: a, sketch: { valid: 1, invalid: 0, p2: 0, p98: 1, bins: [1] }, stats: {} });
+    worker.emit({ type: "progress", viewportId: a });
+    worker.emit({ type: "nativeStyled", viewportId: a, applied: true, bins: [1] });
+    worker.emit({ type: "mode", mode: "patches", viewportId: a });
+    assert.deepEqual(seen, []);
+    assert.equal(client.mode, "native");
+    assert.equal(client.sketch, null);
+    worker.emit({ type: "error", message: "worker-wide" });
+    assert.deepEqual(seen, ["error"]);
+  });
+
+  test("a setStyle() inside a ready listener is ordered after the queued initial render", async () => {
+    const { client, worker } = makeClient();
+    const p = client.init(new MockOffscreen());
+    client.render({ ...BASE, mode: "native" });
+    client.on("ready", () => client.setStyle({ vmax: 5 }));
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await p;
+    const types = worker.posted.map((m) => m.type);
+    assert.deepEqual(types, ["init", "nativeTiles3857", "nativeStyle"]);
+  });
+
+  test("a synchronous postMessage failure leaves no dedup key: the retry posts", async () => {
+    const { client, worker } = await readyClient();
+    const real = worker.postMessage.bind(worker);
+    let fail = true;
+    worker.postMessage = (msg, t) => { if (fail && msg.type === "nativeTiles3857") throw new Error("DataCloneError"); real(msg, t); };
+    const before = client.renderId;
+    assert.throws(() => client.requestRender({ ...BASE }), /DataCloneError/);
+    assert.equal(client.renderId, before, "no render id was consumed");
+    fail = false;
+    assert.equal(client.requestRender({ ...BASE }).status, "submitted");
+  });
+
+  test("a post-ready worker error settles pixel, inspect and probe waiters", async () => {
+    const { client, worker } = await readyClient();
+    const probe = client.probe?.(["https://example.com/a.tif"]);
+    const inspect = client.inspect(1, 2, { timeoutMs: 0 });
+    const outcomes = [probe, inspect].filter(Boolean).map((p) => p.then(() => "resolved", (e) => e.message));
+    worker.fail("boom");
+    const results = await Promise.all(outcomes);
+    for (const r of results) assert.match(r, /boom/);
+    assert.equal(client._probeWaiters.size, 0);
+    assert.equal(client._inspectWaiters.size, 0);
+  });
+});
