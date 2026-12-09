@@ -121,7 +121,7 @@ SwiftShader pixel oracle, which is skipped when Chrome is absent.
 - `crates/rg-expr`: Arena-indexed SSA DAG, CSE, constant folding, liveness regalloc, and compact binary IR decoder.
 - `crates/rg-kernel`: 256-lane SIMD128 bytecode VM, specialized LE loaders, validity algebra, colormaps, and `SourceWindow` resampler.
 - `crates/rg-plan`: Container-agnostic static bipartite planner (source blocks ↔ output units), exact liveness, streaming range coalescing, GPU view types, and offline Belady MIN simulator. Geo logic lives in `rg-geo`.
-- `crates/rg-geo`: GeoTIFF/CRS projection, Web Mercator adaptive warp-mesh planning, cross-CRS overview selection and reprojected patch planning, and multi-COG mosaic occlusion/overlap DAGs (the only crate using `cogzilla-proj`).
+- `crates/rg-geo`: GeoTIFF/CRS projection, Web Mercator adaptive warp-mesh planning, cross-CRS overview selection and reprojected patch planning, and multi-COG mosaic occlusion/overlap DAGs (extracted from `rg-plan` so `rg-plan` stays `cogzilla-proj`-free).
 - `crates/rg-codec-blosc`: Pure-Rust, panic-free, `forbid(unsafe_code)` Blosc1 decoder (shuffle/bitshuffle, BloscLZ, LZ4/LZ4HC, optional Zlib/Zstd) for Zarr v2 chunks.
 - `crates/rg-codec-blosc-wasm`: `blosc.wasm`, the stateless five-export lazy-codec ABI (v1) over `rg-codec-blosc`.
 - `crates/rg-exec`: Sans-IO `Engine`, fixed byte-budgeted arena, warm LRU cache, buffer pools, and deterministic `poll(budget)`.
@@ -280,7 +280,7 @@ const codecs = createCodecRegistry();          // defaults to ../wasm/blosc.wasm
 const bytes = await codecs.decode("blosc", chunk, { maxBytes: 64 << 20 });
 ```
 
-Failures throw `CodecError` (`code`/`reason` mirror `rg_codec_blosc::Error::code()`); an instance that traps is retired and reloaded on the next decode.
+Decode and ABI errors throw `CodecError` (`code`/`reason` mirror `rg_codec_blosc::Error::code()`), while fetch, compilation, or runtime trap errors propagate their native `Error`/`WebAssembly.*Error`; an instance that traps is retired and reloaded on the next decode.
 
 ## Local Development
 

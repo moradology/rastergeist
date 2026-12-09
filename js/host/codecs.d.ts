@@ -3,7 +3,7 @@
 export declare const CODEC_ABI_VERSION: 1;
 
 /** Error code -> name table shared by all codec modules (`rg_codec_blosc::Error::code()`). */
-export declare const CODEC_ERRORS: Readonly<Record<number, string>>;
+export declare const CODEC_ERRORS: Readonly<Record<number, string | undefined>>;
 
 /** Default module locations (`../wasm/<name>.wasm` next to `rg_wasm.wasm`). */
 export declare const DEFAULT_CODEC_URLS: Readonly<{ blosc: string }>;

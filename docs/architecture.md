@@ -109,7 +109,7 @@ crates/
               `Locator` enum (`Cog(CogLocator)` | `OmeTiff(OmeLocator)`) resolving blocks per container
   rg-plan     Container-agnostic Query × Metadata -> static bipartite Plan, range coalescing, MIN simulator
   rg-geo      GeoTIFF/CRS projection, Web Mercator warp meshes, cross-CRS overview + patch planning,
-              multi-COG mosaic DAGs (sole `cogzilla-proj` user; extracted from rg-plan)
+              multi-COG mosaic DAGs (extracted from rg-plan so rg-plan has no `cogzilla-proj` dependency)
   rg-codec-blosc       Pure-Rust panic-free Blosc1 decoder (Zarr v2 chunk groundwork)
   rg-codec-blosc-wasm  `blosc.wasm`: stateless lazy-codec ABI v1, loaded by js/host/codecs.js
   rg-exec     Fixed arena, 3-tier cache, atomic admission, poll(budget), telemetry ring
