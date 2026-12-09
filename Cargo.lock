@@ -256,7 +256,6 @@ dependencies = [
  "rg-core",
  "rg-format",
  "rg-plan",
- "thiserror",
 ]
 
 [[package]]

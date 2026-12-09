@@ -56,6 +56,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit & deterministic simulation tests
         run: cargo test --workspace --locked
+      - name: Guard rg-plan against cogzilla-proj in normal deps
+        run: "! cargo tree -p rg-plan -e normal --locked | grep -q cogzilla-proj"
+      # Lib tests only: tests/vectors.rs decodes zlib/zstd vectors unconditionally and
+      # is not yet gated on cargo features.
+      - name: Blosc feature matrix
+        run: |
+          cargo test -p rg-codec-blosc --lib --no-default-features --locked
+          cargo test -p rg-codec-blosc --lib --no-default-features --features zlib --locked
+          cargo test -p rg-codec-blosc --lib --no-default-features --features zstd --locked
 
   wasm:
     name: WASM Build (simd128)
@@ -77,6 +86,8 @@ jobs:
           tool: wasm-opt
       - name: Build optimized WASM & static demo bundle
         run: ./scripts/build-pages.sh
+      - name: Build minimal blosc.wasm (no inner codecs) with gzip size cap
+        run: CODEC_FEATURES=none ./scripts/build-codec-wasm.sh
       - name: Verify SIMD128 opcodes survived wasm-opt
         run: python3 scripts/verify_simd.py dist/wasm/rg_wasm.wasm
       - uses: actions/setup-node@v4

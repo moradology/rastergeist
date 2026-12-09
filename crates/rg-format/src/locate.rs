@@ -4,7 +4,7 @@
 //! variant on [`Locator`], exposing a normalized 5D [`ImageMeta`] (`[T, C, Z, Y, X]`)
 //! and resolving `(level, chunk)` to a [`BlockLoc`].
 
-pub use crate::tiff::OmeLocator;
+use crate::tiff::OmeLocator;
 use cogzilla_tiff::CogIndex;
 use rg_core::{AxesDesc, BlockLoc, ImageMeta, LevelMeta, ObjectFetchMode, ObjectId};
 

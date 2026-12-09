@@ -28,3 +28,9 @@ fi
 RAW=$(wc -c < "$OUT")
 GZ=$(gzip -9nc "$OUT" | wc -c)
 echo "blosc.wasm [$FEATURES]: raw ${RAW_BEFORE} -> ${RAW} bytes | gzip-9 ${GZ_BEFORE} -> ${GZ} bytes"
+
+MAX_GZ=${MAX_BLOSC_WASM_GZIP_BYTES:-65536}
+if [ "$GZ" -gt "$MAX_GZ" ]; then
+  echo "error: blosc.wasm gzip size ${GZ} exceeds cap ${MAX_GZ} bytes (MAX_BLOSC_WASM_GZIP_BYTES)" >&2
+  exit 1
+fi
