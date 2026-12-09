@@ -759,6 +759,36 @@ test("a planner budget error releases the tiles an earlier budget kept", async t
   h.lose();
 });
 
+test("a planner budget error at the same cap keeps the displayed mosaic painting", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, mesh: true };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  h.frame();
+  assert.ok(h.events.findLast(e => e.type === "manifestLabels").labels.length);
+  const resident = h.g.bytes;
+  // A transient pan whose plan no IFD fits (planner -2) at an unchanged cap.
+  const [x0, y0, x1, y1] = bounds, dx = (x1 - x0) / 8;
+  const n = h.events.length;
+  await h.send({ ...mosaic, bounds: [x0 + dx, y0, x1 + dx, y1], planBudget: 1 });
+  await h.until(() => h.events.slice(n).some(e => e.type === "error")).catch(() => {});
+  const error = h.events.slice(n).find(e => e.type === "error");
+  assert.ok(error, "the planner error is still reported");
+  assert.match(error.message, /^Native mosaic unavailable: .*(budget|IFD)/);
+  // The good view stays resident and painted, not cleared to background.
+  assert.ok(h.g.bytes >= resident, `${h.g.bytes} B resident, was ${resident} B`);
+  const draws = h.g.draws;
+  h.frame();
+  assert.ok(h.g.draws > draws, "the kept tiles are drawn");
+  await h.send({ type: "readPixels" });
+  assert.equal(h.events.at(-1).type, "pixels");
+  assert.equal(h.events.at(-1).painted, true);
+  // Its labels stay published.
+  assert.ok(h.events.findLast(e => e.type === "manifestLabels").labels.length);
+  h.lose();
+});
+
 for (const interrupt of ["cancel", "hide"]) {
   test(`a lowered budget releases over-cap tiles even if ${interrupt} retires the run`, async t => {
     const h = await worker(t);

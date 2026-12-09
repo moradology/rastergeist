@@ -1201,11 +1201,25 @@ function fallback(msg, reason, camera = null) {
   }
   // Screen Patches composite one source set; a mosaic has no patch fallback.
   if (msg.type === "nativeMosaic3857") {
+    // abortActive() retires the run, so its pendingPlan no longer floors the drawable.
     abortActive();
-    // Release what an earlier, larger budget kept resident, native tiles or
-    // Screen Patches. Nothing replaces them, and this submit's cap may be
-    // below them (a capability fallback never reaches runQuery's cap).
     if (capabilities) byteCap = Math.min(msg.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
+    // A planner budget miss on a transient pan or zoom leaves the displayed
+    // manifest valid: keep painting it while it still fits this cap. Its floor
+    // still gates every frame (meetsFloor(displayedPlan)), and frames republish
+    // its labels, so neither is retracted here.
+    if (native && displayedPlan && !capabilities?.reason && ledger.bytes - bufferBytes + 8 <= byteCap) {
+      releasePatchTextures();
+      if (gl && contextState === "active") {
+        sizeNative();
+        requestDraw();
+      }
+      self.postMessage({ type: "error", message: "Native mosaic unavailable: " + reason });
+      return;
+    }
+    // Otherwise release what an earlier, larger budget kept resident, native
+    // tiles or Screen Patches. Nothing replaces them, and this submit's cap may
+    // be below them (a capability fallback never reaches runQuery's cap).
     disposeNative(false);
     releasePatchTextures();
     retractLabels();
