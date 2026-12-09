@@ -122,8 +122,55 @@ pub(crate) struct RunState {
     pub(crate) frontier: Option<MosaicFrontier>,
     /// Mosaic scenes, kept to key the validity cache from completed tiles.
     pub(crate) scenes: Vec<MosaicScene>,
-    /// Exclusive coarse admission limit. Zero opens admission to fine units.
-    pub(crate) underlay_units: usize,
+    /// Which units admission may currently consider.
+    pub(crate) admission: Admission,
+}
+
+/// Admission gate over the coarse underlay prefix of a plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// Only units before `end` (exclusive) are admitted until they resolve.
+    Underlay { end: usize },
+    /// The underlay is fully admitted; fine units may overlap its last body.
+    #[allow(dead_code)]
+    UnderlayPipelined { end: usize },
+    /// No underlay gate: every unit is admissible.
+    Open,
+}
+
+impl Admission {
+    pub(crate) fn from_underlay(end: usize) -> Self {
+        if end == 0 { Self::Open } else { Self::Underlay { end } }
+    }
+
+    /// Coarse prefix length tracked by the unit table.
+    fn coarse_end(self) -> usize {
+        match self {
+            Self::Underlay { end } | Self::UnderlayPipelined { end } => end,
+            Self::Open => 0,
+        }
+    }
+}
+
+/// Cold-start state of the foreground fetch schedule of one query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Warmup {
+    /// No foreground GET dispatched yet.
+    Cold,
+    /// First GET dispatched with a head start for `immediate` siblings.
+    #[allow(dead_code)]
+    HeadStart { first: FetchId, immediate: usize },
+    /// The first visible tile was split across two readers; still no GET dispatched.
+    SplitFirstTile(BlockKey),
+    /// At least one foreground GET has been dispatched.
+    Warm,
+}
+
+impl Warmup {
+    /// True until the first foreground GET leaves the scheduler.
+    pub(crate) fn is_cold(self) -> bool {
+        matches!(self, Self::Cold | Self::SplitFirstTile(_))
+    }
 }
 
 impl RunState {
@@ -134,7 +181,7 @@ impl RunState {
         analytics: Analytics,
         mut frontier: Option<MosaicFrontier>,
         scenes: Vec<MosaicScene>,
-        underlay_units: usize,
+        admission: Admission,
         ordered: bool,
     ) -> Self {
         debug_assert!(
@@ -144,7 +191,7 @@ impl RunState {
                 .all(|(i, u)| u.id.0 as usize == i),
             "unit ids are plan positions"
         );
-        let mut units = UnitTable::for_plan(&plan, ordered, underlay_units);
+        let mut units = UnitTable::for_plan(&plan, ordered, admission.coarse_end());
         match &mut frontier {
             Some(f) => {
                 for pos in f.take_released() {
@@ -163,7 +210,7 @@ impl RunState {
             analytics,
             frontier,
             scenes,
-            underlay_units,
+            admission,
         }
     }
 
@@ -174,10 +221,9 @@ impl RunState {
 
     /// Executed or cancelled units of the coarse prefix.
     pub(crate) fn resolved_coarse(&self) -> usize {
-        if self.underlay_units == 0 {
-            0
-        } else {
-            self.units.resolved_coarse
+        match self.admission {
+            Admission::Underlay { .. } => self.units.resolved_coarse,
+            Admission::UnderlayPipelined { .. } | Admission::Open => 0,
         }
     }
 
@@ -229,6 +275,8 @@ pub(crate) struct ActiveQuery {
     pub(crate) prioritize_levels: bool,
     pub(crate) physical_offsets: BTreeSet<(SourceId, u64)>,
     pub(crate) stats: QueryStats,
+    /// Scheduler cold-start state; the scheduler never reads `stats`.
+    pub(crate) warmup: Warmup,
     pub(crate) phase: QueryPhase,
 }
 
@@ -248,7 +296,7 @@ impl ActiveQuery {
 
     #[cfg(test)]
     pub(crate) fn install_plan(&mut self, plan: Plan, frontier: Option<MosaicFrontier>) {
-        let run = RunState::new(plan, Analytics::None, frontier, Vec::new(), 0, true);
+        let run = RunState::new(plan, Analytics::None, frontier, Vec::new(), Admission::Open, true);
         self.phase = QueryPhase::Running(Box::new(run));
     }
 
@@ -644,6 +692,7 @@ impl Engine {
             prioritize_levels: false,
             physical_offsets: BTreeSet::new(),
             stats,
+            warmup: Warmup::Cold,
             phase,
         });
         if self
@@ -693,14 +742,15 @@ impl Engine {
             .as_ref()
             .and_then(|q| q.phase.run())
             .is_some_and(|run| {
-                run.underlay_units > 0
-                    && run.units.low() == run.underlay_units
+                matches!(run.admission, Admission::Underlay { end } if run.units.low() == end)
                     && run.resolved_units() > 0
             })
             && self.can_pipeline_underlay_tail()
         {
             if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
-                run.underlay_units = 0;
+                if let Admission::Underlay { end } = run.admission {
+                    run.admission = Admission::UnderlayPipelined { end };
+                }
             }
         }
 
@@ -711,8 +761,10 @@ impl Engine {
                 let Some(q) = self.query.as_mut() else { break };
                 let Some(run) = q.phase.run_mut() else { break };
                 let plan = &run.plan;
-                let limit = if run.resolved_coarse() < run.underlay_units {
-                    run.underlay_units
+                let limit = if let Admission::Underlay { end } = run.admission
+                    && run.resolved_coarse() < end
+                {
+                    end
                 } else {
                     plan.units.len()
                 };

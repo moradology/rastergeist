@@ -440,7 +440,14 @@ impl Engine {
             _ => Vec::new(),
         };
         let analytics = native_hist.map_or(Analytics::None, Analytics::Native);
-        let mut run = RunState::new(plan, analytics, frontier, scenes, underlay_units, ordered);
+        let mut run = RunState::new(
+            plan,
+            analytics,
+            frontier,
+            scenes,
+            Admission::from_underlay(underlay_units),
+            ordered,
+        );
         if !self.blocks.is_empty() {
             for pos in run.units.eligible_positions() {
                 if deps_ready(&self.blocks, &run.plan.units[pos]) {

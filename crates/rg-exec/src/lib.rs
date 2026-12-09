@@ -32,8 +32,8 @@ mod planning;
 mod query;
 use planning::StepOutcome;
 use query::{
-    ActiveQuery, Analytics, PlanStage, QueryPhase, QueryProgram, RunState, StagedView, Target,
-    UnitState, deps_ready,
+    ActiveQuery, Admission, Analytics, PlanStage, QueryPhase, QueryProgram, RunState, StagedView,
+    Target, UnitState, Warmup, deps_ready,
 };
 mod coverage;
 mod sources;
@@ -821,7 +821,7 @@ impl Engine {
         let mut head_start = None;
         if self.link.allows_head_start()
             && !self.has_split_block()
-            && q.stats.http_block_fetches == 0
+            && q.warmup.is_cold()
             && !q.phase.run().is_some_and(|run| run.units.has_ready())
             && q.inputs.len() == 1
             && count <= self.link.capacity(self.cfg.max_inflight_fetches)
@@ -847,6 +847,10 @@ impl Engine {
         let id = self.alloc_fetch_id();
         let q = self.query.as_mut().unwrap();
         q.stats.http_block_fetches += 1;
+        q.warmup = match head_start {
+            Some(immediate) => Warmup::HeadStart { first: id, immediate },
+            None => Warmup::Warm,
+        };
         let mut fetch = Fetch::blocks(
             span.source,
             span.start..span.end,

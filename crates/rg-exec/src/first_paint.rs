@@ -1,5 +1,5 @@
 //! First-paint scheduling for multiplexed transports with idle streams.
-use super::{BlockKey, BlockState, CoalescedRange, Engine, Feed, FormatError, Transport};
+use super::{BlockKey, BlockState, CoalescedRange, Engine, Feed, FormatError, Transport, Warmup};
 use cogzilla_tiff::Compression;
 use std::collections::VecDeque;
 
@@ -85,7 +85,7 @@ impl Engine {
     pub(super) fn isolate_first_paint(&mut self) {
         let Some(q) = self.query.as_ref() else { return };
         let spare = self.budget().spare_streams();
-        if spare == 0 || !self.link.allows_head_start() || q.stats.http_block_fetches != 0 {
+        if spare == 0 || !self.link.allows_head_start() || !q.warmup.is_cold() {
             return;
         }
         let Some(run) = q.phase.run() else { return };
@@ -126,6 +126,9 @@ impl Engine {
                 {
                     *feed = Feed::Split { middle, end, tail };
                     self.arena.charge(charged);
+                    if let Some(q) = self.query.as_mut() {
+                        q.warmup = Warmup::SplitFirstTile(key);
+                    }
                 } else {
                     self.planned_ranges.push_front(lead);
                     return;
