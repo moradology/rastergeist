@@ -95,16 +95,32 @@ export class Codec {
     this.exports = ex;
   }
 
-  #withInput(src, use) {
-    const ex = this.exports;
-    const ptr = src.length ? ex.codec_alloc(src.length) : 0;
-    if (src.length && !ptr) throw new CodecError(this.name, -17, "input allocation");
+  /** Set once a call trapped: the instance's allocator may be inconsistent, so it is retired. */
+  broken = false;
+
+  #guard(fn) {
+    if (this.broken) throw new CodecError(this.name, -17, "instance retired after a trap");
     try {
-      if (src.length) new Uint8Array(ex.memory.buffer, ptr, src.length).set(src);
-      return use(ptr);
-    } finally {
-      if (ptr) ex.codec_free(ptr, src.length);
+      return fn();
+    } catch (err) {
+      if (!(err instanceof CodecError)) this.broken = true;
+      throw err;
     }
+  }
+
+  #withInput(src, use) {
+    return this.#guard(() => {
+      const ex = this.exports;
+      const ptr = src.length ? ex.codec_alloc(src.length) : 0;
+      if (src.length && !ptr) throw new CodecError(this.name, -17, "input allocation");
+      try {
+        if (src.length) new Uint8Array(ex.memory.buffer, ptr, src.length).set(src);
+        return use(ptr);
+      } finally {
+        // Never re-enter an instance that just trapped.
+        if (ptr && !this.broken) ex.codec_free(ptr, src.length);
+      }
+    });
   }
 
   /** Decoded size announced by `src` (validated header). */
@@ -129,7 +145,13 @@ export class Codec {
       const dp = need ? ex.codec_alloc(need) : 0;
       if (need && !dp) throw new CodecError(this.name, -17, "output allocation");
       try {
-        const n = ex.codec_decode(sp, src.length, dp, need);
+        let n;
+        try {
+          n = ex.codec_decode(sp, src.length, dp, need);
+        } catch (err) {
+          this.broken = true;
+          throw err;
+        }
         if (n < 0) throw new CodecError(this.name, n);
         // memory.buffer may have grown (detached) during the calls: view it afresh.
         const view = new Uint8Array(ex.memory.buffer, dp, n);
@@ -139,7 +161,7 @@ export class Codec {
         }
         return view.slice();
       } finally {
-        if (dp) ex.codec_free(dp, need);
+        if (dp && !this.broken) ex.codec_free(dp, need);
       }
     });
   }
@@ -175,7 +197,17 @@ export function createCodecRegistry({ urls = DEFAULT_CODEC_URLS, load = defaultL
     /** Names configured in this registry. */
     names: () => Object.keys(urls),
     async decode(name, src, opts) {
-      return (ready.get(name) ?? (await get(name))).decode(src, opts);
+      const codec = ready.get(name) ?? (await get(name));
+      try {
+        return codec.decode(src, opts);
+      } catch (err) {
+        // A trapped instance is dropped so the next decode instantiates a fresh one.
+        if (codec.broken && ready.get(name) === codec) {
+          ready.delete(name);
+          pending.delete(name);
+        }
+        throw err;
+      }
     },
     /** Drop instances (their memory is released with them); the next decode reloads. */
     evict(name) {

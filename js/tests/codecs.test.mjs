@@ -126,6 +126,25 @@ test("unknown codecs and failed loads reject, and a failed load can be retried",
   assert.deepEqual(await reg.decode("blosc", vectors[0].comp), vectors[0].raw);
 });
 
+test("a trapped instance is retired and the next decode reloads a fresh one", async () => {
+  let loads = 0;
+  const reg = createCodecRegistry({ urls: { blosc: url }, load: async (u) => { loads++; return readFile(new URL(u)); } });
+  const codec = await reg.get("blosc");
+  const frees = [];
+  codec.exports = {
+    ...codec.exports,
+    codec_decode: () => { throw new WebAssembly.RuntimeError("unreachable"); },
+    codec_free: (...a) => { frees.push(a); return codec.exports.codec_free(...a); },
+  };
+  frees.length = 0;
+  await assert.rejects(reg.decode("blosc", vectors[0].comp), WebAssembly.RuntimeError);
+  assert.ok(codec.broken);
+  assert.equal(frees.length, 0, "a trapped instance is never re-entered");
+  assert.equal(reg.isLoaded("blosc"), false);
+  assert.deepEqual(await reg.decode("blosc", vectors[0].comp), vectors[0].raw);
+  assert.equal(loads, 2);
+});
+
 test("a module without the codec ABI is rejected", async () => {
   // (module (memory (export "memory") 1))
   const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1, 7, 10, 1, 6, 109, 101, 109, 111, 114, 121, 2, 0]);

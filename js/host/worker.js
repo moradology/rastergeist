@@ -1131,7 +1131,7 @@ self.onmessage = async (ev) => {
       const src = ArrayBuffer.isView(msg.bytes)
         ? new Uint8Array(msg.bytes.buffer, msg.bytes.byteOffset, msg.bytes.byteLength)
         : new Uint8Array(msg.bytes);
-      const out = await codecs.decode(msg.codec, src, { maxBytes: msg.maxBytes });
+      const out = await codecs.decode(msg.codec, src, { maxBytes: msg.maxBytes ?? undefined });
       self.postMessage({ type: "codecDecoded", id: msg.id, bytes: out.buffer }, [out.buffer]);
     } catch (e) {
       self.postMessage({ type: "codecError", id: msg.id, codec: msg.codec, code: e.code ?? 0, message: e.message });
