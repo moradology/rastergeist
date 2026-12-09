@@ -1,7 +1,7 @@
 //! Clip in the same unwrapped Mercator frame as the rendering triangles. All
 //! intersections carry TIFF pixel-edge coordinates through the affine triangle.
-use super::polar_clip::PolarClip;
-use super::*;
+use crate::polar_clip::PolarClip;
+use crate::*;
 use std::ops::Range;
 
 pub enum ClipMask {

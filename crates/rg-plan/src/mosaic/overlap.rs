@@ -675,7 +675,12 @@ impl OverlapDagBuilder {
         }
     }
 
-    fn edges(&self, meshes: &[TileMesh], mut partial: PartialDag, remaining: usize) -> OverlapPhase {
+    fn edges(
+        &self,
+        meshes: &[TileMesh],
+        mut partial: PartialDag,
+        remaining: usize,
+    ) -> OverlapPhase {
         const BATCH: usize = 1;
         let start = remaining.saturating_sub(BATCH);
         for l in (start..remaining).rev() {

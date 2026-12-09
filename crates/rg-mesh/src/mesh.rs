@@ -100,11 +100,20 @@ impl TileMesh {
         vertices: Vec<MeshVertex>,
         indices: Vec<u16>,
     ) -> Self {
-        let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
         for v in &vertices {
             for (axis, hi) in v.off_hi.into_iter().enumerate() {
                 let d = v.offset()[axis];
-                bounds[axis] = bounds[axis].min(if f64::from(hi) > d { hi.next_down() } else { hi });
+                bounds[axis] = bounds[axis].min(if f64::from(hi) > d {
+                    hi.next_down()
+                } else {
+                    hi
+                });
                 bounds[axis + 2] =
                     bounds[axis + 2].max(if f64::from(hi) < d { hi.next_up() } else { hi });
             }
@@ -913,6 +922,7 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rg_core::Rect;
 
     // `gl_native.js` caches geometry by the record's last word, so these bytes
     // are a contract: grid dimension, or a high-bit FNV-1a key of the payload.
@@ -1015,7 +1025,7 @@ mod tests {
     #[test]
     fn capped_perimeter_keeps_triangle_and_reports_measured_error() {
         let cog = cogzilla_tiff::parse_cog(include_bytes!(
-            "../../../../js/demo/fixtures/svalbard_deflate_3413.tif"
+            "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
         ))
         .unwrap();
         let grids = SourceGrids::new(&cog);

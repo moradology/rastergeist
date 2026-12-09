@@ -1,5 +1,5 @@
-use super::clip::ClipRows;
-use super::*;
+use crate::clip::ClipRows;
+use crate::*;
 
 // In EPSG:3413 and 3031 the pole is the coordinate origin. The inverse
 // image of a Mercator rectangle is an annular sector: latitude edges are

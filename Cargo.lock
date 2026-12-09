@@ -251,6 +251,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rg-mesh"
+version = "0.1.0"
+dependencies = [
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "rg-core",
+ "rg-georef",
+]
+
+[[package]]
 name = "rg-plan"
 version = "0.1.0"
 dependencies = [
@@ -261,6 +272,7 @@ dependencies = [
  "rg-core",
  "rg-format",
  "rg-georef",
+ "rg-mesh",
  "thiserror",
 ]
 

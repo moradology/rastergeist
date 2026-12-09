@@ -183,7 +183,8 @@ impl Coverage {
             m.level == MeshLevel::Fine && touches(mesh_bounds(m), [p[0], p[1], p[0], p[1]])
         }) {
             for tri in m.indices.chunks_exact(3) {
-                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| m.position(m.vertices[usize::from(i)]));
+                let [a, b, c] =
+                    [tri[0], tri[1], tri[2]].map(|i| m.position(m.vertices[usize::from(i)]));
                 let sides = [(a, b), (b, c), (c, a)].map(|(a, b)| {
                     let l = (b[0] - a[0]) * (p[1] - a[1]);
                     let r = (b[1] - a[1]) * (p[0] - a[0]);
@@ -448,7 +449,11 @@ pub struct MosaicFit {
 }
 
 fn tiles_area(tiles: &[TileMesh]) -> u64 {
-    tiles.iter().map(|m| m.tile.valid_rect.area()).sum::<u64>().max(1)
+    tiles
+        .iter()
+        .map(|m| m.tile.valid_rect.area())
+        .sum::<u64>()
+        .max(1)
 }
 
 impl MosaicFit {
@@ -474,7 +479,9 @@ impl MosaicFit {
             gpu,
             identity_band,
             visible_ids,
-            stage: FitStage::Initial { top_first: Vec::new() },
+            stage: FitStage::Initial {
+                top_first: Vec::new(),
+            },
             steps: 0,
             last_cost: 0,
         })
@@ -987,7 +994,11 @@ impl MosaicPlanner {
             let (unit, fitted, ready) = self.unit(sources, scenes, have)?;
             cost = cost.saturating_add(unit.max(1));
             if fitted || ready.is_some() || cost >= budget {
-                return Ok(StepOutcome { cost, fitted, ready });
+                return Ok(StepOutcome {
+                    cost,
+                    fitted,
+                    ready,
+                });
             }
         }
     }
@@ -1017,7 +1028,10 @@ impl MosaicPlanner {
                     Step::Done(layout) => Ok((cost, true, self.after_masks(layout, None))),
                 }
             }
-            PlannerStage::Masks { mut layout, mut job } => {
+            PlannerStage::Masks {
+                mut layout,
+                mut job,
+            } => {
                 let done = job.advance(&layout, sources, scenes)?;
                 let cost = job.last_step_cost();
                 if !done {
@@ -1036,9 +1050,21 @@ impl MosaicPlanner {
             } => {
                 if builder.advance(&layout.view.tiles) {
                     let overlap = builder.finish();
-                    Ok((OVERLAP_STEP_COST, false, Some(MosaicReady { layout, masks, overlap })))
+                    Ok((
+                        OVERLAP_STEP_COST,
+                        false,
+                        Some(MosaicReady {
+                            layout,
+                            masks,
+                            overlap,
+                        }),
+                    ))
                 } else {
-                    self.stage = PlannerStage::Overlap { layout, masks, builder };
+                    self.stage = PlannerStage::Overlap {
+                        layout,
+                        masks,
+                        builder,
+                    };
                     Ok((OVERLAP_STEP_COST, false, None))
                 }
             }
@@ -1056,10 +1082,18 @@ impl MosaicPlanner {
             && let Some(builder) =
                 OverlapDagBuilder::new(&layout.view.tiles, &layout.scene_ids, self.camera)
         {
-            self.stage = PlannerStage::Overlap { layout, masks, builder };
+            self.stage = PlannerStage::Overlap {
+                layout,
+                masks,
+                builder,
+            };
             return None;
         }
-        Some(MosaicReady { layout, masks, overlap: None })
+        Some(MosaicReady {
+            layout,
+            masks,
+            overlap: None,
+        })
     }
 }
 
@@ -1076,13 +1110,8 @@ impl MosaicPlan {
         have: &MosaicResidency,
     ) -> Result<Self, PlanError> {
         let layout = MosaicLayout::build(sources, scenes, camera, gpu, identity_band, have)?;
-        let (plan, coarse_units) = layout.schedule(
-            sources,
-            scenes,
-            arena,
-            rows,
-            PixelFormat::R32ui,
-            |id, t| {
+        let (plan, coarse_units) =
+            layout.schedule(sources, scenes, arena, rows, PixelFormat::R32ui, |id, t| {
                 if have
                     .get(&scenes[id].inputs)
                     .is_some_and(|keys| keys.contains(&t.coord()))
@@ -1091,8 +1120,7 @@ impl MosaicPlan {
                 } else {
                     NativeTileMode::Display
                 }
-            },
-        )?;
+            })?;
         let overlap = OverlapDag::build(&layout.view.tiles, &layout.scene_ids, camera);
         Ok(Self {
             overlap,
@@ -1136,7 +1164,9 @@ mod tests {
         } else {
             CrsModel::from_epsg(epsg).unwrap()
         };
-        let (x, y) = CrsModel::Geographic.transform_point(&crs, lon, lat).unwrap();
+        let (x, y) = CrsModel::Geographic
+            .transform_point(&crs, lon, lat)
+            .unwrap();
         [x, y]
     }
 
@@ -1161,12 +1191,19 @@ mod tests {
         let scenes: Vec<_> = sources
             .keys()
             .map(|&source| MosaicScene {
-                inputs: (0..2).map(|band| InputBinding::auto(source, band)).collect(),
+                inputs: (0..2)
+                    .map(|band| InputBinding::auto(source, band))
+                    .collect(),
                 bounds: None,
             })
             .collect();
         let camera = Camera3857 {
-            bounds: [center[0] - half, center[1] - half, center[0] + half, center[1] + half],
+            bounds: [
+                center[0] - half,
+                center[1] - half,
+                center[0] + half,
+                center[1] + half,
+            ],
             width: px,
             height: px,
         };
@@ -1205,14 +1242,21 @@ mod tests {
             let (w, h) = (r.width(), r.height());
             assert_eq!(rows(&a[i], w, h), rows(&b[i], w, h), "tile {i}");
             let area = |m: &ClipMask| -> u64 {
-                rows(m, w, h).iter().flatten().map(|s| u64::from(s.end - s.start)).sum()
+                rows(m, w, h)
+                    .iter()
+                    .flatten()
+                    .map(|s| u64::from(s.end - s.start))
+                    .sum()
             };
             removed += area(&c[i]) - area(&a[i]);
             counted += area(&a[i]);
             // Footprint edges cross this tile: some but not all centers removed.
             partial += usize::from(area(&a[i]) > 0 && area(&a[i]) < area(&c[i]));
         }
-        assert!(counted > 0 && partial > 0, "no footprint edge crosses a tile");
+        assert!(
+            counted > 0 && partial > 0,
+            "no footprint edge crosses a tile"
+        );
         removed
     }
 
@@ -1239,7 +1283,10 @@ mod tests {
         ];
         assert!(differential(heavy, center, half, 256) > 0);
         // A narrow slanted overlap where only the strip between the zones counts twice.
-        let narrow = vec![at(10, -5_120. + 150., -2_560., 512), at(11, -150., -2_560., 512)];
+        let narrow = vec![
+            at(10, -5_120. + 150., -2_560., 512),
+            at(11, -150., -2_560., 512),
+        ];
         assert!(differential(narrow, center, half, 256) > 0);
     }
 
@@ -1267,7 +1314,10 @@ mod tests {
             let [e, n] = project(32600 + zone, lon, lat);
             scene(32600 + zone, [e + de, n + dn], 400, 64, [RES, RES])
         };
-        let cogs = vec![at(60, lon, -2_000., 1_500.), at(1, -179.99, -1_500., 1_000.)];
+        let cogs = vec![
+            at(60, lon, -2_000., 1_500.),
+            at(1, -179.99, -1_500., 1_000.),
+        ];
         let mut moved = center;
         moved[0] += 300.;
         assert!(differential(cogs, moved, 3_000., 256) > 0);
@@ -1281,12 +1331,19 @@ mod tests {
         let cog = scene(32610, [e - 40_000., n + 40_000.], 8000, 512, [RES, RES]);
         let sources = BTreeMap::from([(SourceId(0), cog)]);
         let scenes = [MosaicScene {
-            inputs: (0..2).map(|band| InputBinding::auto(SourceId(0), band)).collect(),
+            inputs: (0..2)
+                .map(|band| InputBinding::auto(SourceId(0), band))
+                .collect(),
             bounds: None,
         }];
         let c = project(3857, lon, lat);
         let camera = Camera3857 {
-            bounds: [c[0] - 60_000., c[1] - 60_000., c[0] + 60_000., c[1] + 60_000.],
+            bounds: [
+                c[0] - 60_000.,
+                c[1] - 60_000.,
+                c[0] + 60_000.,
+                c[1] + 60_000.,
+            ],
             width: 256,
             height: 256,
         };
@@ -1342,7 +1399,8 @@ mod tests {
         assert!(layout.resolved.is_empty());
 
         // The planner publishes at once and needs one more step for empty masks.
-        let mut planner = MosaicPlanner::new(&[], flat_camera(), 1 << 20, false, true, true).unwrap();
+        let mut planner =
+            MosaicPlanner::new(&[], flat_camera(), 1 << 20, false, true, true).unwrap();
         let out = planner.step(&sources, &[], &Default::default(), 1).unwrap();
         assert!(out.fitted && out.ready.is_none());
         let out = planner.step(&sources, &[], &Default::default(), 1).unwrap();
@@ -1362,7 +1420,9 @@ mod tests {
         let scenes: Vec<_> = sources
             .keys()
             .map(|&source| MosaicScene {
-                inputs: (0..2).map(|band| InputBinding::auto(source, band)).collect(),
+                inputs: (0..2)
+                    .map(|band| InputBinding::auto(source, band))
+                    .collect(),
                 bounds: None,
             })
             .collect();
@@ -1374,7 +1434,10 @@ mod tests {
         let have = Default::default();
         let mut fit = MosaicFit::new(&scenes, camera, 1 << 32, false).unwrap();
         // The first build of two scenes cannot complete the fit.
-        assert!(matches!(fit.advance(&sources, &scenes, &have).unwrap(), Step::Pending));
+        assert!(matches!(
+            fit.advance(&sources, &scenes, &have).unwrap(),
+            Step::Pending
+        ));
         assert_eq!(fit.steps, 1);
         let layout = loop {
             if let Step::Done(layout) = fit.advance(&sources, &scenes, &have).unwrap() {
@@ -1390,85 +1453,85 @@ mod tests {
     }
 }
 
-    /// A tile minified ~11x reads up to 11 owner texels into its neighbour's
-    /// gutter, so an upper scene whose boundary falls inside that band must
-    /// not cull the neighbour, even though it covers the first texel.
-    #[test]
-    fn culling_uses_minification_aware_gutter_reach() {
-        use crate::{MeshVertex, NativeTileSpec};
-        let vertex = |x: f32, y: f32, u: f32, v: f32| MeshVertex {
-            off_hi: [x, y],
-            off_lo: [0.; 2],
-            px: [u, v],
-        };
-        let mesh = |tx: u32, [x0, y0, x1, y1]: [f32; 4], us: &[f32]| {
-            let w = x1 - x0;
-            let vertices: Vec<_> = us
-                .iter()
-                .flat_map(|&u| {
-                    let x = x0 + u * w / 32.;
-                    [vertex(x, y0, u, 0.), vertex(x, y1, u, 32.)]
-                })
-                .collect();
-            let indices: Vec<u16> = (0..us.len() as u16 - 1)
-                .flat_map(|c| {
-                    let a = 2 * c;
-                    [a, a + 2, a + 3, a, a + 3, a + 1]
-                })
-                .collect();
-            TileMesh::from_parts(
-                NativeTileSpec {
-                    tile_id: tx,
-                    primary_ifd: 0,
-                    tx,
-                    ty: 0,
-                    valid_rect: Rect::new(0, 0, 32, 32),
-                },
-                MeshLevel::Fine,
-                [0.; 2],
-                vertices,
-                indices,
-            )
-        };
-        let camera = Camera3857 {
-            bounds: [0., 0., 100., 100.],
-            width: 10,
-            height: 10,
-        };
-        // Retained lower tile; columns break at texels 2 and 16.
-        let tile = mesh(1, [10., 10., 42., 42.], &[0., 2., 16., 32.]);
-        let reach = gutter_reach(&tile, camera).unwrap();
-        assert_eq!(reach, [11; 2]);
-        // The upper scene ends at x = 30: inside the 11-texel band (x < 21,
-        // plus one screen pixel), outside the old 1-texel band (x < 11).
-        let upper_tile = mesh(0, [-100., -100., 30., 200.], &[0., 32.]);
-        let upper = SceneView {
-            id: 1,
-            view: NativeView {
-                tiles: vec![upper_tile],
-                mesh_cells: 0,
-                max_err_micro_px: 0,
-                row_streaming: false,
-                resolved_ifd: 0,
-                proj_points: 0,
+/// A tile minified ~11x reads up to 11 owner texels into its neighbour's
+/// gutter, so an upper scene whose boundary falls inside that band must
+/// not cull the neighbour, even though it covers the first texel.
+#[test]
+fn culling_uses_minification_aware_gutter_reach() {
+    use crate::{MeshVertex, NativeTileSpec};
+    let vertex = |x: f32, y: f32, u: f32, v: f32| MeshVertex {
+        off_hi: [x, y],
+        off_lo: [0.; 2],
+        px: [u, v],
+    };
+    let mesh = |tx: u32, [x0, y0, x1, y1]: [f32; 4], us: &[f32]| {
+        let w = x1 - x0;
+        let vertices: Vec<_> = us
+            .iter()
+            .flat_map(|&u| {
+                let x = x0 + u * w / 32.;
+                [vertex(x, y0, u, 0.), vertex(x, y1, u, 32.)]
+            })
+            .collect();
+        let indices: Vec<u16> = (0..us.len() as u16 - 1)
+            .flat_map(|c| {
+                let a = 2 * c;
+                [a, a + 2, a + 3, a, a + 3, a + 1]
+            })
+            .collect();
+        TileMesh::from_parts(
+            NativeTileSpec {
+                tile_id: tx,
+                primary_ifd: 0,
+                tx,
+                ty: 0,
+                valid_rect: Rect::new(0, 0, 32, 32),
             },
-            coverage: Some(Coverage {
-                barriers: vec![[30., -100., 30., 200.]],
-                screen_pixel: [10.; 2],
-            }),
-            rank: 0,
-            scales: vec![],
-            footprint: EMPTY,
-            weight: 0.,
-        };
-        let covers = |b: Bounds| upper.coverage.as_ref().unwrap().covers(&upper.view, b);
-        let one_texel = gutter_footprint(&tile, [1; 2], -1, 0).unwrap();
-        assert!(covers(one_texel), "fixed 1-texel band wrongly certifies");
-        let occluders = UpperViews {
-            camera,
-            upper: std::slice::from_ref(&upper),
-            same: vec![false],
-        };
-        use camera::MeshOcclusion;
-        assert!(occluders.needs_gutter(&tile, -1, 0));
-    }
+            MeshLevel::Fine,
+            [0.; 2],
+            vertices,
+            indices,
+        )
+    };
+    let camera = Camera3857 {
+        bounds: [0., 0., 100., 100.],
+        width: 10,
+        height: 10,
+    };
+    // Retained lower tile; columns break at texels 2 and 16.
+    let tile = mesh(1, [10., 10., 42., 42.], &[0., 2., 16., 32.]);
+    let reach = gutter_reach(&tile, camera).unwrap();
+    assert_eq!(reach, [11; 2]);
+    // The upper scene ends at x = 30: inside the 11-texel band (x < 21,
+    // plus one screen pixel), outside the old 1-texel band (x < 11).
+    let upper_tile = mesh(0, [-100., -100., 30., 200.], &[0., 32.]);
+    let upper = SceneView {
+        id: 1,
+        view: NativeView {
+            tiles: vec![upper_tile],
+            mesh_cells: 0,
+            max_err_micro_px: 0,
+            row_streaming: false,
+            resolved_ifd: 0,
+            proj_points: 0,
+        },
+        coverage: Some(Coverage {
+            barriers: vec![[30., -100., 30., 200.]],
+            screen_pixel: [10.; 2],
+        }),
+        rank: 0,
+        scales: vec![],
+        footprint: EMPTY,
+        weight: 0.,
+    };
+    let covers = |b: Bounds| upper.coverage.as_ref().unwrap().covers(&upper.view, b);
+    let one_texel = gutter_footprint(&tile, [1; 2], -1, 0).unwrap();
+    assert!(covers(one_texel), "fixed 1-texel band wrongly certifies");
+    let occluders = UpperViews {
+        camera,
+        upper: std::slice::from_ref(&upper),
+        same: vec![false],
+    };
+    use camera::MeshOcclusion;
+    assert!(occluders.needs_gutter(&tile, -1, 0));
+}

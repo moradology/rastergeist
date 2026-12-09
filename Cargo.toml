@@ -7,6 +7,7 @@ members = [
     "crates/rg-georef",
     "crates/rg-expr",
     "crates/rg-kernel",
+    "crates/rg-mesh",
     "crates/rg-plan",
     "crates/rg-transport",
     "crates/rg-exec",
@@ -27,6 +28,7 @@ rg-format = { path = "crates/rg-format" }
 rg-georef = { path = "crates/rg-georef" }
 rg-expr = { path = "crates/rg-expr" }
 rg-kernel = { path = "crates/rg-kernel" }
+rg-mesh = { path = "crates/rg-mesh" }
 rg-plan = { path = "crates/rg-plan" }
 rg-transport = { path = "crates/rg-transport" }
 rg-exec = { path = "crates/rg-exec" }

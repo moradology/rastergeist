@@ -6,7 +6,7 @@ use std::f64::consts::{LN_2, TAU};
 
 /// Direct composition on the display band. Outside it the caller uses the
 /// general checked transform, including its exact pole singularity handling.
-pub(in crate::camera) fn polar_mercator(
+pub(crate) fn polar_mercator(
     ps: &cogzilla_proj::PolarStereographic,
     x: f64,
     y: f64,
@@ -43,7 +43,7 @@ pub(in crate::camera) fn polar_mercator(
     Some([lon * radius, sign * psi * radius])
 }
 
-pub(in crate::camera) struct PolarRing {
+pub(crate) struct PolarRing {
     pub(super) cap_y: f64,
     pole: Point,
     inner: f64,
