@@ -6,7 +6,8 @@ mod lzw;
 pub mod tiff;
 mod zstd;
 
-pub use locate::{CogLocator, Locator, OmeLocator, cog_to_image_meta};
+pub use locate::{CogLocator, Locator, cog_to_image_meta};
+pub use tiff::OmeLocator;
 pub use lzw::LzwBlockDecoder;
 pub use zstd::ZstdDecoder;
 

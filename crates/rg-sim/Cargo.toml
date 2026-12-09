@@ -7,17 +7,17 @@ license.workspace = true
 
 [dependencies]
 rg-core.workspace = true
+rg-exec.workspace = true
+
+[dev-dependencies]
 rg-format.workspace = true
 rg-expr.workspace = true
 rg-kernel.workspace = true
 rg-plan.workspace = true
 rg-geo.workspace = true
-rg-exec.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-raster.workspace = true
 cogzilla-proj.workspace = true
-
-[dev-dependencies]
 rg-wasm.workspace = true
 
 [[example]]
