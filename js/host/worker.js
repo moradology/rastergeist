@@ -116,6 +116,9 @@ const activeControllers = new Map();
 let native = null;
 let nativeMode = false;
 let lastQuery = null;
+// During a nearest -> bilinear repair, keep drawing the last seamless nearest
+// frame until the missing neighbouring texels have been validated and uploaded.
+let waitingForFilterDonors = false;
 let sketchReady = false;
 let rampColors = [];
 let contextState = "active", hidden = false, generation = 0;
@@ -163,8 +166,8 @@ function drawFloor() {
 // Whether the resident mosaic may be painted at the current drawable. Neither
 // the viewport nor the GPU budget can always reach a zoomed-out floor; below
 // it the frame shows background, never fine tiles whose proof may not hold.
-function meetsFloor() {
-  const [w, h] = planFloor(displayedPlan);
+function meetsFloor(plan = displayedPlan) {
+  const [w, h] = planFloor(plan);
   // The browser may allocate a smaller drawing buffer than requested.
   const buffer = (v) => (typeof v === "number" ? v : Infinity);
   const width = Math.min(canvas.width, buffer(gl?.drawingBufferWidth));
@@ -198,16 +201,30 @@ function cameraIntersects([x0, y0, x1, y1], b) {
   return pieces.some(p => b[1] <= p[3] && b[3] >= p[1] &&
     Math.ceil((p[0] - b[2]) / WORLD) <= Math.floor((p[2] - b[0]) / WORLD));
 }
+// Plans of the fallback tiles a mosaic still paints below a newer manifest
+// until it settles (NativeRenderer.captureFallback). Each was certified at its
+// own plan's floor. Fallback tiles are only a preview, so they never raise the
+// drawable or charge the budget: below any of these floors they are released.
+let fallbackPlans = [];
+function holdFallbackFloor() {
+  if (!native?.showsFallback) fallbackPlans = [];
+  else if (!fallbackPlans.every(plan => meetsFloor(plan))) {
+    native.releaseFallback();
+    fallbackPlans = [];
+  }
+}
 // `options` as for NativeRenderer.draw (`true` = exact). Below the floor the
 // renderer clears instead of painting, bypassing its pan cache.
 function drawNative(options = {}) {
   const opts = options === true ? { exact: true } : options;
+  holdFallbackFloor();
   return native.draw(curBounds, canvas.width, canvas.height, meshOverlay, { ...opts, paint: meetsFloor() });
 }
 // Drop the displayed mosaic tiles, and with them their floor.
 function clearMosaic() {
   native?.clear();
   displayedPlan = null;
+  fallbackPlans = [];
   lastPainted = false;
 }
 // Release the native renderer and everything it holds. A frame without a
@@ -221,6 +238,7 @@ function disposeNative(retract = true) {
     if (retract) retractLabels();
   }
   displayedPlan = pendingPlan = null;
+  fallbackPlans = [];
 }
 // The camera that camera messages have moved to since the last submit. A
 // replay (budget retry, visibility, context restore) plans the submitted view
@@ -577,12 +595,15 @@ function liveCounters() {
     warpPx: s[1],
     visible: s[3],
     strips: s[5],
-    rows: s[6],
+    rows: s[6] + (native?.retainedRows ?? 0),
+    retainedRows: native?.retainedRows ?? 0,
     verts: s[7],
     error: s[9] / 1e6,
     firstBytes: s[10],
     blockLen: s[11],
     resident: native?.tiles.size ?? 0,
+    residentCoveredTilesSkipped: wasm.rg_resident_tiles_skipped(handle),
+    residentHiddenTiles: wasm.rg_resident_hidden_tiles(handle),
     gpuBytes: ledger.bytes, peakGpuBytes: ledger.peak, gpuBudgetBytes: byteCap,
     generation, ...quality(),
     lookupBytes: native?.cpuBytes ?? 0,
@@ -911,6 +932,7 @@ function retireRun() {
 
 function abortActive() {
   retireRun();
+  native?.abandonPartialRows();
   for (const ctrl of activeControllers.values()) ctrl.abort();
   activeControllers.clear();
   if (wasm && handle) {
@@ -918,7 +940,7 @@ function abortActive() {
   }
 }
 
-function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
+function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   let ptr = 0;
   try {
     if (rgbIrBytes) {
@@ -1015,7 +1037,8 @@ function inspectAt(x, y) {
   // a below-floor frame, and none mid-install (nothing is drawn then).
   const gpu = nativeMode && native && contextState === "active" && !frameCleared && !native.installing &&
     lastPainted ? native.lookup(x, y) : null;
-  return { gpu, exact: exactAt(x, y) };
+  // A fallback texel belongs to an earlier plan; the engine answers for the current one.
+  return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
 }
 
 // Header-only probe: parse each source's TIFF header (no pixel blocks) and report its
@@ -1117,8 +1140,24 @@ function applyCamera(msg) {
   requestDraw();
 }
 
-async function submit(msg, camera = null) {
-  if (msg !== lastQuery) movedCamera = null;
+function refreshMosaicFilter() {
+  if (lastQuery?.type !== "nativeMosaic3857" || !native?.bilinear || !wasm.rg_resident_filter_refresh(handle)) {
+    return false;
+  }
+  // Reuse the current render id, formula, textures, and engine cache. A style
+  // edit must never replay a cold-load demonstration or discard a partial tile.
+  // Like any replay it plans the submitted view, but must not rewind the
+  // camera that camera messages have moved since.
+  void submit({ ...lastQuery, coldReload: false, forceReplay: false },
+    { camera: replayCamera(), filterUpgrade: true, replay: true });
+  return true;
+}
+
+// `camera`: the display state a replay keeps (see replayCamera()).
+// `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
+// `replay`: `msg` re-sends the host's last submit, so the camera moved since it survives.
+async function submit(msg, { camera = null, filterUpgrade = false, replay = false } = {}) {
+  if (msg !== lastQuery && !replay) movedCamera = null;
   lastQuery = msg;
   if (contextState === "failed") {
     restorePending = true;
@@ -1132,7 +1171,7 @@ async function submit(msg, camera = null) {
     if (NATIVE_TYPES.includes(msg.type) && capabilities.reason) {
       fallback(msg, capabilities.reason, camera);
     } else {
-      runQuery(msg, camera);
+      runQuery(msg, { camera, filterUpgrade });
       // Screen Patches render the submitted view; show the replay's camera.
       if (camera && !nativeMode) applyCamera(camera);
     }
@@ -1198,7 +1237,7 @@ function restoreContext() {
     if (!gl) throw Error("Restored WebGL2 context unavailable");
     setContext("active");
     reportReady("restored");
-    if (lastQuery) void submit(lastQuery, replayCamera());
+    if (lastQuery) void submit(lastQuery, { camera: replayCamera() });
   } catch (error) {
     if (glProg) gl?.deleteProgram(glProg);
     glProg = gl = null;
@@ -1291,7 +1330,7 @@ self.onmessage = async (ev) => {
       native.rampKind = undefined;
     }
     // `resubmit: false` when the host follows up with its own (new-source) query.
-    if (msg.resubmit !== false && lastQuery && contextState === "active") await submit(lastQuery, replayCamera());
+    if (msg.resubmit !== false && lastQuery && contextState === "active") await submit(lastQuery, { camera: replayCamera() });
     return;
   }
   if (msg.type === "init") {
@@ -1345,7 +1384,7 @@ self.onmessage = async (ev) => {
       abortActive();
       native?.trim(curBounds);
       releasePatchTextures();
-    } else if (lastQuery) await submit(lastQuery, replayCamera());
+    } else if (lastQuery) await submit(lastQuery, { camera: replayCamera() });
     return;
   }
   if (msg.type === "cancel") {
@@ -1394,11 +1433,12 @@ self.onmessage = async (ev) => {
       if (native && contextState === "active" && !hidden && nativeMode) {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
-        updateStyle(lastQuery);
+        updateStyle(waitingForFilterDonors ? { ...lastQuery, resample: 0 } : lastQuery);
         const bins = sketchReady ? sketchBins(lastQuery) : null;
         const styleMs = performance.now() - start;
         self.postMessage({ type: "nativeStyled", bins, rampColors, styleMs, viewportId: lastQuery.viewportId, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets });
+        refreshMosaicFilter();
       }
     }
     return;
@@ -1527,9 +1567,10 @@ function configureTransport(url, sourceId, fetchId) {
   if (fetchId !== undefined) wasm.rg_set_fetch_transport(handle, fetchId, kind === "h2");
 }
 
-// A budget retry replays its submit for the same plan, but keeps the display
-// state (`camera`) that camera messages have moved since.
-function runQuery(msg, camera = null) {
+// A replay (budget retry, filter refresh) plans the submitted view, but keeps
+// the display state (`camera`) that camera messages have moved since.
+function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
+  waitingForFilterDonors = filterUpgrade;
   const slowMo = msg.slowMo ?? "off";
   const cold = Boolean(msg.coldReload);
   const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
@@ -1653,6 +1694,7 @@ function runQuery(msg, camera = null) {
       return fallback(msg, error.message, camera);
     }
     native.byteCap = byteCap;
+    native.retainedRows = 0;
     native.maxTaps = tapLevels[level];
     meshOverlay = msg.mesh ?? true;
     width = planW;
@@ -1812,7 +1854,10 @@ function runQuery(msg, camera = null) {
 
     try {
       if (mosaic) {
-        const have = native.have();
+        const have = native.have(true);
+        // have() encoded the requested filter for planning. Keep sampling with
+        // nearest until every donor in the replacement manifest is ready.
+        if (filterUpgrade) native.bilinear = false;
         wasm.rg_set_native_histogram(handle, vmin, vmax, 32);
         qid = withWasmArray(Uint32Array, bindings, (bindingPtr) =>
           withWasmArray(Uint32Array, mosaic.counts, (countPtr) =>
@@ -1972,6 +2017,18 @@ function runQuery(msg, camera = null) {
       }
       if (step.done) {
         manifestJob = null;
+        const frontiers = [];
+        for (let id = 0; id < native.visible.length; id++) {
+          const t = native.visible[id];
+          if (!t?.genRows || (t.complete && !t.values)) continue;
+          frontiers.push(id, t.genRows);
+          // The final row of an unvalidated block retains its decoder dependency.
+          if (!t.complete) native.retainedRows += Math.min(t.genRows, t.h - 1);
+        }
+        if (frontiers.length && !withWasmArray(Uint32Array, frontiers,
+          ptr => wasm.rg_native_row_frontiers(handle, qid, ptr, frontiers.length / 2))) {
+          throw Error("Invalid native manifest row frontiers");
+        }
         // A manifest that leaves no room for its coverage floor replans smaller.
         if (pendingPlan && floorBytes() > drawableBudget()) {
           throw new NativeBudgetError("Mosaic tiles leave no room for the minimum drawable");
@@ -1985,6 +2042,11 @@ function runQuery(msg, camera = null) {
             (short(gl.drawingBufferWidth, canvas.width) || short(gl.drawingBufferHeight, canvas.height))) {
           throw Error("The drawing buffer is smaller than the mosaic's minimum drawable");
         }
+        // A restyle may have arrived before this nearest plan published its
+        // footprint. Only now can the planner tell us whether it omitted a donor.
+        // The installed tiles hold their floor (displayedPlan) before the
+        // refresh replaces this run.
+        if (mosaic && refreshMosaicFilter()) return false;
         labelsDue = 0;
         requestDraw();
         self.postMessage({ type: "nativeView", viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
@@ -2075,6 +2137,9 @@ function runQuery(msg, camera = null) {
         // The replacement takes over from the outgoing tiles here: only its
         // own floor is charged. If installing fails, the pump clears the
         // outgoing tiles too, so they are never drawn without their floor.
+        // The outgoing tiles may stay on screen as fallback until the
+        // replacement settles; they keep their own floor (holdFallbackFloor).
+        if (pendingPlan && displayedPlan && !fallbackPlans.includes(displayedPlan)) fallbackPlans.push(displayedPlan);
         if (pendingPlan) displayedPlan = null;
         // Charge the growth to the coverage floor, so the manifest evicts
         // offscreen tiles for it rather than shrinking the drawable below it.
@@ -2088,6 +2153,27 @@ function runQuery(msg, camera = null) {
           dispatchOnly();
           break;
         }
+      } else if (code === 8) {
+        slice.measure(() => {
+          if (!wasm.rg_resident_analytics_request(handle, rectPtr)) throw Error("Missing resident analytics request");
+          const [id, y, rows, w] = new Uint32Array(memory.buffer, rectPtr, 4);
+          const tile = native.visible[id];
+          if (!tile?.complete || !tile.values || tile.w !== w || y + rows > tile.h) {
+            throw Error("Resident analytics differ from committed texture");
+          }
+          const words = tile.values.subarray(y * w, (y + rows) * w);
+          const supply = ptr => wasm.rg_supply_resident_analytics(handle, qid, id, y, ptr, words.length);
+          // Network ingest and polling run synchronously between event loop turns.
+          // Use the existing slab, with a temporary buffer only for a very wide row.
+          let accepted;
+          if (words.byteLength <= INGEST_SLAB_BYTES) {
+            new Uint32Array(memory.buffer, ingestPtr, words.length).set(words);
+            accepted = supply(ingestPtr);
+          } else {
+            accepted = withWasmArray(Uint32Array, words, supply);
+          }
+          if (!accepted) throw Error("Stale resident analytics strip");
+        });
       } else if (code === 7) {
         const token = wasm.rg_last_native_strip(handle, rectPtr);
         try {
@@ -2100,6 +2186,7 @@ function runQuery(msg, camera = null) {
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
           const start = performance.now();
+          const frontier = native.visible[desc[1]]?.genRows ?? 0;
           const uploaded = native.upload(desc, pixels);
           const work = performance.now() - start;
           slice.charge(work);
@@ -2112,8 +2199,9 @@ function runQuery(msg, camera = null) {
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
           }
           totals.stripUploads++;
-          totals.rows += desc[6];
-          stripBytes += len;
+          const rows = native.visible[desc[1]].genRows - frontier;
+          totals.rows += rows;
+          stripBytes += rows * desc[7] * 4;
         } finally {
           wasm.rg_release_frag(handle, token);
         }
@@ -2147,9 +2235,12 @@ function runQuery(msg, camera = null) {
         if (nativeMode) {
           // Settled: commit and reserve the pan cache ring once at the actual drawable size.
           native.commit(canvas.width, canvas.height);
+          if (waitingForFilterDonors) {
+            waitingForFilterDonors = false;
+            updateStyle(lastQuery);
+          }
           requestDraw();
-        }
-        else if (isMap && gl && backBounds) {
+        } else if (isMap && gl && backBounds) {
           // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
           const tmp = frontTex;
           frontTex = backTex;
@@ -2174,6 +2265,8 @@ function runQuery(msg, camera = null) {
           httpBlockFetches: Number(sv.getBigUint64(48, true)),
           peakArenaBytes: Number(sv.getBigUint64(56, true)),
           resolvedIfd: wasm.rg_last_resolved_ifd(handle),
+          residentCoveredTilesSkipped: wasm.rg_resident_tiles_skipped(handle),
+          residentHiddenTiles: wasm.rg_resident_hidden_tiles(handle),
         };
         // Row-horizon early stop: blocks settled short of their height, rows never
         // inflated, and HTTP ranges cancelled once every block they carried was done.
@@ -2298,7 +2391,8 @@ function runQuery(msg, camera = null) {
           pendingPlan = plan;
           const drawable = plan ? floorBytes() : bufferBytes;
           pendingPlan = null;
-          return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - drawable) }, liveCamera());
+          return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - drawable) },
+            { camera: liveCamera(), filterUpgrade });
         }
         return fallback(msg, err.message, liveCamera());
       }

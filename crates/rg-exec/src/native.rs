@@ -2,7 +2,10 @@ use rg_core::{PixelFormat, SourceId};
 use rg_expr::Program;
 use rg_kernel::{DdSketch, Histogram, RgbStretch};
 use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 /// Explicit tile request. Resident keys are scoped to the caller's expression and sources.
 #[derive(Clone, Debug)]
@@ -43,6 +46,11 @@ pub struct NativeStats {
     /// At the first strip, bytes received for its most recently fed physical dependency.
     pub first_strip_bytes_seen: u64,
     pub first_strip_block_len: u64,
+    /// Display tiles satisfied by exact resident keys or opaque higher textures.
+    pub resident_tiles_skipped: u64,
+    /// Lower display tiles culled by higher resident pixels, excluding exact-key hits.
+    pub resident_hidden_tiles: u64,
+    pub filter_donors_omitted: bool,
 }
 
 /// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.
@@ -259,6 +267,10 @@ impl TileReduction {
 
 pub(super) struct NativeHistogram {
     pub masks: Vec<ClipMask>,
+    /// Display textures whose host-owned R32UI words satisfy a clipped reduction.
+    shadows: VecDeque<NativeTileSpec>,
+    shadow_row: u32,
+    shadow_partial: Option<TileAnalytics>,
     sums: BTreeMap<GroupKey, TileReduction>,
     /// Group (mosaic painter index) of each manifest tile ID.
     groups: Vec<usize>,
@@ -306,10 +318,84 @@ impl NativeHistogram {
         }
         Self {
             masks,
+            shadows: VecDeque::new(),
+            shadow_row: 0,
+            shadow_partial: None,
             sums,
             groups,
             layers,
         }
+    }
+
+    pub(super) fn queue_shadows(
+        &mut self,
+        tiles: &[NativeTileSpec],
+        is_resident: impl Fn(&NativeTileSpec) -> bool,
+    ) {
+        self.shadows.extend(tiles.iter().copied().filter(|t| {
+            !matches!(self.masks[t.tile_id as usize], ClipMask::Empty) && is_resident(t)
+        }));
+    }
+
+    /// [tile, first row, number of rows, width]. Bound one host copy to 64 KiB
+    /// (or one row for very wide TIFFs). Preserve the original band reductions.
+    pub(super) fn shadow_request(&self, band: u32) -> Option<[u32; 4]> {
+        let t = self.shadows.front()?;
+        let w = t.valid_rect.width();
+        let y = self.shadow_row;
+        let rows = (band - y % band)
+            .min(t.valid_rect.height() - y)
+            .min((16384 / w.max(1)).max(1));
+        Some([t.tile_id, y, rows, w])
+    }
+
+    pub(super) fn supply_shadow(
+        &mut self,
+        band: u32,
+        bins: Option<(f32, f32, usize)>,
+        id: u32,
+        y: u32,
+        words: &[u32],
+    ) -> bool {
+        let Some([tile, first, rows, width]) = self.shadow_request(band) else {
+            return false;
+        };
+        if id != tile || y != first || words.len() != (rows as usize * width as usize) {
+            return false;
+        }
+        let t = self.shadows[0];
+        let partial = self.shadow_partial.get_or_insert_with(|| TileAnalytics {
+            histogram: bins.map(|(lo, hi, n)| Histogram::new(lo, hi, n)),
+            ..Default::default()
+        });
+        {
+            let mut strip = rg_kernel::HistogramStrip::with_sketch(
+                &mut partial.sketch,
+                partial.histogram.as_mut(),
+            );
+            for (i, row) in words.chunks_exact(width as usize).enumerate() {
+                match &self.masks[id as usize] {
+                    ClipMask::Full => strip.accumulate_r32ui(row),
+                    ClipMask::Rows(mask) => {
+                        for span in mask.row(y as usize + i) {
+                            strip.accumulate_r32ui(&row[span.start as usize..span.end as usize]);
+                        }
+                    }
+                    ClipMask::Empty => unreachable!("empty masks need no host reduction"),
+                }
+            }
+        }
+        self.shadow_row += rows;
+        let end = self.shadow_row;
+        if end % band == 0 || end == t.valid_rect.height() {
+            let partial = self.shadow_partial.take().unwrap();
+            self.add_strip(t, y - y % band, end, partial);
+        }
+        if end == t.valid_rect.height() {
+            self.shadows.pop_front();
+            self.shadow_row = 0;
+        }
+        true
     }
 
     pub(super) fn add_strip(

@@ -125,8 +125,9 @@ export class PaceGate {
   } = {}) {
     this.watchdogMs = watchdogMs;
     this.onWatchdog = onWatchdog;
-    this.setTimer = setTimer;
-    this.clearTimer = clearTimer;
+    // Browser worker timers require their global receiver even when stored on the gate.
+    this.setTimer = setTimer.bind(globalThis);
+    this.clearTimer = clearTimer.bind(globalThis);
     this.waiters = null;
     this.timer = 0;
     /** Releases by cause: "frame", "watchdog" or "retire". */

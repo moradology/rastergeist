@@ -45,6 +45,11 @@ export interface StacItem {
 export interface StacFeatureCollection {
     type: "FeatureCollection";
     features: StacItem[];
+    links?: Array<{
+        rel?: string;
+        href?: string;
+        [key: string]: unknown;
+    }>;
     context?: {
         matched?: number;
         returned?: number;
@@ -100,8 +105,10 @@ export interface MosaicSceneSpec {
     inputs: MosaicInputSpec[];
     /** EPSG:3857 envelope `[minX, minY, maxX, maxY]` used by the engine for off-screen scene culling. */
     bounds3857?: [number, number, number, number];
-    /** STAC item identifier. */
+    /** STAC item identifier, unique within its collection. */
     id: string;
+    /** STAC collection identifier, when supplied by the item. */
+    collection?: string;
     /** Native CRS EPSG code (e.g. `32610`, `32611`), if declared on the STAC item. */
     epsg: number | null;
     /** Cloud cover percentage from `eo:cloud_cover`, if present. */
@@ -231,13 +238,13 @@ export interface LazyStacCatalogOptions {
     limit?: number;
     query?: Record<string, Record<string, unknown>>;
     datetime?: string;
-    /** Fractional padding added to each queried EPSG:3857 viewport (default: 0.25). */
+    /** Prefetch margin for an uncovered viewport (default: 0.25). Covered cells never trigger padding-only queries. */
     padFraction?: number;
     fetchImpl?: typeof fetch;
     /**
      * Maximum cached items (default: 2000). Beyond it the least-recently-used items (inserted,
-     * re-fetched or returned by `visibleItems` least recently) are evicted, and every covered
-     * region whose search returned an evicted item stops counting as covered.
+     * re-fetched or returned by `visibleItems` least recently) are evicted. An evicted
+     * footprint invalidates its cells in every search that returned the item.
      */
     maxItems?: number;
     /**
@@ -277,10 +284,50 @@ export interface EnsureCoverageOptions extends CoverageQuery {
     timeoutMs?: number;
 }
 export interface BuildVisibleMosaicOptions extends BuildMosaicOptions {
+    /** Pin visible scenes above newcomers (default: false for direct builds, true in the viewport controller). */
+    sticky?: boolean;
+    /** Formula identity; changing it resets scene pins. */
+    formula?: string;
+    /** Additional caller identity for a ranking configuration or formula. */
+    rankKey?: string | number;
     /** Restrict the cached items to those matching these search parameters (see `visibleItems`). */
     query?: CoverageQuery;
 }
-export interface EnsureCoverageResult {
+export interface SceneStackInfo {
+    mode: "sticky" | "ranked";
+    reason: "initial" | "pan" | "rank-change" | "rerank" | "ranked";
+    /** Number of active scenes retained in their previous priority order. */
+    kept: number;
+    /** Alias of kept for telemetry. */
+    pinned: number;
+    /** Displayed scenes without a retained pin in this build. */
+    appended: number;
+    /** Previously displayed scenes absent from this build. */
+    dropped: number;
+    /** Displayed scenes below at least one worse-ranked displayed scene. */
+    outranked: number;
+    pinnedIds: string[];
+    appendedIds: string[];
+    /** Painter indices are unambiguous even when two collections share a STAC item id. */
+    pinnedOrders: number[];
+    appendedOrders: number[];
+}
+export interface BuiltVisibleMosaic extends BuiltMosaic {
+    stack: SceneStackInfo;
+}
+/** Counts use the grid of the request. A zoom-out can count child cells when
+ * combining cached coverage from different levels (up to two levels deeper). */
+export interface StacCellDelta {
+    /** Cells served from cache or an existing search. */
+    cellsSaved: number;
+    /** Cells already covered by cached search results. */
+    cellsHit: number;
+    /** Newly requested cells (adjacent cells may share a POST). */
+    cellsQueried: number;
+    /** Cells served by an existing in-flight request. */
+    cellsShared: number;
+}
+export interface EnsureCoverageResult extends StacCellDelta {
     fetched: boolean;
     /** True when this call joined a search another caller had already started. */
     shared: boolean;
@@ -289,10 +336,12 @@ export interface EnsureCoverageResult {
     stacQueries: number;
     cacheHits: number;
 }
+/** Finest discovery grid: 2^14 cells per side, each approximately 2.45 km wide. */
+export declare const MAX_STAC_GRID_LEVEL = 14;
 /**
- * In-memory spatial cache of discovered `StacItem`s keyed by `id` for lazy global
- * pan/zoom coverage. Tracks queried EPSG:3857 regions so panning within already-covered
- * bounds makes 0 STAC API calls, and strictly pre-filters items by bbox intersection
+ * In-memory spatial cache of discovered `StacItem`s keyed by collection and id for lazy global
+ * pan/zoom coverage. Subtracts previously searched Web Mercator cells from the viewport
+ * before making STAC API calls, and strictly pre-filters items by bbox intersection
  * before building `render({ mosaic })` payloads so the engine never probes off-screen COGs.
  *
  * Invariants:
@@ -303,9 +352,9 @@ export interface EnsureCoverageResult {
  *   only if it was searched with exactly the same parameters, or if its search was complete (not
  *   truncated by `limit`) with the same collections/datetime/query and a cloud cap at least as
  *   loose, so its results are a superset. A stricter search never covers a looser one. A region
- *   also counts only while every item its search returned is still cached; evicting one drops it.
- * - One POST per region: concurrent `ensureCoverage` calls whose viewport lies inside an
- *   in-flight search's padded bounds (exactly the same search parameters) share it.
+ *   covers a cell only while the matching items returned there remain cached.
+ * - Concurrent `ensureCoverage` calls with identical parameters join searches for overlapping
+ *   cells. The uncovered cells become disjoint rectangular POSTs.
  * - Abort semantics: each caller may abandon its own wait (`signal`); the HTTP request is
  *   aborted only when every waiter has abandoned it, or when `timeoutMs` elapses
  *   (`TimeoutError`), `abort()` or `clear()` is called. Aborted responses never enter the cache.
@@ -314,7 +363,7 @@ export interface EnsureCoverageResult {
  */
 export declare class LazyStacCatalog {
     private readonly endpoint;
-    private readonly collections;
+    private collections;
     private readonly limit;
     private readonly baseQuery?;
     private readonly baseDatetime?;
@@ -329,12 +378,25 @@ export declare class LazyStacCatalog {
     private fetchedRegions;
     private readonly inFlight;
     private readonly metaOf;
-    stacQueries: number;
-    cacheHits: number;
+    private pins;
+    private pinKey;
+    private rerankRequested;
+    private recentDelta;
+    private totalDelta;
+    /** Cell counts for the most recently started ensureCoverage call. */
+    get lastDelta(): Readonly<StacCellDelta>;
+    /** Cumulative cell counts since the last clear(). */
+    get deltaStats(): Readonly<StacCellDelta>;
+    private requestsMade;
+    private cacheOnlyCalls;
+    private sharedCalls;
+    private evictionCount;
+    get stacQueries(): number;
+    get cacheHits(): number;
     /** `ensureCoverage` calls that joined an in-flight search instead of issuing a POST. */
-    sharedRequests: number;
+    get sharedRequests(): number;
     /** Items evicted by the `maxItems` bound. */
-    evictedItems: number;
+    get evictedItems(): number;
     constructor(opts?: LazyStacCatalogOptions);
     get size(): number;
     /** Number of remembered covered regions. */
@@ -342,16 +404,18 @@ export declare class LazyStacCatalog {
     /** Number of STAC searches currently in flight. */
     get pendingRequests(): number;
     allItems(): StacItem[];
+    /** Switch the discovery collections, dropping old coverage, cached scenes and sticky priority. */
+    setCollections(collections: readonly string[]): void;
     /** Aborts every in-flight search (waiters reject with an `AbortError`) and empties the cache. */
     clear(): void;
     /** Aborts every in-flight search; all of their waiters reject with an `AbortError`. */
     abort(): void;
     /**
-     * True when a remembered region contains the viewport and was searched with parameters that
-     * cover `query` (see the class invariants). Pass the same `query` as to `ensureCoverage`.
+     * True when every viewport cell has cached coverage for these search parameters, or the
+     * caller explicitly seeded coverage of the viewport using `addItems`.
      */
     isCovered(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): boolean;
-    private coveredBy;
+    private coverage;
     /**
      * Insert `items` into the cache. With `coveredBounds3857`, the caller asserts they are every
      * item matching `query` (default: the catalog's base search) inside those bounds, so the
@@ -368,7 +432,9 @@ export declare class LazyStacCatalog {
      * time lies outside it. Absent fields do not filter. Returned items are LRU-touched.
      */
     visibleItems(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): StacItem[];
-    buildVisibleMosaic(viewportBounds3857: readonly [number, number, number, number], opts?: BuildVisibleMosaicOptions): BuiltMosaic;
+    buildVisibleMosaic(viewportBounds3857: readonly [number, number, number, number], opts?: BuildVisibleMosaicOptions): BuiltVisibleMosaic;
+    /** Discard the previous stack. The next build uses the current ranking from scratch. */
+    rerank(): void;
     /** Resolve `query` against the catalog's collections, limit, datetime and base query. */
     private searchParams;
     private result;
@@ -378,5 +444,6 @@ export declare class LazyStacCatalog {
     private release;
     private addRegion;
     private detachRegion;
+    private invalidateItem;
     private evictItems;
 }

@@ -393,6 +393,7 @@ enum Target {
         camera: Camera3857,
         scenes: Vec<MosaicScene>,
         have: MosaicResidency,
+        pixels: rg_plan::ResidentPixels,
     },
     Camera {
         analytics: bool,
@@ -462,6 +463,7 @@ type MosaicReady = (
 
 enum StagedView {
     MosaicFit(rg_plan::MosaicFit),
+    MosaicLayout(rg_plan::MosaicLayout),
     MosaicMasks(rg_plan::MosaicMasks),
     MosaicOverlap {
         layout: rg_plan::MosaicLayout,
@@ -474,6 +476,8 @@ enum StagedView {
 struct ActiveQuery {
     id: QueryId,
     inputs: Vec<InputBinding>,
+    /// Logical scene slots can alias the same physical source and band.
+    input_slots: usize,
     program: QueryProgram,
     output: OutputSpec,
     target: Target,
@@ -490,6 +494,7 @@ struct ActiveQuery {
     /// Geometry already published as `NativeView` whose analytics masks and
     /// schedule are built on the following poll (two-phase planning).
     staged: Option<StagedView>,
+    retained_rows: BTreeMap<u32, u32>,
     next_admit_idx: usize,
     resident_candidates: BTreeSet<usize>,
     prioritize_levels: bool,
@@ -562,6 +567,33 @@ fn enqueue_ready(queue: &mut VecDeque<UnitId>, id: UnitId, target: &Target) {
         queue.insert(pos, id);
     } else {
         queue.push_back(id);
+    }
+}
+
+fn camera_tile_mode(
+    tile: &NativeTileSpec,
+    complete: bool,
+    retained_rows: &BTreeMap<u32, u32>,
+    histogram: Option<&NativeHistogram>,
+) -> NativeTileMode {
+    let analytics =
+        histogram.is_some_and(|h| !matches!(h.masks[tile.tile_id as usize], ClipMask::Empty));
+    if complete {
+        if analytics && retained_rows.get(&tile.tile_id) != Some(&tile.valid_rect.height()) {
+            NativeTileMode::HistogramOnly
+        } else {
+            NativeTileMode::Skip
+        }
+    } else if let Some(&rows) = retained_rows.get(&tile.tile_id)
+        && rows > 0
+        && tile.valid_rect.height() > 1
+    {
+        NativeTileMode::Resume {
+            rows,
+            histogram_prefix: analytics,
+        }
+    } else {
+        NativeTileMode::Display
     }
 }
 
@@ -1023,6 +1055,29 @@ impl Engine {
         analytics: bool,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
+        self.submit_native_mosaic_with_pixels(
+            scenes,
+            camera,
+            program,
+            have,
+            rg_plan::ResidentPixels::default(),
+            analytics,
+            histogram,
+        )
+    }
+
+    /// Submit a mosaic with per-texture opacity certificates from the renderer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_native_mosaic_with_pixels(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+        pixels: rg_plan::ResidentPixels,
+        analytics: bool,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
         let mut inputs: Vec<InputBinding> = Vec::new();
         for input in scenes
             .iter()
@@ -1047,6 +1102,7 @@ impl Engine {
                 camera,
                 scenes,
                 have,
+                pixels,
             },
         )
     }
@@ -1100,6 +1156,55 @@ impl Engine {
                         }))
                     .then_some(t.tile_id)
                 })
+            })
+    }
+
+    /// Register an uploaded prefix in the new manifest before the next budgeted poll.
+    /// For a complete resident tile the host also promises to supply its displayed
+    /// R32UI values on request for viewport analytics.
+    pub fn resume_native_rows(&mut self, query: QueryId, tile: u32, rows: u32) -> bool {
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        if q.id != query
+            || q.plan.is_some()
+            || rows == 0
+            || u64::from(tile) >= self.native_stats.tiles_visible
+        {
+            return false;
+        }
+        q.retained_rows.insert(tile, rows);
+        true
+    }
+
+    /// Next resident R32UI strip needed for viewport analytics, if any.
+    pub fn resident_analytics_request(&self) -> Option<[u32; 4]> {
+        self.query
+            .as_ref()?
+            .native_hist
+            .as_ref()?
+            .shadow_request(self.cfg.streaming_band_rows.max(1))
+    }
+
+    pub fn supply_resident_analytics(
+        &mut self,
+        query: QueryId,
+        tile: u32,
+        y: u32,
+        words: &[u32],
+    ) -> bool {
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        q.id == query
+            && q.native_hist.as_mut().is_some_and(|hist| {
+                hist.supply_shadow(
+                    self.cfg.streaming_band_rows.max(1),
+                    q.output.histogram,
+                    tile,
+                    y,
+                    words,
+                )
             })
     }
 
@@ -1171,8 +1276,15 @@ impl Engine {
             ),
             _ => None,
         };
+        let input_slots = match &target {
+            Target::Mosaic { scenes, .. } => {
+                scenes.iter().map(|s| s.inputs.len()).max().unwrap_or(0)
+            }
+            _ => inputs.len(),
+        };
         self.query = Some(ActiveQuery {
             id,
+            input_slots,
             inputs,
             program,
             output,
@@ -1184,6 +1296,7 @@ impl Engine {
             plan: None,
             pending_view: None,
             staged: None,
+            retained_rows: BTreeMap::new(),
             next_admit_idx: 0,
             resident_candidates: BTreeSet::new(),
             prioritize_levels: false,
@@ -1729,6 +1842,7 @@ impl Engine {
                 camera,
                 scenes,
                 have,
+                pixels,
             } => {
                 // Opaque occlusion is exact only when validity is the input's own.
                 let identity = matches!(
@@ -1763,6 +1877,7 @@ impl Engine {
                                 Ok(None)
                             }
                         }
+                        Some(StagedView::MosaicLayout(layout)) => Ok(Some((layout, None, None))),
                         Some(StagedView::MosaicMasks(mut job)) => {
                             let advanced = job.advance(&self.sources, scenes);
                             step_cost = job.last_step_cost();
@@ -1801,11 +1916,16 @@ impl Engine {
                                     self.native_gpu_bytes,
                                     identity,
                                 ) {
-                                    Ok(fit) => fit,
+                                    Ok(fit) => fit.with_analytics(*analytics),
                                     Err(e) => break 'step Err(e),
                                 },
                             };
-                            let advanced = fit.advance(&self.sources, scenes, have);
+                            let advanced = fit.advance_with_resident_pixels(
+                                &self.sources,
+                                scenes,
+                                have,
+                                pixels,
+                            );
                             step_cost = fit.last_step_cost();
                             match advanced {
                                 Err(e) => Err(e),
@@ -1816,6 +1936,23 @@ impl Engine {
                                 Ok(true) => {
                                     let layout = fit.finish();
                                     self.native_stats.observe_view(&layout.view);
+                                    self.native_stats.filter_donors_omitted =
+                                        layout.filter_donors_omitted;
+                                    let exact = layout
+                                        .scene_ids
+                                        .iter()
+                                        .zip(&layout.view.tiles)
+                                        .filter(|(id, m)| {
+                                            let t = m.tile;
+                                            have.get(&scenes[**id].inputs).is_some_and(|keys| {
+                                                keys.contains(&(t.primary_ifd, t.tx, t.ty))
+                                            })
+                                        })
+                                        .count();
+                                    self.native_stats.resident_hidden_tiles =
+                                        layout.resident_skipped as u64;
+                                    self.native_stats.resident_tiles_skipped =
+                                        (layout.resident_skipped + exact) as u64;
                                     manifest =
                                         Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
                                     if *analytics {
@@ -1830,7 +1967,11 @@ impl Engine {
                                             q.staged = Some(StagedView::MosaicMasks(job));
                                             None
                                         })
-                                    } else if q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage {
+                                    } else if q.output.format == PixelFormat::R32ui
+                                        && self.cfg.dynamic_coverage
+                                    {
+                                        self.native_stats.tiles_scheduled =
+                                            (layout.view.tiles.len() - exact) as u64;
                                         if let Some(builder) = rg_plan::OverlapDagBuilder::new(
                                             &layout.view,
                                             &layout.scene_ids,
@@ -1843,10 +1984,17 @@ impl Engine {
                                             });
                                             Ok(None)
                                         } else {
-                                            Ok(Some((layout, None, None)))
+                                            q.staged = Some(StagedView::MosaicLayout(layout));
+                                            Ok(None)
                                         }
                                     } else {
-                                        Ok(Some((layout, None, None)))
+                                        // Without analytics each nonresident tile has display work.
+                                        // Publish its known count along with geometry, before the
+                                        // host supplies partial frontiers for that work.
+                                        self.native_stats.tiles_scheduled =
+                                            (layout.view.tiles.len() - exact) as u64;
+                                        q.staged = Some(StagedView::MosaicLayout(layout));
+                                        Ok(None)
                                     }
                                 }
                             }
@@ -1874,13 +2022,21 @@ impl Engine {
                                 layers.insert(id, layer);
                             }
                         }
-                        q.native_hist = Some(NativeHistogram::grouped(
+                        let mut hist = NativeHistogram::grouped(
                             masks,
                             &tiles,
                             layout.scene_ids.clone(),
                             layers,
                             &mut self.histogram_cache,
-                        ));
+                        );
+                        hist.queue_shadows(&tiles, |t| {
+                            let id = layout.scene_ids[t.tile_id as usize];
+                            q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                && have
+                                    .get(&scenes[id].inputs)
+                                    .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
+                        });
+                        q.native_hist = Some(hist);
                     }
                     let resident = |id: usize, t: &NativeTileSpec| {
                         have.get(&scenes[id].inputs)
@@ -1893,15 +2049,12 @@ impl Engine {
                         self.cfg.streaming_band_rows,
                         q.output.format,
                         |id, t| {
-                            if !resident(id, t) {
-                                NativeTileMode::Display
-                            } else if q.native_hist.as_ref().is_some_and(|h| {
-                                !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
-                            }) {
-                                NativeTileMode::HistogramOnly
-                            } else {
-                                NativeTileMode::Skip
-                            }
+                            camera_tile_mode(
+                                t,
+                                resident(id, t),
+                                &q.retained_rows,
+                                q.native_hist.as_ref(),
+                            )
                         },
                     )?;
                     q.underlay_units = coarse_units;
@@ -1911,7 +2064,7 @@ impl Engine {
                         let validity = &self.validity;
                         let tiles = &layout.view.tiles;
                         let ids = &layout.scene_ids;
-                        q.frontier = MosaicFrontier::new(
+                        q.frontier = MosaicFrontier::new_with_resumed(
                             dag,
                             &plan,
                             // Footprint-precedence analytics still count
@@ -1928,6 +2081,12 @@ impl Engine {
                                         )
                                     })
                                     .flatten()
+                            },
+                            |t| {
+                                let s = tiles[t].tile;
+                                !resident(ids[t], &s)
+                                    && s.valid_rect.height() > 1
+                                    && q.retained_rows.get(&s.tile_id).is_some_and(|&r| r > 0)
                             },
                             coarse_units,
                         );
@@ -1964,12 +2123,8 @@ impl Engine {
                             .sum();
                         self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
                         manifest = Some((view.resolved_ifd, Some(view.pack())));
-                        if *analytics && q.program.scalar().is_some() {
-                            q.staged = Some(StagedView::Camera(view));
-                            None
-                        } else {
-                            Some(view)
-                        }
+                        q.staged = Some(StagedView::Camera(view));
+                        None
                     }),
                 };
                 staged.and_then(|view| {
@@ -1977,6 +2132,7 @@ impl Engine {
                         return Ok(None);
                     };
                     let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
+                    let resident: BTreeSet<_> = have.iter().copied().collect();
                     if let (true, Some(program)) = (*analytics, q.program.scalar()) {
                         // Underlay tiles get empty masks, so coarse units never count.
                         let masks = view.clip_masks(*camera, &self.sources[&q.inputs[0].source])?;
@@ -1988,15 +2144,15 @@ impl Engine {
                                 self.cfg.streaming_band_rows,
                             )
                         });
-                        q.native_hist = Some(NativeHistogram::new(
-                            masks,
-                            &tiles,
-                            &mut self.histogram_cache,
-                            layer,
-                        ));
+                        let mut hist =
+                            NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
+                        hist.queue_shadows(&tiles, |t| {
+                            q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                && resident.contains(&(t.primary_ifd, t.tx, t.ty))
+                        });
+                        q.native_hist = Some(hist);
                     }
                     self.native_stats.proj_points = view.proj_points;
-                    let resident: BTreeSet<_> = have.iter().copied().collect();
                     let plan = Plan::build_selected_native_rows(
                         &self.sources,
                         &q.inputs,
@@ -2005,15 +2161,12 @@ impl Engine {
                         q.output.format,
                         self.cfg.arena_bytes,
                         |t| {
-                            if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
-                                NativeTileMode::Display
-                            } else if q.native_hist.as_ref().is_some_and(|h| {
-                                !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
-                            }) {
-                                NativeTileMode::HistogramOnly
-                            } else {
-                                NativeTileMode::Skip
-                            }
+                            camera_tile_mode(
+                                t,
+                                resident.contains(&(t.primary_ifd, t.tx, t.ty)),
+                                &q.retained_rows,
+                                q.native_hist.as_ref(),
+                            )
                         },
                     )?;
                     q.underlay_units = plan
@@ -2123,7 +2276,10 @@ impl Engine {
         self.native_stats.tiles_scheduled = plan
             .units
             .iter()
-            .filter(|u| u.native_tile.is_some() && u.output_rect.y0 == 0)
+            .filter(|u| {
+                u.native_tile
+                    .is_some_and(|t| u.output_rect.y1 == t.valid_rect.height())
+            })
             .count() as u64;
         q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
@@ -2390,6 +2546,12 @@ impl Engine {
         }
         if budget.0 == 0 {
             return Action::Idle;
+        }
+
+        // The host reduces its resident expression words in bounded strips when
+        // physical I/O and display work yield. Full cached tile reductions bypass this.
+        if self.resident_analytics_request().is_some() {
+            return Action::Yield;
         }
 
         // Phase 4: Completion and deterministic histogram reduction.
@@ -2895,6 +3057,11 @@ impl Engine {
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
         let cap = self.cfg.coalesce_max_span_bytes;
+        // A gap between eastern-margin blocks can contain the very columns
+        // already painted. On a resident delta, merge only contiguous ranges.
+        if self.native_stats.resident_tiles_skipped != 0 {
+            return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
+        }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
         let frontier = self.query.as_ref().and_then(|q| q.frontier.as_ref());
@@ -3485,7 +3652,7 @@ impl Engine {
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
                 let mut strip_hist =
                     rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
-                let mut row_views = vec![RowView::Invalid; q.inputs.len()];
+                let mut row_views = vec![RowView::Invalid; q.input_slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
                     let mut spans = match clip {
@@ -3564,7 +3731,7 @@ impl Engine {
                 }
             } else {
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
-                let mut row_views = vec![RowView::Invalid; q.inputs.len()];
+                let mut row_views = vec![RowView::Invalid; q.input_slots];
                 // A full-width strip has no gaps between source rows. Bind and evaluate
                 // its contiguous pixels once. Cropped tiles still advance by source stride.
                 let full_width = fused.is_some()

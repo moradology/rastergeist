@@ -176,8 +176,41 @@ export function checkRaster(gl, NativeRenderer) {
   if (owners.length !== 1) {
     throw Error(`Shared edge tie covered by ${owners.length} twins, expected exactly 1`);
   }
+  // Consecutive drops: B had priority over A, even though A left one pan later.
+  // Cross-check the drawn pixels (including partial rows) independently of lookup.
+  renderer.clear();
+  const quad = (scene, left) => ({ scene, ifd: 0, w: 4, h: 4,
+    vertices: [left,0,0,0, left+4,0,4,0, left,4,0,4, left+4,4,4,4],
+    indices: [0,1,3,0,3,2],
+  });
+  const fill = (id, rows, value) => renderer.upload([1,id,0,0,0,0,rows,4,4,3],
+    new Uint32Array(4 * rows).fill(encode(value)));
+  renderer.setScenes(["A", "B"]);
+  manifest([quad(0,0), quad(1,2)]);
+  fill(0,4,32); fill(1,4,96); renderer.commit();
+  renderer.setScenes(["A", "C"]);
+  manifest([quad(0,0), quad(1,8)]);
+  renderer.setScenes(["D"]);
+  manifest([quad(0,4)]);
+  const rgba = new Uint8Array(8 * 4 * 4);
+  for (const ready of [0, 2]) {
+    if (ready) fill(0, ready, 192);
+    renderer.draw([0,0,8,4], 8, 4, false);
+    gl.readPixels(0,0,8,4,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 8; x++) {
+        const visible = y < ready && x >= 4 ? 192 : x < 2 ? 32 : x < 6 ? 96 : null;
+        const expected = visible == null ? [11,15,23,255] : [visible,visible,visible,255];
+        const at = 4 * (8 * y + x);
+        if (expected.some((v,k) => v !== rgba[at+k])) {
+          throw Error(`Fallback pixel (${x},${y}), ${ready} new rows: got ${rgba.slice(at,at+4)}, expected ${expected}`);
+        }
+      }
+    }
+  }
   renderer.dispose();
-  return { pixels: 128, bandedPixels, subpixelBits: Math.log2(1 / band), tileEdgeChecks: edgeChecks, tieOwners: owners.length };
+  return { pixels: 128, bandedPixels, subpixelBits: Math.log2(1 / band),
+    tileEdgeChecks: edgeChecks, tieOwners: owners.length, fallbackPixels: 64 };
 }
 
 if (typeof process !== "undefined" && import.meta.url === new URL("file://" + process.argv[1]).href) {

@@ -13,7 +13,7 @@ import { verifyNative } from "./native_stage3.mjs";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { GpuLedger, NativeRenderer, createTexture } from "../../dist/host/gl_native.js";
-import { gpu } from "./gl_mock.mjs";
+import { gpu, mosaicManifest } from "./gl_mock.mjs";
 import { compileFormula } from "../../dist/host/expr.js";
 
 const base = new URL("../../dist/host/worker.js", import.meta.url);
@@ -439,68 +439,6 @@ test("GPU timer samples degrade quality with cheap CPU submissions and ignore di
   assert.equal(h.g.gl.getError(), 0);
 });
 
-// Mosaic manifest v2: [magic, version] + the single-view header, then 84 B records
-// whose last word is the painter scene. Positions equal pixel coordinates.
-function mosaicManifest(records, size = 4) {
-  const nv = 4, ni = 6, vertices = 32 + 84*records.length;
-  const bytes = new Uint8Array(vertices + records.length*(nv*24+ni*2));
-  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
-  word(0, 0x52474d32); word(4, 2); word(8, records.length); word(12, 1); word(28, records.length*nv);
-  records.forEach(({ scene, tx = 0, level = 0 }, i) => {
-    const p = 32+84*i;
-    word(p, i); word(p+8, tx); word(p+16, size); word(p+20, size);
-    word(p+40, i*nv); word(p+44, nv); word(p+48, i*ni); word(p+52, ni);
-    [0, 0, size, size].forEach((v, j) => dv.setFloat32(p+56+4*j, v, true));
-    word(p+72, level); word(p+76, 1); word(p+80, scene);
-    [[0,0],[size,0],[0,size],[size,size]].forEach(([x, y], k) => {
-      const v = vertices + 24*(i*nv+k);
-      dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
-      dv.setFloat32(v+16, x, true); dv.setFloat32(v+20, y, true);
-    });
-  });
-  return bytes;
-}
-
-test("a partially uploaded native tile is never resident and the next pan re-streams it from row 0", () => {
-  // A run retired mid-tile (cancelled, superseded or failed) leaves a texture with only
-  // its first rows. It must not be offered to the engine as resident, so the next pan's
-  // query plans every strip of it again, and those strips must be accepted.
-  const g = gpu(), gl = g.gl;
-  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-  const size = 32, half = size / 2;
-  const strip = (id, tx, row, rows, base) => r.upload(
-    [1, id, 0, tx, 0, row, rows, size, size, 3],
-    Uint32Array.from({ length: rows * size }, (_, i) => base + row * size + i),
-  );
-  r.manifest(manifest(0, size, 8)); // underlay 1/0/0; fine 0/1/0, 0/2/0, 0/3/0
-  r.streaming = true;
-  assert.ok(strip(2, 2, 0, half, 1000)); // 0/2/0: first half only
-  assert.ok(strip(3, 3, 0, half, 5000)); // 0/3/0: whole tile
-  assert.ok(strip(3, 3, half, half, 5000));
-  r.commit();
-  const partial = r.tiles.get("0/2/0"), whole = r.tiles.get("0/3/0");
-  assert.ok(!partial.complete);
-  assert.equal(whole.complete, true);
-  assert.deepEqual(r.have(), [0, 3, 0], "only the fully uploaded tile is resident");
-
-  // Pan by one tile: 0/2/0 is now id 1 and 0/3/0 id 2, and the engine re-sends 0/2/0.
-  r.manifest(manifest(1, size, 8));
-  assert.equal(r.visible[1], partial, "the texture allocation is reused");
-  assert.throws(() => strip(1, 2, half, half, 1000), /row sequence/, "no resume mid-tile");
-  assert.ok(strip(1, 2, 0, half, 9000));
-  assert.ok(strip(1, 2, half, half, 9000));
-  assert.deepEqual(
-    Array.from(partial.values.subarray(0, 3)).concat(Array.from(partial.values.subarray(-1))),
-    [9000, 9001, 9002, 9000 + size * size - 1],
-    "the re-streamed rows replace the stale partial upload",
-  );
-  r.commit();
-  assert.equal(partial.complete, true);
-  assert.deepEqual(r.have().length, 6);
-  r.dispose();
-  assert.equal(g.live.size, 0);
-});
-
 test("a repeated binding paints at its last painter index, as planned", () => {
   const g = gpu(), gl = g.gl;
   const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
@@ -560,6 +498,121 @@ test("mosaic tiles share the ledger, key residency by scene and resolve the draw
   r.dispose();
   assert.equal(g.bytes, 0);
   assert.equal(g.live.size, 0);
+});
+
+test("a pan resumes the preserved row frontier and certifies only fully opaque results", () => {
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  r.layer("mosaic", "b0");
+  r.setScenes(["A"]);
+  r.manifest(mosaicManifest([{ scene: 0 }]));
+  const t = r.visible[0], original = t.tex;
+  const strip = (id, row, rows, word) =>
+    r.upload([1, id, 0, 0, 0, row, rows, 4, 4, 3], new Uint32Array(4*rows).fill(word));
+  strip(0, 0, 2, 1);
+  r.setScenes(["new", "A"]);
+  r.manifest(mosaicManifest([{ scene: 0 }, { scene: 1 }]));
+  assert.equal(r.visible[1].tex, original);
+  assert.equal(t.genRows, 2);
+  assert.equal(t.readyRows, 2);
+  assert.deepEqual(r.have(true), []);
+  const uploads = g.uploads;
+  assert.equal(strip(1, 0, 1, 8), false);
+  assert.equal(g.uploads, uploads);
+  assert.throws(() => strip(1, 3, 1, 2), /row sequence/);
+  // A changed band size replays [1,3). Only row 2 reaches either GL or the lookup mirror.
+  assert.equal(strip(1, 1, 2, 2), true);
+  assert.deepEqual([...t.values.slice(0, 12)], [1,1,1,1, 1,1,1,1, 2,2,2,2]);
+  assert.deepEqual([...original.image.slice(13, 17)], [1,1,1,1]);
+  strip(1, 3, 1, 3);
+  strip(0, 0, 3, 4);
+  strip(0, 3, 1, 0); // one nodata row means no coverage certificate
+  r.commit();
+  assert.deepEqual(r.have(true), [0,0,0,0, 0x80000001,0,0,0]);
+  r.bilinear = true;
+  assert.deepEqual(r.have(true), [0,0,0,0, 0xc0000001,0,0,0]);
+  r.layer("mosaic", "b0 + 1");
+  assert.deepEqual(r.have(true), []);
+  r.manifest(mosaicManifest([{ scene: 1 }]));
+  assert.equal(r.visible[0].genRows, 0);
+  assert.equal(r.visible[0].readyRows, 0);
+  assert.notEqual(r.visible[0].tex, original);
+  strip(0, 0, 2, 4);
+  r.abandonPartialRows();
+  assert.equal(r.visible[0].genRows, 0);
+  assert.equal(r.visible[0].readyRows, 2, "old pixels survive until a validated retry");
+  r.manifest(mosaicManifest([{ scene: 1 }]));
+  strip(0, 0, 4, 5);
+  assert.ok(r.visible[0].values.every(w => w === 5));
+  r.dispose();
+  assert.equal(g.live.size, 0);
+});
+
+test("dropped scene pixels stay drawable under incoming rows across interrupted pans", () => {
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  const encoded = v => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
+  const view = key => {
+    r.setScenes([key]);
+    r.manifest(mosaicManifest([{ scene: 0 }]));
+  };
+  const upload = (row, rows, v) =>
+    r.upload([1, 0, 0, 0, 0, row, rows, 4, 4, 3], new Uint32Array(rows * 4).fill(encoded(v)));
+  const sample = y => r.lookup(1.5, y)?.value;
+  r.layer("mosaic", "b0");
+  view("A");
+  upload(0, 4, 1);
+  r.commit();
+  view("B");
+  assert.deepEqual(r.paintTiles.map(t => t.prefix), ["A", "B"]);
+  const before = g.draws;
+  r.draw([0,0,4,4], 4, 4, false);
+  assert.equal(g.draws - before, 2);
+  assert.equal(sample(3.5), 1);
+  upload(0, 2, 2);
+  assert.deepEqual([sample(.5), sample(3.5)], [2,1]);
+  view("C");
+  assert.deepEqual([sample(.5), sample(3.5)], [2,1]);
+  upload(0, 4, 3);
+  r.commit();
+  assert.deepEqual(r.paintTiles.map(t => t.prefix), ["C"]);
+  assert.equal(sample(3.5), 3);
+  // With room for exactly one working set the LRU sacrifices fallback first.
+  r.trim([0,0,4,4]);
+  r.byteCap = r.gpuBytes;
+  view("D");
+  assert.deepEqual([...r.tiles.values()].map(t => t.prefix), ["D"]);
+  assert.equal(r.gpuBytes, g.bytes);
+  assert.ok(r.gpuBytes <= r.byteCap);
+  r.dispose();
+  assert.equal(g.live.size, 0);
+});
+
+test("clipped mosaic analytics use resident expression words after decoded COG eviction", async t => {
+  const h = await worker(t);
+  // Fit the four TIFF blocks, then shrink the decoded arena below one texel.
+  const mosaic = {
+    type: "nativeMosaic3857", sources: undefined, scenes: [{ url: query.sources[0] }],
+    bounds: [1001, 1937, 1063, 1999], arenaBytes: 1 << 20, bandRows: 4, resample: 0,
+    irBytes: compileFormula("b0 + 1", { b0: 0 }),
+  };
+  const result = () => h.events.findLast(e => e.type === "done");
+  await h.run(mosaic);
+  assert.ok(result().stats.bytesBlocks >= 8192);
+  assert.ok(result().stats.peakArenaBytes <= mosaic.arenaBytes);
+  const inner = { ...mosaic, arenaBytes: 1, bounds: [1008, 1944, 1056, 1992] };
+  await h.run(inner);
+  const warm = result();
+  assert.equal(warm.httpGets, 0);
+  assert.equal(warm.stats.totalPlannedBytes, 0);
+  assert.equal(warm.proof.strips, 0);
+  assert.equal(warm.sketch.valid + warm.sketch.invalid, 48 * 48);
+  assert.equal(warm.sketch.invalid, 1);
+  await h.run({ ...inner, arenaBytes: mosaic.arenaBytes, coldReload: true });
+  const cold = result();
+  assert.ok(cold.stats.bytesBlocks >= 8192);
+  assert.deepEqual(warm.sketch, cold.sketch);
+  assert.deepEqual(warm.histogram, cold.histogram);
 });
 
 test("a mosaic survives mid-stream context loss and its resubmission stays resident", async t => {
@@ -1257,6 +1310,34 @@ test("a budget retry keeps a camera update received during planning", async t =>
   await h.until(() => h.count("done") === 1);
   await h.send({ type: "readPixels" });
   assert.deepEqual(h.events.at(-1).bounds, panned);
+  h.lose();
+});
+
+test("fallback tiles of an outgoing plan are released below that plan's floor", async t => {
+  const h = await worker(t);
+  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes };
+  delete mosaic.sources;
+  await h.run(mosaic);
+  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
+  // 32x the span: the first plan's floor (8 px per planned span) exceeds the
+  // 192 px viewport, the replacement's does not.
+  const wide = [cx - 16 * (x1 - x0), cy - 16 * (y1 - y0), cx + 16 * (x1 - x0), cy + 16 * (y1 - y0)];
+  h.hold(true);
+  const views = h.count("nativeView");
+  // New scenes: every outgoing tile becomes fallback until the replacement settles.
+  const next = [{ url: "https://test.invalid/c.tif" }, { inputs: [{ url: "https://test.invalid/d.tif" }] }];
+  await h.send({ ...mosaic, bounds: wide, scenes: next });
+  await h.until(() => h.count("nativeView") > views);
+  h.frame();
+  await h.send({ type: "readPixels" });
+  const pixels = h.events.at(-1);
+  t.diagnostic(JSON.stringify({ painted: pixels.painted, tiles: pixels.tiles }));
+  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
+  const hit = h.events.at(-1);
+  t.diagnostic(JSON.stringify(hit.gpu));
+  assert.notEqual(hit.gpu?.fallback, true, "no fallback texel drawn below its plan's floor");
+  for (const held of h.held.splice(0)) held.finish();
   h.lose();
 });
 

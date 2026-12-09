@@ -575,6 +575,9 @@ fn tile_key(bytes: &[u8]) -> Result<(u16, u32, u32), &'static str> {
 /// flat (source, band) pairs grouped by each scene's input count; null counts
 /// select one binding per scene. A null envelope pointer or a four-NaN record
 /// means unknown Mercator bounds. Resident records are [scene, IFD, tx, ty].
+/// Scene bit 31 certifies that every rendered texel is valid. Bit 30 asks
+/// to retain lower neighbours required for bilinear filtering on exposed edges.
+/// Unflagged records remain exact-key residency only for unknown-validity data.
 /// Scalar expressions only (RGB mosaics are rejected by the client).
 /// Viewport analytics follow `rg_set_native_histogram`.
 #[unsafe(no_mangle)]
@@ -651,16 +654,34 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
             inputs = tail;
         }
         let mut resident = rg_plan::MosaicResidency::new();
+        let mut pixels = rg_plan::ResidentPixels {
+            bilinear: false,
+            ..Default::default()
+        };
         for key in unsafe { ffi_bytes(have.cast(), n_have as usize, 16) }?.chunks_exact(16) {
             let id = u32::from_le_bytes(key[..4].try_into().unwrap());
-            let scene = scenes.get(id as usize).ok_or("invalid resident scene")?;
+            let scene = scenes
+                .get((id & 0x3fff_ffff) as usize)
+                .ok_or("invalid resident scene")?;
+            let tile = tile_key(&key[4..])?;
+            if id & (1 << 31) != 0 {
+                pixels
+                    .opaque
+                    .entry(scene.inputs.clone())
+                    .or_default()
+                    .insert(tile);
+            }
+            pixels.bilinear |= id & (1 << 30) != 0;
             resident
                 .entry(scene.inputs.clone())
                 .or_default()
-                .insert(tile_key(&key[4..])?);
+                .insert(tile);
         }
+        // An unflagged legacy submission can still prove opacity from TIFF
+        // metadata alone. Preserve its original bilinear gutter semantics.
+        pixels.bilinear |= pixels.opaque.is_empty();
         Ok(h.engine
-            .submit_native_mosaic_with_sketch(
+            .submit_native_mosaic_with_pixels(
                 scenes,
                 rg_plan::Camera3857 {
                     bounds: [min_x, min_y, max_x, max_y],
@@ -669,6 +690,7 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
                 },
                 program,
                 resident,
+                pixels,
                 h.native_histogram.is_some(),
                 h.native_histogram,
             )
@@ -910,6 +932,72 @@ pub extern "C" fn rg_submit_viewport_3857_rgb(
             stretch,
         )
         .0
+}
+
+/// Declare host-visible row frontiers [manifest tile, contiguous ready rows].
+/// Complete R32UI entries opt into clipped analytics using the host's word mirror.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_native_row_frontiers(
+    handle: *mut EngineHandle,
+    query: u32,
+    entries: *const u32,
+    count: u32,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    let Ok(bytes) = (unsafe { ffi_bytes(entries.cast(), count as usize, 8) }) else {
+        return false;
+    };
+    bytes.chunks_exact(8).all(|pair| {
+        let mut w = words(pair);
+        h.engine.resume_native_rows(
+            rg_core::QueryId(query),
+            w.next().unwrap(),
+            w.next().unwrap(),
+        )
+    })
+}
+
+/// Write [tile, first row, row count, width] after rg_poll returns 8.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_resident_analytics_request(
+    handle: *const EngineHandle,
+    out: *mut u32,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    let Some(request) = h.engine.resident_analytics_request() else {
+        return false;
+    };
+    if out.is_null() {
+        return false;
+    }
+    unsafe { out.cast::<[u32; 4]>().write_unaligned(request) };
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_supply_resident_analytics(
+    handle: *mut EngineHandle,
+    query: u32,
+    tile: u32,
+    y: u32,
+    data: *const u32,
+    count: u32,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    let Ok(bytes) = (unsafe { ffi_bytes(data.cast(), count as usize, 4) }) else {
+        return false;
+    };
+    let (prefix, words, suffix) = unsafe { bytes.align_to::<u32>() };
+    prefix.is_empty()
+        && suffix.is_empty()
+        && h.engine
+            .supply_resident_analytics(rg_core::QueryId(query), tile, y, words)
 }
 
 /// Query-local tile IDs safe to retain when interrupting a partial generation.
@@ -1418,7 +1506,7 @@ pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
 }
 
 /// Poll the engine by up to `work_budget` deterministic units.
-/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `6 = NativeView`, `7 = NativeStrip`, `-1 = Failed`, `-2 = GridMismatch`.
+/// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `6 = NativeView`, `7 = NativeStrip`, `8 = ResidentAnalytics`, `-1 = Failed`, `-2 = GridMismatch`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     if handle.is_null() {
@@ -1502,6 +1590,7 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
             h.last_stats = Some(stats);
             3
         }
+        Action::Yield if work_budget > 0 && h.engine.resident_analytics_request().is_some() => 8,
         Action::Yield => 4,
         Action::Cancel { id } => {
             h.last_fetch = Some([id.0, 0, 0, 0]);
@@ -1593,7 +1682,35 @@ pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u3
     e.token
 }
 
-/// Write the twelve live counters in NativeStats declaration order.
+/// Number of mosaic display tiles satisfied by current resident GPU textures.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_resident_tiles_skipped(handle: *const EngineHandle) -> u32 {
+    unsafe { handle.as_ref() }.map_or(0, |h| {
+        h.engine
+            .native_stats()
+            .resident_tiles_skipped
+            .min(u64::from(u32::MAX)) as u32
+    })
+}
+
+/// Subset of resident skips established by coverage from a higher painter layer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_resident_hidden_tiles(handle: *const EngineHandle) -> u32 {
+    unsafe { handle.as_ref() }.map_or(0, |h| {
+        h.engine
+            .native_stats()
+            .resident_hidden_tiles
+            .min(u64::from(u32::MAX)) as u32
+    })
+}
+
+/// Whether enabling bilinear filtering needs a new camera plan for donor tiles.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_resident_filter_refresh(handle: *const EngineHandle) -> u32 {
+    unsafe { handle.as_ref() }.is_some_and(|h| h.engine.native_stats().filter_donors_omitted) as u32
+}
+
+/// Write the twelve original live counters, preserving the existing array ABI.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_native_stats(handle: *const EngineHandle, out_u64_12: *mut u64) -> u32 {
     if handle.is_null() || out_u64_12.is_null() {

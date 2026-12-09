@@ -848,6 +848,33 @@ mod tests {
         height: 100,
     };
 
+    #[test]
+    fn minified_gutter_consumer_is_part_of_donor_coverage() {
+        let camera = Camera3857 {
+            bounds: [0., 0., 128., 128.],
+            width: 128,
+            height: 128,
+        };
+        // One texel per submitted pixel. At 1/4 horizontal scale the first fragment
+        // owns column 2 and a -1.75 tap reads the left gutter (q = -0.25).
+        // At 1/32 horizontal scale the fragment at x=48 owns column 12.
+        // The second of 16 horizontal taps has offset -13: q = -1.5,
+        // which the shader accepts and clamps to the gutter texel.
+        let view = view(vec![
+            quad_at(0, 0, [4., 32., 36., 64.]),
+            quad_at(1, 1, [36., 32., 68., 64.]),
+            quad_at(2, 2, [-4., 24., 44., 72.]),
+        ]);
+        let mut dag = OverlapDagBuilder::new(&view, &[0, 0, 1], camera).unwrap();
+        while !dag.advance(&view) {}
+        // Non-congruent upper mesh: the screen-mask proof must include the
+        // neighbouring owners even where the upper mesh ends.
+        assert!(dag.exact[0].is_empty());
+        assert!(dag.tiles[0].cells.cells().any(|cell| cell == (38, 34)));
+        assert!(dag.tiles[0].cells.cells().any(|cell| cell == (48, 48)));
+        assert_eq!(dag.predecessors[0], 0);
+    }
+
     // The host may draw at a small fraction of the camera resolution. At 1/16,
     // a fragment of the neighbour whose owner texel is column 5 has taps up to
     // 8 texels left of its center, so it samples the gutter holding the lower
