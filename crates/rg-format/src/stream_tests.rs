@@ -118,8 +118,9 @@ fn check_chunks(spec: BlockSpec, bytes: &[u8], expected: &[u8], chunk: usize) ->
             first.get_or_insert(seen);
         }
     }
-    assert_eq!(dec.finish().unwrap(), spec.height);
-    assert_eq!(dec.into_buffer(), expected);
+    let block = dec.finish().unwrap();
+    assert_eq!((block.height, block.stride), (spec.height, stride));
+    assert_eq!(block.buf, expected);
     first
 }
 
@@ -304,11 +305,6 @@ fn lzw_accepts_complete_rows_without_eoi_and_rejects_truncation() {
                 expected_rows: 2
             })
         ));
-        assert!(matches!(
-            dec.push_bytes(&block),
-            Err(FormatError::FailedBlock)
-        ));
-        assert!(matches!(dec.finish(), Err(FormatError::FailedBlock)));
     }
 }
 
@@ -413,7 +409,7 @@ fn zstd_wraps_history_across_flushed_blocks() {
         start = end;
     }
     decoder.push_bytes(&bytes[start..]).unwrap();
-    assert_eq!(decoder.finish().unwrap(), spec.height);
+    assert_eq!(decoder.finish().unwrap().height, spec.height);
     for chunk in CHUNKS {
         check_chunks(spec, &bytes, &expected, chunk);
     }
@@ -431,8 +427,7 @@ fn zstd_raw_and_rle_blocks_publish_immediately() {
     assert_eq!(dec.push_bytes(&bytes[..11]).unwrap(), 2);
     assert_eq!(dec.push_bytes(&bytes[11..14]).unwrap(), 2);
     assert_eq!(dec.push_bytes(&bytes[14..]).unwrap(), 17);
-    dec.finish().unwrap();
-    assert_eq!(dec.into_buffer(), b"ABCCCCCCCCCCCCCCC");
+    assert_eq!(dec.finish().unwrap().buf, b"ABCCCCCCCCCCCCCCC");
 }
 
 #[test]
@@ -478,8 +473,9 @@ fn raw_block_publishes_its_first_rows_mid_payload() {
         assert_eq!(dec.push_bytes(&raw[512..8192]).unwrap(), 16);
         assert_eq!(dec.row_bytes(15), &raw[15 * 512..8192]);
         dec.push_bytes(&raw[8192..]).unwrap();
-        assert_eq!(dec.finish().unwrap(), 256);
-        assert_eq!(dec.into_buffer(), raw);
+        let block = dec.finish().unwrap();
+        assert_eq!(block.height, 256);
+        assert_eq!(block.buf, raw);
     }
 }
 
@@ -525,7 +521,7 @@ fn zstd_match_reads_a_row_already_reversed_in_place() {
     assert_eq!(dec.row_bytes(0), &expected);
     assert_eq!(dec.push_bytes(&second).unwrap(), 2);
     assert_eq!(dec.row_bytes(1), &expected);
-    assert_eq!(dec.finish().unwrap(), 2);
+    assert_eq!(dec.finish().unwrap().height, 2);
     check_chunks(spec, &frame, &expected.repeat(2), 1);
 }
 
@@ -609,12 +605,13 @@ fn seeded_chunk_splits_and_mutations_keep_watermarks_monotone() {
                     assert!((watermark..=spec.height).contains(&dec.watermark()));
                     watermark = dec.watermark();
                     if result.is_err() {
-                        assert!(dec.finish().is_err());
                         break;
                     }
                     rest = &rest[n..];
                 }
+                let push_failed = !rest.is_empty();
                 let result = dec.finish();
+                assert!(!push_failed || result.is_err());
                 let reference = reference_filtered(codec, &bytes, raw.len());
                 if bytes == original {
                     assert_eq!(reference.as_deref(), Some(expected_filtered.as_slice()));
@@ -627,8 +624,9 @@ fn seeded_chunk_splits_and_mutations_keep_watermarks_monotone() {
                         );
                         continue;
                     }
-                    assert_eq!(result.unwrap(), spec.height);
-                    let pixels = dec.into_buffer();
+                    let block = result.unwrap();
+                    assert_eq!(block.height, spec.height);
+                    let pixels = block.buf;
                     if bytes == original {
                         assert_eq!(pixels, raw);
                     }
@@ -639,8 +637,8 @@ fn seeded_chunk_splits_and_mutations_keep_watermarks_monotone() {
                         filtered,
                         "{codec:?} {predictor:?} trial {trial}"
                     );
-                } else if let Ok(rows) = result {
-                    assert_eq!(rows, spec.height);
+                } else if let Ok(block) = result {
+                    assert_eq!(block.height, spec.height);
                 }
             }
         }
@@ -708,8 +706,9 @@ fn accepts(spec: BlockSpec, parts: &[&[u8]], expected: &[u8]) {
     for part in parts {
         dec.push_bytes(part).unwrap();
     }
-    assert_eq!(dec.finish().unwrap(), spec.height);
-    assert_eq!(dec.into_buffer(), expected);
+    let block = dec.finish().unwrap();
+    assert_eq!(block.height, spec.height);
+    assert_eq!(block.buf, expected);
 }
 
 #[test]

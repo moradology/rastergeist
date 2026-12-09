@@ -10,6 +10,30 @@ pub(crate) enum PredictorState {
     Float { scratch: Box<[u8]> },
 }
 
+/// A completely decoded, predictor-reversed block.
+#[derive(Debug)]
+pub struct DecodedBlock {
+    pub spec: BlockSpec,
+    /// `height` rows of `stride` bytes each.
+    pub buf: Vec<u8>,
+    pub stride: usize,
+    pub height: u32,
+}
+
+impl DecodedBlock {
+    /// Borrow row `row` (`row < height`).
+    #[inline]
+    pub fn row_bytes(&self, row: u32) -> &[u8] {
+        self.rows_bytes(row..row + 1)
+    }
+
+    /// Borrow consecutive rows.
+    #[inline]
+    pub fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
+        &self.buf[rows.start as usize * self.stride..rows.end as usize * self.stride]
+    }
+}
+
 /// Destination for one decoded block. Codecs write into `spare()` and `commit`
 /// what they produced; completed rows are then reversed in place and published
 /// through the monotone watermark.
@@ -160,24 +184,25 @@ impl RowSink {
         true
     }
 
-    /// Validate that every row of the block was decoded.
-    pub(crate) fn finish(&self) -> Result<u32, FormatError> {
+    /// Validate that every row of the block was decoded and hand it over.
+    pub(crate) fn finish(self) -> Result<DecodedBlock, FormatError> {
         if self.watermark < self.height {
             return Err(FormatError::TruncatedBlock {
                 decoded_rows: self.watermark,
                 expected_rows: self.height,
             });
         }
-        Ok(self.watermark)
+        Ok(DecodedBlock {
+            spec: self.spec,
+            buf: self.buf,
+            stride: self.stride,
+            height: self.height,
+        })
     }
 
     /// Borrow consecutive published rows.
     pub(crate) fn rows(&self, rows: std::ops::Range<u32>) -> &[u8] {
         assert!(rows.end <= self.watermark);
         &self.buf[rows.start as usize * self.stride..rows.end as usize * self.stride]
-    }
-
-    pub(crate) fn into_buffer(self) -> Vec<u8> {
-        self.buf
     }
 }

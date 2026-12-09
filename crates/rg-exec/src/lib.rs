@@ -13,7 +13,7 @@ use rg_core::{
 };
 use cogzilla_proj::CrsModel;
 use rg_expr::{Expr, Program};
-use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
+use rg_format::{DecodedBlock, FormatError, SparseCogParser, StreamBlockDecoder};
 use rg_kernel::{
     ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
     decode_sample_f64, pack_rgb_rgba8,
@@ -213,8 +213,7 @@ enum BlockState {
         allocated_bytes: usize,
     },
     Complete {
-        spec: rg_format::BlockSpec,
-        buf: Vec<u8>,
+        block: DecodedBlock,
         allocated_bytes: usize,
     },
 }
@@ -224,7 +223,7 @@ impl BlockState {
     fn watermark(&self) -> u32 {
         match self {
             Self::Decoding { decoder, .. } => decoder.watermark(),
-            Self::Complete { spec, .. } => spec.height,
+            Self::Complete { block, .. } => block.height,
         }
     }
 
@@ -246,10 +245,7 @@ impl BlockState {
     fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
         match self {
             Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
-            Self::Complete { spec, buf, .. } => {
-                let stride = buf.len().checked_div(spec.height as usize).unwrap_or(0);
-                &buf[rows.start as usize * stride..rows.end as usize * stride]
-            }
+            Self::Complete { block, .. } => block.rows_bytes(rows),
         }
     }
 
@@ -257,8 +253,23 @@ impl BlockState {
     fn spec(&self) -> rg_format::BlockSpec {
         match self {
             Self::Decoding { decoder, .. } => decoder.spec(),
-            Self::Complete { spec, .. } => *spec,
+            Self::Complete { block, .. } => block.spec,
         }
+    }
+
+    /// Validate the end of a decoding block's stream; a complete block is unchanged.
+    /// On error the decoder is gone, so the caller must release its arena charge.
+    fn finish_decoding(self) -> Result<Self, FormatError> {
+        Ok(match self {
+            Self::Decoding {
+                decoder,
+                allocated_bytes,
+            } => Self::Complete {
+                block: decoder.finish()?,
+                allocated_bytes,
+            },
+            complete => complete,
+        })
     }
 }
 
@@ -1314,39 +1325,16 @@ impl Engine {
             cb.last_ingest = self.tick;
             let prev_wm = cb.state.watermark();
             if let BlockState::Decoding { decoder, .. } = &mut cb.state {
-                let new_wm = decoder.push_bytes(data).and_then(|wm| {
-                    if completes_now {
-                        decoder.finish()
-                    } else {
-                        Ok(wm)
-                    }
-                })?;
-                if new_wm > prev_wm {
-                    wm_advanced = true;
-                }
+                wm_advanced = decoder.push_bytes(data)? > prev_wm;
             }
-            if completes_now && matches!(cb.state, BlockState::Decoding { .. }) {
-                let cur_spec = cb.state.spec();
-                if let BlockState::Decoding {
-                    decoder,
-                    allocated_bytes,
-                } = std::mem::replace(
-                    &mut cb.state,
-                    BlockState::Complete {
-                        spec: cur_spec,
-                        buf: Vec::new(),
-                        allocated_bytes: 0,
-                    },
-                ) {
-                    let spec = decoder.spec();
-                    let buf = decoder.into_buffer();
-                    cb.state = BlockState::Complete {
-                        spec,
-                        buf,
-                        allocated_bytes,
-                    };
-                }
-            }
+        }
+        // Finishing consumes the decoder, so take the entry out of the map.
+        if completes_now && let Some(mut cb) = self.blocks.remove(&key) {
+            let allocated_bytes = cb.state.allocated_bytes();
+            cb.state = cb.state.finish_decoding().inspect_err(|_| {
+                Self::release_arena_bytes(&mut self.arena_used, allocated_bytes);
+            })?;
+            self.blocks.insert(key, cb);
         }
         Ok(wm_advanced || completes_now)
     }
@@ -2879,7 +2867,8 @@ impl Engine {
             };
             if let Some(removed) = self.blocks.remove(&v) {
                 Self::release_arena_bytes(&mut self.arena_used, removed.state.allocated_bytes());
-                if let BlockState::Complete { mut buf, .. } = removed.state {
+                if let BlockState::Complete { block, .. } = removed.state {
+                    let mut buf = block.buf;
                     let cap = buf.capacity();
                     if cap > 0
                         && self.block_buf_pool.len() < 4

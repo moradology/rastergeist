@@ -9,6 +9,7 @@ mod sink;
 pub use codec::StreamBlockDecoder;
 pub use cog::{BlockSpec, SparseCogParser, block_byte_range, tile_block_index};
 pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
+pub use sink::DecodedBlock;
 
 use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;

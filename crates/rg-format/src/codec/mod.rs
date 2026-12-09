@@ -14,7 +14,7 @@ use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;
 
 use crate::sink::RowSink;
-use crate::{BlockSpec, FormatError};
+use crate::{BlockSpec, DecodedBlock, FormatError};
 
 /// What a codec does with input following the end of its compressed stream.
 ///
@@ -124,8 +124,10 @@ impl StreamBlockDecoder {
         })
     }
 
-    /// Signal end-of-block bytes and validate all rows were decoded.
-    pub fn finish(&mut self) -> Result<u32, FormatError> {
+    /// Signal end-of-block bytes, validate all rows were decoded and take the block.
+    ///
+    /// Consumes the decoder, so nothing can be pushed or finished afterwards.
+    pub fn finish(mut self) -> Result<DecodedBlock, FormatError> {
         self.step(|codec, sink| {
             match codec {
                 Codec::Uncompressed(c) => c.finish(sink),
@@ -134,8 +136,9 @@ impl StreamBlockDecoder {
                 Codec::Lzw(c) => c.finish(sink),
                 Codec::Jpeg(c) => c.finish(sink),
             }?;
-            sink.finish()
-        })
+            Ok(sink.watermark())
+        })?;
+        self.sink.finish()
     }
 
     // Any error is permanent: later calls report `FailedBlock`.
@@ -173,11 +176,6 @@ impl StreamBlockDecoder {
     #[inline]
     pub fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
         self.sink.rows(rows)
-    }
-
-    /// Consume the decoder and take ownership of the decoded byte buffer.
-    pub fn into_buffer(self) -> Vec<u8> {
-        self.sink.into_buffer()
     }
 }
 

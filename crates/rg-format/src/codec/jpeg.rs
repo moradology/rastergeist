@@ -274,9 +274,10 @@ mod jpeg_tests {
             let mid = payload.len() / 2;
             assert_eq!(dec.push_bytes(&payload[..mid]).unwrap(), 0);
             assert_eq!(dec.push_bytes(&payload[mid..]).unwrap(), 0);
-            assert_eq!(dec.finish().unwrap(), 16);
+            let block = dec.finish().unwrap();
+            assert_eq!(block.height, 16);
             for row in 0..16 {
-                let bytes = dec.row_bytes(row);
+                let bytes = block.row_bytes(row);
                 assert_eq!(bytes.len(), 16);
                 assert!(bytes.iter().all(|&v| v.abs_diff(180) <= 1));
             }
@@ -306,8 +307,9 @@ mod jpeg_tests {
             let mut dec =
                 StreamBlockDecoder::with_buffer_and_jpeg_tables(spec, Vec::new(), jt).unwrap();
             assert_eq!(dec.push_bytes(payload).unwrap(), 0);
-            assert_eq!(dec.finish().unwrap(), 16);
-            let row = dec.row_bytes(0);
+            let block = dec.finish().unwrap();
+            assert_eq!(block.height, 16);
+            let row = block.row_bytes(0);
             assert_eq!(row.len(), 16 * 3);
             for px in row.chunks_exact(3) {
                 assert!(px[0].abs_diff(229) <= 2, "R={}", px[0]);
@@ -335,8 +337,7 @@ mod jpeg_tests {
     fn decode(spec: BlockSpec, payload: &[u8]) -> Result<Vec<u8>, FormatError> {
         let mut dec = StreamBlockDecoder::new(spec)?;
         dec.push_bytes(payload)?;
-        dec.finish()?;
-        Ok(dec.into_buffer())
+        Ok(dec.finish()?.buf)
     }
 
     #[test]

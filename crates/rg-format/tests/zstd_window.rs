@@ -59,8 +59,9 @@ fn large_streaming_window_reserves_only_for_the_tile() {
         let mut complete = decoder(reuse);
         complete.push_bytes(&header).unwrap();
         complete.push_bytes(&[9, 0, 0, 42]).unwrap();
-        assert_eq!(complete.finish().unwrap(), 1);
-        assert_eq!(complete.row_bytes(0), &[42]);
+        let block = complete.finish().unwrap();
+        assert_eq!(block.height, 1);
+        assert_eq!(block.row_bytes(0), &[42]);
     }
     assert!(LARGEST.load(Ordering::Relaxed) < 1024 * 1024);
 }
