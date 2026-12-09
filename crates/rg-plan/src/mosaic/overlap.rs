@@ -1,11 +1,9 @@
 //! Conservative footprints in the coordinate system of the packed display mesh.
 use super::{Camera3857, MeshLevel, Point, TileMesh};
-use crate::cover::{OcclusionRule, SeamEdges, neighbours};
+use crate::cover::{GRID, OcclusionRule, SeamEdges, jacobian, neighbours, triangle_gutter_reach};
 use rg_core::Rect;
 use rg_core::mercator::{WORLD, extend, touches};
 use std::collections::{BTreeMap, BTreeSet};
-
-const GRID: usize = 128;
 
 /// Bit x of row y denotes a closed viewport cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,16 +333,7 @@ fn footprint(
         let pos = vs.map(|v| mesh.position(v));
         let xy = pos.map(|p| std::array::from_fn(|k| (p[k] - camera.bounds[k]) * scale[k]));
         let uv = vs.map(|v| v.px.map(f64::from));
-        let [du, dv] = [0, 1].map(|k| uv[1][k] - uv[0][k]);
-        let [eu, ev] = [0, 1].map(|k| uv[2][k] - uv[0][k]);
-        let det = du * ev - eu * dv;
-        if det == 0. {
-            return None;
-        }
-        let jac: [[f64; 2]; 2] = std::array::from_fn(|k| {
-            let (a, b) = (xy[1][k] - xy[0][k], xy[2][k] - xy[0][k]);
-            [(a * ev - b * dv) / det, (b * du - a * eu) / det]
-        });
+        let jac = jacobian(xy, uv)?;
         let pad = [0, 1].map(|k| screen_pixel[k] + jac[k][0].abs() + jac[k][1].abs() + 1e-8);
         if !pad.iter().all(|v| v.is_finite()) {
             return None;
@@ -359,30 +348,11 @@ fn footprint(
         outline.add(&tri);
         triangles.push(tri);
     }
-    // gl_native.js keeps every tap inside the screen-pixel box around the
-    // fragment: a texel offset of at most r = (|dFdx| + |dFdy|) / 2 per axis.
-    // A tap at q = v_px + offset - 0.5 below 0 reads the gutter, so owners in
-    // [0, 0.5 + r) can. Double r for a quality governor rendering at down to
-    // half the camera resolution.
     let size = [mesh.tile.valid_rect.width(), mesh.tile.valid_rect.height()];
     let mut gutter_reach = [1u32; 2];
     for tri in &triangles {
-        let det = tri.jac[0][0] * tri.jac[1][1] - tri.jac[0][1] * tri.jac[1][0];
-        // d(texel)/d(screen pixel), columns per screen axis.
-        let inv = [
-            [tri.jac[1][1] / det, -tri.jac[0][1] / det],
-            [-tri.jac[1][0] / det, tri.jac[0][0] / det],
-        ];
-        for k in 0..2 {
-            let r = 0.5 * (inv[k][0].abs() * screen_pixel[0] + inv[k][1].abs() * screen_pixel[1]);
-            let band = (0.5 + 2. * r).ceil();
-            let band = if band.is_finite() {
-                band.min(f64::from(size[k])) as u32
-            } else {
-                size[k]
-            };
-            gutter_reach[k] = gutter_reach[k].max(band);
-        }
+        let r = triangle_gutter_reach(tri.jac, screen_pixel, size);
+        gutter_reach = [gutter_reach[0].max(r[0]), gutter_reach[1].max(r[1])];
     }
     Some(TileFootprint {
         triangles,
