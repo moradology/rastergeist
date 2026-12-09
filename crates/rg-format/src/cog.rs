@@ -5,11 +5,49 @@ use rg_core::ByteOrder;
 
 use crate::{FormatError, TiffByteOrder};
 
+// `cogzilla-tiff` caps decoded metadata at 64 MiB, which is at most 128 MiB on the
+// wire (LONG8 byte counts decode to u32), and walks at most 64 IFDs. These limits
+// leave room for the probe and bound a source that keeps asking for more ranges.
+const MAX_RETAINED_BYTES: usize = 192 << 20;
+const MAX_RETAINED_CHUNKS: usize = 4096;
+
 /// Sans-IO state machine for parsing COG/TIFF headers and IFD chains from sparse range fetches.
+///
+/// # Retention
+///
+/// Fetched ranges are held until the parser is dropped. No retained chunk is empty
+/// or lies inside another: the TIFF parser reads each value from a single chunk, so
+/// a covered chunk is never needed. Exceeding 4096 chunks or 192 MiB in total
+/// discards the offending chunk and fails every later `poll_parse`.
 #[derive(Debug, Default)]
 pub struct SparseCogParser {
-    chunks: Vec<(u64, Vec<u8>)>,
-    initial_probe_requested: bool,
+    state: ParserState,
+}
+
+#[derive(Debug, Default)]
+enum ParserState {
+    /// Nothing requested or received yet.
+    #[default]
+    InitialProbe,
+    /// The probe was requested, or bytes arrived without one.
+    Parsing {
+        chunks: Vec<(u64, Vec<u8>)>,
+        over_limit: bool,
+    },
+}
+
+impl ParserState {
+    fn parsing() -> Self {
+        Self::Parsing {
+            chunks: Vec::new(),
+            over_limit: false,
+        }
+    }
+}
+
+fn covers(outer: &(u64, Vec<u8>), inner: &(u64, Vec<u8>)) -> bool {
+    let end = |chunk: &(u64, Vec<u8>)| chunk.0.saturating_add(chunk.1.len() as u64);
+    outer.0 <= inner.0 && end(inner) <= end(outer)
 }
 
 impl SparseCogParser {
@@ -19,7 +57,25 @@ impl SparseCogParser {
 
     /// Feed a completed byte range `(offset, bytes)`.
     pub fn push_chunk(&mut self, offset: u64, bytes: Vec<u8>) {
-        self.chunks.push((offset, bytes));
+        if matches!(self.state, ParserState::InitialProbe) {
+            self.state = ParserState::parsing();
+        }
+        let ParserState::Parsing { chunks, over_limit } = &mut self.state else {
+            return;
+        };
+        let new = (offset, bytes);
+        if new.1.is_empty() || chunks.iter().any(|old| covers(old, &new)) {
+            return;
+        }
+        chunks.retain(|old| !covers(&new, old));
+        let retained: usize = chunks.iter().map(|chunk| chunk.1.len()).sum();
+        if chunks.len() >= MAX_RETAINED_CHUNKS
+            || new.1.len() > MAX_RETAINED_BYTES.saturating_sub(retained)
+        {
+            *over_limit = true;
+        } else {
+            chunks.push(new);
+        }
     }
 
     /// Attempt to parse the COG index. Returns `Ok(SparseParseResult::NeedsRanges(..))`
@@ -28,14 +84,22 @@ impl SparseCogParser {
         &mut self,
         initial_probe_bytes: u64,
     ) -> Result<SparseParseResult, FormatError> {
-        if self.chunks.is_empty() && !self.initial_probe_requested {
-            self.initial_probe_requested = true;
-            return Ok(SparseParseResult::NeedsRanges(vec![(
-                0,
-                initial_probe_bytes,
-            )]));
+        match &self.state {
+            ParserState::InitialProbe => {
+                self.state = ParserState::parsing();
+                Ok(SparseParseResult::NeedsRanges(vec![(
+                    0,
+                    initial_probe_bytes,
+                )]))
+            }
+            ParserState::Parsing {
+                over_limit: true, ..
+            } => Err(cogzilla_tiff::TiffError::Corrupt(
+                "TIFF metadata ranges exceed retention limit",
+            )
+            .into()),
+            ParserState::Parsing { chunks, .. } => Ok(parse_cog_sparse_batch(chunks)?),
         }
-        Ok(parse_cog_sparse_batch(&self.chunks)?)
     }
 }
 
@@ -131,4 +195,79 @@ pub fn tile_block_index(ifd: &IfdMeta, tx: u32, ty: u32, band: u16) -> Option<(u
         TileLocation::Data { offset, len }
     };
     Some((idx, loc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn retained(parser: &SparseCogParser) -> Vec<(u64, usize)> {
+        match &parser.state {
+            ParserState::InitialProbe => panic!("not parsing"),
+            ParserState::Parsing { chunks, .. } => {
+                chunks.iter().map(|c| (c.0, c.1.len())).collect()
+            }
+        }
+    }
+
+    fn ranges(result: Result<SparseParseResult, FormatError>) -> Vec<(u64, u64)> {
+        match result.unwrap() {
+            SparseParseResult::NeedsRanges(ranges) => ranges,
+            SparseParseResult::Complete(_) => panic!("unexpected index"),
+        }
+    }
+
+    #[test]
+    fn probes_once_unless_bytes_arrive_first() {
+        let mut parser = SparseCogParser::new();
+        assert_eq!(ranges(parser.poll_parse(1234)), [(0, 1234)]);
+        // The next poll parses, even though nothing has arrived.
+        assert_ne!(ranges(parser.poll_parse(1234)), [(0, 1234)]);
+
+        let mut fed = SparseCogParser::new();
+        fed.push_chunk(0, b"II*\0\x08\0\0\0".to_vec());
+        assert!(ranges(fed.poll_parse(1234)).iter().all(|r| r.0 == 8));
+    }
+
+    #[test]
+    fn retains_no_empty_or_covered_chunks() {
+        let mut parser = SparseCogParser::new();
+        parser.push_chunk(10, Vec::new());
+        assert_eq!(retained(&parser), []);
+        parser.push_chunk(10, vec![0; 10]);
+        parser.push_chunk(10, vec![0; 10]);
+        parser.push_chunk(12, vec![0; 3]);
+        assert_eq!(retained(&parser), [(10, 10)]);
+        // A partial overlap is kept: neither chunk covers the other.
+        parser.push_chunk(15, vec![0; 10]);
+        parser.push_chunk(40, vec![0; 5]);
+        assert_eq!(retained(&parser), [(10, 10), (15, 10), (40, 5)]);
+        parser.push_chunk(0, vec![0; 30]);
+        assert_eq!(retained(&parser), [(40, 5), (0, 30)]);
+    }
+
+    #[test]
+    fn chunk_count_and_byte_limits_fail_the_parse() {
+        let mut parser = SparseCogParser::new();
+        for i in 0..MAX_RETAINED_CHUNKS as u64 {
+            parser.push_chunk(i * 2, vec![0]);
+        }
+        // Garbage bytes fail or ask for more, but not because of the limit.
+        assert!(parser.poll_parse(1).err().is_none_or(|e| !is_limit(&e)));
+        parser.push_chunk(u64::MAX / 2, vec![0]);
+        assert_eq!(retained(&parser).len(), MAX_RETAINED_CHUNKS);
+        for _ in 0..2 {
+            assert!(parser.poll_parse(1).is_err_and(|e| is_limit(&e)));
+        }
+
+        let mut parser = SparseCogParser::new();
+        parser.push_chunk(0, vec![0; 8]);
+        parser.push_chunk(8, vec![0; MAX_RETAINED_BYTES - 7]);
+        assert_eq!(retained(&parser), [(0, 8)]);
+        assert!(parser.poll_parse(1).is_err_and(|e| is_limit(&e)));
+    }
+
+    fn is_limit(error: &FormatError) -> bool {
+        error.to_string().contains("retention limit")
+    }
 }

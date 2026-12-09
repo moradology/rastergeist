@@ -8,187 +8,192 @@ use super::{BlockCodec, Trailing};
 use crate::FormatError;
 use crate::sink::RowSink;
 
-#[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Header,
-    Block,
-    Raw { remaining: usize, last: bool },
-    Checksum,
     Skip(usize),
+    Frame(FrameState),
 }
 
-pub(super) struct ZstdDecoder {
-    frame: Box<FrameDecoder>,
-    phase: Phase,
-    // Only a split header, block, or checksum is staged. Whole units are borrowed.
-    pending: Vec<u8>,
-    needed: usize,
-    frame_end: Option<usize>,
+struct FrameState {
+    unit: Unit,
+    // Output position implied by the declared content size.
+    end: Option<usize>,
     checksum: Option<XxHash64>,
-    saw_frame: bool,
+}
+
+/// What comes next inside a frame.
+#[derive(Clone, Copy)]
+enum Unit {
+    BlockHeader,
+    Raw { remaining: usize, last: bool },
+    Checksum,
+}
+
+/// Result of parsing a prefix of the stream.
+enum Parsed<T> {
+    /// Not enough input: at least this many bytes are required.
+    Need(usize),
+    /// A value and the number of bytes it occupies.
+    Done(T, usize),
+}
+
+/// One complete piece of the stream, parsed.
+enum Item<'a> {
+    Frame(FrameHeader<'a>),
+    Block(BlockHeader, &'a [u8]),
+    Checksum(u32),
+}
+
+enum FrameHeader<'a> {
+    Skippable {
+        size: usize,
+    },
+    Standard {
+        bytes: &'a [u8],
+        single_segment: bool,
+        has_content_size: bool,
+        has_checksum: bool,
+    },
 }
 
 const SKIPPABLE: std::ops::RangeInclusive<u32> = 0x184d2a50..=0x184d2a5f;
 
-// unit_len has already established the length of each fixed-width field.
-fn read_u32(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes(*bytes.first_chunk().expect("complete Zstd field"))
+impl<'a> FrameHeader<'a> {
+    fn parse(data: &'a [u8]) -> Result<Parsed<Self>, FormatError> {
+        let Some(magic) = data.first_chunk::<4>() else {
+            return Ok(Parsed::Need(4));
+        };
+        let magic = u32::from_le_bytes(*magic);
+        if SKIPPABLE.contains(&magic) {
+            let Some(&[.., a, b, c, d]) = data.first_chunk::<8>() else {
+                return Ok(Parsed::Need(8));
+            };
+            let size = u32::from_le_bytes([a, b, c, d]) as usize;
+            return Ok(Parsed::Done(Self::Skippable { size }, 8));
+        }
+        // Concatenated frames each start with magic, so trailing zeros are invalid.
+        if magic != 0xfd2fb528 {
+            return Err(FormatError::Zstd("bad frame magic"));
+        }
+        let Some(&descriptor) = data.get(4) else {
+            return Ok(Parsed::Need(5));
+        };
+        if descriptor & 8 != 0 {
+            return Err(FormatError::Zstd("reserved frame descriptor bit"));
+        }
+        let single_segment = descriptor & 32 != 0;
+        let single = usize::from(single_segment);
+        let dict = [0, 1, 2, 4][usize::from(descriptor & 3)];
+        let size = [single, 2, 4, 8][usize::from(descriptor >> 6)];
+        let len = 5 + (1 - single) + dict + size;
+        let Some(bytes) = data.get(..len) else {
+            return Ok(Parsed::Need(len));
+        };
+        let header = Self::Standard {
+            bytes,
+            single_segment,
+            has_content_size: size != 0,
+            has_checksum: descriptor & 4 != 0,
+        };
+        Ok(Parsed::Done(header, len))
+    }
 }
 
-impl ZstdDecoder {
-    pub(super) fn new() -> Self {
-        Self {
-            frame: Box::default(),
-            phase: Phase::Header,
-            pending: Vec::new(),
-            needed: 0,
-            frame_end: None,
-            checksum: None,
-            saw_frame: false,
-        }
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    Raw,
+    Rle,
+    Compressed,
+}
 
-    // Determine the size of the next complete unit, or the header prefix needed
-    // to determine it. This keeps partially consumed readers out of FrameDecoder.
-    fn unit_len(&self, data: &[u8], sink: &RowSink) -> Result<usize, FormatError> {
-        match self.phase {
-            Phase::Header => {
-                let Some(magic) = data.first_chunk::<4>() else {
-                    return Ok(4);
-                };
-                let magic = u32::from_le_bytes(*magic);
-                if SKIPPABLE.contains(&magic) {
-                    return Ok(8);
-                }
-                // Concatenated frames each start with magic, so trailing zeros are invalid.
-                if magic != 0xfd2fb528 {
-                    return Err(FormatError::Zstd("bad frame magic"));
-                }
-                let Some(&descriptor) = data.get(4) else {
-                    return Ok(5);
-                };
-                if descriptor & 8 != 0 {
-                    return Err(FormatError::Zstd("reserved frame descriptor bit"));
-                }
-                let single = usize::from(descriptor & 32 != 0);
-                let dict = [0, 1, 2, 4][usize::from(descriptor & 3)];
-                let size = [single, 2, 4, 8][usize::from(descriptor >> 6)];
-                Ok(5 + (1 - single) + dict + size)
-            }
-            Phase::Block => {
-                let Some(&[a, b, c]) = data.first_chunk::<3>() else {
-                    return Ok(3);
-                };
-                let size = (u32::from_le_bytes([a, b, c, 0]) >> 3) as usize;
-                if size > self.frame.block_maximum_size() {
-                    return Err(FormatError::Zstd("oversized block"));
-                }
-                let payload = match (a >> 1) & 3 {
-                    0 | 1 if size > self.output_limit(sink) - sink.written() => {
-                        return Err(FormatError::Zstd("decoded data exceeds output limit"));
-                    }
-                    0 => 0, // Consume the header, then borrow the raw payload on each push.
-                    2 => size,
-                    1 => 1, // RLE's size describes the output.
-                    _ => return Err(FormatError::Zstd("reserved block type")),
-                };
-                Ok(3 + payload)
-            }
-            Phase::Checksum => Ok(4),
-            Phase::Skip(len) | Phase::Raw { remaining: len, .. } => Ok(len),
-        }
-    }
+#[derive(Clone, Copy)]
+struct BlockHeader {
+    kind: BlockKind,
+    // Output size for raw and RLE blocks, payload size for compressed blocks.
+    size: usize,
+    last: bool,
+}
 
-    fn consume(&mut self, unit: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
-        match self.phase {
-            Phase::Header => self.start_frame(unit, sink)?,
-            Phase::Block => {
-                let header = u32::from_le_bytes([unit[0], unit[1], unit[2], 0]);
-                let size = header >> 3;
-                if unit[0] & 6 == 0 && size != 0 {
-                    self.phase = Phase::Raw {
-                        remaining: size as usize,
-                        last: unit[0] & 1 != 0,
-                    };
-                } else {
-                    self.decode_block(header, &unit[3..], sink)?;
-                }
-            }
-            Phase::Checksum => {
-                let checksum = read_u32(unit);
-                if self.checksum.take().map(|h| h.finish() as u32) != Some(checksum) {
-                    return Err(FormatError::Zstd("frame checksum mismatch"));
-                }
-                self.phase = Phase::Header;
-            }
-            Phase::Skip(_) | Phase::Raw { .. } => {
-                return Err(FormatError::Zstd("unexpected payload"));
-            }
-        }
-        Ok(())
-    }
-
-    fn start_frame(&mut self, unit: &[u8], sink: &RowSink) -> Result<(), FormatError> {
-        self.saw_frame = true;
-        if SKIPPABLE.contains(&read_u32(unit)) {
-            let size = read_u32(&unit[4..]) as usize;
-            if size != 0 {
-                self.phase = Phase::Skip(size);
-            }
-            return Ok(());
-        }
-        let descriptor = unit[4];
-        let remaining = sink.capacity() - sink.written();
-        // Single-segment windows are exactly the FCS. reset checks this
-        // limit before creating or resetting the scratch buffers.
-        let limit = if descriptor & 0x20 != 0 {
-            DEFAULT_MAX_WINDOW_SIZE.min(remaining as u64)
-        } else {
-            DEFAULT_MAX_WINDOW_SIZE
+impl BlockHeader {
+    fn parse([a, b, c]: [u8; 3]) -> Result<Self, FormatError> {
+        let kind = match (a >> 1) & 3 {
+            0 => BlockKind::Raw,
+            1 => BlockKind::Rle,
+            2 => BlockKind::Compressed,
+            _ => return Err(FormatError::Zstd("reserved block type")),
         };
-        self.frame.set_max_window_size(limit);
-        self.frame
-            .reset_with_reserve(unit, remaining.min(1024 * 1024))?;
-        self.frame_end = if descriptor & 0xe0 != 0 {
-            let size = self.frame.content_size();
-            if size > remaining as u64 {
-                return Err(FormatError::Zstd(
-                    "frame content size exceeds TIFF block size",
-                ));
-            }
-            Some(sink.written() + size as usize)
-        } else {
-            None
-        };
-        self.checksum = (descriptor & 4 != 0).then(XxHash64::default);
-        self.phase = Phase::Block;
-        Ok(())
+        Ok(Self {
+            kind,
+            size: (u32::from_le_bytes([a, b, c, 0]) >> 3) as usize,
+            last: a & 1 != 0,
+        })
     }
 
+    // Serialize as a non-final block, so ruzstd retains its match history and
+    // leaves the optional checksum to our incremental frame parser.
+    fn non_final_bytes(self) -> [u8; 3] {
+        let kind = match self.kind {
+            BlockKind::Raw => 0,
+            BlockKind::Rle => 1,
+            BlockKind::Compressed => 2,
+        };
+        let [a, b, c, _] = (((self.size as u32) << 3) | (kind << 1)).to_le_bytes();
+        [a, b, c]
+    }
+}
+
+impl FrameState {
     fn output_limit(&self, sink: &RowSink) -> usize {
-        self.frame_end.unwrap_or(sink.capacity())
+        self.end.unwrap_or(sink.capacity())
     }
 
+    // Raw payloads are not part of the item: they are borrowed on each push.
+    fn parse_block<'a>(
+        &self,
+        data: &'a [u8],
+        block_maximum: usize,
+        sink: &RowSink,
+    ) -> Result<Parsed<Item<'a>>, FormatError> {
+        let Some(&bytes) = data.first_chunk::<3>() else {
+            return Ok(Parsed::Need(3));
+        };
+        let header = BlockHeader::parse(bytes)?;
+        if header.size > block_maximum {
+            return Err(FormatError::Zstd("oversized block"));
+        }
+        if header.kind != BlockKind::Compressed
+            && header.size > self.output_limit(sink) - sink.written()
+        {
+            return Err(FormatError::Zstd("decoded data exceeds output limit"));
+        }
+        let len = 3 + match header.kind {
+            BlockKind::Raw => 0,
+            BlockKind::Rle => 1,
+            BlockKind::Compressed => header.size,
+        };
+        Ok(match data.get(3..len) {
+            Some(payload) => Parsed::Done(Item::Block(header, payload), len),
+            None => Parsed::Need(len),
+        })
+    }
+
+    /// Decode and publish one block. Returns whether the frame is now complete.
     fn decode_block(
         &mut self,
-        header: u32,
+        decoder: &mut FrameDecoder,
+        header: BlockHeader,
         payload: &[u8],
         sink: &mut RowSink,
-    ) -> Result<(), FormatError> {
-        self.phase = Phase::Block;
-        let (left, right) = self.frame.buffered_output();
+    ) -> Result<bool, FormatError> {
+        let (left, right) = decoder.buffered_output();
         let retained = left.len() + right.len();
-        // Feed a non-final block so ruzstd retains its match history and leaves
-        // the optional checksum to our incremental frame parser.
-        let last = header & 1 != 0;
-        let header = (header & !1).to_le_bytes();
-        self.frame.decode_blocks(
-            header[..3].chain(payload),
+        decoder.decode_blocks(
+            header.non_final_bytes().chain(payload),
             BlockDecodingStrategy::UptoBlocks(1),
         )?;
-        let (left, right) = self.frame.buffered_output();
+        let (left, right) = decoder.buffered_output();
         let new_len = left.len() + right.len() - retained;
-        if new_len > self.frame.block_maximum_size() {
+        if new_len > decoder.block_maximum_size() {
             return Err(FormatError::Zstd("oversized block"));
         }
         let room = self.output_limit(sink) - sink.written();
@@ -205,20 +210,159 @@ impl ZstdDecoder {
         }
         // ruzstd matches against its own history, so rows may now be reversed in place.
         sink.commit(new_len)?;
-        self.frame
+        decoder
             .collect_to_writer(std::io::sink())
             .map_err(|_| FormatError::Zstd("failed to discard published output"))?;
-        if last {
-            if self.frame_end.is_some_and(|end| sink.written() != end) {
-                return Err(FormatError::Zstd("frame content size mismatch"));
+        if !header.last {
+            self.unit = Unit::BlockHeader;
+            return Ok(false);
+        }
+        if self.end.is_some_and(|end| sink.written() != end) {
+            return Err(FormatError::Zstd("frame content size mismatch"));
+        }
+        self.unit = Unit::Checksum;
+        Ok(self.checksum.is_none())
+    }
+}
+
+pub(super) struct ZstdDecoder {
+    frame: Box<FrameDecoder>,
+    phase: Phase,
+    // Only a split header, block, or checksum is staged. Whole units are borrowed.
+    pending: Vec<u8>,
+    saw_frame: bool,
+}
+
+impl ZstdDecoder {
+    pub(super) fn new() -> Self {
+        Self {
+            frame: Box::default(),
+            phase: Phase::Header,
+            pending: Vec::new(),
+            saw_frame: false,
+        }
+    }
+
+    // Parse the next item, or report the prefix needed to make progress. This
+    // keeps partially consumed readers out of FrameDecoder.
+    fn parse<'a>(&self, data: &'a [u8], sink: &RowSink) -> Result<Parsed<Item<'a>>, FormatError> {
+        match &self.phase {
+            Phase::Header => Ok(match FrameHeader::parse(data)? {
+                Parsed::Need(len) => Parsed::Need(len),
+                Parsed::Done(header, len) => Parsed::Done(Item::Frame(header), len),
+            }),
+            Phase::Frame(state) => match state.unit {
+                Unit::BlockHeader => state.parse_block(data, self.frame.block_maximum_size(), sink),
+                Unit::Checksum => Ok(match data.first_chunk::<4>() {
+                    Some(&bytes) => Parsed::Done(Item::Checksum(u32::from_le_bytes(bytes)), 4),
+                    None => Parsed::Need(4),
+                }),
+                Unit::Raw { .. } => Err(FormatError::Zstd("unexpected payload")),
+            },
+            Phase::Skip(_) => Err(FormatError::Zstd("unexpected payload")),
+        }
+    }
+
+    fn consume(&mut self, item: Item<'_>, sink: &mut RowSink) -> Result<(), FormatError> {
+        match (item, &mut self.phase) {
+            (Item::Frame(header), Phase::Header) => self.start_frame(header, sink)?,
+            (Item::Block(header, payload), Phase::Frame(state)) => {
+                if header.kind == BlockKind::Raw && header.size != 0 {
+                    state.unit = Unit::Raw {
+                        remaining: header.size,
+                        last: header.last,
+                    };
+                } else if state.decode_block(&mut self.frame, header, payload, sink)? {
+                    self.phase = Phase::Header;
+                }
             }
-            self.phase = if self.checksum.is_some() {
-                Phase::Checksum
-            } else {
-                Phase::Header
-            };
+            (Item::Checksum(expected), Phase::Frame(state)) => {
+                if state.checksum.as_ref().map(|h| h.finish() as u32) != Some(expected) {
+                    return Err(FormatError::Zstd("frame checksum mismatch"));
+                }
+                self.phase = Phase::Header;
+            }
+            _ => return Err(FormatError::Zstd("unexpected payload")),
         }
         Ok(())
+    }
+
+    fn start_frame(&mut self, header: FrameHeader, sink: &RowSink) -> Result<(), FormatError> {
+        self.saw_frame = true;
+        let (bytes, single_segment, has_content_size, has_checksum) = match header {
+            FrameHeader::Skippable { size } => {
+                if size != 0 {
+                    self.phase = Phase::Skip(size);
+                }
+                return Ok(());
+            }
+            FrameHeader::Standard {
+                bytes,
+                single_segment,
+                has_content_size,
+                has_checksum,
+            } => (bytes, single_segment, has_content_size, has_checksum),
+        };
+        let remaining = sink.capacity() - sink.written();
+        // Single-segment windows are exactly the FCS. reset checks this
+        // limit before creating or resetting the scratch buffers.
+        let limit = if single_segment {
+            DEFAULT_MAX_WINDOW_SIZE.min(remaining as u64)
+        } else {
+            DEFAULT_MAX_WINDOW_SIZE
+        };
+        self.frame.set_max_window_size(limit);
+        self.frame
+            .reset_with_reserve(bytes, remaining.min(1024 * 1024))?;
+        let end = if has_content_size {
+            let size = self.frame.content_size();
+            if size > remaining as u64 {
+                return Err(FormatError::Zstd(
+                    "frame content size exceeds TIFF block size",
+                ));
+            }
+            Some(sink.written() + size as usize)
+        } else {
+            None
+        };
+        self.phase = Phase::Frame(FrameState {
+            unit: Unit::BlockHeader,
+            end,
+            checksum: has_checksum.then(XxHash64::default),
+        });
+        Ok(())
+    }
+
+    // Consume one header, block, or checksum, staging it if it is split across
+    // pushes. Returns the number of input bytes used.
+    fn push_item(&mut self, input: &[u8], sink: &mut RowSink) -> Result<usize, FormatError> {
+        if self.pending.is_empty()
+            && let Parsed::Done(item, len) = self.parse(input, sink)?
+        {
+            self.consume(item, sink)?;
+            return Ok(len);
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut used = 0;
+        loop {
+            match self.parse(&pending, sink)? {
+                Parsed::Done(item, _) => {
+                    self.consume(item, sink)?;
+                    pending.clear();
+                    break;
+                }
+                Parsed::Need(len) => {
+                    let take = (len - pending.len()).min(input.len() - used);
+                    if take == 0 {
+                        break;
+                    }
+                    pending.extend_from_slice(&input[used..used + take]);
+                    used += take;
+                }
+            }
+        }
+        self.pending = pending;
+        Ok(used)
     }
 }
 
@@ -227,58 +371,47 @@ impl BlockCodec for ZstdDecoder {
     const TRAILING: Trailing = Trailing::Reject;
 
     fn push(&mut self, mut input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
-        let mut pending = std::mem::take(&mut self.pending);
         while !input.is_empty() {
-            if let Phase::Skip(remaining) = self.phase {
-                let skip = remaining.min(input.len());
-                input = &input[skip..];
-                self.phase = if skip == remaining {
-                    Phase::Header
-                } else {
-                    Phase::Skip(remaining - skip)
-                };
-                continue;
-            }
-            if let Phase::Raw { remaining, last } = self.phase {
-                let n = remaining.min(input.len());
-                let header = ((n as u32) << 3) | u32::from(last && n == remaining);
-                self.decode_block(header, &input[..n], sink)?;
-                if n < remaining {
-                    self.phase = Phase::Raw {
-                        remaining: remaining - n,
-                        last,
-                    };
+            let used = match &mut self.phase {
+                Phase::Skip(remaining) => {
+                    let skip = (*remaining).min(input.len());
+                    *remaining -= skip;
+                    if *remaining == 0 {
+                        self.phase = Phase::Header;
+                    }
+                    skip
                 }
-                input = &input[n..];
-                continue;
-            }
-            if pending.is_empty() {
-                let size = self.unit_len(input, sink)?;
-                if input.len() >= size {
-                    let (unit, rest) = input.split_at(size);
-                    self.consume(unit, sink)?;
-                    input = rest;
-                    continue;
-                }
-                self.needed = size;
-            }
-            let take = (self.needed - pending.len()).min(input.len());
-            pending.extend_from_slice(&input[..take]);
-            input = &input[take..];
-            if pending.len() == self.needed {
-                self.needed = self.unit_len(&pending, sink)?;
-                if pending.len() == self.needed {
-                    self.consume(&pending, sink)?;
-                    pending.clear();
-                }
-            }
+                Phase::Frame(state) => match state.unit {
+                    Unit::Raw { remaining, last } => {
+                        let n = remaining.min(input.len());
+                        let header = BlockHeader {
+                            kind: BlockKind::Raw,
+                            size: n,
+                            last: last && n == remaining,
+                        };
+                        let done =
+                            state.decode_block(&mut self.frame, header, &input[..n], sink)?;
+                        if n < remaining {
+                            state.unit = Unit::Raw {
+                                remaining: remaining - n,
+                                last,
+                            };
+                        } else if done {
+                            self.phase = Phase::Header;
+                        }
+                        n
+                    }
+                    Unit::BlockHeader | Unit::Checksum => self.push_item(input, sink)?,
+                },
+                Phase::Header => self.push_item(input, sink)?,
+            };
+            input = &input[used..];
         }
-        self.pending = pending;
         Ok(())
     }
 
     fn finish(&mut self, _sink: &mut RowSink) -> Result<(), FormatError> {
-        if !self.saw_frame || self.phase != Phase::Header || !self.pending.is_empty() {
+        if !self.saw_frame || !matches!(self.phase, Phase::Header) || !self.pending.is_empty() {
             return Err(FormatError::Zstd("incomplete frame"));
         }
         Ok(())

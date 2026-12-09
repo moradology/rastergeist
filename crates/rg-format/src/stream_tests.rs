@@ -341,6 +341,45 @@ fn zstd_multiple_frames_split_predictor_rows_and_skip_payloads() {
     }
 }
 
+// Frames covering each header field width and block type, between skippable
+// frames whose magic and size fields also straddle every one-byte boundary.
+#[test]
+fn zstd_header_fields_split_across_chunks() {
+    const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+    let long = samples(300);
+    let tail = samples(97);
+    let mut low_magic = skippable(&[5; 300]);
+    low_magic[0] = 0x50;
+    let parts = [
+        low_magic,
+        // Single segment, 4-byte zero dictionary ID, 1-byte FCS, raw block.
+        [&MAGIC[..], &[0x23, 0, 0, 0, 0, 3, 25, 0, 0], b"ABC"].concat(),
+        skippable(&[]),
+        // Window descriptor, no FCS, RLE block then an empty last raw block.
+        [&MAGIC[..], &[0, 0, 42, 0, 0, b'x', 1, 0, 0]].concat(),
+        // 2-byte zero dictionary ID and 4-byte FCS.
+        [&MAGIC[..], &[0x82, 0, 0, 0, 2, 0, 0, 0, 17, 0, 0], b"yz"].concat(),
+        // 2-byte FCS, compressed.
+        encode(Compression::Zstd, &long),
+        skippable(&[7; 5]),
+        with_checksum(&tail),
+        skippable(&[9; 3]),
+    ];
+    let bytes = parts.concat();
+    let expected = [&b"ABCxxxxxyz"[..], &long, &tail].concat();
+    assert_eq!(
+        ::zstd::bulk::decompress(&bytes, expected.len()).unwrap(),
+        expected
+    );
+    let spec = spec(Compression::Zstd, 1, expected.len() as u32);
+    check_chunks(spec, &bytes, &expected, 1);
+    // Also split once at every position, so a staged prefix meets a long remainder.
+    for split in 0..=bytes.len() {
+        let (head, rest) = bytes.split_at(split);
+        accepts(spec, &[head, rest], &expected);
+    }
+}
+
 #[test]
 fn zstd_rejects_incomplete_units_even_after_all_pixels_arrive() {
     let spec = spec(Compression::Zstd, 16, 1);

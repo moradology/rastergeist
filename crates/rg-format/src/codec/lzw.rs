@@ -72,8 +72,8 @@ pub(super) struct LzwBlockDecoder {
     // Prefix links always point to an older entry. Never reference predictor-reversed pixels.
     table: Box<[Phrase]>,
     next: u16,
-    previous: Phrase,
-    previous_code: u16,
+    // The last phrase written and its code. Unset at the start and after CLEAR.
+    previous: Option<(Phrase, u16)>,
     width: u8,
     bits: u64,
     available: u8,
@@ -89,8 +89,7 @@ impl LzwBlockDecoder {
         Self {
             table,
             next: FIRST,
-            previous: Phrase(0),
-            previous_code: 0,
+            previous: None,
             width: 9,
             bits: 0,
             available: 0,
@@ -119,8 +118,8 @@ impl LzwBlockDecoder {
     }
 
     #[inline]
-    fn insert(&mut self, byte: u8) -> Phrase {
-        let entry = self.previous.append(self.previous_code, byte);
+    fn insert(&mut self, (previous, code): (Phrase, u16), byte: u8) -> Phrase {
+        let entry = previous.append(code, byte);
         self.table[usize::from(self.next)] = entry;
         self.next += 1;
         if self.width < 12 && self.next == (1 << self.width) - 1 {
@@ -129,15 +128,19 @@ impl LzwBlockDecoder {
         entry
     }
 
-    fn repeat_previous(&mut self, code: u16, sink: &mut RowSink) -> Result<(), FormatError> {
+    fn repeat_previous(
+        &mut self,
+        previous: (Phrase, u16),
+        code: u16,
+        sink: &mut RowSink,
+    ) -> Result<(), FormatError> {
         // Without a predictor the previous phrase is still verbatim in the
         // output, including when it was published on an earlier push.
-        let first = self.previous.first();
-        if !sink.repeat_tail(self.previous.len(), first) {
+        let first = previous.0.first();
+        if !sink.repeat_tail(previous.0.len(), first) {
             return Err(FormatError::Lzw("phrase exceeds TIFF block size"));
         }
-        self.previous = self.insert(first);
-        self.previous_code = code;
+        self.previous = Some((self.insert(previous, first), code));
         Ok(())
     }
 }
@@ -155,7 +158,7 @@ impl BlockCodec for LzwBlockDecoder {
             match code {
                 CLEAR => {
                     self.next = FIRST;
-                    self.previous = Phrase(0);
+                    self.previous = None;
                     self.width = 9;
                     continue;
                 }
@@ -169,25 +172,28 @@ impl BlockCodec for LzwBlockDecoder {
             let index = usize::from(code);
             let first = if code < self.next {
                 self.table[index].first()
-            } else if code == self.next && self.previous.0 != 0 {
+            } else if code == self.next
+                && let Some(previous) = self.previous
+            {
                 // KwKwK refers to the entry we're about to define.
                 if sink.raw_history().is_some() {
-                    self.repeat_previous(code, sink)?;
+                    self.repeat_previous(previous, code, sink)?;
                     continue;
                 }
-                self.previous.first()
+                previous.0.first()
             } else {
                 return Err(FormatError::Lzw("undefined dictionary code"));
             };
 
-            if self.previous.0 != 0 && usize::from(self.next) < TABLE_SIZE {
-                self.insert(first);
+            if let Some(previous) = self.previous
+                && usize::from(self.next) < TABLE_SIZE
+            {
+                self.insert(previous, first);
             }
             let phrase = self.table[index];
             let n = phrase.write(sink.spare(), &self.table)?;
             sink.advance(n);
-            self.previous = phrase;
-            self.previous_code = code;
+            self.previous = Some((phrase, code));
         }
         // Publish once per push, so a failing push exposes none of its rows.
         sink.commit(0)?;
