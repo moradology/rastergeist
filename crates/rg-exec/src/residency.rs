@@ -26,7 +26,7 @@
 //! Tiles are kept in LRU order. Installing a manifest touches its tiles in
 //! manifest order, the analogue of JS's delete-and-reinsert into its `Map`, so
 //! offscreen tiles are evicted oldest-first.
-use rg_core::{SourceId, TileCoord};
+use rg_core::{Rect, SourceId, TileCoord};
 use rg_expr::Program;
 use rg_kernel::RgbStretch;
 use rg_plan::{InputBinding, MeshLevel, TileMesh};
@@ -132,6 +132,86 @@ pub(crate) struct Overflow {
     pub cap: u64,
 }
 
+/// What the host holds of a tile's texture. Only a contiguous prefix counts
+/// as drawn rows: an out-of-order strip waits in `ahead` until the gap fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Texture {
+    /// No texture allocated.
+    Absent,
+    /// Streaming: rows `[0, prefix)` are held. `ahead` are disjoint, sorted
+    /// intervals received beyond a gap; they never count toward `prefix`.
+    Partial {
+        prefix: u32,
+        ahead: Vec<(u32, u32)>,
+        /// Bounding box of the nodata words in every strip received so far.
+        invalid: Option<Rect>,
+    },
+    /// Fully streamed and committed.
+    Complete { invalid: Option<Rect> },
+}
+
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Rect::new(
+            a.x0.min(b.x0),
+            a.y0.min(b.y0),
+            a.x1.max(b.x1),
+            a.y1.max(b.y1),
+        )),
+        (a, b) => a.or(b),
+    }
+}
+
+impl Texture {
+    fn fresh() -> Self {
+        Self::Partial {
+            prefix: 0,
+            ahead: Vec::new(),
+            invalid: None,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete { .. })
+    }
+
+    /// Complete and without a single nodata texel: it hides anything beneath it.
+    fn is_opaque(&self) -> bool {
+        matches!(self, Self::Complete { invalid: None })
+    }
+
+    /// Record rows `[y0, y1)` of a tile `h` rows tall.
+    fn observe(&mut self, h: u32, y0: u32, y1: u32, bad: Option<Rect>) {
+        let Self::Partial {
+            prefix,
+            ahead,
+            invalid,
+        } = self
+        else {
+            return;
+        };
+        *invalid = union(*invalid, bad);
+        let (y0, y1) = (y0.min(h), y1.min(h));
+        if y1 <= y0 {
+            return;
+        }
+        if y0 <= *prefix {
+            *prefix = (*prefix).max(y1);
+        } else {
+            ahead.push((y0, y1));
+            ahead.sort_unstable();
+        }
+        // Merge every interval the prefix has now reached.
+        while let Some(&(a, b)) = ahead.first() {
+            if a > *prefix {
+                break;
+            }
+            *prefix = (*prefix).max(b);
+            ahead.remove(0);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Tile {
     w: u32,
@@ -139,25 +219,19 @@ struct Tile {
     /// Topology word of the live geometry; `None` once dropped.
     cells: Option<u32>,
     geometry_bytes: u64,
-    textured: bool,
+    texture: Texture,
     /// Rows generated for the current view (`genRows`); `h` means fully streamed.
     rows: u32,
-    complete: bool,
-    /// Display rows of an incomplete texture the host holds: the prefix of
-    /// every strip emitted since its texture was allocated or last restarted.
-    emitted: u32,
-    /// Some emitted strip held a nodata word: the texture is not opaque.
-    holes: bool,
     tick: u64,
 }
 
 impl Tile {
     fn bytes(&self) -> u64 {
         self.geometry_bytes
-            + if self.textured {
-                texture_bytes(self.w, self.h)
-            } else {
+            + if self.texture == Texture::Absent {
                 0
+            } else {
+                texture_bytes(self.w, self.h)
             }
     }
 }
@@ -190,7 +264,37 @@ impl Charge {
     }
 }
 
-#[derive(Default, Clone)]
+/// Bumped whenever evidence a planner may have borrowed from the ledger (the
+/// resident, complete and opaque sets) stops being true: a fit that started
+/// under an older generation restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResidencyGeneration(u64);
+
+/// The part of the ledger a v3 view changes: what an undelivered manifest undoes.
+/// Never holds `cap`, `fixed_bytes`, layer identity or `seq`.
+#[derive(Default)]
+struct ViewState {
+    tiles: BTreeMap<TileKey, Tile>,
+    lru: BTreeMap<u64, TileKey>,
+    clock: u64,
+    grids: BTreeMap<u32, u32>,
+    visible: Vec<Option<TileKey>>,
+    view_query: Option<rg_core::QueryId>,
+    decisions: Vec<Decision>,
+    commits: Vec<TileKey>,
+}
+
+/// A v3 manifest handed out but not yet received by the host.
+struct PendingView {
+    seq: u32,
+    base_epoch: u64,
+    /// The view state before the manifest, to restore if it is dropped.
+    delta: ViewState,
+    /// Host-event evictions the manifest carried; they return to the outbox.
+    outbox: Vec<Decision>,
+}
+
+#[derive(Default)]
 pub(crate) struct ResidencyLedger {
     mode: Option<Mode>,
     /// Identity of the layer the resident textures were generated for.
@@ -214,25 +318,89 @@ pub(crate) struct ResidencyLedger {
     cap: Option<u64>,
     /// Tiles committed since the last view, emitted ahead of the next view's commands.
     commits: Vec<TileKey>,
-    /// Sequence number of the last v3 manifest emitted.
+    /// Host-event evictions (`invalidate`, `clear`) awaiting the next manifest.
+    /// Only `plan_view` drains it; `begin_view` never touches it.
+    outbox: Vec<Decision>,
+    /// Sequence number of the last v3 manifest emitted. Never repeats.
     seq: u32,
-    /// State before the latest v3 view, until the host has been handed its manifest.
-    undelivered: Option<Box<ResidencyLedger>>,
+    /// The latest v3 manifest, until the host has been handed it.
+    pending: Option<PendingView>,
+    /// Counts host events; a pending view is always based on the current epoch.
+    epoch: u64,
+    generation: ResidencyGeneration,
     pub overflows: u64,
 }
 
 impl ResidencyLedger {
-    pub fn set_fixed_bytes(&mut self, bytes: u64) {
+    /// Host events drop an undelivered manifest (its effects are undone first,
+    /// so the event applies to what the host actually holds). True if one was dropped.
+    fn host_event(&mut self) -> bool {
+        self.epoch += 1;
+        let dropped = self.pending.is_some();
+        self.rollback();
+        if dropped {
+            self.generation.0 += 1;
+        }
+        dropped
+    }
+
+    pub fn generation(&self) -> ResidencyGeneration {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Returns true if an undelivered manifest was dropped.
+    pub fn set_fixed_bytes(&mut self, bytes: u64) -> bool {
+        if self.fixed_bytes == bytes {
+            return false;
+        }
+        let dropped = self.host_event();
         self.fixed_bytes = bytes;
+        dropped
     }
 
     /// The host's real GPU budget (`byteCap`), distinct from the planning budget.
-    pub fn set_cap(&mut self, bytes: u64) {
-        self.cap = (bytes > 0).then_some(bytes);
+    /// Returns true if an undelivered manifest was dropped.
+    pub fn set_cap(&mut self, bytes: u64) -> bool {
+        let cap = (bytes > 0).then_some(bytes);
+        if self.cap == cap {
+            return false;
+        }
+        let dropped = self.host_event();
+        self.cap = cap;
+        dropped
     }
 
     pub fn cap_or(&self, planning: u64) -> u64 {
         self.cap.unwrap_or(planning)
+    }
+
+    fn take_view(&self) -> ViewState {
+        ViewState {
+            tiles: self.tiles.clone(),
+            lru: self.lru.clone(),
+            clock: self.clock,
+            grids: self.grids.clone(),
+            visible: self.visible.clone(),
+            view_query: self.view_query,
+            decisions: self.decisions.clone(),
+            commits: self.commits.clone(),
+        }
+    }
+
+    fn restore_view(&mut self, v: ViewState) {
+        self.tiles = v.tiles;
+        self.lru = v.lru;
+        self.clock = v.clock;
+        self.grids = v.grids;
+        self.visible = v.visible;
+        self.view_query = v.view_query;
+        self.decisions = v.decisions;
+        self.commits = v.commits;
     }
 
     /// Plan a view and, for Manifest v3, wrap `blob` with the ordered commands.
@@ -240,7 +408,7 @@ impl ResidencyLedger {
     /// unchanged; the caller fails the query). Without `v3` (engines driven
     /// without a host renderer) the ledger still tracks the view, an overflow
     /// returns `blob` as is, and nothing is emitted. A v3 view stays
-    /// *undelivered* (see [`Self::rollback`]) until [`Self::delivered`].
+    /// *pending* (see [`Self::rollback`]) until [`Self::delivered`].
     pub fn plan_view(
         &mut self,
         query: rg_core::QueryId,
@@ -249,19 +417,29 @@ impl ResidencyLedger {
         v3: bool,
         blob: Vec<u8>,
     ) -> Result<Vec<u8>, Overflow> {
-        let snapshot = v3.then(|| Box::new(self.clone()));
+        // A manifest the host never received is superseded by this one.
+        self.rollback();
+        let before = v3.then(|| self.take_view());
         if let Err(overflow) = self.begin_view(query, cap, entries) {
             return if v3 { Err(overflow) } else { Ok(blob) };
         }
-        if !v3 {
+        let Some(delta) = before else {
             self.commits.clear();
+            self.outbox.clear();
             return Ok(blob);
-        }
+        };
         self.seq += 1;
+        let carried = std::mem::take(&mut self.outbox);
         let mut commands: Vec<Decision> = self.commits.drain(..).map(Decision::Commit).collect();
+        commands.extend_from_slice(&carried);
         commands.extend_from_slice(&self.decisions);
         let ids: BTreeMap<TileKey, u32> = entries.iter().map(|e| (e.key, e.id)).collect();
-        self.undelivered = snapshot;
+        self.pending = Some(PendingView {
+            seq: self.seq,
+            base_epoch: self.epoch,
+            delta,
+            outbox: carried,
+        });
         Ok(crate::manifest_v3::wrap(
             self.seq,
             &commands,
@@ -272,15 +450,20 @@ impl ResidencyLedger {
 
     /// The host received the latest manifest.
     pub fn delivered(&mut self) {
-        self.undelivered = None;
+        if let Some(p) = self.pending.take() {
+            debug_assert_eq!(p.base_epoch, self.epoch, "host event kept a stale view");
+            debug_assert_eq!(p.seq, self.seq);
+        }
     }
 
     /// The latest v3 manifest was dropped before delivery (superseded or
-    /// cancelled): forget its decisions so the ledger keeps matching the host.
+    /// cancelled): undo its view and return the evictions it carried to the
+    /// outbox. Its sequence number is not reused.
     pub fn rollback(&mut self) {
-        if let Some(mut before) = self.undelivered.take() {
-            before.overflows = self.overflows;
-            *self = *before;
+        if let Some(p) = self.pending.take() {
+            self.restore_view(p.delta);
+            let later = std::mem::replace(&mut self.outbox, p.outbox);
+            self.outbox.extend(later);
         }
     }
 
@@ -301,14 +484,17 @@ impl ResidencyLedger {
         rgba: bool,
     ) {
         let mode = if mosaic { Mode::Mosaic } else { Mode::Single };
+        self.host_event();
+        // The host drops its own tiles when its layer or scenes change: no
+        // evictions to emit, but planners that borrowed the old set restart.
         if self.mode.is_some_and(|m| m != mode) {
-            self.clear();
+            self.clear_tiles(false);
         }
         self.mode = Some(mode);
         if !mosaic {
             let keep = self.groups.contains_key(inputs) && self.groups.len() == 1;
             if !keep && !self.tiles.is_empty() {
-                self.clear();
+                self.clear_tiles(false);
             }
             if !keep {
                 self.groups.clear();
@@ -328,6 +514,7 @@ impl ResidencyLedger {
             && self.stretch == bits
             && self.rgba == rgba;
         if !same {
+            self.generation.0 += 1;
             self.visible.clear();
             let keys: Vec<_> = self.tiles.keys().copied().collect();
             for key in keys {
@@ -339,17 +526,32 @@ impl ResidencyLedger {
         self.rgba = rgba;
     }
 
-    pub fn clear(&mut self) {
+    /// The host dropped every tile (context loss, hidden page, forced replay).
+    /// Applies to what the host holds: an undelivered manifest is dropped
+    /// first. Returns true if one was. Bumps the generation.
+    pub fn clear(&mut self) -> bool {
+        let dropped = self.host_event();
+        self.clear_tiles(true);
+        dropped
+    }
+
+    fn clear_tiles(&mut self, emit: bool) {
+        self.generation.0 += 1;
         let keys: Vec<_> = self.tiles.keys().copied().collect();
         for key in keys {
-            self.evict(key);
+            if self.evict(key) && emit {
+                self.outbox.push(Decision::Evict(key));
+            }
         }
         self.visible.clear();
         self.view_query = None;
     }
 
     /// Source replacement: every tile of a binding group reading `source` goes.
-    pub fn invalidate(&mut self, source: SourceId) {
+    /// The evictions wait in the outbox for the next manifest. Returns true if
+    /// an undelivered manifest was dropped.
+    pub fn invalidate(&mut self, source: SourceId) -> bool {
+        let dropped = self.host_event();
         let dead: BTreeSet<GroupId> = self
             .groups
             .iter()
@@ -362,14 +564,20 @@ impl ResidencyLedger {
             .filter(|k| dead.contains(&k.0))
             .copied()
             .collect();
+        if !keys.is_empty() {
+            self.generation.0 += 1;
+        }
         for key in keys {
-            self.evict(key);
+            if self.evict(key) {
+                self.outbox.push(Decision::Evict(key));
+            }
         }
         self.visible
             .retain(|k| k.is_none_or(|k| !dead.contains(&k.0)));
         if self.visible.iter().all(Option::is_none) {
             self.visible.clear();
         }
+        dropped
     }
 
     /// Total bytes the model says the host holds: tiles, shared grids, fixed.
@@ -393,7 +601,7 @@ impl ResidencyLedger {
     pub fn complete(&self) -> BTreeSet<TileKey> {
         self.tiles
             .iter()
-            .filter(|(_, t)| t.complete && t.textured)
+            .filter(|(_, t)| t.texture.is_complete())
             .map(|(&k, _)| k)
             .collect()
     }
@@ -426,9 +634,7 @@ impl ResidencyLedger {
             scenes.iter().map(|s| (self.group(s), s)).collect();
         let mut opaque: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         for (key, t) in &self.tiles {
-            if t.complete
-                && t.textured
-                && !t.holes
+            if t.texture.is_opaque()
                 && let Some(inputs) = live.get(&key.0)
             {
                 opaque.entry((*inputs).clone()).or_default().insert(key.1);
@@ -437,18 +643,25 @@ impl ResidencyLedger {
         opaque
     }
 
-    /// A strip of manifest tile `id` ending at row `end` reached the host for
-    /// the installed view of `query`; `holes` if it held a nodata word.
-    pub fn observe_strip(&mut self, query: rg_core::QueryId, id: u32, end: u32, holes: bool) {
+    /// A strip of rows `[y0, y1)` of manifest tile `id` reached the host for
+    /// the installed view of `query`; `invalid` bounds its nodata words. Only a
+    /// strip starting at the prefix extends it; others wait for the gap to fill.
+    pub fn observe_strip(
+        &mut self,
+        query: rg_core::QueryId,
+        id: u32,
+        y0: u32,
+        y1: u32,
+        invalid: Option<Rect>,
+    ) {
         if self.view_query != Some(query) {
             return;
         }
         if let Some(Some(key)) = self.visible.get(id as usize)
             && let Some(t) = self.tiles.get_mut(key)
-            && t.textured
         {
-            t.emitted = t.emitted.max(end.min(t.h));
-            t.holes |= holes;
+            let h = t.h;
+            t.texture.observe(h, y0, y1, invalid);
         }
     }
 
@@ -464,7 +677,7 @@ impl ResidencyLedger {
     pub fn complete_visible(&self) -> impl Iterator<Item = u32> + '_ {
         self.visible.iter().enumerate().filter_map(|(id, key)| {
             let t = self.tiles.get(key.as_ref()?)?;
-            (t.complete && t.textured).then_some(id as u32)
+            t.texture.is_complete().then_some(id as u32)
         })
     }
 
@@ -542,12 +755,18 @@ impl ResidencyLedger {
         }
         self.decisions.clear();
         for key in evictions {
-            self.evict(key);
+            if self.evict(key) {
+                self.decisions.push(Decision::Evict(key));
+            }
         }
         // Obsolete meshes go before replacements are created.
         for e in entries.iter().filter(|e| !skipped.contains(&e.id)) {
             match self.tiles.get(&e.key) {
-                Some(t) if (t.w, t.h) != (e.w, e.h) => self.evict(e.key),
+                Some(t) if (t.w, t.h) != (e.w, e.h) => {
+                    if self.evict(e.key) {
+                        self.decisions.push(Decision::Evict(e.key));
+                    }
+                }
                 Some(t) if t.cells != Some(e.cells) => self.drop_geometry(e.key),
                 _ => {}
             }
@@ -564,11 +783,8 @@ impl ResidencyLedger {
                 h: e.h,
                 cells: None,
                 geometry_bytes: 0,
-                textured: false,
+                texture: Texture::Absent,
                 rows: 0,
-                complete: false,
-                emitted: 0,
-                holes: false,
                 tick: 0,
             });
             if t.cells.is_none() {
@@ -578,20 +794,25 @@ impl ResidencyLedger {
                     *self.grids.entry(e.cells).or_default() += 1;
                 }
             }
-            if !t.textured {
-                t.textured = true;
-                t.emitted = 0;
-                t.holes = false;
-                self.decisions.push(Decision::Alloc(e.key));
-            } else if !t.complete {
-                // The host keeps an incomplete texture's rows. Resume after a
-                // prefix of at least one row (a one-row tile simply restarts).
-                if t.emitted > 0 && t.h > 1 {
-                    self.decisions.push(Decision::Resume(e.id, t.emitted));
-                } else {
-                    t.emitted = 0;
-                    t.holes = false;
+            match &mut t.texture {
+                Texture::Absent => {
+                    t.texture = Texture::fresh();
+                    self.decisions.push(Decision::Alloc(e.key));
                 }
+                Texture::Partial { prefix, ahead, .. } => {
+                    // The host keeps an incomplete texture's contiguous rows.
+                    // Resume after a prefix of at least one row (a one-row
+                    // tile simply restarts). Strips beyond a gap are streamed
+                    // again, so their intervals are forgotten (their nodata
+                    // evidence stays: it can only make the tile less opaque).
+                    if *prefix > 0 && t.h > 1 {
+                        ahead.clear();
+                        self.decisions.push(Decision::Resume(e.id, *prefix));
+                    } else {
+                        t.texture = Texture::fresh();
+                    }
+                }
+                Texture::Complete { .. } => {}
             }
             t.rows = 0;
             self.lru.remove(&t.tick);
@@ -620,11 +841,10 @@ impl ResidencyLedger {
     pub fn commit(&mut self) {
         for key in self.visible.iter().flatten() {
             if let Some(t) = self.tiles.get_mut(key)
-                && t.textured
                 && t.rows == t.h
-                && !t.complete
+                && let Texture::Partial { invalid, .. } = t.texture
             {
-                t.complete = true;
+                t.texture = Texture::Complete { invalid };
                 self.decisions.push(Decision::Commit(*key));
                 self.commits.push(*key);
             }
@@ -635,11 +855,8 @@ impl ResidencyLedger {
     fn drop_texture(&mut self, key: TileKey) {
         self.commits.retain(|k| *k != key);
         if let Some(t) = self.tiles.get_mut(&key) {
-            t.textured = false;
-            t.complete = false;
+            t.texture = Texture::Absent;
             t.rows = 0;
-            t.emitted = 0;
-            t.holes = false;
         }
     }
 
@@ -659,15 +876,17 @@ impl ResidencyLedger {
         t.geometry_bytes = 0;
     }
 
-    fn evict(&mut self, key: TileKey) {
+    /// Drop a tile entirely; false if it was not resident. Callers record the
+    /// `Evict` decision where it belongs (this view's, or the outbox).
+    fn evict(&mut self, key: TileKey) -> bool {
         if !self.tiles.contains_key(&key) {
-            return;
+            return false;
         }
         self.commits.retain(|k| *k != key);
         self.drop_geometry(key);
         let t = self.tiles.remove(&key).expect("checked");
         self.lru.remove(&t.tick);
-        self.decisions.push(Decision::Evict(key));
+        true
     }
 }
 
@@ -742,9 +961,9 @@ mod tests {
         let b = grid_entry(1, 1);
         l.begin_view(Q, u64::MAX, &[a, b]).unwrap();
         // Strips of another query never move the frontier.
-        l.observe_strip(QueryId(9), 0, 128, false);
-        l.observe_strip(Q, 0, 128, false);
-        l.observe_strip(Q, 1, 512, true);
+        l.observe_strip(QueryId(9), 0, 0, 128, None);
+        l.observe_strip(Q, 0, 0, 128, None);
+        l.observe_strip(Q, 1, 0, 512, Some(Rect::new(3, 4, 5, 6)));
         l.advance_rows(1, 512);
         l.commit();
         // Tile 0 kept its 128-row prefix; the next view resumes it in place
@@ -758,7 +977,7 @@ mod tests {
         // Tile 1 is complete but held a nodata word: never opaque.
         let scenes = BTreeSet::from([Vec::new()]);
         assert!(l.opaque_mosaic(&scenes).is_empty());
-        l.observe_strip(q2, 1, 512, false);
+        l.observe_strip(q2, 1, 0, 512, None);
         l.advance_rows(1, 512);
         l.commit();
         assert_eq!(
@@ -981,7 +1200,7 @@ mod tests {
                 [OP_ALLOC, 1, 0, 0, 0],
             ]
         );
-        // Dropped before the host saw it: tile 1 is resident again, seq 2 is reusable.
+        // Dropped before the host saw it: tile 1 is resident again; seq 2 is spent.
         l.rollback();
         assert!(l.contains(&(G, coord(1))) && !l.contains(&(G, coord(2))));
         assert_eq!(l.complete().len(), 2);
@@ -994,7 +1213,7 @@ mod tests {
                 blob.clone(),
             )
             .unwrap();
-        assert_eq!(decode(&out).unwrap().seq, 2);
+        assert_eq!(decode(&out).unwrap().seq, 3);
         // An overflow is an error and consumes no sequence number; without v3 it hands the blob back.
         let tiny = TILE;
         assert!(
@@ -1012,5 +1231,144 @@ mod tests {
                 .unwrap(),
             blob
         );
+    }
+
+    fn evicts(d: &crate::manifest_v3::Decoded<'_>) -> Vec<[u32; 5]> {
+        d.commands
+            .iter()
+            .copied()
+            .filter(|c| c[0] == crate::manifest_v3::OP_EVICT)
+            .collect()
+    }
+
+    /// A ledger over source 1 with tile 0 committed and delivered.
+    fn warm() -> (ResidencyLedger, GroupId, u64) {
+        let mut l = ResidencyLedger::default();
+        let g = l.group(&[InputBinding::fixed(SourceId(1), 0, 0)]);
+        let cap = 4 * TILE + 6 * 64;
+        let e = |id, tx| ViewEntry {
+            key: (g, coord(tx)),
+            ..grid_entry(id, tx)
+        };
+        l.plan_view(Q, cap, &[e(0, 0)], true, vec![]).unwrap();
+        l.delivered();
+        l.observe_strip(Q, 0, 0, 512, None);
+        l.advance_rows(0, 512);
+        l.commit();
+        (l, g, cap)
+    }
+
+    #[test]
+    fn source_replacement_in_the_undelivered_window_is_not_rolled_back() {
+        let (mut l, g, cap) = warm();
+        let e = |id, tx| ViewEntry {
+            key: (g, coord(tx)),
+            ..grid_entry(id, tx)
+        };
+        // A second manifest is built but the host never receives it...
+        l.plan_view(QueryId(2), cap, &[e(0, 0), e(1, 1)], true, vec![])
+            .unwrap();
+        assert!(l.has_pending());
+        // ...and the source is replaced meanwhile.
+        assert!(l.invalidate(SourceId(1)));
+        assert!(!l.has_pending());
+        assert_eq!(l.tile_count(), 0);
+        // Dropping the manifest again must not resurrect the replaced tiles.
+        l.rollback();
+        assert_eq!((l.tile_count(), l.complete().len()), (0, 0));
+        // The host still holds tile 0: the next manifest evicts it, once.
+        let out = l
+            .plan_view(QueryId(3), cap, &[e(0, 5)], true, vec![])
+            .unwrap();
+        let d = crate::manifest_v3::decode(&out).unwrap();
+        assert_eq!(evicts(&d), [[crate::manifest_v3::OP_EVICT, 0, 0, 0, 0]]);
+        assert_eq!(
+            d.seq, 3,
+            "a dropped manifest's sequence number is not reused"
+        );
+    }
+
+    #[test]
+    fn clear_in_the_undelivered_window_does_not_resurrect_textures() {
+        let (mut l, g, cap) = warm();
+        l.set_cap(cap);
+        let generation = l.generation();
+        let e = ViewEntry {
+            key: (g, coord(0)),
+            ..grid_entry(0, 0)
+        };
+        l.plan_view(QueryId(2), cap, &[e], true, vec![]).unwrap();
+        assert!(l.clear(), "an undelivered manifest was dropped");
+        assert_ne!(l.generation(), generation, "an in-flight fit must restart");
+        l.rollback();
+        assert!(l.complete().is_empty() && l.tile_count() == 0);
+        assert!(
+            l.opaque_mosaic(&BTreeSet::from([vec![InputBinding::fixed(
+                SourceId(1),
+                0,
+                0
+            )]]))
+            .is_empty()
+        );
+        // Budget and fixed bytes are not snapshotted by a view either.
+        l.plan_view(QueryId(3), cap, &[e], true, vec![]).unwrap();
+        l.set_fixed_bytes(77);
+        l.set_cap(cap + 1);
+        l.rollback();
+        assert_eq!((l.cap_or(0), l.gpu_bytes()), (cap + 1, 77));
+    }
+
+    #[test]
+    fn between_view_invalidations_survive_into_the_next_manifest() {
+        let (mut l, g, cap) = warm();
+        l.invalidate(SourceId(1));
+        // `begin_view` clears the view's own decisions, never the outbox.
+        let e = ViewEntry {
+            key: (g, coord(9)),
+            ..grid_entry(0, 9)
+        };
+        let out = l.plan_view(QueryId(2), cap, &[e], true, vec![]).unwrap();
+        let d = crate::manifest_v3::decode(&out).unwrap();
+        assert_eq!(evicts(&d), [[crate::manifest_v3::OP_EVICT, 0, 0, 0, 0]]);
+        // Delivered: not emitted twice.
+        l.delivered();
+        let out = l.plan_view(QueryId(3), cap, &[e], true, vec![]).unwrap();
+        assert!(evicts(&crate::manifest_v3::decode(&out).unwrap()).is_empty());
+        // An undelivered manifest returns what it carried.
+        l.invalidate(SourceId(1));
+        l.plan_view(QueryId(4), cap, &[e], true, vec![]).unwrap();
+        l.rollback();
+        let out = l.plan_view(QueryId(5), cap, &[e], true, vec![]).unwrap();
+        assert_eq!(evicts(&crate::manifest_v3::decode(&out).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn an_out_of_order_strip_is_not_a_drawn_prefix() {
+        let mut l = ledger();
+        l.begin_view(Q, u64::MAX, &[grid_entry(0, 0)]).unwrap();
+        // Rows [256, 512) arrive first (a supersede follows): no prefix yet.
+        l.observe_strip(Q, 0, 256, 512, None);
+        l.begin_view(QueryId(2), u64::MAX, &[grid_entry(0, 0)])
+            .unwrap();
+        assert!(l.resumed().next().is_none(), "{:?}", l.decisions());
+        // Out of order again, then the gap fills: the prefix merges to 512.
+        l.observe_strip(QueryId(2), 0, 256, 512, None);
+        l.observe_strip(QueryId(2), 0, 0, 256, None);
+        l.begin_view(QueryId(3), u64::MAX, &[grid_entry(0, 0)])
+            .unwrap();
+        assert_eq!(l.resumed().collect::<Vec<_>>(), [(0, 512)]);
+    }
+
+    #[test]
+    fn invalid_bounds_accumulate_per_strip_and_gate_opacity() {
+        let scenes = BTreeSet::from([Vec::new()]);
+        let mut l = ledger();
+        l.begin_view(Q, u64::MAX, &[grid_entry(0, 0)]).unwrap();
+        l.observe_strip(Q, 0, 0, 256, None);
+        l.observe_strip(Q, 0, 256, 512, Some(Rect::new(1, 300, 9, 301)));
+        l.advance_rows(0, 512);
+        l.commit();
+        assert_eq!(l.complete().len(), 1);
+        assert!(l.opaque_mosaic(&scenes).is_empty());
     }
 }

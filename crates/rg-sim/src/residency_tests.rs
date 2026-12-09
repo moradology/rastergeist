@@ -272,6 +272,114 @@ fn camera_pans_zooms_and_aborts_replan_from_the_ledger_alone() {
     assert!(engine.residency_gpu_bytes() > 0);
 }
 
+/// Stream a query and stop it before its `stop`-th strip executes. Returns the
+/// tiles all of whose rows reached the host, and the strips streamed.
+fn stream_and_stop(
+    engine: &mut Engine,
+    net: &mut SimNet,
+    host: &mut Host,
+    single: &Group,
+    stop: Option<usize>,
+) -> (BTreeSet<TileCoord>, usize) {
+    let mut rows: BTreeMap<u32, (u32, u32, TileCoord)> = BTreeMap::new();
+    let mut strips = 0;
+    let result = net.drive(engine, |e, action| {
+        match action {
+            Action::NativeView(blob) => {
+                host.execute_v3(&blob, None, single);
+            }
+            Action::NativeStrip {
+                token,
+                tile_id,
+                row_start,
+                row_count,
+                tile_h,
+                tx,
+                ty,
+                ifd,
+                ..
+            } => {
+                host.upload(tile_id, row_start, row_count);
+                e.release(token);
+                let coord = TileCoord {
+                    ifd: ifd as u16,
+                    tx,
+                    ty,
+                };
+                let r = rows.entry(tile_id).or_insert((0, tile_h, coord));
+                r.0 = r.0.max(row_start + row_count);
+                strips += 1;
+                if stop == Some(strips) {
+                    return Err("stop".into());
+                }
+            }
+            a => panic!("{a:?}"),
+        }
+        Ok(())
+    });
+    assert!(result.is_ok() || result.unwrap_err() == "stop");
+    let whole = rows
+        .values()
+        .filter(|(got, h, _)| got == h)
+        .map(|(_, _, c)| *c)
+        .collect();
+    (whole, strips)
+}
+
+/// Cancelling or superseding a query settles its residency like any other
+/// exit: a tile whose strips all streamed is committed, not stranded as an
+/// incomplete texture that every later view `Resume`s at full height.
+#[test]
+fn cancel_and_supersede_commit_tiles_whose_strips_all_streamed() {
+    let single: Group = vec![InputBinding::auto(SourceId(1), 0)];
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    let new_engine = || {
+        let mut engine = ledger_engine();
+        engine.register_source_index(SourceId(1), parse_cog(GRADIENT).unwrap());
+        let mut net = SimNet::new(5, 37, 509);
+        net.add_source(SourceId(1), GRADIENT.to_vec(), "g");
+        (engine, net)
+    };
+    let submit = |engine: &mut Engine| {
+        engine.submit_native_camera(
+            single.clone(),
+            view(1042., 1957., 100, 1.),
+            program.clone(),
+            vec![],
+        )
+    };
+    // How many strips a whole query streams.
+    let (mut engine, mut net) = new_engine();
+    submit(&mut engine);
+    let total = stream_and_stop(&mut engine, &mut net, &mut Host::default(), &single, None).1;
+    assert!(total > 2);
+
+    let exits: [(&str, fn(&mut Engine)); 2] = [
+        ("cancel_active", Engine::cancel_active),
+        ("supersede_active", Engine::supersede_active),
+    ];
+    for (name, exit) in exits {
+        let (mut engine, mut net) = new_engine();
+        let mut host = Host::default();
+        submit(&mut engine);
+        // Stop before the last strip: every other tile has all its rows.
+        let (whole, _) =
+            stream_and_stop(&mut engine, &mut net, &mut host, &single, Some(total - 1));
+        assert!(!whole.is_empty(), "{name}");
+        exit(&mut engine);
+        // The same view again. Its manifest commits what streamed completely
+        // (instead of resuming each whole tile at full height, forever).
+        submit(&mut engine);
+        let (_, strips) = stream_and_stop(&mut engine, &mut net, &mut host, &single, Some(1));
+        assert_eq!(strips, 1, "{name}");
+        let committed = host.complete.get(&single).cloned().unwrap_or_default();
+        assert!(
+            whole.is_subset(&committed),
+            "{name}: {whole:?} streamed completely but only {committed:?} committed"
+        );
+    }
+}
+
 #[test]
 fn a_view_that_cannot_fit_the_real_gpu_cap_fails_with_an_explicit_error() {
     let single: Group = vec![InputBinding::auto(SourceId(1), 0)];
