@@ -1558,7 +1558,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     ty = 0,
     tmsFlip = 0,
     resample = 1,
-    arenaBytes,
+    arenaBytes = 16 * 1024 * 1024,
     bandRows = 16,
     throttleMbps = slowMo === "net02" ? 0.2 : slowMo === "net1" ? 1 : 0,
     vmin,

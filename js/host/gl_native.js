@@ -517,6 +517,7 @@ export class NativeRenderer {
     this.viewSerial++;
     // Forget views no resident tile belongs to any more.
     const live = this.liveViews();
+    this.coarseDroppedViews ??= new Set();
     for (const v of this.coarseDroppedViews) if (!live.has(v)) this.coarseDroppedViews.delete(v);
     if (mosaic && this.skipped.size) this.coarseDroppedViews.add(this.viewSerial);
     // Always, even with nothing dropped: the engine cannot tell an empty report

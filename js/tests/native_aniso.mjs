@@ -158,7 +158,14 @@ export async function verifyAniso(base) {
       assert(!finiteProbe || probes === 1, "finite-value probe was not installed");
       renderer.layer("test", "b0");
       renderer.style(0, 255, filtered, lut);
-      renderer.manifest(manifest(J, side, focus));
+      const raw = manifest(J, side, focus);
+      const v3 = new Uint8Array(12 + raw.byteLength);
+      const v3dv = new DataView(v3.buffer);
+      v3dv.setUint32(0, 0x52474d33, true);
+      v3dv.setUint32(4, 1, true);
+      v3dv.setUint32(8, 0, true);
+      v3.set(raw, 12);
+      renderer.manifest(v3);
       for (const t of renderer.visible) {
         const rows = Math.max(0, Math.min(side, ready - t.ty * side));
         if (!rows) continue;

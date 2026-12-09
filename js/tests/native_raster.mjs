@@ -26,6 +26,7 @@ export function checkRaster(gl, NativeRenderer) {
   // everything else, and the absence of cracks, is asserted exactly.
   const band = 2 ** -gl.getParameter(gl.SUBPIXEL_BITS);
   const indices = [0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
+  let v3Seq = 1;
   function manifest(records) {
     const header = 32, stride = 88;
     const vertexBase = header + records.length * stride;
@@ -60,7 +61,13 @@ export function checkRaster(gl, NativeRenderer) {
       vp += vertices.length / 4;
       ip += indices.length;
     });
-    renderer.manifest(bytes);
+    const v3 = new Uint8Array(12 + bytes.byteLength);
+    const v3dv = new DataView(v3.buffer);
+    v3dv.setUint32(0, 0x52474d33, true);
+    v3dv.setUint32(4, v3Seq++, true);
+    v3dv.setUint32(8, 0, true);
+    v3.set(bytes, 12);
+    renderer.manifest(v3);
   }
 
   // Scene 0 is offscreen. Scene 1 must paint its fine nodata over its overview.
