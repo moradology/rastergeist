@@ -12,6 +12,7 @@ members = [
     "crates/rg-mosaic",
     "crates/rg-transport",
     "crates/rg-exec",
+    "crates/rg-session",
     "crates/rg-wasm",
     "crates/rg-sim",
 ]
@@ -34,6 +35,7 @@ rg-plan = { path = "crates/rg-plan" }
 rg-mosaic = { path = "crates/rg-mosaic" }
 rg-transport = { path = "crates/rg-transport" }
 rg-exec = { path = "crates/rg-exec" }
+rg-session = { path = "crates/rg-session" }
 rg-wasm = { path = "crates/rg-wasm" }
 
 # Reused pure-Rust leaf crates from cogzilla (WASM-clean, zero-unsafe, MIT)

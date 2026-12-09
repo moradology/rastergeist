@@ -1,0 +1,408 @@
+//! `PollRecord`: the tagged result of one `Session::poll`, with a compact binary encoding
+//! for `rg_poll(out_ptr, cap)`.
+//!
+//! Bulk bytes (fragments, strips, native views) are *not* copied into the wire record. The
+//! record carries a descriptor and a length; the bytes stay in the session
+//! (`Session::fragment`, `Session::view`) until released.
+//!
+//! # Wire layout (little-endian, every record is a multiple of 8 bytes)
+//!
+//! ```text
+//! header (16): tag:i32 | query:u32 | payload_len:u32 | 0:u32
+//! payload (payload_len bytes, already padded to 8):
+//!   Idle, Yield : empty
+//!   Fetch       : id:u64 offset:u64 len:u64 source:u32 0:u32
+//!   CancelFetch : id:u64
+//!   Emit        : x,y,w,h,format:u32 0:u32 | token:u64 | len:u64
+//!   NativeStrip : tile_id,ifd,tx,ty,row_start,row_count,tile_w,tile_h,format:u32 0:u32
+//!                 | token:u64 | len:u64
+//!   NativeView  : len:u64
+//!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n] (+pad)
+//!   Failed / GridMismatch : msg_len:u32 msg:[u8] (+pad)
+//! ```
+//!
+//! `Done.counters` = `[bytes_meta, bytes_blocks, planned_bytes, first_emit_bytes,
+//! units_emitted, blocks_fetched, http_fetches, peak_arena_bytes]` (the `rg_last_stats`
+//! order). Tags use the legacy `rg_poll` codes.
+
+use crate::cmd::{Outcome, RunKind, Terminal};
+use rg_core::QueryId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollTag {
+    Idle,
+    Fetch,
+    Emit,
+    Done,
+    Yield,
+    CancelFetch,
+    NativeView,
+    NativeStrip,
+    Failed,
+    GridMismatch,
+}
+
+impl PollTag {
+    /// Legacy `rg_poll` return code.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Idle => 0,
+            Self::Fetch => 1,
+            Self::Emit => 2,
+            Self::Done => 3,
+            Self::Yield => 4,
+            Self::CancelFetch => 5,
+            Self::NativeView => 6,
+            Self::NativeStrip => 7,
+            Self::Failed => -1,
+            Self::GridMismatch => -2,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Idle,
+            1 => Self::Fetch,
+            2 => Self::Emit,
+            3 => Self::Done,
+            4 => Self::Yield,
+            5 => Self::CancelFetch,
+            6 => Self::NativeView,
+            7 => Self::NativeStrip,
+            -1 => Self::Failed,
+            -2 => Self::GridMismatch,
+            _ => return None,
+        })
+    }
+}
+
+/// Completion counters in compact form (full stats stay in the run's `RunRecord`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DoneSummary {
+    pub counters: [u64; 8],
+    pub resolved_ifd: u32,
+    /// Histogram bins saturated to `u32`; empty when the query had no histogram.
+    pub histogram: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Payload {
+    None,
+    Fetch {
+        id: u64,
+        source: u32,
+        offset: u64,
+        len: u64,
+    },
+    CancelFetch {
+        id: u64,
+    },
+    Emit {
+        /// `[x, y, w, h]`
+        rect: [u32; 4],
+        format: u32,
+        token: u64,
+        len: u64,
+    },
+    NativeStrip {
+        tile_id: u32,
+        ifd: u32,
+        tx: u32,
+        ty: u32,
+        row_start: u32,
+        row_count: u32,
+        tile_w: u32,
+        tile_h: u32,
+        format: u32,
+        token: u64,
+        len: u64,
+    },
+    NativeView {
+        len: u64,
+    },
+    Done(DoneSummary),
+    Failed {
+        message: String,
+    },
+}
+
+/// One poll result. `query` is the query the record belongs to (the active query for
+/// `Fetch`/`CancelFetch`/`Idle`/`Yield`, `0` when none).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PollRecord {
+    pub tag: PollTag,
+    pub query: u32,
+    pub payload: Payload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireError {
+    Truncated,
+    BadTag(i32),
+    BadPayload,
+}
+
+const HEADER: usize = 16;
+
+fn pad8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+struct Writer<'a> {
+    out: &'a mut [u8],
+    at: usize,
+}
+
+impl Writer<'_> {
+    fn bytes(&mut self, b: &[u8]) {
+        self.out[self.at..self.at + b.len()].copy_from_slice(b);
+        self.at += b.len();
+    }
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], WireError> {
+        let end = self.at.checked_add(n).ok_or(WireError::Truncated)?;
+        let s = self.buf.get(self.at..end).ok_or(WireError::BadPayload)?;
+        self.at = end;
+        Ok(s)
+    }
+    fn u32(&mut self) -> Result<u32, WireError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, WireError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+}
+
+impl PollRecord {
+    pub fn idle() -> Self {
+        Self {
+            tag: PollTag::Idle,
+            query: 0,
+            payload: Payload::None,
+        }
+    }
+
+    /// If this record terminates a run, the terminal it represents.
+    pub fn terminal(&self, kind: RunKind) -> Option<Terminal> {
+        let outcome = match (&self.tag, &self.payload) {
+            (PollTag::Done, _) => Outcome::Done,
+            (PollTag::Failed | PollTag::GridMismatch, Payload::Failed { message }) => {
+                Outcome::Failed {
+                    error: message.clone(),
+                    code: self.tag.code(),
+                }
+            }
+            _ => return None,
+        };
+        Some(Terminal {
+            query: QueryId(self.query),
+            kind,
+            outcome,
+        })
+    }
+
+    fn payload_len(&self) -> usize {
+        pad8(match &self.payload {
+            Payload::None => 0,
+            Payload::Fetch { .. } => 32,
+            Payload::CancelFetch { .. } | Payload::NativeView { .. } => 8,
+            Payload::Emit { .. } => 40,
+            Payload::NativeStrip { .. } => 56,
+            Payload::Done(d) => 64 + 8 + 4 * d.histogram.len(),
+            Payload::Failed { message } => 4 + message.len(),
+        })
+    }
+
+    /// Total encoded size in bytes.
+    pub fn encoded_len(&self) -> usize {
+        HEADER + self.payload_len()
+    }
+
+    /// Encode into `out`. `Err(needed)` (nothing written) if `out` is too small.
+    pub fn encode_into(&self, out: &mut [u8]) -> Result<usize, usize> {
+        let plen = self.payload_len();
+        let total = HEADER + plen;
+        if out.len() < total {
+            return Err(total);
+        }
+        out[..total].fill(0);
+        let mut w = Writer { out, at: 0 };
+        w.u32(self.tag.code() as u32);
+        w.u32(self.query);
+        w.u32(plen as u32);
+        w.u32(0);
+        match &self.payload {
+            Payload::None => {}
+            Payload::Fetch {
+                id,
+                source,
+                offset,
+                len,
+            } => {
+                w.u64(*id);
+                w.u64(*offset);
+                w.u64(*len);
+                w.u32(*source);
+            }
+            Payload::CancelFetch { id } => w.u64(*id),
+            Payload::NativeView { len } => w.u64(*len),
+            Payload::Emit {
+                rect,
+                format,
+                token,
+                len,
+            } => {
+                for v in rect {
+                    w.u32(*v);
+                }
+                w.u32(*format);
+                w.at += 4;
+                w.u64(*token);
+                w.u64(*len);
+            }
+            Payload::NativeStrip {
+                tile_id,
+                ifd,
+                tx,
+                ty,
+                row_start,
+                row_count,
+                tile_w,
+                tile_h,
+                format,
+                token,
+                len,
+            } => {
+                for v in [
+                    tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format,
+                ] {
+                    w.u32(*v);
+                }
+                w.at += 4;
+                w.u64(*token);
+                w.u64(*len);
+            }
+            Payload::Done(d) => {
+                for c in d.counters {
+                    w.u64(c);
+                }
+                w.u32(d.resolved_ifd);
+                w.u32(d.histogram.len() as u32);
+                for b in &d.histogram {
+                    w.u32(*b);
+                }
+            }
+            Payload::Failed { message } => {
+                w.u32(message.len() as u32);
+                w.bytes(message.as_bytes());
+            }
+        }
+        Ok(total)
+    }
+
+    /// Encode into a fresh buffer.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = vec![0; self.encoded_len()];
+        self.encode_into(&mut v).expect("sized exactly");
+        v
+    }
+
+    /// Decode one record from the front of `bytes`, returning it and the bytes consumed.
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize), WireError> {
+        let mut h = Reader { buf: bytes, at: 0 };
+        let code = h.u32().map_err(|_| WireError::Truncated)? as i32;
+        let query = h.u32().map_err(|_| WireError::Truncated)?;
+        let plen = h.u32().map_err(|_| WireError::Truncated)? as usize;
+        h.u32().map_err(|_| WireError::Truncated)?;
+        let tag = PollTag::from_code(code).ok_or(WireError::BadTag(code))?;
+        let end = HEADER.checked_add(plen).ok_or(WireError::Truncated)?;
+        let body = bytes.get(HEADER..end).ok_or(WireError::Truncated)?;
+        let mut r = Reader { buf: body, at: 0 };
+        let payload = match tag {
+            PollTag::Idle | PollTag::Yield => Payload::None,
+            PollTag::Fetch => {
+                let (id, offset, len) = (r.u64()?, r.u64()?, r.u64()?);
+                Payload::Fetch {
+                    id,
+                    source: r.u32()?,
+                    offset,
+                    len,
+                }
+            }
+            PollTag::CancelFetch => Payload::CancelFetch { id: r.u64()? },
+            PollTag::NativeView => Payload::NativeView { len: r.u64()? },
+            PollTag::Emit => {
+                let rect = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+                let format = r.u32()?;
+                r.u32()?;
+                Payload::Emit {
+                    rect,
+                    format,
+                    token: r.u64()?,
+                    len: r.u64()?,
+                }
+            }
+            PollTag::NativeStrip => {
+                let f: [u32; 9] = std::array::from_fn(|_| r.u32().unwrap_or(0));
+                r.u32()?;
+                Payload::NativeStrip {
+                    tile_id: f[0],
+                    ifd: f[1],
+                    tx: f[2],
+                    ty: f[3],
+                    row_start: f[4],
+                    row_count: f[5],
+                    tile_w: f[6],
+                    tile_h: f[7],
+                    format: f[8],
+                    token: r.u64()?,
+                    len: r.u64()?,
+                }
+            }
+            PollTag::Done => {
+                let mut counters = [0u64; 8];
+                for c in &mut counters {
+                    *c = r.u64()?;
+                }
+                let resolved_ifd = r.u32()?;
+                let n = r.u32()? as usize;
+                let mut histogram = Vec::with_capacity(n.min(body.len() / 4));
+                for _ in 0..n {
+                    histogram.push(r.u32()?);
+                }
+                Payload::Done(DoneSummary {
+                    counters,
+                    resolved_ifd,
+                    histogram,
+                })
+            }
+            PollTag::Failed | PollTag::GridMismatch => {
+                let n = r.u32()? as usize;
+                let message =
+                    String::from_utf8(r.take(n)?.to_vec()).map_err(|_| WireError::BadPayload)?;
+                Payload::Failed { message }
+            }
+        };
+        Ok((
+            Self {
+                tag,
+                query,
+                payload,
+            },
+            end,
+        ))
+    }
+}

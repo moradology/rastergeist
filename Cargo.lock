@@ -293,6 +293,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rg-session"
+version = "0.1.0"
+dependencies = [
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "rg-core",
+ "rg-exec",
+ "rg-expr",
+ "rg-format",
+ "rg-kernel",
+ "rg-plan",
+]
+
+[[package]]
 name = "rg-sim"
 version = "0.1.0"
 dependencies = [
@@ -306,6 +321,7 @@ dependencies = [
  "rg-kernel",
  "rg-mosaic",
  "rg-plan",
+ "rg-session",
  "rg-wasm",
 ]
 

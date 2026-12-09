@@ -19,6 +19,7 @@ cogzilla-proj.workspace = true
 
 [dev-dependencies]
 rg-wasm.workspace = true
+rg-session.workspace = true
 
 [[example]]
 name = "mosaic_bench"

@@ -1,0 +1,540 @@
+//! Validation and lowering of [`Submit`] into engine submissions. Error strings match the
+//! legacy `rg-wasm` `last_error` text so the shim can forward them unchanged.
+
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::{Affine2D, TileCoord as XyzTile, tile_bounds_3857};
+use rg_core::mercator::CAP;
+use rg_core::{PixelFormat, Rect, SourceId, TileCoord};
+use rg_exec::{MosaicResidency, MosaicScene, OutputSpec, QuerySpec};
+use rg_expr::{Expr, Program};
+use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
+use rg_plan::{Camera3857, InputBinding, ReprojTarget};
+
+use crate::cmd::Submit;
+
+type Histogram = Option<(f32, f32, usize)>;
+
+/// Session state a submission may read.
+pub(crate) struct Ctx {
+    pub custom_palette: Option<ColorRamp>,
+    pub native_histogram: Histogram,
+}
+
+/// A validated submission, ready for exactly one `Engine::submit_*` call.
+pub(crate) enum Prepared {
+    Window(Box<QuerySpec>),
+    Rgb {
+        inputs: Vec<InputBinding>,
+        window: Rect,
+        reproj: Option<ReprojTarget>,
+        resample: ResampleMode,
+        programs: [Program; 3],
+        stretch: RgbStretch,
+    },
+    Camera {
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<TileCoord>,
+        histogram: Histogram,
+    },
+    CameraRgb {
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        programs: [Program; 3],
+        stretch: RgbStretch,
+        have: Vec<TileCoord>,
+    },
+    Mosaic {
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        resident: MosaicResidency,
+        histogram: Histogram,
+    },
+    Probe(Vec<SourceId>),
+}
+
+pub(crate) fn pick_ramp(kind: u32, vmin: f32, vmax: f32) -> ColorRamp {
+    match kind {
+        1 => ColorRamp::ndvi(vmin, vmax),
+        2 => ColorRamp::viridis(vmin, vmax),
+        3 => ColorRamp::magma(vmin, vmax),
+        4 => ColorRamp::nlcd(),
+        5 => ColorRamp::worldcover(),
+        _ => ColorRamp::grayscale(vmin, vmax),
+    }
+}
+
+fn rect(w: [u32; 4]) -> Rect {
+    Rect::new(w[0], w[1], w[2], w[3])
+}
+
+fn window_spec(
+    inputs: Vec<InputBinding>,
+    window: [u32; 4],
+    program: Program,
+    (vmin, vmax, ramp): (f32, f32, u32),
+) -> Prepared {
+    Prepared::Window(Box::new(QuerySpec {
+        inputs,
+        window: rect(window),
+        reproj: None,
+        resample: ResampleMode::Nearest,
+        program,
+        output: OutputSpec {
+            format: PixelFormat::Rgba8,
+            ramp: Some(pick_ramp(ramp, vmin, vmax)),
+            histogram: Some((vmin, vmax, 32)),
+        },
+    }))
+}
+
+fn band_u16(band: u32) -> Result<u16, String> {
+    u16::try_from(band).map_err(|_| "invalid band".to_string())
+}
+
+fn bindings(pairs: &[(u32, u32)]) -> Result<Vec<InputBinding>, String> {
+    pairs
+        .iter()
+        .map(|&(s, b)| Ok(InputBinding::auto(SourceId(s), band_u16(b)?)))
+        .collect()
+}
+
+fn finite_bounds(b: [f64; 4]) -> bool {
+    b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1]
+}
+
+fn mercator_target(
+    bounds: [f64; 4],
+    width: u32,
+    height: u32,
+    halo: u32,
+) -> Result<ReprojTarget, String> {
+    let [min_x, min_y, max_x, max_y] = bounds;
+    let dst_crs = CrsModel::from_epsg(3857).map_err(|e| format!("EPSG:3857 init failed: {e}"))?;
+    // Exact unclamped bounds keep partial polar viewports from stretching vertically.
+    if min_y >= CAP || max_y <= -CAP {
+        return Err("viewport Y completely outside Web Mercator domain".into());
+    }
+    let dst_affine = Affine2D::from_gdal([
+        min_x,
+        (max_x - min_x) / f64::from(width),
+        0.0,
+        max_y,
+        0.0,
+        -(max_y - min_y) / f64::from(height),
+    ]);
+    Ok(ReprojTarget {
+        dst_crs,
+        dst_pixel_to_crs: dst_affine,
+        width,
+        height,
+        patch_size: 64,
+        resample_halo: halo,
+    })
+}
+
+fn compile_prefixed(ir: &[u8]) -> Result<Program, String> {
+    if ir.is_empty() {
+        return Err("empty expression IR".into());
+    }
+    Program::compile_ir(ir).map_err(|e| format!("IR compile error: {e}"))
+}
+
+fn compile_rgb(n: usize, irs: &[Vec<u8>; 3]) -> Result<[Program; 3], String> {
+    if irs.iter().any(Vec::is_empty) {
+        return Err("invalid RGB expression IR buffers".into());
+    }
+    let one = |ir: &Vec<u8>| -> Result<Program, String> {
+        let p = Program::compile_ir(ir).map_err(|e| e.to_string())?;
+        if p.num_inputs() as usize > n {
+            return Err("IR reads an unbound input".into());
+        }
+        Ok(p)
+    };
+    Ok([one(&irs[0])?, one(&irs[1])?, one(&irs[2])?])
+}
+
+fn tile_keys(have: &[[u32; 3]]) -> Result<Vec<TileCoord>, String> {
+    have.iter()
+        .map(|k| {
+            Ok(TileCoord {
+                ifd: u16::try_from(k[0]).map_err(|_| "invalid IFD".to_string())?,
+                tx: k[1],
+                ty: k[2],
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn viewport(
+    ctx: &Ctx,
+    sources: &[u32],
+    bands: Option<&[u32]>,
+    bounds: [f64; 4],
+    (width, height): (u32, u32),
+    resample_mode: u32,
+    (vmin, vmax, ramp_kind): (f32, f32, u32),
+    ir: &[u8],
+) -> Result<Prepared, String> {
+    if ir.is_empty() {
+        return Err("empty expression IR".into());
+    }
+    if width == 0 || height == 0 || !finite_bounds(bounds) {
+        return Err("invalid EPSG:3857 viewport bounds or dimensions".into());
+    }
+    let program = compile_prefixed(ir)?;
+    let n_in = program.num_inputs() as usize;
+    if sources.len() < n_in {
+        return Err(format!(
+            "IR requires {n_in} inputs but only {} source IDs were supplied",
+            sources.len()
+        ));
+    }
+    let mut inputs = Vec::with_capacity(n_in);
+    for (i, &source) in sources.iter().enumerate().take(n_in) {
+        let band = match bands {
+            None => 0,
+            Some(b) => *b.get(i).ok_or("band list shorter than IR inputs")?,
+        };
+        inputs.push(InputBinding::auto(SourceId(source), band_u16(band)?));
+    }
+    // A custom palette (kind 6) is honored for viewports only, as in the legacy ABI.
+    let ramp = match (ramp_kind, ctx.custom_palette) {
+        (6, Some(custom)) => custom,
+        _ => pick_ramp(ramp_kind, vmin, vmax),
+    };
+    let (resample, halo) = if resample_mode == 1 && !ramp.discrete {
+        (ResampleMode::Bilinear, 1)
+    } else {
+        (ResampleMode::Nearest, 0)
+    };
+    let reproj = mercator_target(bounds, width, height, halo)?;
+    Ok(Prepared::Window(Box::new(QuerySpec {
+        inputs,
+        window: Rect::new(0, 0, width, height),
+        reproj: Some(reproj),
+        resample,
+        program,
+        output: OutputSpec {
+            format: PixelFormat::Rgba8,
+            ramp: Some(ramp),
+            histogram: Some((vmin, vmax, 32)),
+        },
+    })))
+}
+
+pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
+    match submit {
+        Submit::SingleBand {
+            source,
+            ifd,
+            band,
+            window,
+            vmin,
+            vmax,
+            ramp,
+        } => Ok(window_spec(
+            vec![InputBinding::fixed(
+                SourceId(source),
+                ifd as u16,
+                band as u16,
+            )],
+            window,
+            Program::compile(&Expr::band(0)).map_err(|e| e.to_string())?,
+            (vmin, vmax, ramp),
+        )),
+        Submit::Ir {
+            sources,
+            num_inputs,
+            ifd,
+            window,
+            vmin,
+            vmax,
+            ramp,
+            ir,
+        } => {
+            if ir.is_empty() {
+                return Err("empty expression IR".into());
+            }
+            let program = compile_prefixed(&ir)?;
+            let n_in = program.num_inputs() as u32;
+            let ids: Vec<u32> = match sources {
+                Some(ids) => {
+                    if (num_inputs as usize).min(ids.len()) < n_in as usize {
+                        return Err(format!(
+                            "IR requires {n_in} inputs but only {num_inputs} source IDs were supplied"
+                        ));
+                    }
+                    ids.into_iter().take(num_inputs as usize).collect()
+                }
+                None => (0..num_inputs.max(n_in)).collect(),
+            };
+            let inputs = ids
+                .into_iter()
+                .map(|s| InputBinding::fixed(SourceId(s), ifd as u16, 0))
+                .collect();
+            Ok(window_spec(inputs, window, program, (vmin, vmax, ramp)))
+        }
+        Submit::Ndvi {
+            src_a,
+            src_b,
+            ifd,
+            window,
+            vmin,
+            vmax,
+            ramp,
+        } => {
+            let expr = Expr::clamp(Expr::norm_diff(Expr::band(1), Expr::band(0)), -1.0, 1.0);
+            Ok(window_spec(
+                vec![
+                    InputBinding::fixed(SourceId(src_a), ifd as u16, 0),
+                    InputBinding::fixed(SourceId(src_b), ifd as u16, 0),
+                ],
+                window,
+                Program::compile(&expr).map_err(|e| e.to_string())?,
+                (vmin, vmax, ramp),
+            ))
+        }
+        Submit::Viewport {
+            sources,
+            bands,
+            bounds,
+            width,
+            height,
+            resample,
+            vmin,
+            vmax,
+            ramp,
+            ir,
+        } => viewport(
+            ctx,
+            &sources,
+            bands.as_deref(),
+            bounds,
+            (width, height),
+            resample,
+            (vmin, vmax, ramp),
+            &ir,
+        ),
+        Submit::XyzTile {
+            sources,
+            z,
+            x,
+            y,
+            tms_flip,
+            tile_size,
+            resample,
+            vmin,
+            vmax,
+            ramp,
+            ir,
+        } => {
+            if z > 30 || tile_size == 0 {
+                return Err(format!("invalid XYZ tile z={z}, tile_size={tile_size}"));
+            }
+            let max_coord = 1u64 << z;
+            if u64::from(x) >= max_coord || u64::from(y) >= max_coord {
+                return Err(format!("tile ({z}/{x}/{y}) out of range"));
+            }
+            let y_xyz = if tms_flip {
+                ((max_coord - 1) - u64::from(y)) as u32
+            } else {
+                y
+            };
+            let (min_x, min_y, max_x, max_y) = tile_bounds_3857(XyzTile {
+                z: z as u8,
+                x,
+                y: y_xyz,
+            });
+            viewport(
+                ctx,
+                &sources,
+                None,
+                [min_x, min_y, max_x, max_y],
+                (tile_size, tile_size),
+                resample,
+                (vmin, vmax, ramp),
+                &ir,
+            )
+        }
+        Submit::ViewportRgb {
+            bindings: pairs,
+            bounds,
+            width,
+            height,
+            resample,
+            ir,
+            vmin,
+            vmax,
+            gamma,
+        } => {
+            if pairs.is_empty()
+                || pairs.len() > 256
+                || width == 0
+                || height == 0
+                || !finite_bounds(bounds)
+            {
+                return Err(
+                    "invalid RGB EPSG:3857 viewport bounds, dimensions, or bindings".into(),
+                );
+            }
+            let programs = compile_rgb(pairs.len(), &ir)?;
+            let inputs = bindings(&pairs)?;
+            let (resample, halo) = if resample == 1 {
+                (ResampleMode::Bilinear, 1)
+            } else {
+                (ResampleMode::Nearest, 0)
+            };
+            let target = mercator_target(bounds, width, height, halo)?;
+            Ok(Prepared::Rgb {
+                inputs,
+                window: Rect::new(0, 0, width, height),
+                reproj: Some(target),
+                resample,
+                programs,
+                stretch: RgbStretch::uniform(vmin, vmax, gamma),
+            })
+        }
+        Submit::NativeCamera {
+            bindings: pairs,
+            bounds,
+            width,
+            height,
+            ir,
+            have,
+        } => {
+            if pairs.is_empty() || pairs.len() > 256 || ir.is_empty() {
+                return Err("invalid native bindings, expression or resident list".into());
+            }
+            let program = match Program::compile_ir(&ir) {
+                Ok(p) if p.num_inputs() as usize <= pairs.len() => p,
+                Ok(_) => return Err("IR reads an unbound input".into()),
+                Err(e) => return Err(e.to_string()),
+            };
+            Ok(Prepared::Camera {
+                inputs: bindings(&pairs)?,
+                camera: Camera3857 {
+                    bounds,
+                    width,
+                    height,
+                },
+                program,
+                have: tile_keys(&have)?,
+                histogram: ctx.native_histogram,
+            })
+        }
+        Submit::NativeCameraRgb {
+            bindings: pairs,
+            bounds,
+            width,
+            height,
+            ir,
+            vmin,
+            vmax,
+            gamma,
+            have,
+        } => {
+            if pairs.is_empty() || pairs.len() > 256 {
+                return Err("invalid native RGB bindings or resident list".into());
+            }
+            let programs = compile_rgb(pairs.len(), &ir)?;
+            Ok(Prepared::CameraRgb {
+                inputs: bindings(&pairs)?,
+                camera: Camera3857 {
+                    bounds,
+                    width,
+                    height,
+                },
+                programs,
+                stretch: RgbStretch::uniform(vmin, vmax, gamma),
+                have: tile_keys(&have)?,
+            })
+        }
+        Submit::NativeMosaic {
+            bindings: pairs,
+            counts,
+            n_scenes,
+            envelopes,
+            bounds,
+            width,
+            height,
+            ir,
+            have,
+        } => {
+            if !(1..=256).contains(&n_scenes) || pairs.len() > n_scenes as usize * 256 {
+                return Err("invalid mosaic size".into());
+            }
+            let counts = match counts {
+                None => vec![1; n_scenes as usize],
+                Some(c) if c.len() == n_scenes as usize => c,
+                Some(_) => return Err("invalid mosaic size".into()),
+            };
+            let program = Program::compile_ir(&ir).map_err(|e| e.to_string())?;
+            if counts
+                .iter()
+                .any(|&n| !(1..=256).contains(&n) || n < u32::from(program.num_inputs()))
+                || counts.iter().map(|&n| u64::from(n)).sum::<u64>() != pairs.len() as u64
+            {
+                return Err(
+                    "invalid input count or unbound expression slot in mosaic scene".into(),
+                );
+            }
+            if envelopes
+                .as_ref()
+                .is_some_and(|e| e.len() < n_scenes as usize)
+            {
+                return Err("invalid mosaic envelopes".into());
+            }
+            let all = bindings(&pairs)?;
+            let mut rest = all.as_slice();
+            let mut scenes = Vec::with_capacity(n_scenes as usize);
+            for (i, &count) in counts.iter().enumerate() {
+                let bounds = envelopes
+                    .as_ref()
+                    .map(|e| e[i])
+                    .filter(|b| !b.iter().all(|v| v.is_nan()));
+                let (group, tail) = rest.split_at(count as usize);
+                scenes.push(MosaicScene {
+                    inputs: group.to_vec(),
+                    bounds,
+                });
+                rest = tail;
+            }
+            let mut resident = MosaicResidency::new();
+            for key in &have {
+                let scene = scenes
+                    .get(key[0] as usize)
+                    .ok_or("invalid resident scene")?;
+                let coord = TileCoord {
+                    ifd: u16::try_from(key[1]).map_err(|_| "invalid resident IFD")?,
+                    tx: key[2],
+                    ty: key[3],
+                };
+                resident
+                    .entry(scene.inputs.clone())
+                    .or_default()
+                    .insert(coord);
+            }
+            Ok(Prepared::Mosaic {
+                scenes,
+                camera: Camera3857 {
+                    bounds,
+                    width,
+                    height,
+                },
+                program,
+                resident,
+                histogram: ctx.native_histogram,
+            })
+        }
+        Submit::Probe { sources } => {
+            if sources.is_empty() || sources.len() > 256 {
+                return Err("probe needs 1..=256 source IDs".into());
+            }
+            Ok(Prepared::Probe(sources.into_iter().map(SourceId).collect()))
+        }
+    }
+}

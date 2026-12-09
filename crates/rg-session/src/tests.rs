@@ -1,0 +1,1012 @@
+use std::collections::BTreeMap;
+
+use cogzilla_tiff::{geotiff::*, parse_cog};
+use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
+use rg_format::TiffCompression;
+
+use super::*;
+
+const BAND0_IR: [u8; 12] = [1, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0];
+const SIZE: u32 = 256;
+const BBOX: [f64; 4] = [-1_000_000.0, -1_000_000.0, 1_000_000.0, 1_000_000.0];
+
+fn cog_bytes() -> Vec<u8> {
+    let spec = GeoTiffSpec {
+        width: SIZE,
+        height: SIZE,
+        sample: GeoTiffSample::U16,
+        bands: 1,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &[],
+        sample_format_tag: true,
+        nodata: Some("65535"),
+        bbox: BBOX,
+        epsg: 3857,
+    };
+    let options = GeoTiffWriteOptions {
+        compression: TiffCompression::Deflate,
+        tile_size: Some(128),
+        overviews: false,
+        ..Default::default()
+    };
+    write_geotiff_with_options(&spec, options, |buf| {
+        for py in 0..SIZE {
+            for px in 0..SIZE {
+                let v = ((px * 7 + py * 13) % 4000 + 1) as u16;
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    })
+    .to_vec()
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn session() -> Session {
+    Session::new(SessionConfig::default())
+}
+
+fn viewport(sources: &[u32]) -> Submit {
+    Submit::Viewport {
+        sources: sources.to_vec(),
+        bands: None,
+        bounds: BBOX,
+        width: 64,
+        height: 64,
+        resample: 0,
+        vmin: 0.0,
+        vmax: 4000.0,
+        ramp: 2,
+        ir: BAND0_IR.to_vec(),
+    }
+}
+
+fn submit(s: &mut Session, sub: Submit) -> (QueryId, Vec<Event>) {
+    let events = s.command(Cmd::Submit(sub));
+    let q = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Submitted { query, .. } => Some(*query),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("submit rejected: {events:?}"));
+    (q, events)
+}
+
+/// Counts terminal outcomes per query from both event and poll channels.
+#[derive(Default)]
+struct Ledger {
+    kinds: BTreeMap<QueryId, RunKind>,
+    terminals: BTreeMap<QueryId, Vec<Outcome>>,
+}
+
+impl Ledger {
+    fn events(&mut self, events: &[Event]) {
+        for e in events {
+            match e {
+                Event::Submitted { query, kind } => {
+                    assert!(self.kinds.insert(*query, *kind).is_none(), "id reuse");
+                }
+                Event::Terminal(t) => self
+                    .terminals
+                    .entry(t.query)
+                    .or_default()
+                    .push(t.outcome.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    fn poll(&mut self, r: &PollRecord) {
+        if let Some(&kind) = self.kinds.get(&QueryId(r.query))
+            && let Some(t) = r.terminal(kind)
+        {
+            self.terminals.entry(t.query).or_default().push(t.outcome);
+        }
+    }
+
+    fn assert_exactly_once(&self) {
+        for q in self.kinds.keys() {
+            let n = self.terminals.get(q).map_or(0, Vec::len);
+            assert_eq!(n, 1, "{q:?} had {n} terminals: {:?}", self.terminals.get(q));
+        }
+        assert!(self.terminals.keys().all(|q| self.kinds.contains_key(q)));
+    }
+}
+
+/// A simulated network that serves the synthetic COG for sources `1..=3`.
+struct Host {
+    file: Vec<u8>,
+    inflight: BTreeMap<u64, Flight>,
+    fail_per_mille: usize,
+}
+
+struct Flight {
+    source: u32,
+    offset: u64,
+    cursor: u64,
+    end: u64,
+    began: bool,
+}
+
+impl Host {
+    fn new(file: Vec<u8>) -> Self {
+        Self {
+            file,
+            inflight: BTreeMap::new(),
+            fail_per_mille: 0,
+        }
+    }
+
+    /// One poll, then (maybe) one network delivery. Returns the poll record.
+    fn step(
+        &mut self,
+        s: &mut Session,
+        led: &mut Ledger,
+        rng: &mut Rng,
+        budget: u64,
+    ) -> PollRecord {
+        let rec = s.poll(WorkBudget(budget));
+        led.poll(&rec);
+        match &rec.payload {
+            Payload::Fetch {
+                id,
+                source,
+                offset,
+                len,
+            } => {
+                let end = (offset + len).min(self.file.len() as u64);
+                self.inflight.insert(
+                    *id,
+                    Flight {
+                        source: *source,
+                        offset: *offset,
+                        cursor: *offset,
+                        end,
+                        began: false,
+                    },
+                );
+            }
+            Payload::CancelFetch { id } => {
+                self.inflight.remove(id);
+            }
+            Payload::Emit { token, len, .. } | Payload::NativeStrip { token, len, .. } => {
+                assert_eq!(
+                    s.fragment(FragToken(*token)).map(<[u8]>::len),
+                    Some(*len as usize)
+                );
+                led.events(&s.command(Cmd::ReleaseFrag(FragToken(*token))));
+                assert!(s.fragment(FragToken(*token)).is_none());
+            }
+            _ => {}
+        }
+        if self.inflight.is_empty() || !matches!(rec.tag, PollTag::Idle | PollTag::Yield) {
+            return rec;
+        }
+        let keys: Vec<u64> = self.inflight.keys().copied().collect();
+        let id = keys[rng.below(keys.len())];
+        let fl = self.inflight.get_mut(&id).unwrap();
+        if fl.source > 3 || rng.below(1000) < self.fail_per_mille {
+            self.inflight.remove(&id);
+            led.events(&s.command(Cmd::FetchFail {
+                fetch: FetchId(id),
+                reason: "simulated outage".into(),
+            }));
+            return rec;
+        }
+        if !fl.began {
+            fl.began = true;
+            led.events(&s.command(Cmd::ResponseBegin {
+                fetch: FetchId(id),
+                status: 206,
+                range_start: Some(fl.offset),
+            }));
+        }
+        let next = (fl.cursor + 1 + rng.below(8192) as u64).min(fl.end);
+        let bytes = self.file[fl.cursor as usize..next as usize].to_vec();
+        fl.cursor = next;
+        let done = fl.cursor >= fl.end;
+        led.events(&s.command(Cmd::IngestBytes {
+            fetch: FetchId(id),
+            bytes,
+        }));
+        if done {
+            self.inflight.remove(&id);
+            led.events(&s.command(Cmd::FetchEnd {
+                fetch: FetchId(id),
+                ok: true,
+            }));
+        }
+        rec
+    }
+
+    /// Run until the active run reaches a terminal poll record or `max` steps pass.
+    fn run_to_terminal(&mut self, s: &mut Session, led: &mut Ledger, rng: &mut Rng, max: usize) {
+        for _ in 0..max {
+            if s.active().is_none() {
+                return;
+            }
+            self.step(s, led, rng, u64::MAX);
+        }
+        panic!("run did not terminate in {max} steps");
+    }
+}
+
+fn register(s: &mut Session, source: u32, file: &[u8]) {
+    let index = parse_cog(file).unwrap();
+    s.command(Cmd::RegisterSource {
+        source: SourceId(source),
+        index: Box::new(index),
+    });
+}
+
+// ---- wire encoding ---------------------------------------------------------------------
+
+#[test]
+fn poll_record_wire_round_trips_every_payload() {
+    let records = [
+        PollRecord::idle(),
+        PollRecord {
+            tag: PollTag::Yield,
+            query: 3,
+            payload: Payload::None,
+        },
+        PollRecord {
+            tag: PollTag::Fetch,
+            query: 4,
+            payload: Payload::Fetch {
+                id: u64::MAX - 1,
+                source: 9,
+                offset: 1 << 40,
+                len: 65_536,
+            },
+        },
+        PollRecord {
+            tag: PollTag::CancelFetch,
+            query: 4,
+            payload: Payload::CancelFetch { id: 77 },
+        },
+        PollRecord {
+            tag: PollTag::Emit,
+            query: 5,
+            payload: Payload::Emit {
+                rect: [1, 2, 3, 4],
+                format: 1,
+                token: 99,
+                len: 48,
+            },
+        },
+        PollRecord {
+            tag: PollTag::NativeStrip,
+            query: 6,
+            payload: Payload::NativeStrip {
+                tile_id: 1,
+                ifd: 2,
+                tx: 3,
+                ty: 4,
+                row_start: 5,
+                row_count: 6,
+                tile_w: 7,
+                tile_h: 8,
+                format: 3,
+                token: 10,
+                len: 1024,
+            },
+        },
+        PollRecord {
+            tag: PollTag::NativeView,
+            query: 6,
+            payload: Payload::NativeView { len: 333 },
+        },
+        PollRecord {
+            tag: PollTag::Done,
+            query: 7,
+            payload: Payload::Done(DoneSummary {
+                counters: [1, 2, 3, 4, 5, 6, 7, 8],
+                resolved_ifd: 2,
+                histogram: vec![0, 1, 2, u32::MAX, 5],
+            }),
+        },
+        PollRecord {
+            tag: PollTag::Failed,
+            query: 8,
+            payload: Payload::Failed {
+                message: "fetch failed: ünïcode".into(),
+            },
+        },
+        PollRecord {
+            tag: PollTag::GridMismatch,
+            query: 8,
+            payload: Payload::Failed {
+                message: String::new(),
+            },
+        },
+    ];
+    let mut stream = Vec::new();
+    for r in &records {
+        let bytes = r.encode();
+        assert_eq!(bytes.len() % 8, 0, "{r:?}");
+        assert_eq!(bytes.len(), r.encoded_len());
+        // Exact-size and oversize buffers both work; undersize reports the need.
+        let mut exact = vec![0xAA; bytes.len()];
+        assert_eq!(r.encode_into(&mut exact), Ok(bytes.len()));
+        assert_eq!(exact, bytes);
+        if !bytes.is_empty() {
+            let mut small = vec![0xAA; bytes.len() - 1];
+            assert_eq!(r.encode_into(&mut small), Err(bytes.len()));
+            assert!(small.iter().all(|&b| b == 0xAA), "no partial write");
+        }
+        assert_eq!(PollRecord::decode(&bytes), Ok((r.clone(), bytes.len())));
+        assert_eq!(
+            PollRecord::decode(&bytes[..bytes.len() - 1]),
+            Err(WireError::Truncated)
+        );
+        stream.extend_from_slice(&bytes);
+    }
+    // Back-to-back records decode in order.
+    let mut at = 0;
+    for r in &records {
+        let (d, n) = PollRecord::decode(&stream[at..]).unwrap();
+        assert_eq!(&d, r);
+        at += n;
+    }
+    assert_eq!(at, stream.len());
+    assert_eq!(
+        PollRecord::decode(&[0xFE, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        Err(WireError::BadTag(0x7FFF_FFFE))
+    );
+}
+
+#[test]
+fn poll_tags_keep_the_legacy_rg_poll_codes() {
+    for (tag, code) in [
+        (PollTag::Idle, 0),
+        (PollTag::Fetch, 1),
+        (PollTag::Emit, 2),
+        (PollTag::Done, 3),
+        (PollTag::Yield, 4),
+        (PollTag::CancelFetch, 5),
+        (PollTag::NativeView, 6),
+        (PollTag::NativeStrip, 7),
+        (PollTag::Failed, -1),
+        (PollTag::GridMismatch, -2),
+    ] {
+        assert_eq!(tag.code(), code);
+        assert_eq!(PollTag::from_code(code), Some(tag));
+    }
+    assert_eq!(PollTag::from_code(8), None);
+}
+
+// ---- supersession / cancel -------------------------------------------------------------
+
+#[test]
+fn render_supersedes_render() {
+    let mut s = session();
+    let (a, _) = submit(&mut s, viewport(&[1]));
+    let (b, events) = submit(&mut s, viewport(&[2]));
+    assert_ne!(a, b);
+    assert_eq!(
+        events,
+        vec![
+            Event::Terminal(Terminal {
+                query: a,
+                kind: RunKind::Render,
+                outcome: Outcome::Superseded { by: Some(b) }
+            }),
+            Event::Submitted {
+                query: b,
+                kind: RunKind::Render
+            },
+        ]
+    );
+    assert_eq!(s.active(), Some(b));
+    assert_eq!(s.outcome(a), Some(&Outcome::Superseded { by: Some(b) }));
+    assert_eq!(s.outcome(b), None);
+}
+
+#[test]
+fn render_supersedes_probe_and_probe_supersedes_render() {
+    let mut s = session();
+    let (p, _) = submit(&mut s, Submit::Probe { sources: vec![1] });
+    assert_eq!(s.run(p).unwrap().kind, RunKind::Probe);
+    let (r, events) = submit(&mut s, viewport(&[1]));
+    assert_eq!(
+        events[0],
+        Event::Terminal(Terminal {
+            query: p,
+            kind: RunKind::Probe,
+            outcome: Outcome::Superseded { by: Some(r) }
+        })
+    );
+    let (p2, events) = submit(&mut s, Submit::Probe { sources: vec![2] });
+    assert_eq!(
+        events[0],
+        Event::Terminal(Terminal {
+            query: r,
+            kind: RunKind::Render,
+            outcome: Outcome::Superseded { by: Some(p2) }
+        })
+    );
+    assert_eq!(s.active(), Some(p2));
+    // Nothing from the superseded runs leaks out of poll.
+    for _ in 0..8 {
+        let rec = s.poll(WorkBudget(u64::MAX));
+        assert!(rec.query == 0 || rec.query == p2.0, "{rec:?}");
+    }
+}
+
+#[test]
+fn cancel_is_exactly_once_and_ignores_stale_ids() {
+    let mut s = session();
+    let (a, _) = submit(&mut s, viewport(&[1]));
+    // Cancelling a different id does nothing.
+    assert!(s.command(Cmd::Cancel(QueryId(a.0 + 100))).is_empty());
+    assert_eq!(s.active(), Some(a));
+    let events = s.command(Cmd::Cancel(a));
+    assert_eq!(
+        events,
+        vec![Event::Terminal(Terminal {
+            query: a,
+            kind: RunKind::Render,
+            outcome: Outcome::Cancelled
+        })]
+    );
+    assert!(s.command(Cmd::Cancel(a)).is_empty());
+    assert!(s.command(Cmd::CancelActive).is_empty());
+    assert_eq!(s.active(), None);
+    // Cancelling must not make a later query's own terminal go missing.
+    let (b, _) = submit(&mut s, viewport(&[1]));
+    assert_eq!(s.command(Cmd::CancelActive).len(), 1);
+    assert_eq!(s.outcome(b), Some(&Outcome::Cancelled));
+    assert_eq!(s.outcome(a), Some(&Outcome::Cancelled));
+}
+
+#[test]
+fn supersede_active_without_replacement() {
+    let mut s = session();
+    let (a, _) = submit(&mut s, viewport(&[1]));
+    let events = s.command(Cmd::SupersedeActive);
+    assert_eq!(
+        events,
+        vec![Event::Terminal(Terminal {
+            query: a,
+            kind: RunKind::Render,
+            outcome: Outcome::Superseded { by: None }
+        })]
+    );
+    assert!(s.command(Cmd::SupersedeActive).is_empty());
+    assert_eq!(s.poll(WorkBudget(1)).tag, PollTag::Idle);
+}
+
+// ---- rejection / error scoping ---------------------------------------------------------
+
+#[test]
+fn rejected_submit_reports_its_own_error_and_disturbs_nothing() {
+    let mut s = session();
+    let junk = vec![0xffu8; 3];
+    let ir_submit = |ir: Vec<u8>| Submit::Ir {
+        sources: None,
+        num_inputs: 1,
+        ifd: 0,
+        window: [0, 0, 1, 1],
+        vmin: 0.0,
+        vmax: 1.0,
+        ramp: 0,
+        ir,
+    };
+    let vp = |ir: Vec<u8>| match viewport(&[1]) {
+        Submit::Viewport {
+            sources,
+            bands,
+            bounds,
+            width,
+            height,
+            resample,
+            vmin,
+            vmax,
+            ramp,
+            ..
+        } => Submit::Viewport {
+            sources,
+            bands,
+            bounds,
+            width,
+            height,
+            resample,
+            vmin,
+            vmax,
+            ramp,
+            ir,
+        },
+        _ => unreachable!(),
+    };
+    let rejected = |s: &mut Session, sub: Submit| match s.command(Cmd::Submit(sub)).as_slice() {
+        [Event::Rejected { error }] => error.clone(),
+        other => panic!("expected a single rejection, got {other:?}"),
+    };
+
+    let (live, _) = submit(&mut s, viewport(&[1]));
+    for make in [&(|ir| ir_submit(ir)) as &dyn Fn(Vec<u8>) -> Submit, &|ir| {
+        vp(ir)
+    }] {
+        assert!(rejected(&mut s, make(junk.clone())).starts_with("IR compile error"));
+        // The empty-IR error is its own, not the previous rejection's.
+        assert_eq!(rejected(&mut s, make(Vec::new())), "empty expression IR");
+        assert!(rejected(&mut s, make(junk.clone())).starts_with("IR compile error"));
+    }
+    // The running query was not superseded and no run was created.
+    assert_eq!(s.active(), Some(live));
+    assert_eq!(s.outcome(live), None);
+    // A successful submission after rejections carries no error.
+    let (next, _) = submit(&mut s, viewport(&[1]));
+    assert_eq!(s.run(next).unwrap().error(), None);
+    assert_eq!(
+        s.outcome(live),
+        Some(&Outcome::Superseded { by: Some(next) })
+    );
+}
+
+#[test]
+fn validation_errors_match_legacy_text() {
+    let mut s = session();
+    let err = |s: &mut Session, sub| match s.command(Cmd::Submit(sub)).pop() {
+        Some(Event::Rejected { error }) => error,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        err(&mut s, Submit::Probe { sources: vec![] }),
+        "probe needs 1..=256 source IDs"
+    );
+    let Submit::Viewport { .. } = viewport(&[1]) else {
+        unreachable!()
+    };
+    let mut bad = viewport(&[1]);
+    if let Submit::Viewport { width, .. } = &mut bad {
+        *width = 0;
+    }
+    assert_eq!(
+        err(&mut s, bad),
+        "invalid EPSG:3857 viewport bounds or dimensions"
+    );
+    assert_eq!(
+        err(
+            &mut s,
+            Submit::XyzTile {
+                sources: vec![1],
+                z: 31,
+                x: 0,
+                y: 0,
+                tms_flip: false,
+                tile_size: 256,
+                resample: 0,
+                vmin: 0.0,
+                vmax: 1.0,
+                ramp: 0,
+                ir: BAND0_IR.to_vec()
+            }
+        ),
+        "invalid XYZ tile z=31, tile_size=256"
+    );
+    assert!(
+        err(&mut s, viewport(&[]))
+            .starts_with("IR requires 1 inputs but only 0 source IDs were supplied")
+    );
+    assert_eq!(s.active(), None);
+}
+
+#[test]
+fn host_io_errors_are_rejections_not_run_failures() {
+    let mut s = session();
+    let (q, _) = submit(&mut s, Submit::Probe { sources: vec![3] });
+    let rec = s.poll(WorkBudget(u64::MAX));
+    let Payload::Fetch { id, offset, .. } = rec.payload else {
+        panic!("expected a metadata fetch, got {rec:?}")
+    };
+    // A 206 whose Content-Range starts elsewhere violates the range contract.
+    let events = s.command(Cmd::ResponseBegin {
+        fetch: FetchId(id),
+        status: 206,
+        range_start: Some(offset + 1),
+    });
+    assert!(
+        matches!(events.as_slice(), [Event::Rejected { .. }]),
+        "{events:?}"
+    );
+    // The refused header is the host's error to handle; the run is still the engine's.
+    assert_eq!(s.outcome(q), None);
+}
+
+// ---- end to end ------------------------------------------------------------------------
+
+#[test]
+fn render_runs_to_done_with_per_query_results() {
+    let file = cog_bytes();
+    let mut s = session();
+    let mut led = Ledger::default();
+    let mut host = Host::new(file.clone());
+    let mut rng = Rng(0x9E37_79B9);
+    register(&mut s, 1, &file);
+
+    let (q, events) = submit(&mut s, viewport(&[1]));
+    led.events(&events);
+    let mut done = None;
+    let mut emits = 0;
+    for _ in 0..10_000 {
+        let rec = host.step(&mut s, &mut led, &mut rng, u64::MAX);
+        emits += (rec.tag == PollTag::Emit) as u32;
+        if rec.tag == PollTag::Done {
+            done = Some(rec);
+            break;
+        }
+    }
+    let rec = done.expect("render completes");
+    assert_eq!(rec.query, q.0);
+    assert!(emits > 0);
+    let Payload::Done(summary) = &rec.payload else {
+        panic!()
+    };
+    assert_eq!(summary.histogram.len(), 32);
+    assert!(summary.counters[1] > 0, "block bytes ingested");
+    assert_eq!(s.outcome(q), Some(&Outcome::Done));
+    assert_eq!(s.histogram(q).unwrap(), summary.histogram);
+    assert_eq!(s.resolved_ifd(q), Some(summary.resolved_ifd));
+    assert_eq!(s.active(), None);
+    // The wire form of the record decodes to itself.
+    assert_eq!(PollRecord::decode(&rec.encode()).unwrap().0, rec);
+
+    // A finished query cannot be cancelled or superseded a second time.
+    assert!(s.command(Cmd::Cancel(q)).is_empty());
+    assert!(s.command(Cmd::CancelActive).is_empty());
+    let (q2, events) = submit(&mut s, viewport(&[1]));
+    assert!(matches!(events.as_slice(), [Event::Submitted { .. }]));
+    led.events(&events);
+    // New run starts with no stats of its own (nothing to clear) and q's results survive.
+    assert!(s.run(q2).unwrap().stats.is_none());
+    assert!(s.histogram(q).is_some());
+
+    // Inspect reads the warm cache of the finished render.
+    let hit = s.command(Cmd::Inspect { x: 0.0, y: 0.0 });
+    let [Event::Inspected(Some(hit))] = hit.as_slice() else {
+        panic!("{hit:?}")
+    };
+    assert!(!hit.rgb);
+    assert_eq!(hit.values[0], 1.0);
+
+    s.command(Cmd::CancelActive);
+    led.events(&[]);
+    assert_eq!(led.terminals.get(&q), Some(&vec![Outcome::Done]));
+}
+
+#[test]
+fn fetch_failure_fails_once_and_error_stays_with_its_query() {
+    let file = cog_bytes();
+    let mut s = session();
+    let mut led = Ledger::default();
+    let mut rng = Rng(7);
+    let mut host = Host::new(file.clone());
+    host.fail_per_mille = 1000;
+    register(&mut s, 1, &file);
+
+    let (q, events) = submit(&mut s, viewport(&[1]));
+    led.events(&events);
+    host.run_to_terminal(&mut s, &mut led, &mut rng, 1000);
+    let Some(Outcome::Failed { error, code }) = s.outcome(q).cloned() else {
+        panic!("expected failure, got {:?}", s.outcome(q))
+    };
+    assert_eq!(code, -1);
+    assert!(error.contains("simulated outage"), "{error}");
+    assert_eq!(s.run(q).unwrap().error(), Some(error.as_str()));
+    // Further polls never re-report the failure.
+    for _ in 0..4 {
+        assert_eq!(s.poll(WorkBudget(u64::MAX)).tag, PollTag::Idle);
+    }
+    // Submitting again: the new run has no error, the old one keeps its own.
+    let (q2, _) = submit(&mut s, viewport(&[1]));
+    assert_eq!(s.run(q2).unwrap().error(), None);
+    assert_eq!(s.run(q).unwrap().error(), Some(error.as_str()));
+    led.poll(&PollRecord {
+        tag: PollTag::Failed,
+        query: q.0,
+        payload: Payload::Failed { message: error },
+    });
+}
+
+#[test]
+fn failure_queued_before_a_superseding_submit_is_not_a_second_terminal() {
+    let file = cog_bytes();
+    let mut s = session();
+    let mut led = Ledger::default();
+    register(&mut s, 1, &file);
+    let (a, events) = submit(&mut s, viewport(&[1]));
+    led.events(&events);
+    // Replacing a source the active query reads fails it inside the engine.
+    register(&mut s, 1, &file);
+    let (b, events) = submit(&mut s, Submit::Probe { sources: vec![1] });
+    led.events(&events);
+    for _ in 0..8 {
+        let rec = s.poll(WorkBudget(u64::MAX));
+        led.poll(&rec);
+        assert_ne!(rec.tag, PollTag::Failed, "stale failure leaked: {rec:?}");
+    }
+    assert_eq!(led.terminals.get(&a).map(Vec::len), Some(1));
+    assert_eq!(s.outcome(a), Some(&Outcome::Superseded { by: Some(b) }));
+}
+
+#[test]
+fn probe_completes_for_a_registered_source_and_exposes_bounds() {
+    let file = cog_bytes();
+    let mut s = session();
+    let mut led = Ledger::default();
+    let mut rng = Rng(3);
+    let mut host = Host::new(file);
+    let (p, events) = submit(&mut s, Submit::Probe { sources: vec![3] });
+    led.events(&events);
+    host.run_to_terminal(&mut s, &mut led, &mut rng, 10_000);
+    assert_eq!(s.outcome(p), Some(&Outcome::Done));
+    let b = s
+        .source_bounds_3857(SourceId(3))
+        .expect("bounds after probe");
+    assert!(
+        (b[0] + 1_000_000.0).abs() < 1.0 && (b[2] - 1_000_000.0).abs() < 1.0,
+        "{b:?}"
+    );
+    assert_eq!((b[4], b[5]), (f64::from(SIZE), f64::from(SIZE)));
+}
+
+#[test]
+fn config_commands_and_palette() {
+    let mut s = session();
+    assert!(
+        s.command(Cmd::SetBudget {
+            arena_bytes: 1 << 20,
+            streaming_band_rows: 0
+        })
+        .is_empty()
+    );
+    s.command(Cmd::SetNativeGpuBudget(1 << 20));
+    s.command(Cmd::SetNativeHistogram {
+        min: 0.0,
+        max: 1.0,
+        num_bins: 8,
+    });
+    s.command(Cmd::SetNativeHistogram {
+        min: 0.0,
+        max: 1.0,
+        num_bins: 0,
+    });
+    s.command(Cmd::SetTransport {
+        source: SourceId(1),
+        origin: 0,
+        connections: 0,
+    });
+    s.command(Cmd::SetTransport {
+        source: SourceId(2),
+        origin: 1,
+        connections: 6,
+    });
+    s.command(Cmd::SetCoalescing {
+        max_gap_bytes: 1,
+        max_span_bytes: 2,
+        max_inflight: 0,
+        header_probe_bytes: 0,
+    });
+    s.command(Cmd::UseAdaptiveCoalescing);
+    s.command(Cmd::SetFetchTransport {
+        fetch: FetchId(1),
+        multiplexed: true,
+    });
+    s.command(Cmd::SetDrainingEnabled(false));
+    s.command(Cmd::ObserveFetch {
+        fetch: FetchId(1),
+        rtt_ms: 5,
+        start_ms: 0,
+        end_ms: 10,
+    });
+    assert!(s.network_estimate(SourceId(1)).is_some());
+    // Custom palette: a 1024-byte LUT makes ramp 6 discrete; a wrong length clears it.
+    s.command(Cmd::SetCustomPalette(Some(vec![7; 1024])));
+    let mut sub = viewport(&[1]);
+    if let Submit::Viewport { ramp, resample, .. } = &mut sub {
+        *ramp = 6;
+        *resample = 1;
+    }
+    submit(&mut s, sub);
+    s.command(Cmd::SetCustomPalette(Some(vec![7; 10])));
+    assert_eq!(ramp_lut(2).unwrap().len(), 1024);
+    assert!(ramp_lut(6).is_none());
+    assert_eq!(s.arena_used(), 0);
+    assert_eq!(s.native_stats(), [0; 12]);
+    assert_eq!(s.foreground_bytes(FetchId(1), 10), 0);
+}
+
+// ---- property test ---------------------------------------------------------------------
+
+fn random_submit(rng: &mut Rng, ids: usize) -> Submit {
+    match rng.below(8) {
+        0 | 1 => viewport(&[1]),
+        2 => viewport(&[3]),
+        3 => Submit::SingleBand {
+            source: 3,
+            ifd: 0,
+            band: 0,
+            window: [0, 0, 32, 32],
+            vmin: 0.0,
+            vmax: 4000.0,
+            ramp: 1,
+        },
+        4 => Submit::Ir {
+            sources: Some(vec![2]),
+            num_inputs: 1,
+            ifd: 0,
+            window: [0, 0, 16, 16],
+            vmin: 0.0,
+            vmax: 4000.0,
+            ramp: 0,
+            ir: BAND0_IR.to_vec(),
+        },
+        5 => Submit::Probe {
+            sources: if ids.is_multiple_of(2) {
+                vec![3]
+            } else {
+                vec![1, 9]
+            },
+        },
+        6 => Submit::NativeCamera {
+            bindings: vec![(1, 0)],
+            bounds: BBOX,
+            width: 128,
+            height: 128,
+            ir: BAND0_IR.to_vec(),
+            have: vec![],
+        },
+        // Always rejected: no run may be created.
+        _ => Submit::Ir {
+            sources: None,
+            num_inputs: 1,
+            ifd: 0,
+            window: [0, 0, 1, 1],
+            vmin: 0.0,
+            vmax: 1.0,
+            ramp: 0,
+            ir: Vec::new(),
+        },
+    }
+}
+
+fn run_sequence(seed: u64, steps: usize) {
+    let file = cog_bytes();
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut s = session();
+    let mut led = Ledger::default();
+    let mut host = Host::new(file.clone());
+    host.fail_per_mille = [0, 20, 200][rng.below(3)];
+    register(&mut s, 1, &file);
+    register(&mut s, 2, &file);
+    let mut submitted: Vec<QueryId> = Vec::new();
+
+    let check_invariants = |s: &Session, submitted: &[QueryId]| {
+        let running: Vec<_> = submitted
+            .iter()
+            .filter(|&&q| s.run(q).is_some_and(RunRecord::is_running))
+            .collect();
+        assert!(running.len() <= 1, "two running runs: {running:?}");
+        assert_eq!(running.first().map(|q| **q), s.active());
+    };
+
+    for _ in 0..steps {
+        match rng.below(16) {
+            0..=4 => {
+                let sub = random_submit(&mut rng, submitted.len());
+                let events = s.command(Cmd::Submit(sub));
+                led.events(&events);
+                for e in &events {
+                    match e {
+                        Event::Submitted { query, .. } => submitted.push(*query),
+                        Event::Rejected { .. } => {}
+                        Event::Terminal(t) => {
+                            assert!(matches!(t.outcome, Outcome::Superseded { .. }))
+                        }
+                        e => panic!("{e:?}"),
+                    }
+                }
+            }
+            5 => led.events(&s.command(Cmd::CancelActive)),
+            6 => {
+                if !submitted.is_empty() {
+                    let q = submitted[rng.below(submitted.len())];
+                    led.events(&s.command(Cmd::Cancel(q)));
+                }
+            }
+            7 => led.events(&s.command(Cmd::SupersedeActive)),
+            8 => {
+                let file = host.file.clone();
+                register(&mut s, 1, &file);
+            }
+            _ => {
+                let budget = [0, 1, 64, u64::MAX][rng.below(4)];
+                for _ in 0..1 + rng.below(3) {
+                    host.step(&mut s, &mut led, &mut rng, budget);
+                }
+            }
+        }
+        check_invariants(&s, &submitted);
+    }
+
+    // Wind down: whatever is still running gets cancelled, then drain every queued action.
+    led.events(&s.command(Cmd::CancelActive));
+    for _ in 0..64 {
+        let rec = s.poll(WorkBudget(u64::MAX));
+        led.poll(&rec);
+        if rec.tag == PollTag::Idle {
+            break;
+        }
+    }
+    check_invariants(&s, &submitted);
+    assert_eq!(s.active(), None, "seed {seed}");
+    assert_eq!(led.kinds.len(), submitted.len());
+    led.assert_exactly_once();
+    // Rejected empty-IR submits never produced a run.
+    for q in &submitted {
+        if let Some(run) = s.run(*q) {
+            assert!(!run.is_running());
+        }
+    }
+}
+
+#[test]
+fn every_submitted_query_has_exactly_one_terminal_under_random_commands() {
+    for seed in 1..=300 {
+        run_sequence(seed, 80);
+    }
+}
+
+#[test]
+fn randomized_sequences_reach_every_outcome() {
+    // Guard against the property test degenerating into only one kind of outcome.
+    let file = cog_bytes();
+    let mut seen = [false; 4];
+    for seed in 1..=300u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut s = session();
+        let mut led = Ledger::default();
+        let mut host = Host::new(file.clone());
+        host.fail_per_mille = [0, 20, 200][rng.below(3)];
+        register(&mut s, 1, &file);
+        for _ in 0..40 {
+            match rng.below(6) {
+                0 | 1 => led.events(&s.command(Cmd::Submit(random_submit(&mut rng, 0)))),
+                2 => led.events(&s.command(Cmd::CancelActive)),
+                _ => {
+                    host.step(&mut s, &mut led, &mut rng, u64::MAX);
+                }
+            }
+        }
+        for outs in led.terminals.values() {
+            for o in outs {
+                seen[match o {
+                    Outcome::Done => 0,
+                    Outcome::Failed { .. } => 1,
+                    Outcome::Superseded { .. } => 2,
+                    Outcome::Cancelled => 3,
+                }] = true;
+            }
+        }
+    }
+    assert_eq!(
+        seen, [true; 4],
+        "Done/Failed/Superseded/Cancelled all exercised"
+    );
+}

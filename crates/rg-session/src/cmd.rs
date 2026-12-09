@@ -1,0 +1,266 @@
+//! Typed commands in, typed events out.
+
+use cogzilla_tiff::CogIndex;
+use rg_core::{FetchId, FragToken, QueryId, SourceId};
+
+/// What a run table entry is. A probe loads TIFF headers only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunKind {
+    Render,
+    Probe,
+}
+
+/// The single terminal outcome of a run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Done,
+    Failed {
+        error: String,
+        code: i32,
+    },
+    /// Replaced by a later submit (`by`), or by `Cmd::SupersedeActive` (`None`).
+    Superseded {
+        by: Option<QueryId>,
+    },
+    Cancelled,
+}
+
+/// Exactly one of these exists for every submitted [`QueryId`]. `Superseded` and
+/// `Cancelled` arrive as [`Event::Terminal`]; `Done` and `Failed` arrive from
+/// [`crate::Session::poll`] as `PollRecord`s (see [`crate::PollRecord::terminal`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Terminal {
+    pub query: QueryId,
+    pub kind: RunKind,
+    pub outcome: Outcome,
+}
+
+/// Exact `value @ cursor` readout (`values` is the 10-word `rg_inspect_3857` layout).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inspection {
+    pub values: [f64; 10],
+    /// Painter index of the mosaic scene behind the hit (0 for a single layer).
+    pub scene: u32,
+    /// `true` for an RGB hit (legacy return code 2), `false` for scalar (1).
+    pub rgb: bool,
+}
+
+/// Result of applying a [`Cmd`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A submit was accepted and now owns `query` in the run table.
+    Submitted { query: QueryId, kind: RunKind },
+    /// A run ended without a poll (superseded or cancelled).
+    Terminal(Terminal),
+    /// The command was refused (validation, IR compile, range contract, ...). Nothing was
+    /// submitted and no run table entry was created or disturbed.
+    Rejected { error: String },
+    /// Answer to [`Cmd::Inspect`]; `None` when outside the footprint or not resident.
+    Inspected(Option<Inspection>),
+}
+
+/// A render or probe submission. Wire-level validation lives in the session so a shim
+/// only marshals bytes.
+#[derive(Debug, Clone)]
+pub enum Submit {
+    /// Single-band streaming window query (`b0` through a ramp).
+    SingleBand {
+        source: u32,
+        ifd: u32,
+        band: u32,
+        window: [u32; 4],
+        vmin: f32,
+        vmax: f32,
+        ramp: u32,
+    },
+    /// Arbitrary compiled-IR window query. `sources == None` binds `0..num_inputs`.
+    Ir {
+        sources: Option<Vec<u32>>,
+        num_inputs: u32,
+        ifd: u32,
+        window: [u32; 4],
+        vmin: f32,
+        vmax: f32,
+        ramp: u32,
+        ir: Vec<u8>,
+    },
+    /// `(b1 - b0) / (b1 + b0)` over two separate sources.
+    Ndvi {
+        src_a: u32,
+        src_b: u32,
+        ifd: u32,
+        window: [u32; 4],
+        vmin: f32,
+        vmax: f32,
+        ramp: u32,
+    },
+    /// Reprojected `EPSG:3857` viewport. `bands == None` selects band 0 of each source.
+    Viewport {
+        sources: Vec<u32>,
+        bands: Option<Vec<u32>>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        resample: u32,
+        vmin: f32,
+        vmax: f32,
+        ramp: u32,
+        ir: Vec<u8>,
+    },
+    /// Web Mercator XYZ/TMS tile.
+    XyzTile {
+        sources: Vec<u32>,
+        z: u32,
+        x: u32,
+        y: u32,
+        tms_flip: bool,
+        tile_size: u32,
+        resample: u32,
+        vmin: f32,
+        vmax: f32,
+        ramp: u32,
+        ir: Vec<u8>,
+    },
+    /// 3-channel RGB reprojected viewport. `bindings` are `(source, band)` pairs.
+    ViewportRgb {
+        bindings: Vec<(u32, u32)>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        resample: u32,
+        ir: [Vec<u8>; 3],
+        vmin: f32,
+        vmax: f32,
+        gamma: f32,
+    },
+    /// Native-tile camera. `have` holds resident `[primary IFD, tx, ty]` keys.
+    NativeCamera {
+        bindings: Vec<(u32, u32)>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        ir: Vec<u8>,
+        have: Vec<[u32; 3]>,
+    },
+    /// RGB native-tile camera.
+    NativeCameraRgb {
+        bindings: Vec<(u32, u32)>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        ir: [Vec<u8>; 3],
+        vmin: f32,
+        vmax: f32,
+        gamma: f32,
+        have: Vec<[u32; 3]>,
+    },
+    /// Native mosaic over painter-ordered scenes. `counts == None` is one binding per
+    /// scene. `envelopes` are per-scene Mercator bounds (all-NaN means unknown). `have`
+    /// holds resident `[scene, IFD, tx, ty]` keys.
+    NativeMosaic {
+        bindings: Vec<(u32, u32)>,
+        counts: Option<Vec<u32>>,
+        n_scenes: u32,
+        envelopes: Option<Vec<[f64; 4]>>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        ir: Vec<u8>,
+        have: Vec<[u32; 4]>,
+    },
+    /// Header-only probe of `1..=256` sources.
+    Probe { sources: Vec<u32> },
+}
+
+impl Submit {
+    pub fn kind(&self) -> RunKind {
+        match self {
+            Self::Probe { .. } => RunKind::Probe,
+            _ => RunKind::Render,
+        }
+    }
+}
+
+/// Every host operation on the engine.
+#[derive(Debug)]
+pub enum Cmd {
+    // ---- configuration -------------------------------------------------------------
+    SetBudget {
+        arena_bytes: usize,
+        streaming_band_rows: u32,
+    },
+    SetNativeGpuBudget(u64),
+    /// `num_bins == 0` disables viewport analytics.
+    SetNativeHistogram {
+        min: f32,
+        max: f32,
+        num_bins: u32,
+    },
+    /// A 1024-byte RGBA8 LUT selects `ramp = 6`; anything else clears it.
+    SetCustomPalette(Option<Vec<u8>>),
+    /// Associate `source` with `origin`. `connections == 0` is multiplexed HTTP/2+.
+    SetTransport {
+        source: SourceId,
+        origin: u32,
+        connections: u32,
+    },
+    ObserveFetch {
+        fetch: FetchId,
+        rtt_ms: u32,
+        start_ms: u64,
+        end_ms: u64,
+    },
+    UseAdaptiveCoalescing,
+    SetCoalescing {
+        max_gap_bytes: u64,
+        max_span_bytes: u64,
+        max_inflight: u32,
+        header_probe_bytes: u64,
+    },
+    SetFetchTransport {
+        fetch: FetchId,
+        multiplexed: bool,
+    },
+    SetDrainingEnabled(bool),
+    /// Install an already parsed TIFF index for `source`.
+    RegisterSource {
+        source: SourceId,
+        index: Box<CogIndex>,
+    },
+
+    // ---- query lifecycle -----------------------------------------------------------
+    Submit(Submit),
+    /// Cancel the active run, keeping completed blocks warm.
+    CancelActive,
+    /// Cancel `query` if it is the running run; otherwise a no-op.
+    Cancel(QueryId),
+    /// Detach the active run without a replacement (bounded speculative drain survives).
+    SupersedeActive,
+    /// Exact `value @ cursor` against the warm cache.
+    Inspect {
+        x: f64,
+        y: f64,
+    },
+
+    // ---- host I/O ------------------------------------------------------------------
+    ResponseBegin {
+        fetch: FetchId,
+        status: u32,
+        range_start: Option<u64>,
+    },
+    IngestBytes {
+        fetch: FetchId,
+        bytes: Vec<u8>,
+    },
+    FetchEnd {
+        fetch: FetchId,
+        ok: bool,
+    },
+    /// Fail a fetch with a host reason (empty means the generic `host fetch failed`).
+    FetchFail {
+        fetch: FetchId,
+        reason: String,
+    },
+    /// Return an emitted fragment/strip buffer to the engine's pool.
+    ReleaseFrag(FragToken),
+}

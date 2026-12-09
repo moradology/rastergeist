@@ -1,0 +1,692 @@
+//! `Session`: the run table, per-query records, and the command/poll loop.
+
+use std::collections::BTreeMap;
+
+use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
+use rg_exec::{
+    Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, ResponseMeta, StripData,
+    Transport,
+};
+use rg_kernel::ColorRamp;
+
+use crate::cmd::{Cmd, Event, Inspection, Outcome, RunKind, Submit, Terminal};
+use crate::prepare::{Ctx, Prepared, pick_ramp, prepare};
+use crate::record::{DoneSummary, Payload, PollRecord, PollTag};
+
+/// How many finished run records are retained (running runs are always retained).
+const FINISHED_RETAINED: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SessionConfig {
+    pub arena_bytes: usize,
+    pub streaming_band_rows: u32,
+    pub max_inflight_fetches: usize,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            arena_bytes: 16 * 1024 * 1024,
+            streaming_band_rows: 16,
+            // Multiplexed origins can use more streams than an HTTP/1.1 pool.
+            max_inflight_fetches: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunState {
+    Running,
+    Finished(Outcome),
+}
+
+/// Everything known about one submitted query. Replaces the legacy `last_stats` /
+/// `last_error` mailboxes: each query owns its own, so nothing needs clearing on submit.
+#[derive(Debug)]
+pub struct RunRecord {
+    pub kind: RunKind,
+    pub state: RunState,
+    /// Full completion stats (`Some` only after `Done`).
+    pub stats: Option<QueryStats>,
+}
+
+impl RunRecord {
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, RunState::Running)
+    }
+
+    /// Failure text, if the run failed.
+    pub fn error(&self) -> Option<&str> {
+        match &self.state {
+            RunState::Finished(Outcome::Failed { error, .. }) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+enum Frag {
+    Pixels(Vec<u8>),
+    Strip(StripData),
+}
+
+impl Frag {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Pixels(v) => v,
+            Self::Strip(s) => s,
+        }
+    }
+}
+
+/// The pure-Rust driver of an [`Engine`].
+pub struct Session {
+    engine: Engine,
+    runs: BTreeMap<QueryId, RunRecord>,
+    /// The one `Running` run, if any. It is always the engine's active query.
+    active: Option<QueryId>,
+    frags: BTreeMap<u64, Frag>,
+    view: Vec<u8>,
+    native_histogram: Option<(f32, f32, usize)>,
+    custom_palette: Option<ColorRamp>,
+}
+
+/// Write the 256 RGBA8 LUT entries of a built-in ramp (0..=5) as 1024 bytes.
+pub fn ramp_lut(kind: u32) -> Option<[u8; 1024]> {
+    if kind > 5 {
+        return None;
+    }
+    let mut lut = [0u8; 1024];
+    pick_ramp(kind, 0.0, 1.0).fill_lut(&mut lut);
+    Some(lut)
+}
+
+impl Session {
+    pub fn new(config: SessionConfig) -> Self {
+        let cfg = Config {
+            arena_bytes: config.arena_bytes,
+            max_inflight_fetches: config.max_inflight_fetches,
+            streaming_band_rows: config.streaming_band_rows.max(1),
+            ..Config::default()
+        };
+        Self {
+            engine: Engine::new(cfg),
+            runs: BTreeMap::new(),
+            active: None,
+            frags: BTreeMap::new(),
+            view: Vec::new(),
+            native_histogram: None,
+            custom_palette: None,
+        }
+    }
+
+    // ---- run table -------------------------------------------------------------------
+
+    /// The running run (the engine's active query), if any.
+    pub fn active(&self) -> Option<QueryId> {
+        self.active
+    }
+
+    pub fn run(&self, query: QueryId) -> Option<&RunRecord> {
+        self.runs.get(&query)
+    }
+
+    pub fn outcome(&self, query: QueryId) -> Option<&Outcome> {
+        match &self.runs.get(&query)?.state {
+            RunState::Finished(o) => Some(o),
+            RunState::Running => None,
+        }
+    }
+
+    /// Mark `query` terminal. Returns the event only for the single `Running` -> `Finished`
+    /// transition; any later attempt is a no-op, which is what makes the terminal exactly-once.
+    fn finish(&mut self, query: QueryId, outcome: Outcome) -> Option<Terminal> {
+        let run = self.runs.get_mut(&query)?;
+        if !run.is_running() {
+            return None;
+        }
+        run.state = RunState::Finished(outcome.clone());
+        if self.active == Some(query) {
+            self.active = None;
+        }
+        let kind = run.kind;
+        self.prune();
+        Some(Terminal {
+            query,
+            kind,
+            outcome,
+        })
+    }
+
+    fn prune(&mut self) {
+        let finished: Vec<QueryId> = self
+            .runs
+            .iter()
+            .filter(|(_, r)| !r.is_running())
+            .map(|(&q, _)| q)
+            .collect();
+        for q in &finished[..finished.len().saturating_sub(FINISHED_RETAINED)] {
+            self.runs.remove(q);
+        }
+    }
+
+    fn begin(&mut self, query: QueryId, kind: RunKind) -> Vec<Event> {
+        let mut events = Vec::new();
+        // The engine already detached the previous active query when it accepted this one.
+        if let Some(old) = self.active
+            && let Some(t) = self.finish(old, Outcome::Superseded { by: Some(query) })
+        {
+            events.push(Event::Terminal(t));
+        }
+        self.runs.insert(
+            query,
+            RunRecord {
+                kind,
+                state: RunState::Running,
+                stats: None,
+            },
+        );
+        self.active = Some(query);
+        events.push(Event::Submitted { query, kind });
+        events
+    }
+
+    fn submit(&mut self, submit: Submit) -> Vec<Event> {
+        let kind = submit.kind();
+        let ctx = Ctx {
+            custom_palette: self.custom_palette,
+            native_histogram: self.native_histogram,
+        };
+        let prepared = match prepare(&ctx, submit) {
+            Ok(p) => p,
+            Err(error) => return vec![Event::Rejected { error }],
+        };
+        let e = &mut self.engine;
+        let query = match prepared {
+            Prepared::Window(spec) => e.submit(*spec),
+            Prepared::Rgb {
+                inputs,
+                window,
+                reproj,
+                resample,
+                programs,
+                stretch,
+            } => e.submit_rgb(inputs, window, reproj, resample, programs, stretch),
+            Prepared::Camera {
+                inputs,
+                camera,
+                program,
+                have,
+                histogram,
+            } => e.submit_native_camera_with_histogram(inputs, camera, program, have, histogram),
+            Prepared::CameraRgb {
+                inputs,
+                camera,
+                programs,
+                stretch,
+                have,
+            } => e.submit_native_camera_rgb(inputs, camera, programs, stretch, have),
+            Prepared::Mosaic {
+                scenes,
+                camera,
+                program,
+                resident,
+                histogram,
+            } => e.submit_native_mosaic_with_sketch(
+                scenes,
+                camera,
+                program,
+                resident,
+                histogram.is_some(),
+                histogram,
+            ),
+            Prepared::Probe(sources) => e.submit_probe(&sources),
+        };
+        self.begin(query, kind)
+    }
+
+    // ---- commands --------------------------------------------------------------------
+
+    /// Apply one command and return the events it caused.
+    pub fn command(&mut self, cmd: Cmd) -> Vec<Event> {
+        let rejected = |error: String| vec![Event::Rejected { error }];
+        match cmd {
+            Cmd::SetBudget {
+                arena_bytes,
+                streaming_band_rows,
+            } => self.engine.set_budget(arena_bytes, streaming_band_rows),
+            Cmd::SetNativeGpuBudget(bytes) => self.engine.set_native_gpu_budget(bytes),
+            Cmd::SetNativeHistogram { min, max, num_bins } => {
+                self.native_histogram = (num_bins > 0).then_some((min, max, num_bins as usize));
+            }
+            Cmd::SetCustomPalette(bytes) => {
+                self.custom_palette = bytes.filter(|b| b.len() == 1024).map(|b| {
+                    let mut lut = [[0u8; 4]; 256];
+                    for (dst, px) in lut.iter_mut().zip(b.as_chunks::<4>().0) {
+                        *dst = *px;
+                    }
+                    ColorRamp {
+                        min: 0.0,
+                        max: 255.0,
+                        discrete: true,
+                        lut,
+                    }
+                });
+            }
+            Cmd::SetTransport {
+                source,
+                origin,
+                connections,
+            } => {
+                let transport = match connections {
+                    0 => Transport::Multiplexed,
+                    n => Transport::Http1 {
+                        connections: n as usize,
+                    },
+                };
+                self.engine.set_transport(source, origin, transport);
+            }
+            Cmd::ObserveFetch {
+                fetch,
+                rtt_ms,
+                start_ms,
+                end_ms,
+            } => self.engine.observe_fetch(fetch, rtt_ms, start_ms, end_ms),
+            Cmd::UseAdaptiveCoalescing => self.engine.use_adaptive_coalescing(),
+            Cmd::SetCoalescing {
+                max_gap_bytes,
+                max_span_bytes,
+                max_inflight,
+                header_probe_bytes,
+            } => self.engine.set_coalescing(
+                max_gap_bytes,
+                max_span_bytes,
+                max_inflight as usize,
+                header_probe_bytes,
+            ),
+            Cmd::SetFetchTransport { fetch, multiplexed } => {
+                let policy = if multiplexed {
+                    DrainPolicy::MULTIPLEXED
+                } else {
+                    DrainPolicy::default()
+                };
+                self.engine.set_fetch_drain_policy(fetch, policy);
+            }
+            Cmd::SetDrainingEnabled(on) => self.engine.set_draining_enabled(on),
+            Cmd::RegisterSource { source, index } => {
+                // A replaced source fails the active query inside the engine; the
+                // `Failed` action is delivered by the next poll.
+                self.engine.register_source_index(source, *index);
+            }
+
+            Cmd::Submit(s) => return self.submit(s),
+            Cmd::CancelActive => {
+                self.engine.cancel_active();
+                return self.cancel_run(self.active);
+            }
+            Cmd::Cancel(query) => {
+                if self.active == Some(query) {
+                    self.engine.cancel_active();
+                    return self.cancel_run(Some(query));
+                }
+            }
+            Cmd::SupersedeActive => {
+                self.engine.supersede_active();
+                return self
+                    .active
+                    .and_then(|q| self.finish(q, Outcome::Superseded { by: None }))
+                    .map(Event::Terminal)
+                    .into_iter()
+                    .collect();
+            }
+            Cmd::Inspect { x, y } => {
+                let hit = self.engine.inspect_point_3857(x, y).map(|hit| Inspection {
+                    values: hit.to_array_ex(),
+                    scene: hit.scene,
+                    rgb: hit.rgb.is_some(),
+                });
+                return vec![Event::Inspected(hit)];
+            }
+
+            Cmd::ResponseBegin {
+                fetch,
+                status,
+                range_start,
+            } => {
+                let meta = ResponseMeta {
+                    status: status as u16,
+                    content_range_start: range_start,
+                    content_range_end_inclusive: None,
+                    content_length: None,
+                    validator: None,
+                };
+                if let Err(e) = self.engine.response_begin(fetch, &meta) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::IngestBytes { fetch, bytes } => {
+                if let Err(e) = self.engine.ingest_bytes(fetch, &bytes) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::FetchEnd { fetch, ok } => {
+                let res = if ok {
+                    Ok(())
+                } else {
+                    Err("host fetch failed".to_string())
+                };
+                self.engine.fetch_end(fetch, res);
+            }
+            Cmd::FetchFail { fetch, reason } => {
+                let reason = if reason.is_empty() {
+                    "host fetch failed".to_string()
+                } else {
+                    reason
+                };
+                self.engine.fetch_end(fetch, Err(reason));
+            }
+            Cmd::ReleaseFrag(token) => match self.frags.remove(&token.0) {
+                Some(Frag::Pixels(buf)) => self.engine.release_with_buf(token, buf),
+                Some(Frag::Strip(_)) | None => self.engine.release(token),
+            },
+        }
+        Vec::new()
+    }
+
+    fn cancel_run(&mut self, query: Option<QueryId>) -> Vec<Event> {
+        query
+            .and_then(|q| self.finish(q, Outcome::Cancelled))
+            .map(Event::Terminal)
+            .into_iter()
+            .collect()
+    }
+
+    // ---- poll ------------------------------------------------------------------------
+
+    fn query_hint(&self) -> u32 {
+        self.engine.active_query_id().map_or(0, |q| q.0)
+    }
+
+    /// Advance the engine by up to `budget` work units.
+    ///
+    /// `Done` / `Failed` records are the terminal of their run; a `Done`/`Failed` for a run
+    /// that is already terminal (for example a failure queued before a superseding submit)
+    /// is dropped here so that no query ever reports two terminals.
+    pub fn poll(&mut self, budget: WorkBudget) -> PollRecord {
+        loop {
+            let action = self.engine.poll(budget);
+            let record = match action {
+                Action::Idle => PollRecord::idle(),
+                Action::Yield => PollRecord {
+                    tag: PollTag::Yield,
+                    query: self.query_hint(),
+                    payload: Payload::None,
+                },
+                Action::Fetch {
+                    id,
+                    source,
+                    offset,
+                    len,
+                } => PollRecord {
+                    tag: PollTag::Fetch,
+                    query: self.query_hint(),
+                    payload: Payload::Fetch {
+                        id: id.0,
+                        source: source.0,
+                        offset,
+                        len,
+                    },
+                },
+                Action::Cancel { id } => PollRecord {
+                    tag: PollTag::CancelFetch,
+                    query: self.query_hint(),
+                    payload: Payload::CancelFetch { id: id.0 },
+                },
+                Action::NativeView(blob) => {
+                    let len = blob.len() as u64;
+                    self.view = blob;
+                    PollRecord {
+                        tag: PollTag::NativeView,
+                        query: self.query_hint(),
+                        payload: Payload::NativeView { len },
+                    }
+                }
+                Action::Emit {
+                    query,
+                    rect,
+                    format,
+                    data,
+                    token,
+                } => {
+                    let len = data.len() as u64;
+                    self.frags.insert(token.0, Frag::Pixels(data));
+                    PollRecord {
+                        tag: PollTag::Emit,
+                        query: query.0,
+                        payload: Payload::Emit {
+                            rect: [rect.x0, rect.y0, rect.width(), rect.height()],
+                            format: format as u32,
+                            token: token.0,
+                            len,
+                        },
+                    }
+                }
+                Action::NativeStrip {
+                    query,
+                    tile_id,
+                    ifd,
+                    tx,
+                    ty,
+                    row_start,
+                    row_count,
+                    tile_w,
+                    tile_h,
+                    format,
+                    data,
+                    token,
+                } => {
+                    let len = data.len() as u64;
+                    self.frags.insert(token.0, Frag::Strip(data));
+                    PollRecord {
+                        tag: PollTag::NativeStrip,
+                        query: query.0,
+                        payload: Payload::NativeStrip {
+                            tile_id,
+                            ifd: u32::from(ifd),
+                            tx,
+                            ty,
+                            row_start,
+                            row_count,
+                            tile_w,
+                            tile_h,
+                            format: format as u32,
+                            token: token.0,
+                            len,
+                        },
+                    }
+                }
+                Action::Done { query, stats } => {
+                    if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
+                        continue;
+                    }
+                    let summary = summarize(&stats);
+                    self.finish(query, Outcome::Done);
+                    if let Some(run) = self.runs.get_mut(&query) {
+                        run.stats = Some(stats);
+                    }
+                    PollRecord {
+                        tag: PollTag::Done,
+                        query: query.0,
+                        payload: Payload::Done(summary),
+                    }
+                }
+                Action::Failed { query, err } => {
+                    if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
+                        continue;
+                    }
+                    let code = err.poll_code();
+                    let message = err.to_string();
+                    self.finish(
+                        query,
+                        Outcome::Failed {
+                            error: message.clone(),
+                            code,
+                        },
+                    );
+                    PollRecord {
+                        tag: if code == -2 {
+                            PollTag::GridMismatch
+                        } else {
+                            PollTag::Failed
+                        },
+                        query: query.0,
+                        payload: Payload::Failed { message },
+                    }
+                }
+            };
+            return record;
+        }
+    }
+
+    // ---- buffers owned by the session -----------------------------------------------
+
+    /// Bytes of an emitted fragment or strip until `Cmd::ReleaseFrag`.
+    pub fn fragment(&self, token: FragToken) -> Option<&[u8]> {
+        self.frags.get(&token.0).map(Frag::bytes)
+    }
+
+    /// The most recent native view manifest (valid until the next `NativeView`).
+    pub fn view(&self) -> &[u8] {
+        &self.view
+    }
+
+    // ---- read-only queries ----------------------------------------------------------
+
+    pub fn arena_used(&self) -> usize {
+        self.engine.arena_used()
+    }
+
+    pub fn arena_peak(&self) -> usize {
+        self.engine.arena_peak()
+    }
+
+    pub fn foreground_bytes(&self, fetch: FetchId, len: usize) -> usize {
+        self.engine.foreground_bytes(fetch, len)
+    }
+
+    pub fn network_estimate(&self, source: SourceId) -> Option<NetworkCost> {
+        self.engine.network_estimate(source)
+    }
+
+    /// `[min_x, min_y, max_x, max_y, width, height]` of `source`'s footprint.
+    pub fn source_bounds_3857(&self, source: SourceId) -> Option<[f64; 6]> {
+        self.engine.source_bounds_3857(source).map(|b| b.to_array())
+    }
+
+    /// Query-local tile ids safe to retain when interrupting a partial native generation.
+    pub fn completed_native_tiles(&self) -> Vec<u32> {
+        self.engine.completed_native_tiles().collect()
+    }
+
+    /// The twelve live `NativeStats` counters in declaration order.
+    pub fn native_stats(&self) -> [u64; 12] {
+        let s = self.engine.native_stats();
+        [
+            s.warp_calls,
+            s.warp_px,
+            s.proj_points,
+            s.tiles_visible,
+            s.tiles_scheduled,
+            s.strips,
+            s.rows,
+            s.mesh_verts,
+            s.mesh_tris,
+            s.max_err_micro_px,
+            s.first_strip_bytes_seen,
+            s.first_strip_block_len,
+        ]
+    }
+
+    // ---- per-query results ----------------------------------------------------------
+
+    fn stats(&self, query: QueryId) -> Option<&QueryStats> {
+        self.runs.get(&query)?.stats.as_ref()
+    }
+
+    /// Resolved IFD chosen by the planner for a completed `query`.
+    pub fn resolved_ifd(&self, query: QueryId) -> Option<u32> {
+        Some(u32::from(self.stats(query)?.resolved_ifd))
+    }
+
+    /// Final histogram bins (saturated to `u32`) of a completed `query`.
+    pub fn histogram(&self, query: QueryId) -> Option<Vec<u32>> {
+        let h = self.stats(query)?.histogram.as_ref()?;
+        Some(
+            h.bins
+                .iter()
+                .map(|&b| b.min(u64::from(u32::MAX)) as u32)
+                .collect(),
+        )
+    }
+
+    /// Viewport sketch summary: `[valid, invalid, min, max, mean, stddev, p02, p50, p98, buckets]`.
+    pub fn sketch_summary(&self, query: QueryId) -> Option<[f64; 10]> {
+        let sketch = self.stats(query)?.sketch.as_ref()?;
+        let observed = |v| {
+            if sketch.valid_count() == 0 {
+                f64::NAN
+            } else {
+                v
+            }
+        };
+        let percentile = |q| sketch.quantile(q).map_or(f64::NAN, f64::from);
+        Some([
+            sketch.valid_count() as f64,
+            sketch.invalid_count() as f64,
+            observed(sketch.min_val),
+            observed(sketch.max_val),
+            observed(sketch.mean()),
+            sketch.stddev(),
+            percentile(0.02),
+            percentile(0.5),
+            percentile(0.98),
+            sketch.bucket_count() as f64,
+        ])
+    }
+
+    /// Re-bin the completed sketch into `out`. `false` if `query` has no sketch.
+    pub fn sketch_rebin(&self, query: QueryId, vmin: f32, vmax: f32, out: &mut [u32]) -> bool {
+        match self.stats(query).and_then(|s| s.sketch.as_ref()) {
+            Some(sketch) => {
+                sketch.rebin(vmin, vmax, out);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn summarize(s: &QueryStats) -> DoneSummary {
+    DoneSummary {
+        counters: [
+            s.bytes_ingested_metadata,
+            s.bytes_ingested_blocks,
+            s.total_planned_block_bytes,
+            s.first_emit_at_block_bytes.unwrap_or(0),
+            u64::from(s.units_emitted),
+            u64::from(s.blocks_fetched),
+            u64::from(s.http_block_fetches),
+            s.peak_arena_bytes as u64,
+        ],
+        resolved_ifd: u32::from(s.resolved_ifd),
+        histogram: s
+            .histogram
+            .as_ref()
+            .map(|h| {
+                h.bins
+                    .iter()
+                    .map(|&b| b.min(u64::from(u32::MAX)) as u32)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
