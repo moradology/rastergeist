@@ -38,6 +38,8 @@ use query::{
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
+mod residency;
+use residency::ResidencyLedger;
 use rg_mosaic::MosaicFrontier;
 mod first_paint;
 
@@ -249,6 +251,8 @@ pub struct Engine {
     histogram_cache: HistogramCache,
     /// Validity of fully streamed mosaic textures, for later coverage proofs.
     validity: ValidityCache,
+    /// Shadow of the host's native tile residency and GPU budget (decisions only).
+    residency: ResidencyLedger,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -290,6 +294,7 @@ impl Engine {
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
             validity: ValidityCache::default(),
+            residency: ResidencyLedger::default(),
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -326,6 +331,33 @@ impl Engine {
 
     pub fn set_native_gpu_budget(&mut self, bytes: u64) {
         self.native_gpu_bytes = bytes;
+    }
+
+    /// GPU bytes the host holds outside tiles (ramp LUT, owned drawable); the
+    /// shadow ledger charges them against the budget as `gl_native.js` does.
+    pub fn set_native_fixed_gpu_bytes(&mut self, bytes: u64) {
+        self.residency.set_fixed_bytes(bytes);
+    }
+
+    /// Camera/mosaic submits whose host `have` disagreed with the shadow
+    /// residency ledger, counted per differing tile. Zero while shadowing is exact.
+    pub fn shadow_residency_mismatches(&self) -> u64 {
+        self.residency.mismatches
+    }
+
+    /// Submits whose `have` was compared (so a zero mismatch count is not vacuous).
+    pub fn shadow_residency_compares(&self) -> u64 {
+        self.residency.compares
+    }
+
+    /// Manifests the shadow ledger could not fit under the GPU budget.
+    pub fn shadow_residency_overflows(&self) -> u64 {
+        self.residency.overflows
+    }
+
+    /// Bytes the shadow ledger says the host holds (tiles, shared grids, fixed).
+    pub fn shadow_gpu_bytes(&self) -> u64 {
+        self.residency.gpu_bytes()
     }
 
     /// Associate a source with its host-assigned origin and update that pool's transport.
@@ -697,6 +729,8 @@ impl Engine {
             && self.planned_ranges.is_empty()
             && self.fetches.values().all(Fetch::is_background)
         {
+            // The host commits a finished view's tiles as the terminal event arrives.
+            self.settle_residency();
             let mut q = self.query.take().unwrap();
             q.stats.peak_arena_bytes = self.arena.query_peak();
             let histogram = q

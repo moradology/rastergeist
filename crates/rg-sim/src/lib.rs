@@ -859,6 +859,9 @@ mod tests {
 mod native_tests;
 
 #[cfg(test)]
+mod residency_tests;
+
+#[cfg(test)]
 mod camera_tests;
 
 #[cfg(test)]
