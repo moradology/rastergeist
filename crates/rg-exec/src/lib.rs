@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
-    BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, UnitId, WorkBudget,
+    BlockKey, FetchId, FragToken, LANES, ObjectId, ObjectRef, PixelFormat, QueryId, Rect, SourceId,
+    UnitId, WorkBudget,
 };
 use rg_expr::{Expr, Program};
 use rg_format::{FormatError, SparseCogParser, StreamBlockDecoder};
@@ -191,6 +192,82 @@ pub struct Timeline {
     pub complete_ms: Option<f64>,
 }
 
+/// Bidirectional interning table mapping logical [`ObjectRef`]s (`SourceId` + relative path)
+/// to compact [`ObjectId`] handles used by coalescing and fetch scheduling.
+#[derive(Debug, Clone)]
+pub struct ObjectTable {
+    by_ref: BTreeMap<ObjectRef, ObjectId>,
+    by_id: BTreeMap<ObjectId, ObjectRef>,
+    next_dynamic_id: Option<u32>,
+}
+
+const DYNAMIC_OBJECT_BASE: u32 = 0x8000_0000;
+
+impl Default for ObjectTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ObjectTable {
+    pub fn new() -> Self {
+        Self {
+            by_ref: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+            // Reserve low IDs (< 0x8000_0000) for single-file root objects (`ObjectId(source.0)`).
+            next_dynamic_id: Some(DYNAMIC_OBJECT_BASE),
+        }
+    }
+
+    /// Ensure the single-file root object for `source` is interned.
+    /// Sources with `source.0 < 0x8000_0000` receive `ObjectId(source.0)`; higher IDs
+    /// allocate from the disjoint dynamic pool so root and child handles never collide.
+    pub fn intern_root(&mut self, source: SourceId) -> ObjectId {
+        let obj = ObjectRef::root(source);
+        if let Some(&id) = self.by_ref.get(&obj) {
+            return id;
+        }
+        let id = if source.0 < DYNAMIC_OBJECT_BASE {
+            ObjectId(source.0)
+        } else {
+            self.alloc_dynamic()
+                .expect("ObjectTable dynamic ObjectId space exhausted")
+        };
+        self.by_ref.insert(obj.clone(), id);
+        self.by_id.insert(id, obj);
+        id
+    }
+
+    /// Intern a child object (e.g. a Zarr v2 chunk key or Zarr v3 shard key).
+    /// Returns `None` only if the 2^31 dynamic ID space is exhausted.
+    pub fn intern(&mut self, obj: ObjectRef) -> Option<ObjectId> {
+        if let Some(&id) = self.by_ref.get(&obj) {
+            return Some(id);
+        }
+        if obj.path.is_empty() && obj.root.0 < DYNAMIC_OBJECT_BASE {
+            let id = ObjectId(obj.root.0);
+            self.by_ref.insert(obj.clone(), id);
+            self.by_id.insert(id, obj);
+            return Some(id);
+        }
+        let id = self.alloc_dynamic()?;
+        self.by_ref.insert(obj.clone(), id);
+        self.by_id.insert(id, obj);
+        Some(id)
+    }
+
+    fn alloc_dynamic(&mut self) -> Option<ObjectId> {
+        let raw = self.next_dynamic_id?;
+        self.next_dynamic_id = raw.checked_add(1);
+        Some(ObjectId(raw))
+    }
+
+    #[inline]
+    pub fn resolve(&self, id: ObjectId) -> Option<&ObjectRef> {
+        self.by_id.get(&id)
+    }
+}
+
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
 #[derive(Debug)]
 pub enum Action {
@@ -252,7 +329,7 @@ enum BlockState {
         decoder: StreamBlockDecoder,
         allocated_bytes: usize,
     },
-    /// Settled: no more bytes will be decoded. `rows < spec.height` for a block stopped at
+    /// Settled: no more bytes will be decoded. `rows < spec.total_rows()` for a block stopped at
     /// its row horizon. Rows at or past `rows` are undefined and never readable, so a later
     /// query that needs them re-fetches the block (see `admit_units`).
     Complete {
@@ -283,6 +360,18 @@ impl BlockState {
     }
 
     #[inline]
+    fn dep_row_base(&self, dep: &rg_plan::BlockDep) -> Option<u32> {
+        dep.slice.checked_mul(self.spec().height)
+    }
+
+    #[inline]
+    fn dep_ready(&self, dep: &rg_plan::BlockDep) -> bool {
+        self.dep_row_base(dep)
+            .and_then(|base| base.checked_add(dep.row_end))
+            .is_some_and(|needed| self.watermark() >= needed)
+    }
+
+    #[inline]
     fn allocated_bytes(&self) -> usize {
         match self {
             Self::Decoding {
@@ -310,10 +399,16 @@ impl BlockState {
                 ..
             } => {
                 assert!(rows.end <= *have, "read past a settled block's horizon");
-                let stride = buf.len().checked_div(spec.height as usize).unwrap_or(0);
+                let stride = spec.row_stride_bytes().unwrap_or(0);
                 &buf[rows.start as usize * stride..rows.end as usize * stride]
             }
         }
+    }
+
+    #[inline]
+    fn dep_rows_bytes(&self, dep: &rg_plan::BlockDep, rows: std::ops::Range<u32>) -> &[u8] {
+        let base = self.dep_row_base(dep).expect("dep slice overflow");
+        self.rows_bytes((base + rows.start)..(base + rows.end))
     }
 
     #[inline]
@@ -1154,7 +1249,7 @@ impl Engine {
                         && u.deps.iter().all(|d| {
                             self.blocks.get(&d.block).is_none_or(|b| {
                                 matches!(b.state, BlockState::Complete { rows, spec, .. }
-                                    if rows == spec.height)
+                                    if Some(rows) == spec.total_rows())
                             })
                         }))
                     .then_some(t.tile_id)
@@ -1576,7 +1671,7 @@ impl Engine {
             {
                 let es = &mut q.stats.early_stop;
                 es.rows_decoded += u64::from(rows);
-                if rows < spec.height {
+                if spec.total_rows().is_some_and(|total| rows < total) {
                     es.early_stop_blocks += 1;
                     es.rows_saved += u64::from(spec.height - rows);
                 }
@@ -2344,7 +2439,7 @@ impl Engine {
                         unit.deps.iter().all(|dep| {
                             self.blocks
                                 .get(&dep.block)
-                                .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                                .is_some_and(|cb| cb.state.dep_ready(dep))
                         })
                     })
                     .map(|(index, _)| index),
@@ -2699,7 +2794,7 @@ impl Engine {
                     && !unit.deps.iter().all(|dep| {
                         self.blocks
                             .get(&dep.block)
-                            .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                            .is_some_and(|cb| cb.state.dep_ready(dep))
                     })
                 {
                     q.resident_candidates.remove(&index);
@@ -2740,6 +2835,7 @@ impl Engine {
                     missing.push((
                         CoalescedBlock {
                             key: *key,
+                            object: ObjectId(key.source.0),
                             offset: pb.offset,
                             len: pb.compressed_len,
                         },
@@ -2850,7 +2946,7 @@ impl Engine {
             if plan.units[index].deps.iter().all(|dep| {
                 self.blocks
                     .get(&dep.block)
-                    .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                    .is_some_and(|cb| cb.state.dep_ready(dep))
             }) {
                 enqueue_ready(&mut q.ready_queue, unit_id, &q.target);
             }
@@ -3414,7 +3510,7 @@ impl Engine {
             let all_ready = unit.deps.iter().all(|dep| {
                 self.blocks
                     .get(&dep.block)
-                    .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+                    .is_some_and(|cb| cb.state.dep_ready(dep))
             });
             if all_ready {
                 if !q.admitted_units.contains(&uid) {
@@ -3691,7 +3787,7 @@ impl Engine {
                         let spec = cb.state.spec();
                         let row = dep.row_start + local_y as u32;
                         row_views[dep.input_idx as usize] = RowView::Raw {
-                            bytes: cb.state.row_bytes(row),
+                            bytes: cb.state.dep_rows_bytes(dep, row..row + 1),
                             sample_type: spec.sample_type,
                             byte_order: spec.byte_order,
                             samples_per_pixel: spec.samples_per_pixel,
@@ -3772,7 +3868,7 @@ impl Engine {
                         let cb = &self.blocks[&dep.block];
                         let spec = cb.state.spec();
                         let first = dep.row_start + y as u32;
-                        let bytes = cb.state.rows_bytes(first..first + rows as u32);
+                        let bytes = cb.state.dep_rows_bytes(dep, first..first + rows as u32);
                         row_views[dep.input_idx as usize] = RowView::Raw {
                             bytes,
                             sample_type: spec.sample_type,
@@ -3921,5 +4017,28 @@ impl Engine {
             data: fragment,
             token,
         })
+    }
+}
+
+#[cfg(test)]
+mod object_table_tests {
+    use super::*;
+
+    #[test]
+    fn object_table_interns_root_and_distinct_children() {
+        let mut table = ObjectTable::default();
+        let root = table.intern_root(SourceId(3));
+        assert_eq!(root, ObjectId(3));
+        assert_eq!(table.intern(ObjectRef::root(SourceId(3))), Some(ObjectId(3)));
+        let c0 = table.intern(ObjectRef::child(SourceId(3), "0/0/0")).unwrap();
+        let c1 = table.intern(ObjectRef::child(SourceId(3), "0/0/1")).unwrap();
+        let high_root = table.intern_root(SourceId(0x8000_0000));
+        assert_ne!(c0, root);
+        assert_ne!(c0, c1);
+        assert_ne!(high_root, c0);
+        assert_ne!(high_root, c1);
+        assert_eq!(table.intern(ObjectRef::child(SourceId(3), "0/0/0")), Some(c0));
+        assert_eq!(table.resolve(c1).unwrap().path, "0/0/1");
+        assert_eq!(table.resolve(high_root).unwrap().root, SourceId(0x8000_0000));
     }
 }

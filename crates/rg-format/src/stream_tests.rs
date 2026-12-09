@@ -7,6 +7,7 @@ fn spec(compression: Compression, width: u32, height: u32) -> BlockSpec {
     BlockSpec {
         width,
         height,
+        depth: 1,
         compression,
         sample_type: SampleType::Uint8,
         samples_per_pixel: 1,

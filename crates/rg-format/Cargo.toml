@@ -16,5 +16,6 @@ ruzstd.workspace = true
 twox-hash.workspace = true
 
 [dev-dependencies]
+cogzilla-tiff = { workspace = true, features = ["test-util"] }
 weezl = "0.1"
 zstd = { version = "0.13", default-features = false }

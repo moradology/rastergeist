@@ -1104,6 +1104,32 @@ fn held_tokens_backpressure_cancel_and_restart_at_exact_budget() {
 }
 
 #[test]
+fn native_rows_reject_non_zero_plane_on_cog() {
+    let files = [single(64, 64, 2, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut input = binding(0, 0);
+    input.plane = 1;
+    let spec = query(&cog, &[(0, 0)], vec![input], Expr::band(0));
+    let mut engine = register(&files, Config::default());
+    engine.submit_native(spec);
+    // Speculative fetches may be dispatched before staged planning reaches the guard.
+    let action = (0..16)
+        .map(|_| engine.poll(WorkBudget::UNLIMITED))
+        .find(|a| !matches!(a, Action::Fetch { .. }))
+        .expect("planning finished");
+    assert!(
+        matches!(
+            action,
+            Action::Failed {
+                err: ExecError::Plan(PlanError::InvalidNativeTile(_)),
+                ..
+            }
+        ),
+        "{action:?}"
+    );
+}
+
+#[test]
 fn r16ui_output_fails_cleanly_instead_of_reaching_vm() {
     let files = [single(64, 64, 2, Compression::None)];
     let cog = parse_cog(&files[0]).unwrap();

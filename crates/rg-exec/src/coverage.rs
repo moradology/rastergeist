@@ -863,6 +863,7 @@ mod tests {
             spec: rg_format::BlockSpec {
                 width: 1,
                 height: 1,
+            depth: 1,
                 sample_type: cogzilla_raster::SampleType::Uint8,
                 samples_per_pixel: 1,
                 planar_config: PlanarConfig::Chunky,
@@ -889,6 +890,7 @@ mod tests {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
                 block: key,
+                slice: 0,
                 tile_x_off: 0,
                 row_start: 0,
                 row_end: 1,
@@ -924,6 +926,7 @@ mod tests {
                 expected_end: 10,
                 blocks: vec![CoalescedBlock {
                     key,
+                    object: rg_core::ObjectId(key.source.0),
                     offset: 0,
                     len: 10,
                 }],
@@ -1064,6 +1067,7 @@ mod tests {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
                 block: key,
+                slice: 0,
                 tile_x_off: 0,
                 row_start: 0,
                 row_end: 1,
@@ -1087,6 +1091,7 @@ mod tests {
                     .iter()
                     .map(|&key| CoalescedBlock {
                         key,
+                        object: rg_core::ObjectId(key.source.0),
                         offset: key.chunk * 10,
                         len: 10,
                     })

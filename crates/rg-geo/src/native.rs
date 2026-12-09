@@ -69,7 +69,10 @@ pub(crate) fn resolve_cached_grid(
             .ok_or_else(|| {
                 mismatch("no matching IFD with requested band, dimensions, affine and tile shape")
             })?;
-        bindings.push(InputBinding::fixed(input.source, idx as u16, input.band));
+        bindings.push(InputBinding {
+            plane: input.plane,
+            ..InputBinding::fixed(input.source, idx as u16, input.band)
+        });
         row_streaming &= matches!(
             ifd.compression,
             Compression::None | Compression::Deflate | Compression::Lzw | Compression::Zstd

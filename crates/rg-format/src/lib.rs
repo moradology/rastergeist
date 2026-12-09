@@ -1,9 +1,12 @@
 //! Sans-IO COG/TIFF metadata parsing (via `cogzilla-tiff`) and push-incremental
 //! `BlockDecoder` implementations with monotone row watermarks.
 
+pub mod locate;
 mod lzw;
+pub mod tiff;
 mod zstd;
 
+pub use locate::{CogLocator, Locator, OmeLocator, cog_to_image_meta};
 pub use lzw::LzwBlockDecoder;
 pub use zstd::ZstdDecoder;
 
@@ -17,7 +20,8 @@ use flate2::{Decompress, FlushDecompress, Status};
 use thiserror::Error;
 
 pub use cogzilla_codec::{
-    ByteOrder as TiffByteOrder, Compression as TiffCompression, Predictor as TiffPredictor,
+    ByteOrder as TiffByteOrder, Compression as TiffCompression, PlanarConfig as TiffPlanarConfig,
+    Predictor as TiffPredictor,
 };
 pub use cogzilla_tiff::{
     CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation,
@@ -92,11 +96,13 @@ impl SparseCogParser {
     }
 }
 
-/// Descriptor for decoding a single TIFF tile or strip.
+/// Descriptor for decoding a single physical tile, strip, or 3D chunk.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockSpec {
     pub width: u32,
     pub height: u32,
+    /// Number of 2D slices per decoded chunk (`1` for 2D TIFF tiles, `> 1` for 3D Zarr chunks).
+    pub depth: u32,
     pub sample_type: SampleType,
     pub samples_per_pixel: u16,
     pub planar_config: PlanarConfig,
@@ -116,6 +122,7 @@ impl BlockSpec {
         Self {
             width: ifd.tile_width,
             height: ifd.block_height(block_idx),
+            depth: 1,
             sample_type: ifd.sample_type,
             samples_per_pixel: samples_per_block,
             planar_config: ifd.planar_config,
@@ -132,6 +139,12 @@ impl BlockSpec {
         self.sample_type.bytes_per_sample()
     }
 
+    /// Total 2D rows across all slices in this block (`height * depth`).
+    #[inline]
+    pub fn total_rows(&self) -> Option<u32> {
+        self.height.checked_mul(self.depth.max(1))
+    }
+
     /// Size of a decoded row, checked against the target address width.
     #[inline]
     pub fn row_stride_bytes(&self) -> Result<usize, FormatError> {
@@ -141,11 +154,12 @@ impl BlockSpec {
             .ok_or(FormatError::BlockTooLarge)
     }
 
-    /// Size of the complete decoded block, or an error if either product overflows.
+    /// Size of the complete decoded block (all slices), or an error if any product overflows.
     #[inline]
     pub fn total_decoded_bytes(&self) -> Result<usize, FormatError> {
+        let rows = self.total_rows().ok_or(FormatError::BlockTooLarge)?;
         self.row_stride_bytes()?
-            .checked_mul(self.height as usize)
+            .checked_mul(rows as usize)
             .ok_or(FormatError::BlockTooLarge)
     }
 }
@@ -200,13 +214,15 @@ impl StreamBlockDecoder {
                 .map_err(|_| FormatError::BlockTooLarge)?;
             scratch.resize(stride, 0);
         }
+        let total_rows = spec.total_rows().ok_or(FormatError::BlockTooLarge)?;
         let output = BlockOutput {
             stride,
+            total_rows,
             spec,
             buf,
             written: 0,
             watermark: 0,
-            stop_row: spec.height,
+            stop_row: total_rows,
             limit: total,
             failed: false,
             scratch,
@@ -221,7 +237,8 @@ impl StreamBlockDecoder {
             Compression::Zstd => Ok(Self::Zstd(ZstdDecoder::new(output))),
             Compression::Lzw => Ok(Self::Lzw(LzwBlockDecoder::new(output))),
             Compression::Jpeg => {
-                if spec.sample_type != SampleType::Uint8
+                if spec.depth > 1
+                    || spec.sample_type != SampleType::Uint8
                     || !matches!(spec.samples_per_pixel, 1 | 3 | 4)
                 {
                     return Err(FormatError::UnsupportedCodec {
@@ -266,7 +283,7 @@ impl StreamBlockDecoder {
     /// again. Never lowers the horizon.
     pub fn extend_stop_row(&mut self, stop_row: Option<u32>) -> bool {
         let out = self.output_mut();
-        let wanted = stop_row.map_or(out.spec.height, |r| r.min(out.spec.height));
+        let wanted = stop_row.map_or(out.total_rows, |r| r.min(out.total_rows));
         if wanted <= out.stop_row {
             return true;
         }
@@ -277,7 +294,7 @@ impl StreamBlockDecoder {
         true
     }
 
-    /// Effective row horizon, clamped to `spec.height`.
+    /// Effective row horizon, clamped to `height * depth`.
     #[inline]
     pub fn stop_row(&self) -> u32 {
         self.output().stop_row
@@ -496,11 +513,13 @@ impl JpegBlockDecoder {
 
 struct BlockOutput {
     stride: usize,
+    /// `height * depth`: rows across every Z slice of the block.
+    total_rows: u32,
     spec: BlockSpec,
     buf: Vec<u8>,
     written: usize,
     watermark: u32,
-    /// Row horizon, `<= spec.height`. Rows at or past it are never published.
+    /// Row horizon, `<= total_rows`. Rows at or past it are never published.
     stop_row: u32,
     /// `stop_row * stride`: codecs never need to produce output past this byte.
     limit: usize,
@@ -561,7 +580,7 @@ impl DeflateDecoder {
         }
         // For full-height blocks, continue consuming the zlib trailer (Adler-32)
         // regardless of chunk boundaries; reject any extra decompressed output.
-        if self.output.stop_row >= self.output.spec.height
+        if self.output.stop_row >= self.output.total_rows
             && self.output.written == self.output.limit
             && !self.stream_end
         {
@@ -609,7 +628,7 @@ impl DeflateDecoder {
                 self.stream_end = true;
             }
         }
-        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+        if self.output.stop_row >= self.output.total_rows && !self.stream_end {
             let before_out = self.decompressor.total_out();
             let mut probe = [0u8; 1];
             let status = self
@@ -626,7 +645,7 @@ impl DeflateDecoder {
             }
         }
         let rows = self.output.finish()?;
-        if self.output.stop_row >= self.output.spec.height && !self.stream_end {
+        if self.output.stop_row >= self.output.total_rows && !self.stream_end {
             return Err(FormatError::DeflateStream(
                 "truncated DEFLATE stream (missing trailer before EOF)",
             ));
@@ -637,21 +656,21 @@ impl DeflateDecoder {
 
 impl BlockOutput {
     fn set_stop_row(&mut self, stop_row: Option<u32>) {
-        self.stop_row = stop_row.map_or(self.spec.height, |r| r.min(self.spec.height));
-        // stop_row <= height, so this never exceeds the checked total size.
+        self.stop_row = stop_row.map_or(self.total_rows, |r| r.min(self.total_rows));
+        // stop_row <= total_rows, so this never exceeds the checked total size.
         self.limit = self.stop_row as usize * self.stride;
     }
 
     #[inline]
     fn is_stopped(&self) -> bool {
-        self.stop_row < self.spec.height && self.watermark >= self.stop_row
+        self.stop_row < self.total_rows && self.watermark >= self.stop_row
     }
 
     /// True once a codec has produced every byte a short horizon needs. Codecs check
     /// this before decoding more input; a whole-block horizon must still read its trailer.
     #[inline]
     pub(crate) fn past_horizon(&self) -> bool {
-        self.stop_row < self.spec.height && self.written >= self.limit
+        self.stop_row < self.total_rows && self.written >= self.limit
     }
 
     fn finish(&self) -> Result<u32, FormatError> {
@@ -1024,6 +1043,7 @@ mod jpeg_tests {
         let spec = BlockSpec {
             width: 16,
             height: 16,
+            depth: 1,
             sample_type: SampleType::Uint8,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
@@ -1058,6 +1078,7 @@ mod jpeg_tests {
         let spec = BlockSpec {
             width: 16,
             height: 16,
+            depth: 1,
             sample_type: SampleType::Uint8,
             samples_per_pixel: 3,
             planar_config: PlanarConfig::Chunky,
