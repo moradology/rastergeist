@@ -827,7 +827,6 @@ fn config_commands_and_palette() {
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
         Cmd::SetNativeMaxTextureSize(16384),
-        Cmd::ManifestApplied { seq: 3 },
         Cmd::ManifestFailed { seq: u32::MAX },
         Cmd::ClearNativeResidency,
         Cmd::ResidentStats(QueryId(6)),
@@ -845,11 +844,7 @@ fn config_commands_and_palette() {
         );
         assert!(decode_cmd(&bytes[..bytes.len() - 1]).is_err());
     }
-    // Acknowledging a manifest that is not pending is refused, not an error.
-    assert_eq!(
-        s.command(Cmd::ManifestApplied { seq: 9 }),
-        [Event::Reply(Reply::ManifestAck(false))]
-    );
+    // Reporting failure for a manifest that has no rollback snapshot is refused, not an error.
     assert_eq!(
         s.command(Cmd::ManifestFailed { seq: 9 }),
         [Event::Reply(Reply::ManifestAck(false))]

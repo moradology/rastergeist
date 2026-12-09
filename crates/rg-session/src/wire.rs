@@ -254,7 +254,6 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         },
         43 => Cmd::MosaicDrawFlags(QueryId(r.u32()?)),
         44 => Cmd::SetNativeMaxTextureSize(r.u32()?),
-        45 => Cmd::ManifestApplied { seq: r.u32()? },
         46 => Cmd::ManifestFailed { seq: r.u32()? },
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
@@ -601,9 +600,6 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::SetNativeMaxTextureSize(n) => {
             w.u32(44).u32(*n);
-        }
-        Cmd::ManifestApplied { seq } => {
-            w.u32(45).u32(*seq);
         }
         Cmd::ManifestFailed { seq } => {
             w.u32(46).u32(*seq);

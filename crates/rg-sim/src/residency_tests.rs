@@ -198,7 +198,6 @@ fn run(
         match action {
             Action::NativeView(blob) => {
                 host.execute_v3(&blob, scenes, single);
-                e.manifest_applied(host.seq);
             }
             Action::NativeStrip {
                 token,
@@ -297,7 +296,6 @@ fn stream_and_stop(
         match action {
             Action::NativeView(blob) => {
                 host.execute_v3(&blob, None, single);
-                e.manifest_applied(host.seq);
             }
             Action::NativeStrip {
                 token,
@@ -592,7 +590,6 @@ fn ledger_certified_pixels_drive_the_pan_delta_and_resident_analytics() {
                     match action {
                         Action::NativeView(blob) => {
                             host.execute_v3(&blob, Some(groups), &Group::new());
-                            e.manifest_applied(host.seq);
                         }
                         Action::NativeStrip {
                             token,

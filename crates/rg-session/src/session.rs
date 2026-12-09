@@ -330,10 +330,6 @@ impl Session {
             Cmd::SetNativeFixedGpuBytes(bytes) => self.engine.set_native_fixed_gpu_bytes(bytes),
             Cmd::SetNativeResidencyCap(bytes) => self.engine.set_native_residency_cap(bytes),
             Cmd::SetNativeMaxTextureSize(size) => self.engine.set_native_max_texture_size(size),
-            Cmd::ManifestApplied { seq } => {
-                let ok = self.engine.manifest_applied(seq);
-                return vec![Event::Reply(Reply::ManifestAck(ok))];
-            }
             Cmd::ManifestFailed { seq } => {
                 let ok = self.engine.manifest_failed(seq);
                 return vec![Event::Reply(Reply::ManifestAck(ok))];
