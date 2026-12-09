@@ -1300,6 +1300,7 @@ async function pixelOracle(layerUrl, harnessUrl) {
     const map = new FakeMap({ zoom: 20 });
     let worker;
     const layer = new RastergeistLayer({ url: "https://oracle.test/a.tif", range, opacity, hillshade, filter: "nearest",
+      uploadBudget: { bytes: Infinity, ms: Infinity },
       workerFactory: (u) => (worker = new FakeWorker(u)), verifyState: "always" });
     layer.onAdd(map, gl);
     worker.emit({ type: "ready", renderer: "relay" });
