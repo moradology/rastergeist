@@ -334,7 +334,7 @@ fn inspect(
     let (primary_cog, primary_point) = &points[0];
     let (primary_crs, (psx, psy)) = primary_point.as_ref()?;
 
-    let levels: Vec<u16> = match inputs[0].ifd_choice {
+    let levels: Vec<u16> = match inputs[0].ifd {
         IfdChoice::Fixed(i) => vec![i],
         IfdChoice::Auto => (0..primary_cog.ifds.len() as u16).collect(),
     };
@@ -348,7 +348,7 @@ fn inspect(
         for (i, b) in inputs.iter().enumerate().skip(1) {
             let (cog, point) = &points[i];
             // Same-grid bands pair by dimensions, as the native planner does; otherwise by index.
-            let idx = match b.ifd_choice {
+            let idx = match b.ifd {
                 IfdChoice::Fixed(f) => f,
                 IfdChoice::Auto => cog
                     .ifds

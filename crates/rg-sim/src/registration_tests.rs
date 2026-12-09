@@ -18,7 +18,7 @@ use rg_exec::{Config, ExecError, NativeQuerySpec, OutputSpec};
 use rg_expr::{Expr, Program};
 use rg_kernel::ResampleMode;
 use rg_plan::{
-    Camera3857, InputBinding, MeshLevel, NativeTileSpec, Plan, PlanError, ReprojTarget,
+    Camera3857, InputBinding, MeshLevel, NativeTileSpec, Plan, PlanError, ReprojTarget, ResolvedBinding,
     plan_native_view, resolve_common_grid,
 };
 
@@ -575,10 +575,11 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
     );
 
     // Plan::build (row path) must also reject unaligned Point vs Area instead of silently combining them!
-    let fixed_inputs = vec![
-        InputBinding::fixed(SourceId(0), 0, 0),
-        InputBinding::fixed(SourceId(1), 0, 0),
-    ];
+    let fixed_inputs = [SourceId(0), SourceId(1)].map(|source| ResolvedBinding {
+        source,
+        band: 0,
+        ifd: 0,
+    });
     assert!(
         matches!(
             Plan::build(&unaligned_sources, &fixed_inputs, Rect::new(0, 0, 64, 64), 16, 4 << 20),

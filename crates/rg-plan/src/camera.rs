@@ -797,19 +797,12 @@ fn level_meshes(
         let mut err = 0f64;
         let mut bytes = 0;
         let build = |tx: u32, ty: u32| {
-            let x = tx * ifd.tile_width;
-            let y = ty * ifd.tile_height;
             let tile = NativeTileSpec {
                 tile_id: 0, // assigned at manifest assembly
                 primary_ifd: idx,
                 tx,
                 ty,
-                valid_rect: Rect::new(
-                    x,
-                    y,
-                    x.saturating_add(ifd.tile_width).min(ifd.width),
-                    y.saturating_add(ifd.tile_height).min(ifd.height),
-                ),
+                valid_rect: NativeTileSpec::physical(ifd, tx, ty),
             };
             mesh::build(proj, tile, &domain, config)
         };

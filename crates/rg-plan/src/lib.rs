@@ -27,7 +27,9 @@ pub use mosaic::{
 mod warp;
 use grid::{GeoGrid, SourceGrids, source_grids};
 mod native;
-pub use native::{NativeLevel, NativeTileMode, NativeTileSpec, resolve_common_grid};
+pub use native::{
+    NativeLevel, NativeRowPlanner, NativeTileMode, NativeTileSpec, resolve_common_grid,
+};
 
 #[derive(Debug, Error)]
 pub enum PlanError {
@@ -47,6 +49,8 @@ pub enum PlanError {
         primary_ifd: u16,
         reason: &'static str,
     },
+    #[error("source {0:?} binding needs an explicit IFD; overview selection is unresolved")]
+    UnresolvedIfd(SourceId),
     #[error("source {0:?} IFD {1} has no band {2}")]
     InvalidBand(SourceId, u16, u16),
     #[error("invalid native tile: {0}")]
@@ -70,34 +74,57 @@ pub enum IfdChoice {
     Auto,
 }
 
-/// Binding of one expression input slot (`0, 1, ...`) to a `(source, ifd, band)`.
+/// Request to bind one expression input slot (`0, 1, ...`) to a `(source, band)`.
+/// Planners turn it into a [`ResolvedBinding`] once the IFD is known.
+///
+/// Equality and order compare requests: `Auto` differs from `Fixed(0)`, because
+/// camera and reprojected planning may resolve it to another IFD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InputBinding {
     pub source: SourceId,
-    pub ifd: u16,
-    pub ifd_choice: IfdChoice,
     /// 0-based band index within the source IFD.
     pub band: u16,
+    pub ifd: IfdChoice,
 }
 
 impl InputBinding {
     pub const fn fixed(source: SourceId, ifd: u16, band: u16) -> Self {
         Self {
             source,
-            ifd,
-            ifd_choice: IfdChoice::Fixed(ifd),
             band,
+            ifd: IfdChoice::Fixed(ifd),
         }
     }
 
     pub const fn auto(source: SourceId, band: u16) -> Self {
         Self {
             source,
-            ifd: 0,
-            ifd_choice: IfdChoice::Auto,
             band,
+            ifd: IfdChoice::Auto,
         }
     }
+
+    /// The physical binding of a `Fixed` request. `Auto` has none until a
+    /// planner selects a level, so it is an error here.
+    pub const fn resolved(&self) -> Result<ResolvedBinding, PlanError> {
+        match self.ifd {
+            IfdChoice::Fixed(ifd) => Ok(ResolvedBinding {
+                source: self.source,
+                band: self.band,
+                ifd,
+            }),
+            IfdChoice::Auto => Err(PlanError::UnresolvedIfd(self.source)),
+        }
+    }
+}
+
+/// An input slot bound to a physical `(source, ifd, band)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ResolvedBinding {
+    pub source: SourceId,
+    /// 0-based band index within the source IFD.
+    pub band: u16,
+    pub ifd: u16,
 }
 
 /// Optional target grid for CRS reprojection / arbitrary affine warps.
@@ -416,7 +443,7 @@ impl Plan {
     /// Build a static bipartite plan for aligned-grid inputs over `window`.
     pub fn build(
         sources: &BTreeMap<SourceId, CogIndex>,
-        inputs: &[InputBinding],
+        inputs: &[ResolvedBinding],
         window: Rect,
         streaming_band_rows: u32,
         arena_budget: usize,
@@ -433,7 +460,7 @@ impl Plan {
 
     pub fn build_with_format(
         sources: &BTreeMap<SourceId, CogIndex>,
-        inputs: &[InputBinding],
+        inputs: &[ResolvedBinding],
         window: Rect,
         streaming_band_rows: u32,
         format: PixelFormat,
@@ -471,7 +498,11 @@ impl Plan {
             }
         }
         if inputs.len() > 1 {
-            let grids = source_grids(sources, inputs)?;
+            // Every source was looked up above.
+            let grids: BTreeMap<_, _> = inputs
+                .iter()
+                .map(|b| (b.source, SourceGrids::new(&sources[&b.source])))
+                .collect();
             let primary_grid = grids[&primary.source].require(primary.source, primary.ifd)?;
             for binding in &inputs[1..] {
                 let cog = grids[&binding.source].cog;
@@ -509,12 +540,7 @@ impl Plan {
         let mut plan = PlanBuilder::default();
         for ty in ty0..ty1 {
             for tx in tx0..tx1 {
-                let tile_rect = Rect::new(
-                    tx * tw,
-                    ty * th,
-                    (tx * tw).saturating_add(tw).min(primary_ifd.width),
-                    (ty * th).saturating_add(th).min(primary_ifd.height),
-                );
+                let tile_rect = NativeTileSpec::physical(primary_ifd, tx, ty);
                 let Some(vis) = tile_rect.intersect(clamped) else {
                     continue;
                 };
@@ -623,7 +649,7 @@ impl PlanBuilder {
     fn append_tile_rows(
         &mut self,
         sources: &BTreeMap<SourceId, CogIndex>,
-        inputs: &[InputBinding],
+        inputs: &[ResolvedBinding],
         tx: u32,
         ty: u32,
         vis: Rect,
@@ -751,7 +777,7 @@ impl Plan {
                     PlanError::Proj(err)
                 }
             })?;
-            let ifd_idx = match inp.ifd_choice {
+            let ifd_idx = match inp.ifd {
                 IfdChoice::Fixed(i) => i,
                 IfdChoice::Auto => select_cached_overview(&grids[&inp.source], &crs, target),
             };
@@ -801,7 +827,7 @@ impl Plan {
             // Try stepping Auto inputs to their next coarser compatible overview IFD.
             let mut stepped = false;
             for (i, inp) in inputs.iter().enumerate() {
-                if inp.ifd_choice != IfdChoice::Auto {
+                if inp.ifd != IfdChoice::Auto {
                     continue;
                 }
                 let grids = &grids[&inp.source];
@@ -1033,5 +1059,46 @@ impl Plan {
         };
         let pos = pb.use_positions.partition_point(|&idx| idx <= after);
         pb.use_positions.get(pos).copied().unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn requests_and_physical_bindings_dedupe_by_their_own_identity() {
+        let s = SourceId(1);
+        let requests = BTreeSet::from([
+            InputBinding::auto(s, 0),
+            InputBinding::auto(s, 0),
+            InputBinding::fixed(s, 0, 0),
+            InputBinding::fixed(s, 0, 0),
+        ]);
+        // `Auto` is its own request, not an alias of IFD 0.
+        assert_eq!(
+            Vec::from_iter(requests),
+            [InputBinding::fixed(s, 0, 0), InputBinding::auto(s, 0)]
+        );
+        assert!(matches!(
+            InputBinding::auto(s, 0).resolved(),
+            Err(PlanError::UnresolvedIfd(id)) if id == s
+        ));
+
+        let physical = |ifd, band| InputBinding::fixed(s, ifd, band).resolved().unwrap();
+        let resolved = BTreeSet::from([
+            physical(1, 0),
+            ResolvedBinding {
+                source: s,
+                band: 0,
+                ifd: 1,
+            },
+            physical(0, 1),
+            physical(0, 0),
+        ]);
+        assert_eq!(
+            Vec::from_iter(resolved),
+            [physical(0, 0), physical(1, 0), physical(0, 1)]
+        );
     }
 }

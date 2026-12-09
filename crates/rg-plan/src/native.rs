@@ -1,5 +1,7 @@
 use super::*;
 use cogzilla_codec::Compression;
+use cogzilla_tiff::IfdMeta;
+use std::collections::btree_map::Entry;
 
 /// Pixel-edge coordinates in the primary IFD. The rectangle excludes TIFF padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +14,18 @@ pub struct NativeTileSpec {
 }
 
 impl NativeTileSpec {
+    /// Pixel extent of tile `(tx, ty)` in `ifd`, clipped to the image.
+    pub fn physical(ifd: &IfdMeta, tx: u32, ty: u32) -> Rect {
+        let (tw, th) = (ifd.tile_width.max(1), ifd.tile_height.max(1));
+        let (x, y) = (tx.saturating_mul(tw), ty.saturating_mul(th));
+        Rect::new(
+            x,
+            y,
+            x.saturating_add(tw).min(ifd.width),
+            y.saturating_add(th).min(ifd.height),
+        )
+    }
+
     /// Identity of the tile's texture, independent of the query's `tile_id`.
     pub fn coord(&self) -> TileCoord {
         TileCoord {
@@ -24,7 +38,7 @@ impl NativeTileSpec {
 
 #[derive(Clone, Debug)]
 pub struct NativeLevel {
-    pub bindings: Vec<InputBinding>,
+    pub bindings: Vec<ResolvedBinding>,
     pub row_streaming: bool,
 }
 
@@ -84,7 +98,7 @@ pub(super) fn resolve_cached_grid(
             .enumerate()
             .find(|(idx, ifd)| {
                 (slot != 0 || *idx == primary_ifd as usize)
-                    && match input.ifd_choice {
+                    && match input.ifd {
                         IfdChoice::Fixed(i) => *idx == i as usize,
                         IfdChoice::Auto => true,
                     }
@@ -96,7 +110,11 @@ pub(super) fn resolve_cached_grid(
             .ok_or_else(|| {
                 mismatch("no matching IFD with requested band, dimensions, affine and tile shape")
             })?;
-        bindings.push(InputBinding::fixed(input.source, idx as u16, input.band));
+        bindings.push(ResolvedBinding {
+            source: input.source,
+            band: input.band,
+            ifd: idx as u16,
+        });
         row_streaming &= matches!(
             ifd.compression,
             Compression::None | Compression::Deflate | Compression::Lzw | Compression::Zstd
@@ -125,6 +143,98 @@ impl NativeTileMode {
             NativeOutput::HistogramOnly
         };
         UnitKind::Native { tile, output }
+    }
+}
+
+/// Appends native tiles to one row-streaming plan in call order. Output
+/// rectangles are tile-local. Grids and resolved levels are built on first use
+/// and shared by every later tile.
+pub struct NativeRowPlanner<'a> {
+    sources: &'a BTreeMap<SourceId, CogIndex>,
+    band_rows: u32,
+    format: PixelFormat,
+    arena_budget: usize,
+    grids: BTreeMap<SourceId, SourceGrids<'a>>,
+    levels: BTreeMap<(&'a [InputBinding], u16), NativeLevel>,
+    plan: PlanBuilder,
+}
+
+impl<'a> NativeRowPlanner<'a> {
+    pub fn new(
+        sources: &'a BTreeMap<SourceId, CogIndex>,
+        band_rows: u32,
+        format: PixelFormat,
+        arena_budget: usize,
+    ) -> Self {
+        Self {
+            sources,
+            band_rows: band_rows.max(1),
+            format,
+            arena_budget,
+            grids: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            plan: PlanBuilder::default(),
+        }
+    }
+
+    /// Append the row units of `tile` evaluated over `inputs`. `Skip` adds nothing.
+    pub fn push(
+        &mut self,
+        inputs: &'a [InputBinding],
+        tile: NativeTileSpec,
+        mode: NativeTileMode,
+    ) -> Result<(), PlanError> {
+        if mode == NativeTileMode::Skip {
+            return Ok(());
+        }
+        let level = match self.levels.entry((inputs, tile.primary_ifd)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                for input in inputs {
+                    if let Entry::Vacant(g) = self.grids.entry(input.source) {
+                        let cog = self
+                            .sources
+                            .get(&input.source)
+                            .ok_or(PlanError::MissingSource(input.source))?;
+                        g.insert(SourceGrids::new(cog));
+                    }
+                }
+                e.insert(resolve_cached_grid(&self.grids, inputs, tile.primary_ifd)?)
+            }
+        };
+        // Slot 0 of a resolved level is the primary at `tile.primary_ifd`.
+        let primary = level.bindings[0];
+        let ifd = &self.sources[&primary.source].ifds[usize::from(primary.ifd)];
+        if tile.tx >= ifd.tiles_across || tile.ty >= ifd.tiles_down {
+            return Err(PlanError::InvalidNativeTile("coordinates outside IFD"));
+        }
+        let rect = NativeTileSpec::physical(ifd, tile.tx, tile.ty);
+        if tile.valid_rect != rect || rect.is_empty() {
+            return Err(PlanError::InvalidNativeTile(
+                "valid_rect differs from physical tile extent",
+            ));
+        }
+        self.plan.append_tile_rows(
+            self.sources,
+            &level.bindings,
+            tile.tx,
+            tile.ty,
+            rect,
+            (rect.x0, rect.y0),
+            self.band_rows,
+            self.format,
+            self.arena_budget,
+            mode.unit_kind(tile),
+        )
+    }
+
+    /// Units appended so far.
+    pub fn unit_count(&self) -> usize {
+        self.plan.units.len()
+    }
+
+    pub fn finish(self) -> Plan {
+        self.plan.finish(Rect::new(0, 0, 0, 0), PlanKind::Native)
     }
 }
 
@@ -166,63 +276,20 @@ impl Plan {
         arena_budget: usize,
         select: impl Fn(&NativeTileSpec) -> NativeTileMode,
     ) -> Result<Self, PlanError> {
-        let primary = inputs.first().ok_or(PlanError::NoInputs)?;
-        let mut plan = PlanBuilder::default();
-        let mut grids = None;
-        let mut levels = BTreeMap::new();
+        if inputs.is_empty() {
+            return Err(PlanError::NoInputs);
+        }
+        let mut planner = NativeRowPlanner::new(sources, band_rows, format, arena_budget);
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
         for &tile in tiles {
-            let key = tile.coord();
-            if !ids.insert(tile.tile_id) || !keys.insert(key) {
+            if !ids.insert(tile.tile_id) || !keys.insert(tile.coord()) {
                 return Err(PlanError::InvalidNativeTile(
                     "duplicate tile ID or coordinates",
                 ));
             }
-            let mode = select(&tile);
-            if mode == NativeTileMode::Skip {
-                continue;
-            }
-            let level = match levels.entry(tile.primary_ifd) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    let cache = match &mut grids {
-                        Some(cache) => cache,
-                        None => grids.insert(source_grids(sources, inputs)?),
-                    };
-                    e.insert(resolve_cached_grid(cache, inputs, tile.primary_ifd)?)
-                }
-            };
-            let ifd = &sources[&primary.source].ifds[tile.primary_ifd as usize];
-            if tile.tx >= ifd.tiles_across || tile.ty >= ifd.tiles_down {
-                return Err(PlanError::InvalidNativeTile("coordinates outside IFD"));
-            }
-            let x = tile.tx * ifd.tile_width;
-            let y = tile.ty * ifd.tile_height;
-            let rect = Rect::new(
-                x,
-                y,
-                x.saturating_add(ifd.tile_width).min(ifd.width),
-                y.saturating_add(ifd.tile_height).min(ifd.height),
-            );
-            if tile.valid_rect != rect || rect.is_empty() {
-                return Err(PlanError::InvalidNativeTile(
-                    "valid_rect differs from physical tile extent",
-                ));
-            }
-            plan.append_tile_rows(
-                sources,
-                &level.bindings,
-                tile.tx,
-                tile.ty,
-                rect,
-                (x, y),
-                band_rows.max(1),
-                format,
-                arena_budget,
-                mode.unit_kind(tile),
-            )?;
+            planner.push(inputs, tile, select(&tile))?;
         }
-        Ok(plan.finish(Rect::new(0, 0, 0, 0), PlanKind::Native))
+        Ok(planner.finish())
     }
 }

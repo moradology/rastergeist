@@ -717,9 +717,7 @@ impl MosaicLayout {
             let stage = usize::from(underlays.contains(&id) && mesh.level == MeshLevel::Fine);
             queues.last_mut().unwrap().1[stage].push_back(mesh.tile);
         }
-        let mut grids = BTreeMap::new();
-        let mut levels = BTreeMap::new();
-        let mut plan = PlanBuilder::default();
+        let mut planner = NativeRowPlanner::new(sources, rows, format, arena);
         let mut coarse_units = 0;
         for stage in 0..2 {
             loop {
@@ -729,47 +727,17 @@ impl MosaicLayout {
                         continue;
                     };
                     progress = true;
-                    let mode = select(*id, &t);
-                    if mode == NativeTileMode::Skip {
-                        continue;
-                    }
-                    let inputs = &scenes[*id].inputs;
-                    let level = match levels.entry((*id, t.primary_ifd)) {
-                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            let cache = match grids.entry(*id) {
-                                std::collections::btree_map::Entry::Occupied(g) => g.into_mut(),
-                                std::collections::btree_map::Entry::Vacant(g) => {
-                                    g.insert(source_grids(sources, inputs)?)
-                                }
-                            };
-                            e.insert(native::resolve_cached_grid(cache, inputs, t.primary_ifd)?)
-                        }
-                    };
-                    let r = t.valid_rect;
-                    plan.append_tile_rows(
-                        sources,
-                        &level.bindings,
-                        t.tx,
-                        t.ty,
-                        r,
-                        (r.x0, r.y0),
-                        rows.max(1),
-                        format,
-                        arena,
-                        mode.unit_kind(t),
-                    )?;
+                    planner.push(&scenes[*id].inputs, t, select(*id, &t))?;
                 }
                 if !progress {
                     break;
                 }
             }
             if stage == 0 {
-                coarse_units = plan.units.len();
+                coarse_units = planner.unit_count();
             }
         }
-        let plan = plan.finish(Rect::new(0, 0, 0, 0), PlanKind::Native);
-        Ok((plan, coarse_units))
+        Ok((planner.finish(), coarse_units))
     }
 }
 

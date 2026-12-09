@@ -1846,15 +1846,22 @@ impl Engine {
             Target::Window {
                 window,
                 reproj: None,
-            } => Plan::build_with_format(
-                &self.sources,
-                &q.inputs,
-                *window,
-                self.cfg.streaming_band_rows,
-                q.output.format,
-                self.cfg.arena_bytes,
-            )
-            .map(Some),
+            } => q
+                .inputs
+                .iter()
+                .map(InputBinding::resolved)
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|inputs| {
+                    Plan::build_with_format(
+                        &self.sources,
+                        &inputs,
+                        *window,
+                        self.cfg.streaming_band_rows,
+                        q.output.format,
+                        self.cfg.arena_bytes,
+                    )
+                })
+                .map(Some),
         };
         let plan_res = plan_res.and_then(|plan| {
             plan.map(|plan| {
@@ -1889,8 +1896,13 @@ impl Engine {
             PlanKind::Reprojected(meta) => meta.resolved_ifds.first().copied(),
             PlanKind::Rows | PlanKind::Native => None,
         };
-        q.stats.resolved_ifd = reprojected_ifd
-            .unwrap_or_else(|| q.inputs.first().map_or(0, |i| i.ifd));
+        // Native manifests overwrite this below with the level they selected.
+        q.stats.resolved_ifd = reprojected_ifd.unwrap_or_else(|| {
+            q.inputs
+                .first()
+                .and_then(|i| i.resolved().ok())
+                .map_or(0, |i| i.ifd)
+        });
         // GPU-resident and off-screen tiles have no plan units. Keep a
         // sparse index of physical IFD transitions for those gaps too.
         if adaptive {
