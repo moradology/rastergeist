@@ -157,6 +157,8 @@ const isLocal = () => rendererMode === "local";
 let nativeMode = false;
 function setRenderer(next) {
   native = next;
+  // The renderer reports every change of its non-tile bytes (the pan ring).
+  if (next && !relay) next.fixedChanged = syncFixedGpuBytes;
   rendererMode = next === null ? "none" : relay ? "relay" : "local";
 }
 // What a replay (visibility, context restore, relay resync, filter refresh, planner fallback)
@@ -245,8 +247,7 @@ let frameCleared = false;
 // relies on such a proof is displayed, or is about to be (the live run's plan). Exact-only
 // proofs (identical registration, bit-identical meshes) need no floor: the engine says which
 // through `Abi.mosaicDrawFlags()` once the manifest is published.
-// Keep in sync with rg_mosaic::MOSAIC_MIN_DRAW_FRACTION.
-const MOSAIC_MIN_DRAW_FRACTION = 8;
+// The fraction is the engine's (`limits.mosaicMinDrawFraction`, rg_mosaic::MOSAIC_MIN_DRAW_FRACTION).
 // What one mosaic run submitted to the engine. Until its manifest says otherwise, a plan is
 // assumed to rely on padded proofs, and its coarse level is not trusted to preview it.
 class MosaicPlan {
@@ -276,7 +277,7 @@ class MosaicPlan {
     if (!this.needsDrawFloor || !curBounds) return [1, 1];
     return [0, 1].map(axis => {
       const span = (curBounds[axis + 2] - curBounds[axis]) / (this.bounds[axis + 2] - this.bounds[axis]);
-      return Math.max(1, Math.ceil((axis ? this.height : this.width) * span / MOSAIC_MIN_DRAW_FRACTION));
+      return Math.max(1, Math.ceil((axis ? this.height : this.width) * span / limits.mosaicMinDrawFraction));
     });
   }
 }
@@ -345,6 +346,53 @@ function drawFloor() {
   const [a, b] = [display.plan?.floor() ?? [1, 1], pendingPlan()?.floor() ?? [1, 1]];
   const max = Number(capabilities?.maxTextureSize) || Infinity;
   return [Math.min(fullWidth, max, Math.max(a[0], b[0])), Math.min(fullHeight, max, Math.max(a[1], b[1]))];
+}
+// ---- Live fixed GPU bytes ---------------------------------------------------------------
+// Rust's residency ledger charges every non-tile byte (LUT, drawable, pan ring, a mosaic's
+// reserved coverage floor) against the cap, so it must hear of each change, not just a submit's.
+// `nativeFloorBytes` is the coverage floor the current mosaic submit reserved at its planned
+// camera (0 for a single view). A manifest handed to this worker is unacknowledged until its
+// commands are applied; a host event in that window would drop it, so the report waits.
+let nativeFloorBytes = 0, nativeConfigured = false, manifestUnacked = false, fixedDirty = false;
+let fixedHold = 0, reportedFixed = null;
+function fixedGpuBytes() {
+  const reserve = nativeFloorBytes ? Math.max(nativeFloorBytes, floorBytes()) : 0;
+  return native.fixedGpuBytes() + Math.max(0, reserve - bufferBytes);
+}
+function syncFixedGpuBytes() {
+  if (!nativeConfigured || !native || !abi?.handle || fixedHold) return;
+  if (manifestUnacked) {
+    fixedDirty = true;
+    return;
+  }
+  fixedDirty = false;
+  const bytes = fixedGpuBytes();
+  if (bytes === reportedFixed) return;
+  reportedFixed = bytes;
+  abi.setNativeFixedGpuBytes(bytes);
+}
+// Acknowledge Manifest v3 `seq` to the engine's ledger once its commands are applied (or it
+// could not be installed): the ledger commits or rolls back exactly that manifest's delta.
+function* acknowledgedInstall(job, seq) {
+  manifestUnacked = true;
+  let step;
+  try {
+    step = job.next();
+  } catch (error) {
+    manifestUnacked = false;
+    abi.manifestFailed(seq);
+    syncFixedGpuBytes();
+    throw error;
+  }
+  manifestUnacked = false;
+  // False: a host event dropped the manifest the renderer just applied, so the ledger no
+  // longer matches it. The run fails and both sides are cleared.
+  if (!abi.manifestApplied(seq)) throw Error("The engine's residency ledger lost the installed manifest");
+  syncFixedGpuBytes();
+  while (!step.done) {
+    yield;
+    step = job.next();
+  }
 }
 function floorBytes() {
   const [w, h] = drawFloor();
@@ -427,6 +475,8 @@ function disposeNative(retract = true) {
     setRenderer(null);
     if (retract) retractLabels();
   }
+  nativeConfigured = false;
+  reportedFixed = null;
   display.dropAll("dispose");
 }
 // Camera messages received since the host's last submit, merged. A replay (visibility, context
@@ -493,7 +543,10 @@ function sizeNative(maxDrawable = Infinity) {
   const shrink = w < canvas.width || h < canvas.height;
   const full = w === fullWidth && h === fullHeight;
   const belowFloor = canvas.width < Math.min(w, fw) || canvas.height < Math.min(h, fh);
-  if (!shrink && !full && !belowFloor && w * h < canvas.width * canvas.height * GROW_MARGIN ** 2) return;
+  if (!shrink && !full && !belowFloor && w * h < canvas.width * canvas.height * GROW_MARGIN ** 2) {
+    syncFixedGpuBytes(); // the coverage floor may have moved without the drawable
+    return;
+  }
   resize(w, h);
 }
 // Bytes the drawable may use. The pan cache ring is optional and yields to the drawable and
@@ -553,7 +606,12 @@ function resize(width, height) {
   resizes++;
   // The pan cache ring matches the drawable size. Free it before the drawing buffer
   // grows, so the ledger peak never holds the old ring and the larger buffer at once.
-  if (isLocal()) native.releasePan("resize");
+  fixedHold++;
+  try {
+    if (isLocal()) native.releasePan("resize");
+  } finally {
+    fixedHold--;
+  }
   // Assign only changed axes (each assignment reallocates the drawing buffer).
   // Shrink first when rotating: the intermediate buffer counts against the budget.
   function set(axis, size) {
@@ -563,9 +621,16 @@ function resize(width, height) {
     ledger.account(bytes - bufferBytes);
     bufferBytes = bytes;
   }
-  if (height < canvas.height) set("height", height);
-  set("width", width);
-  set("height", height);
+  // The ring and the drawable change together: report their sum once.
+  fixedHold++;
+  try {
+    if (height < canvas.height) set("height", height);
+    set("width", width);
+    set("height", height);
+  } finally {
+    fixedHold--;
+  }
+  syncFixedGpuBytes();
 }
 
 function requestDraw() {
@@ -1745,7 +1810,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // A single view replaces the mosaic painters at once.
     if (!mosaic) display.beginInstall();
     // Before its manifest, a mosaic is assumed to need the floor at the planned camera.
-    const [floorW, floorH] = [planW, planH].map(v => Math.ceil(v / MOSAIC_MIN_DRAW_FRACTION));
+    const [floorW, floorH] = [planW, planH].map(v => Math.ceil(v / limits.mosaicMinDrawFraction));
     const maxSize = Number(capabilities.maxTextureSize) || Infinity;
     if (mosaic && (floorW > maxSize || floorH > maxSize)) {
       // The coverage floor at the planned camera exceeds the largest drawing buffer.
@@ -1819,7 +1884,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     const floor = mosaic ? Math.max(8, floorW * floorH * 8) : 8;
     abi.setNativeGpuBudget(Math.max(1, byteCap - 1024 - floor));
     abi.setNativeResidencyCap(native.byteCap);
-    abi.setNativeFixedGpuBytes(native.fixedGpuBytes() + (mosaic ? Math.max(0, floor - bufferBytes) : 0));
+    // The ledger skips coarse tiles the GL cannot allocate itself: no phantom textures.
+    const maxTexture = Number(capabilities.maxTextureSize);
+    abi.setNativeMaxTextureSize(Number.isFinite(maxTexture) && maxTexture > 0 ? Math.floor(maxTexture) : 0);
+    nativeFloorBytes = mosaic ? floor : 0;
+    nativeConfigured = true;
+    reportedFixed = null; // a replacement engine's ledger starts at zero: always report here
+    syncFixedGpuBytes();
   } else {
     disposeNative();
     resetFrames();
@@ -2104,7 +2175,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             throw Error("The engine rejected the manifest's dropped coarse tiles");
           }
         });
-        run.to("installing", { view: rec.query, job: native.manifestSteps(bytes, reportDropped) });
+        // Manifest v3 header word 1: the sequence number the ledger's ack names.
+        const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
+        run.to("installing", { view: rec.query, job: acknowledgedInstall(native.manifestSteps(bytes, reportDropped), seq) });
         if (!installManifest()) {
           dispatchOnly();
           break;

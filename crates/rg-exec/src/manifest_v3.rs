@@ -15,6 +15,9 @@
 //! [..]  the v2 blob (single-view or mosaic) unchanged
 //! ```
 //! Commands, in the order the host must apply them:
+//! * `CLEAR_LAYER 0 0 0 0`    — the layer identity changed: drop every tile;
+//! * `DROP_TEXTURES 0 0 0 0`  — the expression, stretch or format changed: drop
+//!   every texture, keep geometry;
 //! * `COMMIT group ifd tx ty` — a tile finished streaming (joins `have`);
 //! * `EVICT  group ifd tx ty` — release the tile's texture and geometry;
 //! * `SKIP   id 0 0 0`        — an underlay record dropped to fit the budget;
@@ -26,7 +29,12 @@
 //!   continue from there. Every other incomplete texture restarts at row 0.
 //!
 //! `group` is the ledger's binding-group id (one per scene in a mosaic, one for
-//! a single view). Commands are emitted as `COMMIT* EVICT* (SKIP|ALLOC|RESUME)*`.
+//! a single view). Commands are emitted as `(CLEAR_LAYER|DROP_TEXTURES)? COMMIT* EVICT* (SKIP|ALLOC|RESUME)*`
+//! (a layer command heads the stream: it is a host event older than every view command).
+//!
+//! The host acknowledges each manifest with `Cmd::ManifestApplied { seq }` once its
+//! commands are applied, or `Cmd::ManifestFailed { seq }` if it could not install it:
+//! the ledger then commits or rolls back exactly that manifest's delta.
 use crate::residency::Decision;
 
 pub const MAGIC: u32 = 0x5247_4d33;
@@ -35,6 +43,8 @@ pub const OP_EVICT: u32 = 2;
 pub const OP_SKIP: u32 = 3;
 pub const OP_ALLOC: u32 = 4;
 pub const OP_RESUME: u32 = 5;
+pub const OP_CLEAR_LAYER: u32 = 6;
+pub const OP_DROP_TEXTURES: u32 = 7;
 /// Words in the header before the commands.
 pub const HEADER_WORDS: usize = 3;
 pub const COMMAND_WORDS: usize = 5;
@@ -60,6 +70,8 @@ pub(crate) fn wrap(
             Decision::Skip(id) => [OP_SKIP, *id, 0, 0, 0],
             Decision::Alloc(k) => [OP_ALLOC, id_of(k), k.0.raw(), 0, 0],
             Decision::Resume(id, rows) => [OP_RESUME, *id, *rows, 0, 0],
+            Decision::ClearLayer => [OP_CLEAR_LAYER, 0, 0, 0, 0],
+            Decision::DropTextures => [OP_DROP_TEXTURES, 0, 0, 0, 0],
         };
         cmd.into_iter().for_each(&mut word);
     }

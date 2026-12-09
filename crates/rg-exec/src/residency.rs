@@ -124,6 +124,12 @@ pub(crate) enum Decision {
     /// Manifest tile `id` keeps the first `rows` display rows the host
     /// already holds from an earlier view; streaming resumes after them.
     Resume(u32, u32),
+    /// The layer identity changed (mode switch or different single-view
+    /// sources): the host drops every tile before anything else.
+    ClearLayer,
+    /// The expression, stretch or pixel format changed: the host drops every
+    /// texture (geometry stays) before anything else.
+    DropTextures,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +322,11 @@ pub(crate) struct ResidencyLedger {
     decisions: Vec<Decision>,
     /// Real host budget; `None` plans against the caller's planning budget.
     cap: Option<u64>,
+    /// Largest texture dimension the host can allocate (`MAX_TEXTURE_SIZE`); `None` is unbounded.
+    max_texture_size: Option<u32>,
+    /// A host with a real cap executes manifests and acknowledges each one
+    /// ([`Self::applied`] / [`Self::failed`]); otherwise polling delivers it.
+    acks: bool,
     /// Tiles committed since the last view, emitted ahead of the next view's commands.
     commits: Vec<TileKey>,
     /// Host-event evictions (`invalidate`, `clear`) awaiting the next manifest.
@@ -372,7 +383,26 @@ impl ResidencyLedger {
         }
         let dropped = self.host_event();
         self.cap = cap;
+        self.acks = cap.is_some();
         dropped
+    }
+
+    /// The host's `MAX_TEXTURE_SIZE`; 0 means unbounded. An underlay record whose
+    /// padded size exceeds it is skipped by the ledger, never recorded.
+    /// Returns true if an undelivered manifest was dropped.
+    pub fn set_max_texture_size(&mut self, size: u32) -> bool {
+        let size = (size > 0).then_some(size);
+        if self.max_texture_size == size {
+            return false;
+        }
+        let dropped = self.host_event();
+        self.max_texture_size = size;
+        dropped
+    }
+
+    /// Whether the host acknowledges every manifest it is handed.
+    pub fn acks_manifests(&self) -> bool {
+        self.acks
     }
 
     pub fn cap_or(&self, planning: u64) -> u64 {
@@ -430,8 +460,10 @@ impl ResidencyLedger {
         };
         self.seq += 1;
         let carried = std::mem::take(&mut self.outbox);
-        let mut commands: Vec<Decision> = self.commits.drain(..).map(Decision::Commit).collect();
-        commands.extend_from_slice(&carried);
+        let is_layer = |d: &&Decision| matches!(d, Decision::ClearLayer | Decision::DropTextures);
+        let mut commands: Vec<Decision> = carried.iter().filter(is_layer).copied().collect();
+        commands.extend(self.commits.drain(..).map(Decision::Commit));
+        commands.extend(carried.iter().filter(|d| !is_layer(d)));
         commands.extend_from_slice(&self.decisions);
         let ids: BTreeMap<TileKey, u32> = entries.iter().map(|e| (e.key, e.id)).collect();
         self.pending = Some(PendingView {
@@ -446,6 +478,31 @@ impl ResidencyLedger {
             |k| ids[k],
             &blob,
         ))
+    }
+
+    /// The host installed manifest `seq`: its view and commands are committed.
+    /// False if `seq` is not the pending manifest (a host event or a newer
+    /// view already dropped it, so the host holds what the ledger forgot and
+    /// must clear).
+    pub fn applied(&mut self, seq: u32) -> bool {
+        if self.pending.as_ref().is_none_or(|p| p.seq != seq) {
+            return false;
+        }
+        self.delivered();
+        true
+    }
+
+    /// The host could not install manifest `seq`: roll back exactly its delta
+    /// (view, commands and the evictions it carried). The generation moves,
+    /// since planners may have borrowed evidence from the view. False if `seq`
+    /// is not the pending manifest (nothing to undo).
+    pub fn failed(&mut self, seq: u32) -> bool {
+        if self.pending.as_ref().is_none_or(|p| p.seq != seq) {
+            return false;
+        }
+        self.rollback();
+        self.generation.0 += 1;
+        true
     }
 
     /// The host received the latest manifest.
@@ -485,16 +542,16 @@ impl ResidencyLedger {
     ) {
         let mode = if mosaic { Mode::Mosaic } else { Mode::Single };
         self.host_event();
-        // The host drops its own tiles when its layer or scenes change: no
-        // evictions to emit, but planners that borrowed the old set restart.
+        // The host drops its own tiles on the commands the ledger emits, not
+        // before: a submit the engine rejects leaves host and ledger untouched.
         if self.mode.is_some_and(|m| m != mode) {
-            self.clear_tiles(false);
+            self.clear_layer();
         }
         self.mode = Some(mode);
         if !mosaic {
             let keep = self.groups.contains_key(inputs) && self.groups.len() == 1;
             if !keep && !self.tiles.is_empty() {
-                self.clear_tiles(false);
+                self.clear_layer();
             }
             if !keep {
                 self.groups.clear();
@@ -517,8 +574,12 @@ impl ResidencyLedger {
             self.generation.0 += 1;
             self.visible.clear();
             let keys: Vec<_> = self.tiles.keys().copied().collect();
+            let any = !keys.is_empty();
             for key in keys {
                 self.drop_texture(key);
+            }
+            if any && !self.outbox.contains(&Decision::ClearLayer) {
+                self.outbox.push(Decision::DropTextures);
             }
         }
         self.programs = programs.to_vec();
@@ -533,6 +594,17 @@ impl ResidencyLedger {
         let dropped = self.host_event();
         self.clear_tiles(true);
         dropped
+    }
+
+    /// Every tile goes and the host is told with one `ClearLayer` command, which
+    /// subsumes the evictions and texture drops still waiting in the outbox.
+    fn clear_layer(&mut self) {
+        let had = !self.tiles.is_empty();
+        self.clear_tiles(false);
+        if had {
+            self.outbox.clear();
+            self.outbox.push(Decision::ClearLayer);
+        }
     }
 
     fn clear_tiles(&mut self, emit: bool) {
@@ -708,11 +780,23 @@ impl ResidencyLedger {
         entries: &[ViewEntry],
     ) -> Result<(), Overflow> {
         let wanted: BTreeSet<TileKey> = entries.iter().map(|e| e.key).collect();
+        // An underlay the host cannot allocate is skipped here, never recorded.
+        let oversized = |e: &ViewEntry| {
+            e.underlay
+                && self
+                    .max_texture_size
+                    .is_some_and(|max| e.w.max(e.h).saturating_add(2) > max)
+        };
         let mut charge = Charge {
             total: self.fixed_bytes,
             grids: BTreeMap::new(),
         };
-        for e in entries {
+        let mut skipped: BTreeSet<u32> = entries
+            .iter()
+            .filter(|e| oversized(e))
+            .map(|e| e.id)
+            .collect();
+        for e in entries.iter().filter(|e| !skipped.contains(&e.id)) {
             charge.add(e.bytes(), Some(e.cells), 1);
         }
         let mut offscreen = Vec::new();
@@ -725,7 +809,11 @@ impl ResidencyLedger {
             offscreen.push((*key, t.bytes(), t.cells));
         }
         let mut evictions = Vec::new();
-        let mut skipped = BTreeSet::new();
+        for e in entries.iter().filter(|e| skipped.contains(&e.id)) {
+            if self.tiles.contains_key(&e.key) {
+                evictions.push(e.key);
+            }
+        }
         for &(key, bytes, cells) in &offscreen {
             if charge.total <= cap {
                 break;
@@ -737,7 +825,7 @@ impl ResidencyLedger {
             if charge.total <= cap {
                 break;
             }
-            if !e.underlay {
+            if !e.underlay || skipped.contains(&e.id) {
                 continue;
             }
             skipped.insert(e.id);
@@ -1370,5 +1458,162 @@ mod tests {
         l.commit();
         assert_eq!(l.complete().len(), 1);
         assert!(l.opaque_mosaic(&scenes).is_empty());
+    }
+
+    /// One ledger layer over source 1 (single view) with tile 0 committed and acknowledged.
+    fn layered(ack: bool) -> (ResidencyLedger, Vec<InputBinding>) {
+        let a = vec![InputBinding::fixed(SourceId(1), 0, 0)];
+        let prog = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        let mut l = ResidencyLedger::default();
+        if ack {
+            l.set_cap(u64::MAX / 2);
+        }
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
+        let g = l.group(&a);
+        let e = ViewEntry {
+            key: (g, coord(0)),
+            ..grid_entry(0, 0)
+        };
+        l.plan_view(Q, u64::MAX / 2, &[e], true, vec![]).unwrap();
+        assert!(l.applied(1));
+        l.advance_rows(0, 512);
+        l.commit();
+        (l, a)
+    }
+
+    #[test]
+    fn layer_changes_emit_clear_layer_and_drop_textures_in_the_next_manifest() {
+        use crate::manifest_v3::*;
+        let (mut l, a) = layered(true);
+        let prog = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        // Same layer: nothing for the host to do.
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
+        // A new pixel format drops textures only.
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, true);
+        let g = l.group(&a);
+        let e = ViewEntry {
+            key: (g, coord(0)),
+            ..grid_entry(0, 0)
+        };
+        let out = l.plan_view(Q, u64::MAX / 2, &[e], true, vec![]).unwrap();
+        let d = decode(&out).unwrap();
+        assert_eq!(
+            d.commands,
+            [[OP_DROP_TEXTURES, 0, 0, 0, 0], [OP_ALLOC, 0, 0, 0, 0]]
+        );
+        assert!(l.applied(2));
+        // Different sources clear the layer; the clear subsumes the texture drop.
+        let other = vec![InputBinding::fixed(SourceId(2), 0, 0)];
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
+        l.select_layer(false, &other, std::slice::from_ref(&prog), None, false);
+        let g = l.group(&other);
+        let e = ViewEntry {
+            key: (g, coord(0)),
+            ..grid_entry(0, 0)
+        };
+        let out = l.plan_view(Q, u64::MAX / 2, &[e], true, vec![]).unwrap();
+        let d = decode(&out).unwrap();
+        assert_eq!(d.commands[0], [OP_CLEAR_LAYER, 0, 0, 0, 0]);
+        assert_eq!(
+            d.commands
+                .iter()
+                .filter(|c| c[0] == OP_DROP_TEXTURES)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_rejected_submit_leaves_the_ledger_so_the_first_layer_resubmits_without_blanks() {
+        // S1 is resident. A submit S2 the engine rejects never reaches `select_layer`,
+        // and the host evicts nothing on its own: resubmitting S1 finds the tile
+        // resident, emits no ClearLayer and no ALLOC.
+        use crate::manifest_v3::*;
+        let (mut l, a) = layered(true);
+        let before = (l.gpu_bytes(), l.complete());
+        let prog = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
+        let g = l.group(&a);
+        assert_eq!(l.have_single(g), [coord(0)]);
+        let e = ViewEntry {
+            key: (g, coord(0)),
+            ..grid_entry(0, 0)
+        };
+        let out = l.plan_view(Q, u64::MAX / 2, &[e], true, vec![]).unwrap();
+        // Only the pending commit of the resident tile: no layer command, no ALLOC.
+        assert_eq!(
+            decode(&out).unwrap().commands,
+            [[OP_COMMIT, g.raw(), 0, 0, 0]]
+        );
+        assert_eq!(before, (l.gpu_bytes(), l.complete()));
+        // If S2 *was* planned but its manifest was never installed, the host
+        // keeps S1, the ledger returns to S1, and the carried ClearLayer is retried.
+        let other = vec![InputBinding::fixed(SourceId(2), 0, 0)];
+        l.select_layer(false, &other, std::slice::from_ref(&prog), None, false);
+        let g2 = l.group(&other);
+        let e2 = ViewEntry {
+            key: (g2, coord(0)),
+            ..grid_entry(0, 0)
+        };
+        let out = l.plan_view(Q, u64::MAX / 2, &[e2], true, vec![]).unwrap();
+        let seq = decode(&out).unwrap().seq;
+        assert!(l.failed(seq));
+        let out = l.plan_view(Q, u64::MAX / 2, &[e2], true, vec![]).unwrap();
+        assert_eq!(
+            decode(&out).unwrap().commands[0],
+            [OP_CLEAR_LAYER, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn manifest_ack_commits_or_rolls_back_exactly_the_pending_delta() {
+        let mut l = ledger();
+        l.set_cap(u64::MAX / 2);
+        assert!(l.acks_manifests());
+        l.plan_view(Q, u64::MAX / 2, &[grid_entry(0, 0)], true, vec![])
+            .unwrap();
+        assert!(l.has_pending());
+        // A stale or unknown sequence number changes nothing.
+        assert!(!l.applied(9) && !l.failed(9) && l.has_pending());
+        assert!(l.applied(1) && !l.has_pending() && l.contains(&(G, coord(0))));
+        // Failure undoes the second view only.
+        let gen_before = l.generation();
+        l.plan_view(Q, u64::MAX / 2, &[grid_entry(0, 1)], true, vec![])
+            .unwrap();
+        assert!(l.contains(&(G, coord(1))));
+        assert!(l.failed(2));
+        assert!(!l.contains(&(G, coord(1))) && l.contains(&(G, coord(0))));
+        assert_ne!(l.generation(), gen_before);
+        // Acknowledging a manifest a host event already dropped is refused.
+        l.plan_view(Q, u64::MAX / 2, &[grid_entry(0, 1)], true, vec![])
+            .unwrap();
+        l.set_fixed_bytes(5);
+        assert!(!l.applied(3));
+    }
+
+    #[test]
+    fn oversized_underlays_are_skipped_by_the_ledger_and_never_recorded() {
+        let mut l = ledger();
+        l.set_max_texture_size(512);
+        let under = ViewEntry {
+            underlay: true,
+            ..grid_entry(0, 0)
+        };
+        let fine = ViewEntry {
+            w: 510,
+            h: 510,
+            ..grid_entry(1, 1)
+        };
+        l.begin_view(Q, u64::MAX, &[under, fine]).unwrap();
+        assert_eq!(
+            l.decisions(),
+            [Decision::Skip(0), Decision::Alloc((G, coord(1)))]
+        );
+        assert!(!l.contains(&(G, coord(0))));
+        assert_eq!(l.gpu_bytes(), texture_bytes(510, 510) + 81 * 24 + 6 * 64);
+        // Unbounded again: the same underlay is recorded.
+        l.set_max_texture_size(0);
+        l.begin_view(Q, u64::MAX, &[under, fine]).unwrap();
+        assert!(l.contains(&(G, coord(0))));
     }
 }

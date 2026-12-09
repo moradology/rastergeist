@@ -123,7 +123,7 @@ const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
-  residentStats: 30, dropMosaicTiles: 31, mosaicDrawFlags: 32,
+  residentStats: 30, dropMosaicTiles: 31, mosaicDrawFlags: 32, manifestAck: 33,
 };
 
 /** `mosaicDrawFlags()` bits (rg-session `Reply::MosaicDrawFlags`). */
@@ -253,9 +253,9 @@ export class Abi {
   /** The engine's input-count limits (the single source of truth; see rg-session `limits`). */
   limits() {
     const v = this.one(cmd(12), EV.limits).view;
-    const [maxScenes, maxInputsPerScene, maxMosaicInputs, maxBindings, maxProbeSources] =
-      Array.from({ length: 5 }, (_, i) => v.getUint32(4 * i, true));
-    return { maxScenes, maxInputsPerScene, maxMosaicInputs, maxBindings, maxProbeSources };
+    const [maxScenes, maxInputsPerScene, maxMosaicInputs, maxBindings, maxProbeSources, mosaicMinDrawFraction] =
+      Array.from({ length: 6 }, (_, i) => v.getUint32(4 * i, true));
+    return { maxScenes, maxInputsPerScene, maxMosaicInputs, maxBindings, maxProbeSources, mosaicMinDrawFraction };
   }
 
   // ---- configuration ----------------------------------------------------------------
@@ -265,6 +265,20 @@ export class Abi {
   setNativeFixedGpuBytes(bytes) { this.run(cmd(37).u64(bytes)); }
   /** The renderer's real byte cap; Manifest v3 decisions are made against it. 0 = planning budget. */
   setNativeResidencyCap(bytes) { this.run(cmd(38).u64(bytes)); }
+  /** The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself. */
+  setNativeMaxTextureSize(size) { this.run(cmd(44).u32(size)); }
+  /**
+   * Manifest v3 `seq` was installed: the ledger commits its delta. Returns false when it was no
+   * longer pending (a host event or newer view dropped it): the host then holds tiles the ledger
+   * forgot and must `clearNativeResidency()`.
+   */
+  manifestApplied(seq) {
+    return this.one(cmd(45).u32(seq), EV.manifestAck).view.getUint32(0, true) !== 0;
+  }
+  /** Manifest v3 `seq` could not be installed: the ledger rolls back exactly its delta. */
+  manifestFailed(seq) {
+    return this.one(cmd(46).u32(seq), EV.manifestAck).view.getUint32(0, true) !== 0;
+  }
   /** The renderer dropped every tile (context loss, hidden page, forced replay): empty the ledger. */
   clearNativeResidency() { this.run(cmd(39)); }
   setTransport(source, origin, connections) { this.run(cmd(3).u32(source).u32(origin).u32(connections)); }

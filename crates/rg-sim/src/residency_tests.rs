@@ -41,6 +41,7 @@ struct Host {
     rows: BTreeMap<(Group, TileCoord), u32>,
     /// RESUME commands executed, and rows they kept.
     resumed: usize,
+    layer_commands: usize,
     resumed_rows: u64,
     /// `(group id, key)` as named by commands, to resolve `group` words.
     groups: BTreeMap<u32, Group>,
@@ -73,16 +74,24 @@ impl Host {
         let mut resumes = BTreeMap::new();
         for [op, a, b, c, e] in d.commands {
             let at = match op {
+                OP_CLEAR_LAYER | OP_DROP_TEXTURES => 0,
                 OP_COMMIT => 0,
                 OP_EVICT => 1,
                 _ => 2,
             };
             assert!(
                 at >= rank,
-                "commands must be COMMIT* EVICT* (SKIP|ALLOC|RESUME)*"
+                "commands must be (CLEAR_LAYER|DROP_TEXTURES)? COMMIT* EVICT* (SKIP|ALLOC|RESUME)*"
             );
             rank = at;
             match op {
+                OP_CLEAR_LAYER | OP_DROP_TEXTURES => {
+                    // Both leave the host with no texture; a clear also forgets geometry.
+                    self.resident.clear();
+                    self.complete.clear();
+                    self.rows.clear();
+                    self.layer_commands += 1;
+                }
                 OP_COMMIT => {
                     let (g, coord) = key(&self.groups, a, b, c, e);
                     if self.resident.contains(&(g.clone(), coord)) {
@@ -189,6 +198,7 @@ fn run(
         match action {
             Action::NativeView(blob) => {
                 host.execute_v3(&blob, scenes, single);
+                e.manifest_applied(host.seq);
             }
             Action::NativeStrip {
                 token,
@@ -287,6 +297,7 @@ fn stream_and_stop(
         match action {
             Action::NativeView(blob) => {
                 host.execute_v3(&blob, None, single);
+                e.manifest_applied(host.seq);
             }
             Action::NativeStrip {
                 token,
@@ -581,6 +592,7 @@ fn ledger_certified_pixels_drive_the_pan_delta_and_resident_analytics() {
                     match action {
                         Action::NativeView(blob) => {
                             host.execute_v3(&blob, Some(groups), &Group::new());
+                            e.manifest_applied(host.seq);
                         }
                         Action::NativeStrip {
                             token,

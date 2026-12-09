@@ -46,6 +46,7 @@ pub use cmd::{
 };
 pub use limits::{
     Limits, MAX_BINDINGS, MAX_INPUTS_PER_SCENE, MAX_MOSAIC_INPUTS, MAX_PROBE_SOURCES, MAX_SCENES,
+    MOSAIC_MIN_DRAW_FRACTION,
 };
 pub use record::{DoneSummary, Payload, PollRecord, PollTag, WireError};
 pub use registry::Registry;

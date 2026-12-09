@@ -354,7 +354,7 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
       for (const t of h.r.tiles.values()) t.flash = -Infinity; // the upload flash has faded
       return h.draw(h.at(3, 0), true);
     },
-    // Switching to mosaic mode clears the single-view tiles.
+    // Switching to mosaic mode stales the single-view tiles (Rust's CLEAR_LAYER drops them).
     scenes: (h) => { h.r.setScenes(["a"]); },
     layer: (h) => { h.r.layer("src", "b1"); },
     drawList: (h) => {
@@ -369,7 +369,7 @@ test("zoom, style, upload, commit, clear, draw-list, quality, mesh, scene, layer
     const h = setup();
     h.prime();
     const first = change(h);
-    const reason = { palette: "style", resample: "style", discrete: "style", scenes: "clear" }[name] ?? name;
+    const reason = { palette: "style", resample: "style", discrete: "style" }[name] ?? name;
     const f = first ?? h.draw(h.at(3, 0));
     assert.equal(f.kind, "full", name);
     assert.equal(f.miss, reason, name);

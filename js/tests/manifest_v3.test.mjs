@@ -7,7 +7,7 @@ import { GpuAllocationError, GpuLedger, ManifestSequenceError, NativeRenderer, c
 import { SharedTileRenderer } from "../maplibre/internals.js";
 import { MockWebGL2, buildManifest, encodeR32ui, relayMirror, stripDesc, v3Wrap } from "./maplibre_harness.mjs";
 
-const COMMIT = 1, EVICT = 2, SKIP = 3, ALLOC = 4;
+const COMMIT = 1, EVICT = 2, SKIP = 3, ALLOC = 4, CLEAR_LAYER = 6, DROP_TEXTURES = 7;
 const CAPS = { maxTextureSize: 8192, gpuBudgetBytes: 1 << 26, tested: true, reason: null };
 
 const v3 = v3Wrap;
@@ -34,6 +34,50 @@ const forwarder = () => relayMirror(CAPS);
 const resident = (r) => [...r.tiles.values()].map((t) => t.tx).sort();
 
 describe("direct executor", () => {
+  test("a rejected submit leaves residency alone: resubmitting the first layer finds its tiles (no blanks)", () => {
+    const r = direct();
+    const a = tile(0, 0);
+    r.manifest(v3(1, [alloc(0)], buildManifest([a])));
+    stream(r, a);
+    r.commit(64, 64);
+    assert.equal(r.drawTiles.length, 1);
+    // Layer S2 is configured, but the engine rejects its submit: Rust never sees it, so no
+    // manifest follows. The renderer evicts nothing (that is Rust's CLEAR_LAYER's job) and draws
+    // none of the stale tiles.
+    r.layer("other", "b0", false);
+    assert.equal(r.stale, true);
+    assert.equal(resident(r).length, 1, "nothing evicted before the submit is accepted");
+    assert.deepEqual(r.drawTiles, []);
+    assert.equal(r.upload(stripDesc(a, 0, a.h), new Uint32Array(a.w * a.h)), false, "no strip lands on stale tiles");
+    // S1 again: the ledger still holds the tile, so its manifest carries a COMMIT and no ALLOC.
+    r.layer("src", "b0", false);
+    assert.equal(r.stale, false);
+    assert.equal(r.drawTiles.length, 1, "the resident tile draws again");
+    r.manifest(v3(2, [commit(0)], buildManifest([a])));
+    assert.equal(r.v3.divergences, 0, "renderer and ledger agree: no blank, diverged tile");
+    assert.equal(r.drawTiles.length, 1);
+    assert.equal(r.tiles.get("0/0/0").tex !== null, true);
+  });
+
+  test("CLEAR_LAYER drops every tile and DROP_TEXTURES every texture before later commands", () => {
+    const r = direct();
+    const [a, b] = [tile(0, 0), tile(1, 1)];
+    r.manifest(v3(1, [alloc(0), alloc(1)], buildManifest([a, b])));
+    // New sources: the stale tiles stay until the accepted submit's manifest clears them.
+    r.layer("other", "b0", false);
+    assert.equal(resident(r).length, 2);
+    r.manifest(v3(2, [[CLEAR_LAYER, 0, 0, 0, 0], alloc(0, 1)], buildManifest([a])));
+    assert.deepEqual(resident(r), [0], "the clear dropped both tiles, the alloc re-created one");
+    assert.equal(r.stale, false);
+    assert.equal(r.v3.divergences, 0);
+    // A new expression keeps geometry and drops textures.
+    r.layer("other", "b1", false);
+    r.manifest(v3(3, [[DROP_TEXTURES, 0, 0, 0, 0], alloc(0, 1)], buildManifest([a])));
+    assert.equal(r.v3.divergences, 0);
+    assert.equal(r.tiles.get("0/0/0").genRows, 0, "a fresh texture restarts its rows");
+    assert.equal(r.gpuBytes - r.fixedGpuBytes(), r.bytes + r.sharedBytes);
+  });
+
   test("executes alloc/evict/commit verbatim, with no eviction search of its own", () => {
     const r = direct();
     const [a, b, c] = [tile(0, 0), tile(1, 1), tile(0, 2)];
