@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cogzilla_codec::PlanarConfig;
 use cogzilla_tiff::{CogIndex, TileLocation};
-use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
+use rg_core::{BlockKey, ObjectId, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 
@@ -62,7 +62,7 @@ pub enum IfdChoice {
     Auto,
 }
 
-/// Binding of one expression input slot (`0, 1, ...`) to a `(source, ifd, band)`.
+/// Binding of one expression input slot (`0, 1, ...`) to a `(source, ifd, band, plane)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InputBinding {
     pub source: SourceId,
@@ -70,6 +70,8 @@ pub struct InputBinding {
     pub ifd_choice: IfdChoice,
     /// 0-based band index within the source IFD.
     pub band: u16,
+    /// 0-based non-spatial `(T, C, Z)` plane index (`0` for single-plane COGs).
+    pub plane: u32,
 }
 
 impl InputBinding {
@@ -79,6 +81,7 @@ impl InputBinding {
             ifd,
             ifd_choice: IfdChoice::Fixed(ifd),
             band,
+            plane: 0,
         }
     }
 
@@ -88,15 +91,19 @@ impl InputBinding {
             ifd: 0,
             ifd_choice: IfdChoice::Auto,
             band,
+            plane: 0,
         }
     }
 }
 
-/// Dependency of an output unit on a specific row range `[row_start, row_end)` inside a source block.
+/// Dependency of an output unit on a specific row range `[row_start, row_end)` inside a
+/// 2D slice (`slice`) of a physical source block/chunk.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockDep {
     pub input_idx: u8,
     pub block: BlockKey,
+    /// 0-based 2D slice index within a 3D chunk (`0` for 2D TIFF tiles).
+    pub slice: u32,
     pub tile_x_off: u32,
     pub row_start: u32,
     pub row_end: u32,
@@ -182,21 +189,24 @@ pub struct MinSimReport {
 #[derive(Debug, Clone, Copy)]
 pub struct CoalescedBlock {
     pub key: BlockKey,
+    /// Fetchable HTTP object containing this byte range (`ObjectId(source.0)` for single-file TIFFs).
+    pub object: ObjectId,
     pub offset: u64,
     pub len: u32,
 }
 
 /// A merged contiguous HTTP byte range `[start, end)` covering 1 or more nearby blocks
-/// from the same source. Gap bytes between blocks are streamed through and discarded in O(1).
+/// from the same HTTP object. Gap bytes between blocks are streamed through and discarded in O(1).
 #[derive(Debug, Clone)]
 pub struct CoalescedRange {
     pub source: SourceId,
+    pub object: ObjectId,
     pub start: u64,
     pub end: u64,
     pub blocks: Vec<CoalescedBlock>,
 }
 
-/// Coalesce nearby byte ranges per source (mirrored from `cogzilla-io::coalesce_ranges`
+/// Coalesce nearby byte ranges per HTTP object (mirrored from `cogzilla-io::coalesce_ranges`
 /// without async/`wasm-bindgen` dependencies). A compressed block is indivisible, so a
 /// block larger than the cap can serve contained blocks without extending the range.
 pub fn coalesce_block_ranges(
@@ -222,14 +232,22 @@ pub fn coalesce_block_ranges_where(
         return Vec::new();
     }
     // Process the outer block first even when a shorter alias has the smaller key.
-    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset, std::cmp::Reverse(r.len), r.key));
+    reqs.sort_unstable_by_key(|r| {
+        (
+            r.key.source,
+            r.object,
+            r.offset,
+            std::cmp::Reverse(r.len),
+            r.key,
+        )
+    });
 
     let mut spans: Vec<CoalescedRange> = Vec::with_capacity(reqs.len());
     let mut gap_bytes: u64 = 0;
     for r in reqs {
         let r_end = r.offset.saturating_add(r.len as u64);
         if let Some(last) = spans.last_mut() {
-            if last.source == r.key.source {
+            if last.source == r.key.source && last.object == r.object {
                 let new_end = last.end.max(r_end);
                 let contained = r.offset >= last.start && r_end <= last.end;
                 let total_gap = gap_bytes.saturating_add(r.offset.saturating_sub(last.end));
@@ -250,6 +268,7 @@ pub fn coalesce_block_ranges_where(
         gap_bytes = 0;
         spans.push(CoalescedRange {
             source: r.key.source,
+            object: r.object,
             start: r.offset,
             end: r_end,
             blocks: vec![r],
@@ -273,6 +292,7 @@ pub struct Plan {
 pub fn decoded_bytes(spec: BlockSpec) -> u128 {
     u128::from(spec.width)
         * u128::from(spec.height)
+        * u128::from(spec.depth.max(1))
         * u128::from(spec.samples_per_pixel)
         * spec.bytes_per_sample() as u128
 }
@@ -342,6 +362,11 @@ impl Plan {
             .ok_or(PlanError::InvalidIfd(primary.source, primary.ifd))?;
 
         for binding in inputs {
+            if binding.plane != 0 {
+                return Err(PlanError::InvalidNativeTile(
+                    "non-zero plane on single-plane COG",
+                ));
+            }
             let cog = sources
                 .get(&binding.source)
                 .ok_or(PlanError::MissingSource(binding.source))?;
@@ -452,6 +477,13 @@ impl Plan {
         arena_budget: usize,
         native_tile: Option<NativeTileSpec>,
     ) -> Result<(), PlanError> {
+        // Every planner (pixel-aligned, native rows, rg-geo mosaic) funnels through
+        // here, so this is where single-plane COG bindings are enforced.
+        if inputs.iter().any(|b| b.plane != 0) {
+            return Err(PlanError::InvalidNativeTile(
+                "non-zero plane on single-plane COG",
+            ));
+        }
         let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
         let (tw, th) = (primary.tile_width, primary.tile_height);
         let band_h = band_h.max(1);
@@ -534,6 +566,7 @@ impl Plan {
                 deps.push(BlockDep {
                     input_idx: inp_idx as u8,
                     block: key,
+                    slice: 0,
                     tile_x_off: vis.x0 - tx * tw,
                     row_start: y - ty * th,
                     row_end,
@@ -628,5 +661,57 @@ impl Plan {
         };
         let pos = pb.use_positions.partition_point(|&idx| idx <= after);
         pb.use_positions.get(pos).copied().unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_groups_by_object_id_not_source_id() {
+        let s = SourceId(1);
+        let reqs = vec![
+            CoalescedBlock {
+                key: BlockKey {
+                    source: s,
+                    level: 0,
+                    chunk: 0,
+                },
+                object: ObjectId(100),
+                offset: 0,
+                len: 100,
+            },
+            CoalescedBlock {
+                key: BlockKey {
+                    source: s,
+                    level: 0,
+                    chunk: 1,
+                },
+                object: ObjectId(100),
+                offset: 120,
+                len: 100,
+            },
+            // Same SourceId, adjacent byte offsets, but different ObjectId (e.g. second Zarr v3 shard):
+            // must NOT coalesce with ObjectId(100).
+            CoalescedBlock {
+                key: BlockKey {
+                    source: s,
+                    level: 0,
+                    chunk: 2,
+                },
+                object: ObjectId(101),
+                offset: 220,
+                len: 100,
+            },
+        ];
+        let spans = coalesce_block_ranges(reqs, 64, 4096);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].object, ObjectId(100));
+        assert_eq!(spans[0].blocks.len(), 2);
+        assert_eq!((spans[0].start, spans[0].end), (0, 220));
+        assert_eq!(spans[1].object, ObjectId(101));
+        assert_eq!(spans[1].blocks.len(), 1);
+        assert_eq!((spans[1].start, spans[1].end), (220, 320));
     }
 }

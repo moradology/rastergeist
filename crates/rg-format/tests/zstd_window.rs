@@ -28,6 +28,7 @@ fn decoder(reuse: bool) -> StreamBlockDecoder {
     let mut decoder = StreamBlockDecoder::new(BlockSpec {
         width: 1,
         height: 1,
+            depth: 1,
         sample_type: SampleType::Uint8,
         samples_per_pixel: 1,
         planar_config: PlanarConfig::Chunky,
