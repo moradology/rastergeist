@@ -2,6 +2,7 @@
 use super::*;
 mod overlap;
 pub use overlap::{MOSAIC_MIN_DRAW_FRACTION, OverlapDag, OverlapDagBuilder, ScreenMask};
+pub(crate) use overlap::{gutter_reach, owner_band};
 use std::collections::VecDeque;
 
 mod resident;
@@ -1459,6 +1460,59 @@ mod tests {
         assert!(!levels(&analytics, 1).contains(&MeshLevel::Underlay));
         assert!(!analytics.needs_draw_floor);
         assert!(!analytics.coarse_preview);
+    }
+
+    // A real planned regular seam: the upper scene's two tiles share their
+    // IFD's projected center, so the seam vertices have equal bits, the seam
+    // edges cancel in the upper outline, and the screen grid certifies a
+    // lower tile straddling it. Tile-local origins left the seam a barrier.
+    #[test]
+    fn a_planned_regular_seam_cancels_in_the_upper_outline() {
+        let mercator = |lon: f64, lat: f64| {
+            CrsModel::Geographic
+                .transform_point(&CrsModel::Epsg3857, lon, lat)
+                .unwrap()
+        };
+        let (x0, y0) = mercator(10., 49.9936);
+        let (x1, y1) = mercator(10.0064, 50.);
+        let camera = Camera3857 {
+            bounds: [x0, y0, x1, y1],
+            width: 64,
+            height: 100,
+        };
+        let layout = fit_layout(
+            vec![
+                raster(4326, [10.0024, 49.9992], 16, 16, 1e-4, 1),
+                raster(4326, [10., 50.], 64, 32, 1e-4, 1),
+            ],
+            camera,
+            true,
+        );
+        let fine = |scene| -> Vec<usize> {
+            (0..layout.view.tiles.len())
+                .filter(|&i| {
+                    layout.scene_ids[i] == scene && layout.view.tiles[i].level == MeshLevel::Fine
+                })
+                .collect()
+        };
+        let (lower, upper) = (fine(0), fine(1));
+        assert_eq!((lower.len(), upper.len()), (1, 4));
+        let origins: BTreeSet<_> = upper
+            .iter()
+            .map(|&i| layout.view.tiles[i].origin.map(f64::to_bits))
+            .collect();
+        assert_eq!(origins.len(), 1);
+        let dag = OverlapDag::build(&layout.view, &layout.scene_ids, camera).unwrap();
+        let l = lower[0];
+        assert!(dag.exact[l].is_empty() && dag.predecessors[l] > 0);
+        // Both upper tiles of the top row cover part of it.
+        let top_row: Vec<_> = upper
+            .iter()
+            .copied()
+            .filter(|&u| layout.view.tiles[u].tile.ty == 0)
+            .collect();
+        assert_eq!(top_row.len(), 2);
+        assert!(top_row.iter().all(|&u| dag.successors[u].contains(&l)));
     }
 
     #[test]

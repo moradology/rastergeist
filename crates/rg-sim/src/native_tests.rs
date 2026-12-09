@@ -395,10 +395,10 @@ fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
                     let word = |p| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
                     assert_eq!(
                         (word(0), word(4), word(8)),
-                        (0x5247_4d32, 2, 4 * scenes.len())
+                        (0x5247_4d32, 3, 4 * scenes.len())
                     );
                     for i in 0..word(8) {
-                        let p = 32 + 84 * i;
+                        let p = 32 + 88 * i;
                         assert_eq!((word(p), word(p + 72)), (i, 0));
                         tile_scenes.push(word(p + 80));
                     }
@@ -538,7 +538,10 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
 }
 
 /// Four shifted 32x32 one-metre scenes registered up front (no metadata I/O).
-fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_geo::MosaicScene>, rg_geo::Camera3857) {
+fn staged_mosaic(
+    engine: &mut Engine,
+    net: &mut SimNet,
+) -> (Vec<rg_geo::MosaicScene>, rg_geo::Camera3857) {
     let mut scenes = Vec::new();
     for id in 0..4u32 {
         let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);

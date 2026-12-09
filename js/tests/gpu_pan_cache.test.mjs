@@ -35,11 +35,11 @@ function buildScene({ cols = 3, rows = 2, size = 16, cells = 2, pitch = 1, origi
   ];
   const encode = (v) => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
   const tiles = cols * rows, count = mosaic ? 2 * tiles : tiles, nv = (cells + 1) ** 2, ni = 6 * cells * cells;
-  const head = mosaic ? 8 : 0, stride = mosaic ? 84 : 80;
+  const head = mosaic ? 8 : 0, stride = mosaic ? 88 : 80;
   const vertexBase = head + 24 + stride * count, indexBase = vertexBase + 24 * nv * count;
   const bytes = new Uint8Array(indexBase + 2 * ni * count);
   const dv = new DataView(bytes.buffer), word = (p, v) => dv.setUint32(p, v, true);
-  if (mosaic) [0x52474d32, 2].forEach((v, i) => word(4 * i, v));
+  if (mosaic) [0x52474d32, 3].forEach((v, i) => word(4 * i, v));
   [count, cells, 0, 0, 0, nv * count].forEach((v, i) => word(head + 4 * i, v));
   const strips = [];
   for (let id = 0; id < count; id++) {

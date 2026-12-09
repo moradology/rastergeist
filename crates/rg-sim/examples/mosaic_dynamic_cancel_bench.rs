@@ -1,4 +1,4 @@
-//! Deterministic 5-Scenario Dynamic Coverage Early-Cancellation & Partial-Order Benchmark.
+//! Deterministic 6-Scenario Dynamic Coverage Early-Cancellation & Partial-Order Benchmark.
 //!
 //! Simulates an 80 ms RTT / 200 Mbps (25 MB/s) / 6-connection HTTP/1.1 S3 link across:
 //! - S1: Stacked Cloud-Free Sentinel-2 (4 overlapping COGs with `nodata=65535`, top 100% valid)
@@ -6,6 +6,8 @@
 //! - S3: Disjoint 4-Quadrant Mosaic (4 non-overlapping COGs across UTM 10N / 11N)
 //! - S4: Mixed Overlap + Disjoint (2 stacked West UTM 10N + 2 stacked East UTM 11N)
 //! - S5: Partial-Overlap Offset Scene (upper scene shifted 50% east: half of lower scene protrudes, half covered)
+//! - S6: Rescaled Non-Matching Overlap (upper at 25 m/px over a 20 m/px lower: no exact witness; the
+//!   viewport cuts the lower's outer tile ring, so only the neighbours' consumer strips are on screen)
 //!
 //! For every scenario, verifies bit-exact pixel rendering against an independent source-truth
 //! oracle (including explicit verification of the 1-px nodata pinhole in S2 and boundary/protruding
@@ -298,6 +300,19 @@ fn build_s5() -> (Vec<SceneFixture>, Camera3857) {
         make_scene(1, "s5_top_east_half", 32610, top, NodataPattern::None),
     ];
     (fixtures, camera_centered_on_utm(32610, bottom, 9_500.0))
+}
+
+fn build_s6() -> (Vec<SceneFixture>, Camera3857) {
+    let bottom = [742_000.0, 4_302_000.0, 762_480.0, 4_322_480.0];
+    // 25 m/px on the same center: a different grid, so no mesh is congruent.
+    let top = [739_440.0, 4_299_440.0, 765_040.0, 4_325_040.0];
+    let fixtures = vec![
+        make_scene(0, "s6_bottom_20m", 32610, bottom, NodataPattern::None),
+        make_scene(1, "s6_top_25m", 32610, top, NodataPattern::None),
+    ];
+    // The camera ends inside the lower's outer ring of tiles: each inner
+    // tile has neighbours that extend off screen.
+    (fixtures, camera_centered_on_utm(32610, bottom, 11_000.0))
 }
 
 #[derive(Clone, Debug)]
@@ -648,8 +663,8 @@ fn run_scenario_with(
             Action::NativeView(blob) => {
                 link.meta_done = true;
                 let word = |p: usize| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap());
-                assert_eq!((word(0), word(4)), (0x52474d32, 2));
-                let (header, record) = (32, 84);
+                assert_eq!((word(0), word(4)), (0x52474d32, 3));
+                let (header, record) = (32, 88);
                 let count = word(header - 24) as usize;
                 let vertex_start = header + record * count;
                 // MeshVertex: offset hi.xy, offset lo.xy, pixel.xy.
@@ -828,6 +843,7 @@ fn run_all_with(dynamic: bool) -> Vec<ScenarioReport> {
     let (s3_fix, s3_cam) = build_s3();
     let (s4_fix, s4_cam) = build_s4();
     let (s5_fix, s5_cam) = build_s5();
+    let (s6_fix, s6_cam) = build_s6();
 
     vec![
         run_scenario_with("S1_stacked_4x", &s1_fix, s1_cam, &[], dynamic),
@@ -835,6 +851,7 @@ fn run_all_with(dynamic: bool) -> Vec<ScenarioReport> {
         run_scenario_with("S3_disjoint_4quad", &s3_fix, s3_cam, &[], dynamic),
         run_scenario_with("S4_mixed_2x2", &s4_fix, s4_cam, &[], dynamic),
         run_scenario_with("S5_partial_overlap_50pct", &s5_fix, s5_cam, &[], dynamic),
+        run_scenario_with("S6_rescaled_no_exact", &s6_fix, s6_cam, &[], dynamic),
     ]
 }
 
@@ -982,7 +999,8 @@ mod tests {
         // The lower scene's easternmost column is covered by the upper, but it
         // carries the lower footprint's refined perimeter, so no upper mesh is
         // congruent with it, and it extends past the viewport, so the screen
-        // grid cannot certify the whole tile either. Every tile streams.
+        // grid cannot certify it either. An inner covered column needs the
+        // consumer strip of its exposed western neighbour. Every tile streams.
         for &(rows, height) in first.tile_rows.values() {
             assert_eq!(rows, height, "visible tile or uncertified covered tile");
         }
@@ -1026,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn all_five_scenarios_are_pixel_exact_including_1px_pinhole() {
+    fn all_six_scenarios_are_pixel_exact_including_1px_pinhole() {
         let baseline = run_all_with(false);
         for (i, r) in run_all().into_iter().enumerate() {
             assert_eq!(r.missing_pixels, 0, "{}: missing pixels", r.name);
@@ -1062,11 +1080,12 @@ mod tests {
                     }));
                     assert!(bytes <= 0.31 && sharp <= 0.52, "{bytes} {sharp}");
                 }
-                // The bottom fine level is cancelled. The top overview's hole
-                // releases every middle tile next to it before its fine data.
+                // The bottom fine level is cancelled, and the middle tiles
+                // beside the top's hole: their exact witnesses need valid
+                // data only in each neighbour's consumer band.
                 "S2_cloud_hole_1px" => {
-                    assert_eq!(r.tiles_cancelled_or_skipped, 16);
-                    assert!(bytes <= 0.73 && sharp <= 0.87, "{bytes} {sharp}");
+                    assert_eq!(r.tiles_cancelled_or_skipped, 27);
+                    assert!(bytes <= 0.54 && sharp <= 0.81, "{bytes} {sharp}");
                 }
                 "S3_disjoint_4quad" => {
                     assert_eq!(
@@ -1096,6 +1115,18 @@ mod tests {
                         (r.sharp_ms, r.bytes_transferred),
                         (off.sharp_ms, off.bytes_transferred)
                     );
+                }
+                // No exact witness on a rescaled grid. The screen grid cancels
+                // the inner 2x2 lower tiles: their neighbours extend off screen,
+                // but only those neighbours' consumer strips must be covered.
+                "S6_rescaled_no_exact" => {
+                    assert_eq!(r.tiles_cancelled_or_skipped, 4);
+                    assert!(r.tile_rows.iter().filter(|&(_, &(rows, _))| rows == 0).all(
+                        |(&(scene, ifd, tx, ty), _)| {
+                            scene == 0 && ifd == 0 && (1..=2).contains(&tx) && (1..=2).contains(&ty)
+                        }
+                    ));
+                    assert!(bytes <= 0.91 && sharp <= 0.97, "{bytes} {sharp}");
                 }
                 _ => unreachable!(),
             }
