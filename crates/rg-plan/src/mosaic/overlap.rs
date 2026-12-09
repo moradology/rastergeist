@@ -172,7 +172,11 @@ pub struct TileFootprint {
     /// Owner texel columns/rows next to each edge whose filter taps can read
     /// the gutter copied from the neighbouring texture.
     pub gutter_reach: [u32; 2],
-    pub cells: ScreenMask,
+    /// Cells rasterized from this tile's own triangles.
+    raster_cells: ScreenMask,
+    /// `raster_cells` plus the gutter samples of neighbours, which a higher
+    /// scene must also cover. Empty until the exact regions are planned.
+    pub needed_cells: ScreenMask,
     pub spec: super::NativeTileSpec,
     pub scene: usize,
     pub level: MeshLevel,
@@ -284,14 +288,48 @@ pub struct ExactRegion {
     pub candidates: Vec<usize>,
 }
 
+/// Which tiles of a view can hide which. Immutable once built: each query
+/// tracks its own progress, so any number of them can share one graph.
 pub struct OverlapDag {
-    pub tiles: Vec<TileFootprint>,
-    pub interiors: BTreeMap<(usize, MeshLevel), ScreenMask>,
-    pub successors: Vec<Vec<usize>>,
-    pub predecessors: Vec<usize>,
+    tiles: Vec<TileFootprint>,
+    interiors: BTreeMap<(usize, MeshLevel), ScreenMask>,
+    successors: Vec<Vec<usize>>,
+    in_degrees: Vec<u32>,
+    exact: Vec<Vec<ExactRegion>>,
+}
+
+impl OverlapDag {
+    pub fn build(view: &NativeView, scenes: &[usize], camera: Camera3857) -> Option<Self> {
+        let mut builder = OverlapDagBuilder::new(view, scenes, camera)?;
+        while !builder.advance(view) {}
+        builder.finish()
+    }
+
+    /// Footprints, indexed by tile.
+    pub fn tiles(&self) -> &[TileFootprint] {
+        &self.tiles
+    }
+
+    /// Lower tiles that wait on tile `t`.
+    pub fn successors(&self, t: usize) -> &[usize] {
+        &self.successors[t]
+    }
+
+    /// Number of higher tiles that tile `t` waits on.
+    pub fn in_degree(&self, t: usize) -> u32 {
+        self.in_degrees[t]
+    }
+
     /// Each region needs one valid higher tile with a bit-identical packed mesh.
     /// Regions may have different witnesses where a higher scene has holes.
-    pub exact: Vec<Vec<ExactRegion>>,
+    pub fn exact(&self, t: usize) -> &[ExactRegion] {
+        &self.exact[t]
+    }
+
+    /// Cells certainly inside the outline of one scene's tiles at one level.
+    pub fn interior(&self, scene: usize, level: MeshLevel) -> Option<&ScreenMask> {
+        self.interiors.get(&(scene, level))
+    }
 }
 
 fn footprint(
@@ -362,7 +400,8 @@ fn footprint(
         triangles,
         gutter_reach,
         spec: mesh.tile,
-        cells: ScreenMask::default(),
+        raster_cells: ScreenMask::default(),
+        needed_cells: ScreenMask::default(),
         scene,
         level: mesh.level,
     })
@@ -401,6 +440,9 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
     }
     let mut exact = vec![vec![]; tiles.len()];
     let top = tiles.iter().map(|t| t.scene).max();
+    for tile in tiles.iter_mut() {
+        tile.needed_cells = tile.raster_cells.clone();
+    }
     for l in 0..tiles.len() {
         let lower = &tiles[l];
         if Some(lower.scene) == top {
@@ -415,7 +457,7 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
             l,
             Rect::new(0, 0, spec.valid_rect.width(), spec.valid_rect.height()),
         )];
-        let mut needed = lower.cells.clone();
+        let mut needed = lower.raster_cells.clone();
         for dy in -1..=1 {
             for dx in -1..=1 {
                 if dx == 0 && dy == 0 {
@@ -471,10 +513,15 @@ fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<Exac
                 candidates,
             });
         }
-        tiles[l].cells = needed;
+        tiles[l].needed_cells = needed;
     }
     exact
 }
+
+type EdgeKey = (MeshLevel, [u64; 2], [[u32; 2]; 2], [[u32; 2]; 2]);
+type Outlines = BTreeMap<(usize, MeshLevel), Outline>;
+/// A tile's expanded triangles with their bounding boxes.
+type BoundedPolygons = Vec<(Polygon, [f64; 4])>;
 
 /// Incremental builder for [`OverlapDag`], advancing a few tiles per poll so
 /// high-scene-count mosaics never exceed a frame budget during planning.
@@ -483,25 +530,37 @@ pub struct OverlapDagBuilder {
     scenes: Vec<usize>,
     margin: [f64; 2],
     phase: OverlapPhase,
-    failed: bool,
-    cursor: usize,
-    outlines: BTreeMap<(usize, MeshLevel), Outline>,
-    tiles: Vec<TileFootprint>,
-    higher_edges: BTreeMap<(MeshLevel, [u64; 2], [[u32; 2]; 2], [[u32; 2]; 2]), usize>,
-    interiors: BTreeMap<(usize, MeshLevel), ScreenMask>,
-    exact: Vec<Vec<ExactRegion>>,
-    polygons: Vec<Option<Vec<(Polygon, [f64; 4])>>>,
-    successors: Vec<Vec<usize>>,
-    predecessors: Vec<usize>,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
 enum OverlapPhase {
-    Footprints,
-    Cells,
-    Regions,
-    Edges,
-    Done,
+    /// Project the tiles from `next` on and accumulate scene outlines.
+    Footprints {
+        outlines: Outlines,
+        tiles: Vec<TileFootprint>,
+        next: usize,
+    },
+    /// Rasterize the first `remaining` tiles, from the top down. One further
+    /// step then plans the interiors and exact regions.
+    Cells {
+        outlines: Outlines,
+        tiles: Vec<TileFootprint>,
+        higher_edges: BTreeMap<EdgeKey, usize>,
+        remaining: usize,
+    },
+    /// Link the first `remaining` tiles to the higher tiles they wait on.
+    Edges {
+        partial: PartialDag,
+        remaining: usize,
+    },
+    /// `None` if a footprint was degenerate or no tile waits on another.
+    Done(Option<OverlapDag>),
+}
+
+/// A graph whose edges are still being added.
+struct PartialDag {
+    dag: OverlapDag,
+    /// Computed on first use.
+    polygons: Vec<Option<BoundedPolygons>>,
 }
 
 impl OverlapDagBuilder {
@@ -534,227 +593,263 @@ impl OverlapDagBuilder {
         {
             return None;
         }
-        let n = view.tiles.len();
         Some(Self {
             camera,
             scenes: scenes.to_vec(),
             margin: [camera.width, camera.height].map(|v| GRID as f64 / f64::from(v)),
-            phase: OverlapPhase::Footprints,
-            failed: false,
-            cursor: 0,
-            outlines: BTreeMap::new(),
-            tiles: Vec::with_capacity(n),
-            higher_edges: BTreeMap::new(),
-            interiors: BTreeMap::new(),
-            exact: Vec::new(),
-            polygons: Vec::new(),
-            successors: Vec::new(),
-            predecessors: Vec::new(),
+            phase: OverlapPhase::Footprints {
+                outlines: BTreeMap::new(),
+                tiles: Vec::with_capacity(view.tiles.len()),
+                next: 0,
+            },
         })
     }
 
     /// Advance one bounded batch of tiles. Returns `true` when finished.
     pub fn advance(&mut self, view: &NativeView) -> bool {
-        let n = view.tiles.len();
+        let phase = std::mem::replace(&mut self.phase, OverlapPhase::Done(None));
+        self.phase = match phase {
+            OverlapPhase::Footprints {
+                outlines,
+                tiles,
+                next,
+            } => self.footprints(view, outlines, tiles, next),
+            OverlapPhase::Cells {
+                outlines,
+                tiles,
+                remaining: 0,
+                ..
+            } => regions(view, outlines, tiles),
+            OverlapPhase::Cells {
+                outlines,
+                tiles,
+                higher_edges,
+                remaining,
+            } => self.cells(view, outlines, tiles, higher_edges, remaining),
+            OverlapPhase::Edges { partial, remaining } => self.edges(view, partial, remaining),
+            done @ OverlapPhase::Done(_) => done,
+        };
+        matches!(self.phase, OverlapPhase::Done(_))
+    }
+
+    /// The graph, once [`Self::advance`] has returned `true`.
+    pub fn finish(self) -> Option<OverlapDag> {
         match self.phase {
-            OverlapPhase::Footprints => {
-                const BATCH: usize = 8;
-                let end = (self.cursor + BATCH).min(n);
-                for i in self.cursor..end {
-                    let m = &view.tiles[i];
-                    let scene = self.scenes[i];
-                    let outline = self.outlines.entry((scene, m.level)).or_default();
-                    let Some(fp) = footprint(m, self.camera, scene, outline) else {
-                        self.failed = true;
-                        self.phase = OverlapPhase::Done;
-                        return true;
-                    };
-                    self.tiles.push(fp);
-                }
-                self.cursor = end;
-                if self.cursor >= n {
-                    self.phase = OverlapPhase::Cells;
-                    self.cursor = n;
-                }
-                false
-            }
-            OverlapPhase::Cells => {
-                const BATCH: usize = 6;
-                let start = self.cursor.saturating_sub(BATCH);
-                for idx in (start..self.cursor).rev() {
-                    let mesh = &view.tiles[idx];
-                    let tile = &mut self.tiles[idx];
-                    let outline = &self.outlines[&(tile.scene, tile.level)];
-                    let mut cells = ScreenMask::default();
-                    for (tri, indices) in tile.triangles.iter().zip(mesh.indices.chunks_exact(3)) {
-                        let shared = std::array::from_fn(|i| {
-                            let j = (i + 1) % 3;
-                            let (edge, sign) = edge_key(tri.pos[i], tri.pos[j]);
-                            if outline.edges.get(&edge).map(|e| e.0) != Some(sign) {
-                                return false;
-                            }
-                            let packed = |idx: u16| {
-                                let v = mesh.vertices[usize::from(idx)];
-                                [v.off_hi, v.off_lo].map(|pair| pair.map(f32::to_bits))
-                            };
-                            let key = (
-                                tile.level,
-                                mesh.origin.map(f64::to_bits),
-                                packed(indices[i]),
-                                packed(indices[j]),
-                            );
-                            let highest = self.higher_edges.entry(key).or_insert(tile.scene);
-                            *highest > tile.scene
-                        });
-                        if shared.contains(&true) {
-                            cells.outer(&tri.viewport_polygon(self.margin, shared), [0., 0.]);
-                        } else {
-                            cells.outer(&tri.xy, self.margin);
-                        }
-                    }
-                    tile.cells = cells;
-                }
-                self.cursor = start;
-                if self.cursor == 0 {
-                    self.phase = OverlapPhase::Regions;
-                }
-                false
-            }
-            OverlapPhase::Regions => {
-                let outlines = std::mem::take(&mut self.outlines);
-                self.interiors = outlines
-                    .into_iter()
-                    .map(|(k, o)| (k, o.interior()))
-                    .collect();
-                self.exact = exact_regions(view, &mut self.tiles);
-                self.polygons = vec![None; self.tiles.len()];
-                self.successors = vec![vec![]; self.tiles.len()];
-                self.predecessors = vec![0; self.tiles.len()];
-                self.phase = OverlapPhase::Edges;
-                self.cursor = self.tiles.len();
-                false
-            }
-            OverlapPhase::Edges => {
-                const BATCH: usize = 1;
-                let start = self.cursor.saturating_sub(BATCH);
-                let ensure_polys = |polygons: &mut [Option<Vec<(Polygon, [f64; 4])>>],
-                                    tiles: &[TileFootprint],
-                                    margin: [f64; 2],
-                                    i: usize| {
-                    if polygons[i].is_none() {
-                        polygons[i] = Some(
-                            tiles[i]
-                                .triangles
-                                .iter()
-                                .map(|t| t.viewport_polygon(margin, [false; 3]))
-                                .filter(|p| p.len() >= 3)
-                                .map(|p| {
-                                    let mut b = [
-                                        f64::INFINITY,
-                                        f64::INFINITY,
-                                        f64::NEG_INFINITY,
-                                        f64::NEG_INFINITY,
-                                    ];
-                                    for pt in &p {
-                                        b[0] = b[0].min(pt[0]);
-                                        b[1] = b[1].min(pt[1]);
-                                        b[2] = b[2].max(pt[0]);
-                                        b[3] = b[3].max(pt[1]);
-                                    }
-                                    (p, b)
-                                })
-                                .collect(),
-                        );
-                    }
-                };
-                for l in (start..self.cursor).rev() {
-                    let mesh = &view.tiles[l];
-                    if !self.exact[l].is_empty() {
-                        let sources: BTreeSet<_> = self.exact[l]
-                            .iter()
-                            .flat_map(|region| region.candidates.iter().copied())
-                            .collect();
-                        self.predecessors[l] = sources.len();
-                        for upper in sources {
-                            self.successors[upper].push(l);
-                        }
-                        continue;
-                    }
-                    let b = super::mesh_bounds(mesh);
-                    if !(0..2)
-                        .all(|k| b[k] >= self.camera.bounds[k] && b[k + 2] <= self.camera.bounds[k + 2])
-                    {
-                        continue;
-                    }
-                    let mut exposed = self.tiles[l].cells.clone();
-                    if exposed.empty() {
-                        continue;
-                    }
-                    let lower_scene = self.tiles[l].scene;
-                    let lower_level = self.tiles[l].level;
-                    for (&(s, level), inside) in &self.interiors {
-                        if s > lower_scene && level.may_cover(lower_level) {
-                            exposed.subtract(inside);
-                        }
-                    }
-                    if !exposed.empty() {
-                        continue;
-                    }
-                    for u in (l + 1)..self.tiles.len() {
-                        if self.tiles[u].scene > lower_scene
-                            && self.tiles[u].level.may_cover(lower_level)
-                            && self.tiles[u].cells.intersects(&self.tiles[l].cells)
-                        {
-                            ensure_polys(&mut self.polygons, &self.tiles, self.margin, u);
-                            ensure_polys(&mut self.polygons, &self.tiles, self.margin, l);
-                            let pu = self.polygons[u].as_ref().unwrap();
-                            let pl = self.polygons[l].as_ref().unwrap();
-                            if pu.iter().any(|(a, ba)| {
-                                pl.iter().any(|(b, bb)| {
-                                    ba[0] <= bb[2]
-                                        && bb[0] <= ba[2]
-                                        && ba[1] <= bb[3]
-                                        && bb[1] <= ba[3]
-                                        && polygons_overlap(a, b)
-                                })
-                            }) {
-                                self.successors[u].push(l);
-                                self.predecessors[l] += 1;
-                            }
-                        }
-                    }
-                }
-                self.cursor = start;
-                if self.cursor == 0 {
-                    self.phase = OverlapPhase::Done;
-                    true
-                } else {
-                    false
-                }
-            }
-            OverlapPhase::Done => true,
+            OverlapPhase::Done(dag) => dag,
+            _ => None,
         }
     }
 
-    pub fn finish(self) -> Option<OverlapDag> {
-        if self.failed || !self.predecessors.iter().any(|&n| n > 0) {
-            return None;
+    fn footprints(
+        &self,
+        view: &NativeView,
+        mut outlines: Outlines,
+        mut tiles: Vec<TileFootprint>,
+        next: usize,
+    ) -> OverlapPhase {
+        const BATCH: usize = 8;
+        let n = view.tiles.len();
+        let end = (next + BATCH).min(n);
+        for i in next..end {
+            let m = &view.tiles[i];
+            let scene = self.scenes[i];
+            let outline = outlines.entry((scene, m.level)).or_default();
+            let Some(fp) = footprint(m, self.camera, scene, outline) else {
+                return OverlapPhase::Done(None);
+            };
+            tiles.push(fp);
         }
-        Some(OverlapDag {
-            tiles: self.tiles,
-            interiors: self.interiors,
-            successors: self.successors,
-            predecessors: self.predecessors,
-            exact: self.exact,
-        })
+        if end < n {
+            OverlapPhase::Footprints {
+                outlines,
+                tiles,
+                next: end,
+            }
+        } else {
+            OverlapPhase::Cells {
+                outlines,
+                tiles,
+                higher_edges: BTreeMap::new(),
+                remaining: n,
+            }
+        }
+    }
+
+    fn cells(
+        &self,
+        view: &NativeView,
+        outlines: Outlines,
+        mut tiles: Vec<TileFootprint>,
+        mut higher_edges: BTreeMap<EdgeKey, usize>,
+        remaining: usize,
+    ) -> OverlapPhase {
+        const BATCH: usize = 6;
+        let start = remaining.saturating_sub(BATCH);
+        for idx in (start..remaining).rev() {
+            let mesh = &view.tiles[idx];
+            let tile = &mut tiles[idx];
+            let outline = &outlines[&(tile.scene, tile.level)];
+            let mut cells = ScreenMask::default();
+            for (tri, indices) in tile.triangles.iter().zip(mesh.indices.chunks_exact(3)) {
+                let shared = std::array::from_fn(|i| {
+                    let j = (i + 1) % 3;
+                    let (edge, sign) = edge_key(tri.pos[i], tri.pos[j]);
+                    if outline.edges.get(&edge).map(|e| e.0) != Some(sign) {
+                        return false;
+                    }
+                    let packed = |idx: u16| {
+                        let v = mesh.vertices[usize::from(idx)];
+                        [v.off_hi, v.off_lo].map(|pair| pair.map(f32::to_bits))
+                    };
+                    let key = (
+                        tile.level,
+                        mesh.origin.map(f64::to_bits),
+                        packed(indices[i]),
+                        packed(indices[j]),
+                    );
+                    let highest = higher_edges.entry(key).or_insert(tile.scene);
+                    *highest > tile.scene
+                });
+                if shared.contains(&true) {
+                    cells.outer(&tri.viewport_polygon(self.margin, shared), [0., 0.]);
+                } else {
+                    cells.outer(&tri.xy, self.margin);
+                }
+            }
+            tile.raster_cells = cells;
+        }
+        OverlapPhase::Cells {
+            outlines,
+            tiles,
+            higher_edges,
+            remaining: start,
+        }
+    }
+
+    fn edges(&self, view: &NativeView, mut partial: PartialDag, remaining: usize) -> OverlapPhase {
+        const BATCH: usize = 1;
+        let start = remaining.saturating_sub(BATCH);
+        for l in (start..remaining).rev() {
+            partial.link(l, &view.tiles[l], self.camera, self.margin);
+        }
+        if start > 0 {
+            return OverlapPhase::Edges {
+                partial,
+                remaining: start,
+            };
+        }
+        let dag = partial.dag;
+        OverlapPhase::Done(dag.in_degrees.iter().any(|&n| n > 0).then_some(dag))
     }
 }
 
-impl OverlapDag {
-    pub fn build(view: &NativeView, scenes: &[usize], camera: Camera3857) -> Option<Self> {
-        let mut builder = OverlapDagBuilder::new(view, scenes, camera)?;
-        while !builder.advance(view) {}
-        builder.finish()
+fn regions(view: &NativeView, outlines: Outlines, mut tiles: Vec<TileFootprint>) -> OverlapPhase {
+    let interiors = outlines
+        .into_iter()
+        .map(|(k, o)| (k, o.interior()))
+        .collect();
+    let exact = exact_regions(view, &mut tiles);
+    let n = tiles.len();
+    OverlapPhase::Edges {
+        partial: PartialDag {
+            dag: OverlapDag {
+                tiles,
+                interiors,
+                successors: vec![vec![]; n],
+                in_degrees: vec![0; n],
+                exact,
+            },
+            polygons: vec![None; n],
+        },
+        remaining: n,
+    }
+}
+
+impl PartialDag {
+    fn ensure_polygons(&mut self, margin: [f64; 2], i: usize) {
+        if self.polygons[i].is_some() {
+            return;
+        }
+        let polygons = self.dag.tiles[i]
+            .triangles
+            .iter()
+            .map(|t| t.viewport_polygon(margin, [false; 3]))
+            .filter(|p| p.len() >= 3)
+            .map(|p| {
+                let mut b = [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ];
+                for pt in &p {
+                    b[0] = b[0].min(pt[0]);
+                    b[1] = b[1].min(pt[1]);
+                    b[2] = b[2].max(pt[0]);
+                    b[3] = b[3].max(pt[1]);
+                }
+                (p, b)
+            })
+            .collect();
+        self.polygons[i] = Some(polygons);
+    }
+
+    /// Add the edges into lower tile `l`.
+    fn link(&mut self, l: usize, mesh: &TileMesh, camera: Camera3857, margin: [f64; 2]) {
+        if !self.dag.exact[l].is_empty() {
+            let sources: BTreeSet<_> = self.dag.exact[l]
+                .iter()
+                .flat_map(|region| region.candidates.iter().copied())
+                .collect();
+            self.dag.in_degrees[l] = sources.len() as u32;
+            for upper in sources {
+                self.dag.successors[upper].push(l);
+            }
+            return;
+        }
+        let b = super::mesh_bounds(mesh);
+        if !(0..2).all(|k| b[k] >= camera.bounds[k] && b[k + 2] <= camera.bounds[k + 2]) {
+            return;
+        }
+        let mut exposed = self.dag.tiles[l].needed_cells.clone();
+        if exposed.empty() {
+            return;
+        }
+        let lower_scene = self.dag.tiles[l].scene;
+        let lower_level = self.dag.tiles[l].level;
+        for (&(s, level), inside) in &self.dag.interiors {
+            if s > lower_scene && level.may_cover(lower_level) {
+                exposed.subtract(inside);
+            }
+        }
+        if !exposed.empty() {
+            return;
+        }
+        for u in (l + 1)..self.dag.tiles.len() {
+            if self.dag.tiles[u].scene > lower_scene
+                && self.dag.tiles[u].level.may_cover(lower_level)
+                && self.dag.tiles[u]
+                    .needed_cells
+                    .intersects(&self.dag.tiles[l].needed_cells)
+            {
+                self.ensure_polygons(margin, u);
+                self.ensure_polygons(margin, l);
+                let pu = self.polygons[u].as_ref().unwrap();
+                let pl = self.polygons[l].as_ref().unwrap();
+                if pu.iter().any(|(a, ba)| {
+                    pl.iter().any(|(b, bb)| {
+                        ba[0] <= bb[2]
+                            && bb[0] <= ba[2]
+                            && ba[1] <= bb[3]
+                            && bb[1] <= ba[3]
+                            && polygons_overlap(a, b)
+                    })
+                }) {
+                    self.dag.successors[u].push(l);
+                    self.dag.in_degrees[l] += 1;
+                }
+            }
+        }
     }
 }
 

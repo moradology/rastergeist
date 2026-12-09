@@ -6,19 +6,18 @@ use rg_plan::InputBinding;
 use rg_plan::{MeshLevel, OverlapDag, Plan, ScreenMask};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// The counter includes every tile whose expanded packed footprint reaches
 /// the cell. Only a fully arrived, valid contributor can remove its count.
 struct CoverageLayer {
-    interior: ScreenMask,
     valid: ScreenMask,
     waiting: Box<[u32]>,
 }
 
 impl CoverageLayer {
-    fn new(interior: ScreenMask) -> Self {
+    fn new() -> Self {
         Self {
-            interior,
             valid: ScreenMask::default(),
             waiting: vec![0; ScreenMask::SIDE * ScreenMask::SIDE].into_boxed_slice(),
         }
@@ -30,7 +29,8 @@ impl CoverageLayer {
         }
     }
 
-    fn arrive(&mut self, tile: &ScreenMask, bad: &ScreenMask) {
+    /// `interior` is the graph's mask for this layer's scene and level.
+    fn arrive(&mut self, interior: &ScreenMask, tile: &ScreenMask, bad: &ScreenMask) {
         for (x, y) in tile.cells() {
             let bit = 1 << x;
             if bad.0[y] & bit != 0 {
@@ -39,7 +39,7 @@ impl CoverageLayer {
             let count = &mut self.waiting[y * ScreenMask::SIDE + x];
             *count -= 1;
             if *count == 0 {
-                self.valid.0[y] |= self.interior.0[y] & bit;
+                self.valid.0[y] |= interior.0[y] & bit;
             }
         }
     }
@@ -93,8 +93,38 @@ impl ValidityCache {
     }
 }
 
+/// One query's progress through a shared [`OverlapDag`].
+struct FrontierCounts {
+    /// Unresolved predecessors per tile. At zero the tile waits on nothing,
+    /// and its incoming edges and exact regions are no longer consulted.
+    remaining: Vec<u32>,
+}
+
+impl FrontierCounts {
+    fn new(dag: &OverlapDag) -> Self {
+        Self {
+            remaining: (0..dag.tiles().len()).map(|t| dag.in_degree(t)).collect(),
+        }
+    }
+
+    fn waiting(&self, t: usize) -> bool {
+        self.remaining[t] > 0
+    }
+
+    /// Stop tile `t` waiting, whatever is still outstanding.
+    fn release(&mut self, t: usize) {
+        self.remaining[t] = 0;
+    }
+
+    /// One predecessor of tile `t` is done.
+    fn resolve_one(&mut self, t: usize) {
+        self.remaining[t] = self.remaining[t].saturating_sub(1);
+    }
+}
+
 pub(super) struct MosaicFrontier {
-    dag: OverlapDag,
+    dag: Arc<OverlapDag>,
+    counts: FrontierCounts,
     units: Vec<Range<usize>>,
     strips_left: Vec<usize>,
     invalid: Vec<Option<Rect>>,
@@ -116,13 +146,14 @@ impl MosaicFrontier {
     /// `known(tile)` returns the invalid-texel bounds recorded for a resident
     /// texture, if any. Call [`Self::preload`] once before admission.
     pub fn new(
-        mut dag: OverlapDag,
+        dag: impl Into<Arc<OverlapDag>>,
         plan: &Plan,
         pinned: impl Fn(usize) -> bool,
         known: impl Fn(usize) -> Option<Option<Rect>>,
         coarse_units: usize,
     ) -> Option<Self> {
-        let n = dag.tiles.len();
+        let dag = dag.into();
+        let n = dag.tiles().len();
         let mut units = vec![0..0; n];
         // Histogram-only units of resident textures supply no strip and hence
         // no validity evidence. They are always runnable and never skipped.
@@ -153,28 +184,29 @@ impl MosaicFrontier {
             .map(|l| {
                 !units[l].is_empty()
                     && units[l].start < coarse_units
-                    && ((0..n).any(|u| outside(u) && dag.successors[u].contains(&l))
-                        || dag.exact[l]
+                    && ((0..n).any(|u| outside(u) && dag.successors(u).contains(&l))
+                        || dag
+                            .exact(l)
                             .iter()
                             .any(|region| region.candidates.iter().any(|&u| outside(u))))
             })
             .collect();
+        let mut counts = FrontierCounts::new(&dag);
         for l in (0..n).filter(|&l| pinned(l) || waits_outside[l]) {
-            if dag.predecessors[l] == 0 && dag.exact[l].is_empty() {
-                continue;
-            }
-            for successors in &mut dag.successors {
-                successors.retain(|&x| x != l);
-            }
-            dag.predecessors[l] = 0;
-            dag.exact[l].clear();
+            counts.release(l);
         }
         let mut layers = BTreeMap::new();
-        for (t, tile) in dag.tiles.iter().enumerate() {
-            if dag.successors[t].iter().any(|&l| dag.exact[l].is_empty()) {
+        for (t, tile) in dag.tiles().iter().enumerate() {
+            if dag
+                .successors(t)
+                .iter()
+                .any(|&l| counts.waiting(l) && dag.exact(l).is_empty())
+            {
                 let key = (tile.scene, tile.level);
                 if let std::collections::btree_map::Entry::Vacant(slot) = layers.entry(key) {
-                    slot.insert(CoverageLayer::new(dag.interiors.remove(&key)?));
+                    // `arrive` relies on the graph having this interior.
+                    dag.interior(tile.scene, tile.level)?;
+                    slot.insert(CoverageLayer::new());
                 }
             }
         }
@@ -183,12 +215,12 @@ impl MosaicFrontier {
             .collect();
         for (t, range) in units.iter().enumerate() {
             if range.is_empty() && known[t].is_none() {
-                for &l in &dag.successors[t] {
-                    dag.predecessors[l] = dag.predecessors[l].saturating_sub(1);
+                for &l in dag.successors(t) {
+                    counts.resolve_one(l);
                 }
             }
         }
-        for (tile, range) in dag.tiles.iter().zip(&units) {
+        for (tile, range) in dag.tiles().iter().zip(&units) {
             if let Some(layer) = layers.get_mut(&(tile.scene, tile.level)) {
                 if range.is_empty() {
                     // A resident texture streams nothing in this query. Keep
@@ -208,11 +240,11 @@ impl MosaicFrontier {
             .map(|(&k, p)| (k, p.total_uses))
             .collect();
         for (t, r) in units.iter().enumerate() {
-            if dag.predecessors[t] == 0 {
+            if !counts.waiting(t) {
                 ready.extend(r.clone());
             }
         }
-        if (0..n).all(|t| dag.predecessors[t] == 0 || units[t].is_empty())
+        if (0..n).all(|t| !counts.waiting(t) || units[t].is_empty())
             && known.iter().all(Option::is_none)
         {
             // Nothing waits on streamed coverage. Use the standard scheduler.
@@ -237,6 +269,7 @@ impl MosaicFrontier {
             layers,
             invalid: vec![None; n],
             dag,
+            counts,
             units,
             ready,
             skipped: BTreeSet::new(),
@@ -253,7 +286,7 @@ impl MosaicFrontier {
             let Some(invalid) = self.known[t] else {
                 continue;
             };
-            let tile = &self.dag.tiles[t];
+            let tile = &self.dag.tiles()[t];
             let r = tile.spec.valid_rect;
             self.invalid[t] = invalid;
             if let Some(layer) = self.layers.get_mut(&(tile.scene, tile.level)) {
@@ -261,6 +294,7 @@ impl MosaicFrontier {
                     .map(|rect| tile.invalid_cells(rect))
                     .unwrap_or_default();
                 layer.arrive(
+                    self.dag.interior(tile.scene, tile.level).unwrap(),
                     &tile.invalid_cells(Rect::new(0, 0, r.width(), r.height())),
                     &bad,
                 );
@@ -281,7 +315,7 @@ impl MosaicFrontier {
     }
 
     pub fn completed(&self, t: usize) -> Option<(usize, rg_plan::NativeTileSpec, Option<Rect>)> {
-        let tile = &self.dag.tiles[t];
+        let tile = &self.dag.tiles()[t];
         (!self.units[t].is_empty()
             && self.strips_left[t] == 0
             && !self.skipped.contains(&self.units[t].start))
@@ -289,8 +323,8 @@ impl MosaicFrontier {
     }
 
     fn covered(&self, lower: usize) -> bool {
-        let target = &self.dag.tiles[lower];
-        let mut needed = target.cells.clone();
+        let target = &self.dag.tiles()[lower];
+        let mut needed = target.needed_cells.clone();
         for (&(scene, level), layer) in self.layers.iter().rev() {
             if scene <= target.scene || !level.may_cover(target.level) {
                 continue;
@@ -307,7 +341,7 @@ impl MosaicFrontier {
     /// the tile once every candidate has failed, and None waits for more data.
     fn exact_coverage(&self, lower: usize) -> Option<bool> {
         let mut pending = false;
-        for region in &self.dag.exact[lower] {
+        for region in self.dag.exact(lower) {
             let mut viable = region
                 .candidates
                 .iter()
@@ -328,7 +362,7 @@ impl MosaicFrontier {
     /// Return the unit ranges whose last predecessor just resolved and whose
     /// entire expanded footprint now has a strictly higher coverage witness.
     pub fn observe(&mut self, t: usize, r: Rect, data: &[u8], plan: &Plan) -> Vec<Range<usize>> {
-        let tile = &self.dag.tiles[t];
+        let tile = &self.dag.tiles()[t];
         let layer = self.layers.get_mut(&(tile.scene, tile.level));
         let mut invalid: Option<Rect> = None;
         // Search both ends of each row, including the last pixel of the last strip.
@@ -365,7 +399,8 @@ impl MosaicFrontier {
             let bad = invalid
                 .map(|rect| tile.invalid_cells(rect))
                 .unwrap_or_default();
-            layer.arrive(&tile.invalid_cells(r), &bad);
+            let interior = self.dag.interior(tile.scene, tile.level).unwrap();
+            layer.arrive(interior, &tile.invalid_cells(r), &bad);
         }
         self.propagate(vec![(t, invalid.is_some() || complete, complete)], plan)
     }
@@ -378,34 +413,34 @@ impl MosaicFrontier {
     ) -> Vec<Range<usize>> {
         let mut skipped = Vec::new();
         while let Some((upper, exact_changed, complete)) = events.pop() {
-            for &l in &self.dag.successors[upper] {
-                if self.dag.predecessors[l] == 0 || self.units[l].is_empty() {
+            for &l in self.dag.successors(upper) {
+                if !self.counts.waiting(l) || self.units[l].is_empty() {
                     continue;
                 }
-                let covered = if !self.dag.exact[l].is_empty() {
+                let covered = if !self.dag.exact(l).is_empty() {
                     if !exact_changed {
                         continue;
                     }
                     let Some(covered) = self.exact_coverage(l) else {
                         continue;
                     };
-                    self.dag.predecessors[l] = 0;
+                    self.counts.release(l);
                     covered
                 } else {
                     if complete {
-                        self.dag.predecessors[l] -= 1;
+                        self.counts.resolve_one(l);
                     }
                     self.covered(l)
                 };
                 if covered {
-                    self.dag.predecessors[l] = 0;
+                    self.counts.release(l);
                     self.skipped.extend(self.units[l].clone());
                     skipped.push(self.units[l].clone());
                     // A skipped tile never supplies its own validity evidence.
-                    let r = self.dag.tiles[l].spec.valid_rect;
+                    let r = self.dag.tiles()[l].spec.valid_rect;
                     self.invalid[l] = Some(Rect::new(0, 0, r.width(), r.height()));
                     events.push((l, true, true));
-                } else if self.dag.predecessors[l] == 0 {
+                } else if !self.counts.waiting(l) {
                     for pos in self.units[l].clone() {
                         self.ready.insert(pos);
                         for dep in &plan.units[pos].deps {
@@ -584,6 +619,39 @@ mod tests {
     }
 
     #[test]
+    fn one_dag_serves_independent_frontiers() {
+        let (dag, plan) = make_dag(MeshLevel::Fine, MeshLevel::Fine, false);
+        let dag = Arc::new(dag.unwrap());
+        let in_degrees: Vec<_> = (0..5).map(|t| dag.in_degree(t)).collect();
+        let successors = dag.successors(4).to_vec();
+        // Pinning releases tile 1 in the first query only.
+        let new = |pinned: Option<usize>| {
+            MosaicFrontier::new(dag.clone(), &plan, |t| Some(t) == pinned, |_| None, 0).unwrap()
+        };
+        let mut pinned = new(Some(1));
+        let mut first = new(None);
+        assert!(pinned.ready.contains(&1));
+        assert_eq!(finish_top(&mut first, &plan, false), vec![0..1, 1..2]);
+        let skipped: Vec<_> = plan.units[4..]
+            .iter()
+            .flat_map(|u| {
+                let data = VALID.repeat(u.output_rect.area() as usize);
+                pinned.observe(4, u.output_rect, &data, &plan)
+            })
+            .collect();
+        assert_eq!(skipped, [0..1]);
+        // Neither finished query consumed the shared graph.
+        let mut second = new(None);
+        assert_eq!(second.ready, BTreeSet::from([2, 3, 4, 5]));
+        assert_eq!(finish_top(&mut second, &plan, false), vec![0..1, 1..2]);
+        assert_eq!(
+            (0..5).map(|t| dag.in_degree(t)).collect::<Vec<_>>(),
+            in_degrees
+        );
+        assert_eq!(dag.successors(4), successors);
+    }
+
+    #[test]
     fn one_invalid_texel_preserves_its_lower_tile() {
         let (frontier, plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let mut f = frontier.unwrap();
@@ -620,7 +688,7 @@ mod tests {
         for (x, y) in [(0, 0), (63, 0), (0, 63), (63, 63)] {
             let (frontier, plan) = make_fixture(MeshLevel::Fine, MeshLevel::Fine, true);
             let mut f = frontier.unwrap();
-            assert!(!f.dag.exact[0].is_empty() && !f.ready.contains(&0));
+            assert!(!f.dag.exact(0).is_empty() && !f.ready.contains(&0));
             for unit in &plan.units[4..] {
                 let r = unit.output_rect;
                 let mut data = VALID.repeat(r.area() as usize);
@@ -640,9 +708,9 @@ mod tests {
         let (frontier, _) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let f = frontier.unwrap();
         // Tile 3 meets the middle of the upper west edge, with different endpoints.
-        assert!(f.dag.exact[3].is_empty());
+        assert!(f.dag.exact(3).is_empty());
         assert!(f.ready.contains(&3));
-        assert!(!f.dag.successors[4].contains(&3));
+        assert!(!f.dag.successors(4).contains(&3));
     }
 
     fn make_histogram_only(units: &mut [PlannedUnit]) {
