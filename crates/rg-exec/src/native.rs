@@ -305,7 +305,7 @@ impl NativeStats {
         self.max_err_micro_px = view.max_err_micro_px.into();
     }
 
-    pub(super) fn observe_view(&mut self, view: &rg_plan::MosaicView) {
+    pub(super) fn observe_view(&mut self, view: &rg_mosaic::MosaicView) {
         self.tiles_visible = view.tiles.len() as u64;
         self.mesh_verts = view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
         self.mesh_tris = view
@@ -322,7 +322,7 @@ impl NativeStats {
 /// often describe alternative observations of the same area. Each file still
 /// gets its own TIFF parse and any additional ranges its index requires.
 fn probe_shares(
-    scenes: &[rg_plan::MosaicScene],
+    scenes: &[rg_mosaic::MosaicScene],
     camera: rg_plan::Camera3857,
 ) -> BTreeMap<SourceId, usize> {
     let extents: Vec<_> = scenes
@@ -368,7 +368,7 @@ pub(super) struct MosaicSlots {
 }
 
 impl MosaicSlots {
-    pub fn new(scenes: &[rg_plan::MosaicScene], camera: rg_plan::Camera3857) -> Self {
+    pub fn new(scenes: &[rg_mosaic::MosaicScene], camera: rg_plan::Camera3857) -> Self {
         let visible = scenes
             .iter()
             .filter(|scene| scene.intersects(camera).unwrap_or(true));
@@ -432,7 +432,7 @@ mod tests {
             (2, [1., 1., 3., 3.]),
             (3, [6., 6., 9., 9.]),
         ]
-        .map(|(s, b)| rg_plan::MosaicScene {
+        .map(|(s, b)| rg_mosaic::MosaicScene {
             inputs: vec![InputBinding::auto(SourceId(s), 0)],
             bounds: Some(b),
         });

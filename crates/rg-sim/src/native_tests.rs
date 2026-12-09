@@ -357,7 +357,8 @@ fn separate_deflate_cogs_match_whole_block_ndvi_on_padded_corner() {
 
 #[test]
 fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
-    use rg_plan::{Camera3857, MosaicResidency, MosaicScene};
+    use rg_mosaic::{MosaicResidency, MosaicScene};
+    use rg_plan::Camera3857;
 
     // Each physical source has a different signal and nodata pattern.
     let biases = [1, 11, 21, 31, 41, 51];
@@ -451,7 +452,8 @@ fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
 
 #[test]
 fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter() {
-    use rg_plan::{Camera3857, MosaicScene};
+    use rg_mosaic::MosaicScene;
+    use rg_plan::Camera3857;
     // Two 32x32 one-metre grids. The upper one is shifted 16 m east, so the
     // lower owns x < 16, the upper x in [16, 48), and they overlap in [16, 32).
     let biases = [1u16, 11];
@@ -534,7 +536,8 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
 
 #[test]
 fn cold_mosaic_caches_the_histogram_of_every_scene() {
-    use rg_plan::{Camera3857, MosaicResidency, MosaicScene};
+    use rg_mosaic::{MosaicResidency, MosaicScene};
+    use rg_plan::Camera3857;
     // Three abutting 32x32 one-metre grids, so every tile counts in full.
     let mut net = SimNet::new(79, 17, 121);
     let mut engine = Engine::new(Config::default());
@@ -610,7 +613,7 @@ fn cold_mosaic_caches_the_histogram_of_every_scene() {
 }
 
 /// Four shifted 32x32 one-metre scenes registered up front (no metadata I/O).
-fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_plan::MosaicScene>, rg_plan::Camera3857) {
+fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_mosaic::MosaicScene>, rg_plan::Camera3857) {
     let mut scenes = Vec::new();
     for id in 0..4u32 {
         let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);
@@ -622,7 +625,7 @@ fn staged_mosaic(engine: &mut Engine, net: &mut SimNet) -> (Vec<rg_plan::MosaicS
         }
         engine.register_source_index(SourceId(id), cog);
         net.add_source(SourceId(id), bytes, "v1");
-        scenes.push(rg_plan::MosaicScene {
+        scenes.push(rg_mosaic::MosaicScene {
             inputs: vec![binding(id, 0)],
             bounds: None,
         });
@@ -716,7 +719,8 @@ fn small_poll_budgets_reach_identical_mosaic_analytics() {
 
 #[test]
 fn repeated_painter_uses_one_physical_gpu_allocation_and_one_stream() {
-    use rg_plan::{Camera3857, MosaicPlan, MosaicScene};
+    use rg_mosaic::{MosaicPlan, MosaicScene};
+    use rg_plan::Camera3857;
     let file = single(32, 32, 11, Compression::Deflate);
     let source = SourceId(0);
     let sources = BTreeMap::from([(source, parse_cog(&file).unwrap())]);
@@ -2374,7 +2378,8 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
 /// reported on the step that fits it.
 #[test]
 fn mosaic_planner_step_count_and_budget_parity() {
-    use rg_plan::{Camera3857, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlanner, MosaicScene, Step};
+    use rg_mosaic::{MosaicFit, MosaicLayout, MosaicMasks, MosaicPlanner, MosaicScene, Step};
+    use rg_plan::Camera3857;
     let mut sources = BTreeMap::new();
     let mut scenes = Vec::new();
     for id in 0..3u32 {

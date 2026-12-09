@@ -1,5 +1,6 @@
 //! Conservative footprints in the coordinate system of the packed display mesh.
-use super::{Camera3857, MeshLevel, Point, TileMesh};
+use rg_georef::Point;
+use rg_mesh::{Camera3857, MeshLevel, TileMesh};
 use crate::cover::{GRID, OcclusionRule, SeamEdges, jacobian, neighbours, triangle_gutter_reach};
 use rg_core::Rect;
 use rg_core::mercator::{WORLD, extend, touches};
@@ -810,7 +811,8 @@ impl PartialDag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MeshVertex, NativeTileSpec};
+    use rg_mesh::MeshVertex;
+    use rg_plan::NativeTileSpec;
 
     fn quad(id: u32, [x, y, r, t]: [f32; 4]) -> TileMesh {
         let (w, h) = (r - x, t - y);

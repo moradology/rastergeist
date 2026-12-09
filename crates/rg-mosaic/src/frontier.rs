@@ -1,0 +1,459 @@
+//! Per-query mosaic frontier: which lower tiles may skip or start, from the
+//! strips an execution engine reports back.
+use rg_core::{BlockKey, Rect, SourceId, r32ui};
+use rg_mesh::MeshLevel;
+use rg_plan::{NativeTileSpec, Plan};
+use crate::{OverlapDag, ScreenMask};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Executed-strip progress of the native tiles of a plan.
+pub trait StripProgress {
+    /// Strips of native tile `tile_id` that have not executed.
+    fn strips_left(&self, tile_id: u32) -> u32;
+}
+
+/// The counter includes every tile whose expanded packed footprint reaches
+/// the cell. Only a fully arrived, valid contributor can remove its count.
+struct CoverageLayer {
+    valid: ScreenMask,
+    waiting: Box<[u32]>,
+}
+
+impl CoverageLayer {
+    fn new() -> Self {
+        Self {
+            valid: ScreenMask::default(),
+            waiting: vec![0; ScreenMask::SIDE * ScreenMask::SIDE].into_boxed_slice(),
+        }
+    }
+
+    fn expect(&mut self, tile: &ScreenMask) {
+        for (x, y) in tile.cells() {
+            self.waiting[y * ScreenMask::SIDE + x] += 1;
+        }
+    }
+
+    /// `interior` is the graph's mask for this layer's scene and level.
+    fn arrive(&mut self, interior: &ScreenMask, tile: &ScreenMask, bad: &ScreenMask) {
+        for (x, y) in tile.cells() {
+            let bit = 1 << x;
+            if bad.0[y] & bit != 0 {
+                continue;
+            }
+            let count = &mut self.waiting[y * ScreenMask::SIDE + x];
+            *count -= 1;
+            if *count == 0 {
+                self.valid.0[y] |= interior.0[y] & bit;
+            }
+        }
+    }
+}
+
+
+
+/// One query's progress through a shared [`OverlapDag`].
+struct FrontierCounts {
+    /// Unresolved predecessors per tile. At zero the tile waits on nothing,
+    /// and its incoming edges and exact regions are no longer consulted.
+    remaining: Vec<u32>,
+}
+
+impl FrontierCounts {
+    fn new(dag: &OverlapDag) -> Self {
+        Self {
+            remaining: (0..dag.tiles().len()).map(|t| dag.in_degree(t)).collect(),
+        }
+    }
+
+    fn waiting(&self, t: usize) -> bool {
+        self.remaining[t] > 0
+    }
+
+    /// Stop tile `t` waiting, whatever is still outstanding.
+    fn release(&mut self, t: usize) {
+        self.remaining[t] = 0;
+    }
+
+    /// One predecessor of tile `t` is done.
+    fn resolve_one(&mut self, t: usize) {
+        self.remaining[t] = self.remaining[t].saturating_sub(1);
+    }
+}
+
+pub struct MosaicFrontier {
+    dag: Arc<OverlapDag>,
+    counts: FrontierCounts,
+    units: Vec<Range<usize>>,
+    invalid: Vec<Option<Rect>>,
+    layers: BTreeMap<(usize, MeshLevel), CoverageLayer>,
+    /// Plan positions released for admission and not yet drained by [`Self::take_released`].
+    released: Vec<usize>,
+    #[cfg(any(test, feature = "test-util"))]
+    released_log: BTreeSet<usize>,
+    // Each offset bucket counts aliases separately so one release cannot un-fence another block.
+    blocked: BTreeMap<(SourceId, u64), BTreeMap<BlockKey, u64>>,
+    max_block_len: u64,
+    /// Recorded validity of resident textures that stream nothing.
+    known: Vec<Option<Option<Rect>>>,
+}
+
+impl MosaicFrontier {
+    /// `pinned(tile)` marks lower tiles that must execute regardless of
+    /// coverage, e.g. because footprint-precedence analytics still count them.
+    /// `known(tile)` returns the invalid-texel bounds recorded for a resident
+    /// texture, if any. Call [`Self::preload`] once before admission.
+    pub fn new(
+        dag: impl Into<Arc<OverlapDag>>,
+        plan: &Plan,
+        pinned: impl Fn(usize) -> bool,
+        known: impl Fn(usize) -> Option<Option<Rect>>,
+        coarse_units: usize,
+    ) -> Option<Self> {
+        let dag = dag.into();
+        let n = dag.tiles().len();
+        let mut units = vec![0..0; n];
+        // Histogram-only units of resident textures supply no strip and hence
+        // no validity evidence. They are always runnable and never skipped.
+        let mut ready = BTreeSet::new();
+        for (idx, unit) in plan.units.iter().enumerate() {
+            let tile = unit.native_tile()?.tile_id as usize;
+            if idx != unit.order_idx || tile >= n {
+                return None;
+            }
+            if unit.histogram_only() {
+                ready.insert(idx);
+                continue;
+            }
+            let range = &mut units[tile];
+            if range.start != range.end && range.end != idx {
+                return None;
+            }
+            if range.start == range.end {
+                range.start = idx;
+            }
+            range.end = idx + 1;
+        }
+        // Admission finishes the coarse prefix before it enters later units.
+        // A tile inside the prefix must not wait on one outside it (a scene
+        // without an overview puts its fine tiles in the coarse stage).
+        let outside = |u: usize| units[u].start >= coarse_units && !units[u].is_empty();
+        let waits_outside: Vec<bool> = (0..n)
+            .map(|l| {
+                !units[l].is_empty()
+                    && units[l].start < coarse_units
+                    && ((0..n).any(|u| outside(u) && dag.successors(u).contains(&l))
+                        || dag
+                            .exact(l)
+                            .iter()
+                            .any(|region| region.candidates.iter().any(|&u| outside(u))))
+            })
+            .collect();
+        let mut counts = FrontierCounts::new(&dag);
+        for l in (0..n).filter(|&l| pinned(l) || waits_outside[l]) {
+            counts.release(l);
+        }
+        let mut layers = BTreeMap::new();
+        for (t, tile) in dag.tiles().iter().enumerate() {
+            if dag
+                .successors(t)
+                .iter()
+                .any(|&l| counts.waiting(l) && dag.exact(l).is_empty())
+            {
+                let key = (tile.scene, tile.level);
+                if let std::collections::btree_map::Entry::Vacant(slot) = layers.entry(key) {
+                    // `arrive` relies on the graph having this interior.
+                    dag.interior(tile.scene, tile.level)?;
+                    slot.insert(CoverageLayer::new());
+                }
+            }
+        }
+        let known: Vec<_> = (0..n)
+            .map(|t| units[t].is_empty().then(|| known(t)).flatten())
+            .collect();
+        for (t, range) in units.iter().enumerate() {
+            if range.is_empty() && known[t].is_none() {
+                for &l in dag.successors(t) {
+                    counts.resolve_one(l);
+                }
+            }
+        }
+        for (tile, range) in dag.tiles().iter().zip(&units) {
+            if let Some(layer) = layers.get_mut(&(tile.scene, tile.level)) {
+                if range.is_empty() {
+                    // A resident texture streams nothing in this query. Keep
+                    // its entire filter support outstanding until preload
+                    // supplies its recorded validity, if any.
+                    let r = tile.spec.valid_rect;
+                    layer.expect(&tile.invalid_cells(Rect::new(0, 0, r.width(), r.height())));
+                }
+                for idx in range.clone() {
+                    layer.expect(&tile.invalid_cells(plan.units[idx].output_rect));
+                }
+            }
+        }
+        for (t, r) in units.iter().enumerate() {
+            if !counts.waiting(t) {
+                ready.extend(r.clone());
+            }
+        }
+        if (0..n).all(|t| !counts.waiting(t) || units[t].is_empty())
+            && known.iter().all(Option::is_none)
+        {
+            // Nothing waits on streamed coverage. Use the standard scheduler.
+            return None;
+        }
+        let mut blocked = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut max_block_len = 0;
+        for (&key, p) in &plan.blocks {
+            if p.use_positions.iter().all(|i| !ready.contains(i)) {
+                let len = u64::from(p.compressed_len);
+                max_block_len = max_block_len.max(len);
+                blocked
+                    .entry((key.source, p.offset))
+                    .or_default()
+                    .insert(key, p.offset.saturating_add(len));
+            }
+        }
+        Some(Self {
+            blocked,
+            max_block_len,
+            layers,
+            invalid: vec![None; n],
+            dag,
+            counts,
+            units,
+            released: ready.into_iter().collect(),
+            #[cfg(any(test, feature = "test-util"))]
+            released_log: BTreeSet::new(),
+            known,
+        })
+    }
+
+    /// The shared overlap graph (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn dag(&self) -> &Arc<OverlapDag> {
+        &self.dag
+    }
+
+    /// Positions released for admission since the last call, in release order.
+    pub fn take_released(&mut self) -> Vec<usize> {
+        let out = std::mem::take(&mut self.released);
+        #[cfg(any(test, feature = "test-util"))]
+        self.released_log.extend(out.iter().copied());
+        out
+    }
+
+    /// Every position released so far (tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn ready_set(&mut self) -> BTreeSet<usize> {
+        self.take_released();
+        self.released_log.clone()
+    }
+
+    /// Apply the recorded validity of resident textures. Returns the unit
+    /// ranges this already proves hidden.
+    pub fn preload(&mut self, plan: &Plan, table: &impl StripProgress) -> Vec<Range<usize>> {
+        let mut events = Vec::new();
+        for t in 0..self.known.len() {
+            let Some(invalid) = self.known[t] else {
+                continue;
+            };
+            let tile = &self.dag.tiles()[t];
+            let r = tile.spec.valid_rect;
+            self.invalid[t] = invalid;
+            if let Some(layer) = self.layers.get_mut(&(tile.scene, tile.level)) {
+                let bad = invalid
+                    .map(|rect| tile.invalid_cells(rect))
+                    .unwrap_or_default();
+                layer.arrive(
+                    self.dag.interior(tile.scene, tile.level).unwrap(),
+                    &tile.invalid_cells(Rect::new(0, 0, r.width(), r.height())),
+                    &bad,
+                );
+            }
+            events.push((t, true, true));
+        }
+        self.propagate(events, plan, table)
+    }
+
+    /// Strips of frontier tile `t` not yet executed. Tiles that stream
+    /// nothing in this query have none.
+    fn strips_left(&self, t: usize, table: &impl StripProgress) -> u32 {
+        if self.units[t].is_empty() {
+            0
+        } else {
+            table.strips_left(t as u32)
+        }
+    }
+
+    /// Tile `t` with its scene, spec and invalid bounds once every strip has
+    /// executed. A tile with a skipped strip never completes.
+    pub fn completed(
+        &self,
+        t: usize,
+        table: &impl StripProgress,
+    ) -> Option<(usize, NativeTileSpec, Option<Rect>)> {
+        let tile = &self.dag.tiles()[t];
+        (!self.units[t].is_empty() && self.strips_left(t, table) == 0)
+            .then_some((tile.scene, tile.spec, self.invalid[t]))
+    }
+
+    fn covered(&self, lower: usize) -> bool {
+        let target = &self.dag.tiles()[lower];
+        let mut needed = target.needed_cells.clone();
+        for (&(scene, level), layer) in self.layers.iter().rev() {
+            if scene <= target.scene || !level.may_cover(target.level) {
+                continue;
+            }
+            needed.subtract(&layer.valid);
+            if needed.empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Some(true) certifies a complete scene witness, Some(false) releases
+    /// the tile once every candidate has failed, and None waits for more data.
+    fn exact_coverage(&self, lower: usize, table: &impl StripProgress) -> Option<bool> {
+        let mut pending = false;
+        for region in self.dag.exact(lower) {
+            let mut viable = region
+                .candidates
+                .iter()
+                .copied()
+                .filter(|&u| {
+                    (!self.units[u].is_empty() || self.known[u].is_some())
+                        && self.invalid[u].is_none_or(|r| r.intersect(region.band).is_none())
+                })
+                .peekable();
+            if viable.peek().is_none() {
+                return Some(false);
+            }
+            pending |= !viable.any(|u| self.strips_left(u, table) == 0);
+        }
+        (!pending).then_some(true)
+    }
+
+    /// Return the unit ranges whose last predecessor just resolved and whose
+    /// entire expanded footprint now has a strictly higher coverage witness.
+    ///
+    /// The unit table has already counted this strip as done.
+    pub fn observe(
+        &mut self,
+        t: usize,
+        r: Rect,
+        data: &[u8],
+        plan: &Plan,
+        table: &impl StripProgress,
+    ) -> Vec<Range<usize>> {
+        let tile = &self.dag.tiles()[t];
+        let complete = self.strips_left(t, table) == 0;
+        let layer = self.layers.get_mut(&(tile.scene, tile.level));
+        let mut invalid: Option<Rect> = None;
+        // Search both ends of each row, including the last pixel of the last strip.
+        // A bounding box of invalid texels may keep extra work alive.
+        let width = r.width() as usize;
+        for (dy, row) in data.chunks_exact(width * 4).enumerate() {
+            let mut bad = row
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(_, p)| **p == r32ui::NODATA.to_le_bytes());
+            if let Some((first, _)) = bad.next() {
+                let last = bad.next_back().map_or(first, |(x, _)| x);
+                let y = r.y0 + dy as u32;
+                let (x0, x1) = (r.x0 + first as u32, r.x0 + last as u32 + 1);
+                let box_ = invalid.get_or_insert(Rect::new(x0, y, x1, y + 1));
+                box_.x0 = box_.x0.min(x0);
+                box_.x1 = box_.x1.max(x1);
+                box_.y0 = box_.y0.min(y);
+                box_.y1 = box_.y1.max(y + 1);
+            }
+        }
+        if let Some(r) = invalid {
+            let bounds = self.invalid[t].get_or_insert(r);
+            *bounds = Rect::new(
+                bounds.x0.min(r.x0),
+                bounds.y0.min(r.y0),
+                bounds.x1.max(r.x1),
+                bounds.y1.max(r.y1),
+            );
+        }
+        if let Some(layer) = layer {
+            let bad = invalid
+                .map(|rect| tile.invalid_cells(rect))
+                .unwrap_or_default();
+            let interior = self.dag.interior(tile.scene, tile.level).unwrap();
+            layer.arrive(interior, &tile.invalid_cells(r), &bad);
+        }
+        self.propagate(vec![(t, invalid.is_some() || complete, complete)], plan, table)
+    }
+
+    /// Resolve successors after `(tile, exact evidence changed, complete)` events.
+    fn propagate(
+        &mut self,
+        mut events: Vec<(usize, bool, bool)>,
+        plan: &Plan,
+        table: &impl StripProgress,
+    ) -> Vec<Range<usize>> {
+        let mut skipped = Vec::new();
+        while let Some((upper, exact_changed, complete)) = events.pop() {
+            for &l in self.dag.successors(upper) {
+                if !self.counts.waiting(l) || self.units[l].is_empty() {
+                    continue;
+                }
+                let covered = if !self.dag.exact(l).is_empty() {
+                    if !exact_changed {
+                        continue;
+                    }
+                    let Some(covered) = self.exact_coverage(l, table) else {
+                        continue;
+                    };
+                    self.counts.release(l);
+                    covered
+                } else {
+                    if complete {
+                        self.counts.resolve_one(l);
+                    }
+                    self.covered(l)
+                };
+                if covered {
+                    self.counts.release(l);
+                    skipped.push(self.units[l].clone());
+                    // A skipped tile never supplies its own validity evidence.
+                    let r = self.dag.tiles()[l].spec.valid_rect;
+                    self.invalid[l] = Some(Rect::new(0, 0, r.width(), r.height()));
+                    events.push((l, true, true));
+                } else if !self.counts.waiting(l) {
+                    for pos in self.units[l].clone() {
+                        self.released.push(pos);
+                        for dep in &plan.units[pos].deps {
+                            let key = dep.block;
+                            let start = (key.source, plan.blocks[&key].offset);
+                            if let Some(aliases) = self.blocked.get_mut(&start) {
+                                aliases.remove(&key);
+                                if aliases.is_empty() {
+                                    self.blocked.remove(&start);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        skipped
+    }
+
+    pub fn allows_gap(&self, source: SourceId, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        let earliest = start.saturating_sub(self.max_block_len);
+        !self
+            .blocked
+            .range((source, earliest)..(source, end))
+            .any(|(_, ends)| ends.values().any(|&e| e > start))
+    }
+}

@@ -7,20 +7,13 @@ use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, TileLocation};
-use rg_core::{BlockKey, PixelFormat, Rect, SourceId, TileCoord, UnitId};
+use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 
-mod camera;
-mod cover;
 pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel, MeshTopology,
     MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
     plan_native_view_with_residency,
-};
-mod mosaic;
-pub use mosaic::{
-    MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner, MosaicReady, MosaicResidency,
-    MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder, ScreenMask, Step, StepOutcome,
 };
 mod native;
 mod warp;

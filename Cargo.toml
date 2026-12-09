@@ -9,6 +9,7 @@ members = [
     "crates/rg-kernel",
     "crates/rg-mesh",
     "crates/rg-plan",
+    "crates/rg-mosaic",
     "crates/rg-transport",
     "crates/rg-exec",
     "crates/rg-wasm",
@@ -30,6 +31,7 @@ rg-expr = { path = "crates/rg-expr" }
 rg-kernel = { path = "crates/rg-kernel" }
 rg-mesh = { path = "crates/rg-mesh" }
 rg-plan = { path = "crates/rg-plan" }
+rg-mosaic = { path = "crates/rg-mosaic" }
 rg-transport = { path = "crates/rg-transport" }
 rg-exec = { path = "crates/rg-exec" }
 rg-wasm = { path = "crates/rg-wasm" }

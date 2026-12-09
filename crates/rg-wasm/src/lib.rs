@@ -668,13 +668,13 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
                 (!bounds.iter().all(|v| v.is_nan())).then_some(bounds)
             });
             let (group, tail) = inputs.split_at(count as usize);
-            scenes.push(rg_plan::MosaicScene {
+            scenes.push(rg_mosaic::MosaicScene {
                 inputs: group.to_vec(),
                 bounds,
             });
             inputs = tail;
         }
-        let mut resident = rg_plan::MosaicResidency::new();
+        let mut resident = rg_mosaic::MosaicResidency::new();
         for key in unsafe { ffi_bytes(have.cast(), n_have as usize, 16) }?.chunks_exact(16) {
             let id = u32::from_le_bytes(key[..4].try_into().unwrap());
             let scene = scenes.get(id as usize).ok_or("invalid resident scene")?;

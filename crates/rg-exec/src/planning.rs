@@ -81,10 +81,10 @@ impl Engine {
                 // Budgeted steps: one scene fit, then (with analytics) a couple
                 // of tiles of masks, then the overlap DAG. An unfinished step
                 // parks the planner in `q.staged` and the poll yields.
-                let ready: Result<Option<rg_plan::MosaicReady>, PlanError> = 'step: {
+                let ready: Result<Option<rg_mosaic::MosaicReady>, PlanError> = 'step: {
                     let mut planner = match stage.staged.take() {
                         Some(StagedView::Mosaic(planner)) => planner,
-                        _ => match rg_plan::MosaicPlanner::new(
+                        _ => match rg_mosaic::MosaicPlanner::new(
                             scenes,
                             *camera,
                             self.native_gpu_bytes,
@@ -118,7 +118,7 @@ impl Engine {
                     Ok(outcome.ready)
                 };
                 ready.and_then(|ready| {
-                    let Some(rg_plan::MosaicReady {
+                    let Some(rg_mosaic::MosaicReady {
                         layout,
                         masks,
                         overlap: dag,

@@ -11,6 +11,7 @@ rg-format.workspace = true
 rg-expr.workspace = true
 rg-kernel.workspace = true
 rg-plan.workspace = true
+rg-mosaic.workspace = true
 rg-exec.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-raster.workspace = true

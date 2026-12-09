@@ -1,5 +1,9 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
-use super::*;
+use rg_mesh::*;
+use rg_plan::*;
+use cogzilla_tiff::CogIndex;
+use rg_core::{PixelFormat, SourceId, TileCoord};
+use std::collections::{BTreeMap, BTreeSet};
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 mod overlap;
 use crate::cover::{Conservativeness, OcclusionRule, Seam, SeamEdges, gutter_reach, mesh_box};
@@ -58,9 +62,9 @@ impl MosaicView {
     /// and a painter scene index appended to each tile record (84 bytes).
     pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
         assert_eq!(scenes.len(), self.tiles.len());
-        camera::pack_records(
+        rg_mesh::pack_records(
             &self.tiles,
-            camera::PackHeader {
+            rg_mesh::PackHeader {
                 mesh_cells: self.mesh_cells,
                 max_err_micro_px: self.max_err_micro_px,
                 row_streaming: self.row_streaming,
@@ -290,7 +294,7 @@ struct UpperViews<'a> {
     same: Vec<bool>,
 }
 
-impl camera::MeshOcclusion for UpperViews<'_> {
+impl rg_mesh::MeshOcclusion for UpperViews<'_> {
     fn hidden(&self, tile: &TileMesh) -> bool {
         self.upper
             .iter()
@@ -374,18 +378,18 @@ fn build_scene(
     let culling = upper
         .iter()
         .any(|s| s.coverage.is_some())
-        .then_some(&occluders as &dyn camera::MeshOcclusion);
+        .then_some(&occluders as &dyn rg_mesh::MeshOcclusion);
     // A resident overview of this scene can stand in for its underlay.
     let resident: Vec<_> = have
         .get(&scene.inputs)
         .map_or_else(Vec::new, |keys| keys.iter().copied().collect());
-    let (view, rank, scales) = camera::plan_native_view_from_rank(
+    let (view, rank, scales) = rg_mesh::plan_native_view_from_rank(
         sources,
         &scene.inputs,
         camera,
         gpu,
         &resident,
-        camera::RankRange {
+        rg_mesh::RankRange {
             min: min_rank,
             max_inclusive: max_rank,
         },
@@ -663,7 +667,7 @@ type ExcludeOccluded = fn(
     &CogIndex,
     u16,
     Camera3857,
-    &[&camera::Occluder],
+    &[&crate::occlusion::Occluder],
 ) -> Result<ClipMask, PlanError>;
 
 /// Viewport geometry for every visible scene, in painter order.
@@ -692,7 +696,7 @@ impl MosaicLayout {
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
     ) -> Result<Vec<ClipMask>, PlanError> {
-        self.clip_masks_with(camera, sources, scenes, camera::exclude_occluded)
+        self.clip_masks_with(camera, sources, scenes, crate::occlusion::exclude_occluded)
     }
 
     fn clip_masks_with(
@@ -790,7 +794,7 @@ pub struct MosaicMasks {
     camera: Camera3857,
     /// Painter scene and manifest tile range of each run of tiles.
     groups: Vec<(usize, Range<usize>)>,
-    occluders: Vec<Option<camera::Occluder>>,
+    occluders: Vec<Option<crate::occlusion::Occluder>>,
     group: usize,
     tile: usize,
     masks: Vec<ClipMask>,
@@ -807,7 +811,7 @@ impl MosaicMasks {
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
     ) -> Result<Self, PlanError> {
-        Self::with(layout, camera, sources, scenes, camera::exclude_occluded)
+        Self::with(layout, camera, sources, scenes, crate::occlusion::exclude_occluded)
     }
 
     fn with(
@@ -827,7 +831,7 @@ impl MosaicMasks {
         let occluders = groups
             .iter()
             .map(|(id, range)| {
-                camera::Occluder::new(
+                crate::occlusion::Occluder::new(
                     &sources[&scenes[*id].inputs[0].source],
                     &layout.view.tiles[range.clone()],
                     camera,
@@ -881,7 +885,7 @@ impl MosaicMasks {
         let step = self.tile..(self.tile + MASK_TILES_PER_STEP).min(group_len);
         let resolved_ifd = layout.resolved[&id];
         let (scene, points) =
-            camera::clip_masks(&tiles[step.clone()], resolved_ifd, self.camera, cog)?;
+            rg_mesh::clip_masks(&tiles[step.clone()], resolved_ifd, self.camera, cog)?;
         self.proj_points += points;
         self.last_cost = tiles_area(&tiles[step.clone()]);
         for (mask, mesh) in scene.into_iter().zip(&tiles[step.clone()]) {
@@ -1135,6 +1139,8 @@ impl MosaicPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cogzilla_proj::CrsModel;
+    use cogzilla_raster::Affine2D;
     use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
     use std::ops::Range;
 
@@ -1226,7 +1232,7 @@ mod tests {
                 camera,
                 &sources,
                 &scenes,
-                camera::exclude_occluded_reference,
+                crate::occlusion::exclude_occluded_reference,
             )
             .unwrap();
         assert_eq!(a.len(), b.len());
@@ -1458,7 +1464,9 @@ mod tests {
 /// not cull the neighbour, even though it covers the first texel.
 #[test]
 fn culling_uses_minification_aware_gutter_reach() {
-    use crate::{MeshVertex, NativeTileSpec};
+    use rg_core::Rect;
+    use rg_mesh::MeshVertex;
+    use rg_plan::NativeTileSpec;
     let vertex = |x: f32, y: f32, u: f32, v: f32| MeshVertex {
         off_hi: [x, y],
         off_lo: [0.; 2],
@@ -1532,6 +1540,6 @@ fn culling_uses_minification_aware_gutter_reach() {
         upper: std::slice::from_ref(&upper),
         same: vec![false],
     };
-    use camera::MeshOcclusion;
+    use rg_mesh::MeshOcclusion;
     assert!(occluders.needs_gutter(&tile, -1, 0));
 }

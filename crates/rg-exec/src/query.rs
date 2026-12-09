@@ -66,11 +66,11 @@ impl QueryProgram {
 /// because the masks are built from the identical published layout.
 ///
 /// Mosaic planning is additionally incremental: each poll performs at most
-/// one scene fit ([`rg_plan::MosaicFit`]) or a couple of tiles of masks
-/// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
+/// one scene fit ([`rg_mosaic::MosaicFit`]) or a couple of tiles of masks
+/// ([`rg_mosaic::MosaicMasks`]), returning `Action::Yield` in between, so no
 /// single poll grows with the number of overlapping scenes.
 pub(crate) enum StagedView {
-    Mosaic(rg_plan::MosaicPlanner),
+    Mosaic(rg_mosaic::MosaicPlanner),
     Camera(rg_plan::NativeView),
 }
 
@@ -416,6 +416,12 @@ impl Liveness {
 impl Default for UnitTable {
     fn default() -> Self {
         Self::new(0, false, 0)
+    }
+}
+
+impl rg_mosaic::StripProgress for UnitTable {
+    fn strips_left(&self, tile_id: u32) -> u32 {
+        UnitTable::strips_left(self, tile_id)
     }
 }
 
@@ -1221,7 +1227,7 @@ impl Engine {
 
     /// Mosaic analytics count each visible fine pixel center once, for the
     /// topmost scene whose raster footprint contains it (see
-    /// [`rg_plan::MosaicLayout::clip_masks`]), reduced in painter order.
+    /// [`rg_mosaic::MosaicLayout::clip_masks`]), reduced in painter order.
     pub fn submit_native_mosaic_with_sketch(
         &mut self,
         scenes: Vec<MosaicScene>,

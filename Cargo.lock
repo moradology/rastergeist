@@ -202,6 +202,7 @@ dependencies = [
  "rg-format",
  "rg-georef",
  "rg-kernel",
+ "rg-mosaic",
  "rg-plan",
  "rg-transport",
  "thiserror",
@@ -262,6 +263,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rg-mosaic"
+version = "0.1.0"
+dependencies = [
+ "cogzilla-codec",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "rg-core",
+ "rg-georef",
+ "rg-mesh",
+ "rg-plan",
+ "thiserror",
+]
+
+[[package]]
 name = "rg-plan"
 version = "0.1.0"
 dependencies = [
@@ -288,6 +304,7 @@ dependencies = [
  "rg-expr",
  "rg-format",
  "rg-kernel",
+ "rg-mosaic",
  "rg-plan",
  "rg-wasm",
 ]
@@ -309,6 +326,7 @@ dependencies = [
  "rg-exec",
  "rg-expr",
  "rg-kernel",
+ "rg-mosaic",
  "rg-plan",
 ]
 

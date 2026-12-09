@@ -829,7 +829,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rg_plan::{MeshLevel, MosaicPlan};
+    use rg_mosaic::MosaicPlan;
+    use rg_plan::MeshLevel;
     use std::sync::OnceLock;
 
     fn fixtures() -> &'static (Vec<MosaicFixture>, Camera3857) {
@@ -1346,7 +1347,7 @@ mod tests {
         assert_eq!(levels(&tight), [1, 2]);
         let mut pinned = scenes.clone();
         pinned[1].inputs[0] = InputBinding::fixed(edge.source_id, 2, 0);
-        let build_pinned = |scenes: &[rg_plan::MosaicScene], camera| {
+        let build_pinned = |scenes: &[rg_mosaic::MosaicScene], camera| {
             MosaicPlan::build(
                 &src,
                 scenes,

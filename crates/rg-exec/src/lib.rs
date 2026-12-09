@@ -37,7 +37,8 @@ use query::{
 };
 mod coverage;
 mod sources;
-use coverage::{MosaicFrontier, ValidityCache};
+use coverage::ValidityCache;
+use rg_mosaic::MosaicFrontier;
 mod first_paint;
 
 mod inspect;
@@ -51,7 +52,8 @@ mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::QueryExit;
-pub use rg_plan::{Camera3857, MosaicResidency, MosaicScene, NativeTileSpec};
+pub use rg_mosaic::{MosaicResidency, MosaicScene};
+pub use rg_plan::{Camera3857, NativeTileSpec};
 pub use rg_transport::{
     CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
     coalesce_block_ranges_where, optimize_block_ranges,
