@@ -157,7 +157,8 @@ impl Engine {
                             coarse_units,
                         );
                         if let Some(f) = &mut q.frontier {
-                            preloaded = f.preload(&plan);
+                            // No strip has executed yet: every tile's count is its full size.
+                            preloaded = f.preload(&plan, &crate::query::UnitTable::for_plan(&plan, false, 0));
                         }
                     }
                     manifest.get_or_insert((0, None));
@@ -380,9 +381,6 @@ impl Engine {
         for (key, pb) in &plan.blocks {
             if q.prioritize_levels {
                 q.physical_offsets.insert((key.source, pb.offset));
-            }
-            if let Some(cb) = self.blocks.get_mut(key) {
-                cb.remaining_uses = pb.total_uses;
             }
         }
         q.install_plan(plan);

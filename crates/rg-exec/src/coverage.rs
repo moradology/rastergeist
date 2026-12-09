@@ -1,4 +1,5 @@
 //! Per-query mosaic frontier and validity from the emitted R32UI strips.
+use crate::query::UnitTable;
 use crate::cache::{Budget, Limits, TileCache};
 use rg_core::{BlockKey, Rect, SourceId, TileCoord, r32ui};
 use rg_expr::Program;
@@ -126,7 +127,6 @@ pub(super) struct MosaicFrontier {
     dag: Arc<OverlapDag>,
     counts: FrontierCounts,
     units: Vec<Range<usize>>,
-    strips_left: Vec<usize>,
     invalid: Vec<Option<Rect>>,
     layers: BTreeMap<(usize, MeshLevel), CoverageLayer>,
     /// Plan positions released for admission and not yet drained by [`Self::take_released`].
@@ -136,10 +136,6 @@ pub(super) struct MosaicFrontier {
     // Each offset bucket counts aliases separately so one release cannot un-fence another block.
     blocked: BTreeMap<(SourceId, u64), BTreeMap<BlockKey, u64>>,
     max_block_len: u64,
-    pub uses: BTreeMap<BlockKey, u32>,
-    /// Positions of units that will never execute. The unit table owns the
-    /// lifecycle; this copy answers `cancelled`/`completed` without it.
-    skipped: BTreeSet<usize>,
     /// Recorded validity of resident textures that stream nothing.
     known: Vec<Option<Option<Rect>>>,
 }
@@ -238,11 +234,6 @@ impl MosaicFrontier {
                 }
             }
         }
-        let uses: BTreeMap<_, _> = plan
-            .blocks
-            .iter()
-            .map(|(&k, p)| (k, p.total_uses))
-            .collect();
         for (t, r) in units.iter().enumerate() {
             if !counts.waiting(t) {
                 ready.extend(r.clone());
@@ -269,7 +260,6 @@ impl MosaicFrontier {
         Some(Self {
             blocked,
             max_block_len,
-            strips_left: units.iter().map(Range::len).collect(),
             layers,
             invalid: vec![None; n],
             dag,
@@ -278,8 +268,6 @@ impl MosaicFrontier {
             released: ready.into_iter().collect(),
             #[cfg(test)]
             released_log: BTreeSet::new(),
-            skipped: BTreeSet::new(),
-            uses,
             known,
         })
     }
@@ -292,10 +280,6 @@ impl MosaicFrontier {
         out
     }
 
-    pub fn mark_skipped(&mut self, pos: usize) {
-        self.skipped.insert(pos);
-    }
-
     /// Every position released so far (tests).
     #[cfg(test)]
     fn ready_set(&mut self) -> BTreeSet<usize> {
@@ -305,7 +289,7 @@ impl MosaicFrontier {
 
     /// Apply the recorded validity of resident textures. Returns the unit
     /// ranges this already proves hidden.
-    pub fn preload(&mut self, plan: &Plan) -> Vec<Range<usize>> {
+    pub fn preload(&mut self, plan: &Plan, table: &UnitTable) -> Vec<Range<usize>> {
         let mut events = Vec::new();
         for t in 0..self.known.len() {
             let Some(invalid) = self.known[t] else {
@@ -326,25 +310,29 @@ impl MosaicFrontier {
             }
             events.push((t, true, true));
         }
-        self.propagate(events, plan)
+        self.propagate(events, plan, table)
     }
 
-    /// Invalid-texel bounds of a tile whose every strip was observed in this
-    /// query, for reuse once its texture is resident.
-    /// Every consumer of the block was cancelled. A block that fed an executed
-    /// unit stays live until its GET is validated, even at zero remaining uses.
-    pub fn cancelled(&self, plan: &Plan, key: &BlockKey) -> bool {
-        plan.blocks
-            .get(key)
-            .is_some_and(|b| b.use_positions.iter().all(|p| self.skipped.contains(p)))
+    /// Strips of frontier tile `t` not yet executed. Tiles that stream
+    /// nothing in this query have none.
+    fn strips_left(&self, t: usize, table: &UnitTable) -> u32 {
+        if self.units[t].is_empty() {
+            0
+        } else {
+            table.strips_left(t as u32)
+        }
     }
 
-    pub fn completed(&self, t: usize) -> Option<(usize, rg_plan::NativeTileSpec, Option<Rect>)> {
+    /// Tile `t` with its scene, spec and invalid bounds once every strip has
+    /// executed. A tile with a skipped strip never completes.
+    pub fn completed(
+        &self,
+        t: usize,
+        table: &UnitTable,
+    ) -> Option<(usize, rg_plan::NativeTileSpec, Option<Rect>)> {
         let tile = &self.dag.tiles()[t];
-        (!self.units[t].is_empty()
-            && self.strips_left[t] == 0
-            && !self.skipped.contains(&self.units[t].start))
-        .then_some((tile.scene, tile.spec, self.invalid[t]))
+        (!self.units[t].is_empty() && self.strips_left(t, table) == 0)
+            .then_some((tile.scene, tile.spec, self.invalid[t]))
     }
 
     fn covered(&self, lower: usize) -> bool {
@@ -364,7 +352,7 @@ impl MosaicFrontier {
 
     /// Some(true) certifies a complete scene witness, Some(false) releases
     /// the tile once every candidate has failed, and None waits for more data.
-    fn exact_coverage(&self, lower: usize) -> Option<bool> {
+    fn exact_coverage(&self, lower: usize, table: &UnitTable) -> Option<bool> {
         let mut pending = false;
         for region in self.dag.exact(lower) {
             let mut viable = region
@@ -379,15 +367,25 @@ impl MosaicFrontier {
             if viable.peek().is_none() {
                 return Some(false);
             }
-            pending |= !viable.any(|u| self.strips_left[u] == 0);
+            pending |= !viable.any(|u| self.strips_left(u, table) == 0);
         }
         (!pending).then_some(true)
     }
 
     /// Return the unit ranges whose last predecessor just resolved and whose
     /// entire expanded footprint now has a strictly higher coverage witness.
-    pub fn observe(&mut self, t: usize, r: Rect, data: &[u8], plan: &Plan) -> Vec<Range<usize>> {
+    ///
+    /// The unit table has already counted this strip as done.
+    pub fn observe(
+        &mut self,
+        t: usize,
+        r: Rect,
+        data: &[u8],
+        plan: &Plan,
+        table: &UnitTable,
+    ) -> Vec<Range<usize>> {
         let tile = &self.dag.tiles()[t];
+        let complete = self.strips_left(t, table) == 0;
         let layer = self.layers.get_mut(&(tile.scene, tile.level));
         let mut invalid: Option<Rect> = None;
         // Search both ends of each row, including the last pixel of the last strip.
@@ -418,8 +416,6 @@ impl MosaicFrontier {
                 bounds.y1.max(r.y1),
             );
         }
-        self.strips_left[t] -= 1;
-        let complete = self.strips_left[t] == 0;
         if let Some(layer) = layer {
             let bad = invalid
                 .map(|rect| tile.invalid_cells(rect))
@@ -427,7 +423,7 @@ impl MosaicFrontier {
             let interior = self.dag.interior(tile.scene, tile.level).unwrap();
             layer.arrive(interior, &tile.invalid_cells(r), &bad);
         }
-        self.propagate(vec![(t, invalid.is_some() || complete, complete)], plan)
+        self.propagate(vec![(t, invalid.is_some() || complete, complete)], plan, table)
     }
 
     /// Resolve successors after `(tile, exact evidence changed, complete)` events.
@@ -435,6 +431,7 @@ impl MosaicFrontier {
         &mut self,
         mut events: Vec<(usize, bool, bool)>,
         plan: &Plan,
+        table: &UnitTable,
     ) -> Vec<Range<usize>> {
         let mut skipped = Vec::new();
         while let Some((upper, exact_changed, complete)) = events.pop() {
@@ -446,7 +443,7 @@ impl MosaicFrontier {
                     if !exact_changed {
                         continue;
                     }
-                    let Some(covered) = self.exact_coverage(l) else {
+                    let Some(covered) = self.exact_coverage(l, table) else {
                         continue;
                     };
                     self.counts.release(l);
@@ -459,7 +456,6 @@ impl MosaicFrontier {
                 };
                 if covered {
                     self.counts.release(l);
-                    self.skipped.extend(self.units[l].clone());
                     skipped.push(self.units[l].clone());
                     // A skipped tile never supplies its own validity evidence.
                     let r = self.dag.tiles()[l].spec.valid_rect;
@@ -607,13 +603,15 @@ mod tests {
 
     fn finish_top(f: &mut MosaicFrontier, plan: &Plan, pinhole: bool) -> Vec<Range<usize>> {
         let mut skipped = vec![];
+        let mut table = UnitTable::for_plan(plan, false, 0);
         for (i, unit) in plan.units[4..].iter().enumerate() {
+            table.force(4 + i, crate::query::UnitState::Done);
             let mut data = VALID.repeat(64 * 32);
             if i == 0 && pinhole {
                 let pixel = (12 * 64 + 12) * 4;
                 data[pixel..pixel + 4].fill(0);
             }
-            skipped.extend(f.observe(4, unit.output_rect, &data, plan));
+            skipped.extend(f.observe(4, unit.output_rect, &data, plan, &table));
 
             if i == 0 {
                 assert!(!f.ready_set().contains(&0) && !f.ready_set().contains(&1));
@@ -650,11 +648,14 @@ mod tests {
         let mut first = new(None);
         assert!(pinned.ready_set().contains(&1));
         assert_eq!(finish_top(&mut first, &plan, false), vec![0..1, 1..2]);
+        let mut table = UnitTable::for_plan(&plan, false, 0);
         let skipped: Vec<_> = plan.units[4..]
             .iter()
-            .flat_map(|u| {
+            .enumerate()
+            .flat_map(|(i, u)| {
+                table.force(4 + i, crate::query::UnitState::Done);
                 let data = VALID.repeat(u.output_rect.area() as usize);
-                pinned.observe(4, u.output_rect, &data, &plan)
+                pinned.observe(4, u.output_rect, &data, &plan, &table)
             })
             .collect();
         assert_eq!(skipped, [0..1]);
@@ -707,14 +708,16 @@ mod tests {
             let (frontier, plan) = make_fixture(MeshLevel::Fine, MeshLevel::Fine, true);
             let mut f = frontier.unwrap();
             assert!(!f.dag.exact(0).is_empty() && !f.ready_set().contains(&0));
-            for unit in &plan.units[4..] {
+            let mut table = UnitTable::for_plan(&plan, false, 0);
+            for (i, unit) in plan.units[4..].iter().enumerate() {
+                table.force(4 + i, crate::query::UnitState::Done);
                 let r = unit.output_rect;
                 let mut data = VALID.repeat(r.area() as usize);
                 if (r.y0..r.y1).contains(&y) {
                     let i = ((y - r.y0) * r.width() + x) as usize * 4;
                     data[i..i + 4].fill(0);
                 }
-                let skipped = f.observe(4, r, &data, &plan);
+                let skipped = f.observe(4, r, &data, &plan, &table);
                 assert!(!skipped.iter().any(|s| s.contains(&0)));
                 assert_eq!(f.ready_set().contains(&0), y < r.y1);
             }
@@ -763,13 +766,13 @@ mod tests {
         let known = |t| (t == 4).then_some(None);
         let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
         assert!(!f.ready_set().contains(&0) && !f.ready_set().contains(&1));
-        assert_eq!(f.preload(&plan), vec![1..2, 0..1]);
-        assert_eq!(f.completed(4), None);
+        assert_eq!(f.preload(&plan, &UnitTable::for_plan(&plan, false, 0)), vec![1..2, 0..1]);
+        assert_eq!(f.completed(4, &UnitTable::for_plan(&plan, false, 0)), None);
         // A pinhole recorded in the resident texture keeps its lower tile.
         let (dag, _) = make_dag(fine, fine, false);
         let known = |t| (t == 4).then_some(Some(Rect::new(12, 12, 13, 13)));
         let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
-        assert_eq!(f.preload(&plan), vec![1..2]);
+        assert_eq!(f.preload(&plan, &UnitTable::for_plan(&plan, false, 0)), vec![1..2]);
         assert!(f.ready_set().contains(&0));
     }
 
@@ -898,12 +901,11 @@ mod tests {
         };
         engine.submit_native_mosaic(vec![], camera, program, BTreeMap::new());
         let q = engine.query.as_mut().unwrap();
-        let mut f = frontier.unwrap();
-        // The upper unit already executed with every row it needed.
-        f.uses = [(key, 1)].into();
-        f.skipped.insert(0);
+        let f = frontier.unwrap();
         q.frontier = Some(f);
         q.install_plan(plan);
+        // The upper unit already executed with every row it needed.
+        q.units.force(4, crate::query::UnitState::Done);
         let id = FetchId(7);
         engine.fetches.insert(
             id,
@@ -962,8 +964,7 @@ mod tests {
         };
         engine.submit_native_mosaic(vec![], camera, program, BTreeMap::new());
         let q = engine.query.as_mut().unwrap();
-        let mut f = frontier.unwrap();
-        f.uses = [(key, 2)].into();
+        let f = frontier.unwrap();
         q.frontier = Some(f);
         q.install_plan(plan);
         engine.skip_units(vec![0..1]);
@@ -982,7 +983,6 @@ mod tests {
                     allocated_bytes: 1,
                 },
                 pins: 0,
-                remaining_uses: 1,
                 last_touch: 0,
             },
         );
@@ -1013,7 +1013,7 @@ mod tests {
             BTreeMap::new(),
         );
         let q = engine.query.as_mut().unwrap();
-        let mut f = frontier.unwrap();
+        let f = frontier.unwrap();
         let keys = [0, 1, 2, 3].map(|block_idx| BlockKey {
             source: SourceId(1),
             ifd: 0,
@@ -1041,7 +1041,6 @@ mod tests {
         }
         // A finished block can still have a live consumer. Only unfinished
         // blocks determine whether more bytes are needed from this response.
-        f.uses = keys.map(|key| (key, 1)).into();
         q.frontier = Some(f);
         q.install_plan(plan);
         let coalesced = |start, cursor, end, blocks: &[BlockKey], finished: Vec<bool>| {
@@ -1099,5 +1098,34 @@ mod tests {
         assert!(q.failed.is_none());
         assert_eq!(q.stats.bytes_ingested_blocks, 5);
         assert!(engine.pending_actions.is_empty());
+    }
+
+    #[test]
+    fn out_of_order_strips_never_complete_a_half_drawn_tile() {
+        use crate::query::UnitState;
+        use crate::{Config, Engine};
+        let (_, plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
+        let strips = 4..plan.units.len();
+        assert!(strips.len() > 1);
+        let mut engine = Engine::new(Config::default());
+        let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        let camera = Camera3857 {
+            bounds: [0., 0., 100., 100.],
+            width: 100,
+            height: 100,
+        };
+        engine.submit_native_mosaic(vec![], camera, program, BTreeMap::new());
+        engine.query.as_mut().unwrap().install_plan(plan);
+        // The bottom strip lands first, then every other strip but one.
+        let order: Vec<_> = strips.clone().rev().collect();
+        for &pos in &order[..order.len() - 1] {
+            engine.query.as_mut().unwrap().units.force(pos, UnitState::Done);
+            assert!(!engine.completed_native_tiles().any(|t| t == 4));
+        }
+        let q = engine.query.as_mut().unwrap();
+        assert_eq!(q.units.strips_left(4), 1);
+        q.units.force(*order.last().unwrap(), UnitState::Done);
+        assert_eq!(q.units.strips_left(4), 0);
+        assert!(engine.completed_native_tiles().any(|t| t == 4));
     }
 }

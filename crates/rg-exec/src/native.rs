@@ -181,19 +181,21 @@ impl HistogramCache {
 #[derive(Default)]
 struct TileReduction {
     hist: Option<Arc<TileAnalytics>>,
-    next_y: u32,
-    pending: BTreeMap<u32, (u32, TileAnalytics)>,
+    /// Strips by first row, held until the tile's `strips_left` reaches zero
+    /// and then merged in row order so the reduction is order-independent.
+    pending: BTreeMap<u32, TileAnalytics>,
     cache_full: bool,
 }
 
 impl TileReduction {
-    fn append(&mut self, end: u32, strip: TileAnalytics) {
-        if let Some(total) = &mut self.hist {
-            Arc::make_mut(total).merge(&strip);
-        } else {
-            self.hist = Some(Arc::new(strip));
+    fn fold_pending(&mut self) {
+        for strip in std::mem::take(&mut self.pending).into_values() {
+            if let Some(total) = &mut self.hist {
+                Arc::make_mut(total).merge(&strip);
+            } else {
+                self.hist = Some(Arc::new(strip));
+            }
         }
-        self.next_y = end;
     }
 }
 
@@ -252,12 +254,14 @@ impl NativeHistogram {
         }
     }
 
+    /// `strips_left` is the tile's count of strips still unexecuted, from
+    /// the unit table, after this one.
     pub(super) fn add_strip(
         &mut self,
         tile: NativeTileSpec,
         y0: u32,
-        y1: u32,
         partial: TileAnalytics,
+        strips_left: u32,
     ) {
         let group = self.groups[tile.tile_id as usize];
         let sum = self
@@ -267,19 +271,17 @@ impl NativeHistogram {
                 cache_full: matches!(self.masks[tile.tile_id as usize], ClipMask::Full),
                 ..Default::default()
             });
-        if y0 != sum.next_y {
-            sum.pending.insert(y0, (y1, partial));
-            return;
-        }
-        sum.append(y1, partial);
-        while let Some((end, strip)) = sum.pending.remove(&sum.next_y) {
-            sum.append(end, strip);
+        sum.pending.insert(y0, partial);
+        if strips_left == 0 {
+            sum.fold_pending();
         }
     }
 
     pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut TileAnalytics) {
         for ((group, RowMajor(key)), tile) in self.sums {
+            let mut tile = tile;
             debug_assert!(tile.pending.is_empty());
+            tile.fold_pending();
             let hist = tile.hist.expect("tile has a complete row sequence");
             merged.merge(&hist);
             if tile.cache_full
@@ -491,17 +493,17 @@ mod tests {
         };
         let mut cache = HistogramCache::default();
         let mut native = NativeHistogram::new(vec![ClipMask::Full], &[t], &mut cache, None);
-        for (y, v) in [(3, 1.), (2, -1e25), (0, 1e25), (1, 1.)] {
+        for (i, (y, v)) in [(3, 1.), (2, -1e25), (0, 1e25), (1, 1.)].into_iter().enumerate() {
             let mut h = Histogram::new(0., 1., 1);
             h.sum = v;
             native.add_strip(
                 t,
                 y,
-                y + 1,
                 TileAnalytics {
                     histogram: Some(h),
                     ..Default::default()
                 },
+                3 - i as u32,
             );
         }
         let mut h = TileAnalytics {
@@ -592,7 +594,7 @@ mod tests {
         assert!(cache.lookup((a, tile(0))).is_none());
         assert!(cache.layers.contains_key(&a));
         // So the live reduction can still publish into it.
-        native.add_strip(fresh, 0, 1, analytics());
+        native.add_strip(fresh, 0, analytics(), 0);
         native.finish(&mut cache, &mut analytics());
         assert!(cache.lookup((a, tile(1))).is_some());
         assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);

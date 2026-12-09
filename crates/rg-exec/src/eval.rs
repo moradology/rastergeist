@@ -362,14 +362,14 @@ impl Engine {
 
         // Unpin & decrement exact liveness. Completed blocks stay warm in the engine-wide LRU
         // cache when `cfg.retain_warm == true` (evicted only under arena pressure by `evict_for`).
+        // `Done` consumes this unit's uses in the liveness ledger, so residency
+        // below already sees them gone.
+        if let Some(q) = self.query.as_mut() {
+            q.units.transition(unit_pos, UnitState::Done);
+        }
         for key in deps_keys {
-            if let Some(f) = self.query.as_mut().and_then(|q| q.frontier.as_mut()) {
-                let uses = f.uses.get_mut(&key).unwrap();
-                *uses = uses.saturating_sub(1);
-            }
             if let Some(cb) = self.blocks.get_mut(&key) {
                 cb.pins = cb.pins.saturating_sub(1);
-                cb.remaining_uses = cb.remaining_uses.saturating_sub(1);
                 self.tick += 1;
                 cb.last_touch = self.tick;
             }
@@ -379,7 +379,6 @@ impl Engine {
         }
 
         if let Some(q) = self.query.as_mut() {
-            q.units.transition(unit_pos, UnitState::Done);
             if q.units.none_live() {
                 q.largest_admitted_output = 0;
             }
@@ -389,11 +388,11 @@ impl Engine {
                 native.add_strip(
                     t,
                     out_rect.y0,
-                    out_rect.y1,
                     TileAnalytics {
                         histogram: unit_hist,
                         sketch,
                     },
+                    q.units.strips_left(t.tile_id),
                 );
             } else if let Some(h) = unit_hist {
                 q.hist_partials.insert(unit_id, h);
@@ -413,9 +412,9 @@ impl Engine {
             let q = self.query.as_mut()?;
             if let (Some(f), Some(plan)) = (&mut q.frontier, &q.plan) {
                 let t = tile.tile_id as usize;
-                let skipped = f.observe(t, out_rect, &data, plan);
+                let skipped = f.observe(t, out_rect, &data, plan, &q.units);
                 if let (Some((scene, spec, invalid)), Target::Mosaic { scenes, .. }, Some(program)) =
-                    (f.completed(t), &q.target, q.program.scalar())
+                    (f.completed(t, &q.units), &q.target, q.program.scalar())
                 {
                     self.validity
                         .insert(&scenes[scene].inputs, program, spec.coord(), invalid);

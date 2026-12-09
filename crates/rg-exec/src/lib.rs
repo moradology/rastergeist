@@ -610,7 +610,7 @@ impl Engine {
                     let t = u.native_tile()?;
                     (!u.histogram_only()
                         && u.output_rect.y1 == t.valid_rect.height()
-                        && q.units.state(u.id.0 as usize) == UnitState::Done
+                        && q.units.strips_left(t.tile_id) == 0
                         && u.deps.iter().all(|d| {
                             self.blocks
                                 .get(&d.block)

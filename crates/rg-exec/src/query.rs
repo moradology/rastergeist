@@ -129,7 +129,7 @@ impl ActiveQuery {
             "unit ids are plan positions"
         );
         let ordered = matches!(self.target, Target::Camera { .. } | Target::Mosaic { .. });
-        let mut units = UnitTable::new(plan.units.len(), ordered, self.underlay_units);
+        let mut units = UnitTable::for_plan(&plan, ordered, self.underlay_units);
         match &mut self.frontier {
             Some(f) => {
                 for pos in f.take_released() {
@@ -186,6 +186,77 @@ pub(crate) struct UnitTable {
     done: usize,
     resolved: usize,
     resolved_coarse: usize,
+    liveness: Liveness,
+    /// Native tile of each unit (histogram-only units included).
+    unit_tiles: Vec<Option<u32>>,
+    /// Strips of each native tile not yet `Done`. The single completion
+    /// count: skipped strips never decrement it, so a tile with a skipped
+    /// strip is never complete.
+    strips_left: BTreeMap<u32, u32>,
+}
+
+/// Outstanding and executed uses of one block.
+#[derive(Clone, Copy, Default)]
+struct Uses {
+    /// Planned uses neither `Done` nor `Skipped`.
+    remaining: u32,
+    /// Uses that executed.
+    executed: u32,
+}
+
+/// Remaining uses of every planned block. Only [`UnitTable::transition`]
+/// mutates it (`Done` and `Skipped` consume a use), so block residency,
+/// admission and GET truncation all read one count.
+#[derive(Default)]
+pub(crate) struct Liveness {
+    unit_keys: Vec<BTreeSet<BlockKey>>,
+    uses: BTreeMap<BlockKey, Uses>,
+}
+
+impl Liveness {
+    fn new(plan: &Plan) -> Self {
+        Self {
+            unit_keys: plan.units.iter().map(|u| u.block_keys()).collect(),
+            uses: plan
+                .blocks
+                .iter()
+                .map(|(&k, p)| {
+                    (
+                        k,
+                        Uses {
+                            remaining: p.total_uses,
+                            executed: 0,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Unexecuted, uncancelled uses of `key`.
+    pub(crate) fn remaining(&self, key: &BlockKey) -> u32 {
+        self.uses.get(key).map_or(0, |u| u.remaining)
+    }
+
+    /// Every consumer of the block was cancelled. A block that fed an executed
+    /// unit stays live until its GET is validated, even at zero remaining uses.
+    pub(crate) fn cancelled(&self, key: &BlockKey) -> bool {
+        self.uses
+            .get(key)
+            .is_some_and(|u| u.remaining == 0 && u.executed == 0)
+    }
+
+    fn consume(&mut self, pos: usize, executed: bool) {
+        let Some(keys) = self.unit_keys.get(pos) else {
+            return;
+        };
+        for key in keys {
+            if let Some(u) = self.uses.get_mut(key) {
+                u.remaining = u.remaining.saturating_sub(1);
+                u.executed += u32::from(executed);
+            }
+        }
+    }
 }
 
 impl Default for UnitTable {
@@ -208,7 +279,34 @@ impl UnitTable {
             done: 0,
             resolved: 0,
             resolved_coarse: 0,
+            liveness: Liveness::default(),
+            unit_tiles: Vec::new(),
+            strips_left: BTreeMap::new(),
         }
+    }
+
+    /// Size the table for `plan` and start its liveness and strip counts.
+    pub(crate) fn for_plan(plan: &Plan, ordered: bool, coarse: usize) -> Self {
+        let mut table = Self::new(plan.units.len(), ordered, coarse);
+        table.liveness = Liveness::new(plan);
+        table.unit_tiles = plan
+            .units
+            .iter()
+            .map(|u| u.native_tile().map(|t| t.tile_id))
+            .collect();
+        for tile in table.unit_tiles.iter().flatten() {
+            *table.strips_left.entry(*tile).or_default() += 1;
+        }
+        table
+    }
+
+    pub(crate) fn liveness(&self) -> &Liveness {
+        &self.liveness
+    }
+
+    /// Strips of native tile `tile_id` that have not executed.
+    pub(crate) fn strips_left(&self, tile_id: u32) -> u32 {
+        self.strips_left.get(&tile_id).copied().unwrap_or(0)
     }
 
     pub(crate) fn state(&self, pos: usize) -> UnitState {
@@ -272,6 +370,30 @@ impl UnitTable {
         self.resident.remove(&pos);
     }
 
+    /// Walk a unit through every intermediate state to `to` (tests).
+    #[cfg(test)]
+    pub(crate) fn force(&mut self, pos: usize, to: UnitState) {
+        use UnitState::*;
+        let path: &[UnitState] = match to {
+            Skipped => &[Skipped],
+            _ => &[Eligible, Admitted, Ready, Done],
+        };
+        for &step in path {
+            let from = self.state[pos];
+            let legal = match (from, step) {
+                (Gated, Eligible) | (Eligible, Admitted) | (Admitted, Ready) | (Ready, Done) => true,
+                (Gated, Skipped) => true,
+                _ => false,
+            };
+            if legal {
+                self.transition(pos, step);
+            }
+            if step == to {
+                break;
+            }
+        }
+    }
+
     /// Move one unit along a legal edge and keep every index consistent.
     pub(crate) fn transition(&mut self, pos: usize, to: UnitState) {
         use UnitState::*;
@@ -317,7 +439,12 @@ impl UnitTable {
                 if to == Done {
                     self.live -= 1;
                     self.done += 1;
+                    if let Some(Some(tile)) = self.unit_tiles.get(pos) {
+                        let left = self.strips_left.get_mut(tile).unwrap();
+                        *left -= 1;
+                    }
                 }
+                self.liveness.consume(pos, to == Done);
                 self.resolved += 1;
                 self.resolved_coarse += usize::from(pos < self.coarse);
             }
@@ -499,21 +626,6 @@ impl Engine {
                         break 'admit;
                     }
                     let pb = &plan.blocks[key];
-                    let pos = pb
-                        .use_positions
-                        .partition_point(|&idx| idx < unit.order_idx);
-                    let remaining = &pb.use_positions[pos..];
-                    // Out-of-order admission: count every unexecuted, uncancelled use.
-                    let uses = if let Some(f) = &q.frontier {
-                        f.uses[key] as usize
-                    } else if q.units.done() == 0 {
-                        remaining.len()
-                    } else {
-                        remaining
-                            .iter()
-                            .filter(|&&i| q.units.state(i) != UnitState::Done)
-                            .count()
-                    } as u32;
                     missing.push((
                         CoalescedBlock {
                             key: *key,
@@ -521,7 +633,6 @@ impl Engine {
                             len: pb.compressed_len,
                         },
                         pb.spec,
-                        uses,
                     ));
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
@@ -537,7 +648,7 @@ impl Engine {
                 )
             };
 
-            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _)| {
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec)| {
                 sum.checked_add(spec.total_decoded_bytes()?)
                     .ok_or(FormatError::BlockTooLarge)
             })?;
@@ -550,7 +661,7 @@ impl Engine {
                 }
             }
 
-            for (block, pb_spec, remaining_from_here) in missing {
+            for (block, pb_spec) in missing {
                 let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
                 let jpeg_tables = self
@@ -572,7 +683,6 @@ impl Engine {
                             feed: Feed::Single,
                         },
                         pins: 0,
-                        remaining_uses: remaining_from_here,
                         last_touch: self.tick,
                     },
                 );
@@ -696,23 +806,15 @@ impl Engine {
     /// admitted, pinned a block, or reached the ready queue.
     pub(crate) fn skip_units(&mut self, ranges: Vec<std::ops::Range<usize>>) {
         let Some(q) = self.query.as_mut() else { return };
-        let (Some(plan), Some(f)) = (&q.plan, &mut q.frontier) else {
+        let Some(plan) = &q.plan else {
             return;
         };
         let mut dead = BTreeSet::new();
         for pos in ranges.into_iter().flatten() {
-            let unit = &plan.units[pos];
             q.units.transition(pos, UnitState::Skipped);
-            f.mark_skipped(pos);
-            for key in unit.block_keys() {
-                let entry = f.uses.get_mut(&key).unwrap();
-                *entry = entry.saturating_sub(1);
-                let uses = *entry;
-                if uses == 0 && f.cancelled(plan, &key) {
+            for key in plan.units[pos].block_keys() {
+                if q.units.liveness().cancelled(&key) {
                     dead.insert(key);
-                }
-                if let Some(cb) = self.blocks.get_mut(&key) {
-                    cb.remaining_uses = uses;
                 }
             }
         }

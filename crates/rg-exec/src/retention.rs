@@ -124,7 +124,6 @@ impl Engine {
     pub(super) fn reset_block_uses(&mut self) {
         for cb in self.blocks.values_mut() {
             cb.pins = 0;
-            cb.remaining_uses = 0;
         }
         if !self.cfg.retain_warm {
             for key in self.blocks.keys().copied().collect::<Vec<_>>() {
@@ -242,7 +241,7 @@ impl Engine {
                         !**done
                             && plan.blocks.contains_key(&b.key)
                             // A cancelled tile's block has no remaining consumer.
-                            && q.frontier.as_ref().is_none_or(|f| !f.cancelled(plan, &b.key))
+                            && !q.units.liveness().cancelled(&b.key)
                     })
                     .map(|(b, _)| b.offset + u64::from(b.len))
                     .max();

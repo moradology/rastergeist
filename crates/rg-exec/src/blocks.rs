@@ -118,19 +118,19 @@ pub(crate) struct CachedBlock {
     pub(crate) state: BlockState,
     /// Dynamic pins: number of admitted (not yet executed) units depending on this block.
     pub(crate) pins: u32,
-    /// Static remaining uses in the active query plan.
-    pub(crate) remaining_uses: u32,
-    /// Monotonic tick for warm LRU eviction when `remaining_uses == 0 && pins == 0`.
+    /// Monotonic tick for warm LRU eviction when the block has no remaining
+    /// uses (see [`Liveness`]) and `pins == 0`.
     pub(crate) last_touch: u64,
 }
 
 impl CachedBlock {
-    pub(crate) fn residency(&self) -> Residency {
+    /// `remaining_uses` comes from the active query's [`Liveness`] ledger.
+    pub(crate) fn residency(&self, remaining_uses: u32) -> Residency {
         if matches!(self.state, BlockState::Decoding { .. }) {
             Residency::Streaming
         } else if self.pins > 0 {
             Residency::Pinned
-        } else if self.remaining_uses > 0 {
+        } else if remaining_uses > 0 {
             Residency::Live
         } else {
             Residency::Warm
@@ -189,13 +189,25 @@ impl FetchKind {
     }
 }
 impl Engine {
+    /// Remaining planned uses of `key` in the active query.
+    pub(crate) fn remaining_uses(&self, key: &BlockKey) -> u32 {
+        self.query
+            .as_ref()
+            .map_or(0, |q| q.units.liveness().remaining(key))
+    }
+
+    /// Residency of a cached block under the active query's liveness.
+    pub(crate) fn residency(&self, key: &BlockKey) -> Option<Residency> {
+        Some(self.blocks.get(key)?.residency(self.remaining_uses(key)))
+    }
+
     /// Remove `key` and release its arena charge if its residency satisfies `pred`.
     pub(crate) fn drop_if(
         &mut self,
         key: &BlockKey,
         pred: impl FnOnce(Residency) -> bool,
     ) -> Option<CachedBlock> {
-        if !pred(self.blocks.get(key)?.residency()) {
+        if !pred(self.residency(key)?) {
             return None;
         }
         let cb = self.blocks.remove(key)?;
@@ -424,7 +436,7 @@ impl Engine {
         let mut changed = false;
         let mut unissued = Vec::new();
         let query = self.query.as_ref();
-        let frontier = query.and_then(|q| q.frontier.as_ref().zip(q.plan.as_ref()));
+        let liveness = query.map(|q| q.units.liveness());
         for (&id, fetch) in &mut self.fetches {
             let FetchKind::CoalescedBlocks {
                 blocks,
@@ -448,7 +460,7 @@ impl Engine {
                 .iter()
                 .zip(finished.iter())
                 .filter(|(b, done)| {
-                    !**done && frontier.is_none_or(|(f, plan)| !f.cancelled(plan, &b.key))
+                    !**done && liveness.is_none_or(|l| !l.cancelled(&b.key))
                 })
                 .map(|(b, _)| b.offset + u64::from(b.len))
                 .max();
@@ -513,7 +525,7 @@ impl Engine {
                 let warm = self
                     .blocks
                     .iter()
-                    .filter(|(k, cb)| cb.residency() == Residency::Warm && !protected.contains(k))
+                    .filter(|(k, cb)| cb.residency(self.remaining_uses(k)) == Residency::Warm && !protected.contains(k))
                     .min_by_key(|(key, cb)| (cb.last_touch, **key))
                     .map(|(k, _)| *k);
                 if warm.is_some() {
@@ -522,7 +534,7 @@ impl Engine {
                     self.blocks
                         .iter()
                         .filter(|(k, cb)| {
-                            matches!(cb.residency(), Residency::Live | Residency::Warm)
+                            matches!(cb.residency(self.remaining_uses(k)), Residency::Live | Residency::Warm)
                                 && !protected.contains(k)
                         })
                         .max_by_key(|(k, _)| {
