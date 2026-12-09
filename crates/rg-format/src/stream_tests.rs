@@ -1,4 +1,6 @@
 use super::*;
+use cogzilla_codec::PlanarConfig;
+use rg_core::ByteOrder;
 use std::io::Write;
 
 const CHUNKS: [usize; 5] = [1, 7, 64, 1024, 4096];

@@ -4,7 +4,8 @@ use std::io::Read;
 use ruzstd::decoding::{BlockDecodingStrategy, DEFAULT_MAX_WINDOW_SIZE, FrameDecoder};
 use twox_hash::XxHash64;
 
-use super::{BlockOutput, FormatError};
+use crate::FormatError;
+use crate::sink::BlockOutput;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {

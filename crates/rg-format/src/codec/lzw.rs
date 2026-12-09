@@ -1,4 +1,7 @@
-use super::{BlockOutput, FormatError};
+use cogzilla_codec::Predictor;
+
+use crate::FormatError;
+use crate::sink::BlockOutput;
 
 const CLEAR: u16 = 256;
 const EOI: u16 = 257;
@@ -142,7 +145,7 @@ impl LzwBlockDecoder {
                 self.table[index].first()
             } else if code == self.next && self.previous.0 != 0 {
                 // KwKwK refers to the entry we're about to define.
-                if self.output.spec.predictor == super::Predictor::None {
+                if self.output.spec.predictor == Predictor::None {
                     self.repeat_previous(code)?;
                     continue;
                 }
