@@ -1,0 +1,3 @@
+*.blosc binary -diff
+*.bin binary -diff
+*.tif binary -diff

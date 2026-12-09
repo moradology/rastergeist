@@ -91,12 +91,18 @@ struct FrameDecoderState {
     bytes_read_counter: u64,
     check_sum: Option<u32>,
     using_dict: Option<u32>,
+    /// A `BlockPrefix` decode stopped mid-block; the frame cannot continue.
+    truncated: bool,
 }
 
 pub enum BlockDecodingStrategy {
     All,
     UptoBlocks(usize),
     UptoBytes(usize),
+    /// Decode the next block but produce at most this many bytes of it. RLE fills, raw
+    /// copies and sequence execution stop exactly at the limit. A block cut short this way
+    /// ends the frame: later calls return [`FrameDecoderError::FrameTruncated`].
+    BlockPrefix(usize),
 }
 
 impl FrameDecoderState {
@@ -115,6 +121,7 @@ impl FrameDecoderState {
             bytes_read_counter: u64::from(header_size),
             check_sum: None,
             using_dict: None,
+            truncated: false,
         })
     }
 
@@ -130,6 +137,7 @@ impl FrameDecoderState {
         self.bytes_read_counter = u64::from(header_size);
         self.check_sum = None;
         self.using_dict = None;
+        self.truncated = false;
         Ok(())
     }
 
@@ -341,6 +349,9 @@ impl FrameDecoder {
     ) -> Result<bool, FrameDecoderError> {
         use FrameDecoderError as err;
         let state = self.state.as_mut().ok_or(err::NotYetInitialized)?;
+        if state.truncated {
+            return Err(err::FrameTruncated);
+        }
 
         let mut block_dec = decoding::block_decoder::new();
 
@@ -363,12 +374,25 @@ impl FrameDecoder {
                 block_header.decompressed_size
             );
 
-            let bytes_read_in_block_body = block_dec
-                .decode_block_content(&block_header, &mut state.decoder_scratch, &mut source)
+            let output_limit = match strat {
+                BlockDecodingStrategy::BlockPrefix(n) => n,
+                _ => usize::MAX,
+            };
+            let (bytes_read_in_block_body, cut) = block_dec
+                .decode_block_content_prefix(
+                    &block_header,
+                    &mut state.decoder_scratch,
+                    &mut source,
+                    output_limit,
+                )
                 .map_err(err::FailedToReadBlockBody)?;
             state.bytes_read_counter += bytes_read_in_block_body;
 
             state.block_counter += 1;
+            if cut {
+                state.truncated = true;
+                break;
+            }
 
             vprintln!("Output: {}", state.decoder_scratch.buffer.len());
 
@@ -393,6 +417,7 @@ impl FrameDecoder {
                         break;
                     }
                 }
+                BlockDecodingStrategy::BlockPrefix(_) => break,
                 BlockDecodingStrategy::UptoBytes(n) => {
                     if state.decoder_scratch.buffer.len() - buffer_size_before >= n {
                         break;
@@ -488,6 +513,9 @@ impl FrameDecoder {
                     Some(s) => s,
                     None => panic!("Bug in library"),
                 };
+                if state.truncated {
+                    return Err(err::FrameTruncated);
+                }
                 let mut block_dec = decoding::block_decoder::new();
 
                 if state.frame_header.descriptor.content_checksum_flag()
