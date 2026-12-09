@@ -129,13 +129,17 @@ pub(super) struct MosaicFrontier {
     strips_left: Vec<usize>,
     invalid: Vec<Option<Rect>>,
     layers: BTreeMap<(usize, MeshLevel), CoverageLayer>,
-    pub ready: BTreeSet<usize>,
+    /// Plan positions released for admission and not yet drained by [`Self::take_released`].
+    released: Vec<usize>,
+    #[cfg(test)]
+    released_log: BTreeSet<usize>,
     // Each offset bucket counts aliases separately so one release cannot un-fence another block.
     blocked: BTreeMap<(SourceId, u64), BTreeMap<BlockKey, u64>>,
     max_block_len: u64,
     pub uses: BTreeMap<BlockKey, u32>,
-    /// Plan positions of units that will never execute.
-    pub skipped: BTreeSet<usize>,
+    /// Positions of units that will never execute. The unit table owns the
+    /// lifecycle; this copy answers `cancelled`/`completed` without it.
+    skipped: BTreeSet<usize>,
     /// Recorded validity of resident textures that stream nothing.
     known: Vec<Option<Option<Rect>>>,
 }
@@ -271,11 +275,32 @@ impl MosaicFrontier {
             dag,
             counts,
             units,
-            ready,
+            released: ready.into_iter().collect(),
+            #[cfg(test)]
+            released_log: BTreeSet::new(),
             skipped: BTreeSet::new(),
             uses,
             known,
         })
+    }
+
+    /// Positions released for admission since the last call, in release order.
+    pub fn take_released(&mut self) -> Vec<usize> {
+        let out = std::mem::take(&mut self.released);
+        #[cfg(test)]
+        self.released_log.extend(out.iter().copied());
+        out
+    }
+
+    pub fn mark_skipped(&mut self, pos: usize) {
+        self.skipped.insert(pos);
+    }
+
+    /// Every position released so far (tests).
+    #[cfg(test)]
+    fn ready_set(&mut self) -> BTreeSet<usize> {
+        self.take_released();
+        self.released_log.clone()
     }
 
     /// Apply the recorded validity of resident textures. Returns the unit
@@ -442,7 +467,7 @@ impl MosaicFrontier {
                     events.push((l, true, true));
                 } else if !self.counts.waiting(l) {
                     for pos in self.units[l].clone() {
-                        self.ready.insert(pos);
+                        self.released.push(pos);
                         for dep in &plan.units[pos].deps {
                             let key = dep.block;
                             let start = (key.source, plan.blocks[&key].offset);
@@ -591,7 +616,7 @@ mod tests {
             skipped.extend(f.observe(4, unit.output_rect, &data, plan));
 
             if i == 0 {
-                assert!(!f.ready.contains(&0) && !f.ready.contains(&1));
+                assert!(!f.ready_set().contains(&0) && !f.ready_set().contains(&1));
             }
         }
         skipped
@@ -623,7 +648,7 @@ mod tests {
         };
         let mut pinned = new(Some(1));
         let mut first = new(None);
-        assert!(pinned.ready.contains(&1));
+        assert!(pinned.ready_set().contains(&1));
         assert_eq!(finish_top(&mut first, &plan, false), vec![0..1, 1..2]);
         let skipped: Vec<_> = plan.units[4..]
             .iter()
@@ -635,7 +660,7 @@ mod tests {
         assert_eq!(skipped, [0..1]);
         // Neither finished query consumed the shared graph.
         let mut second = new(None);
-        assert_eq!(second.ready, BTreeSet::from([2, 3, 4, 5]));
+        assert_eq!(second.ready_set(), BTreeSet::from([2, 3, 4, 5]));
         assert_eq!(finish_top(&mut second, &plan, false), vec![0..1, 1..2]);
         assert_eq!(
             (0..5).map(|t| dag.in_degree(t)).collect::<Vec<_>>(),
@@ -649,7 +674,7 @@ mod tests {
         let (frontier, plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let mut f = frontier.unwrap();
         assert_eq!(finish_top(&mut f, &plan, true), vec![1..2]);
-        assert!(f.ready.contains(&0));
+        assert!(f.ready_set().contains(&0));
     }
 
     #[test]
@@ -657,7 +682,7 @@ mod tests {
         for _ in 0..3 {
             let (frontier, plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
             let mut f = frontier.unwrap();
-            assert_eq!(f.ready, BTreeSet::from([2, 3, 4, 5]));
+            assert_eq!(f.ready_set(), BTreeSet::from([2, 3, 4, 5]));
             assert_eq!(finish_top(&mut f, &plan, false), vec![0..1, 1..2]);
         }
     }
@@ -681,7 +706,7 @@ mod tests {
         for (x, y) in [(0, 0), (63, 0), (0, 63), (63, 63)] {
             let (frontier, plan) = make_fixture(MeshLevel::Fine, MeshLevel::Fine, true);
             let mut f = frontier.unwrap();
-            assert!(!f.dag.exact(0).is_empty() && !f.ready.contains(&0));
+            assert!(!f.dag.exact(0).is_empty() && !f.ready_set().contains(&0));
             for unit in &plan.units[4..] {
                 let r = unit.output_rect;
                 let mut data = VALID.repeat(r.area() as usize);
@@ -691,7 +716,7 @@ mod tests {
                 }
                 let skipped = f.observe(4, r, &data, &plan);
                 assert!(!skipped.iter().any(|s| s.contains(&0)));
-                assert_eq!(f.ready.contains(&0), y < r.y1);
+                assert_eq!(f.ready_set().contains(&0), y < r.y1);
             }
         }
     }
@@ -699,10 +724,10 @@ mod tests {
     #[test]
     fn partial_shared_edge_at_t_junction_is_not_a_witness() {
         let (frontier, _) = fixture(MeshLevel::Fine, MeshLevel::Fine);
-        let f = frontier.unwrap();
+        let mut f = frontier.unwrap();
         // Tile 3 meets the middle of the upper west edge, with different endpoints.
         assert!(f.dag.exact(3).is_empty());
-        assert!(f.ready.contains(&3));
+        assert!(f.ready_set().contains(&3));
         assert!(!f.dag.successors(4).contains(&3));
     }
 
@@ -720,8 +745,8 @@ mod tests {
         let fine = MeshLevel::Fine;
         let (dag, mut plan) = make_dag(fine, fine, false);
         // Tile 1 still counts for analytics. It must run immediately.
-        let f = MosaicFrontier::new(dag.unwrap(), &plan, |t| t == 1, |_| None, 0).unwrap();
-        assert!(f.ready.contains(&1) && !f.ready.contains(&0));
+        let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |t| t == 1, |_| None, 0).unwrap();
+        assert!(f.ready_set().contains(&1) && !f.ready_set().contains(&0));
         // A resident upper texture streams no validity: tiles under it wait on nothing.
         make_histogram_only(&mut plan.units[4..]);
         let (dag, _) = make_dag(fine, fine, false);
@@ -737,7 +762,7 @@ mod tests {
         let (dag, _) = make_dag(fine, fine, false);
         let known = |t| (t == 4).then_some(None);
         let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
-        assert!(!f.ready.contains(&0) && !f.ready.contains(&1));
+        assert!(!f.ready_set().contains(&0) && !f.ready_set().contains(&1));
         assert_eq!(f.preload(&plan), vec![1..2, 0..1]);
         assert_eq!(f.completed(4), None);
         // A pinhole recorded in the resident texture keeps its lower tile.
@@ -745,7 +770,7 @@ mod tests {
         let known = |t| (t == 4).then_some(Some(Rect::new(12, 12, 13, 13)));
         let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();
         assert_eq!(f.preload(&plan), vec![1..2]);
-        assert!(f.ready.contains(&0));
+        assert!(f.ready_set().contains(&0));
     }
 
     fn at(tx: u32, ty: u32) -> TileCoord {
@@ -878,7 +903,7 @@ mod tests {
         f.uses = [(key, 1)].into();
         f.skipped.insert(0);
         q.frontier = Some(f);
-        q.plan = Some(plan);
+        q.install_plan(plan);
         let id = FetchId(7);
         engine.fetches.insert(
             id,
@@ -901,6 +926,70 @@ mod tests {
         // The truncation check still applies to this GET.
         assert!(!engine.fetches[&id].is_background());
         assert!(engine.pending_actions.is_empty());
+    }
+
+    #[test]
+    fn a_skipped_unit_sharing_a_block_with_a_live_unit_is_never_resident() {
+        use crate::blocks::{BlockState, CachedBlock};
+        use crate::{Config, Engine};
+        let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
+        let key = BlockKey {
+            source: SourceId(1),
+            ifd: 0,
+            block_idx: 0,
+        };
+        for pos in [0, 4] {
+            plan.units[pos].deps.push(rg_plan::BlockDep {
+                input_idx: 0,
+                block: key,
+                tile_x_off: 0,
+                row_start: 0,
+                row_end: 1,
+                band_offset: 0,
+                block_origin_x: 0,
+                block_origin_y: 0,
+            });
+        }
+        let pb = planned_block(key, vec![0, 4]);
+        let spec = pb.spec;
+        plan.blocks.insert(key, pb);
+        let mut engine = Engine::new(Config::default());
+        let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        let camera = Camera3857 {
+            bounds: [0., 0., 100., 100.],
+            width: 100,
+            height: 100,
+        };
+        engine.submit_native_mosaic(vec![], camera, program, BTreeMap::new());
+        let q = engine.query.as_mut().unwrap();
+        let mut f = frontier.unwrap();
+        f.uses = [(key, 2)].into();
+        q.frontier = Some(f);
+        q.install_plan(plan);
+        engine.skip_units(vec![0..1]);
+        engine.blocks.insert(
+            key,
+            CachedBlock {
+                bytes_seen: 0,
+                last_ingest: 0,
+                state: BlockState::Complete {
+                    block: rg_format::DecodedBlock {
+                        spec,
+                        buf: vec![0],
+                        stride: 1,
+                        height: 1,
+                    },
+                    allocated_bytes: 1,
+                },
+                pins: 0,
+                remaining_uses: 1,
+                last_touch: 0,
+            },
+        );
+        engine.notify_watermark_advanced(key);
+        let q = engine.query.as_ref().unwrap();
+        assert!(q.is_resident(4), "the live unit becomes a resident candidate");
+        assert!(!q.is_resident(0), "a skipped unit must never be admitted");
     }
 
     #[test]
@@ -954,7 +1043,7 @@ mod tests {
         // blocks determine whether more bytes are needed from this response.
         f.uses = keys.map(|key| (key, 1)).into();
         q.frontier = Some(f);
-        q.plan = Some(plan);
+        q.install_plan(plan);
         let coalesced = |start, cursor, end, blocks: &[BlockKey], finished: Vec<bool>| {
             FetchKind::CoalescedBlocks {
                 source: keys[0].source,

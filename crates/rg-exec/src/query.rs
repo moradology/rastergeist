@@ -93,16 +93,12 @@ pub(crate) struct ActiveQuery {
     /// Geometry already published as `NativeView` whose analytics masks and
     /// schedule are built on the following poll (two-phase planning).
     pub(crate) staged: Option<StagedView>,
-    pub(crate) next_admit_idx: usize,
-    pub(crate) resident_candidates: BTreeSet<usize>,
+    pub(crate) units: UnitTable,
     pub(crate) prioritize_levels: bool,
-    pub(crate) admitted_units: BTreeSet<UnitId>,
     pub(crate) physical_offsets: BTreeSet<(SourceId, u64)>,
     /// Exclusive coarse admission limit. Zero opens admission to fine units.
     pub(crate) underlay_units: usize,
     pub(crate) awaiting_first_headers: Option<(FetchId, usize)>,
-    pub(crate) completed_units: BTreeSet<UnitId>,
-    pub(crate) ready_queue: VecDeque<UnitId>,
     pub(crate) native_hist: Option<NativeHistogram>,
     pub(crate) hist_partials: BTreeMap<UnitId, Histogram>,
     pub(crate) stats: QueryStats,
@@ -112,43 +108,230 @@ pub(crate) struct ActiveQuery {
 impl ActiveQuery {
     /// Executed plus dynamically cancelled units.
     pub(crate) fn resolved_units(&self) -> usize {
-        self.completed_units.len() + self.frontier.as_ref().map_or(0, |f| f.skipped.len())
+        self.units.resolved
     }
 
     /// Executed or cancelled units of the coarse prefix.
     pub(crate) fn resolved_coarse(&self) -> usize {
-        let executed = self
-            .completed_units
-            .iter()
-            .filter(|u| (u.0 as usize) < self.underlay_units)
-            .count();
-        executed
-            + self
-                .frontier
-                .as_ref()
-                .map_or(0, |f| f.skipped.range(..self.underlay_units).count())
+        if self.underlay_units == 0 {
+            0
+        } else {
+            self.units.resolved_coarse
+        }
     }
 
-    pub(crate) fn skipped(&self, index: usize) -> bool {
-        self.frontier
-            .as_ref()
-            .is_some_and(|f| f.skipped.contains(&index))
+    /// Install the plan and build its unit table. Units start `Eligible`
+    /// unless a frontier gates them; the frontier's initial releases are
+    /// drained here.
+    pub(crate) fn install_plan(&mut self, plan: Plan) {
+        debug_assert!(
+            plan.units.iter().enumerate().all(|(i, u)| u.id.0 as usize == i),
+            "unit ids are plan positions"
+        );
+        let ordered = matches!(self.target, Target::Camera { .. } | Target::Mosaic { .. });
+        let mut units = UnitTable::new(plan.units.len(), ordered, self.underlay_units);
+        match &mut self.frontier {
+            Some(f) => {
+                for pos in f.take_released() {
+                    units.transition(pos, UnitState::Eligible);
+                }
+            }
+            None => {
+                for pos in 0..plan.units.len() {
+                    units.transition(pos, UnitState::Eligible);
+                }
+            }
+        }
+        self.units = units;
+        self.plan = Some(plan);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_resident(&self, pos: usize) -> bool {
+        self.units.resident.contains(&pos)
     }
 }
 
-/// Several tiles may become ready in one coalesced ingest, and a frontier tile
-/// can be admitted behind an already queued, higher unit ID. Camera and mosaic
-/// unit IDs follow the manifest's center-out order, independent of TIFF byte offsets.
-pub(crate) fn enqueue_ready(queue: &mut VecDeque<UnitId>, id: UnitId, target: &Target) {
-    if matches!(target, Target::Camera { .. } | Target::Mosaic { .. })
-        && queue.back().is_some_and(|&last| last > id)
-    {
-        let pos = queue.partition_point(|&queued| queued < id);
-        queue.insert(pos, id);
-    } else {
-        queue.push_back(id);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnitState {
+    /// Waiting on coverage evidence from the frontier.
+    Gated,
+    /// May be admitted.
+    Eligible,
+    /// Pinned its blocks; waiting for rows.
+    Admitted,
+    /// All rows resident; queued for execution.
+    Ready,
+    Done,
+    /// Cancelled: provably hidden.
+    Skipped,
+}
+
+/// Every unit's lifecycle in one place, indexed by plan position
+/// (`UnitId(i) == i`). `transition` is the only mutator.
+pub(crate) struct UnitTable {
+    state: Vec<UnitState>,
+    /// Units that may be admitted (not gated, admitted, done or skipped).
+    eligible: BTreeSet<usize>,
+    /// Subset of `eligible` whose dependencies are already resident.
+    resident: BTreeSet<usize>,
+    /// FIFO of ready units (position-sorted insertion when `ordered`).
+    ready: VecDeque<usize>,
+    ordered: bool,
+    /// Low admission watermark; advanced lazily by `settle_low`.
+    low: usize,
+    coarse: usize,
+    /// `Admitted` plus `Ready` units.
+    live: usize,
+    done: usize,
+    resolved: usize,
+    resolved_coarse: usize,
+}
+
+impl Default for UnitTable {
+    fn default() -> Self {
+        Self::new(0, false, 0)
     }
 }
+
+impl UnitTable {
+    pub(crate) fn new(n: usize, ordered: bool, coarse: usize) -> Self {
+        Self {
+            state: vec![UnitState::Gated; n],
+            eligible: BTreeSet::new(),
+            resident: BTreeSet::new(),
+            ready: VecDeque::new(),
+            ordered,
+            low: 0,
+            coarse,
+            live: 0,
+            done: 0,
+            resolved: 0,
+            resolved_coarse: 0,
+        }
+    }
+
+    pub(crate) fn state(&self, pos: usize) -> UnitState {
+        self.state[pos]
+    }
+
+    pub(crate) fn done(&self) -> usize {
+        self.done
+    }
+
+    /// No admitted unit remains (queued or executing).
+    pub(crate) fn none_live(&self) -> bool {
+        self.live == 0
+    }
+
+    pub(crate) fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    pub(crate) fn front_ready(&self) -> Option<usize> {
+        self.ready.front().copied()
+    }
+
+    /// Dequeue the unit about to execute. It stays `Ready` until `Done`.
+    pub(crate) fn pop_ready(&mut self) -> Option<usize> {
+        self.ready.pop_front()
+    }
+
+    pub(crate) fn low(&self) -> usize {
+        self.low
+    }
+
+    /// Advance the low watermark past settled units, up to `limit`.
+    pub(crate) fn settle_low(&mut self, limit: usize) {
+        while self.low < limit
+            && !matches!(self.state[self.low], UnitState::Gated | UnitState::Eligible)
+        {
+            self.low += 1;
+        }
+    }
+
+    pub(crate) fn eligible_positions(&self) -> Vec<usize> {
+        self.eligible.iter().copied().collect()
+    }
+
+    pub(crate) fn first_resident(&self) -> Option<usize> {
+        self.resident.first().copied()
+    }
+
+    pub(crate) fn first_eligible(&self, limit: usize) -> Option<usize> {
+        self.eligible.range(self.low..limit).next().copied()
+    }
+
+    /// Mark an eligible unit's dependencies as resident.
+    pub(crate) fn mark_resident(&mut self, pos: usize) {
+        debug_assert_eq!(self.state[pos], UnitState::Eligible);
+        self.resident.insert(pos);
+    }
+
+    pub(crate) fn unmark_resident(&mut self, pos: usize) {
+        self.resident.remove(&pos);
+    }
+
+    /// Move one unit along a legal edge and keep every index consistent.
+    pub(crate) fn transition(&mut self, pos: usize, to: UnitState) {
+        use UnitState::*;
+        let from = self.state[pos];
+        debug_assert!(
+            matches!(
+                (from, to),
+                (Gated, Eligible)
+                    | (Gated, Skipped)
+                    | (Eligible, Admitted)
+                    | (Admitted, Ready)
+                    | (Ready, Done)
+            ),
+            "illegal unit transition {from:?} -> {to:?} at {pos}"
+        );
+        self.state[pos] = to;
+        match to {
+            Gated => unreachable!("units are born gated"),
+            Eligible => {
+                self.eligible.insert(pos);
+            }
+            Admitted => {
+                self.eligible.remove(&pos);
+                self.resident.remove(&pos);
+                self.live += 1;
+                if pos == self.low {
+                    self.low += 1;
+                }
+            }
+            Ready => {
+                // Several tiles may become ready in one coalesced ingest, and
+                // a frontier tile can be admitted behind an already queued,
+                // higher unit. Ordered targets follow the manifest's
+                // center-out order, independent of TIFF byte offsets.
+                if self.ordered && self.ready.back().is_some_and(|&last| last > pos) {
+                    let at = self.ready.partition_point(|&queued| queued < pos);
+                    self.ready.insert(at, pos);
+                } else {
+                    self.ready.push_back(pos);
+                }
+            }
+            Done | Skipped => {
+                if to == Done {
+                    self.live -= 1;
+                    self.done += 1;
+                }
+                self.resolved += 1;
+                self.resolved_coarse += usize::from(pos < self.coarse);
+            }
+        }
+    }
+}
+
+/// Every dependency has delivered its rows.
+pub(crate) fn deps_ready(blocks: &BTreeMap<BlockKey, CachedBlock>, unit: &rg_plan::PlannedUnit) -> bool {
+    unit.deps
+        .iter()
+        .all(|dep| blocks.get(&dep.block).is_some_and(|cb| cb.state.watermark() >= dep.row_end))
+}
+
 impl Engine {
     pub(crate) fn start_query(
         &mut self,
@@ -225,15 +408,11 @@ impl Engine {
             plan: None,
             pending_view: None,
             staged: None,
-            next_admit_idx: 0,
-            resident_candidates: BTreeSet::new(),
+            units: UnitTable::default(),
             prioritize_levels: false,
-            admitted_units: BTreeSet::new(),
             physical_offsets: BTreeSet::new(),
             underlay_units: 0,
             awaiting_first_headers: None,
-            completed_units: BTreeSet::new(),
-            ready_queue: VecDeque::new(),
             native_hist: None,
             hist_partials: BTreeMap::new(),
             stats,
@@ -273,7 +452,7 @@ impl Engine {
         // and after admitting every dependency of the underlay.
         if self.query.as_ref().is_some_and(|q| {
             q.underlay_units > 0
-                && q.next_admit_idx == q.underlay_units
+                && q.units.low() == q.underlay_units
                 && q.resolved_units() > 0
         }) && self.can_pipeline_underlay_tail()
         {
@@ -283,7 +462,7 @@ impl Engine {
         // Admit units atomically while arena has room, collecting newly needed blocks for coalescing.
         let max_blocks_this_wave = max_new_fetches.saturating_mul(8);
         'admit: loop {
-            let (index, unit_id, order_idx, level, missing, headroom, all_deps) = {
+            let (index, order_idx, level, missing, headroom, all_deps) = {
                 let Some(q) = self.query.as_mut() else { break };
                 let Some(plan) = q.plan.as_ref() else { break };
                 let limit = if q.resolved_coarse() < q.underlay_units {
@@ -291,46 +470,27 @@ impl Engine {
                 } else {
                     plan.units.len()
                 };
-                if q.next_admit_idx >= limit {
+                q.units.settle_low(limit);
+                if q.units.low() >= limit {
                     break;
                 }
-                let next = &plan.units[q.next_admit_idx];
-                // With a frontier this is a low watermark: every earlier unit
-                // was admitted, executed or cancelled.
-                if q.admitted_units.contains(&next.id)
-                    || q.completed_units.contains(&next.id)
-                    || q.skipped(q.next_admit_idx)
-                {
-                    q.next_admit_idx += 1;
-                    continue;
-                }
                 // A cold dependency at the admission frontier must not hide a
-                // later cached tile while physical reads are queued. A frontier
-                // admits only tiles whose coverage predecessors have resolved.
-                let runnable = |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
+                // later cached tile while physical reads are queued. Only
+                // eligible units are candidates; a frontier gates the rest.
                 let candidate = q
-                    .resident_candidates
-                    .iter()
-                    .copied()
-                    .find(|index| runnable(index))
+                    .units
+                    .first_resident()
                     .filter(|&index| !self.planned_ranges.is_empty() && index < limit);
-                let index = match (candidate, &q.frontier) {
-                    (Some(index), _) => index,
-                    (None, None) => q.next_admit_idx,
-                    (None, Some(f)) => match f.ready.range(q.next_admit_idx..limit).next() {
-                        Some(&index) => index,
+                let index = match candidate {
+                    Some(index) => index,
+                    None => match q.units.first_eligible(limit) {
+                        Some(index) => index,
                         None => break,
                     },
                 };
                 let unit = &plan.units[index];
-                if candidate.is_some()
-                    && !unit.deps.iter().all(|dep| {
-                        self.blocks
-                            .get(&dep.block)
-                            .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
-                    })
-                {
-                    q.resident_candidates.remove(&index);
+                if candidate.is_some() && !deps_ready(&self.blocks, unit) {
+                    q.units.unmark_resident(index);
                     continue;
                 }
                 let all_deps = unit.block_keys();
@@ -347,12 +507,12 @@ impl Engine {
                     // Out-of-order admission: count every unexecuted, uncancelled use.
                     let uses = if let Some(f) = &q.frontier {
                         f.uses[key] as usize
-                    } else if q.completed_units.is_empty() {
+                    } else if q.units.done() == 0 {
                         remaining.len()
                     } else {
                         remaining
                             .iter()
-                            .filter(|&&i| !q.completed_units.contains(&plan.units[i].id))
+                            .filter(|&&i| q.units.state(i) != UnitState::Done)
                             .count()
                     } as u32;
                     missing.push((
@@ -368,7 +528,6 @@ impl Engine {
                 let frag_bytes = unit.output_bytes(q.output.format);
                 (
                     index,
-                    unit.id,
                     unit.order_idx,
                     unit.native_tile()
                         .filter(|_| q.prioritize_levels)
@@ -443,20 +602,9 @@ impl Engine {
             let Some(q) = self.query.as_mut() else { break };
             let Some(plan) = q.plan.as_ref() else { break };
             q.largest_admitted_output = headroom;
-            if index == q.next_admit_idx {
-                q.next_admit_idx += 1;
-            }
-            q.resident_candidates.remove(&index);
-            if let Some(f) = &mut q.frontier {
-                f.ready.remove(&index);
-            }
-            q.admitted_units.insert(unit_id);
-            if plan.units[index].deps.iter().all(|dep| {
-                self.blocks
-                    .get(&dep.block)
-                    .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
-            }) {
-                enqueue_ready(&mut q.ready_queue, unit_id, &q.target);
+            q.units.transition(index, UnitState::Admitted);
+            if deps_ready(&self.blocks, &plan.units[index]) {
+                q.units.transition(index, UnitState::Ready);
             }
         }
 
@@ -518,22 +666,29 @@ impl Engine {
             return;
         };
         for &index in &block.use_positions {
-            let unit = &plan.units[index];
-            let uid = unit.id;
-            if q.completed_units.contains(&uid) || q.ready_queue.contains(&uid) {
+            let state = q.units.state(index);
+            if !matches!(state, UnitState::Eligible | UnitState::Admitted)
+                || !deps_ready(&self.blocks, &plan.units[index])
+            {
                 continue;
             }
-            let all_ready = unit.deps.iter().all(|dep| {
-                self.blocks
-                    .get(&dep.block)
-                    .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
-            });
-            if all_ready {
-                if !q.admitted_units.contains(&uid) {
-                    q.resident_candidates.insert(index);
-                    continue;
-                }
-                enqueue_ready(&mut q.ready_queue, uid, &q.target);
+            if state == UnitState::Eligible {
+                q.units.mark_resident(index);
+            } else {
+                q.units.transition(index, UnitState::Ready);
+            }
+        }
+    }
+
+    /// Open units the frontier released. Those whose rows are already
+    /// resident become candidates for out-of-order admission.
+    pub(crate) fn release_units(&mut self, released: Vec<usize>) {
+        let Some(q) = self.query.as_mut() else { return };
+        let Some(plan) = &q.plan else { return };
+        for pos in released {
+            q.units.transition(pos, UnitState::Eligible);
+            if !self.blocks.is_empty() && deps_ready(&self.blocks, &plan.units[pos]) {
+                q.units.mark_resident(pos);
             }
         }
     }
@@ -548,9 +703,8 @@ impl Engine {
         let mut dead = BTreeSet::new();
         for pos in ranges.into_iter().flatten() {
             let unit = &plan.units[pos];
-            debug_assert!(!f.ready.contains(&pos) && !q.admitted_units.contains(&unit.id));
-            q.resident_candidates.remove(&pos);
-            f.skipped.insert(pos);
+            q.units.transition(pos, UnitState::Skipped);
+            f.mark_skipped(pos);
             for key in unit.block_keys() {
                 let entry = f.uses.get_mut(&key).unwrap();
                 *entry = entry.saturating_sub(1);

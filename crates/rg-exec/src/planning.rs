@@ -389,22 +389,14 @@ impl Engine {
                 cb.remaining_uses = pb.total_uses;
             }
         }
+        q.install_plan(plan);
         if !self.blocks.is_empty() {
-            q.resident_candidates.extend(
-                plan.units
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, unit)| {
-                        unit.deps.iter().all(|dep| {
-                            self.blocks
-                                .get(&dep.block)
-                                .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
-                        })
-                    })
-                    .map(|(index, _)| index),
-            );
+            for pos in q.units.eligible_positions() {
+                if deps_ready(&self.blocks, &q.plan.as_ref().unwrap().units[pos]) {
+                    q.units.mark_resident(pos);
+                }
+            }
         }
-        q.plan = Some(plan);
         if let Some((ifd, blob)) = manifest {
             q.stats.resolved_ifd = ifd;
             if blob.is_some() {

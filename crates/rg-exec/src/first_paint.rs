@@ -93,8 +93,8 @@ impl Engine {
         if spare == 0
             || self.fixed_coalescing
             || q.stats.http_block_fetches != 0
-            || !q.completed_units.is_empty()
-            || !q.ready_queue.is_empty()
+            || q.units.done() != 0
+            || q.units.has_ready()
         {
             return;
         }

@@ -30,7 +30,7 @@ mod cache;
 mod eval;
 mod planning;
 mod query;
-use query::{ActiveQuery, QueryProgram, StagedView, Target};
+use query::{deps_ready, ActiveQuery, QueryProgram, StagedView, Target, UnitState};
 mod sources;
 use sources::physical_level_boundaries;
 mod coverage;
@@ -623,7 +623,7 @@ impl Engine {
                     let t = u.native_tile()?;
                     (!u.histogram_only()
                         && u.output_rect.y1 == t.valid_rect.height()
-                        && q.completed_units.contains(&u.id)
+                        && q.units.state(u.id.0 as usize) == UnitState::Done
                         && u.deps.iter().all(|d| {
                             self.blocks
                                 .get(&d.block)
@@ -1006,7 +1006,7 @@ impl Engine {
         let has_ready = self
             .query
             .as_ref()
-            .is_some_and(|q| !q.ready_queue.is_empty());
+            .is_some_and(|q| q.units.has_ready());
         if remaining == 0 && has_ready {
             return Action::Yield;
         }
@@ -1183,7 +1183,7 @@ impl Engine {
         if !self.fixed_coalescing
             && !self.has_split_block()
             && q.stats.http_block_fetches == 0
-            && q.ready_queue.is_empty()
+            && !q.units.has_ready()
             && q.inputs.len() == 1
             && count <= self.cfg.max_inflight_fetches
         {

@@ -4,7 +4,8 @@ use super::*;
 
 impl Engine {
     pub(crate) fn execute_next_ready_unit(&mut self, remaining: &mut u64) -> Option<Action> {
-        let unit_id = *self.query.as_ref()?.ready_queue.front()?;
+        let unit_pos = self.query.as_ref()?.units.front_ready()?;
+        let unit_id = UnitId(unit_pos as u32);
         let out_size = {
             let q = self.query.as_ref()?;
             let plan = q.plan.as_ref()?;
@@ -17,7 +18,7 @@ impl Engine {
             return None;
         }
         let q = self.query.as_mut()?;
-        q.ready_queue.pop_front();
+        q.units.pop_ready();
         let unit = &q.plan.as_ref()?.units[unit_id.0 as usize];
         let tile = unit.native_tile();
         let histogram_only = unit.histogram_only();
@@ -378,11 +379,10 @@ impl Engine {
         }
 
         if let Some(q) = self.query.as_mut() {
-            q.admitted_units.remove(&unit_id);
-            if q.admitted_units.is_empty() {
+            q.units.transition(unit_pos, UnitState::Done);
+            if q.units.none_live() {
                 q.largest_admitted_output = 0;
             }
-            q.completed_units.insert(unit_id);
             q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
             if let (Some(native), Some(t), Some(sketch)) = (&mut q.native_hist, tile, unit_sketch) {
@@ -420,6 +420,8 @@ impl Engine {
                     self.validity
                         .insert(&scenes[scene].inputs, program, spec.coord(), invalid);
                 }
+                let released = f.take_released();
+                self.release_units(released);
                 if !skipped.is_empty() {
                     self.skip_units(skipped);
                 }
