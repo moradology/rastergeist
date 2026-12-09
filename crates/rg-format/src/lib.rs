@@ -6,10 +6,7 @@ mod cog;
 mod predictor;
 mod sink;
 
-pub use codec::{
-    DeflateDecoder, JpegBlockDecoder, LzwBlockDecoder, StreamBlockDecoder, UncompressedDecoder,
-    ZstdDecoder,
-};
+pub use codec::StreamBlockDecoder;
 pub use cog::{BlockSpec, SparseCogParser, block_byte_range, tile_block_index};
 pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
 

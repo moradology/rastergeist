@@ -1,7 +1,6 @@
-use cogzilla_codec::Predictor;
-
+use super::{BlockCodec, Trailing};
 use crate::FormatError;
-use crate::sink::BlockOutput;
+use crate::sink::RowSink;
 
 const CLEAR: u16 = 256;
 const EOI: u16 = 257;
@@ -69,8 +68,7 @@ impl Phrase {
     }
 }
 
-pub struct LzwBlockDecoder {
-    pub(super) output: BlockOutput,
+pub(super) struct LzwBlockDecoder {
     // Prefix links always point to an older entry. Never reference predictor-reversed pixels.
     table: Box<[Phrase]>,
     next: u16,
@@ -83,13 +81,12 @@ pub struct LzwBlockDecoder {
 }
 
 impl LzwBlockDecoder {
-    pub(super) fn new(output: BlockOutput) -> Self {
+    pub(super) fn new() -> Self {
         let mut table = vec![Phrase::default(); TABLE_SIZE].into_boxed_slice();
         for (literal, entry) in table[..256].iter_mut().enumerate() {
             *entry = Phrase(1 << 52 | literal as u64);
         }
         Self {
-            output,
             table,
             next: FIRST,
             previous: Phrase(0),
@@ -121,7 +118,36 @@ impl LzwBlockDecoder {
         Some(((self.bits >> self.available) as u16) & ((1 << self.width) - 1))
     }
 
-    pub(super) fn push_bytes(&mut self, mut input: &[u8]) -> Result<u32, FormatError> {
+    #[inline]
+    fn insert(&mut self, byte: u8) -> Phrase {
+        let entry = self.previous.append(self.previous_code, byte);
+        self.table[usize::from(self.next)] = entry;
+        self.next += 1;
+        if self.width < 12 && self.next == (1 << self.width) - 1 {
+            self.width += 1;
+        }
+        entry
+    }
+
+    fn repeat_previous(&mut self, code: u16, sink: &mut RowSink) -> Result<(), FormatError> {
+        // Without a predictor the previous phrase is still verbatim in the
+        // output, including when it was published on an earlier push.
+        let first = self.previous.first();
+        if !sink.repeat_tail(self.previous.len(), first) {
+            return Err(FormatError::Lzw("phrase exceeds TIFF block size"));
+        }
+        self.previous = self.insert(first);
+        self.previous_code = code;
+        Ok(())
+    }
+}
+
+impl BlockCodec for LzwBlockDecoder {
+    // Input after EOI is dropped. Without EOI, a data code past a full block is
+    // oversized output and fails.
+    const TRAILING: Trailing = Trailing::Ignore;
+
+    fn push(&mut self, mut input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
         while !self.ended {
             let Some(code) = self.code(&mut input) else {
                 break;
@@ -145,8 +171,8 @@ impl LzwBlockDecoder {
                 self.table[index].first()
             } else if code == self.next && self.previous.0 != 0 {
                 // KwKwK refers to the entry we're about to define.
-                if self.output.spec.predictor == Predictor::None {
-                    self.repeat_previous(code)?;
+                if sink.raw_history().is_some() {
+                    self.repeat_previous(code, sink)?;
                     continue;
                 }
                 self.previous.first()
@@ -158,45 +184,18 @@ impl LzwBlockDecoder {
                 self.insert(first);
             }
             let phrase = self.table[index];
-            self.output.written +=
-                phrase.write(&mut self.output.buf[self.output.written..], &self.table)?;
+            let n = phrase.write(sink.spare(), &self.table)?;
+            sink.advance(n);
             self.previous = phrase;
             self.previous_code = code;
         }
-        self.output.advance_watermark()
-    }
-
-    #[inline]
-    fn insert(&mut self, byte: u8) -> Phrase {
-        let entry = self.previous.append(self.previous_code, byte);
-        self.table[usize::from(self.next)] = entry;
-        self.next += 1;
-        if self.width < 12 && self.next == (1 << self.width) - 1 {
-            self.width += 1;
-        }
-        entry
-    }
-
-    fn repeat_previous(&mut self, code: u16) -> Result<(), FormatError> {
-        // Without a predictor the previous phrase is still verbatim in the
-        // output, including when it was published on an earlier push.
-        let n = self.previous.len();
-        let first = self.previous.first();
-        let start = self.output.written;
-        let (previous, dst) = self.output.buf.split_at_mut(start);
-        let dst = dst
-            .get_mut(..n + 1)
-            .ok_or(FormatError::Lzw("phrase exceeds TIFF block size"))?;
-        dst[..n].copy_from_slice(&previous[start - n..]);
-        dst[n] = first;
-        self.output.written += n + 1;
-        self.previous = self.insert(first);
-        self.previous_code = code;
+        // Publish once per push, so a failing push exposes none of its rows.
+        sink.commit(0)?;
         Ok(())
     }
 
-    pub(super) fn finish(&self) -> Result<u32, FormatError> {
+    fn finish(&mut self, _sink: &mut RowSink) -> Result<(), FormatError> {
         // TIFF readers accept a missing EOI once all expected rows are present.
-        self.output.finish()
+        Ok(())
     }
 }

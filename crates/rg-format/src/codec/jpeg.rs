@@ -4,7 +4,8 @@ use cogzilla_codec::{
 use cogzilla_raster::SampleType;
 use rg_core::ByteOrder;
 
-use crate::sink::BlockOutput;
+use super::{BlockCodec, Trailing};
+use crate::sink::RowSink;
 use crate::{FormatError, TiffByteOrder};
 
 fn to_tiff_byte_order(order: ByteOrder) -> TiffByteOrder {
@@ -14,20 +15,32 @@ fn to_tiff_byte_order(order: ByteOrder) -> TiffByteOrder {
     }
 }
 
-pub struct JpegBlockDecoder {
-    pub(super) jpeg_tables: Option<Box<[u8]>>,
-    pub(super) compressed: Vec<u8>,
-    pub(super) output: BlockOutput,
+pub(super) struct JpegBlockDecoder {
+    jpeg_tables: Option<Box<[u8]>>,
+    compressed: Vec<u8>,
 }
 
 impl JpegBlockDecoder {
-    pub(super) fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
+    pub(super) fn new(jpeg_tables: Option<&[u8]>) -> Self {
+        Self {
+            jpeg_tables: jpeg_tables.map(|t| t.to_vec().into_boxed_slice()),
+            compressed: Vec::new(),
+        }
+    }
+}
+
+impl BlockCodec for JpegBlockDecoder {
+    // The JPEG decoder stops at the image's end marker.
+    const TRAILING: Trailing = Trailing::Ignore;
+
+    fn push(&mut self, input: &[u8], _sink: &mut RowSink) -> Result<(), FormatError> {
         self.compressed.extend_from_slice(input);
-        Ok(self.output.watermark)
+        Ok(())
     }
 
-    pub(super) fn finish(&mut self) -> Result<u32, FormatError> {
-        let spec = self.output.spec;
+    // The whole image decodes at once; construction rejects predictors.
+    fn finish(&mut self, sink: &mut RowSink) -> Result<(), FormatError> {
+        let spec = sink.spec();
         let spp = spec.samples_per_pixel as usize;
         let layout = BlockLayout {
             tile_width: spec.width,
@@ -65,7 +78,7 @@ impl JpegBlockDecoder {
                             expected_rows: spec.height,
                         });
                     }
-                    self.output.buf[..pixels].copy_from_slice(&data[..pixels]);
+                    sink.spare()[..pixels].copy_from_slice(&data[..pixels]);
                 }
                 _ => {
                     return Err(FormatError::UnsupportedCodec {
@@ -81,11 +94,11 @@ impl JpegBlockDecoder {
             let expected = pixels * 3;
             if rgb.len() < expected {
                 return Err(FormatError::TruncatedBlock {
-                    decoded_rows: (rgb.len() / self.output.stride.max(1)) as u32,
+                    decoded_rows: (rgb.len() / sink.stride().max(1)) as u32,
                     expected_rows: spec.height,
                 });
             }
-            self.output.buf[..expected].copy_from_slice(&rgb[..expected]);
+            sink.spare()[..expected].copy_from_slice(&rgb[..expected]);
         } else {
             let mut band_slices: Vec<&[u8]> = Vec::with_capacity(spp);
             for b in 0..spp {
@@ -108,17 +121,17 @@ impl JpegBlockDecoder {
                     }
                 }
             }
+            let dst = sink.spare();
             for i in 0..pixels {
                 let off = i * spp;
                 for (c, slice) in band_slices.iter().enumerate() {
-                    self.output.buf[off + c] = slice[i];
+                    dst[off + c] = slice[i];
                 }
             }
         }
 
-        self.output.written = self.output.buf.len();
-        self.output.watermark = spec.height;
-        Ok(self.output.watermark)
+        sink.commit(sink.capacity())?;
+        Ok(())
     }
 }
 
@@ -302,5 +315,64 @@ mod jpeg_tests {
                 assert!(px[2].abs_diff(128) <= 2, "B={}", px[2]);
             }
         }
+    }
+
+    fn gray_spec(side: u32) -> BlockSpec {
+        BlockSpec {
+            width: side,
+            height: side,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::Jpeg,
+            predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
+            photometric: 1,
+            nodata: None,
+        }
+    }
+
+    fn decode(spec: BlockSpec, payload: &[u8]) -> Result<Vec<u8>, FormatError> {
+        let mut dec = StreamBlockDecoder::new(spec)?;
+        dec.push_bytes(payload)?;
+        dec.finish()?;
+        Ok(dec.into_buffer())
+    }
+
+    #[test]
+    fn jpeg_rejects_predictors() {
+        for predictor in [Predictor::HorizontalInt, Predictor::FloatingPoint] {
+            let spec = BlockSpec {
+                predictor,
+                ..gray_spec(16)
+            };
+            assert!(matches!(
+                StreamBlockDecoder::new(spec),
+                Err(FormatError::UnsupportedCodec { predictor: p, .. }) if p == predictor
+            ));
+        }
+    }
+
+    #[test]
+    fn jpeg_ignores_trailing_bytes_and_tolerates_missing_eoi() {
+        let (full, _, _) = make_dc_jpeg(16, 16, &[180]);
+        let trailing = [&full[..], &[7; 32]].concat();
+        for payload in [&trailing[..], &full[..full.len() - 2]] {
+            let pixels = decode(gray_spec(16), payload).unwrap();
+            assert!(pixels.iter().all(|&v| v.abs_diff(180) <= 1));
+        }
+        // Lenient: cut entropy data still reports a complete block.
+        assert!(decode(gray_spec(16), &full[..full.len() - 6]).is_ok());
+    }
+
+    #[test]
+    fn jpeg_rejects_oversized_images_but_accepts_undersized_ones() {
+        let (large, _, _) = make_dc_jpeg(24, 24, &[180]);
+        assert!(matches!(
+            decode(gray_spec(16), &large),
+            Err(FormatError::Codec(_))
+        ));
+        let (small, _, _) = make_dc_jpeg(8, 8, &[180]);
+        assert!(decode(gray_spec(16), &small).is_ok());
     }
 }

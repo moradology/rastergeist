@@ -37,6 +37,9 @@ fn prefix_sum_bytes(input: &[u8], output: &mut [u8]) {
 }
 
 /// Reverse TIFF Predictor=3 (floating-point horizontal byte-plane differencing) per row.
+///
+/// # Panics
+/// If `scratch` is shorter than `row`.
 pub fn undo_float_predictor(
     row: &mut [u8],
     scratch: &mut [u8],
@@ -46,7 +49,7 @@ pub fn undo_float_predictor(
     compression: Compression,
 ) -> Result<(), FormatError> {
     let bps = sample_type.bytes_per_sample();
-    if bps < 2 || row.len() % bps != 0 || scratch.len() < row.len() {
+    if bps < 2 || row.len() % bps != 0 {
         return Err(FormatError::UnsupportedCodec {
             compression,
             predictor: Predictor::FloatingPoint,

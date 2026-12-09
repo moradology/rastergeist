@@ -1,21 +1,21 @@
+use super::{BlockCodec, Trailing};
 use crate::FormatError;
-use crate::sink::BlockOutput;
+use crate::sink::RowSink;
 
-pub struct UncompressedDecoder {
-    pub(super) output: BlockOutput,
-}
+pub(super) struct UncompressedDecoder;
 
-impl UncompressedDecoder {
-    pub(super) fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
-        let remaining = self.output.buf.len().saturating_sub(self.output.written);
-        let to_copy = input.len().min(remaining);
-        self.output.buf[self.output.written..self.output.written + to_copy]
-            .copy_from_slice(&input[..to_copy]);
-        self.output.written += to_copy;
-        self.output.advance_watermark()
+impl BlockCodec for UncompressedDecoder {
+    const TRAILING: Trailing = Trailing::Ignore;
+
+    fn push(&mut self, input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
+        let spare = sink.spare();
+        let n = input.len().min(spare.len());
+        spare[..n].copy_from_slice(&input[..n]);
+        sink.commit(n)?;
+        Ok(())
     }
 
-    pub(super) fn finish(&mut self) -> Result<u32, FormatError> {
-        self.output.finish()
+    fn finish(&mut self, _sink: &mut RowSink) -> Result<(), FormatError> {
+        Ok(())
     }
 }

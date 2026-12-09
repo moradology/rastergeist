@@ -691,3 +691,111 @@ fn unsupported_predictor_errors_report_block_compression() {
         }
     }
 }
+
+// Characterization of each codec's end-of-stream policy: what happens to bytes
+// after a complete block, to output past the block size, and to a missing
+// end-of-stream marker. JPEG's cases live beside its fixtures in codec/jpeg.rs.
+
+fn zlib(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+// Push each part separately, then require a complete block equal to `expected`.
+fn accepts(spec: BlockSpec, parts: &[&[u8]], expected: &[u8]) {
+    let mut dec = StreamBlockDecoder::new(spec).unwrap();
+    for part in parts {
+        dec.push_bytes(part).unwrap();
+    }
+    assert_eq!(dec.finish().unwrap(), spec.height);
+    assert_eq!(dec.into_buffer(), expected);
+}
+
+#[test]
+fn raw_ignores_trailing_and_oversized_input() {
+    let spec = spec(Compression::None, 2, 2);
+    accepts(spec, &[b"ABCDxyz"], b"ABCD");
+    accepts(spec, &[b"ABCD", b"xyz"], b"ABCD");
+    rejects(spec, b"ABC");
+}
+
+#[test]
+fn deflate_ignores_trailing_bytes_and_oversized_output() {
+    let spec = spec(Compression::Deflate, 2, 2);
+    let exact = zlib(b"ABCD");
+    accepts(spec, &[&exact, b"junk"], b"ABCD");
+    for chunk in CHUNKS {
+        let junk = [&exact[..], b"junk"].concat();
+        accepts(spec, &junk.chunks(chunk).collect::<Vec<_>>(), b"ABCD");
+        let long = zlib(b"ABCDEFGH");
+        accepts(spec, &long.chunks(chunk).collect::<Vec<_>>(), b"ABCD");
+    }
+}
+
+#[test]
+fn deflate_accepts_complete_rows_without_end_of_stream() {
+    let spec = spec(Compression::Deflate, 2, 2);
+    let exact = zlib(b"ABCD");
+    let (body, adler) = exact.split_at(exact.len() - 4);
+    accepts(spec, &[body], b"ABCD");
+    // Once every row is present the checksum is no longer consulted.
+    let mut corrupt = adler.to_vec();
+    corrupt[3] ^= 1;
+    accepts(spec, &[body, &corrupt], b"ABCD");
+    // A short stream is still a truncated block, ended or not.
+    let short = zlib(b"AB");
+    for bytes in [&short[..], &short[..short.len() - 4]] {
+        let mut dec = StreamBlockDecoder::new(spec).unwrap();
+        dec.push_bytes(bytes).unwrap();
+        assert!(matches!(
+            dec.finish(),
+            Err(FormatError::TruncatedBlock {
+                decoded_rows: 1,
+                expected_rows: 2
+            })
+        ));
+    }
+}
+
+#[test]
+fn lzw_ignores_bytes_after_eoi_but_rejects_codes_past_a_full_block() {
+    let spec = spec(Compression::Lzw, 1, 2);
+    let ended = pack(&[256, 65, 66, 257].map(|c| (c, 9)));
+    accepts(spec, &[&ended, &[0xff; 16]], b"AB");
+    // Without EOI, a control code or partial code after the last row is harmless.
+    let cleared = pack(&[256, 65, 66, 256].map(|c| (c, 9)));
+    accepts(spec, &[&cleared], b"AB");
+    // A further data code is oversized output, even when pushed separately.
+    let long = pack(&[256, 65, 66, 67].map(|c| (c, 9)));
+    rejects(spec, &long);
+    let mut dec = StreamBlockDecoder::new(spec).unwrap();
+    assert_eq!(dec.push_bytes(&long[..4]).unwrap(), 2);
+    assert!(matches!(
+        dec.push_bytes(&long[4..]),
+        Err(FormatError::Lzw("phrase exceeds TIFF block size"))
+    ));
+}
+
+#[test]
+fn lzw_publishes_no_rows_from_a_failing_push() {
+    let mut dec = StreamBlockDecoder::new(spec(Compression::Lzw, 1, 4)).unwrap();
+    assert!(
+        dec.push_bytes(&pack(&[256, 65, 66, 300].map(|c| (c, 9))))
+            .is_err()
+    );
+    assert_eq!(dec.watermark(), 0);
+}
+
+#[test]
+fn zstd_accepts_only_skippable_frames_after_a_complete_block() {
+    let spec = spec(Compression::Zstd, 1, 2);
+    let exact = encode(Compression::Zstd, b"AB");
+    accepts(spec, &[&exact, &skippable(&[7; 9])], b"AB");
+    rejects(spec, &[&exact[..], b"junk"].concat());
+    rejects(spec, &[&exact[..], b"j"].concat());
+    rejects(
+        spec,
+        &[&exact[..], &encode(Compression::Zstd, b"C")].concat(),
+    );
+}
