@@ -18,7 +18,7 @@ import {
 } from "../maplibre/internals.js";
 import { compileFormula, lonLatTo3857 } from "../rastergeist.js";
 import {
-  FakeMap, FakeWorker, MockWebGL2, buildManifest, clipToScreen, dirtyMapLibreState, encodeR32ui, maplibreMatrix,
+  FakeMap, FakeWorker, MockWebGL2, buildManifest, clipToScreen, dirtyMapLibreState, drawnCopies, encodeR32ui, maplibreMatrix,
   mercX, mercY, relayMirror, stripDesc,
 } from "./maplibre_harness.mjs";
 
@@ -125,9 +125,13 @@ describe("1. WebGL2 state hygiene spy", () => {
     const tel = h.layer.getTelemetry();
     assert.equal(tel.selfTest.tested, true, "the R32UI decode / LUT readback probe ran on MapLibre's context");
     assert.equal(tel.selfTest.df64Verified, true, "the df64 TwoSum transform-feedback probe ran");
+    // The probe takes the path every tile draw takes: its origin is a per-instance attribute.
+    assert.ok(h.gl.calls.some(([name, , , , instances]) => name === "drawArraysInstanced" && instances === 1));
+    assert.equal(h.gl.calls.filter(([name, , divisor]) => name === "vertexAttribDivisor" && divisor === 1).length, 2);
     assert.ok(tel.stateHygiene.checks >= 2 && tel.stateHygiene.leaks === 0);
-    // The probe's FBO, TF object, buffers and textures are gone; only the layer's programs and LUT live.
-    assert.deepEqual(h.gl.live(h.firstId), { Program: 3, Texture: 1 });
+    // The probe's FBO, TF object, buffers and textures are gone; only the layer's programs, LUT and
+    // world-copy origin buffer live.
+    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 3, Texture: 1 });
     assert.equal(h.init.relay, true);
     assert.equal(h.init.capabilities.maxTextureSize, 8192);
   });
@@ -190,6 +194,16 @@ describe("1. WebGL2 state hygiene spy", () => {
     assert.equal(h.layer.getTelemetry().selfTest.tested, true);
     assertSameState(h.gl.state(), h.initial);
     assert.equal(h.gl.state().packBuffer, h.objects.packBo, "the pack buffer is rebound afterwards");
+  });
+
+  test("a driver that drops TwoSum's error term fails the instanced df64 probe, and the layer with it", (t) => {
+    const h = setup(t, { dirty: true, gl: { df64: false } });
+    const tel = h.layer.getTelemetry();
+    assert.equal(tel.state, "failed");
+    assert.match(tel.lastError, /df64 TwoSum precision probe failed/);
+    assert.deepEqual(h.gl.live(h.firstId), {}, "the probe's objects are gone");
+    assertSameState(h.gl.state(), h.initial);
+    assert.deepEqual(h.gl.violations, []);
   });
 
   test("a failed program link frees the programs linked before it", () => {
@@ -264,7 +278,7 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
         : variant === "v5-main" ? { defaultProjectionData: { mainMatrix: cam.matrix, fallbackMatrix: cam.matrix }, farZ: 1, nearZ: 0 }
         : { modelViewProjectionMatrix: cam.viewProj };
       h.layer.render(h.gl, arg);
-      results.push(h.gl.draws.map((d) => [Array.from(d.uniforms.u_matrix), d.uniforms.u_origin_hi, d.uniforms.u_origin_lo]));
+      results.push(h.gl.draws.map((d) => [Array.from(d.uniforms.u_matrix), d.origins]));
       assert.equal(h.layer.getTelemetry().apiVersion, variant.startsWith("v4") ? 4 : 5);
     }
     assert.ok(results[0].length >= 4);
@@ -342,21 +356,25 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
     feed(h.mirror, tiles);
     h.mirror.flush(h.worker);
     h.layer.render(h.gl, cam.matrix);
-    const byVao = new Map([...h.layer._renderer.tiles.values()].map((r) => [r.vao, tiles.find((s) => s.tx === r.tx && s.ty === r.ty)]));
+    const byTexture = new Map([...h.layer._renderer.tiles.values()].map((r) => [r.tex, tiles.find((s) => s.tx === r.tx && s.ty === r.ty)]));
     let checked = 0;
-    for (const d of h.gl.draws) {
-      const spec = byVao.get(d.vao);
+    for (const d of drawnCopies(h.gl)) {
+      const spec = byTexture.get(d.texture);
       const [l, b, r, top] = spec.extent;
-      for (const [x, y] of [[l, b], [r, b], [r, top], [l, top], [(l + r) / 2, (b + top) / 2]]) {
-        const [xh, xl] = splitDf64(x), [yh, yl] = splitDf64(y);
-        const gpu = emulateVertexF32(d.uniforms.u_matrix, d.uniforms.u_origin_hi, d.uniforms.u_origin_lo, [xh, yh], [xl, yl]);
+      // The four tiles share one vertex array: each draw's index range fetches that tile's own vertices.
+      for (const [xh, yh, xl, yl, u, v] of d.vertices) {
+        const x = xh + xl, y = yh + yl;
+        assert.ok(Math.abs(x - (l + (r - l) * u / spec.w)) < 1e-6 && Math.abs(y - (top - (top - b) * v / spec.h)) < 1e-6,
+          `vertex (${x}, ${y}) at pixel (${u}, ${v}) belongs to tile ${spec.tx}/${spec.ty}`);
+        const gpu = emulateVertexF32(d.uniforms.u_matrix, d.originHi, d.originLo, [xh, yh], [xl, yl]);
         const [mx, my] = toMercatorUnits(spec.origin[0] + x, spec.origin[1] + y);
         const truth = transform4(cam.matrix, mx, my);
         assert.ok(pxError(clipToScreen(gpu, W, H), clipToScreen(truth, W, H)) < 1e-3, "sub-milli-pixel agreement");
         checked++;
       }
     }
-    assert.ok(checked >= 20);
+    assert.equal(new Set(h.gl.draws.map((d) => d.vao)).size, 1, "one vertex array for the scene");
+    assert.equal(checked, 4 * 24, "every index of every tile");
   });
 
   test("world copies: antimeridian crossing and zoomed-out wrap draw k ∈ {−1, 0, +1}", (t) => {
@@ -371,8 +389,8 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
     h.layer.render(h.gl, h.cam.matrix);
     const tel = h.layer.getTelemetry();
     assert.deepEqual(tel.worldCopies, [0, 1]);
-    for (const d of h.gl.draws) {
-      const rx = d.uniforms.u_origin_hi[0] + d.uniforms.u_origin_lo[0];
+    for (const d of drawnCopies(h.gl)) {
+      const rx = d.originHi[0] + d.originLo[0];
       assert.ok(Math.abs(rx) < 2 * size + 3000, `copy drawn next to the camera (rx=${rx})`);
     }
     assert.deepEqual(worldCopyRange(-CAP, 0, size, CAP - 5000, CAP + 5000), [1, 1]);
@@ -390,6 +408,49 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
     z0.map.worldCopies = false;
     z0.layer.render(z0.gl, z0.cam.matrix);
     assert.deepEqual(z0.layer.getTelemetry().worldCopies, [0], "renderWorldCopies: false draws one world");
+  });
+
+  test("world copies are instances: a tile costs one draw call per pass, whatever the number of copies", (t) => {
+    // Zoom 0 on a 2048 px canvas shows four worlds of one global tile. MapLibre's context is dirty.
+    const h = setup(t, { dirty: true, view: { lng: 0, lat: 0, zoom: 0 }, gl: { width: 2048, height: 512 },
+      layer: { verifyState: "always" } });
+    const globe = { id: 0, ifd: 0, tx: 0, ty: 0, w: 64, h: 64, origin: [-CAP, CAP], extent: [0, -WORLD, WORLD, 0] };
+    feed(h.mirror, [globe]);
+    h.mirror.flush(h.worker);
+    drain(h);
+    const uploads = () => h.gl.calls.filter(([name]) => name === "bufferSubData").length;
+    const frame = (matrix = h.cam.matrix) => {
+      const before = uploads();
+      h.gl.draws.length = 0;
+      h.layer.render(h.gl, matrix);
+      assertSameState(h.gl.state(), h.initial);
+      return { tel: h.layer.getTelemetry(), uploads: uploads() - before };
+    };
+    // The camera of the frames that drained the uploads: nothing new to stream.
+    const still = frame(), copies = still.tel.worldCopies;
+    assert.ok(copies.length >= 3, `copies ${copies}`);
+    // One call where a draw per copy took `copies.length`: at least 3x fewer.
+    assert.deepEqual([still.tel.drawCalls, still.tel.instances, still.uploads], [1, copies.length, 0]);
+    assert.equal(h.gl.draws.length, 1);
+    // Each instance is one world copy: the tile's origin k worlds away, relative to the camera at (0, 0).
+    const drawn = drawnCopies(h.gl).map((d) => Math.round((d.originHi[0] + d.originLo[0] + CAP) / WORLD) || 0);
+    assert.deepEqual(drawn, copies);
+    // A moved camera streams the new origins once; the overlay pass reuses them.
+    const moved = maplibreMatrix({ lng: 20, lat: 0, zoom: 0, width: 2048, height: 512 }).matrix;
+    assert.deepEqual([frame(moved).uploads, frame(moved).uploads], [1, 0]);
+    h.layer.setMeshOverlay(true);
+    const overlay = frame(moved);
+    assert.deepEqual([overlay.tel.drawCalls, overlay.tel.instances, overlay.uploads], [2, 2 * overlay.tel.worldCopies.length, 0]);
+    // renderWorldCopies: false leaves one instance.
+    h.layer.setMeshOverlay(false);
+    h.map.worldCopies = false;
+    const single = frame(moved);
+    assert.deepEqual([single.tel.drawCalls, single.tel.instances], [1, 1]);
+    // Divisors were only ever set on the probe's and the scene's own vertex arrays.
+    assert.equal(h.gl.calls.filter(([name]) => name === "vertexAttribDivisor").length, 4);
+    assert.deepEqual(h.gl.violations, []);
+    assert.equal(still.tel.stateHygiene.mode, "always");
+    assert.equal(h.layer.getTelemetry().stateHygiene.leaks, 0);
   });
 
   for (const zoom of [18, 20, 22]) {
@@ -449,8 +510,8 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
     h.mirror.flush(h.worker);
     h.layer.render(h.gl, cam.matrix);
     const center = cameraCenter3857(cam.matrix);
-    for (const d of h.gl.draws) {
-      const rx = d.uniforms.u_origin_hi[0] + d.uniforms.u_origin_lo[0], ry = d.uniforms.u_origin_hi[1] + d.uniforms.u_origin_lo[1];
+    for (const d of drawnCopies(h.gl)) {
+      const rx = d.originHi[0] + d.originLo[0], ry = d.originHi[1] + d.originLo[1];
       const tile = tiles.find((s) => Math.abs(s.origin[0] - center[0] - rx) < 1e-6 && Math.abs(s.origin[1] - center[1] - ry) < 1e-6);
       assert.ok(tile, `origin (${rx}, ${ry}) matches a tile to a micrometer`);
       assert.ok(Math.abs(Math.fround(rx) - rx) < 1e-3, "hi word carries the magnitude, lo the residual");
@@ -521,7 +582,8 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     h.mirror.flush(h.worker);
     drain(h);
     const live = h.gl.live(h.firstId);
-    assert.ok(live.Texture >= 10 && live.Buffer >= 9 && live.VertexArray === 9 && live.Program === 3, JSON.stringify(live));
+    // Nine tile textures and the LUT; one scene (vertex array, vertex and index buffer) and the origin buffer.
+    assert.deepEqual(live, { Texture: 10, Buffer: 3, VertexArray: 1, Program: 3 });
     assert.ok(h.map.listenerCount() >= 2);
     h.layer.onRemove(h.map, h.gl);
     assert.deepEqual(h.gl.live(h.firstId), {}, "0 leaked GL objects");
@@ -694,7 +756,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.map.fire("webglcontextrestored");
     const resync = h.worker.last("relayResync");
     assert.ok(resync && resync.epoch > h.init.epoch);
-    assert.deepEqual(h.gl.live(sinceRestore), { Program: 3, Texture: 1 }, `programs + LUT rebuilt ${JSON.stringify(h.gl.objects.filter((o) => o.id >= sinceRestore).map((o) => [o.type, o.id, o.deleted, o.gen]))}`);
+    assert.deepEqual(h.gl.live(sinceRestore), { Buffer: 1, Program: 3, Texture: 1 }, `programs, LUT and origin buffer rebuilt ${JSON.stringify(h.gl.objects.filter((o) => o.id >= sinceRestore).map((o) => [o.type, o.id, o.deleted, o.gen]))}`);
 
     // The worker answers with a fresh epoch from an empty mirror: every visible tile again.
     const fresh = relayMirror(h.init.capabilities, resync.epoch);

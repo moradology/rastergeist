@@ -13,7 +13,17 @@ const outOfMemory = (gl) => gl.OUT_OF_MEMORY !== undefined && gl.getError?.() ==
 
 // Shared GLSL chunks. Hosts that draw the same native tiles in another WebGL2
 // context (e.g. the MapLibre custom layer) compose their programs from these.
-// df64 camera-relative position: u_origin_hi/lo + a_off_hi/lo summed by TwoSum.
+
+// Inputs of every tile vertex shader, at the locations a scene's vertex array binds
+// (./scene_geometry.js): the per-vertex df64 offset from the tile origin and its pixel
+// coordinate, then the camera-relative df64 tile origin of one world copy, per instance.
+export const A_OFF_HI = 0, A_OFF_LO = 1, A_PX = 2, I_ORIGIN_HI = 3, I_ORIGIN_LO = 4;
+export const TILE_INPUTS_GLSL = `layout(location=${A_OFF_HI}) in vec2 a_off_hi;
+layout(location=${A_OFF_LO}) in vec2 a_off_lo;
+layout(location=${A_PX}) in vec2 a_px;
+layout(location=${I_ORIGIN_HI}) in vec2 i_origin_hi;
+layout(location=${I_ORIGIN_LO}) in vec2 i_origin_lo;`;
+// df64 camera-relative position: i_origin_hi/lo + a_off_hi/lo summed by TwoSum.
 export const DF64_GLSL = `// All uniforms start at zero on link. XOR with this runtime zero makes the
 // rounded IEEE bits observable between operations, even under fast-math on
 // drivers without GLSL 'precise'. Leave the mask at its initial value.
@@ -23,20 +33,18 @@ vec2 rounded(vec2 v) {
 }
 vec2 relativePosition() {
   // Knuth TwoSum of the high words, followed by the two input residuals.
-  vec2 sum = rounded(u_origin_hi + a_off_hi);
-  vec2 b = rounded(sum - u_origin_hi);
+  vec2 sum = rounded(i_origin_hi + a_off_hi);
+  vec2 b = rounded(sum - i_origin_hi);
   vec2 a = rounded(sum - b);
-  vec2 error = rounded(rounded(u_origin_hi - a) + rounded(a_off_hi - b));
-  vec2 low = rounded(u_origin_lo + a_off_lo);
+  vec2 error = rounded(rounded(i_origin_hi - a) + rounded(a_off_hi - b));
+  vec2 low = rounded(i_origin_lo + a_off_lo);
   return rounded(sum + rounded(error + low));
 }`;
 const vertex = `#version 300 es
 precision highp float;
 precision highp int;
-layout(location=0) in vec2 a_off_hi;
-layout(location=1) in vec2 a_off_lo;
-layout(location=2) in vec2 a_px;
-uniform vec2 u_origin_hi, u_origin_lo, u_scale;
+${TILE_INPUTS_GLSL}
+uniform vec2 u_scale;
 invariant gl_Position;
 out vec2 v_px;
 
@@ -434,22 +442,16 @@ export function createTexture(gl, internalFormat, width, height) {
   }
 }
 
-export function buffer(gl, target, bytes) {
-  const buf = gl.createBuffer();
-  if (!buf) throw new GpuAllocationError("Cannot allocate GL buffer");
-  try {
-    gl.bindBuffer(target, buf);
-    gl.bufferData(target, bytes, gl.STATIC_DRAW);
-    if (outOfMemory(gl)) throw new GpuAllocationError(`GL out of memory allocating a ${bytes.byteLength} B buffer`);
-    return buf;
-  } catch (error) {
-    gl.deleteBuffer(buf);
-    throw error;
-  }
+// (Re)allocate the store of the buffer bound to `target`: `data` is its contents or its byte size.
+export function bufferStore(gl, target, data, usage = gl.STATIC_DRAW) {
+  gl.bufferData(target, data, usage);
+  if (outOfMemory(gl)) throw new GpuAllocationError(`GL out of memory allocating a ${data.byteLength ?? data} B buffer`);
 }
 
-// Probe the freshly linked overlay program before its first draw. X cancels the
-// high words exactly. Y needs TwoSum's lost half-ULP to round up by one ULP.
+// Probe the freshly linked overlay program before its first draw, through the path
+// every tile draw takes: the origin arrives as a per-instance attribute (divisor 1) of
+// an instanced draw. X cancels the high words exactly. Y needs TwoSum's lost half-ULP
+// to round up by one ULP.
 function verifyDf64Guard(gl, pass, ledger) {
   if (gl.isContextLost() || gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE)) return false;
   const current = gl.getParameter(gl.CURRENT_PROGRAM);
@@ -465,26 +467,29 @@ function verifyDf64Guard(gl, pass, ledger) {
     if (!probeVao || !probeTf || !input || !result) return false;
     gl.bindVertexArray(probeVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, input);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([500000, 2 ** -24, 1 / 256, 0]), gl.STATIC_DRAW);
-    inputBytes = 16;
+    // One vertex [off_hi, off_lo], then one instance [origin_hi, origin_lo].
+    const words = new Float32Array([500000, 2 ** -24, 1 / 256, 0, -500000, 1, 1 / 128, 2 ** -25]);
+    gl.bufferData(gl.ARRAY_BUFFER, words, gl.STATIC_DRAW);
+    inputBytes = words.byteLength;
     ledger?.account(inputBytes);
-    for (let i = 0; i < 2; i++) {
-      gl.enableVertexAttribArray(i);
-      gl.vertexAttribPointer(i, 2, gl.FLOAT, false, 16, 8 * i);
-    }
+    [A_OFF_HI, A_OFF_LO, I_ORIGIN_HI, I_ORIGIN_LO].forEach((location, i) => {
+      gl.enableVertexAttribArray(location);
+      gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 8 * i);
+    });
+    // The divisors live in the probe's own vertex array and die with it.
+    gl.vertexAttribDivisor(I_ORIGIN_HI, 1);
+    gl.vertexAttribDivisor(I_ORIGIN_LO, 1);
     gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, probeTf);
     gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, result);
     gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 16, gl.STREAM_READ);
     resultBytes = 16;
     ledger?.account(resultBytes);
     gl.useProgram(pass.p);
-    gl.uniform2f(pass.u_origin_hi, -500000, 1);
-    gl.uniform2f(pass.u_origin_lo, 1 / 128, 2 ** -25);
     gl.uniform2f(pass.u_scale, 1, 1);
     gl.enable(gl.RASTERIZER_DISCARD);
     gl.beginTransformFeedback(gl.POINTS);
     try {
-      gl.drawArrays(gl.POINTS, 0, 1);
+      gl.drawArraysInstanced(gl.POINTS, 0, 1, 1);
     } finally {
       gl.endTransformFeedback();
     }

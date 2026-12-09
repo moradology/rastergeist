@@ -194,7 +194,10 @@ export interface RastergeistTelemetry {
   /** Tiles drawn this frame (fine level plus any coarser underlay). */
   activeTiles: number;
   residentTiles: number;
+  /** Instanced draw calls of the last frame: one per drawn tile and pass, whatever the number of world copies. */
   drawCalls: number;
+  /** World copies those draws covered (instances). */
+  instances: number;
   culledCopies: number;
   worldCopies: number[];
   queuedUploads: number;

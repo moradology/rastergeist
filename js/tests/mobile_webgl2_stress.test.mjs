@@ -524,6 +524,8 @@ function mosaicManifest(records, size = 4) {
       dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
       dv.setFloat32(v+16, x, true); dv.setFloat32(v+20, y, true);
     });
+    // Tile-local indices of the one-cell row-major grid, as rg-mesh packs them.
+    [0, 1, 3, 0, 3, 2].forEach((index, k) => dv.setUint16(vertices + 24*nv*records.length + 2*(i*ni+k), index, true));
   });
   return bytes;
 }
@@ -753,9 +755,9 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
 
 test("coarse witnesses need the host's drop acknowledgment; reported drops stream the lower coarse tile", async t => {
   // Two copies of one raster: the upper coarse tile is an exact witness for
-  // the lower one. At 128 KiB the renderer draws both, and the worker
+  // the lower one. At 160 KiB the renderer draws both, and the worker
   // acknowledges with an empty report, so the engine cancels the lower one.
-  // At 96 KiB the planner keeps both, but Rust's residency ledger, which also
+  // At 128 KiB the planner keeps both, but Rust's residency ledger, which also
   // charges the drawable and its floor, SKIPs both. The worker reports them
   // before polling again, so the engine fetches the lower coarse tile rather
   // than cancelling it behind an upper tile that is never drawn. An engine told
@@ -780,19 +782,19 @@ test("coarse witnesses need the host's drop acknowledgment; reported drops strea
   const units = r => r.done.stats.unitsEmitted, rows = r => r.done.proof.rows;
   let acked, silent, reported;
   await t.test("acknowledged, none dropped", async t => {
-    const r = acked = await run(t, true, 128 * 1024);
+    const r = acked = await run(t, true, 160 * 1024);
     assert.equal(r.pixels.coarseDropped, false);
     assert.equal(r.pixels.tiles.filter(tile => tile.level === 1).length, 2, "both coarse tiles drawn");
     // Reported while installing the manifest, before its nativeView event.
     assert.deepEqual(r.calls, [{ ids: [], views: 0 }]);
   });
   await t.test("silent host, none dropped", async t => {
-    const r = silent = await run(t, false, 128 * 1024);
+    const r = silent = await run(t, false, 160 * 1024);
     assert.equal(r.calls.length, 1, "the worker always reports; the engine never hears it here");
     assert.equal(r.pixels.coarseDropped, false);
   });
   await t.test("reported drops", async t => {
-    const r = reported = await run(t, true, 96 * 1024);
+    const r = reported = await run(t, true, 128 * 1024);
     assert.equal(r.pixels.coarseDropped, true, "the renderer skipped the planned underlays");
     assert.deepEqual(r.pixels.tiles.filter(tile => tile.level === 1), []);
     assert.equal(r.calls.length, 1, JSON.stringify(r.calls));
@@ -816,7 +818,7 @@ test("a budget-limited mosaic never draws below 1/8 of the planned camera", asyn
   const h = await worker(t);
   const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
   // Rust's ledger charges the drawable as it is: tight caps fail explicitly (no retry).
-  for (const kb of [16, 24]) {
+  for (const kb of [16, 32]) {
     const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: kb * 1024 };
     delete mosaic.sources;
     const n = h.events.length;
@@ -1021,17 +1023,17 @@ test("a planner budget error releases the tiles an earlier budget kept", async t
 test("a three-scene mosaic plans within the bytes its own floor leaves", async t => {
   const h = await worker(t);
   const scenes = ["a", "b", "c"].map(n => ({ url: `https://test.invalid/${n}.tif` }));
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 40 * 1024 };
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 48 * 1024 };
   delete mosaic.sources;
   await h.run(mosaic);
-  assert.ok(h.g.peak <= 40 * 1024);
+  assert.ok(h.g.peak <= 48 * 1024);
   h.lose();
 });
 
 test("a mosaic fits a drawable that a zoomed-out camera floors on one axis", async t => {
   const h = await worker(t);
   const scenes = ["a", "b", "c"].map(n => ({ url: `https://test.invalid/${n}.tif` }));
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 40 * 1024 };
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 48 * 1024 };
   delete mosaic.sources;
   const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
   const wide = [cx - 2 * (x1 - x0), cy - 2 * (y1 - y0), cx + 2 * (x1 - x0), cy + 2 * (y1 - y0)];
@@ -1039,7 +1041,7 @@ test("a mosaic fits a drawable that a zoomed-out camera floors on one axis", asy
   await h.send(mosaic);
   await h.send({ type: "camera", bounds: wide, width: 320, height: 160, dpr: 3 });
   await h.until(() => h.count("done") > n);
-  assert.ok(h.g.peak <= 40 * 1024, `peak ${h.g.peak}`);
+  assert.ok(h.g.peak <= 48 * 1024, `peak ${h.g.peak}`);
   h.lose();
 });
 
@@ -1531,7 +1533,7 @@ test("a visibility replay keeps the camera moved since the submit", async t => {
 test("a camera update received during planning survives a tight budget", async t => {
   const h = await worker(t);
   const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 30 * 1024 };
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 32 * 1024 };
   delete mosaic.sources;
   const panned = [bounds[0] + 1, bounds[1], bounds[2] + 1, bounds[3]];
   await h.send(mosaic);
@@ -1571,7 +1573,7 @@ test("coarse tiles the host drops under a tight budget void the coarse preview",
   // budget Rust's ledger skips an underlay it planned. Below the floor the
   // frame stays blank instead of "previewing" a coarse level with a hole.
   const h = await worker(t);
-  await h.run({ ...screenMosaic, gpuBytes: 72 * 1024 });
+  await h.run({ ...screenMosaic, gpuBytes: 80 * 1024 });
   h.frame();
   await h.send({ type: "readPixels" });
   const planned = h.events.at(-1);

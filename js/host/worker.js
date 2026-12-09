@@ -5,7 +5,7 @@
 
 import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker } from "./fetch_timing.mjs";
-import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE } from "./gl_native.js";
+import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
@@ -537,9 +537,9 @@ function sizeNative(maxDrawable = Infinity) {
 }
 // Bytes the drawable may use. The pan cache ring is optional and yields to the drawable and
 // the tiles: leave it out (the renderer re-fits or drops it at the new size). Before a
-// renderer exists, reserve the LUT it will allocate.
+// renderer exists, reserve the LUT and world-copy origins it will allocate.
 function drawableBudget() {
-  return byteCap - (ledger.bytes - bufferBytes - (native?.panCacheBytes ?? 0)) - (native ? 0 : 1024);
+  return byteCap - (ledger.bytes - bufferBytes - (native?.panCacheBytes ?? 0)) - (native ? 0 : RENDERER_BYTES);
 }
 
 function quality() {
@@ -750,6 +750,8 @@ function liveCounters() {
     drawMs: previewMs,
     wasmCpuMs,
     sliceYields: slice.yields, maxTurnMs: slice.maxTurnMs, resizes,
+    // The last frame's instanced tile draw calls and the world copies they drew.
+    draws: native?.frame.draws ?? 0, instances: native?.frame.instances ?? 0,
     // GPU pan cache: ring-shifted frames, full redraws, saved shading area, ring bytes. Only a
     // renderer this worker owns has one; a relayed host's cache is the host's to report.
     ...(isLocal() ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
@@ -1779,7 +1781,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   if (nativeMode) {
     if (!gl && !relay) throw Error("Native Mesh requires WebGL2");
     patches.release();
-    if (byteCap < 1032) {
+    if (byteCap < RENDERER_BYTES + 8) {
       // Release what the previous, larger cap allowed before rejecting.
       disposeNative();
       sizeNative();
@@ -1804,7 +1806,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       sizeNative();
       return fallback(msg, "The mosaic's minimum drawable exceeds the GPU's maximum size", { camera });
     }
-    if (mosaic && floorW * floorH * 8 > byteCap - 1032) {
+    if (mosaic && floorW * floorH * 8 > byteCap - RENDERER_BYTES - 8) {
       // Release what the previous, larger cap allowed before rejecting.
       disposeNative();
       sizeNative();
@@ -1863,12 +1865,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       rgbIrBytes,
     });
     // Rust's residency ledger decides evict/alloc/commit against the renderer's real byte cap
-    // and its exact non-tile bytes (LUT, drawable); the renderer only executes. The planner's
-    // budget is that same cap less the fixed bytes: no safety factor, no retry. A mosaic also
-    // reserves its coverage floor at the planned camera, so its tiles always leave room to
-    // draw them at that floor.
+    // and its exact non-tile bytes (LUT, world-copy origins, drawable); the renderer only
+    // executes. The planner's budget is that same cap less the fixed bytes: no safety factor,
+    // no retry. A mosaic also reserves its coverage floor at the planned camera, so its tiles
+    // always leave room to draw them at that floor.
     const floor = mosaic ? Math.max(8, floorW * floorH * 8) : 8;
-    abi.setNativeGpuBudget(Math.max(1, byteCap - 1024 - floor));
+    abi.setNativeGpuBudget(Math.max(1, byteCap - RENDERER_BYTES - floor));
     abi.setNativeResidencyCap(native.byteCap);
     // The ledger skips coarse tiles the GL cannot allocate itself: no phantom textures.
     const maxTexture = Number(capabilities.maxTextureSize);

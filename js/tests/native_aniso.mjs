@@ -29,7 +29,7 @@ export async function verifyAniso(base) {
     return [c * major, -s * minor, s * major, c * minor];
   };
 
-  // A regular manifest with four vertices and six shared indices per tile.
+  // A regular manifest with four vertices and six indices per tile.
   // Every quad uses the same global affine map, including its corner gutters.
   // Vertices are 24 B: offset high.xy, offset low.xy, pixel.xy (rg_plan::MeshVertex).
   const VERTEX_BYTES = 24, VERTEX_FLOATS = VERTEX_BYTES / 4;
@@ -187,8 +187,9 @@ export async function verifyAniso(base) {
       if (ready === size) renderer.commit();
       const tileBytes = renderer.visible.length * 4 * (side + 2) ** 2;
       const overheadPct = 100 * (textureBytes - lut.byteLength - tileBytes) / tileBytes;
+      // The scene's merged geometry: every tile's four vertices and six 16-bit indices.
       assert(
-        overheadPct === 0 && renderer.bytes === tileBytes + 4 * VERTEX_BYTES * renderer.visible.length,
+        overheadPct === 0 && renderer.bytes === tileBytes + (4 * VERTEX_BYTES + 6 * 2) * renderer.visible.length,
         `unexpected allocation: ${textureBytes} texture bytes, ${renderer.bytes} resident bytes`,
       );
       const bounds = [offset - half, offset - half, offset + half, offset + half];

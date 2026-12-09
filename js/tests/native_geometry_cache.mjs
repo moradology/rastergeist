@@ -1,7 +1,8 @@
 // Run with node --test js/tests/native_geometry_cache.mjs.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NativeRenderer } from "../host/gl_native.js";
+import { NativeRenderer, createTexture, sceneGeometryBytes } from "../host/gl_native.js";
+import { gpu } from "./gl_mock.mjs";
 import { v3Wrap } from "./maplibre_harness.mjs";
 
 // MeshVertex: [off_hi.x, off_hi.y, off_lo.x, off_lo.y, px.u, px.v] (24 B).
@@ -41,41 +42,28 @@ function manifest(key, grid, zoom) {
   return bytes;
 }
 
-test("resident manifests reuse GPU buffers and adaptive zoom replaces both", () => {
-  // Record calls at the GL upload boundary of the production manifest reader.
-  const uploads = [];
-  const gl = {
-    ARRAY_BUFFER: 1, ELEMENT_ARRAY_BUFFER: 2,
-    bufferData(target) { uploads.push(target); },
-    createBuffer() { return {}; }, createVertexArray() { return {}; },
-    deleteVertexArray() {}, deleteBuffer() {}, bindBuffer() {},
-    bindVertexArray() {}, enableVertexAttribArray() {}, vertexAttribPointer() {},
-  };
-  const renderer = Object.assign(Object.create(NativeRenderer.prototype), {
-    gl, tiles: new Map(), shared: new Map(), bytes: 0, byteCap: 1 << 20,
-    lastSeq: 0, groupIndex: new Map(), v3: { manifests: 0, commands: 0, divergences: 0 },
-    texture: () => ({}),
-    grid(n) {
-      assert.ok([8, 16, 32].includes(n), "content key reached shared grid creation");
-      return NativeRenderer.prototype.grid.call(this, n);
-    },
-  });
+test("resident manifests reuse the scene's buffers and an adaptive zoom re-packs both", () => {
+  const driver = gpu(), gl = driver.gl;
+  const renderer = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  renderer.layer("src", "b0");
 
   // Rust's ledger allocates the tile once; later views keep its texture (no command) while its mesh changes.
-  let seq = 0;
+  let seq = 0, packs = 0;
   const v3 = (blob, commands) => v3Wrap(++seq, commands, blob);
+  const scene = () => renderer.visible[0].geometry;
   for (const [key, grid, zoom] of [[0x80000001, false, 1], [0x80000002, false, 2], [8, true, 3]]) {
-    uploads.length = 0;
     renderer.manifest(v3(manifest(key, grid, zoom), seq ? [] : [[4, 0, 0, 0, 0]]));
-    assert.deepEqual(uploads, [gl.ARRAY_BUFFER, gl.ELEMENT_ARRAY_BUFFER]);
-    assert.deepEqual([...renderer.shared.keys()], grid ? [8] : []);
-    const resident = renderer.visible[0];
-    const [vbo, ebo, texture] = [resident.vbo, resident.ebo, resident.tex];
-    uploads.length = 0;
+    // One vertex array and buffer pair for the scene, re-specified in place by each new mesh.
+    const { vao, vbo, ibo } = scene(), texture = renderer.visible[0].tex;
+    assert.deepEqual([vbo.uploads, ibo.uploads], [++packs, packs]);
+    const [vertices, indices] = grid ? [(key + 1) ** 2, 6 * key ** 2] : [3, 3];
+    assert.equal(scene().bytes, sceneGeometryBytes(vertices, indices));
+    assert.deepEqual([vbo.bytes, ibo.bytes], [24 * vertices, 2 * indices]);
     renderer.manifest(v3(manifest(key, grid, zoom), []));
-    assert.deepEqual(uploads, []);
-    assert.equal(renderer.visible[0].vbo, vbo);
-    assert.equal(renderer.visible[0].ebo, ebo);
+    assert.deepEqual([vbo.uploads, ibo.uploads], [packs, packs], "a resident mesh uploads nothing");
+    assert.deepEqual([scene().vao, scene().vbo, scene().ibo], [vao, vbo, ibo]);
     assert.equal(renderer.visible[0].tex, texture);
   }
+  renderer.dispose();
+  assert.deepEqual([driver.live.size, driver.bytes], [0, 0]);
 });

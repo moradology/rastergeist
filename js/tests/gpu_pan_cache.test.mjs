@@ -612,21 +612,23 @@ test("round 3: remesh into view, stationary re-present, lost context, error path
   e.gl.deleteFramebuffer(caller);
   e.r.dispose();
 
-  // Strip draws cull tiles horizontally before binding their VAO or texture.
+  // Strip draws cull tiles horizontally before binding their texture or drawing them, and
+  // bind the one scene's vertex array once for all the tiles that remain.
   const c = setup({ scene: { cols: 6, rows: 2 } });
   c.prime();
   const f = c.draw(c.at(5, 0)); // a 3-column strip at the right edge, x ≈ 28
   assert.equal(f.kind, "pan");
-  const vaos = new Set(f.log.filter((e) => e.op === "bindVertexArray" && e.vao).map((e) => e.vao));
+  const drawn = new Set(f.log.filter((e) => e.op === "draw").map((e) => e.tile));
   const texs = new Set(f.log.filter((e) => e.op === "bindTexture" && e.unit === "TEXTURE0" && e.tex?.fmt === "R32UI")
     .map((e) => e.tex));
   const tiles = [...c.r.tiles.values()];
   const meets = tiles.filter((t) => t.origin[0] + t.bbox[0] <= f.bounds[2] + c.pw && t.origin[0] + t.bbox[2] >= f.bounds[2] - 4 * c.pw);
   assert.ok(meets.length >= 1 && meets.length < tiles.length);
   for (const t of tiles) {
-    assert.equal(vaos.has(t.vao), meets.includes(t), "VAO bind for tile " + t.key);
+    assert.equal(drawn.has(t.tex), meets.includes(t), "draw of tile " + t.key);
     assert.equal(texs.has(t.tex), meets.includes(t), "texture bind for tile " + t.key);
   }
+  assert.deepEqual(f.log.filter((e) => e.op === "bindVertexArray" && e.vao).map((e) => e.vao), [tiles[0].geometry.vao]);
   c.r.dispose();
 });
 

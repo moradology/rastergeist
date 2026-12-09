@@ -69,13 +69,15 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
   let uploads = 0;
   // Capture the actual linked production shader. After each normal indexed
   // draw, replay a selected vertex with the same VAO, program and uniforms.
+  // Count geometry uploads (bufferData): every frame streams its world-copy
+  // origins with bufferSubData, which is not resident data.
   const observedGL = new Proxy(gl, {
     get(target, key) {
       if (key === "linkProgram") return (program) => {
         gl.transformFeedbackVaryings(program, ["gl_Position"], gl.INTERLEAVED_ATTRIBS);
         gl.linkProgram(program);
       };
-      if (key === "bufferData" || key === "bufferSubData") return (...args) => {
+      if (key === "bufferData") return (...args) => {
         uploads++;
         gl[key](...args);
       };
@@ -99,8 +101,11 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
   gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 16, gl.STREAM_READ);
   gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, feedback);
   const clip = new Float32Array(4);
+  // The tile is alone in its scene, so its vertices start the scene's buffer, and the
+  // last draw left the scene's instance pointer on the one world copy it drew.
   function screenVertex(tile, index) {
-    gl.bindVertexArray(tile.vao);
+    assert(tile.geometry.tiles.size === 1, "corner fixture shares its scene");
+    gl.bindVertexArray(tile.geometry.vao);
     gl.enable(gl.RASTERIZER_DISCARD);
     gl.beginTransformFeedback(gl.POINTS);
     gl.drawArrays(gl.POINTS, index, 1);
@@ -141,13 +146,13 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
           const [tile] = renderer.visible;
           assert(renderer.visible.length === 1 && tile.key === "0/0/0", "corner fixture selection changed");
           if (resident) {
-            assert(tile.tex === resident.tex && tile.vbo === resident.vbo, "resident GL object replaced");
+            assert(tile.tex === resident.tex && tile.geometry.vbo === resident.vbo, "resident GL object replaced");
             row.panGets += gets;
             row.panStrips += strips;
             row.panBufferUploads += uploads - before;
           } else {
             assert(gets && strips && uploads > before, "cold query did no work");
-            resident = { tex: tile.tex, vbo: tile.vbo };
+            resident = { tex: tile.tex, vbo: tile.geometry.vbo };
           }
           assert(renderer.draw(camera, w, h, false).labels.length === 1, "corner culled");
           const p = screenVertex(tile, 0);
@@ -165,7 +170,7 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
           const before = uploads;
           const { gets, strips } = submit(wasm, abi, scratch, bytes, ir, renderer, camera, w, h);
           const [tile] = renderer.visible;
-          assert(renderer.visible.length === 1 && tile.tex === resident.tex && tile.vbo === resident.vbo &&
+          assert(renderer.visible.length === 1 && tile.tex === resident.tex && tile.geometry.vbo === resident.vbo &&
             renderer.draw(camera, w, h, false).labels.length === 1, "6,000 px pan lost the resident tile");
           assert(!gets && !strips && uploads === before, "6,000 px pan fetched or uploaded resident data");
         }
