@@ -120,7 +120,7 @@ SwiftShader pixel oracle, which is skipped when Chrome is absent.
 - `crates/rg-format`: Sans-IO sparse COG metadata + push-incremental `StreamBlockDecoder` with monotone row watermarks.
 - `crates/rg-expr`: Arena-indexed SSA DAG, CSE, constant folding, liveness regalloc, and compact binary IR decoder.
 - `crates/rg-kernel`: 256-lane SIMD128 bytecode VM, specialized LE loaders, validity algebra, colormaps, and `SourceWindow` resampler.
-- `crates/rg-plan`: Container-agnostic static bipartite planner (source blocks ↔ output units), exact liveness, streaming range coalescing, GPU view types, and offline Belady MIN simulator. Geo logic lives in `rg-geo`.
+- `crates/rg-plan`: Geo-free (`cogzilla-proj`-free) static bipartite planner (source blocks ↔ output units), exact liveness, streaming range coalescing, GPU view types, and offline Belady MIN simulator. Geo logic lives in `rg-geo`.
 - `crates/rg-geo`: GeoTIFF/CRS projection, Web Mercator adaptive warp-mesh planning, cross-CRS overview selection and reprojected patch planning, and multi-COG mosaic occlusion/overlap DAGs (extracted from `rg-plan` so `rg-plan` stays `cogzilla-proj`-free).
 - `crates/rg-codec-blosc`: Pure-Rust, panic-free, `forbid(unsafe_code)` Blosc1 decoder (shuffle/bitshuffle, BloscLZ, LZ4/LZ4HC, optional Zlib/Zstd) for Zarr v2 chunks.
 - `crates/rg-codec-blosc-wasm`: `blosc.wasm`, the stateless five-export lazy-codec ABI (v1) over `rg-codec-blosc`.

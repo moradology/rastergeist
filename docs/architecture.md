@@ -107,7 +107,7 @@ crates/
   rg-kernel   256-lane SIMD128 VM + edge superinstructions (only crate with arch intrinsics)
   rg-format   Sans-IO TIFF/COG parser (lazy TileOffsets), push-incremental BlockDecoder (DEFLATE),
               `Locator` enum (`Cog(CogLocator)` | `OmeTiff(OmeLocator)`) resolving blocks per container
-  rg-plan     Container-agnostic Query × Metadata -> static bipartite Plan, range coalescing, MIN simulator
+  rg-plan     Geo-free (`cogzilla-proj`-free) Query × Metadata -> static bipartite Plan, range coalescing, MIN simulator
   rg-geo      GeoTIFF/CRS projection, Web Mercator warp meshes, cross-CRS overview + patch planning,
               multi-COG mosaic DAGs (extracted from rg-plan so rg-plan has no `cogzilla-proj` dependency)
   rg-codec-blosc       Pure-Rust panic-free Blosc1 decoder (Zarr v2 chunk groundwork)
