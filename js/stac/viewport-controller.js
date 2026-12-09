@@ -122,6 +122,10 @@ export class StacViewportController {
     this.getBounds = deps.getBounds;
     this.getFilter = deps.getFilter;
     this.renderMosaic = deps.render;
+    this.getFormula = deps.getFormula;
+    this.sticky = deps.sticky ?? true;
+    this.getRankKey = deps.getRankKey;
+    this.rankKey = deps.rankKey;
     this.autoFetch = deps.autoFetch ?? (() => true);
     this.queryButton = deps.queryButton ?? null;
     this.setStatus = deps.setStatus ?? (() => {});
@@ -131,6 +135,7 @@ export class StacViewportController {
     this._seq = 0;
     this._inflight = 0;
     this._wait = null;
+    this._rerankPending = false;
   }
 
   /** Number of STAC searches this controller is waiting on. */
@@ -150,8 +155,21 @@ export class StacViewportController {
   }
 
   /** Mosaic of cached scenes for `bounds` (default: current viewport) with the current filter. */
-  build(bounds = this.getBounds()) {
-    return this.catalog.buildVisibleMosaic(bounds, { assets: this.assets, filter: this.getFilter() });
+  build(bounds = this.getBounds(), opts = {}) {
+    // Earlier releases accepted a positional sticky flag.
+    if (typeof opts === "boolean") opts = { sticky: opts };
+    const sticky = opts.sticky ?? (typeof this.sticky === "function" ? this.sticky() : this.sticky);
+    return this.catalog.buildVisibleMosaic(bounds, {
+      assets: this.assets, filter: this.getFilter(), formula: this.getFormula?.(), sticky,
+      rankKey: opts.rankKey ?? this.getRankKey?.() ?? this.rankKey,
+    });
+  }
+
+  /** Apply the current sort to the whole viewport, including items found by a pending search. */
+  rerank() {
+    this.catalog.rerank?.();
+    this._rerankPending = true;
+    return this.refresh({ sticky: false });
   }
 
   /**
@@ -159,23 +177,26 @@ export class StacViewportController {
    * mosaic if this is still the latest refresh. Resolves (never rejects) with
    * `{ fetched, superseded?, error? }`.
    */
-  async refresh({ forceStac = false, allowAutoFetch = true } = {}) {
+  async refresh({ forceStac = false, allowAutoFetch = true, ...buildOpts } = {}) {
     const seq = ++this._seq;
     const previous = this._wait;
     this._wait = null;
+    const effectiveOpts = this._rerankPending ? { ...buildOpts, sticky: false } : buildOpts;
     const bounds = this.getBounds();
     const query = this.stacQuery();
     const covered = this.catalog.isCovered(bounds, query);
     const shouldFetch = forceStac || (allowAutoFetch && this.autoFetch() && !covered);
 
-    const preview = this.build(bounds);
+    // Record the covered-cell delta before notifying a cache-only render.
+    const hit = !shouldFetch && covered ? this.catalog.ensureCoverage(bounds, query) : null;
+    const preview = this.build(bounds, effectiveOpts);
     if (!shouldFetch || preview.scenes.length) {
+      if (!shouldFetch) this._rerankPending = false;
       this.renderMosaic(preview, { phase: shouldFetch ? "preview" : "final", seq, searched: false });
     }
     if (!shouldFetch) {
       previous?.abort();
-      // Covered: records a cache hit without any network request.
-      if (covered) await this.catalog.ensureCoverage(bounds, query).catch(() => undefined);
+      await hit?.catch(() => undefined);
       return { fetched: false };
     }
 
@@ -194,8 +215,9 @@ export class StacViewportController {
       const result = await pending;
       if (seq !== this._seq) return { fetched: result.fetched, superseded: true };
       if (this._wait === wait) this._wait = null;
+      this._rerankPending = false;
       // Re-read viewport and filter: they may have changed while the search was in flight.
-      this.renderMosaic(this.build(), { phase: "final", seq, searched: true });
+      this.renderMosaic(this.build(this.getBounds(), effectiveOpts), { phase: "final", seq, searched: true });
       this.onDiscovery({ state: "settled", seq });
       return { fetched: result.fetched };
     } catch (error) {
