@@ -1818,6 +1818,94 @@ test("a retry requested while hidden runs on show and is still the only one", as
   assert.deepEqual(states(h, seen), ["restoring", "failed", "failed"]);
 });
 
+// The worker's ABI module as the worker itself imports it (cache-busted by the Pages build).
+async function workerAbi() {
+  const spec = (await readFile(base, "utf8")).match(/"(\.\/abi\.js[^"]*)"/)[1];
+  return (await import(new URL(spec, base).href)).Abi;
+}
+const rendererState = async h => {
+  const before = h.events.length;
+  await h.send({ type: "rendererState" });
+  return h.events.slice(before).find(e => e.type === "rendererState");
+};
+
+for (const ending of ["cancelled", "failed"]) {
+  test(`a ${ending} bilinear filter upgrade never leaves the mosaic sampling nearest`, async t => {
+    const Abi = await workerAbi();
+    const h = await worker(t);
+    let mode = "pass";
+    const { poll, residentStats } = Abi.prototype;
+    // Rust omitted bilinear donors under the nearest plan (`filterRefresh`), and the replacement run
+    // either never finishes (cancelled below) or fails when polled.
+    t.mock.method(Abi.prototype, "residentStats", function () { return { ...residentStats.call(this), filterRefresh: true }; });
+    t.mock.method(Abi.prototype, "poll", function (...args) {
+      if (mode === "idle") return { code: 0 };
+      if (mode === "fail") return { code: -1, message: "donor fetch failed", query: this.lastQuery };
+      return poll.apply(this, args);
+    });
+    await h.run({ ...pairMosaic, resample: 0 });
+    let state = await rendererState(h);
+    assert.deepEqual([state.mode, state.bilinear, state.filter], ["local", false, "nearestPending"]);
+
+    mode = ending === "cancelled" ? "idle" : "fail";
+    await h.send({ type: "nativeStyle", seq: 1, style: { resample: 1 } });
+    // The replacement is planned on a later macrotask, not inside the restyle's turn.
+    assert.equal((await rendererState(h)).filter, "nearestPending");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (ending === "cancelled") {
+      state = await rendererState(h);
+      assert.deepEqual([state.filter, state.bilinear, state.live], ["upgrading", false, true],
+        "the upgrade samples nearest while it waits for its donors");
+      await h.send({ type: "cancel" });
+    } else {
+      assert.ok(h.events.some(e => e.type === "error" && /donor fetch failed/.test(e.message)));
+    }
+    state = await rendererState(h);
+    assert.equal(state.bilinear, true, `a ${ending} upgrade left the renderer on nearest sampling`);
+    assert.equal(state.live, false);
+    h.lose();
+  });
+}
+
+test("GPU inspection never answers from tiles the screen has not drawn", async t => {
+  const h = await worker(t);
+  await h.run({ ...query, bounds: screenBounds });
+  h.frame();
+  const inspect = async () => (await h.send({ type: "inspect", seq: 1, x: 1041.5, y: 1957.5 }), h.events.at(-1));
+  const drawn = await inspect();
+  assert.ok(drawn.gpu?.valid && drawn.gpu.value > 0, JSON.stringify(drawn));
+  const before = await rendererState(h);
+  assert.equal(before.installedRevision, before.presentedRevision);
+
+  // A new expression streams its new values into the renderer; no animation frame has run.
+  const doubled = compileFormula("b0 * 2", { b0: 0 });
+  const n = h.count("done");
+  await h.send({ ...query, bounds: screenBounds, irBytes: doubled });
+  for (let i = 0; i < 500 && h.count("done") === n; i++) await flush();
+  assert.equal(h.count("done"), n + 1);
+  const during = await rendererState(h);
+  assert.ok(during.installedRevision > during.presentedRevision, "the renderer holds tiles the screen does not show");
+  const stale = await inspect();
+  assert.equal(stale.gpu, null, `answered with the undrawn frame's value ${stale.gpu?.value}`);
+  assert.equal(stale.exact.value, 2 * drawn.gpu.value, "the engine's exact readout is not gated on the frame");
+
+  h.frame();
+  const shown = await inspect();
+  assert.equal(shown.gpu.value, 2 * drawn.gpu.value);
+  h.lose();
+});
+
+test("a Screen Patches fallback run streams from its first fragment instead of staying in planning", async t => {
+  const h = await worker(t, { size: 64 });
+  await h.run({});
+  assert.ok(h.events.some(e => e.type === "fallback"));
+  await h.send({ type: "runLog" });
+  const states = h.events.findLast(e => e.type === "runLog").log.filter(e => e.kind === "render").map(e => e.state);
+  assert.ok(states.includes("streaming") && !states.includes("installing"), states.join());
+  assert.equal(states.at(-1), "done");
+  h.lose();
+});
+
 async function exerciseMobile(makeWorker, compileFormula, fixture) {
   const worker = makeWorker();
   const canvas = document.createElement("canvas");
