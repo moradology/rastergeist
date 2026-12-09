@@ -120,9 +120,23 @@ pub struct AxesDesc {
 impl AxesDesc {
     pub const SINGLE: Self = Self { t: 1, c: 1, z: 1 };
 
+    /// Total `T * C * Z` plane count, or `None` if it overflows `u64` (hostile metadata).
+    #[inline]
+    pub const fn checked_planes(self) -> Option<u64> {
+        match (self.t as u64).checked_mul(self.c as u64) {
+            Some(tc) => tc.checked_mul(self.z as u64),
+            None => None,
+        }
+    }
+
+    /// Total `T * C * Z` plane count, saturating at `u64::MAX` on overflow.
+    /// Parsers of untrusted metadata should prefer [`Self::checked_planes`].
     #[inline]
     pub const fn planes(self) -> u64 {
-        (self.t as u64) * (self.c as u64) * (self.z as u64)
+        match self.checked_planes() {
+            Some(n) => n,
+            None => u64::MAX,
+        }
     }
 }
 
@@ -161,14 +175,23 @@ impl LevelMeta {
         self.shape[2]
     }
 
+    /// Chunk columns at this level; `0` for a degenerate zero-width chunk shape
+    /// (parsers must reject such metadata, but this never panics).
     #[inline]
     pub const fn tiles_across(self) -> u32 {
-        self.shape[4].div_ceil(self.chunk_shape[4])
+        match self.chunk_shape[4] {
+            0 => 0,
+            w => self.shape[4].div_ceil(w),
+        }
     }
 
+    /// Chunk rows at this level; `0` for a degenerate zero-height chunk shape.
     #[inline]
     pub const fn tiles_down(self) -> u32 {
-        self.shape[3].div_ceil(self.chunk_shape[3])
+        match self.chunk_shape[3] {
+            0 => 0,
+            h => self.shape[3].div_ceil(h),
+        }
     }
 }
 
@@ -414,5 +437,13 @@ mod tests {
         };
         assert_eq!(meta.axes.planes(), 520);
         assert_eq!(AxesDesc::SINGLE.planes(), 1);
+        let huge = AxesDesc { t: u32::MAX, c: u32::MAX, z: u32::MAX };
+        assert_eq!(huge.checked_planes(), None);
+        assert_eq!(huge.planes(), u64::MAX);
+        let degenerate = LevelMeta {
+            chunk_shape: [1, 1, 1, 0, 0],
+            ..level
+        };
+        assert_eq!((degenerate.tiles_across(), degenerate.tiles_down()), (0, 0));
     }
 }

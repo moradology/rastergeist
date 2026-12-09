@@ -1106,6 +1106,23 @@ fn held_tokens_backpressure_cancel_and_restart_at_exact_budget() {
 }
 
 #[test]
+fn r16ui_output_fails_cleanly_instead_of_reaching_vm() {
+    let files = [single(64, 64, 2, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
+    spec.output_format = PixelFormat::R16ui;
+    let mut engine = register(&files, Config::default());
+    engine.submit_native(spec);
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Failed {
+            err: ExecError::UnsupportedFormat(PixelFormat::R16ui),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn provisional_edge_rows_wait_for_physical_completion_and_retry_after_failure() {
     let files = [single(66, 64, 2, Compression::None)];
     let cog = parse_cog(&files[0]).unwrap();
