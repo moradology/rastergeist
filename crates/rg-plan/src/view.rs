@@ -27,6 +27,8 @@ impl MeshLevel {
 pub const DEFAULT_GPU_BYTES: u64 = 192 << 20;
 /// "2MGR" little endian: a versioned mosaic manifest.
 pub const MOSAIC_MAGIC: u32 = 0x5247_4d32;
+/// Mosaic manifest layout version (88-byte tile records).
+pub const MOSAIC_VERSION: u32 = 3;
 
 /// Three consecutive vec2 attributes in the native little-endian vertex stream.
 #[repr(C)]
@@ -66,6 +68,11 @@ pub struct TileMesh {
     pub refinement_error: f64,
     #[doc(hidden)]
     pub covers_tile: bool,
+    /// Gutter owner band per texture axis: a fragment may read a gutter texel
+    /// only while its owning texel lies within this many texels of that
+    /// gutter's edge. Zero leaves the axis uncapped. Mosaic manifests carry
+    /// it to the scalar sampler, and the overlap DAG certifies only these bands.
+    pub gutter_band: [u16; 2],
 }
 
 impl TileMesh {
@@ -105,6 +112,7 @@ impl TileMesh {
             error: 0.,
             refinement_error: 0.,
             covers_tile: true,
+            gutter_band: [0; 2],
         }
     }
 
@@ -165,9 +173,9 @@ impl NativeView {
         self.pack_records(None)
     }
 
-    /// Mosaic v2 prepends a magic and version to the header above and appends
-    /// a painter scene index to each tile record (84 bytes). The level word has
-    /// the same meaning in both formats.
+    /// Mosaic v3 prepends a magic and version to the header above and appends
+    /// a painter scene index and the gutter owner band (`x | y << 16`) to each
+    /// tile record (88 bytes). The level word has the same meaning in both formats.
     pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
         assert_eq!(scenes.len(), self.tiles.len());
         self.pack_records(Some(scenes))
@@ -177,7 +185,7 @@ impl NativeView {
         let mut out = vec![];
         if scenes.is_some() {
             out.extend(MOSAIC_MAGIC.to_le_bytes());
-            out.extend(2_u32.to_le_bytes());
+            out.extend(MOSAIC_VERSION.to_le_bytes());
         }
         let mut vert_start = 0;
         let mut idx_start = 0;
@@ -221,6 +229,8 @@ impl NativeView {
             out.extend(m.cells.to_le_bytes());
             if let Some(ids) = scenes {
                 out.extend((ids[i] as u32).to_le_bytes());
+                let [bx, by] = m.gutter_band.map(u32::from);
+                out.extend((bx | by << 16).to_le_bytes());
             }
             vert_start += m.vertices.len() as u32;
             idx_start += m.indices.len() as u32;

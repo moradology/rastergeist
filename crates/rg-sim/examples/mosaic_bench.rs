@@ -640,8 +640,8 @@ fn run(
                 Action::NativeView(blob) => {
                     let word = |p: usize| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap());
                     let (header, record) = if mosaic {
-                        assert_eq!((word(0), word(4)), (0x52474d32, 2));
-                        (32, 84)
+                        assert_eq!((word(0), word(4)), (0x52474d32, 3));
+                        (32, 88)
                     } else {
                         (24, 80)
                     };

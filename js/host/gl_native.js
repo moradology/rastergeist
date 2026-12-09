@@ -7,9 +7,11 @@ const VERTEX_BYTES = 24; // vec2 offset high, vec2 offset low, vec2 pixel
 const BG = [0.043, 0.059, 0.090];
 const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
 const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
-// Mosaic manifests (rg_plan MOSAIC_MAGIC, version 2) prefix the single-view
-// header with [magic, version] and append each record's painter scene index.
+// Mosaic manifests (rg_plan MOSAIC_MAGIC, MOSAIC_VERSION) prefix the single-view
+// header with [magic, version] and append each record's painter scene index and
+// gutter owner band (x | y << 16).
 const MOSAIC_MAGIC = 0x52474d32;
+const MOSAIC_VERSION = 3;
 // Both RGBA8 and R32UI use four bytes per texel, including the one-texel gutter.
 const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
 // Shared GLSL chunks. Hosts that draw the same native tiles in another WebGL2
@@ -58,13 +60,27 @@ vec4 lutColor(int index) {
   return texelFetch(u_lut, ivec2(index, 0), 0);
 }`;
 // Scalar R32UI reconstruction: nodata/ready-aware bilinear taps and the
-// anisotropic screen-footprint integral. Needs u_tile, u_size, u_ready, u_max_taps
-// and decode() (COLOR_LOOKUP_GLSL) in scope.
-export const SCALAR_SAMPLING_GLSL = `vec2 tap(ivec2 at, float weight) {
+// anisotropic screen-footprint integral. Needs v_px, u_tile, u_size, u_ready,
+// u_max_taps and decode() (COLOR_LOOKUP_GLSL) in scope.
+//
+// Owner band contract (rg_geo overlap.rs consumer_strip): a gutter texel left of
+// x = 0 contributes only while the fragment's owning texel has x < u_band.x, one
+// right of the tile only while x >= width - u_band.x, and likewise in y; a corner
+// texel needs both. Zero (the default) leaves an axis uncapped. So a donor tile's
+// gutter changes no fragment outside its neighbours' bands, at any drawable size
+// and whatever the derivatives, with or without mosaic cancellation.
+export const SCALAR_SAMPLING_GLSL = `uniform ivec2 u_band;
+bool outsideBand(ivec2 at) {
+  ivec2 size = ivec2(u_size), own = clamp(ivec2(floor(v_px)), ivec2(0), size - 1);
+  bool farX = (at.x < 0 && own.x >= u_band.x) || (at.x >= size.x && own.x < size.x - u_band.x);
+  bool farY = (at.y < 0 && own.y >= u_band.y) || (at.y >= size.y && own.y < size.y - u_band.y);
+  return (u_band.x > 0 && farX) || (u_band.y > 0 && farY);
+}
+vec2 tap(ivec2 at, float weight) {
   uint word = texelFetch(u_tile, at + 1, 0).r;
   // Gutter validity comes from the neighbour's own arrived strip.
   bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
-  if (word == 0u || (interior && float(at.y) >= u_ready)) return vec2(0.);
+  if (word == 0u || (interior && float(at.y) >= u_ready) || (!interior && outsideBand(at))) return vec2(0.);
   return vec2(decode(word) * weight, weight);
 }
 vec2 bilinear(ivec2 i, vec2 f) {
@@ -1034,8 +1050,9 @@ export class NativeRenderer {
   // The cached pixels depend on the painter groups (scene and level, in draw order)
   // of the tiles they show, not on the order inside a group: the planner's meshes
   // pair shared edges, so same-level tiles never overlap. A resident pan re-inserts
-  // its tiles in manifest order without changing the signature. Tiles with no
-  // ready rows discard every fragment and are left out.
+  // its tiles in manifest order without changing the signature. Each tile's gutter
+  // owner band is part of its entry: the sampler's band changes its pixels. Tiles
+  // with no ready rows discard every fragment and are left out.
   panSignature(list) {
     const preview = this.sceneKeys ? (this.pendingView || !this.settled ? "P|" : "S|") : "";
     let signature = preview, group = null, keys = [];
@@ -1048,7 +1065,7 @@ export class NativeRenderer {
         group = g;
         keys = [];
       }
-      keys.push(t.key);
+      keys.push(t.key + "#" + (t.band?.[0] ?? 0) + "x" + (t.band?.[1] ?? 0));
     }
     flush();
     return signature;
@@ -1168,10 +1185,10 @@ export class NativeRenderer {
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
     const mosaic = bytes.byteLength >= 8 && word(0) === MOSAIC_MAGIC;
-    if (mosaic && word(4) !== 2) throw Error("Unsupported mosaic manifest version " + word(4));
+    if (mosaic && word(4) !== MOSAIC_VERSION) throw Error("Unsupported mosaic manifest version " + word(4));
     if (mosaic !== Boolean(this.sceneKeys)) throw Error("Manifest does not match the renderer's mosaic mode");
     // Header word offsets below are relative to `head`; records start at `head + 24`.
-    const head = mosaic ? 8 : 0, stride = mosaic ? 84 : 80, first = head + 24;
+    const head = mosaic ? 8 : 0, stride = mosaic ? 88 : 80, first = head + 24;
     const count = word(head), vertexBase = first + stride * count;
     const indexBase = vertexBase + VERTEX_BYTES * word(head + 20);
     const prefixOf = (p) => {
@@ -1206,6 +1223,7 @@ export class NativeRenderer {
       }
       const key = this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12));
       entries.push({ key, w, h, id: word(p), cells: word(p + 76), underlay: word(p + 72) === 1,
+        origin: [dv.getFloat64(p + 24, true), dv.getFloat64(p + 32, true)],
         bytes: textureBytes(w, h) + word(p + 44) * VERTEX_BYTES + (word(p + 76) & 0x80000000 ? word(p + 52) * 2 : 0) });
       wanted.add(key);
       const entry = entries.at(-1);
@@ -1248,7 +1266,10 @@ export class NativeRenderer {
       const t = this.tiles.get(entry.key);
       if (!t) continue;
       if (t.w !== entry.w || t.h !== entry.h) this.evict(entry.key, t);
-      else if (t.cells !== entry.cells) this.dropGeometry(t);
+      // A regular grid's vertices are offsets from its origin: the planner's
+      // shared IFD origin, or a tile-local fallback at the same `cells`.
+      else if (t.cells !== entry.cells || t.origin?.[0] !== entry.origin[0] ||
+        t.origin?.[1] !== entry.origin[1]) this.dropGeometry(t);
     }
     this.cells = word(head + 4);
     this.underlayIfd = null;
@@ -1351,6 +1372,12 @@ export class NativeRenderer {
       }
       t.retainedRows = t.genRows;
       t.level = word(p + 72);
+      // Only mosaic painters cap gutter consumers (see SCALAR_SAMPLING_GLSL).
+      const band = mosaic ? word(p + 84) : 0, bx = band & 0xffff, by = band >>> 16;
+      // A replacement manifest may move a resident tile's owner band (its pixels
+      // change with no new texels or geometry): the cached view is stale.
+      if (t.band && (t.band[0] !== bx || t.band[1] !== by) && this.panShows(t)) this.invalidatePan("band");
+      t.band = [bx, by];
       if (mosaic) {
         // Paint where the planner placed this scene: with a repeated binding it
         // picks among the occurrences whose bounds reach the camera.
@@ -1486,12 +1513,14 @@ export class NativeRenderer {
       for (const t of this.drawTiles) {
         const ox = t.origin[0], oy = t.origin[1];
         if (oy + t.bbox[3] < bounds[1] || oy + t.bbox[1] > bounds[3]) continue;
+        // Label the world-space bounds center: a regular tile's origin is its IFD's.
+        const cx = ox + (t.bbox[0] + t.bbox[2]) / 2, cy = oy + (t.bbox[1] + t.bbox[3]) / 2;
         const last = Math.floor((bounds[2] - ox - t.bbox[0]) / WORLD);
         for (let k = Math.ceil((bounds[0] - ox - t.bbox[2]) / WORLD); k <= last; k++) {
           const label = this.labelPool[count] ??= {};
           label.key = t.key;
-          label.x = ox + k * WORLD;
-          label.y = oy;
+          label.x = cx + k * WORLD;
+          label.y = cy;
           label.rows = t.readyRows;
           label.h = t.h;
           this.labels[count++] = label;
@@ -1899,6 +1928,7 @@ export class NativeRenderer {
       if (pass === dataPass) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, t.tex);
+        if (!this.isRgba) gl.uniform2i(pass.u_band, t.band?.[0] ?? 0, t.band?.[1] ?? 0);
       } else {
         const glow = Math.max(0, 1 - (now - t.flash) / 300);
         flashing ||= glow > 0;

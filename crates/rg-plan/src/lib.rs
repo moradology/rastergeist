@@ -18,7 +18,8 @@ pub use native::{NativeLevel, NativeTileMode, NativeTileSpec};
 
 mod view;
 pub use view::{
-    DEFAULT_GPU_BYTES, MOSAIC_MAGIC, MeshLevel, MeshVertex, NativeView, Point, TileMesh,
+    DEFAULT_GPU_BYTES, MOSAIC_MAGIC, MOSAIC_VERSION, MeshLevel, MeshVertex, NativeView, Point,
+    TileMesh,
 };
 
 #[derive(Debug, Error)]

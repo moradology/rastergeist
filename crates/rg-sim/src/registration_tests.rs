@@ -208,6 +208,13 @@ fn world_ulp(meters: f64) -> f64 {
     meters.abs().next_up() - meters.abs()
 }
 
+/// Bound on rounding an origin-relative offset to the 48-bit hi + lo pair.
+/// Regular tiles share world-lattice anchor origins, so offsets span up to
+/// tens of tiles rather than half a tile.
+fn packing_ulp(offset: f64) -> f64 {
+    offset.abs() * 2f64.powi(-48)
+}
+
 /// Measure the max outer-edge CRS error (in meters and IFD0 pixels) between Native Mesh tiles
 /// of coarse underlay vs fine level on an odd pyramid.
 fn measure_native_mesh_outer_edge_error(
@@ -271,14 +278,18 @@ fn measure_native_mesh_outer_edge_error(
             let [wx, wy]: [f64; 2] = std::array::from_fn(|axis| {
                 origin[axis] + (f64::from(hi[axis]) + f64::from(lo[axis]))
             });
+            let offset: [f64; 2] =
+                std::array::from_fn(|axis| f64::from(hi[axis]) + f64::from(lo[axis]));
             if m.level == MeshLevel::Underlay {
-                coarse.insert(fraction, [wx, wy]);
-            } else if let Some(other) = coarse.get(&fraction) {
+                coarse.insert(fraction, ([wx, wy], offset));
+            } else if let Some((other, other_offset)) = coarse.get(&fraction) {
                 // Each tile rounds its own offset residual to f32. Budget one
-                // world-coordinate ULP per reconstruction on these fixtures.
+                // world-coordinate ULP plus the packing bound per reconstruction.
                 for (axis, fine) in [wx, wy].into_iter().enumerate() {
                     let error = (fine - other[axis]).abs();
-                    let limit = 2. * world_ulp(other[axis]);
+                    let limit = 2. * world_ulp(other[axis])
+                        + packing_ulp(offset[axis])
+                        + packing_ulp(other_offset[axis]);
                     assert!(
                         error <= limit,
                         "shared vertex at ({u_global}, {v_global}) axis {axis}: {error:e} m exceeds {limit:e} m"
@@ -299,7 +310,9 @@ fn measure_native_mesh_outer_edge_error(
             // its coordinate can differ from transform_point by a few f64 ULPs.
             for (axis, world) in [expected.0, expected.1].into_iter().enumerate() {
                 let relative = shader::df64_relative(origin[axis] - world, hi[axis], lo[axis]);
-                let limit = 4. * world_ulp(world);
+                // The packed offset and the camera-relative origin split each
+                // keep a 48-bit significand of about the same magnitude.
+                let limit = 4. * world_ulp(world) + 2. * packing_ulp(offset[axis]);
                 assert!(
                     f64::from(relative).abs() <= limit,
                     "centered corner at ({u_global}, {v_global}) axis {axis}: {relative:e} m exceeds ±{limit:e} m"

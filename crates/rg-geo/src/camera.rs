@@ -922,13 +922,12 @@ fn level_meshes(
                 0.5,
             );
             let [rx, ry] = camera.resolution();
+            // Order by the world-space bounds center: a regular tile's origin
+            // is the shared IFD center, not its location.
             let distance = |m: &TileMesh| {
-                let mut center = m.origin;
-                if m.cells & 0x8000_0000 != 0 {
-                    for (i, coordinate) in center.iter_mut().enumerate() {
-                        *coordinate += (f64::from(m.bounds[i]) + f64::from(m.bounds[i + 2])) * 0.5;
-                    }
-                }
+                let center: Point = std::array::from_fn(|i| {
+                    m.origin[i] + (f64::from(m.bounds[i]) + f64::from(m.bounds[i + 2])) * 0.5
+                });
                 ((near(center[0], cx, WORLD) - cx) / rx).hypot((center[1] - cy) / ry)
             };
             tiles.sort_by(|a, b| distance(a).total_cmp(&distance(b)));

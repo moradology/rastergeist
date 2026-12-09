@@ -27,7 +27,7 @@ export function checkRaster(gl, NativeRenderer) {
   const band = 2 ** -gl.getParameter(gl.SUBPIXEL_BITS);
   const indices = [0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
   function manifest(records) {
-    const header = 32, stride = 84;
+    const header = 32, stride = 88;
     const vertexBase = header + records.length * stride;
     const nv = records.reduce((n, r) => n + r.vertices.length / 4, 0);
     const ni = records.reduce((n, r) => n + r.indices.length, 0);
@@ -36,7 +36,7 @@ export function checkRaster(gl, NativeRenderer) {
     const bytes = new Uint8Array(indexBase + ni * 2);
     const view = new DataView(bytes.buffer);
     const word = (offset, value) => view.setUint32(offset, value, true);
-    [0x52474d32, 2, records.length, 1, 0, 1, 0, nv]
+    [0x52474d32, 3, records.length, 1, 0, 1, 0, nv]
       .forEach((x, i) => word(i * 4, x));
     let vp = 0, ip = 0;
     records.forEach(({ scene, ifd, w, h, vertices, indices, origin = [0, 0], tx = 0 }, id) => {
