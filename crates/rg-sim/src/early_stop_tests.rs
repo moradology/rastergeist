@@ -347,7 +347,7 @@ fn native_display_blocks_keep_the_whole_horizon_and_histogram_only_reads_valid_r
         assert_eq!(plan.blocks.len(), 4);
         for block in plan.blocks.values() {
             // Bottom-edge tiles hold 300 - 256 = 44 valid rows above the padding.
-            let valid = if block.key.block_idx >= 2 { 44 } else { 256 };
+            let valid = if block.key.chunk >= 2 { 44 } else { 256 };
             let want = match mode {
                 NativeTileMode::Display => block.spec.height,
                 _ => valid,

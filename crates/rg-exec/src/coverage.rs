@@ -762,7 +762,7 @@ mod tests {
         use cogzilla_codec::{ByteOrder, Compression, PlanarConfig, Predictor};
         rg_plan::PlannedBlock {
             key,
-            offset: u64::from(key.block_idx) * 10,
+            offset: key.chunk * 10,
             compressed_len: 10,
             spec: rg_format::BlockSpec {
                 width: 1,
@@ -788,11 +788,7 @@ mod tests {
         use crate::{CoalescedBlock, Config, Engine, FetchKind};
         use rg_core::FetchId;
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
-        let key = BlockKey {
-            source: SourceId(1),
-            ifd: 0,
-            block_idx: 0,
-        };
+        let key = BlockKey::tiff(SourceId(1), 0, 0);
         for pos in [0, 4] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
@@ -868,11 +864,7 @@ mod tests {
         );
         let q = engine.query.as_mut().unwrap();
         let mut f = frontier.unwrap();
-        let keys = [0, 1, 2, 3].map(|block_idx| BlockKey {
-            source: SourceId(1),
-            ifd: 0,
-            block_idx,
-        });
+        let keys = [0, 1, 2, 3].map(|block_idx| BlockKey::tiff(SourceId(1), 0, block_idx));
         for (key, uses) in [
             (keys[0], vec![2]),
             (keys[1], vec![0]),
@@ -908,7 +900,7 @@ mod tests {
                     .iter()
                     .map(|&key| CoalescedBlock {
                         key,
-                        offset: u64::from(key.block_idx) * 10,
+                        offset: key.chunk * 10,
                         len: 10,
                     })
                     .collect(),

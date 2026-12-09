@@ -966,7 +966,7 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
         1 << 20,
     )
     .unwrap();
-    assert_eq!(plan.units[0].deps[1].block.ifd, 1);
+    assert_eq!(plan.units[0].deps[1].block.level, 1);
     let fixed = [inputs[0], InputBinding::fixed(SourceId(1), 0, 0)];
     assert!(matches!(
         resolve_common_grid(&sources, &fixed, 0),
@@ -1103,6 +1103,23 @@ fn held_tokens_backpressure_cancel_and_restart_at_exact_budget() {
         matches!(too_small.poll(WorkBudget::UNLIMITED), Action::Failed {
         err: ExecError::Plan(PlanError::BudgetInfeasible { needed, .. }), .. } if needed == BLOCK+STRIP)
     );
+}
+
+#[test]
+fn r16ui_output_fails_cleanly_instead_of_reaching_vm() {
+    let files = [single(64, 64, 2, Compression::None)];
+    let cog = parse_cog(&files[0]).unwrap();
+    let mut spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
+    spec.output_format = PixelFormat::R16ui;
+    let mut engine = register(&files, Config::default());
+    engine.submit_native(spec);
+    assert!(matches!(
+        engine.poll(WorkBudget::UNLIMITED),
+        Action::Failed {
+            err: ExecError::UnsupportedFormat(PixelFormat::R16ui),
+            ..
+        }
+    ));
 }
 
 #[test]

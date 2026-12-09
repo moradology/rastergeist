@@ -47,6 +47,8 @@ pub use rg_plan::{
 pub enum ExecError {
     #[error("expression input count does not match the supplied bindings")]
     InvalidInputs,
+    #[error("output format {0:?} is not supported by this query path")]
+    UnsupportedFormat(PixelFormat),
     #[error("source {0:?} was replaced during the query")]
     SourceReplaced(SourceId),
     #[error("format error: {0}")]
@@ -1261,7 +1263,13 @@ impl Engine {
             }),
             _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
         };
-        let failed = invalid.then_some(ExecError::InvalidInputs);
+        let failed = if invalid {
+            Some(ExecError::InvalidInputs)
+        } else if output.format == PixelFormat::R16ui {
+            Some(ExecError::UnsupportedFormat(output.format))
+        } else {
+            None
+        };
         let mosaic_slots = match &target {
             Target::Mosaic { scenes, camera, .. } => Some(
                 SceneSlots::new(
@@ -2769,7 +2777,7 @@ impl Engine {
                 let jpeg_tables = self
                     .sources
                     .get(&block.key.source)
-                    .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
+                    .and_then(|cog| cog.ifds.get(block.key.level as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
                 let decoder =
                     StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?
@@ -3492,6 +3500,9 @@ impl Engine {
                                 }
                                 PixelFormat::R32ui => self.frame.pack_r32ui(reg, len, dst),
                                 PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
+                                PixelFormat::R16ui => {
+                                    unreachable!("R16ui passthrough is handled outside scalar VM")
+                                }
                             }
                         }
                         QueryProgram::Rgb { programs, stretch } => {
@@ -3718,6 +3729,9 @@ impl Engine {
                                     }
                                     PixelFormat::F32 => self.frame.pack_f32(reg, len, dst),
                                     PixelFormat::R32ui => unreachable!(),
+                                    PixelFormat::R16ui => {
+                                        unreachable!("R16ui passthrough is handled outside scalar VM")
+                                    }
                                 }
                             }
                         }
