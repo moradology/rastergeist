@@ -847,6 +847,7 @@ export class RastergeistLayer {
         break;
       }
       case "nativeView":
+        if (m.viewportId !== this._viewportId) return; // superseded plan
         t.inFlight = true;
         this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
         break;
@@ -855,6 +856,8 @@ export class RastergeistLayer {
         this._emit("progress", m);
         break;
       case "done": {
+        // A late result must neither end the current plan nor restretch it.
+        if (m.viewportId !== this._viewportId) return;
         t.done++;
         t.inFlight = false;
         this._run = { bytes: m.totalBytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
@@ -884,6 +887,8 @@ export class RastergeistLayer {
         break;
       }
       case "error":
+        // Errors without a viewportId (worker init) belong to no plan and always surface.
+        if (m.viewportId !== undefined && m.viewportId !== this._viewportId) return;
         t.errors++;
         t.inFlight = false;
         t.lastError = m.message;

@@ -116,6 +116,7 @@ const activeControllers = new Map();
 let native = null;
 let nativeMode = false;
 let lastQuery = null;
+let submittedQid = 0; // engine QueryId of the latest accepted render submission
 let sketchReady = false;
 let rampColors = [];
 let contextState = "active", hidden = false, generation = 0;
@@ -919,23 +920,25 @@ async function submit(msg) {
   } catch (err) {
     if (msg !== lastQuery || epoch !== generation || hidden) return;
     abortActive();
-    self.postMessage({ type: "error", message: err.message });
+    self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
   }
 }
 
-function fallback(msg, reason) {
+// `qid` is the engine query the report concerns, or 0 if none was submitted.
+function fallback(msg, reason, qid = 0) {
+  const stamp = { qid, viewportId: msg.viewportId };
   if (relay) {
     // Screen patches need a worker-owned canvas; a relayed host has none.
-    self.postMessage({ type: "error", message: reason, fallback: true });
+    self.postMessage({ type: "error", message: reason, fallback: true, ...stamp });
     return;
   }
   // Screen Patches composite one source set; a mosaic has no patch fallback.
   if (msg.type === "nativeMosaic3857") {
     abortActive();
-    self.postMessage({ type: "error", message: "Native mosaic unavailable: " + reason });
+    self.postMessage({ type: "error", message: "Native mosaic unavailable: " + reason, ...stamp });
     return;
   }
-  self.postMessage({ type: "fallback", reason });
+  self.postMessage({ type: "fallback", reason, ...stamp });
   runQuery({ ...msg, type: "viewport3857", slowMo: "off" });
 }
 
@@ -1167,7 +1170,7 @@ self.onmessage = async (ev) => {
         updateStyle(lastQuery);
         const bins = sketchReady ? sketchBins(lastQuery) : null;
         const styleMs = performance.now() - start;
-        self.postMessage({ type: "nativeStyled", bins, rampColors, styleMs, viewportId: lastQuery.viewportId, rows: liveCounters().rows - before.rows,
+        self.postMessage({ type: "nativeStyled", bins, rampColors, styleMs, qid: submittedQid, viewportId: lastQuery.viewportId, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets });
       }
     }
@@ -1296,6 +1299,7 @@ function runQuery(msg) {
     if (handle && wasm.rg_arena_used(handle) > msg.arenaBytes) wasm.rg_supersede_active(handle);
   }
   const runId = activeRunId, epoch = generation;
+  submittedQid = 0;
   frameCleared = false;
   // Per-query scheduler knobs (all optional): frame-slice budget, pace-gate
   // watchdog and network deadlines. Defaults live in scheduler.js.
@@ -1613,6 +1617,7 @@ function runQuery(msg) {
     const message = new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el));
     throw Error(message);
   }
+  submittedQid = qid;
 
   let firstEmitMs = null;
   let totalBytesIn = 0;
@@ -1622,7 +1627,7 @@ function runQuery(msg) {
   let lastProgressPost = 0;
   let done = false;
 
-  let viewSeen = false, stripBytes = 0, pumpQueued = false;
+  let viewSeen = false, viewQid = 0, stripBytes = 0, pumpQueued = false;
   // Upload backpressure: closed when a frame's upload budget is spent, opened
   // by the next display frame or, if frames stall, by the watchdog.
   const gate = new PaceGate({
@@ -1687,7 +1692,7 @@ function runQuery(msg) {
         manifestJob = null;
         labelsDue = 0;
         requestDraw();
-        self.postMessage({ type: "nativeView", viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
+        self.postMessage({ type: "nativeView", qid: viewQid, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
         return true;
       }
       if (slice.exhausted) {
@@ -1755,6 +1760,7 @@ function runQuery(msg) {
           self.postMessage({
             proof:liveCounters(),
             type: "progress",
+            qid: wasm.rg_last_poll_query(handle),
             viewportId: msg.viewportId,
             elapsedMs: now - t0,
             firstEmitMs,
@@ -1767,6 +1773,7 @@ function runQuery(msg) {
         }
       } else if (code === 6) {
         viewSeen = true;
+        viewQid = wasm.rg_last_poll_query(handle);
         const ptr = wasm.rg_native_view_ptr(handle), len = wasm.rg_native_view_len(handle);
         // Own the bytes: installation may span turns while readers ingest
         // (which can grow and detach WASM memory).
@@ -1817,6 +1824,7 @@ function runQuery(msg) {
           lastProgressPost = now;
           self.postMessage({
             type: "progress",
+            qid: wasm.rg_last_poll_query(handle),
             viewportId: msg.viewportId,
             firstEmitMs,
             elapsedMs: now - t0,
@@ -1868,7 +1876,7 @@ function runQuery(msg) {
         const sketch = nativeMode ? readSketch(msg) : null;
         sketchReady = !!sketch;
         self.postMessage({
-          type: "done", sketch, rampColors, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
+          type: "done", sketch, rampColors, qid: wasm.rg_last_poll_query(handle), viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
           firstEmitMs,
           totalBytesIn,
@@ -1924,6 +1932,7 @@ function runQuery(msg) {
 
   function failRun(code) {
     done = true;
+    const failedQid = wasm.rg_last_poll_query(handle);
     abortActive();
     const ep = wasm.rg_last_error_ptr(handle);
     const el = wasm.rg_last_error_len(handle);
@@ -1931,11 +1940,11 @@ function runQuery(msg) {
       ? new TextDecoder().decode(new Uint8Array(memory.buffer, ep, el))
       : "Engine returned failure state";
     if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
-      fallback(msg, message);
+      fallback(msg, message, failedQid);
       return;
     }
     if (viewSeen) { native.clear(); requestDraw(); }
-    self.postMessage({ type: "error", message });
+    self.postMessage({ type: "error", message, qid: failedQid, viewportId: msg.viewportId });
   }
 
   // While a manifest installs across turns, keep the network busy: zero-budget
@@ -1960,13 +1969,13 @@ function runQuery(msg) {
       abortActive();
       if (err instanceof NativeBudgetError) {
         if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - bufferBytes) });
-        return fallback(msg, err.message);
+        return fallback(msg, err.message, qid);
       }
       if (viewSeen) {
         native.clear();
         requestDraw();
       }
-      self.postMessage({ type: "error", message: err.message });
+      self.postMessage({ type: "error", message: err.message, qid, viewportId: msg.viewportId });
     }
   };
 

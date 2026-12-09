@@ -822,9 +822,12 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
     assert.deepEqual([style(h).vmin, style(h).vmax], [-5, 5]);
     assert.throws(() => h.layer.setRange(5, 5), RangeError);
     h.layer.setRange("auto");
+    h.layer.render(h.gl, h.cam.matrix); // camera known: auto range applies to a submitted plan
+    h.layer._plan();
+    const { viewportId } = h.worker.last("nativeTiles3857");
     h.worker.emit({ type: "progress", bytesIn: 512, httpGets: 1 });
     assert.deepEqual([h.layer.getTelemetry().bytesFetched, h.layer.getTelemetry().httpRequests], [512, 1], "live run counted");
-    h.worker.emit({ type: "done", viewportId: 1, totalBytesIn: 2048, httpGets: 2,
+    h.worker.emit({ type: "done", viewportId, totalBytesIn: 2048, httpGets: 2,
       sketch: { valid: 100, invalid: 0, min: 0, max: 50, mean: 20, stddev: 5, p2: 3.5, p50: 20, p98: 41.25, bins: [1, 2] } });
     assert.deepEqual([style(h).vmin, style(h).vmax], [3.5, 41.25], "auto range = viewport P2–P98");
     assert.equal(h.layer.getStyle().autoRange, false);
@@ -833,6 +836,36 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
     assert.equal(tel.bytesFetched, 2048);
     assert.equal(tel.httpRequests, 2);
     assert.equal(tel.sketch.p98, 41.25);
+  });
+
+  test("late messages from a superseded plan neither end the current plan nor restretch it", (t) => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    h.layer._plan();
+    h.layer.setRange("auto");
+    const old = h.worker.last("nativeTiles3857").viewportId;
+    h.layer.setUrl("https://example.test/b.tif", { range: "auto" });
+    const current = h.worker.last("nativeTiles3857").viewportId;
+    assert.notEqual(current, old);
+    const before = h.layer.getStyle(), styles = h.worker.of("nativeStyle").length;
+    const seen = [];
+    for (const type of ["view", "done", "error"]) h.layer.on(type, () => seen.push(type));
+    const sketch = { valid: 100, invalid: 0, min: 0, max: 50, mean: 20, stddev: 5, p2: 3.5, p50: 20, p98: 41.25, bins: [1] };
+
+    h.worker.emit({ type: "done", qid: 1, viewportId: old, totalBytesIn: 2048, httpGets: 2, sketch });
+    h.worker.emit({ type: "error", qid: 1, viewportId: old, message: "stale failure" });
+    assert.equal(h.layer.getTelemetry().state, "streaming", "the current plan is still in flight");
+    assert.deepEqual(h.layer.getStyle(), before, "no stale P2–P98 stretch");
+    assert.equal(h.layer.getStyle().autoRange, true);
+    assert.equal(h.worker.of("nativeStyle").length, styles);
+    assert.equal(h.layer.getTelemetry().sketch, null);
+    assert.equal(h.layer.getTelemetry().lastError, null);
+
+    h.worker.emit({ type: "done", qid: 2, viewportId: current, sketch });
+    h.worker.emit({ type: "nativeView", qid: 1, viewportId: old });
+    assert.equal(h.layer.getTelemetry().state, "idle", "a late view does not reopen the plan");
+    assert.deepEqual(h.layer.getStyle().range, [3.5, 41.25]);
+    assert.deepEqual(seen, ["done"]);
   });
 
   test("setUrl / setSource re-plan the worker query (scalar formula and 3-band RGB)", (t) => {

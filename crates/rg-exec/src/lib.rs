@@ -1007,6 +1007,12 @@ impl Engine {
             })
     }
 
+    /// The query being planned or streamed, if any. Attributes events such as
+    /// `Action::NativeView`, which carry no `QueryId` of their own.
+    pub fn active_query_id(&self) -> Option<QueryId> {
+        self.query.as_ref().map(|q| q.id)
+    }
+
     /// Live counters, retained through completion and reset at the next submission.
     pub fn native_stats(&self) -> &NativeStats {
         &self.native_stats

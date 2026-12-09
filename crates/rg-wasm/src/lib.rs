@@ -28,6 +28,18 @@ pub struct EngineHandle {
     last_error: String,
     custom_palette: Option<ColorRamp>,
     last_inspect_scene: u32,
+    last_poll_query: u32,
+}
+
+impl EngineHandle {
+    /// Forget per-query results so a later read never observes an earlier query's.
+    /// Every `rg_submit_*` entry point calls this before validating its arguments.
+    fn reset_mailboxes(&mut self) {
+        self.last_stats = None;
+        self.last_error.clear();
+        self.last_inspect_scene = 0;
+        self.last_poll_query = 0;
+    }
 }
 
 struct EmitBuf {
@@ -95,6 +107,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
         last_error: String::new(),
         custom_palette: None,
         last_inspect_scene: 0,
+        last_poll_query: 0,
     }))
 }
 
@@ -308,6 +321,7 @@ pub extern "C" fn rg_submit_single_band(
         return 0;
     }
     let h = unsafe { &mut *handle };
+    h.reset_mailboxes();
     let prog = Program::compile(&Expr::band(0)).unwrap();
     let ramp = pick_ramp(ramp_kind, vmin, vmax);
     let qid = h.engine.submit(QuerySpec {
@@ -344,10 +358,15 @@ pub extern "C" fn rg_submit_ir(
     ir_ptr: *const u8,
     ir_len: usize,
 ) -> u32 {
-    if handle.is_null() || ir_ptr.is_null() || ir_len == 0 {
+    if handle.is_null() {
         return 0;
     }
     let h = unsafe { &mut *handle };
+    h.reset_mailboxes();
+    if ir_ptr.is_null() || ir_len == 0 {
+        h.last_error = "empty expression IR".into();
+        return 0;
+    }
     let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
     let prog = match Program::compile_ir(ir_bytes) {
         Ok(p) => p,
@@ -407,6 +426,7 @@ pub extern "C" fn rg_submit_ndvi(
         return 0;
     }
     let h = unsafe { &mut *handle };
+    h.reset_mailboxes();
     let expr = Expr::clamp(Expr::norm_diff(Expr::band(1), Expr::band(0)), -1.0, 1.0);
     let prog = Program::compile(&expr).unwrap();
     let ramp = pick_ramp(ramp_kind, vmin, vmax);
@@ -470,6 +490,7 @@ pub extern "C" fn rg_submit_native_3857(
         return 0;
     }
     let h = unsafe { &mut *handle };
+    h.reset_mailboxes();
     if bindings.is_null()
         || n == 0
         || n > 256
@@ -597,6 +618,7 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return 0;
     };
+    h.reset_mailboxes();
     let result = (|| -> Result<_, String> {
         if !(1..=256).contains(&n_scenes) || n_bindings > n_scenes * 256 {
             return Err("invalid mosaic size".into());
@@ -759,6 +781,7 @@ pub extern "C" fn rg_submit_native_3857_rgb(
         return 0;
     }
     let h = unsafe { &mut *handle };
+    h.reset_mailboxes();
     if bindings.is_null()
         || n == 0
         || n > 256
@@ -836,6 +859,7 @@ pub extern "C" fn rg_submit_viewport_3857_rgb(
         return 0;
     }
     let h = unsafe { &mut *handle };
+    h.reset_mailboxes();
     if bindings.is_null()
         || n == 0
         || n > 256
@@ -954,6 +978,7 @@ pub extern "C" fn rg_submit_probe(
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return 0;
     };
+    h.reset_mailboxes();
     if source_ids_ptr.is_null() || n == 0 || n > 256 {
         h.last_error = "probe needs 1..=256 source IDs".into();
         return 0;
@@ -1102,10 +1127,15 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
     ir_len: usize,
     bands_ptr: *const u32,
 ) -> u32 {
-    if handle.is_null() || ir_ptr.is_null() || ir_len == 0 {
+    if handle.is_null() {
         return 0;
     }
     let h = unsafe { &mut *handle };
+    h.reset_mailboxes();
+    if ir_ptr.is_null() || ir_len == 0 {
+        h.last_error = "empty expression IR".into();
+        return 0;
+    }
     if width == 0
         || height == 0
         || !min_x.is_finite()
@@ -1227,6 +1257,7 @@ pub extern "C" fn rg_submit_xyz_tile(
     if handle.is_null() {
         return 0;
     }
+    unsafe { (*handle).reset_mailboxes() };
     if z > 30 || tile_size == 0 {
         unsafe {
             (*handle).last_error = format!("invalid XYZ tile z={z}, tile_size={tile_size}");
@@ -1407,6 +1438,8 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     let h = unsafe { &mut *handle };
     match h.engine.poll(WorkBudget(work_budget)) {
         Action::NativeView(blob) => {
+            // Only the active query publishes a view.
+            h.last_poll_query = h.engine.active_query_id().map_or(0, |q| q.0);
             h.view = blob;
             6
         }
@@ -1421,8 +1454,13 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
             1
         }
         Action::Emit {
-            rect, data, token, ..
+            query,
+            rect,
+            data,
+            token,
+            ..
         } => {
+            h.last_poll_query = query.0;
             h.emits.insert(
                 token.0,
                 EmitBuf {
@@ -1452,6 +1490,7 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
             data,
             token,
         } => {
+            h.last_poll_query = query.0;
             h.emits.insert(
                 token.0,
                 EmitBuf {
@@ -1478,7 +1517,8 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
             h.latest_emit = Some(token.0);
             7
         }
-        Action::Done { stats, .. } => {
+        Action::Done { query, stats } => {
+            h.last_poll_query = query.0;
             h.last_stats = Some(stats);
             3
         }
@@ -1487,11 +1527,19 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
             h.last_fetch = Some([id.0, 0, 0, 0]);
             5
         }
-        Action::Failed { err, .. } => {
+        Action::Failed { query, err } => {
+            h.last_poll_query = query.0;
             h.last_error = err.to_string();
             err.poll_code()
         }
     }
+}
+
+/// `QueryId` of the latest `NativeView`, `Emit`, `NativeStrip`, `Done` or failure reported by
+/// `rg_poll`. Returns `0` if there has been none since the last submission.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_last_poll_query(handle: *const EngineHandle) -> u32 {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.last_poll_query)
 }
 
 /// Read the last `Fetch` (or `Cancel`) descriptor into `out_u64_4`: `[fetch_id, source_id, offset, len]`.
@@ -1786,13 +1834,52 @@ mod mosaic_ffi_tests {
             )
         };
         let count_ptr = base.wrapping_add(counts).cast();
-        assert_ne!(submit(2, count_ptr), 0);
+        let qid = submit(2, count_ptr);
+        assert_ne!(qid, 0);
+        assert_eq!(rg_last_poll_query(handle), 0);
         assert_eq!(rg_poll(handle, u64::MAX), 6); // empty manifest without metadata GET
+        assert_eq!(rg_last_poll_query(handle), qid);
         assert_eq!(submit(1, count_ptr), 0);
         assert_eq!(submit(2, std::ptr::null()), 0);
         unsafe { base.add(have).write(1) }; // refers to a scene beyond the end
         assert_eq!(submit(2, count_ptr), 0);
         assert!(unsafe { ffi_bytes(base, usize::MAX, 4) }.is_err());
+        rg_engine_free(handle);
+    }
+}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::*;
+
+    fn last_error(handle: *const EngineHandle) -> String {
+        let (ptr, len) = (rg_last_error_ptr(handle), rg_last_error_len(handle));
+        String::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn empty_ir_submit_reports_its_own_error_not_the_previous_querys() {
+        let handle = rg_engine_new(1 << 20, 16);
+        let junk = [0xffu8; 3];
+        let submit_ir = |ptr: *const u8, len| {
+            rg_submit_ir(handle, std::ptr::null(), 1, 0, 0, 0, 1, 1, 0., 1., 0, ptr, len)
+        };
+        let submit_viewport = |ptr: *const u8, len| {
+            rg_submit_viewport_3857(
+                handle, std::ptr::null(), 0, 0., 0., 1., 1., 1, 1, 0, 0., 1., 0, ptr, len,
+            )
+        };
+        for submit in [&submit_ir as &dyn Fn(*const u8, usize) -> u32, &submit_viewport] {
+            for (ptr, len) in [(std::ptr::null(), 3), (junk.as_ptr(), 0)] {
+                assert_eq!(submit(junk.as_ptr(), junk.len()), 0);
+                assert!(last_error(handle).starts_with("IR compile error"));
+                assert_eq!(submit(ptr, len), 0);
+                assert_eq!(last_error(handle), "empty expression IR");
+            }
+        }
+        // A successful submission leaves no error behind.
+        assert_ne!(rg_submit_single_band(handle, 0, 0, 0, 0, 0, 1, 1, 0., 1., 0), 0);
+        assert_eq!(last_error(handle), "");
         rg_engine_free(handle);
     }
 }
