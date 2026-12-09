@@ -1,7 +1,8 @@
 use rg_core::{PixelFormat, SourceId};
 use rg_expr::Program;
 use rg_kernel::{DdSketch, Histogram, RgbStretch};
-use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
+use rg_geo::ClipMask;
+use rg_plan::{InputBinding, NativeTileSpec};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -455,8 +456,8 @@ impl NativeStats {
 /// often describe alternative observations of the same area. Each file still
 /// gets its own TIFF parse and any additional ranges its index requires.
 fn probe_shares(
-    scenes: &[rg_plan::MosaicScene],
-    camera: rg_plan::Camera3857,
+    scenes: &[rg_geo::MosaicScene],
+    camera: rg_geo::Camera3857,
 ) -> BTreeMap<SourceId, usize> {
     let extents: Vec<_> = scenes
         .iter()
@@ -504,7 +505,7 @@ pub(super) struct SceneSlots {
 }
 
 impl SceneSlots {
-    pub fn new<'a>(scenes: impl Iterator<Item = &'a rg_plan::MosaicScene>) -> Self {
+    pub fn new<'a>(scenes: impl Iterator<Item = &'a rg_geo::MosaicScene>) -> Self {
         let mut source_scene = BTreeMap::new();
         for (scene, spec) in scenes.enumerate() {
             for input in &spec.inputs {
@@ -521,8 +522,8 @@ impl SceneSlots {
 
     pub fn with_probe_shares(
         mut self,
-        scenes: &[rg_plan::MosaicScene],
-        camera: rg_plan::Camera3857,
+        scenes: &[rg_geo::MosaicScene],
+        camera: rg_geo::Camera3857,
     ) -> Self {
         self.probe_shares = probe_shares(scenes, camera);
         self
@@ -577,7 +578,7 @@ mod tests {
 
     #[test]
     fn nested_catalog_sources_share_the_probe_and_disjoint_sources_keep_their_budget() {
-        let camera = rg_plan::Camera3857 {
+        let camera = rg_geo::Camera3857 {
             bounds: [0., 0., 10., 10.],
             width: 100,
             height: 100,
@@ -587,7 +588,7 @@ mod tests {
             (2, [1., 1., 3., 3.]),
             (3, [6., 6., 9., 9.]),
         ]
-        .map(|(s, b)| rg_plan::MosaicScene {
+        .map(|(s, b)| rg_geo::MosaicScene {
             inputs: vec![InputBinding::auto(SourceId(s), 0)],
             bounds: Some(b),
         });
@@ -601,7 +602,7 @@ mod tests {
 
     #[test]
     fn fair_slots_prefer_the_least_served_scene_then_rotate() {
-        let scenes = [[1, 2], [3, 3]].map(|ids| rg_plan::MosaicScene {
+        let scenes = [[1, 2], [3, 3]].map(|ids| rg_geo::MosaicScene {
             inputs: ids.map(|id| InputBinding::auto(SourceId(id), 0)).to_vec(),
             bounds: None,
         });

@@ -14,5 +14,6 @@ rg-expr.workspace = true
 rg-kernel.workspace = true
 rg-exec.workspace = true
 rg-plan.workspace = true
+rg-geo.workspace = true
 cogzilla-raster.workspace = true
 cogzilla-proj.workspace = true

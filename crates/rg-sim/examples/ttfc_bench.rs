@@ -22,7 +22,8 @@ use rg_core::{FetchId, PixelFormat, Rect, SourceId, WorkBudget};
 use rg_exec::{Action, Config, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_kernel::ResampleMode;
-use rg_plan::{Camera3857, InputBinding, ReprojTarget};
+use rg_geo::{Camera3857, ReprojTarget};
+use rg_plan::InputBinding;
 
 const SRC: SourceId = SourceId(0);
 /// Warm-memory delivery granularity: the worker's ingest slab.

@@ -296,7 +296,7 @@ fn reordered_anisotropic_levels_use_both_axis_decimations() {
             .reproj
             .unwrap();
         assert_eq!(
-            rg_plan::select_overview_for_target(&cog, &CrsModel::Epsg3857, &t),
+            rg_geo::select_overview_for_target(&cog, &CrsModel::Epsg3857, &t),
             expected
         );
         let camera = Camera3857 {

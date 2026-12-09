@@ -11,7 +11,8 @@ use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, parse_cog};
 use rg_exec::Config;
 use rg_expr::{Expr, Program};
-use rg_plan::{Camera3857, InputBinding, NativeView, plan_native_view};
+use rg_geo::{Camera3857, plan_native_view};
+use rg_plan::{InputBinding, NativeView};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
