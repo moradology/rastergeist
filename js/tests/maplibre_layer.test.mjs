@@ -1268,7 +1268,9 @@ async function pixelOracle(layerUrl, harnessUrl) {
   function render({ value, rows = 16, lut, range, discrete = false, opacity = 1, hillshade = false }) {
     const map = new FakeMap({ zoom: 20 });
     let worker;
+    // Drain all test ops in one frame even when SwiftShader exceeds the default 4 ms budget.
     const layer = new RastergeistLayer({ url: "https://oracle.test/a.tif", range, opacity, hillshade, filter: "nearest",
+      uploadBudget: { bytes: Infinity, ms: Infinity },
       workerFactory: (u) => (worker = new FakeWorker(u)), verifyState: "always" });
     layer.onAdd(map, gl);
     worker.emit({ type: "ready", renderer: "relay" });
