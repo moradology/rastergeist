@@ -75,16 +75,30 @@ let ctx2d = null;
 // Run lifecycle. Exactly one `Run` is current; its terminal states are entered only on the
 // session's terminal events: Done / Failed from `PollRecord`s, Superseded / Cancelled from the
 // `Event::Terminal` a command returns (`abi.onTerminal`). Nothing else decides a run has ended.
-//   Idle | Planning | Installing { job } | Streaming { gated } | Done { sketch } | Failed
+//   Idle | Planning | Installing { job } | Streaming | Done { sketch } | Failed
 //   | Superseded | Cancelled, with kind "render" | "probe" and the engine's qid.
+// Upload backpressure is the run's pace gate (`gated` reads it: there is no copy to drift).
+// `retiring` is the host side of ending a run: set by `retire()` before the engine's terminal
+// event arrives, it makes the run's pump and slice waits exit at once.
 const TERMINAL = new Set(["done", "failed", "superseded", "cancelled"]);
+// Legal edges. Terminal states are reachable from every live state. A native run publishes a
+// manifest before it streams (planning -> installing -> streaming, and again for a later
+// manifest); only a run without manifests (Screen Patches, probes) streams straight from planning.
+const EDGES = {
+  idle: [],
+  planning: ["installing"],
+  installing: ["streaming"],
+  streaming: ["installing"],
+};
 class Run {
-  constructor(kind = "render", qid = 0, state = "planning") {
+  constructor(kind = "render", qid = 0, state = "planning", { manifests = true } = {}) {
     this.kind = kind;
     this.qid = qid;
     this.state = state;
+    this.manifests = manifests; // false: no Manifest v3 precedes streaming
+    this.retiring = false; // host side already ended it; the engine's terminal event is pending
     this.job = null;       // Installing: incremental manifest installation
-    this.gated = false;    // Streaming: upload backpressure is closed
+    this.gate = null;      // PaceGate once attached (render runs)
     this.sketch = null;    // Done: the query's sketch summary, if any
     this.view = null;      // qid of the NativeView once seen
     this.message = "";     // Failed: the engine's message
@@ -94,24 +108,31 @@ class Run {
     this.plan = null;      // a mosaic run's MosaicPlan; floors the drawable while live
   }
   get live() { return this.state === "planning" || this.state === "installing" || this.state === "streaming"; }
+  /** Live and not being retired: the only state in which a pump or slice wait may proceed. */
+  get active() { return this.live && !this.retiring; }
+  get gated() { return Boolean(this.gate?.closed); }
   get viewed() { return this.view !== null; }
+  legal(state) {
+    if (TERMINAL.has(state)) return this.live;
+    if (state === "streaming" && this.state === "planning") return !this.manifests;
+    return EDGES[this.state]?.includes(state) ?? false;
+  }
   // Move to `state`, merging `data`. A terminal state is final; re-entering the same state
   // only updates its data (e.g. Done's sketch, read after the terminal poll record).
   to(state, data) {
-    if (state !== this.state && !this.live) throw Error(`illegal Run transition ${this.state} -> ${state}`);
+    if (state !== this.state && !this.legal(state)) throw Error(`illegal Run transition ${this.state} -> ${state}`);
     const ending = TERMINAL.has(state) && state !== this.state;
     this.state = state;
     if (testHooks) runLog.push({ kind: this.kind, qid: this.qid, state });
     if (data) Object.assign(this, data);
     if (ending) {
-      this.gated = false;
+      this.gate?.open("retire");
       this.steps.credit = 0;
       for (const wake of this.steps.waiters.splice(0)) wake();
       this.onEnd?.(state);
     }
     return this;
   }
-  ungate() { if (this.live && this.gated) this.to("streaming", { gated: false }); }
   step() {
     if (!this.live) return;
     if (this.steps.waiters.length) this.steps.waiters.shift()();
@@ -126,13 +147,31 @@ let current = idleRun();
 const attach = (run, props) => Object.defineProperties(run, Object.getOwnPropertyDescriptors(props));
 const activeControllers = new Map();
 
+// The renderer, as an explicit union: `native` is a NativeRenderer exactly when `rendererMode`
+// is "local" (this worker owns the GL context, the tiles and the pan cache) and a
+// RelayForwarder exactly when it is "relay" (the host owns them; the forwarder only relays ops).
+// Only "local" has GPU residency to inspect, pan, fit or drop.
 let native = null;
+let rendererMode = "none"; // "none" | "local" | "relay"
+const isLocal = () => rendererMode === "local";
 let nativeMode = false;
-let lastQuery = null;
+function setRenderer(next) {
+  native = next;
+  rendererMode = next === null ? "none" : relay ? "relay" : "local";
+}
+// What a replay (visibility, context restore, relay resync, filter refresh, planner fallback)
+// re-submits: an immutable `{ msg, epoch }`. `epoch` numbers the host's submit (a replay or a
+// restyle keeps it); every change of `msg` (a restyle, a fallback's patch query) makes a new
+// token, so a stale async continuation compares epochs and can never act on a newer submit.
+let replayToken = null;
+let submitEpoch = 0;
+function amendReplay(patch) {
+  if (replayToken) replayToken = Object.freeze({ msg: { ...replayToken.msg, ...patch }, epoch: replayToken.epoch });
+}
+// Run `fn` on a later macrotask: never start a run (and its synchronous first pump) inside the
+// pump of the run it replaces.
+const macrotask = (fn) => setTimeout(fn, 0);
 let submittedQid = 0; // engine QueryId of the latest accepted render submission
-// During a nearest -> bilinear repair, keep drawing the last seamless nearest frame
-// until the gutter donors Rust omitted under nearest sampling have been uploaded.
-let waitingForFilterDonors = false;
 let rampColors = [];
 // Surface lifecycle. `surface` is exactly one of:
 //   { name: "active" }                    visible, with a usable context: the only drawing state
@@ -155,8 +194,8 @@ function transition(next) {
   surface = next;
 }
 function hiddenOver(under) {
-  // `lastQuery` stays the single record of what to replay: a submit or cancel while hidden updates it.
-  return { name: "hidden", under, get resumeQuery() { return lastQuery; } };
+  // `replay` stays the single record of what to replay: a submit or cancel while hidden updates it.
+  return { name: "hidden", under, get resumeQuery() { return replayToken?.msg ?? null; } };
 }
 // The context's state, whether or not the page is visible.
 function contextOf() {
@@ -211,12 +250,14 @@ const MOSAIC_MIN_DRAW_FRACTION = 8;
 // What one mosaic run submitted to the engine. Until its manifest says otherwise, a plan is
 // assumed to rely on padded proofs, and its coarse level is not trusted to preview it.
 class MosaicPlan {
-  constructor(bounds, width, height) {
+  constructor(bounds, width, height, filter = "exact") {
     this.bounds = bounds;
     this.width = width;
     this.height = height;
     this.needsDrawFloor = true;
     this.coarsePreview = false;
+    this.filter = filter;           // "exact" | "nearestPending" | "upgrading" (refreshMosaicFilter)
+    this.filterRefresh = undefined; // the engine's verdict for this plan's manifest, once published
   }
   // Apply the engine's flags for this run's published manifest. Returns whether the floor changed.
   readFlags() {
@@ -237,17 +278,65 @@ class MosaicPlan {
     });
   }
 }
-// The mosaic the renderer paints. `plan` is the plan of the drawable mosaic tiles (null when
-// none are). The renderer keeps a manifest's tiles resident after it settles or is replaced
-// and may paint them again as fallback below a newer manifest, so `views` keeps each
-// installed manifest's plan by renderer view serial (NativeRenderer.viewSerial, each tile's
-// `view`) for as long as any tile of it stays resident. `painted`: the last frame painted
-// mosaic tiles (GPU inspection answers only for what is on screen); `labelsPainted`: the last
-// published labels were for painted tiles.
-const display = { plan: null, views: new Map(), painted: false, labelsPainted: false };
+// The mosaic the renderer paints, behind one controller. `plan` is the plan of the drawable
+// mosaic tiles (null when none are). The renderer keeps a manifest's tiles resident after it
+// settles or is replaced and may paint them again as fallback below a newer manifest, so `views`
+// keeps each installed manifest's plan by renderer view serial (NativeRenderer.viewSerial, each
+// tile's `view`) for as long as any tile of it stays resident.
+//
+// Two revisions tell what GPU inspection may answer from. `installedRevision` advances whenever
+// the renderer's tile contents change (a manifest step, a strip, a commit, a drop). A frame
+// publishes `presented(...)` after drawing: the installed revision it drew, with its camera and
+// whether it painted at or above the coverage floor. The tiles' values are mutated in place, so
+// no snapshot is retained: while the installed revision is ahead of the presented one, the
+// screen shows older values than the tiles hold and GPU inspection has no answer (the engine's
+// exact readout still does). `labelsPainted`: the last published labels were for painted tiles.
+class Display {
+  constructor() {
+    this.plan = null;
+    this.views = new Map();
+    this.shown = null; // { revision, painted, camera } of the last frame
+    this.labelsPainted = false;
+    this.installedRevision = 0;
+    this.dropReason = null;
+  }
+  get painted() { return Boolean(this.shown?.painted); }
+  get presentedRevision() { return this.shown?.revision ?? -1; }
+  /** GPU inspection answers only for the frame on screen, and only while it shows the installed tiles. */
+  get inspectable() { return this.painted && this.presentedRevision === this.installedRevision; }
+  /** The renderer's tile contents changed. */
+  touch() { this.installedRevision++; }
+  /** A manifest is about to replace the displayed plan (its tiles stay as fallback until it settles). */
+  beginInstall() { this.plan = null; }
+  /** A manifest finished installing and now paints: it brings its plan's floor. */
+  installed(plan, view) {
+    this.plan = plan;
+    if (plan && view !== undefined) this.views.set(view, plan);
+    this.touch();
+  }
+  /** Keep only the plans of views that are still resident. */
+  prune(resident) {
+    for (const view of this.views.keys()) if (!resident(view)) this.views.delete(view);
+  }
+  /** A frame was drawn at the installed revision. */
+  presented({ painted, camera }) {
+    this.shown = { revision: this.installedRevision, painted: Boolean(painted), camera: camera ? [...camera] : null };
+  }
+  /** The drawing buffer no longer shows a frame (cleared, resized). */
+  unpaint() { this.shown = null; }
+  /** Every tile is gone, and with it every plan's floor. */
+  dropAll(reason) {
+    this.plan = null;
+    this.views.clear();
+    this.shown = null;
+    this.dropReason = reason;
+    this.touch();
+  }
+}
+const display = new Display();
 // The live run's plan until it ends: its manifest is about to be displayed.
 const pendingPlan = () => (current.live ? current.plan ?? null : null);
-const ownsTiles = () => native instanceof NativeRenderer;
+const ownsTiles = isLocal;
 // The drawable to aim for: the displayed and pending plans' floors, within the viewport and
 // the hardware's maximum drawing-buffer size.
 function drawFloor() {
@@ -276,21 +365,19 @@ function retractLabels() {
 }
 // The manifest just installed now paints: it brings its plan's floor.
 function displayPlan(plan) {
-  display.plan = plan;
-  if (plan && ownsTiles()) display.views.set(native.viewSerial, plan);
+  display.installed(plan, ownsTiles() ? native.viewSerial : undefined);
 }
 // Fallback tiles were each certified at their own plan's floor. They are only a preview, so
 // they never raise the drawable: below any of those floors (or without a known plan) the
 // renderer stops painting them (they stay resident until Rust's ledger evicts them).
 function holdFallbackFloor() {
-  if (!ownsTiles()) return display.views.clear();
+  if (!ownsTiles()) return display.prune(() => false);
   const live = native.liveViews();
-  for (const view of display.views.keys()) {
-    if (view !== native.viewSerial && !live.has(view)) display.views.delete(view);
-  }
+  display.prune((view) => view === native.viewSerial || live.has(view));
   if (native.showsFallback && !native.fallbackTiles.every(t => display.views.has(t.view) &&
       meetsFloor(display.views.get(t.view)))) {
     native.releaseFallback();
+    display.touch();
   }
 }
 // Whether the coarse level of `plan`'s manifest (renderer view `view`) may preview it: the
@@ -319,29 +406,26 @@ function drawNative(options = {}) {
   holdFallbackFloor();
   return native.draw(curBounds, canvas.width, canvas.height, meshOverlay, { ...opts, paint: paintMode(), previewView });
 }
-// Drop the displayed mosaic tiles, and with them their floor. A whole-cache drop: the engine's
-// residency ledger forgets them too, so they stream again.
-function clearMosaic() {
-  if (native) {
-    native.clear();
-    if (abi?.handle) abi.clearNativeResidency();
-  }
-  display.plan = null;
-  display.views.clear();
-  display.painted = false;
+// The one place every resident tile is dropped, on both sides of the ledger: the renderer's
+// tiles (if this worker owns any), the engine's residency ledger (so they stream again), and the
+// display's plans with their floors. `reason` names the caller for diagnostics.
+// `renderer: false`: the renderer is brand new, so only the ledger and the display need dropping.
+function dropAllTiles(reason, { renderer = true } = {}) {
+  if (renderer && native) native.clear();
+  if (abi?.handle) abi.clearNativeResidency();
+  display.dropAll(reason);
 }
 // Release the native renderer and everything it holds. A frame without a renderer posts no
 // labels, so retract the last published ones here (a lost context reports itself instead, and
 // its restore republishes them).
 function disposeNative(retract = true) {
-  display.painted = false;
+  display.unpaint();
   if (native) {
     native.dispose();
-    native = null;
+    setRenderer(null);
     if (retract) retractLabels();
   }
-  display.plan = null;
-  display.views.clear();
+  display.dropAll("dispose");
 }
 // Camera messages received since the host's last submit, merged. A replay (visibility, context
 // restore, relay resync, filter refresh, planner fallback) of that submit plans the submitted
@@ -463,11 +547,11 @@ function resize(width, height) {
   if (relay) return; // The host's drawable is not part of this worker's budget.
   if (canvas.width === width && canvas.height === height) return;
   // Reallocating the drawing buffer clears it.
-  display.painted = false;
+  display.unpaint();
   resizes++;
   // The pan cache ring matches the drawable size. Free it before the drawing buffer
   // grows, so the ledger peak never holds the old ring and the larger buffer at once.
-  native?.releasePan("resize");
+  if (isLocal()) native.releasePan("resize");
   // Assign only changed axes (each assignment reallocates the drawing buffer).
   // Shrink first when rotating: the intermediate buffer counts against the budget.
   function set(axis, size) {
@@ -506,7 +590,7 @@ function drawFrame(epoch, requested) {
   const uploadWork = uploadMs;
   uploadMs = frameUploads = 0;
   if (frameCleared) {
-    display.painted = false;
+    display.unpaint();
     if (gl) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -543,9 +627,9 @@ function drawFrame(epoch, requested) {
     painted = meetsFloor();
     // Crossing the floor either way republishes labels at once.
     if (painted !== display.labelsPainted) clock.expireLabels();
-    display.painted = false;
+    display.unpaint();
     frame = drawNative({ exact, repaint });
-    display.painted = painted;
+    display.presented({ painted, camera: curBounds });
   } finally {
     if (query) {
       gl.endQuery(timerExt.TIME_ELAPSED_EXT);
@@ -602,7 +686,7 @@ function liveCounters() {
     error: s[9] / 1e6,
     firstBytes: s[10],
     blockLen: s[11],
-    resident: native?.tiles.size ?? 0,
+    resident: isLocal() ? native.tiles.size : 0,
     gpuBytes: ledger.bytes, peakGpuBytes: ledger.peak, gpuBudgetBytes: byteCap,
     generation, ...quality(),
     lookupBytes: native?.cpuBytes ?? 0,
@@ -610,8 +694,9 @@ function liveCounters() {
     drawMs: previewMs,
     wasmCpuMs,
     sliceYields: slice.yields, maxTurnMs: slice.maxTurnMs, resizes,
-    // GPU pan cache: ring-shifted frames, full redraws, saved shading area, ring bytes.
-    ...(native ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
+    // GPU pan cache: ring-shifted frames, full redraws, saved shading area, ring bytes. Only a
+    // renderer this worker owns has one; a relayed host's cache is the host's to report.
+    ...(isLocal() ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
   };
 }
 
@@ -784,40 +869,43 @@ function ensureWasm() {
   return wasmPromise;
 }
 
-// Quiesce the current run's host side before the engine ends or replaces it: finish an
-// interrupted manifest installation so the renderer's tile set and draw list stay consistent
-// for the next query (rare: a retire mid-install), settle streaming tiles, open the pace gate.
-// The run itself ends only on the session's terminal event.
-function settleRun() {
+// End the current run's host side, and the engine's side as `kind` says:
+//   "settle"    host only: a submission follows and supersedes the run (its terminal event).
+//   "supersede" the engine replaces the run, keeping its in-flight GETs for the next
+//               submission to adopt.
+//   "abort"     abort every in-flight GET and cancel the run.
+// The run first becomes `retiring`, so its pump and slice waits exit at once. The host side
+// finishes an interrupted manifest installation so the renderer's tile set and draw list stay
+// consistent for the next query (rare: a retire mid-install), settles streaming tiles and opens
+// the pace gate. The run itself ends only on the session's terminal event.
+function retire(kind) {
   const run = current;
+  if (run.live) run.retiring = true;
   const job = run.job;
   run.job = null;
   if (job) {
     try {
-      for (const _ of job);
+      for (const _ of job) display.touch();
+      display.touch();
       // The finished tiles are drawable: they bring their plan's floor.
       if (run.plan) displayPlan(run.plan);
     } catch {
-      clearMosaic();
+      dropAllTiles("retire: interrupted install failed");
     }
   }
   // Which streamed tiles count as complete is Rust's call: it reads the engine's completed set.
   if (native?.streaming) native.streaming = false;
-  run.releaseGate?.();
+  run.gate?.open("retire");
+  for (const wake of run.steps.waiters.splice(0)) wake();
   if (!run.live) current = idleRun();
-}
-
-// Replace the active run, keeping its in-flight GETs for the next submission to adopt.
-function supersedeActive() {
-  settleRun();
-  if (abi?.handle) abi.supersedeActive();
-}
-
-function abortActive() {
-  settleRun();
-  for (const ctrl of activeControllers.values()) ctrl.abort();
-  activeControllers.clear();
-  if (abi?.handle) abi.cancelActive();
+  if (kind === "abort") {
+    for (const ctrl of activeControllers.values()) ctrl.abort();
+    activeControllers.clear();
+  }
+  if (abi?.handle) {
+    if (kind === "abort") abi.cancelActive();
+    else if (kind === "supersede") abi.supersedeActive();
+  }
 }
 
 function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
@@ -882,7 +970,7 @@ function exactAt(x, y) {
   const r = hit.values;
   const rgb = hit.rgb;
   const packed = r[9];
-  const mosaic = lastQuery?.type === "nativeMosaic3857";
+  const mosaic = replayToken?.msg.type === "nativeMosaic3857";
   return {
     // Painter index of the mosaic scene that answered (topmost valid, else topmost covering).
     ...(mosaic ? { scene: hit.scene } : {}),
@@ -902,9 +990,11 @@ function exactAt(x, y) {
 // readout. Pure reads: no draw is requested and no query is touched.
 function inspectAt(x, y) {
   // Inspection answers for the frame on screen: none after a clear, a resize or a below-floor
-  // frame (background or coarse preview), and none mid-install (nothing is drawn then).
-  const gpu = nativeMode && native && contextOf().name === "active" && !frameCleared && !native.installing &&
-    display.painted ? native.lookup(x, y) : null;
+  // frame (background or coarse preview), none mid-install (nothing is drawn then), and none
+  // while the renderer holds tiles newer than the last frame (`display.inspectable`): the
+  // screen would show older values than the lookup reads. The engine's exact readout answers.
+  const gpu = nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
+    display.inspectable ? native.lookup(x, y) : null;
   // A provisional tile retained from the previous view has no exact engine readout.
   return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
 }
@@ -920,10 +1010,10 @@ async function probe(msg) {
     if (!Array.isArray(sources) || !sources.length || sources.length > limits.maxProbeSources) {
       throw Error(`probe needs 1..${limits.maxProbeSources} source URLs`);
     }
-    settleRun();
+    retire("settle");
     const srcIds = sources.map((url) => resolveSource(url, msg.sourceRevision));
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
-    const run = current = new Run("probe", abi.submit("probe", { sources: srcIds }));
+    const run = current = new Run("probe", abi.submit("probe", { sources: srcIds }), "planning", { manifests: false });
     let httpGets = 0, bytesMeta = 0;
     run.onEnd = (state) => {
       if (state === "done") {
@@ -938,7 +1028,7 @@ async function probe(msg) {
       }
     };
     const pump = () => {
-      if (!run.live) return;
+      if (!run.active) return;
       try {
         while (true) {
           const rec = abi.poll(1_000_000);
@@ -959,7 +1049,7 @@ async function probe(msg) {
             activeControllers.delete(rec.fetchId);
           } else if (code < 0) {
             run.to("failed", { message: rec.message || "Engine returned failure state" });
-            abortActive();
+            retire("abort");
             break;
           } else {
             throw Error(`unexpected probe poll code ${code}`);
@@ -968,7 +1058,7 @@ async function probe(msg) {
       } catch (err) {
         if (run.live) {
           run.error = err.message; // reported by the Cancelled terminal
-          abortActive();
+          retire("abort");
         } else fail(err.message);
       }
     };
@@ -988,18 +1078,36 @@ async function probe(msg) {
   }
 }
 
-// A nearest-sampled mosaic plan may omit lower tiles that only a bilinear filter would read
-// (gutter donors under resident pixels). After a restyle to bilinear, replan the same view
-// once Rust reports such an omission. Reuses the render id, textures and engine cache.
+// A mosaic plan's bilinear filter state (`MosaicPlan.filter`):
+//   "exact"          planned under the filter in effect: nothing to repair.
+//   "nearestPending" planned while the renderer sampled nearest, which lets Rust omit the lower
+//                    tiles only a bilinear filter reads (gutter donors under resident pixels).
+//                    Once the manifest says it did (`filterRefresh`) and the renderer samples
+//                    bilinear, the same view is replanned once.
+//   "upgrading"      that replacement: it draws nearest until its donors have arrived (Done).
+// The state lives on the plan, so a superseded, cancelled or failed run takes it along.
+//
+// Whether the live run is a filter replacement still waiting for its donors.
+const upgradingFilter = () => current.live && current.plan?.filter === "upgrading";
+
+// A nearest-sampled plan that omitted donors is replanned after a restyle to bilinear. Reuses the
+// render id, textures and engine cache. Scheduled on a macrotask: the replacement's first pump
+// must not run inside the pump of the run it replaces, which stops here.
 function refreshMosaicFilter() {
-  if (lastQuery?.type !== "nativeMosaic3857" || !(native instanceof NativeRenderer) || !native.bilinear ||
-      !abi?.handle || !abi.residentStats().filterRefresh) {
-    return false;
-  }
-  // Like any replay it plans the submitted view, but must not rewind the camera that camera
-  // messages have moved since.
-  void submit({ ...lastQuery, coldReload: false, forceReplay: false },
-    { camera: replayCamera(), filterUpgrade: true, resubmit: true });
+  const token = replayToken;
+  if (token?.msg.type !== "nativeMosaic3857" || !isLocal() || !native.bilinear || !abi?.handle) return false;
+  // The newest plan whose manifest has published.
+  const plan = [current.plan, display.plan].find((p) => p?.filterRefresh !== undefined);
+  if (plan?.filter !== "nearestPending" || !plan.filterRefresh) return false;
+  plan.filterRefresh = false; // asked for once
+  if (current.live) retire("settle"); // the replacement supersedes it; until then it must not pump
+  macrotask(() => {
+    if (replayToken?.epoch !== token.epoch || surface.name !== "active" || relay?.suspended) return;
+    // Like any replay it plans the submitted view, but must not rewind the camera that camera
+    // messages have moved since.
+    void submit({ ...replayToken.msg, coldReload: false, forceReplay: false },
+      { camera: replayCamera(), filterUpgrade: true, resubmit: true });
+  });
   return true;
 }
 
@@ -1007,11 +1115,18 @@ function refreshMosaicFilter() {
 // `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
-  if (msg !== lastQuery && !resubmit) movedCamera = null;
-  lastQuery = msg;
+  if (resubmit && replayToken) {
+    // A replay of the current submit keeps its epoch (and its token, if nothing changed).
+    if (replayToken.msg !== msg) replayToken = Object.freeze({ msg, epoch: replayToken.epoch });
+  } else {
+    movedCamera = null;
+    replayToken = Object.freeze({ msg, epoch: ++submitEpoch });
+  }
+  const { epoch: submitted } = replayToken;
+  const stale = (gen) => replayToken?.epoch !== submitted || gen !== generation || relay?.suspended;
   const context = contextOf();
   if (context.name === "failed") {
-    // A successful restore replays `lastQuery`, so nothing else is left to do here.
+    // A successful restore replays `replay`, so nothing else is left to do here.
     if (context.retryOnSubmit) requestRestore(false);
     else reportContext("failed", context.reason);
     return;
@@ -1021,17 +1136,18 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
   const epoch = generation;
   try {
     if (!wasm) await ensureWasm();
-    if (msg !== lastQuery || epoch !== generation || relay?.suspended) return;
-    if (NATIVE_TYPES.includes(msg.type) && capabilities.reason) {
-      fallback(msg, capabilities.reason, { camera });
+    if (stale(epoch)) return;
+    const query = replayToken.msg;
+    if (NATIVE_TYPES.includes(query.type) && capabilities.reason) {
+      fallback(query, capabilities.reason, { camera });
     } else {
-      runQuery(msg, { camera, filterUpgrade });
+      runQuery(query, { camera, filterUpgrade });
       // Screen Patches render the submitted view; show the replay's camera.
       if (camera && !nativeMode) applyCamera(camera);
     }
   } catch (err) {
-    if (msg !== lastQuery || epoch !== generation) return;
-    abortActive();
+    if (stale(epoch)) return;
+    retire("abort");
     self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
   }
 }
@@ -1041,14 +1157,17 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
 function fallback(msg, reason, { qid = 0, camera = null } = {}) {
   const stamp = { qid, viewportId: msg.viewportId };
   if (relay) {
-    // Screen patches need a worker-owned canvas; a relayed host has none.
+    // Screen patches need a worker-owned canvas; a relayed host has none. End the run the
+    // rejected submission replaced: left live it would keep streaming into a view the host
+    // was told failed.
+    retire("abort");
     self.postMessage({ type: "error", message: reason, fallback: true, ...stamp });
     return;
   }
   // Screen Patches composite one source set; a mosaic has no patch fallback.
   if (msg.type === "nativeMosaic3857") {
-    // abortActive() ends the run, so its plan no longer floors the drawable.
-    abortActive();
+    // retire("abort") ends the run, so its plan no longer floors the drawable.
+    retire("abort");
     if (capabilities) byteCap = Math.min(msg.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
     const message = "Native mosaic unavailable: " + reason;
     // A planner budget miss on a transient pan or zoom leaves the displayed manifest valid:
@@ -1067,7 +1186,7 @@ function fallback(msg, reason, { qid = 0, camera = null } = {}) {
     // Patches. Nothing replaces them, and this submit's cap may be below them (a capability
     // fallback never reaches runQuery's cap).
     disposeNative(false);
-    if (abi?.handle) abi.clearNativeResidency();
+    dropAllTiles("fallback");
     patches.release();
     retractLabels();
     if (gl && surface.name === "active") {
@@ -1077,12 +1196,11 @@ function fallback(msg, reason, { qid = 0, camera = null } = {}) {
     self.postMessage({ type: "error", message, ...stamp });
     return;
   }
-  // The retained query is patches from here on: a later restyle or resubmission must not treat it
-  // as native. It is mutated in place because submit() compares it by identity. It may carry a
-  // newer style than `msg`.
+  // The replay is patches from here on: a later restyle or resubmission must not treat it as
+  // native. It may carry a newer style than `msg`.
   const patchQuery = { type: "viewport3857", slowMo: "off" };
-  const next = { ...(lastQuery ?? msg), ...patchQuery };
-  if (lastQuery) Object.assign(lastQuery, patchQuery);
+  const next = { ...(replayToken?.msg ?? msg), ...patchQuery };
+  amendReplay(patchQuery);
   self.postMessage({ type: "mode", mode: "patches", viewportId: msg.viewportId });
   self.postMessage({ type: "fallback", reason, ...stamp });
   runQuery(next);
@@ -1144,7 +1262,7 @@ function restoreContext(restoring) {
     if (!gl) throw Error("Restored WebGL2 context unavailable");
     setContext(ACTIVE);
     reportReady("restored");
-    if (lastQuery) void submit(lastQuery, { camera: replayCamera(), resubmit: true });
+    if (replayToken) void submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
   } catch (error) {
     if (glProg) gl?.deleteProgram(glProg);
     glProg = gl = null;
@@ -1227,7 +1345,7 @@ self.onmessage = async (ev) => {
     // The host has no context to replay into (and will send no acks). Stop streaming until
     // `relayResync`. Only a render run has a pace gate; a header probe may finish.
     relay.suspended = true;
-    if (current.live && current.kind === "render") abortActive();
+    if (current.live && current.kind === "render") retire("abort");
     return;
   }
   if (relay && msg.type === "relayResync") {
@@ -1235,23 +1353,22 @@ self.onmessage = async (ev) => {
     // an empty mirror so the engine re-emits every visible tile from its warm cache.
     // End the run before clearing: its pump must not upload into the emptied mirror, and
     // settling finishes a half-installed manifest. `resubmit: false` also aborts its fetches.
-    if (msg.resubmit === false) abortActive();
-    else supersedeActive();
+    if (msg.resubmit === false) retire("abort");
+    else retire("supersede");
     relay.suspended = false;
     relay.epoch = msg.epoch;
     relay.ops = [];
     relay.transfer = [];
     relay.bytes = relay.inflight = 0;
     if (native) {
-      native.clear();
-      abi.clearNativeResidency();
+      dropAllTiles("relay resync");
       // The host's new renderer starts with an all-zero LUT: forget the uploaded ramp so the
       // next updateStyle() relays the 1024-byte table again (custom palettes always resend).
       native.rampKind = undefined;
     }
     // `resubmit: false` when the host follows up with its own (new-source) query.
-    if (msg.resubmit !== false && lastQuery && surface.name === "active") {
-      await submit(lastQuery, { camera: replayCamera(), resubmit: true });
+    if (msg.resubmit !== false && replayToken && surface.name === "active") {
+      await submit(replayToken.msg, { camera: replayCamera(), resubmit: true });
     }
     return;
   }
@@ -1274,7 +1391,7 @@ self.onmessage = async (ev) => {
         if (contextOf().name === "lost") return;
         setContext({ name: "lost" });
         resetFrames();
-        abortActive();
+        retire("abort");
         disposeNative(false);
         patches.release();
         gl?.useProgram(null);
@@ -1303,9 +1420,9 @@ self.onmessage = async (ev) => {
       transition(hiddenOver(under));
       if (under.name !== "active") return;
       resetFrames();
-      abortActive();
+      retire("abort");
       // The ledger tracks only whole-cache drops, so a hidden page releases every tile.
-      clearMosaic();
+      dropAllTiles("hidden");
       patches.release();
     } else {
       const { under, resumeQuery } = surface;
@@ -1316,13 +1433,14 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "cancel") {
-    lastQuery = null;
-    abortActive();
+    // Retire first: an unfinished filter upgrade restores the host's latest style as it ends.
+    retire("abort");
+    replayToken = null;
     if (msg.clear) {
       // Blank the display and labels but keep resident tiles: the next
       // render of the same area is still warm (no refetch, no reupload).
       frameCleared = true;
-      native?.releasePan("clear");
+      if (isLocal()) native.releasePan("clear");
       clock.expireLabels();
       retractLabels();
       requestDraw();
@@ -1332,7 +1450,7 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "cancelProbe") {
     // A timed-out probe may already have been superseded; never abort anything else.
-    if (current.live && current.kind === "probe" && current.seq === msg.seq) abortActive();
+    if (current.live && current.kind === "probe" && current.seq === msg.seq) retire("abort");
     return;
   }
   if (msg.type === "camera") {
@@ -1340,7 +1458,7 @@ self.onmessage = async (ev) => {
     // progress. Once any response starts, let the replacement match its blocks.
     if (msg.reverseWheel && current.live && current.kind === "render" && activeControllers.size &&
         [...activeControllers.values()].every(ctrl => !ctrl.receivedHeaders)) {
-      abortActive();
+      retire("abort");
     }
     clock.cancelSettle();
     if (curBounds && msg.bounds?.every((v, i) => v === curBounds[i])) repaintDue = true;
@@ -1358,22 +1476,21 @@ self.onmessage = async (ev) => {
     // Always answered. `applied` means the retained query now carries this style (drawn now, or
     // on its next resubmission); false means there is no native query to restyle.
     const reply = (applied, extra) => self.postMessage({ type: "nativeStyled", applied, seq: msg.seq,
-      qid: submittedQid, viewportId: lastQuery?.viewportId, ...extra });
-    if (!NATIVE_TYPES.includes(lastQuery?.type)) return reply(false);
-    if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes")) {
-      lastQuery.paletteBytes = null;
-    }
-    if (Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete")) {
-      lastQuery.discrete = null;
-    }
-    Object.assign(lastQuery, msg.style);
+      qid: submittedQid, viewportId: replayToken?.msg.viewportId, ...extra });
+    if (!NATIVE_TYPES.includes(replayToken?.msg.type)) return reply(false);
+    amendReplay({
+      ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes") ? { paletteBytes: null } : null),
+      ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete") ? { discrete: null } : null),
+      ...msg.style,
+    });
     let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
     if (native && surface.name === "active" && nativeMode) {
       try {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
-        updateStyle(waitingForFilterDonors ? { ...lastQuery, resample: 0 } : lastQuery);
-        const bins = current.state === "done" && current.sketch ? sketchBins(lastQuery) : null;
+        // An upgrading replacement keeps sampling nearest until its donors have arrived.
+        updateStyle(upgradingFilter() ? { ...replayToken.msg, resample: 0 } : replayToken.msg);
+        const bins = current.state === "done" && current.sketch ? sketchBins(replayToken.msg) : null;
         const styleMs = performance.now() - start;
         drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets };
@@ -1387,7 +1504,7 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "mesh") {
-    if (lastQuery) lastQuery.mesh = msg.enabled;
+    amendReplay({ mesh: msg.enabled });
     meshOverlay = msg.enabled;
     requestDraw();
     return;
@@ -1406,6 +1523,13 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "runLog") {
     self.postMessage({ type: "runLog", log: runLog.slice(), current: { kind: current.kind, qid: current.qid, state: current.state } });
+    return;
+  }
+  if (testHooks && msg.type === "rendererState") {
+    self.postMessage({ type: "rendererState", mode: rendererMode, bilinear: native?.bilinear ?? null,
+      filter: current.plan?.filter ?? null, live: current.live, retiring: current.retiring,
+      installedRevision: display.installedRevision, presentedRevision: display.presentedRevision,
+      inspectable: display.inspectable });
     return;
   }
   if (testHooks && msg.type === "testContextLoss" && gl) {
@@ -1433,7 +1557,7 @@ self.onmessage = async (ev) => {
     else drawNative(true);
     // The next frame republishes labels if this readback crossed the floor.
     if (painted !== display.labelsPainted) requestDraw();
-    display.painted = painted;
+    display.presented({ painted, camera: curBounds });
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     self.postMessage({
@@ -1517,16 +1641,17 @@ function configureTransport(url, sourceId, fetchId) {
 // A replay (filter refresh, visibility, restore) plans the submitted view, but keeps the
 // display state (`camera`) that camera messages have moved since.
 function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
-  waitingForFilterDonors = filterUpgrade;
+  // The host's current style for this submit: restyles replace `replay`, not `msg`.
+  const style = () => replayToken?.msg ?? msg;
   const slowMo = msg.slowMo ?? "off";
   const cold = Boolean(msg.coldReload);
   const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
   const replaceEngine = cold || (shouldReplay && ["net1", "net02", "step"].includes(slowMo));
   if (replaceEngine) {
-    abortActive();
+    retire("abort");
   } else {
     // The submission below supersedes the run (its terminal event); settle the host side now.
-    settleRun();
+    retire("settle");
     // Submit atomically so the engine can match even newly started shared GETs.
     if (abi.handle && abi.arena().used > msg.arenaBytes) abi.supersedeActive();
   }
@@ -1586,7 +1711,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     wasm.rg_engine_free(abi.handle);
     abi.handle = replacement;
     // The replacement engine's residency ledger and Manifest v3 sequence start empty.
-    clearMosaic();
+    dropAllTiles("engine replaced");
     native?.resetSequence();
   }
   lastSlow = slowMo;
@@ -1611,7 +1736,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     if (camera?.width && camera.height) ({ width: fullWidth, height: fullHeight } = camera);
     if (camera?.dpr) dpr = Math.max(1, camera.dpr);
     // A single view replaces the mosaic painters at once.
-    if (!mosaic) display.plan = null;
+    if (!mosaic) display.beginInstall();
     // Before its manifest, a mosaic is assumed to need the floor at the planned camera.
     const [floorW, floorH] = [planW, planH].map(v => Math.ceil(v / MOSAIC_MIN_DRAW_FRACTION));
     const maxSize = Number(capabilities.maxTextureSize) || Infinity;
@@ -1631,10 +1756,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     sizeNative();
     try {
       if (!native) {
-        native = relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true });
+        setRenderer(relay ? new RelayForwarder(relay)
+          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
-        abi.clearNativeResidency();
+        dropAllTiles("new renderer", { renderer: false });
       }
     } catch (error) {
       capabilities.reason = error.message;
@@ -1650,6 +1775,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       : irBytes.join(",");
     if (mosaic) {
       // Mosaic tiles are keyed by their scene's bindings, so scene edits keep residency.
+      display.touch();
       native.layer("mosaic", exprKey, false);
       let at = 0;
       // As the planner does, a repeated scene paints at its last occurrence whose catalog
@@ -1660,12 +1786,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       });
       native.setScenes(mosaic.counts.map((n) => bindings.slice(2 * at, 2 * (at += n)).join(",")), eligible);
     } else {
+      display.touch();
       native.layer(bindings.join(","), exprKey, isRgb);
       native.setScenes(null);
     }
     if (shouldReplay && (cold || slowMo === "paced")) {
       // A forced replay re-renders from scratch: the renderer and the ledger both start empty.
-      clearMosaic();
+      dropAllTiles("forced replay");
     }
     if (cold || shouldReplay) requestDraw();
     updateStyle({
@@ -1705,6 +1832,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const t0 = performance.now();
   wasmCpuMs = 0;
 
+  const ownsTextures = isLocal();
   let qid = 0;
   if (isRgb) {
     qid = nativeMode
@@ -1731,14 +1859,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // resident tiles again for analytics, and plans without bilinear gutter donors while the
     // mosaic samples nearest.
     const histogram = { min: vmin, max: vmax, bins: 32 };
-    const ownsTextures = native instanceof NativeRenderer;
     if (mosaic) {
       qid = abi.submit("nativeMosaic", {
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
       }, { histogram, residentAnalytics: ownsTextures, nearestFilter: ownsTextures && !native.bilinear });
       // The plan keeps the donors bilinear sampling needs. Sample nearest until they arrive.
-      if (filterUpgrade) updateStyle({ ...msg, resample: 0 });
+      if (filterUpgrade) updateStyle({ ...style(), resample: 0 });
     } else if (nativeMode) {
       qid = abi.submit("nativeCamera", {
         bindings, bounds, width, height, ir: irBytes,
@@ -1762,11 +1889,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   submittedQid = qid;
-  const run = current = new Run("render", qid);
+  const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
   // A mosaic run's plan floors the drawable while it lives; its manifest's draw flags land here.
   if (mosaic) {
-    run.plan = new MosaicPlan(bounds, width, height);
+    // Planned while the renderer samples nearest: Rust may omit bilinear's gutter donors.
+    const filter = filterUpgrade ? "upgrading" : ownsTextures && !native.bilinear ? "nearestPending" : "exact";
+    run.plan = new MosaicPlan(bounds, width, height, filter);
     sizeNative();
+    // An upgrade that ends without its donors (cancelled, failed) must not leave nearest sampling
+    // behind; a superseding run styles itself, and Done restores bilinear below.
+    run.onEnd = (state) => {
+      if (filter !== "upgrading" || state === "done" || state === "superseded") return;
+      if (isLocal() && nativeMode && surface.name === "active") updateStyle(style());
+    };
   }
 
   let firstEmitMs = null;
@@ -1782,20 +1917,16 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const gate = new PaceGate({
     watchdogMs: msg.paceWatchdogMs ?? DEFAULT_WATCHDOG_MS,
     onWatchdog() {
-      if (!run.live) return;
+      if (!run.active) return;
       // A throttled frame clock must not hold this frame's upload budget forever.
-      run.ungate();
       uploadMs = frameUploads = 0;
       if (testHooks) self.postMessage({ type: "paceWatchdog" });
       pump();
     },
   });
-  function releaseGate() {
-    gate.open("retire");
-  }
+  // Backpressure is the gate itself (`run.gated`): closing it does not move the run's state.
   function gateUploads() {
     gate.close();
-    run.to("streaming", { gated: true });
     requestDraw();
   }
   // Resume pumping on the next macrotask (deduplicated).
@@ -1808,14 +1939,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     });
   }
   const waitForSlice = async () => {
-    // Re-check both after every wake: a sibling reader resumed first may have
-    // closed the gate or spent the slice again.
-    while (run.live) {
+    // Re-check after every wake: a sibling reader resumed first may have closed the gate or
+    // spent the slice again. A retiring run exits at once (its gate was opened for that).
+    while (run.active) {
       if (run.gated) await gate.wait();
       else if (slice.exhausted) await slice.turn();
       else break;
     }
-    if (slowMo === "step" && run.viewed && run.live) {
+    if (slowMo === "step" && run.viewed && run.active) {
       if (run.steps.credit) run.steps.credit--;
       else await new Promise((resolve) => run.steps.waiters.push(resolve));
     }
@@ -1837,6 +1968,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const ms = performance.now() - start;
         uploadMs += ms;
         slice.charge(ms);
+        display.touch();
       }
       if (step.done) {
         if (run.live) run.to("streaming", { job: null }); else run.job = null;
@@ -1868,7 +2000,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   const pumpOnce = () => {
-    if (!run.live || run.gated) return;
+    if (!run.active || run.gated) return;
     // No poll may run (and no strip may upload) until the manifest is installed.
     if (run.job && !installManifest()) {
       dispatchOnly();
@@ -1906,6 +2038,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       } else if (code === 1) {
         issueFetch(rec);
       } else if (code === 2) {
+        // Screen Patches publish no manifest: their first fragment starts streaming.
+        if (run.state === "planning" && !run.manifests) run.to("streaming");
         const [x, y, w, h] = rec.rect;
         const ptr = abi.fragmentPtr(rec.token), len = rec.len;
         try { slice.measure(() => uploadFragment(x, y, w, h, ptr, len)); }
@@ -1941,13 +2075,16 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const bytes = abi.view();
         const plan = run.plan;
         if (plan) {
-          // The published manifest says whether it relies on padded proofs.
+          // The published manifest says whether it relies on padded proofs, and whether
+          // sampling nearest omitted bilinear donors (kept on the plan: a later probe or
+          // replacement cannot erase it).
           plan.readFlags();
+          plan.filterRefresh = abi.residentStats().filterRefresh;
           // The replacement takes over from the outgoing tiles here. If installing fails, the
           // pump clears the outgoing tiles too, so they are never drawn without their floor.
           // The outgoing tiles may stay on screen as fallback until the replacement settles;
           // they keep their own floor (display.views).
-          display.plan = null;
+          display.beginInstall();
         }
         // The renderer reports the coarse tiles of this mosaic manifest it skips (a Manifest
         // v3 SKIP or over MAX_TEXTURE_SIZE) before its first yield, which runs right here,
@@ -1980,6 +2117,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           // Renderers that own textures track each tile's row frontier (relays forward strips).
           const tile = native.visible?.[desc[1]], frontier = tile?.genRows ?? 0;
           const uploaded = native.upload(desc, pixels);
+          if (uploaded) display.touch();
           const work = performance.now() - start;
           slice.charge(work);
           if (!uploaded) continue;
@@ -2034,13 +2172,17 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           abi.supplyResidentAnalytics(rec.query, id, y, tile.values.subarray(y * w, (y + rows) * w));
         });
       } else if (code === 3) {
-        run.to("done"); // terminal poll record
+        // Done is atomic: everything that can fail (a GL allocation in the commit, the sketch
+        // read) runs while the run is still live, so a failure ends it Failed through the
+        // pump's handler and the host hears an error, never a Done run with no `done` message.
         if (nativeMode) {
           // Settled: commit and reserve the pan cache ring once at the actual drawable size.
           native.commit(canvas.width, canvas.height);
-          if (waitingForFilterDonors) {
-            waitingForFilterDonors = false;
-            updateStyle(lastQuery);
+          display.touch();
+          // This replacement has its donors: sample bilinear again.
+          if (run.plan?.filter === "upgrading") {
+            run.plan.filter = "exact";
+            updateStyle(style());
           }
           requestDraw();
         }
@@ -2054,10 +2196,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         const elapsedMs = performance.now() - t0;
         const { histogram } = rec;
         const resident = abi.residentStats();
+        if (run.plan) run.plan.filterRefresh = resident.filterRefresh;
         const stats = { ...rec.stats, residentCoveredTilesSkipped: resident.tilesSkipped,
           residentHiddenTiles: resident.hiddenTiles };
-        const sketch = nativeMode ? readSketch(msg, rec.query) : null;
-        run.to("done", { sketch });
+        const sketch = nativeMode ? readSketch(style(), rec.query) : null;
+        run.to("done", { sketch }); // terminal poll record
         self.postMessage({
           type: "done", sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
@@ -2108,20 +2251,31 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   function failRun(code, rec) {
     const failedQid = rec.query;
     run.to("failed", { message: rec.message || "Engine returned failure state" }); // terminal poll record
-    abortActive();
+    retire("abort");
     const message = rec.message || "Engine returned failure state";
     if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
-      fallback(msg, message, { qid: failedQid, camera: liveCamera() });
+      // The replacement run's first pump must not start inside this one: re-plan on a macrotask,
+      // unless the host has submitted (or cancelled) since.
+      const token = replayToken;
+      macrotask(() => {
+        if (!token || replayToken?.epoch !== token.epoch || surface.name !== "active") return;
+        try {
+          fallback(msg, message, { qid: failedQid, camera: liveCamera() });
+        } catch (err) {
+          retire("abort");
+          self.postMessage({ type: "error", message: err.message, qid: failedQid, viewportId: msg.viewportId });
+        }
+      });
       return;
     }
-    if (run.viewed) { clearMosaic(); requestDraw(); }
+    if (run.viewed) { dropAllTiles("run failed"); requestDraw(); }
     self.postMessage({ type: "error", message, qid: failedQid, viewportId: msg.viewportId });
   }
 
   // While a manifest installs across turns, keep the network busy: zero-budget
   // polls only hand out Fetch/Cancel (and failures), never strips or decoding.
   function dispatchOnly() {
-    while (run.live) {
+    while (run.active) {
       const start = performance.now();
       const rec = abi.poll(0);
       const code = rec.code;
@@ -2138,8 +2292,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   // ledger and the error is reported with the failed query. Nothing retries or re-plans.
   function failAllocation(err) {
     if (run.live) run.to("failed", { message: err.message });
-    abortActive();
-    clearMosaic();
+    retire("abort");
+    dropAllTiles("allocation failed");
     requestDraw();
     self.postMessage({ type: "error", message: err.message, qid, viewportId: msg.viewportId, gpu: true });
   }
@@ -2149,9 +2303,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       pumpOnce();
     } catch (err) {
       if (err instanceof GpuAllocationError) return failAllocation(err);
-      abortActive(); // the engine's Cancelled terminal ends the run
+      retire("abort"); // the engine's Cancelled terminal ends the run
       if (run.viewed) {
-        clearMosaic();
+        dropAllTiles("run error");
         requestDraw();
       }
       self.postMessage({ type: "error", message: err.message, qid, viewportId: msg.viewportId });
@@ -2163,12 +2317,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   attach(run, {
     pump,
     measureNetwork: slowMo === "off" && !(throttleMbps > 0),
-    waitForSlice, releaseGate, gate,
+    waitForSlice, gate,
     onFrame() {
-      if (gate.open("frame")) {
-        run.ungate();
-        pump();
-      }
+      if (gate.open("frame")) pump();
     },
     onBytes(n) { totalBytesIn += n; },
     get bytesPerMs() { return run.viewed ? bytesPerMs : 0; },

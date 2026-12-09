@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { compileFormula } from "../../dist/host/expr.js";
+import { RelayForwarder } from "../../dist/host/relay.js";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
 const source = await readFile(workerUrl, "utf8");
@@ -43,7 +44,7 @@ function mockGl(oomOnTiles = false) {
   }, { get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})) });
 }
 
-async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false } = {}) {
+async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false } = {}) {
   const requests = [], events = [];
   t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "http/1.1" }]);
   t.mock.method(globalThis, "fetch", (url, options) => {
@@ -57,7 +58,7 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false } = {}
     options.signal.addEventListener("abort", () => req.headers.reject(options.signal.reason), { once: true });
     if (badStatus) {
       req.headers.resolve(new Response(tiff.subarray(req.start, end), { status: badStatus }));
-    } else if (!hold && (req.start === 0 || req.auto)) {
+    } else if (!hold && (req.start === 0 || req.auto || autoAll)) {
       req.headers.resolve(new Response(tiff.subarray(req.start, end), {
         status: 206, headers: { "Content-Range": `bytes ${req.start}-${end - 1}/${tiff.length}` },
       }));
@@ -75,7 +76,10 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false } = {}
     delete globalThis.self;
     delete globalThis.requestAnimationFrame;
   });
-  await send({ type: "init", canvas: { getContext: () => mockGl(oomOnTiles), addEventListener() {} }, testHooks: true });
+  // Relay mode: the host owns the GL context; the worker only forwards ops.
+  if (relay) await send({ type: "init", relay: true, epoch: 1, testHooks: true,
+    capabilities: { maxTextureSize: 4096, gpuBudgetBytes: 64 << 20 } });
+  else await send({ type: "init", canvas: { getContext: () => mockGl(oomOnTiles), addEventListener() {} }, testHooks: true });
   const view = (extra) => send({
     type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
     irBytes: compileFormula("b0", { b0: 0 }), bounds: [1004, 1976, 1056, 1992], width: 128, height: 128,
@@ -167,4 +171,57 @@ test("a real GL allocation failure ends the run Failed, reports once and never r
   assert.ok(!states.includes("cancelled"));
   // No second query was planned (the old 1.5x budget retry resubmitted with a smaller budget).
   assert.equal(new Set((await h.log()).log.map(e => e.qid)).size, 1);
+});
+
+test("a relay forwarder reports total, neutral pan telemetry (it has no pan cache)", () => {
+  const forwarder = new RelayForwarder({ op() {} });
+  const telemetry = forwarder.panTelemetry();
+  assert.deepEqual(Object.keys(telemetry).sort(), ["fullDraws", "panBlits", "panCacheBytes", "panSavedRatio", ...
+    Object.keys(telemetry).filter(k => !["fullDraws", "panBlits", "panCacheBytes", "panSavedRatio"].includes(k))].sort());
+  for (const value of Object.values(telemetry)) assert.equal(value, 0);
+  assert.notEqual(forwarder.panTelemetry(), telemetry, "each call is a fresh copy");
+  forwarder.releasePan("resize");
+  forwarder.reservePan();
+  forwarder.resetPanStats();
+});
+
+test("a real relay-mode render completes with done: no renderer-specific call crashes liveCounters", async t => {
+  const h = await setup(t, { relay: true, autoAll: true });
+  await h.view();
+  for (let i = 0; i < 200 && !h.events.some(e => e.type === "done" || e.type === "error"); i++) await flush();
+  const errors = h.events.filter(e => e.type === "error");
+  assert.deepEqual(errors, [], "panTelemetry crashed the first manifest's proof counters");
+  const done = h.events.find(e => e.type === "done");
+  assert.ok(done, JSON.stringify(h.events.map(e => e.type)));
+  assert.equal(done.proof.panBlits, 0);
+  assert.equal(done.proof.resident, 0, "the host holds the tiles");
+  assert.ok(h.events.some(e => e.type === "nativeView" && e.proof));
+  const ops = h.events.filter(e => e.type === "relay").flatMap(e => e.ops).map(op => op.op);
+  assert.ok(ops.includes("manifest") && ops.includes("strip"), ops.join());
+  assert.equal((await h.states("render")).at(-1), "done");
+});
+
+test("a relay-mode planner fallback retires the active run instead of leaving it live", async t => {
+  const h = await setup(t, { relay: true, hold: true });
+  await h.view();
+  await flush();
+  assert.ok(["planning", "installing", "streaming"].includes((await h.log()).current.state));
+  // A budget below the native LUT and tile cannot render: the host is told, and the run it replaced ends.
+  await h.view({ gpuBytes: 100 });
+  const error = h.events.find(e => e.type === "error" && e.fallback);
+  assert.match(error?.message ?? "", /GPU budget/);
+  const { current } = await h.log();
+  assert.equal(current.state, "cancelled", "the superseded run is not left live (and gated)");
+  // Late bytes of the retired run must neither spin the event loop nor stream into the rejected view.
+  for (const req of h.requests) req.headers.resolve(new Response(tiff.subarray(req.start, req.end), { status: 206,
+    headers: { "Content-Range": `bytes ${req.start}-${req.end - 1}/${tiff.length}` } }));
+  for (let i = 0; i < 20; i++) await flush();
+  const strips = h.events.filter(e => e.type === "relay").flatMap(e => e.ops).filter(op => op.op === "strip");
+  assert.deepEqual(strips, []);
+});
+
+test("Run only takes legal edges: no planning -> streaming before a manifest", () => {
+  assert.match(source, /legal\(state\)/);
+  assert.ok(!/gated:\s*(true|false)/.test(source), "backpressure is the gate, never a copied flag");
+  assert.match(source, /get gated\(\) \{ return Boolean\(this\.gate\?\.closed\); \}/);
 });

@@ -1069,6 +1069,25 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
 const wasmPath = [new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url),
   new URL("../../target/wasm32-unknown-unknown/release/rg_wasm.wasm", import.meta.url)].find((u) => existsSync(u));
 
+/**
+ * Resolves with the layer's next `done`, rejects at once with the worker's message on its next
+ * `error`: a failed relay render must fail its test, not hang waiting for a `done` that never comes.
+ */
+function nextDone(layer, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish(reject, Error(`no done within ${timeoutMs} ms`)), timeoutMs);
+    const onDone = (e) => finish(resolve, e), onError = (e) => finish(reject, Error(e.message));
+    function finish(settle, value) {
+      clearTimeout(timer);
+      layer.off("done", onDone);
+      layer.off("error", onError);
+      settle(value);
+    }
+    layer.on("done", onDone);
+    layer.on("error", onError);
+  });
+}
+
 /** The real relay worker + WASM engine on seam_3857.tif, bridged to a layer on the strict GL mock. */
 async function realRelay(t, tag, { interrupt = null } = {}) {
   const wasm = await readFile(wasmPath);
@@ -1132,7 +1151,7 @@ async function realRelay(t, tag, { interrupt = null } = {}) {
   const cam = maplibreMatrix({ lng, lat, zoom: 21.3, width: 512, height: 512 });
   /** Render MapLibre frames until a query completes and every relayed op is uploaded. */
   async function settle() {
-    const done = new Promise((resolve) => layer.on("done", resolve));
+    const done = nextDone(layer);
     layer.render(gl, cam.matrix);
     await done;
     const deadline = performance.now() + 5000;
@@ -1164,6 +1183,18 @@ test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache 
     layer.onRemove(map, gl);
     assert.deepEqual(gl.live(first), {});
     assert.equal(bridge.terminated, true);
+  });
+
+test("end to end: a relay render the worker fails rejects immediately instead of waiting forever for done",
+  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
+    const { layer, bridge, settle } = await realRelay(t, "rejects");
+    await settle();
+    const started = performance.now();
+    const waiting = nextDone(layer, 5000);
+    // A relayed worker cannot run a native mosaic: it answers with an error and never a `done`.
+    bridge.postMessage({ type: "nativeMosaic3857", scenes: [{ url: "https://tiles.test/a.tif" }] });
+    await assert.rejects(waiting, /not supported in relay mode/);
+    assert.ok(performance.now() - started < 2000, "rejected on the worker's error, not on a timeout");
   });
 
 test("end to end: a relay-mode worker rejects native mosaics, whose coverage floor it cannot hold",
