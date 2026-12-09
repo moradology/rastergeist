@@ -35,7 +35,7 @@ use cogzilla_tiff::CogIndex;
 use rg_core::Rect;
 use rg_core::mercator::{Bounds, EMPTY, WORLD, extend};
 use rg_georef::{PlanError, Point};
-use rg_mesh::{ClipMask, ClipRows, Projection};
+use rg_mesh::{ClipMask, ClipRowsBuilder, Projection};
 use std::cell::Cell;
 use std::ops::Range;
 
@@ -468,7 +468,7 @@ pub(crate) fn exclude_occluded(
     runs.sort_unstable();
     let whole = 0..w;
     let full = std::slice::from_ref(&whole);
-    let mut rows = ClipRows::new(h as usize);
+    let mut rows = ClipRowsBuilder::new(h as usize);
     let mut at = 0;
     let mut row = Vec::new();
     for y in 0..h {
@@ -513,7 +513,7 @@ pub(crate) fn exclude_occluded_reference(
         };
         !hit.iter().any(|o| o.contains(p))
     };
-    let mut rows = ClipRows::new(h as usize);
+    let mut rows = ClipRowsBuilder::new(h as usize);
     let whole = 0..w;
     let full = std::slice::from_ref(&whole);
     for y in 0..h {

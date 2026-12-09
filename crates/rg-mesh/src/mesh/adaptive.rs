@@ -127,6 +127,7 @@ impl Builder<'_, '_> {
         let mid = std::array::from_fn::<_, 3, _>(|i| self.middle(t[i], t[(i + 1) % 3]));
         let center = self.centroid(t);
         if beyond_cap(t.into_iter().chain(mid).chain([center])) {
+            self.discard_area();
             return Ok(());
         }
         let marked: [bool; 3] =
@@ -160,6 +161,8 @@ impl Builder<'_, '_> {
         }
 
         if t.iter().any(|&p| self.cap_side(p) != 0) {
+            // The cap cut removes the part of this face beyond the cap.
+            self.discard_area();
             let mut poly = t.to_vec();
             // Remove undefined projection coordinates before either cap cut.
             for sign in [2, -1, 1] {

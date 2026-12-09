@@ -10,12 +10,8 @@ pub enum ClipMask {
     Rows(ClipRows),
 }
 
-/// Packed row spans. Offsets include a sentinel for the last row.
-///
-/// Build with [`ClipRows::new`], add spans to the current row with
-/// [`push_span`](Self::push_span) / [`push_spans`](Self::push_spans) /
-/// [`push_merged`](Self::push_merged), close it with
-/// [`end_row`](Self::end_row), then call [`finish`](Self::finish).
+/// Immutable packed row spans. Offsets include a sentinel for the last row.
+/// Built only by [`ClipRowsBuilder::finish`].
 pub struct ClipRows {
     offsets: Vec<u32>,
     spans: Vec<Range<u32>>,
@@ -26,10 +22,30 @@ impl ClipRows {
         &self.spans[self.offsets[y] as usize..self.offsets[y + 1] as usize]
     }
 
+    /// Number of rows.
+    pub fn height(&self) -> usize {
+        self.offsets.len() - 1
+    }
+}
+
+/// Accumulates [`ClipRows`]. Add spans to the current row with
+/// [`push_span`](Self::push_span) / [`push_spans`](Self::push_spans) /
+/// [`push_merged`](Self::push_merged), close it with
+/// [`end_row`](Self::end_row), then call [`finish`](Self::finish). The builder
+/// remembers the expected `height`: only a mask whose every row was completed
+/// can certify [`ClipMask::Full`].
+pub struct ClipRowsBuilder {
+    height: usize,
+    offsets: Vec<u32>,
+    spans: Vec<Range<u32>>,
+}
+
+impl ClipRowsBuilder {
     pub fn new(height: usize) -> Self {
         let mut offsets = Vec::with_capacity(height + 1);
         offsets.push(0);
         Self {
+            height,
             offsets,
             spans: Vec::with_capacity(height),
         }
@@ -60,15 +76,35 @@ impl ClipRows {
         self.offsets.push(self.spans.len() as u32);
     }
 
-    pub fn finish(self, mesh: &TileMesh) -> ClipMask {
-        if self.spans.is_empty() {
+    /// Rows closed so far.
+    pub fn completed_rows(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    pub fn finish(mut self, mesh: &TileMesh) -> ClipMask {
+        let complete = self.completed_rows() == self.height;
+        if !complete {
+            // Never certify from an incomplete or overlong row set: close the
+            // open row, pad missing rows empty, and drop surplus ones.
+            self.offsets.truncate(self.height + 1);
+            self.spans.truncate(*self.offsets.last().unwrap() as usize);
+            while self.offsets.len() < self.height + 1 {
+                self.offsets.push(self.spans.len() as u32);
+            }
+        }
+        let rows = ClipRows {
+            offsets: self.offsets,
+            spans: self.spans,
+        };
+        if rows.spans.is_empty() {
             ClipMask::Empty
-        } else if mesh.covers_tile
-            && (0..self.offsets.len() - 1).all(|y| self.row(y) == [0..mesh.tile.valid_rect.width()])
+        } else if complete
+            && mesh.coverage == TileCoverage::Whole
+            && (0..rows.height()).all(|y| rows.row(y) == [0..mesh.tile.valid_rect.width()])
         {
             ClipMask::Full
         } else {
-            ClipMask::Rows(self)
+            ClipMask::Rows(rows)
         }
     }
 }
@@ -316,7 +352,7 @@ fn tile_mask(
     );
     let empty = copies(pieces, mesh.origin[0])
         .all(|b| (0..2).any(|i| expanded[i] > b[i + 2] || expanded[i + 2] < b[i]));
-    let full = mesh.covers_tile
+    let full = mesh.coverage == TileCoverage::Whole
         && copies(pieces, mesh.origin[0]).any(|b| {
             contains(b, [expanded[0], expanded[1]]) && contains(b, [expanded[2], expanded[3]])
         });
@@ -332,7 +368,7 @@ fn tile_mask(
         if full && probes == [true; 5] {
             return ClipMask::Full;
         }
-        if mesh.covers_tile && empty && probes == [false; 5] {
+        if mesh.coverage == TileCoverage::Whole && empty && probes == [false; 5] {
             return ClipMask::Empty;
         }
     }
@@ -345,8 +381,10 @@ fn tile_mask(
     {
         // Separable affine grid. Binary searches use the original camera's
         // f64 edges so adjacent representable coordinates stay distinguishable.
-        let mut rows = ClipRows::new(h);
-        let x_at = |x: u32| affine.forward(f64::from(rect.x0 + x) + 0.5, 0.).0;
+        let mut rows = ClipRowsBuilder::new(h);
+        // `affine` only brackets the fast path. `GeoGrid::project_edge` owns every
+        // inclusive boundary decision, exactly as `Projection::forward_exact` does.
+        let x_at = |x: u32| proj.grid.project_edge(f64::from(rect.x0 + x) + 0.5, 0.).0;
         let center = x_at(w / 2);
         let base = ((mid - center) / WORLD).round();
         let mut runs = Vec::with_capacity(2);
@@ -368,7 +406,10 @@ fn tile_mask(
             union(&mut runs);
         }
         for y in 0..h {
-            let py = affine.forward(0., f64::from(rect.y0) + y as f64 + 0.5).1;
+            let py = proj
+                .grid
+                .project_edge(0., f64::from(rect.y0) + y as f64 + 0.5)
+                .1;
             if py.abs() <= CAP && y0 <= py && py <= y1 {
                 rows.push_spans(runs.iter().cloned());
             }
@@ -378,7 +419,7 @@ fn tile_mask(
     }
 
     if let Some(polar) = polar {
-        let mut rows = ClipRows::new(h);
+        let mut rows = ClipRowsBuilder::new(h);
         polar.rows(mesh, proj, &included, &mut rows);
         return rows.finish(mesh);
     }
@@ -405,7 +446,7 @@ fn tile_mask(
         }
     }
 
-    let mut rows = ClipRows::new(h);
+    let mut rows = ClipRowsBuilder::new(h);
     scratch.outer.reset(h);
     scratch.inner.reset(h);
     for idx in mesh.indices.chunks_exact(3) {
@@ -502,7 +543,11 @@ fn partition(n: u32, pred: impl Fn(u32) -> bool) -> u32 {
 // Find four half-plane crossings on each native scanline. Each crossing is
 // monotone in y, so equal integer crossings at two rows certify every row
 // between them. Every transition is determined by the actual forward map.
-fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Option<ClipRows> {
+fn monotone_rows(
+    mesh: &TileMesh,
+    proj: &Projection,
+    camera: Camera3857,
+) -> Option<ClipRowsBuilder> {
     let r = mesh.tile.valid_rect;
     let w = r.width();
     let [x0, y0, x1, y1] = camera.bounds;
@@ -561,7 +606,7 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
         a: [u32; 4],
         b: [u32; 4],
         cuts: &impl Fn(u32, [u32; 4], [u32; 4]) -> Option<[u32; 4]>,
-        rows: &mut ClipRows,
+        rows: &mut ClipRowsBuilder,
     ) -> Option<()> {
         if a != b && hi > lo + 1 {
             let mid = lo + (hi - lo) / 2;
@@ -579,7 +624,7 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
         }
         Some(())
     }
-    let mut rows = ClipRows::new(r.height() as usize);
+    let mut rows = ClipRowsBuilder::new(r.height() as usize);
     let last = r.height() - 1;
     let first = cuts(0, [0; 4], [w; 4])?;
     let end = if last == 0 {
@@ -590,4 +635,137 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     fill(0, last, first, end, &cuts, &mut rows)?;
     fill(last, last + 1, end, end, &cuts, &mut rows)?;
     Some(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_raster::Affine2D;
+    use rg_core::Rect;
+    use std::borrow::Cow;
+
+    fn tile(w: u32, h: u32) -> NativeTileSpec {
+        NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, w, h),
+        }
+    }
+
+    // Vertices spanning offsets x 0..12, y -12..0 from the origin.
+    fn mesh(w: u32, h: u32) -> TileMesh {
+        let v = |x: f32, y: f32| MeshVertex {
+            off_hi: [x, y],
+            off_lo: [0.; 2],
+            px: [0.; 2],
+        };
+        TileMesh::from_parts(
+            tile(w, h),
+            MeshLevel::Fine,
+            [0., 0.],
+            vec![v(0., 0.), v(12., 0.), v(0., -12.)],
+            vec![0, 1, 2],
+        )
+    }
+
+    #[test]
+    fn builder_without_every_row_never_certifies_full() {
+        let m = mesh(1, 4);
+        let mut b = ClipRowsBuilder::new(4);
+        b.push_span(0..1);
+        assert!(!matches!(b.finish(&m), ClipMask::Full));
+        // Only one of four rows completed.
+        let mut b = ClipRowsBuilder::new(4);
+        b.push_span(0..1);
+        b.end_row();
+        let ClipMask::Rows(rows) = b.finish(&m) else {
+            panic!("incomplete rows must not certify Full");
+        };
+        assert_eq!(rows.height(), 4);
+        assert_eq!(rows.row(0), [0..1]);
+        assert!(rows.row(3).is_empty());
+        // Every row completed certifies Full.
+        let mut b = ClipRowsBuilder::new(4);
+        for _ in 0..4 {
+            b.push_span(0..1);
+            b.end_row();
+        }
+        assert!(matches!(b.finish(&m), ClipMask::Full));
+        // A partially covering mesh never certifies Full.
+        let mut partial = mesh(1, 4);
+        partial.coverage = TileCoverage::Partial;
+        let mut b = ClipRowsBuilder::new(4);
+        for _ in 0..4 {
+            b.push_span(0..1);
+            b.end_row();
+        }
+        assert!(matches!(b.finish(&partial), ClipMask::Rows(_)));
+    }
+
+    // Overview pixel 5 (center 5.5) of a 7-wide overview of a 13-wide base lies at
+    // x = (5.5 * 13) / 7 by `GeoGrid::project_edge`, one ULP from 5.5 * (13 / 7)
+    // by the rounded overview affine. A camera edge at the authoritative value
+    // must include that pixel.
+    #[test]
+    fn inclusive_camera_edge_follows_geogrid_not_the_overview_affine() {
+        let mut cog = cogzilla_tiff::parse_cog(include_bytes!(
+            "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
+        ))
+        .unwrap();
+        let mut base = cog.ifds[0].clone();
+        base.width = 13;
+        base.height = 13;
+        base.tile_width = 13;
+        base.tile_height = 13;
+        base.tiles_across = 1;
+        base.tiles_down = 1;
+        base.pixel_to_crs = Affine2D::from_gdal([0., 1., 0., 0., 0., -1.]);
+        base.crs_to_pixel = base.pixel_to_crs.invert().unwrap();
+        let mut over = base.clone();
+        (over.width, over.height, over.tile_width, over.tile_height) = (7, 7, 7, 7);
+        over.pixel_to_crs = Affine2D::from_gdal([0., 13. / 7., 0., 0., 0., -13. / 7.]);
+        over.crs_to_pixel = over.pixel_to_crs.invert().unwrap();
+        cog.ifds = vec![base, over].into();
+        let grids = SourceGrids::new(&cog);
+        let grid = grids.get(1).unwrap().clone();
+        let edge = grid.project_edge(5.5, 0.).0;
+        assert_ne!(
+            edge,
+            over_forward(&cog, 5.5),
+            "the two formulas must disagree"
+        );
+        let points = Cell::new(0);
+        let proj = Projection {
+            src: Cow::Owned(CrsModel::Epsg3857),
+            ifd: &cog.ifds[1],
+            grid: Cow::Owned(grid),
+            points: &points,
+        };
+        let camera = Camera3857 {
+            bounds: [-5., -1000., edge, 1000.],
+            width: 100,
+            height: 100,
+        };
+        let pieces = camera.pieces().unwrap();
+        let m = mesh(7, 7);
+        let mask = tile_mask(
+            &m,
+            &proj,
+            &pieces,
+            camera,
+            None,
+            None,
+            &mut Scratch::default(),
+        );
+        let ClipMask::Rows(rows) = mask else {
+            panic!("expected a partial mask");
+        };
+        assert_eq!(rows.row(0), [0..6]);
+    }
+
+    fn over_forward(cog: &CogIndex, u: f64) -> f64 {
+        cog.ifds[1].pixel_to_crs.forward(u, 0.).0
+    }
 }

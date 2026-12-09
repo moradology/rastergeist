@@ -11,8 +11,8 @@ use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 
 pub use rg_mesh::{
-    Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel, MeshTopology,
-    MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
+    Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
+    MeshTopology, MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
     plan_native_view_with_residency,
 };
 mod native;
@@ -450,9 +450,51 @@ struct PlanBuilder {
     /// Distinct blocks of the open unit, and their total decoded size.
     seen_in_unit: BTreeSet<BlockKey>,
     unit_block_bytes: u128,
+    /// Open transaction (see [`Self::begin`]): the unit count at its start and
+    /// each touched block's prior `needed_rows` (`None` if it was new).
+    txn: Option<(usize, BTreeMap<BlockKey, Option<u32>>)>,
 }
 
 impl PlanBuilder {
+    /// Start a transaction; [`Self::rollback`] undoes every unit and block
+    /// mutation made since, so a failed multi-unit append leaves no trace.
+    fn begin(&mut self) {
+        debug_assert!(self.deps.is_empty() && self.seen_in_unit.is_empty());
+        self.txn = Some((self.units.len(), BTreeMap::new()));
+    }
+
+    fn commit(&mut self) {
+        self.txn = None;
+    }
+
+    fn rollback(&mut self) {
+        let Some((units_len, touched)) = self.txn.take() else {
+            return;
+        };
+        self.units.truncate(units_len);
+        self.deps.clear();
+        self.seen_in_unit.clear();
+        self.unit_block_bytes = 0;
+        for (key, prior) in touched {
+            match prior {
+                None => {
+                    self.blocks.remove(&key);
+                    self.block_to_units.remove(&key);
+                }
+                Some(rows) => {
+                    if let Some(pb) = self.blocks.get_mut(&key) {
+                        pb.needed_rows = rows;
+                        pb.use_positions.retain(|&p| p < units_len);
+                        pb.total_uses = pb.use_positions.len() as _;
+                    }
+                    if let Some(v) = self.block_to_units.get_mut(&key) {
+                        v.retain(|u| (u.0 as usize) < units_len);
+                    }
+                }
+            }
+        }
+    }
+
     /// Add `dep` to the open unit. Liveness and footprint count each physical block once
     /// per unit, even when several input slots read it.
     ///
@@ -468,6 +510,10 @@ impl PlanBuilder {
     ) {
         let key = dep.block;
         let order_idx = self.units.len();
+        if let Some((_, touched)) = &mut self.txn {
+            let prior = self.blocks.get(&key).map(|b| b.needed_rows);
+            touched.entry(key).or_insert(prior);
+        }
         let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
             key,
             offset,

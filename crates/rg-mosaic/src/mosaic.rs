@@ -1,10 +1,10 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
+use cogzilla_tiff::CogIndex;
+use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
+use rg_core::{PixelFormat, SourceId, TileCoord};
 use rg_mesh::*;
 use rg_plan::*;
-use cogzilla_tiff::CogIndex;
-use rg_core::{PixelFormat, SourceId, TileCoord};
 use std::collections::{BTreeMap, BTreeSet};
-use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 mod overlap;
 use crate::cover::{Conservativeness, OcclusionRule, Seam, SeamEdges, mesh_box};
 pub use overlap::{OverlapDag, OverlapDagBuilder, ScreenMask};
@@ -50,7 +50,22 @@ impl MosaicScene {
     }
 }
 
+/// What a host must honor when drawing a layout: the static halves of
+/// [`MosaicLayout::needs_draw_floor`] and [`MosaicLayout::coarse_preview`].
+/// Dynamic overlap cancellation is reported separately by the frontier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawRequirements {
+    /// Draw at least 1/[`MOSAIC_MIN_DRAW_FRACTION`] of the planned camera.
+    ///
+    /// [`MOSAIC_MIN_DRAW_FRACTION`]: rg_mesh::cover::MOSAIC_MIN_DRAW_FRACTION
+    pub needs_draw_floor: bool,
+    /// A coarse-only preview below the floor leaves no hole.
+    pub coarse_preview: bool,
+}
+
 pub struct MosaicPlan {
+    /// Static floor and preview eligibility of `view`.
+    pub draw: DrawRequirements,
     pub plan: Plan,
     pub view: MosaicView,
     pub scene_ids: Vec<usize>,
@@ -842,8 +857,10 @@ impl MosaicFit {
             } => {
                 // A changed opaque footprint can expose or hide tiles at any lower
                 // layer. Re-evaluate them in painter order at the selected ranks.
-                if let Some(j) = cascade.pop() {
+                // Advance the cursor only once the rebuild succeeded.
+                if let Some(&j) = cascade.last() {
                     views[j] = build(views[j].id, (views[j].rank, last[j]), &views[j + 1..])?;
+                    cascade.pop();
                     self.last_cost = tiles_area(&views[j].view.tiles);
                     self.steps += 1;
                     return Ok(Step::Pending);
@@ -1018,6 +1035,14 @@ pub struct MosaicLayout {
 }
 
 impl MosaicLayout {
+    /// The static draw constraints of this layout.
+    pub fn draw_requirements(&self) -> DrawRequirements {
+        DrawRequirements {
+            needs_draw_floor: self.needs_draw_floor,
+            coarse_preview: self.coarse_preview,
+        }
+    }
+
     /// Viewport analytics masks indexed by manifest tile ID. Each scene counts
     /// its own visible fine pixel centers, as for a single layer, except
     /// centers inside the full-resolution raster footprint of any upper
@@ -1149,7 +1174,13 @@ impl MosaicMasks {
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
     ) -> Result<Self, PlanError> {
-        Self::with(layout, camera, sources, scenes, crate::occlusion::exclude_occluded)
+        Self::with(
+            layout,
+            camera,
+            sources,
+            scenes,
+            crate::occlusion::exclude_occluded,
+        )
     }
 
     fn with(
@@ -1481,6 +1512,7 @@ impl MosaicPlan {
             })?;
         let overlap = OverlapDag::build(&layout.view.tiles, &layout.scene_ids, camera);
         Ok(Self {
+            draw: layout.draw_requirements(),
             overlap,
             plan,
             view: layout.view,

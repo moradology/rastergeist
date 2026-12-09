@@ -289,7 +289,7 @@ impl Engine {
                         let validity = RefCell::new(&mut self.validity);
                         let tiles = &layout.view.tiles;
                         let ids = &layout.scene_ids;
-                        frontier = MosaicFrontier::new_with_resumed(
+                        let unprimed = rg_mosaic::UnprimedFrontier::new_with_resumed(
                             dag,
                             &plan,
                             // Footprint-precedence analytics still count
@@ -325,13 +325,15 @@ impl Engine {
                             },
                             coarse_units,
                         );
-                        if let Some(f) = &mut frontier {
-                            dynamic_floor = f.needs_draw_floor();
+                        if let Some(u) = unprimed {
+                            dynamic_floor = u.needs_draw_floor();
                             // No strip has executed yet: every tile's count is its full size.
-                            preloaded = f.preload(
+                            let (f, released) = u.preload(
                                 &plan,
                                 &crate::query::UnitTable::for_plan(&plan, false, 0),
                             );
+                            preloaded = released;
+                            frontier = Some(f);
                         }
                     }
                     // The DAG is final: keep the floor only for padded proofs.

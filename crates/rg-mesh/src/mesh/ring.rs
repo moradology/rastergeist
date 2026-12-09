@@ -103,7 +103,13 @@ impl PolarRing {
         let encloses = contains(rect, [pu, pv]);
         let [lo, hi] = radius_range(poly, encloses);
         if hi <= self.inner || lo >= self.outer {
+            b.discard_area();
             return Ok(());
+        }
+        // The ring only emits the annulus: any tile reaching outside it, or
+        // enclosing the pole, is partially covered.
+        if encloses || lo < self.inner || hi > self.outer {
+            b.discard_area();
         }
 
         // In polar coordinates Mercator x is R*theta and y is approximately
