@@ -332,7 +332,7 @@ impl Engine {
             if key.source != source {
                 return true;
             }
-            Self::release_arena_bytes(&mut self.arena_used, block.state.allocated_bytes());
+            self.arena.release(block.state.allocated_bytes());
             false
         });
         self.assert_arena_accounting();

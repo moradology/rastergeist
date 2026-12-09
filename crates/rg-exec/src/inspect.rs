@@ -1,8 +1,6 @@
 //! Header-only probes, `EPSG:3857` source footprints, and exact `value @ cursor` inspection
 //! served from the engine's warm decoded block cache (no fetches, no re-render).
 
-use std::collections::BTreeMap;
-
 use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, TileLocation};
@@ -14,7 +12,7 @@ use rg_georef::{IfdChoice, InputBinding, source_point_to_pixel};
 pub use rg_georef::{SourceBounds3857, footprint_3857};
 use rg_kernel::{Frame, ResampleMode, RowView, decode_sample_f64, pack_rgb_rgba8};
 
-use crate::{CachedBlock, Engine, OutputSpec, QueryProgram, Target};
+use crate::{BlockRows, Engine, OutputSpec, QueryProgram, Target};
 
 pub use rg_core::mercator::{CAP as MERCATOR_CAP, MAX_LAT as MERCATOR_MAX_LAT};
 /// Exact readout of the active expression at one `EPSG:3857` point.
@@ -130,12 +128,9 @@ fn locate(
     })
 }
 
-fn resident(blocks: &BTreeMap<BlockKey, CachedBlock>, loc: &Located) -> bool {
-    loc.block.is_none_or(|(key, row, ..)| {
-        blocks
-            .get(&key)
-            .is_some_and(|cb| cb.state.watermark() > row)
-    })
+fn resident(blocks: &impl BlockRows, loc: &Located) -> bool {
+    loc.block
+        .is_none_or(|(key, row, ..)| blocks.watermark(&key).is_some_and(|w| w > row))
 }
 
 /// One lane of an evaluated register: `Some(value)` when valid and finite.
@@ -154,7 +149,7 @@ fn lane0(frame: &Frame, reg: usize) -> Option<f32> {
 #[allow(clippy::too_many_arguments)]
 fn inspect(
     sources: &crate::sources::SourceTable,
-    blocks: &BTreeMap<BlockKey, CachedBlock>,
+    blocks: &impl BlockRows,
     frame: &mut Frame,
     inputs: &[InputBinding],
     program: &QueryProgram,
@@ -220,11 +215,10 @@ fn inspect(
             else {
                 continue;
             };
-            let state = &blocks[&key].state;
-            let spec = state.spec();
+            let spec = blocks.spec(&key);
             let bps = spec.bytes_per_sample();
             let off = col as usize * usize::from(spec.samples_per_pixel) * bps;
-            let bytes = &state.row_bytes(row)[off..];
+            let bytes = &blocks.row_bytes(&key, row)[off..];
             if i == 0 {
                 let s = usize::from(band_offset) * bps;
                 raw = decode_sample_f64(&bytes[s..s + bps], spec.sample_type, spec.byte_order);
@@ -330,7 +324,7 @@ impl Engine {
         }
         let x = (x + MERCATOR_CAP).rem_euclid(WORLD) - MERCATOR_CAP;
         let fallback;
-        let (groups, program) = match &self.inspect_ctx {
+        let (groups, program) = match &self.last_rendered_layers {
             Some((groups, program)) => (groups.as_slice(), program),
             None => {
                 fallback = (

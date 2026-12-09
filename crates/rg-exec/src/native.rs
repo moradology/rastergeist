@@ -294,6 +294,17 @@ impl NativeHistogram {
 }
 
 impl NativeStats {
+    pub(super) fn observe_camera_view(&mut self, view: &rg_plan::NativeView) {
+        self.tiles_visible = view.tiles.len() as u64;
+        self.mesh_verts = view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
+        self.mesh_tris = view
+            .tiles
+            .iter()
+            .map(|t| (t.indices.len() / 3) as u64)
+            .sum();
+        self.max_err_micro_px = view.max_err_micro_px.into();
+    }
+
     pub(super) fn observe_view(&mut self, view: &rg_plan::MosaicView) {
         self.tiles_visible = view.tiles.len() as u64;
         self.mesh_verts = view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
@@ -444,7 +455,10 @@ mod tests {
         };
         let mut cache = HistogramCache::default();
         let mut native = NativeHistogram::new(vec![ClipMask::Full], &[t], &mut cache, None);
-        for (i, (y, v)) in [(3, 1.), (2, -1e25), (0, 1e25), (1, 1.)].into_iter().enumerate() {
+        for (i, (y, v)) in [(3, 1.), (2, -1e25), (0, 1e25), (1, 1.)]
+            .into_iter()
+            .enumerate()
+        {
             let mut h = Histogram::new(0., 1., 1);
             h.sum = v;
             native.add_strip(
@@ -561,9 +575,8 @@ mod tests {
     fn selecting_a_layer_keeps_earlier_empty_leases_until_release() {
         let mut cache = HistogramCache::default();
         let program = Program::compile(&Expr::band(0)).unwrap();
-        let ids = [1, 2, 3].map(|id| {
-            cache.select(&[InputBinding::auto(SourceId(id), 0)], &program, None, 16)
-        });
+        let ids = [1, 2, 3]
+            .map(|id| cache.select(&[InputBinding::auto(SourceId(id), 0)], &program, None, 16));
         assert!(ids.iter().all(|id| cache.layers.contains_key(id)));
         cache.release_leases();
         assert!(cache.layers.is_empty() && cache.leased.is_empty());

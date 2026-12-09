@@ -477,7 +477,7 @@ mod tests {
             allocated_bytes: 1,
             feed,
         };
-        engine.arena_used += state.allocated_bytes();
+        engine.arena.charge(state.allocated_bytes());
         engine.blocks.insert(
             key,
             crate::CachedBlock { bytes_seen: 0, last_ingest: 0, state, pins: 0, last_touch: 0 },

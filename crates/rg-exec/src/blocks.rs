@@ -2,6 +2,67 @@
 
 use super::*;
 
+/// Engine-wide arena ledger: live bytes, the hard budget, and peaks. Every
+/// `charge` records the peak itself, so call sites never track it by hand.
+/// `peak` is engine-lifetime; `query_peak` restarts at the live level when a
+/// query begins and is what `QueryStats::peak_arena_bytes` snapshots at `Done`.
+#[derive(Debug, Default)]
+pub(crate) struct Arena {
+    used: usize,
+    peak: usize,
+    query_peak: usize,
+    budget: usize,
+}
+
+impl Arena {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+
+    pub(crate) fn peak(&self) -> usize {
+        self.peak
+    }
+
+    pub(crate) fn query_peak(&self) -> usize {
+        self.query_peak
+    }
+
+    pub(crate) fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub(crate) fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+    }
+
+    /// Bytes still available under the budget.
+    pub(crate) fn free(&self) -> usize {
+        self.budget.saturating_sub(self.used)
+    }
+
+    pub(crate) fn charge(&mut self, bytes: usize) {
+        self.used += bytes;
+        self.peak = self.peak.max(self.used);
+        self.query_peak = self.query_peak.max(self.used);
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        debug_assert!(self.used >= bytes);
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    pub(crate) fn begin_query(&mut self) {
+        self.query_peak = self.used;
+    }
+}
+
 /// How bytes reach a decoding block. Only the first visible block can have two
 /// concurrent readers; its suffix is buffered (and charged to the arena through
 /// `BlockState::allocated_bytes`) until the prefix has been decoded.
@@ -53,11 +114,6 @@ impl BlockState {
                 allocated_bytes, ..
             } => *allocated_bytes,
         }
-    }
-
-    #[inline]
-    pub(crate) fn row_bytes(&self, row: u32) -> &[u8] {
-        self.rows_bytes(row..row + 1)
     }
 
     #[inline]
@@ -162,19 +218,13 @@ impl Engine {
             return None;
         }
         let cb = self.blocks.remove(key)?;
-        Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+        self.arena.release(cb.state.allocated_bytes());
         Some(cb)
-    }
-
-    // Take just the counter so block-map retain closures can release charges in place.
-    pub(crate) fn release_arena_bytes(used: &mut usize, bytes: usize) {
-        debug_assert!(*used >= bytes);
-        *used = used.saturating_sub(bytes);
     }
 
     pub(crate) fn assert_arena_accounting(&self) {
         debug_assert_eq!(
-            self.arena_used,
+            self.arena.used(),
             self.blocks
                 .values()
                 .map(|b| b.state.allocated_bytes())
@@ -252,7 +302,7 @@ impl Engine {
         if completes_now && let Some(mut cb) = self.blocks.remove(&key) {
             let allocated_bytes = cb.state.allocated_bytes();
             cb.state = cb.state.finish_decoding().inspect_err(|_| {
-                Self::release_arena_bytes(&mut self.arena_used, allocated_bytes);
+                self.arena.release(allocated_bytes);
             })?;
             self.blocks.insert(key, cb);
         }
@@ -268,7 +318,7 @@ impl Engine {
             let mut buf = self.block_buf_pool.swap_remove(pos);
             let cap = buf.capacity();
             self.pool_bytes = self.pool_bytes.saturating_sub(cap);
-            Self::release_arena_bytes(&mut self.arena_used, cap);
+            self.arena.release(cap);
             buf.resize(size, 0);
             buf
         } else {
@@ -281,7 +331,7 @@ impl Engine {
             let mut buf = self.frag_buf_pool.swap_remove(pos);
             let cap = buf.capacity();
             self.pool_bytes = self.pool_bytes.saturating_sub(cap);
-            Self::release_arena_bytes(&mut self.arena_used, cap);
+            self.arena.release(cap);
             buf.resize(size, 0);
             buf
         } else {
@@ -290,17 +340,17 @@ impl Engine {
     }
 
     pub(crate) fn trim_pools_for(&mut self, needed: usize) {
-        while self.arena_used > self.cfg.arena_bytes.saturating_sub(needed)
-            || needed > self.cfg.arena_bytes
+        while self.arena.used() > self.arena.budget().saturating_sub(needed)
+            || needed > self.arena.budget()
         {
             if let Some(buf) = self.block_buf_pool.pop() {
                 let cap = buf.capacity();
                 self.pool_bytes = self.pool_bytes.saturating_sub(cap);
-                Self::release_arena_bytes(&mut self.arena_used, cap);
+                self.arena.release(cap);
             } else if let Some(buf) = self.frag_buf_pool.pop() {
                 let cap = buf.capacity();
                 self.pool_bytes = self.pool_bytes.saturating_sub(cap);
-                Self::release_arena_bytes(&mut self.arena_used, cap);
+                self.arena.release(cap);
             } else {
                 break;
             }
@@ -343,7 +393,9 @@ impl Engine {
         let mut changed = false;
         let mut unissued = Vec::new();
         let query = self.query.as_ref();
-        let liveness = query.and_then(|q| q.phase.run()).map(|run| run.units.liveness());
+        let liveness = query
+            .and_then(|q| q.phase.run())
+            .map(|run| run.units.liveness());
         for (&id, fetch) in self.fetches.iter_mut() {
             let cursor = fetch.cursor;
             let FetchBody::Blocks { shares, owner, .. } = &mut fetch.body else {
@@ -358,9 +410,7 @@ impl Engine {
             }
             let live_end = shares
                 .iter()
-                .filter(|s| {
-                    !s.done && liveness.is_none_or(|l| !l.cancelled(&s.block.key))
-                })
+                .filter(|s| !s.done && liveness.is_none_or(|l| !l.cancelled(&s.block.key)))
                 .map(|s| s.block.offset + u64::from(s.block.len))
                 .max();
             let end = match owner {
@@ -410,8 +460,8 @@ impl Engine {
     ) -> bool {
         // First reclaim any idle pooled buffers before evicting live cached blocks.
         self.trim_pools_for(needed);
-        while self.arena_used > self.cfg.arena_bytes.saturating_sub(needed)
-            || needed > self.cfg.arena_bytes
+        while self.arena.used() > self.arena.budget().saturating_sub(needed)
+            || needed > self.arena.budget()
         {
             // Reclaim the single speculative reservation before useful cached blocks.
             if let Some(id) = self.fetches.draining() {
@@ -424,7 +474,10 @@ impl Engine {
                 let warm = self
                     .blocks
                     .iter()
-                    .filter(|(k, cb)| cb.residency(self.remaining_uses(k)) == Residency::Warm && !protected.contains(k))
+                    .filter(|(k, cb)| {
+                        cb.residency(self.remaining_uses(k)) == Residency::Warm
+                            && !protected.contains(k)
+                    })
                     .min_by_key(|(key, cb)| (cb.last_touch, **key))
                     .map(|(k, _)| *k);
                 if warm.is_some() {
@@ -433,8 +486,10 @@ impl Engine {
                     self.blocks
                         .iter()
                         .filter(|(k, cb)| {
-                            matches!(cb.residency(self.remaining_uses(k)), Residency::Live | Residency::Warm)
-                                && !protected.contains(k)
+                            matches!(
+                                cb.residency(self.remaining_uses(k)),
+                                Residency::Live | Residency::Warm
+                            ) && !protected.contains(k)
                         })
                         .max_by_key(|(k, _)| {
                             (
@@ -456,16 +511,11 @@ impl Engine {
                     let cap = buf.capacity();
                     if cap > 0
                         && self.block_buf_pool.len() < 4
-                        && cap
-                            <= self
-                                .cfg
-                                .arena_bytes
-                                .saturating_sub(self.arena_used)
-                                .saturating_sub(needed)
+                        && cap <= self.arena.free().saturating_sub(needed)
                     {
                         buf.clear();
                         self.pool_bytes += cap;
-                        self.arena_used += cap;
+                        self.arena.charge(cap);
                         self.block_buf_pool.push(buf);
                     }
                 }
@@ -475,5 +525,66 @@ impl Engine {
             }
         }
         true
+    }
+}
+
+/// Decoded block store keyed by block.
+pub(crate) type BlockStore = BTreeMap<BlockKey, CachedBlock>;
+
+/// Read access to decoded block rows, shared by the evaluator (`eval.rs`) and
+/// point inspection (`inspect.rs`). Keys must be resident.
+pub(crate) trait BlockRows {
+    /// Rows decoded so far, or `None` when the block is not cached.
+    fn watermark(&self, key: &BlockKey) -> Option<u32>;
+    fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec;
+    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8];
+    fn row_bytes(&self, key: &BlockKey, row: u32) -> &[u8] {
+        self.rows_bytes(key, row..row + 1)
+    }
+}
+
+impl BlockRows for BlockStore {
+    fn watermark(&self, key: &BlockKey) -> Option<u32> {
+        self.get(key).map(|cb| cb.state.watermark())
+    }
+    fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
+        self[key].state.spec()
+    }
+    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8] {
+        self[key].state.rows_bytes(rows)
+    }
+}
+
+impl BlockRows for Engine {
+    fn watermark(&self, key: &BlockKey) -> Option<u32> {
+        self.blocks.watermark(key)
+    }
+    fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
+        self.blocks.spec(key)
+    }
+    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8] {
+        self.blocks.rows_bytes(key, rows)
+    }
+}
+
+impl Engine {
+    /// Release an emitted fragment buffer after the host has uploaded/consumed it.
+    pub fn release(&mut self, token: FragToken) {
+        if let Some(bytes) = self.unreleased_frags.remove(&token) {
+            self.arena.release(bytes);
+        }
+    }
+
+    /// Release an emitted fragment AND recycle its backing `Vec<u8>` into the engine's fragment pool
+    /// (zero-alloc reuse on subsequent units).
+    pub fn release_with_buf(&mut self, token: FragToken, mut buf: Vec<u8>) {
+        self.release(token);
+        let cap = buf.capacity();
+        if cap > 0 && self.frag_buf_pool.len() < 8 && cap <= self.arena.free() {
+            buf.clear();
+            self.pool_bytes += cap;
+            self.arena.charge(cap);
+            self.frag_buf_pool.push(buf);
+        }
     }
 }

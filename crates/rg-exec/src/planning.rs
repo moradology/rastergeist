@@ -6,7 +6,10 @@ use super::*;
 /// the host draws from; the caller turns it into `Action::NativeView`.
 pub(crate) enum StepOutcome {
     /// Planning continues on the next step. `cost` is the budget spent.
-    Pending { cost: u64, manifest: Option<Vec<u8>> },
+    Pending {
+        cost: u64,
+        manifest: Option<Vec<u8>>,
+    },
     /// The plan is installed and the query is `Running`.
     Planned { manifest: Option<Vec<u8>> },
     /// Planning failed; the caller moves the query to `QueryPhase::Failed`
@@ -30,12 +33,13 @@ impl Engine {
             cost: 0,
             manifest: None,
         };
-        let Some(q) = self.query.as_mut() else { return IDLE };
+        let Some(q) = self.query.as_mut() else {
+            return IDLE;
+        };
         if matches!(q.phase, QueryPhase::Discovering(_)) {
-            let QueryPhase::Discovering(target) = std::mem::replace(
-                &mut q.phase,
-                QueryPhase::Discovering(Target::Probe),
-            ) else {
+            let QueryPhase::Discovering(target) =
+                std::mem::replace(&mut q.phase, QueryPhase::Discovering(Target::Probe))
+            else {
                 unreachable!()
             };
             q.phase = QueryPhase::Planning(PlanStage {
@@ -43,7 +47,9 @@ impl Engine {
                 staged: None,
             });
         }
-        let QueryPhase::Planning(stage) = &mut q.phase else { return IDLE };
+        let QueryPhase::Planning(stage) = &mut q.phase else {
+            return IDLE;
+        };
         let mut native_hist: Option<NativeHistogram> = None;
         let mut frontier: Option<MosaicFrontier> = None;
         let mut underlay_units = 0usize;
@@ -152,7 +158,7 @@ impl Engine {
                     let (plan, coarse_units) = layout.schedule(
                         self.sources.indices(),
                         scenes,
-                        self.cfg.arena_bytes,
+                        self.arena.budget(),
                         self.cfg.streaming_band_rows,
                         q.output.format,
                         |id, t| {
@@ -197,7 +203,10 @@ impl Engine {
                         );
                         if let Some(f) = &mut frontier {
                             // No strip has executed yet: every tile's count is its full size.
-                            preloaded = f.preload(&plan, &crate::query::UnitTable::for_plan(&plan, false, 0));
+                            preloaded = f.preload(
+                                &plan,
+                                &crate::query::UnitTable::for_plan(&plan, false, 0),
+                            );
                         }
                     }
                     manifest.get_or_insert((0, None));
@@ -219,15 +228,7 @@ impl Engine {
                         have,
                     )
                     .map(|view| {
-                        self.native_stats.tiles_visible = view.tiles.len() as u64;
-                        self.native_stats.mesh_verts =
-                            view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
-                        self.native_stats.mesh_tris = view
-                            .tiles
-                            .iter()
-                            .map(|t| (t.indices.len() / 3) as u64)
-                            .sum();
-                        self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
+                        self.native_stats.observe_camera_view(&view);
                         manifest = Some((view.resolved_ifd, Some(view.pack())));
                         if *analytics && q.program.scalar().is_some() {
                             stage.staged = Some(StagedView::Camera(view));
@@ -244,7 +245,8 @@ impl Engine {
                     let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
                     if let (true, Some(program)) = (*analytics, q.program.scalar()) {
                         // Underlay tiles get empty masks, so coarse units never count.
-                        let masks = view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
+                        let masks =
+                            view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
                         let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
                             self.histogram_cache.select(
                                 &q.inputs,
@@ -268,7 +270,7 @@ impl Engine {
                         &tiles,
                         self.cfg.streaming_band_rows,
                         q.output.format,
-                        self.cfg.arena_bytes,
+                        self.arena.budget(),
                         |t| {
                             if !resident.contains(&t.coord()) {
                                 NativeTileMode::Display
@@ -322,7 +324,7 @@ impl Engine {
                     have,
                     *band_rows,
                     q.output.format,
-                    self.cfg.arena_bytes,
+                    self.arena.budget(),
                 );
                 if adaptive {
                     if let (Ok(plan), Some(finest)) = (&plan, tiles.last()) {
@@ -346,7 +348,7 @@ impl Engine {
                 &q.inputs,
                 target,
                 q.output.format,
-                self.cfg.arena_bytes,
+                self.arena.budget(),
             )
             .map(Some),
             Target::Probe => Ok(Some(Plan::empty())),
@@ -365,14 +367,14 @@ impl Engine {
                         *window,
                         self.cfg.streaming_band_rows,
                         q.output.format,
-                        self.cfg.arena_bytes,
+                        self.arena.budget(),
                     )
                 })
                 .map(Some),
         };
         let plan_res = plan_res.and_then(|plan| {
             plan.map(|plan| {
-                let sim = plan.simulate_min(self.cfg.arena_bytes)?;
+                let sim = plan.simulate_min(self.arena.budget())?;
                 Ok((plan, sim))
             })
             .transpose()
@@ -456,6 +458,8 @@ impl Engine {
         if !preloaded.is_empty() {
             self.skip_units(preloaded);
         }
-        StepOutcome::Planned { manifest: published }
+        StepOutcome::Planned {
+            manifest: published,
+        }
     }
 }
