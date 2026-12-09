@@ -4,7 +4,7 @@ import {
   RGBA_FS as rgbaData, SCALAR_FS as data, TILE_VS as vertex, buffer, createTexture, linkProgram, probe, program,
 } from "./gl/programs.js";
 import {
-  ManifestSequenceError, V3_ALLOC, V3_COMMIT, V3_EVICT, V3_RESUME, V3_SKIP, VERTEX_BYTES, geometryLayout, readV3,
+  ManifestSequenceError, V3_ALLOC, V3_CLEAR_LAYER, V3_COMMIT, V3_DROP_TEXTURES, V3_EVICT, V3_RESUME, V3_SKIP, VERTEX_BYTES, geometryLayout, readV3,
 } from "./gl/manifest_codec.js";
 import {
   FallbackCoverage, TileQueries, decodeR32ui, intersects, meshFromVertices, meshPixel, solidRectangle,
@@ -134,6 +134,14 @@ export class NativeRenderer {
     // (so evict/commit commands can name tiles), and counters tests assert on.
     // `divergences` counts commands naming a tile this renderer does not hold.
     this.lastSeq = 0;
+    // The layer identity the resident tiles were installed under, and whether the renderer has
+    // been pointed at another one since: Rust's CLEAR_LAYER / DROP_TEXTURES commands drop the
+    // old tiles with the next manifest, so nothing is evicted before the submit is accepted.
+    // Until then the stale tiles are simply not drawn.
+    this.installedLayer = this.layerKey();
+    this.stale = false;
+    // Called when a non-tile byte count (the pan ring, the drawable) changes.
+    this.fixedChanged = null;
     this.groupIndex = new Map();
     this.v3 = { manifests: 0, commands: 0, divergences: 0 };
   }
@@ -149,7 +157,6 @@ export class NativeRenderer {
   // catalog bounds miss the camera.
   setScenes(keys, eligible = null) {
     const mosaic = Array.isArray(keys);
-    if (mosaic !== Boolean(this.sceneKeys)) this.clear();
     const next = mosaic ? keys.map(String) : null;
     const prev = this.sceneKeys;
     if (!next !== !prev || (next && (next.length !== prev.length || next.some((k, i) => k !== prev[i])))) {
@@ -172,7 +179,8 @@ export class NativeRenderer {
     }
     for (const t of this.tiles.values()) t.scene = undefined;
     this.pendingView = mosaic;
-    if (mosaic) this.captureFallback(t => this.drawable(t));
+    this.markStale();
+    if (mosaic && !this.stale) this.captureFallback(t => this.drawable(t));
     this.updateSceneHistory();
     this.rebuildDrawTiles();
   }
@@ -193,20 +201,31 @@ export class NativeRenderer {
   get gpuBytes() { return this.ledger?.bytes ?? 0; }
   get peakGpuBytes() { return this.ledger?.peak ?? 0; }
 
+  /** What the resident tiles' identity depends on: mode, sources, expression, pixel format. */
+  layerKey() {
+    return [this.sceneKeys ? "m" : "s", this.sources, this.expr, this.isRgba].join("\n");
+  }
+
+  // Compare the renderer's layer with the one its tiles were installed under. Nothing is
+  // evicted here: Rust decides (CLEAR_LAYER / DROP_TEXTURES in the next manifest), so a submit
+  // the engine rejects leaves tiles and ledger agreeing, and resubmitting the old layer finds
+  // them. Meanwhile the stale tiles are not drawn.
+  markStale() {
+    const stale = this.layerKey() !== this.installedLayer;
+    if (stale === this.stale && !stale) return;
+    this.stale = stale;
+    this.rebuildDrawTiles();
+  }
+
   layer(sources, expr, isRgba = false) {
     const rgba = Boolean(isRgba);
     if (expr !== this.expr || sources !== this.sources || rgba !== this.isRgba) {
       this.invalidatePan("layer");
-      this.visible = [];
-      for (const [key, t] of this.tiles) {
-        if (sources !== this.sources) this.evict(key, t);
-        else this.dropTexture(t);
-      }
-      this.rebuildDrawTiles();
     }
     this.sources = sources;
     this.expr = expr;
     this.isRgba = rgba;
+    this.markStale();
   }
 
   style(min, max, bilinear, lut, discrete = false) {
@@ -335,7 +354,11 @@ export class NativeRenderer {
   rebuildDrawTiles() {
     const out = this.drawTiles ??= [];
     out.length = 0;
-    if (this.sceneKeys) {
+    if (this.stale) {
+      // The next manifest clears these tiles (CLEAR_LAYER / DROP_TEXTURES): draw none of them.
+      this.fallbackTiles = [];
+      this.paintTiles = out;
+    } else if (this.sceneKeys) {
       // Painter order: scenes bottom to top, each scene's coarse underlay before its fine level.
       for (const t of this.tiles.values()) if (this.drawable(t)) out.push(t);
       const order = this.sceneOrder;
@@ -442,6 +465,8 @@ export class NativeRenderer {
       if (op === V3_ALLOC) { allocs.set(a, b); continue; }
       if (op === V3_RESUME) { resumes.set(a, b); continue; }
       if (op === V3_SKIP) { this.skipped.add(a); continue; }
+      if (op === V3_CLEAR_LAYER) { this._clearLayer(); continue; }
+      if (op === V3_DROP_TEXTURES) { this._dropTextures(); continue; }
       const key = this.groupIndex.get(this._groupKey(a, b, c, d)), t = key === undefined ? undefined : this.tiles.get(key);
       if (!t) { this.v3.divergences++; continue; }
       if (op === V3_EVICT) this.evict(key, t);
@@ -451,7 +476,29 @@ export class NativeRenderer {
     }
     this.lastSeq = plan.seq;
     this.v3.manifests++;
+    // The manifest was accepted under the layer the renderer now holds.
+    this.installedLayer = this.layerKey();
+    if (this.stale) {
+      this.stale = false;
+      this.rebuildDrawTiles();
+    }
     return { allocs, resumes };
+  }
+
+  // CLEAR_LAYER: every tile goes (the layer identity changed: mode or sources).
+  _clearLayer() {
+    this.releasePan("clear");
+    for (const [key, t] of this.tiles) this.evict(key, t);
+    this.groupIndex.clear();
+    this.fallbackTiles = [];
+    this.visible = [];
+  }
+
+  // DROP_TEXTURES: expression, stretch or pixel format changed; geometry stays.
+  _dropTextures() {
+    this.invalidatePan("layer");
+    for (const t of this.tiles.values()) this.dropTexture(t);
+    this.visible = [];
   }
 
   *_installManifest(bytes, onDropped = null) {
@@ -695,6 +742,8 @@ export class NativeRenderer {
   }
 
   upload(desc, values) {
+    // Strips belong to the installed layer; none arrive for one the renderer has left.
+    if (this.stale) return false;
     const [, id, ifd, tx, ty, start, count, w, h, format] = desc, t = this.visible[id];
     const expectedFormat = this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT;
     const comps = this.isRgba ? 4 : 1;

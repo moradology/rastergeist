@@ -94,6 +94,10 @@ pub enum Reply {
     /// Whether [`Cmd::DropMosaicTiles`] was accepted (`false`: stale query, no published
     /// mosaic manifest, or an ID outside it; nothing was recorded).
     DropMosaicTiles(bool),
+    /// Whether the acknowledged manifest was still pending. `false` after
+    /// [`Cmd::ManifestApplied`]: a host event or newer view had dropped it, the host
+    /// holds tiles the ledger forgot, and must send [`Cmd::ClearNativeResidency`].
+    ManifestAck(bool),
     /// Draw constraints of the last published mosaic manifest as bit flags:
     /// [`MOSAIC_NEEDS_DRAW_FLOOR`] and [`MOSAIC_COARSE_PREVIEW`].
     MosaicDrawFlags(Option<u32>),
@@ -250,6 +254,18 @@ pub enum Cmd {
     SetNativeFixedGpuBytes(u64),
     /// The host renderer's real GPU budget; Manifest v3 decisions are made against it.
     SetNativeResidencyCap(u64),
+    /// The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself.
+    SetNativeMaxTextureSize(u32),
+    /// The host installed Manifest v3 `seq`; the ledger commits its delta.
+    /// Answered by [`Reply::ManifestAck`].
+    ManifestApplied {
+        seq: u32,
+    },
+    /// The host could not install Manifest v3 `seq`; the ledger rolls back exactly
+    /// its delta and the query planned around it is cancelled. Answered by [`Reply::ManifestAck`].
+    ManifestFailed {
+        seq: u32,
+    },
     /// The host dropped every native tile (context loss, hidden page, forced replay).
     ClearNativeResidency,
     /// Associate `source` with `origin`. `connections == 0` is multiplexed HTTP/2+.

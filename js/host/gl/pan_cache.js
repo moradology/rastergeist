@@ -242,6 +242,7 @@ export class PanCache {
     if (pan.tex) {
       gl.deleteTexture(pan.tex);
       this.account(-pan.bytes);
+      this.fixedChanged?.();
     }
     pan.fbo = pan.tex = null;
     pan.bytes = pan.w = pan.h = 0;
@@ -281,6 +282,7 @@ export class PanCache {
       pan.w = width;
       pan.h = height;
       this.account(bytes);
+      this.fixedChanged?.();
       pan.fbo = gl.createFramebuffer();
       if (!pan.fbo) throw Error("Cannot allocate pan cache framebuffer");
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, pan.fbo);

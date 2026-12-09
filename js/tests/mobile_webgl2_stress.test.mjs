@@ -635,8 +635,11 @@ test("mosaic tiles share the ledger, key residency by scene and resolve the draw
   assert.equal(r.v3.divergences, 0);
   // A single-view manifest does not fit a mosaic renderer.
   assert.throws(() => r.manifest(v3(manifest(0, 32, 8), [])), /mosaic mode/);
+  // A mode switch evicts nothing itself: the tiles go stale (undrawn) until Rust's CLEAR_LAYER.
   r.setScenes(null);
-  assert.equal(r.tiles.size, 0);
+  assert.equal(r.stale, true);
+  assert.equal(r.tiles.size, 1);
+  assert.deepEqual(r.drawTiles, []);
   r.dispose();
   assert.equal(g.bytes, 0);
   assert.equal(g.live.size, 0);

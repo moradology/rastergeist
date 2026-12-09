@@ -19,6 +19,9 @@ export const MOSAIC_VERSION = 3;
 export const V3_MAGIC = 0x52474d33;
 export const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
 export const V3_COMMIT = 1, V3_EVICT = 2, V3_SKIP = 3, V3_ALLOC = 4, V3_RESUME = 5;
+// CLEAR_LAYER: the layer identity changed, drop every tile. DROP_TEXTURES: the expression,
+// stretch or format changed, drop every texture and keep geometry. Both head the stream.
+export const V3_CLEAR_LAYER = 6, V3_DROP_TEXTURES = 7;
 
 /** A v3 manifest arrived out of order (replayed, reordered or from a stale engine). */
 export class ManifestSequenceError extends Error {}

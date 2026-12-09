@@ -58,7 +58,7 @@ mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::QueryExit;
-pub use rg_mosaic::{MosaicResidency, MosaicScene, ResidentPixels};
+pub use rg_mosaic::{MOSAIC_MIN_DRAW_FRACTION, MosaicResidency, MosaicScene, ResidentPixels};
 pub use rg_plan::{Camera3857, NativeTileSpec};
 pub use rg_transport::{
     CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
@@ -421,6 +421,28 @@ impl Engine {
         self.residency_event(dropped);
     }
 
+    /// The host's `MAX_TEXTURE_SIZE` (0: unbounded). The ledger skips underlay
+    /// records the host cannot allocate and never records a phantom texture.
+    pub fn set_native_max_texture_size(&mut self, size: u32) {
+        let dropped = self.residency.set_max_texture_size(size);
+        self.residency_event(dropped);
+    }
+
+    /// The host installed Manifest v3 `seq`: commit its delta. False if it is no
+    /// longer pending (a host event or newer view dropped it): the host holds what
+    /// the ledger forgot and must send [`Self::clear_native_residency`].
+    pub fn manifest_applied(&mut self, seq: u32) -> bool {
+        self.residency.applied(seq)
+    }
+
+    /// The host could not install Manifest v3 `seq`: roll back exactly its delta.
+    /// The query planned around it is cancelled. False if it was not pending.
+    pub fn manifest_failed(&mut self, seq: u32) -> bool {
+        let undone = self.residency.failed(seq);
+        self.residency_event(undone);
+        undone
+    }
+
     /// Make the ledger the single source of truth for native residency. Native
     /// views are emitted as Manifest v3 (`evict`/`alloc`/`commit` commands
     /// ahead of the geometry), camera/mosaic submits plan against the ledger's
@@ -727,7 +749,9 @@ impl Engine {
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
         let action = self.poll_inner(budget);
         match &action {
-            Action::NativeView(_) => self.residency.delivered(),
+            // A host with a real GPU cap acknowledges the manifest (`manifest_applied` /
+            // `manifest_failed`); any other host has it once it is polled.
+            Action::NativeView(_) if !self.residency.acks_manifests() => self.residency.delivered(),
             // The request now belongs to the host: it is no longer `Unissued`.
             Action::Fetch { id, .. } => self.fetches.mark_issued(*id),
             _ => {}

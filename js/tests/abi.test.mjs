@@ -30,11 +30,20 @@ test("the registry assigns stable source and origin ids and remembers URLs", (t)
   assert.deepEqual([abi.resolveOrigin("https://x"), abi.resolveOrigin("https://y"), abi.resolveOrigin("https://x")], [1, 2, 1]);
 });
 
+test("manifest acks name a pending manifest; unknown sequence numbers are refused", (t) => {
+  const abi = engine(t);
+  abi.setNativeMaxTextureSize(8192);
+  abi.setNativeResidencyCap(1 << 26);
+  assert.equal(abi.manifestApplied(7), false);
+  assert.equal(abi.manifestFailed(7), false);
+});
+
 test("limits come from the engine and the engine enforces them", (t) => {
   const abi = engine(t);
   const limits = abi.limits();
   assert.deepEqual(limits, {
     maxScenes: 256, maxInputsPerScene: 256, maxMosaicInputs: 4096, maxBindings: 256, maxProbeSources: 256,
+    mosaicMinDrawFraction: 8,
   });
   const tooMany = limits.maxMosaicInputs + 1;
   assert.throws(() => abi.submit("nativeMosaic", {
