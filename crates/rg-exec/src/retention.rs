@@ -309,14 +309,9 @@ impl Engine {
         // Prefer the shortest tail across ALL generations, breaking ties by ID.
         // Leave at least one connection available for foreground work, both
         // engine-wide and in the tail's own HTTP/1.1 origin pool.
-        let foreground = self.fetches.values().filter(|f| !f.is_background()).count();
-        let pick = (self.draining_enabled
-            && self.cfg.retain_warm
-            && self.cfg.max_inflight_fetches.saturating_sub(foreground) > 1)
-            .then(|| {
-                self.fetches
-                    .best_drain_candidate(|id| self.origin_has_room_for_drain(id))
-            })
+        let budget = self.budget();
+        let pick = (self.draining_enabled && self.cfg.retain_warm && budget.allows_any_drain())
+            .then(|| self.fetches.best_drain_candidate(|id| budget.drain_fits(id)))
             .flatten();
         self.fetches.elect_drain(pick);
         let cancel: Vec<_> = self

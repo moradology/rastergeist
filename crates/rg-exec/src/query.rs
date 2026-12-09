@@ -218,7 +218,7 @@ pub(crate) struct ActiveQuery {
     pub(crate) program: QueryProgram,
     pub(crate) output: OutputSpec,
     /// Fair HTTP slots across the scenes of a mosaic query.
-    pub(crate) mosaic_slots: Option<SceneSlots>,
+    pub(crate) mosaic_slots: Option<MosaicSlots>,
     pub(crate) resample: ResampleMode,
     /// Keep room for one runnable output while admitting physical blocks. Reset when this
     /// group drains. Tokens held by the caller are charged separately in arena_used.
@@ -614,12 +614,7 @@ impl Engine {
         };
         let mosaic_slots = match &target {
             Target::Mosaic { scenes, camera, .. } => Some(
-                SceneSlots::new(
-                    scenes
-                        .iter()
-                        .filter(|scene| scene.intersects(*camera).unwrap_or(true)),
-                )
-                .with_probe_shares(scenes, *camera),
+                MosaicSlots::new(scenes, *camera),
             ),
             _ => None,
         };
@@ -678,11 +673,7 @@ impl Engine {
         let mut block_count = 0;
         // A speculative drain never blocks admission. dispatch_range preempts it
         // when its connection is needed.
-        let foreground = self.fetches.len().saturating_sub(usize::from(self.fetches.draining().is_some()));
-        let max_new_fetches = self
-            .cfg
-            .max_inflight_fetches
-            .saturating_sub(foreground + self.planned_ranges.len());
+        let max_new_fetches = self.budget().spare_streams();
 
         // Let fine handshakes overlap the last coarse body only after first paint
         // and after admitting every dependency of the underlay.
@@ -853,7 +844,7 @@ impl Engine {
     }
 
     pub(crate) fn can_pipeline_underlay_tail(&self) -> bool {
-        if self.fixed_coalescing || !self.planned_ranges.is_empty() {
+        if !self.link.allows_head_start() || !self.planned_ranges.is_empty() {
             return false;
         }
         // A speculative drain is preempted by the next dispatch, so only the
@@ -864,7 +855,9 @@ impl Engine {
         };
         fetch.shares().len() > 0
             && fetch.cursor > fetch.range.start
-            && self.can_dispatch(fetch.source)
+            && self
+                .budget()
+                .can_dispatch(self.network.origin(fetch.source))
             && self
                 .network
                 .underlay_tail_bytes(fetch.source)

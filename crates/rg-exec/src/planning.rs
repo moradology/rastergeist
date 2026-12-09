@@ -50,7 +50,7 @@ impl Engine {
         let mut manifest = None;
         let mut step_cost = 0u64;
         let mut preloaded = Vec::new();
-        let adaptive = !self.fixed_coalescing
+        let adaptive = self.link.is_adaptive()
             && q.inputs
                 .iter()
                 .any(|i| self.network.origin(i.source).is_some());

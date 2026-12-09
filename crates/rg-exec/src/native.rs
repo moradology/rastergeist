@@ -350,38 +350,23 @@ fn probe_shares(
     shares
 }
 
-/// Max-min fair HTTP slots across mosaic scenes. A GET belongs to the first
-/// painter scene binding its source; the engine's range table is
-/// authoritative for live requests, and a cursor breaks ties round-robin.
-pub(super) struct SceneSlots {
+/// Fair HTTP slots across the visible mosaic scenes plus their discovery-probe shares.
+pub(super) struct MosaicSlots {
+    slots: rg_transport::SceneSlots,
     probe_shares: BTreeMap<SourceId, usize>,
-    source_scene: BTreeMap<SourceId, usize>,
-    next_scene: usize,
 }
 
-impl SceneSlots {
-    pub fn new<'a>(scenes: impl Iterator<Item = &'a rg_plan::MosaicScene>) -> Self {
-        let mut source_scene = BTreeMap::new();
-        for (scene, spec) in scenes.enumerate() {
-            for input in &spec.inputs {
-                // A shared physical source consumes just one slot per GET.
-                source_scene.entry(input.source).or_insert(scene);
-            }
-        }
+impl MosaicSlots {
+    pub fn new(scenes: &[rg_plan::MosaicScene], camera: rg_plan::Camera3857) -> Self {
+        let visible = scenes
+            .iter()
+            .filter(|scene| scene.intersects(camera).unwrap_or(true));
         Self {
-            probe_shares: BTreeMap::new(),
-            source_scene,
-            next_scene: 0,
+            slots: rg_transport::SceneSlots::new(
+                visible.map(|scene| scene.inputs.iter().map(|i| i.source)),
+            ),
+            probe_shares: probe_shares(scenes, camera),
         }
-    }
-
-    pub fn with_probe_shares(
-        mut self,
-        scenes: &[rg_plan::MosaicScene],
-        camera: rg_plan::Camera3857,
-    ) -> Self {
-        self.probe_shares = probe_shares(scenes, camera);
-        self
     }
 
     pub fn probe_bytes(&self, source: SourceId, budget: u64) -> u64 {
@@ -389,36 +374,18 @@ impl SceneSlots {
         // Clamp at 16 KiB (matching set_coalescing's floor) so large stacks avoid extra RTTs.
         (budget / share as u64).max(16 * 1024).min(budget)
     }
+}
 
-    pub fn owner(&self, source: SourceId) -> usize {
-        self.source_scene.get(&source).copied().unwrap_or(usize::MAX)
+impl std::ops::Deref for MosaicSlots {
+    type Target = rg_transport::SceneSlots;
+    fn deref(&self) -> &Self::Target {
+        &self.slots
     }
+}
 
-    /// Pick among dispatchable candidates `(position, scene)`: the scene with
-    /// the fewest live requests, then the next scene after the cursor. Order
-    /// within a scene is preserved.
-    pub fn choose(
-        &mut self,
-        candidates: impl Iterator<Item = (usize, usize)>,
-        live: impl Iterator<Item = usize>,
-    ) -> Option<usize> {
-        let mut active = BTreeMap::<usize, usize>::new();
-        for scene in live {
-            *active.entry(scene).or_default() += 1;
-        }
-        let mut waiting = BTreeMap::new();
-        for (pos, scene) in candidates {
-            waiting.entry(scene).or_insert(pos);
-        }
-        let (&scene, &pos) = waiting.iter().min_by_key(|&(&scene, _)| {
-            (
-                active.get(&scene).copied().unwrap_or(0),
-                scene < self.next_scene,
-                scene,
-            )
-        })?;
-        self.next_scene = scene.wrapping_add(1);
-        Some(pos)
+impl std::ops::DerefMut for MosaicSlots {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots
     }
 }
 
@@ -458,28 +425,12 @@ mod tests {
             inputs: vec![InputBinding::auto(SourceId(s), 0)],
             bounds: Some(b),
         });
-        let slots = SceneSlots::new(scenes.iter()).with_probe_shares(&scenes, camera);
+        let slots = MosaicSlots::new(&scenes, camera);
         assert_eq!(slots.probe_bytes(SourceId(1), 128 * 1024), 64 * 1024);
         assert_eq!(slots.probe_bytes(SourceId(2), 128 * 1024), 64 * 1024);
         assert_eq!(slots.probe_bytes(SourceId(3), 128 * 1024), 128 * 1024);
         assert_eq!(slots.probe_bytes(SourceId(1), 20 * 1024), 16 * 1024);
         assert_eq!(slots.probe_bytes(SourceId(1), 8 * 1024), 8 * 1024);
-    }
-
-    #[test]
-    fn fair_slots_prefer_the_least_served_scene_then_rotate() {
-        let scenes = [[1, 2], [3, 3]].map(|ids| rg_plan::MosaicScene {
-            inputs: ids.map(|id| InputBinding::auto(SourceId(id), 0)).to_vec(),
-            bounds: None,
-        });
-        let mut slots = SceneSlots::new(scenes.iter());
-        assert_eq!((slots.owner(SourceId(2)), slots.owner(SourceId(3))), (0, 1));
-        // Scene 0 has two live GETs and scene 1 none: scene 1 wins.
-        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [0, 0].into_iter()), Some(4));
-        // Equal service: the cursor moves past scene 1, so scene 0 is next.
-        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(0));
-        assert_eq!(slots.choose([(0, 0), (4, 1)].into_iter(), [].into_iter()), Some(4));
-        assert_eq!(slots.choose([].into_iter(), [].into_iter()), None);
     }
 
     #[test]

@@ -46,13 +46,16 @@ pub use inspect::{
 };
 
 mod native;
-use native::{HistogramCache, NativeHistogram, SceneSlots, TileAnalytics};
+use native::{HistogramCache, MosaicSlots, NativeHistogram, TileAnalytics};
 mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::QueryExit;
 pub use rg_plan::{Camera3857, MosaicResidency, MosaicScene, NativeTileSpec};
-use rg_transport::{Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable};
+use rg_transport::{
+    ConnectionBudget, Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable, FixedLimits, LinkPolicy,
+    Schedule,
+};
 pub use rg_transport::{
     CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
     coalesce_block_ranges_where, optimize_block_ranges,
@@ -214,7 +217,7 @@ pub use rg_transport::ResponseMeta;
 pub struct Engine {
     cfg: Config,
     network: rg_transport::Network,
-    fixed_coalescing: bool,
+    link: LinkPolicy,
     native_gpu_bytes: u64,
     next_query_id: u32,
     next_fetch_id: u64,
@@ -263,7 +266,7 @@ impl Engine {
         Self {
             cfg,
             network: rg_transport::Network::default(),
-            fixed_coalescing: false,
+            link: LinkPolicy::Adaptive,
             native_gpu_bytes: rg_plan::DEFAULT_GPU_BYTES,
             next_query_id: 1,
             next_fetch_id: 1,
@@ -331,7 +334,7 @@ impl Engine {
 
     /// Resume cost-based scheduling with the current limits and learned origin estimates.
     pub fn use_adaptive_coalescing(&mut self) {
-        self.fixed_coalescing = false;
+        self.link = LinkPolicy::Adaptive;
     }
 
     pub fn network_estimate(&self, source: SourceId) -> Option<NetworkCost> {
@@ -354,14 +357,21 @@ impl Engine {
         max_inflight: usize,
         header_probe_bytes: u64,
     ) {
-        self.fixed_coalescing = true;
         self.fetches.clear_head_start();
-        self.cfg.coalesce_max_gap_bytes = max_gap_bytes;
-        self.cfg.coalesce_max_span_bytes = max_span_bytes;
-        self.cfg.max_inflight_fetches = max_inflight.max(1);
-        if header_probe_bytes >= 16 * 1024 {
-            self.cfg.header_probe_bytes = header_probe_bytes;
-        }
+        self.link = LinkPolicy::Fixed(FixedLimits {
+            max_gap_bytes,
+            max_span_bytes,
+            max_inflight: max_inflight.max(1),
+            // Probes below the floor keep the previous value.
+            header_probe_bytes: if header_probe_bytes >= 16 * 1024 {
+                Some(header_probe_bytes)
+            } else {
+                match self.link {
+                    LinkPolicy::Fixed(prev) => prev.header_probe_bytes,
+                    LinkPolicy::Adaptive => None,
+                }
+            },
+        });
     }
 
     /// Submit a query, superseding prior output and reusing its in-flight physical blocks.
@@ -787,7 +797,7 @@ impl Engine {
                 {
                     continue;
                 }
-                let budget = self.cfg.header_probe_bytes;
+                let budget = self.link.header_probe_bytes(self.cfg.header_probe_bytes);
                 let probe = self
                     .query
                     .as_ref()
@@ -994,12 +1004,16 @@ impl Engine {
     /// preserving each scene's own order.
     fn fair_position(&mut self, sources: Vec<SourceId>) -> Option<usize> {
         let Some(slots) = self.query.as_ref().and_then(|q| q.mosaic_slots.as_ref()) else {
-            return sources.iter().position(|&s| self.can_dispatch(s));
+            let budget = self.budget();
+            return sources
+                .iter()
+                .position(|&s| budget.can_dispatch(self.network.origin(s)));
         };
+        let budget = self.budget();
         let candidates: Vec<_> = sources
             .iter()
             .enumerate()
-            .filter(|(_, s)| self.can_dispatch(**s))
+            .filter(|(_, s)| budget.can_dispatch(self.network.origin(**s)))
             .map(|(pos, s)| (pos, slots.owner(*s)))
             .collect();
         let live: Vec<_> = self
@@ -1012,66 +1026,22 @@ impl Engine {
         slots.choose(candidates.into_iter(), live.into_iter())
     }
 
-    /// Whether a new GET to `source` fits the global and per-origin limits.
-    /// The speculative drain does not count: dispatch preempts it.
-    fn can_dispatch(&self, source: SourceId) -> bool {
-        self.has_capacity(source, self.fetches.draining())
-    }
-
-    fn has_capacity(&self, source: SourceId, ignore: Option<FetchId>) -> bool {
-        let live = || self.fetches.iter().filter(move |(id, _)| Some(**id) != ignore);
-        if live().count() >= self.cfg.max_inflight_fetches {
-            return false;
-        }
-        if self.fixed_coalescing {
-            return true;
-        }
-        let Some(origin) = self.network.origin(source) else {
-            return true;
-        };
-        match self.network.estimate(origin).transport {
-            Transport::Multiplexed => true,
-            Transport::Http1 { connections } => {
-                live()
-                    .filter(|(_, f)| self.network.origin(f.source()) == Some(origin))
-                    .count()
-                    < connections.max(1)
-            }
-        }
-    }
-
-    /// Whether keeping `drain` still leaves a connection in its origin's HTTP/1.1
-    /// pool for foreground GETs. Multiplexed and unregistered origins share only
-    /// the engine-wide limit.
-    fn origin_has_room_for_drain(&self, drain: FetchId) -> bool {
-        if self.fixed_coalescing {
-            return true;
-        }
-        let Some(origin) = self
-            .fetches
-            .get(&drain)
-            .and_then(|f| self.network.origin(f.source()))
-        else {
-            return true;
-        };
-        match self.network.estimate(origin).transport {
-            Transport::Multiplexed => true,
-            Transport::Http1 { connections } => {
-                let foreground = self
-                    .fetches
-                    .values()
-                    .filter(|f| !f.is_background())
-                    .filter(|f| self.network.origin(f.source()) == Some(origin))
-                    .count();
-                foreground + 1 < connections.max(1)
-            }
-        }
+    /// A fresh capacity snapshot. Dispatch, preemption and admission mutate the
+    /// fetch table within a poll, so each decision point takes its own.
+    pub(crate) fn budget(&self) -> ConnectionBudget {
+        ConnectionBudget::snapshot(
+            &self.link,
+            self.cfg.max_inflight_fetches,
+            &self.fetches,
+            &self.network,
+            self.planned_ranges.len(),
+        )
     }
 
     /// Cancel the speculative drain if a foreground GET to `source` needs its slot.
     fn preempt_drain_for(&mut self, source: SourceId) {
         if let Some(id) = self.fetches.draining()
-            && !self.has_capacity(source, None)
+            && !self.budget().can_dispatch_beside_drain(self.network.origin(source))
         {
             self.discard_fetch(id, true);
         }
@@ -1098,12 +1068,12 @@ impl Engine {
         let len = span.end - span.start;
         let count = self.planned_ranges.len() + 1;
         let mut head_start = None;
-        if !self.fixed_coalescing
+        if self.link.allows_head_start()
             && !self.has_split_block()
             && q.stats.http_block_fetches == 0
             && !q.phase.run().is_some_and(|run| run.units.has_ready())
             && q.inputs.len() == 1
-            && count <= self.cfg.max_inflight_fetches
+            && count <= self.link.capacity(self.cfg.max_inflight_fetches)
         {
             if let Some(net) = self.network_estimate(span.source) {
                 // Keep enough body bytes in the leading group to fill the link
@@ -1149,7 +1119,7 @@ impl Engine {
     }
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
-        let cap = self.cfg.coalesce_max_span_bytes;
+        let cap = self.link.max_span_bytes(self.cfg.coalesce_max_span_bytes);
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
         let frontier = self
@@ -1158,15 +1128,14 @@ impl Engine {
             .and_then(|q| q.phase.run())
             .and_then(|run| run.frontier.as_ref());
         let fenced = |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
-        let fixed = |blocks| {
-            let gap = self.cfg.coalesce_max_gap_bytes;
+        let fixed = |blocks, gap| {
             let max_gap = if frontier.is_some() { gap } else { u64::MAX };
             coalesce_block_ranges_where(blocks, gap, cap, max_gap, |source, start, end| {
                 !fenced(source, start, end)
             })
         };
-        if self.fixed_coalescing {
-            return fixed(blocks);
+        if let Schedule::Fixed { max_gap_bytes } = self.link.schedule() {
+            return fixed(blocks, max_gap_bytes);
         }
         let mut pools = BTreeMap::<_, Vec<_>>::new();
         for block in blocks {
@@ -1211,7 +1180,7 @@ impl Engine {
                     },
                 )
             } else {
-                fixed(blocks)
+                fixed(blocks, self.cfg.coalesce_max_gap_bytes)
             });
         }
         spans

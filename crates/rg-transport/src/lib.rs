@@ -7,6 +7,10 @@ mod coalescing;
 pub use coalescing::{NetworkCost, Transport, optimize_block_ranges};
 mod network;
 pub use network::Network;
+mod link;
+pub use link::{ConnectionBudget, FixedLimits, LinkPolicy, Schedule};
+mod slots;
+pub use slots::SceneSlots;
 mod fetch;
 pub use fetch::{
     BlockShare, BlockSlice, DrainPolicy, Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable,

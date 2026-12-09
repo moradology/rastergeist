@@ -5,46 +5,50 @@ use std::collections::BTreeMap;
 use crate::{NetworkCost, Transport};
 use rg_core::{FetchId, SourceId};
 
-struct Pool {
-    cost: NetworkCost,
-    sampled_rtt: bool,
-    sampled_rate: bool,
+/// A link parameter: the cold-start prior until a validated transfer measures it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Estimate {
+    Prior(u64),
+    Learned(u64),
+}
+
+impl Estimate {
+    fn value(self) -> u64 {
+        match self {
+            Self::Prior(v) | Self::Learned(v) => v,
+        }
+    }
+
+    fn is_learned(self) -> bool {
+        matches!(self, Self::Learned(_))
+    }
+
+    /// The first sample may move far from the prior; later ones are smoothed.
+    fn observe(self, sample: u64) -> Self {
+        let prior = self.value();
+        Self::Learned(match self {
+            Self::Prior(_) => sample.clamp(prior / 8, prior * 8),
+            Self::Learned(_) => (3 * prior + sample.clamp(prior / 2, prior * 2)) / 4,
+        })
+    }
+}
+
+/// Concurrent response bodies on one pool, measured together. Invariant:
+/// `active_bodies == 0` implies `bytes == 0` and no intervals.
+#[derive(Default)]
+struct Epoch {
     active_bodies: usize,
     bytes: u64,
     // Disjoint intervals of measured body transfer in this group of concurrent responses.
     intervals: BTreeMap<u64, u64>,
 }
 
-fn ewma(prior: u64, sample: u64, sampled: &mut bool) -> u64 {
-    if std::mem::replace(sampled, true) {
-        (3 * prior + sample.clamp(prior / 2, prior * 2)) / 4
-    } else {
-        sample.clamp(prior / 8, prior * 8)
-    }
-}
-
-impl Pool {
-    fn new(transport: Transport) -> Self {
-        Self {
-            cost: NetworkCost {
-                transport,
-                rtt_us: 60_000,
-                throughput_bps: 40_000_000,
-            },
-            sampled_rtt: false,
-            sampled_rate: false,
-            active_bodies: 0,
-            bytes: 0,
-            intervals: BTreeMap::new(),
-        }
+impl Epoch {
+    fn begin(&mut self) {
+        self.active_bodies += 1;
     }
 
-    fn record(&mut self, bytes: u64, (rtt_ms, mut start, mut end): (u32, u64, u64)) {
-        if bytes < 16 * 1024 || rtt_ms == 0 || end <= start {
-            return;
-        }
-        let rtt = u64::from(rtt_ms.min(3000)) * 1000;
-        self.cost.rtt_us = ewma(self.cost.rtt_us, rtt, &mut self.sampled_rtt);
+    fn record(&mut self, bytes: u64, mut start: u64, mut end: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
         while let Some((&lo, &hi)) = self.intervals.range(..=end).next_back() {
             if hi < start {
@@ -57,19 +61,63 @@ impl Pool {
         self.intervals.insert(start, end);
     }
 
-    fn finish_body(&mut self) {
+    /// Finish one body. When the last one ends, close the epoch and return its
+    /// `(bytes, union of transfer ms)` if anything was measured.
+    fn finish_body(&mut self) -> Option<(u64, u64)> {
         self.active_bodies -= 1;
-        if self.active_bodies == 0 && self.bytes > 0 {
-            let ms: u64 = self.intervals.iter().map(|(lo, hi)| hi - lo).sum();
-            let rate =
-                (u128::from(self.bytes) * 8000 / u128::from(ms)).clamp(64_000, 10_000_000_000);
-            self.cost.throughput_bps = ewma(
-                self.cost.throughput_bps,
-                rate as u64,
-                &mut self.sampled_rate,
-            );
-            self.intervals.clear();
-            self.bytes = 0;
+        if self.active_bodies > 0 {
+            return None;
+        }
+        let measured = (self.bytes > 0).then(|| {
+            (
+                self.bytes,
+                self.intervals.iter().map(|(lo, hi)| hi - lo).sum(),
+            )
+        });
+        self.bytes = 0;
+        self.intervals.clear();
+        measured
+    }
+}
+
+struct Pool {
+    transport: Transport,
+    rtt_us: Estimate,
+    throughput_bps: Estimate,
+    epoch: Epoch,
+}
+
+impl Pool {
+    fn new(transport: Transport) -> Self {
+        Self {
+            transport,
+            rtt_us: Estimate::Prior(60_000),
+            throughput_bps: Estimate::Prior(40_000_000),
+            epoch: Epoch::default(),
+        }
+    }
+
+    fn cost(&self) -> NetworkCost {
+        NetworkCost {
+            transport: self.transport,
+            rtt_us: self.rtt_us.value(),
+            throughput_bps: self.throughput_bps.value(),
+        }
+    }
+
+    fn record(&mut self, bytes: u64, (rtt_ms, start, end): (u32, u64, u64)) {
+        if bytes < 16 * 1024 || rtt_ms == 0 || end <= start {
+            return;
+        }
+        let rtt = u64::from(rtt_ms.min(3000)) * 1000;
+        self.rtt_us = self.rtt_us.observe(rtt);
+        self.epoch.record(bytes, start, end);
+    }
+
+    fn finish_body(&mut self) {
+        if let Some((bytes, ms)) = self.epoch.finish_body() {
+            let rate = (u128::from(bytes) * 8000 / u128::from(ms)).clamp(64_000, 10_000_000_000);
+            self.throughput_bps = self.throughput_bps.observe(rate as u64);
         }
     }
 }
@@ -93,7 +141,6 @@ impl Network {
         self.pools
             .entry(origin)
             .or_insert_with(|| Pool::new(transport))
-            .cost
             .transport = transport;
     }
 
@@ -101,16 +148,19 @@ impl Network {
         self.origins.get(&source).copied()
     }
 
+    /// The origin's cost model, or the cold multiplexed prior if it is not configured.
     pub fn estimate(&self, origin: u32) -> NetworkCost {
-        self.pools[&origin].cost
+        self.pools
+            .get(&origin)
+            .map_or_else(|| Pool::new(Transport::Multiplexed).cost(), Pool::cost)
     }
 
     pub fn underlay_tail_bytes(&self, source: SourceId) -> Option<u64> {
         let pool = self.pools.get(&self.origin(source)?)?;
         // Until a transfer measures the link, limit speculative overlap to 64 KiB.
         // The optimistic cold throughput prior is used for ordinary range planning.
-        Some(if pool.sampled_rate {
-            pool.cost.rtt_us * pool.cost.throughput_bps / 8_000_000
+        Some(if pool.throughput_bps.is_learned() {
+            pool.rtt_us.value() * pool.throughput_bps.value() / 8_000_000
         } else {
             64 * 1024
         })
@@ -124,7 +174,7 @@ impl Network {
                     bytes: 0,
                     timing: None,
                 });
-                self.pools.get_mut(&origin).unwrap().active_bodies += 1;
+                self.pools.get_mut(&origin).unwrap().epoch.begin();
             }
         }
     }
@@ -149,5 +199,49 @@ impl Network {
             }
             pool.finish_body();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_of_an_unconfigured_origin_is_the_cold_prior() {
+        let net = Network::default();
+        let cost = net.estimate(7);
+        assert_eq!(cost.transport, Transport::Multiplexed);
+        assert_eq!((cost.rtt_us, cost.throughput_bps), (60_000, 40_000_000));
+    }
+
+    #[test]
+    fn first_sample_replaces_the_prior_then_smooths() {
+        let e = Estimate::Prior(1000).observe(100_000);
+        assert_eq!(e, Estimate::Learned(8000));
+        assert_eq!(e.observe(0), Estimate::Learned((3 * 8000 + 4000) / 4));
+    }
+
+    #[test]
+    fn epoch_resets_when_the_last_body_ends() {
+        let mut epoch = Epoch::default();
+        epoch.begin();
+        epoch.begin();
+        epoch.record(100, 0, 10);
+        epoch.record(50, 5, 20);
+        assert_eq!(epoch.finish_body(), None);
+        assert_eq!(epoch.finish_body(), Some((150, 20)));
+        assert!(epoch.bytes == 0 && epoch.intervals.is_empty());
+    }
+
+    #[test]
+    fn measured_transfers_teach_the_pool() {
+        let mut net = Network::default();
+        net.configure(SourceId(1), 0, Transport::Multiplexed);
+        net.begin(FetchId(1), SourceId(1));
+        net.ingest(FetchId(1), 1_000_000);
+        net.observe(FetchId(1), 20, 0, 1000);
+        assert_eq!(net.underlay_tail_bytes(SourceId(1)), Some(64 * 1024));
+        net.end(FetchId(1), true);
+        assert_ne!(net.underlay_tail_bytes(SourceId(1)), Some(64 * 1024));
     }
 }
