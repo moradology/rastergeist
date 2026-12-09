@@ -1,0 +1,348 @@
+use rg_core::{ByteOrder, LANES, SampleType, Summary};
+
+/// Zero-copy view of a single decoded source row for one band, or a pre-resampled f32+mask row.
+#[derive(Clone, Copy)]
+pub enum RowView<'a> {
+    /// A sparse physical block still occupies its expression input slot.
+    Invalid,
+    Raw {
+        bytes: &'a [u8],
+        sample_type: SampleType,
+        byte_order: ByteOrder,
+        samples_per_pixel: u16,
+        band_offset: u16,
+        nodata: Option<f64>,
+    },
+    ResampledF32 {
+        values: &'a [f32],
+        valid: &'a [u8],
+    },
+}
+
+// A rounded f64 sentinel can accidentally match a different, valid f32 sample.
+#[inline]
+pub(crate) fn exact_f32(value: f64) -> Option<f32> {
+    let narrowed = value as f32;
+    (f64::from(narrowed) == value).then_some(narrowed)
+}
+
+pub(crate) fn load_band_chunk(
+    view: RowView<'_>,
+    x0: usize,
+    len: usize,
+    scale: f32,
+    add_offset: f32,
+    out_f: &mut [f32; LANES],
+    out_m: &mut [u8; LANES],
+) -> Summary {
+    // Choose the transform once per chunk. The identity specialization contains no
+    // floating-point arithmetic, so a valid -0.0 survives the load unchanged.
+    if scale == 1.0 && add_offset == 0.0 {
+        load_band_values(view, x0, len, out_f, out_m, |v| v)
+    } else {
+        load_band_values(view, x0, len, out_f, out_m, |v| (v + add_offset) * scale)
+    }
+}
+
+fn load_band_values(
+    view: RowView<'_>,
+    x0: usize,
+    len: usize,
+    out_f: &mut [f32; LANES],
+    out_m: &mut [u8; LANES],
+    transform: impl Fn(f32) -> f32,
+) -> Summary {
+    let mut any_invalid = false;
+    let mut any_valid = false;
+
+    match view {
+        RowView::Invalid => {
+            out_f[..len].fill(0.0);
+            out_m[..len].fill(0);
+            return Summary::NoneValid;
+        }
+        RowView::ResampledF32 { values, valid } => {
+            for i in 0..len {
+                let idx = x0 + i;
+                if valid[idx] == 0 {
+                    out_f[i] = 0.0;
+                    out_m[i] = 0x00;
+                    any_invalid = true;
+                } else {
+                    out_f[i] = transform(values[idx]);
+                    out_m[i] = 0xFF;
+                    any_valid = true;
+                }
+            }
+        }
+        RowView::Raw {
+            bytes,
+            sample_type,
+            byte_order,
+            samples_per_pixel,
+            band_offset,
+            nodata,
+        } => {
+            // Specialized contiguous fast paths (hoist dtype/endian/nodata match outside the loop
+            // so LLVM auto-vectorizes u16/f32/u8 widening to WASM SIMD128).
+            if samples_per_pixel == 1 && band_offset == 0 && byte_order == ByteOrder::Little {
+                match sample_type {
+                    SampleType::Uint16 => {
+                        let base = x0 * 2;
+                        let slice = &bytes[base..base + len * 2];
+                        // Exact round-trip check: filters out NaN, negative, fractional, and >65535 sentinels!
+                        let exact_nd = nodata
+                            .filter(|&nd| !nd.is_nan() && f64::from(nd as u16) == nd)
+                            .map(|nd| nd as u16);
+                        if let Some(nd_u16) = exact_nd {
+                            let mut valid_cnt = 0usize;
+                            for ((pair, dst_f), dst_m) in slice
+                                .chunks_exact(2)
+                                .zip(out_f[..len].iter_mut())
+                                .zip(out_m[..len].iter_mut())
+                            {
+                                let raw = u16::from_le_bytes([pair[0], pair[1]]);
+                                let ok = (raw != nd_u16) as u8;
+                                *dst_m = ok.wrapping_neg();
+                                *dst_f = if ok != 0 { transform(raw as f32) } else { 0.0 };
+                                valid_cnt += ok as usize;
+                            }
+                            return summary_from_counts(valid_cnt, len);
+                        } else {
+                            for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut()) {
+                                let raw = u16::from_le_bytes([pair[0], pair[1]]);
+                                *dst_f = transform(raw as f32);
+                            }
+                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                        }
+                    }
+                    SampleType::Float32 => {
+                        let base = x0 * 4;
+                        let slice = &bytes[base..base + len * 4];
+                        match (nodata.is_some_and(f64::is_nan), nodata.and_then(exact_f32)) {
+                            (true, _) => {
+                                let mut valid_cnt = 0usize;
+                                for ((quad, dst_f), dst_m) in slice
+                                    .chunks_exact(4)
+                                    .zip(out_f[..len].iter_mut())
+                                    .zip(out_m[..len].iter_mut())
+                                {
+                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let ok = (!raw.is_nan()) as u8;
+                                    *dst_m = ok.wrapping_neg();
+                                    *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
+                                    valid_cnt += ok as usize;
+                                }
+                                return summary_from_counts(valid_cnt, len);
+                            }
+                            (false, Some(nd_f32)) => {
+                                let mut valid_cnt = 0usize;
+                                for ((quad, dst_f), dst_m) in slice
+                                    .chunks_exact(4)
+                                    .zip(out_f[..len].iter_mut())
+                                    .zip(out_m[..len].iter_mut())
+                                {
+                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let ok = (raw != nd_f32) as u8;
+                                    *dst_m = ok.wrapping_neg();
+                                    *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
+                                    valid_cnt += ok as usize;
+                                }
+                                return summary_from_counts(valid_cnt, len);
+                            }
+                            _ => {
+                                // Unrepresentable f64 sentinel can never equal any f32 sample.
+                                for (quad, dst_f) in slice.chunks_exact(4).zip(out_f[..len].iter_mut()) {
+                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    *dst_f = transform(raw);
+                                }
+                                return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                            }
+                        }
+                    }
+                    SampleType::Uint8 => {
+                        let slice = &bytes[x0..x0 + len];
+                        let exact_nd = nodata
+                            .filter(|&nd| !nd.is_nan() && f64::from(nd as u8) == nd)
+                            .map(|nd| nd as u8);
+                        if let Some(nd_u8) = exact_nd {
+                            let mut valid_cnt = 0usize;
+                            for ((&raw, dst_f), dst_m) in slice
+                                .iter()
+                                .zip(out_f[..len].iter_mut())
+                                .zip(out_m[..len].iter_mut())
+                            {
+                                let ok = (raw != nd_u8) as u8;
+                                *dst_m = ok.wrapping_neg();
+                                *dst_f = if ok != 0 { transform(raw as f32) } else { 0.0 };
+                                valid_cnt += ok as usize;
+                            }
+                            return summary_from_counts(valid_cnt, len);
+                        } else {
+                            for (&raw, dst_f) in slice.iter().zip(out_f[..len].iter_mut()) {
+                                *dst_f = transform(raw as f32);
+                            }
+                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return load_strided(view, x0, len, &transform, out_f, out_m);
+        }
+    }
+
+    if !any_valid {
+        Summary::NoneValid
+    } else if !any_invalid {
+        Summary::AllValid
+    } else {
+        Summary::Mixed
+    }
+}
+
+#[cold]
+fn load_strided(
+    view: RowView<'_>,
+    x0: usize,
+    len: usize,
+    transform: &impl Fn(f32) -> f32,
+    values: &mut [f32; LANES],
+    mask: &mut [u8; LANES],
+) -> Summary {
+    let RowView::Raw {
+        bytes,
+        sample_type,
+        byte_order,
+        samples_per_pixel,
+        band_offset,
+        nodata,
+    } = view
+    else {
+        unreachable!()
+    };
+    let bps = sample_type.bytes_per_sample();
+    let mut valid = 0;
+    for i in 0..len {
+        let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
+        let raw = read_sample_f64(&bytes[start..start + bps], sample_type, byte_order);
+        let missing = nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan());
+        mask[i] = u8::from(!missing).wrapping_neg();
+        values[i] = if missing { 0. } else { transform(raw as f32) };
+        valid += usize::from(!missing);
+    }
+    summary_from_counts(valid, len)
+}
+
+#[inline]
+pub(crate) fn summary_from_counts(valid_cnt: usize, len: usize) -> Summary {
+    if valid_cnt == 0 {
+        Summary::NoneValid
+    } else if valid_cnt == len {
+        Summary::AllValid
+    } else {
+        Summary::Mixed
+    }
+}
+
+/// Public helper to decode a single sample from raw block bytes into `f64` (used by window assembly).
+#[inline]
+pub fn decode_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
+    read_sample_f64(bytes, st, bo)
+}
+
+#[inline]
+fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
+    match (st, bo) {
+        (SampleType::Uint8, _) => bytes[0] as f64,
+        (SampleType::Int8, _) => (bytes[0] as i8) as f64,
+        (SampleType::Uint16, ByteOrder::Little) => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
+        (SampleType::Uint16, ByteOrder::Big) => u16::from_be_bytes([bytes[0], bytes[1]]) as f64,
+        (SampleType::Int16, ByteOrder::Little) => i16::from_le_bytes([bytes[0], bytes[1]]) as f64,
+        (SampleType::Int16, ByteOrder::Big) => i16::from_be_bytes([bytes[0], bytes[1]]) as f64,
+        (SampleType::Uint32, ByteOrder::Little) => {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        (SampleType::Uint32, ByteOrder::Big) => {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        (SampleType::Int32, ByteOrder::Little) => {
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        (SampleType::Int32, ByteOrder::Big) => {
+            i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        (SampleType::Float32, ByteOrder::Little) => {
+            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        (SampleType::Float32, ByteOrder::Big) => {
+            f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+        }
+        (SampleType::Float64, ByteOrder::Little) => f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        (SampleType::Float64, ByteOrder::Big) => f64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specialized_loaders_match_generic_on_unrepresentable_nodata_sentinels() {
+        // U16 with nodata = -9999.0, NaN, 0.5, 70000.0 must NOT mask pixel 0 or 65535!
+        let u16_samples: [u16; 4] = [0, 1, 100, 65535];
+        let u16_bytes: Vec<u8> = u16_samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for nd in [-9999.0, f64::NAN, 0.5, 70000.0, f64::INFINITY] {
+            let mut out_f = [0.0f32; LANES];
+            let mut out_m = [0x00u8; LANES];
+            let sum = load_band_chunk(
+                RowView::Raw {
+                    bytes: &u16_bytes,
+                    sample_type: SampleType::Uint16,
+                    byte_order: ByteOrder::Little,
+                    samples_per_pixel: 1,
+                    band_offset: 0,
+                    nodata: Some(nd),
+                },
+                0,
+                4,
+                1.0,
+                0.0,
+                &mut out_f,
+                &mut out_m,
+            );
+            assert_eq!(sum, Summary::AllValid, "u16 nodata={nd} must not match any sample");
+            assert_eq!(&out_f[..4], &[0.0, 1.0, 100.0, 65535.0]);
+        }
+
+        // F32 with unrepresentable f64 sentinel 16_777_217.0 must NOT mask 16_777_216.0f32!
+        let f32_samples: [f32; 3] = [0.0, 16_777_216.0, f32::INFINITY];
+        let f32_bytes: Vec<u8> = f32_samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for nd in [16_777_217.0, 1e39, 1e-300] {
+            let mut out_f = [0.0f32; LANES];
+            let mut out_m = [0x00u8; LANES];
+            let sum = load_band_chunk(
+                RowView::Raw {
+                    bytes: &f32_bytes,
+                    sample_type: SampleType::Float32,
+                    byte_order: ByteOrder::Little,
+                    samples_per_pixel: 1,
+                    band_offset: 0,
+                    nodata: Some(nd),
+                },
+                0,
+                3,
+                1.0,
+                0.0,
+                &mut out_f,
+                &mut out_m,
+            );
+            assert_eq!(sum, Summary::AllValid, "f32 nodata={nd} must not invent match");
+        }
+    }
+}
