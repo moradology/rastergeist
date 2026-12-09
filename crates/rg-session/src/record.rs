@@ -17,6 +17,7 @@
 //!   NativeStrip : tile_id,ifd,tx,ty,row_start,row_count,tile_w,tile_h,format:u32 0:u32
 //!                 | token:u64 | len:u64
 //!   NativeView  : len:u64
+//!   ResidentAnalytics : tile,first_row,rows,width:u32
 //!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n] (+pad)
 //!   Failed / GridMismatch : msg_len:u32 msg:[u8] (+pad)
 //! ```
@@ -38,6 +39,9 @@ pub enum PollTag {
     CancelFetch,
     NativeView,
     NativeStrip,
+    /// Supply rows of a committed texture for viewport analytics
+    /// ([`crate::Cmd::SupplyResidentAnalytics`]).
+    ResidentAnalytics,
     Failed,
     GridMismatch,
 }
@@ -54,6 +58,7 @@ impl PollTag {
             Self::CancelFetch => 5,
             Self::NativeView => 6,
             Self::NativeStrip => 7,
+            Self::ResidentAnalytics => 8,
             Self::Failed => -1,
             Self::GridMismatch => -2,
         }
@@ -69,6 +74,7 @@ impl PollTag {
             5 => Self::CancelFetch,
             6 => Self::NativeView,
             7 => Self::NativeStrip,
+            8 => Self::ResidentAnalytics,
             -1 => Self::Failed,
             -2 => Self::GridMismatch,
             _ => return None,
@@ -120,6 +126,8 @@ pub enum Payload {
     NativeView {
         len: u64,
     },
+    /// `[tile, first row, rows, width]` of the requested texture rows.
+    ResidentAnalytics([u32; 4]),
     Done(DoneSummary),
     Failed {
         message: String,
@@ -219,6 +227,7 @@ impl PollRecord {
             Payload::None => 0,
             Payload::Fetch { .. } => 32,
             Payload::CancelFetch { .. } | Payload::NativeView { .. } => 8,
+            Payload::ResidentAnalytics(_) => 16,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
             Payload::Done(d) => 64 + 8 + 4 * d.histogram.len(),
@@ -259,6 +268,11 @@ impl PollRecord {
             }
             Payload::CancelFetch { id } => w.u64(*id),
             Payload::NativeView { len } => w.u64(*len),
+            Payload::ResidentAnalytics(request) => {
+                for v in request {
+                    w.u32(*v);
+                }
+            }
             Payload::Emit {
                 rect,
                 format,
@@ -344,6 +358,9 @@ impl PollRecord {
             }
             PollTag::CancelFetch => Payload::CancelFetch { id: r.u64()? },
             PollTag::NativeView => Payload::NativeView { len: r.u64()? },
+            PollTag::ResidentAnalytics => {
+                Payload::ResidentAnalytics([r.u32()?, r.u32()?, r.u32()?, r.u32()?])
+            }
             PollTag::Emit => {
                 let rect = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
                 let format = r.u32()?;

@@ -324,7 +324,7 @@ pub fn plan_native_view_with_residency(
     gpu_bytes: u64,
     have: &[TileCoord],
 ) -> Result<NativeView, PlanError> {
-    let (mut view, _, _) = plan_native_view_from_rank(
+    let (mut view, _, _, _) = plan_native_view_from_rank(
         sources,
         inputs,
         camera,
@@ -337,9 +337,40 @@ pub fn plan_native_view_with_residency(
     Ok(view)
 }
 
+/// Why an upper mosaic layer hides a lower tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occlusion {
+    /// Complete, valid textures the host already holds cover the tile.
+    Resident,
+    /// The upper layer's planned geometry covers the tile.
+    Planned,
+}
+
+/// Lower tiles culled by resident pixels on the finally selected geometry,
+/// and whether a hidden one would still be a bilinear gutter donor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidentSkips {
+    pub tiles: usize,
+    pub filter_donors: bool,
+}
+
+impl ResidentSkips {
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            tiles: self.tiles + other.tiles,
+            filter_donors: self.filter_donors || other.filter_donors,
+        }
+    }
+}
+
 /// Upper mosaic layers which can hide, or still need gutter taps from, a lower tile.
 pub trait MeshOcclusion {
-    fn hidden(&self, tile: &TileMesh) -> bool;
+    fn hidden(&self, tile: &TileMesh) -> Option<Occlusion>;
+    /// Whether a tile hidden by resident pixels must still be planned as the
+    /// gutter donor of a visible neighbour (the host samples bilinearly).
+    fn resident_gutters(&self) -> bool {
+        true
+    }
     fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool;
 }
 
@@ -362,6 +393,7 @@ enum LevelOutcome {
     Fits {
         tiles: Vec<TileMesh>,
         cells: u32,
+        skips: ResidentSkips,
     },
     /// The level needs more GPU bytes than were offered.
     OverBudget,
@@ -374,14 +406,21 @@ const EMPTY_LEVEL_CELLS: u32 = 8;
 
 impl LevelOutcome {
     /// `None` when over budget; an empty level is a fit with no tiles.
-    fn fit(self) -> Option<(Vec<TileMesh>, u32)> {
+    fn fit(self) -> Option<(Vec<TileMesh>, u32, ResidentSkips)> {
         match self {
-            Self::Fits { tiles, cells } => Some((tiles, cells)),
+            Self::Fits {
+                tiles,
+                cells,
+                skips,
+            } => Some((tiles, cells, skips)),
             Self::OverBudget => None,
-            Self::Empty => Some((vec![], EMPTY_LEVEL_CELLS)),
+            Self::Empty => Some((vec![], EMPTY_LEVEL_CELLS, ResidentSkips::default())),
         }
     }
 }
+
+/// Tiles (underlay first), fine grid cells, and the fine and underlay resident skips.
+type FineWithUnderlay = (Vec<TileMesh>, u32, ResidentSkips, ResidentSkips);
 
 struct LevelSearch<'a> {
     cog: &'a CogIndex,
@@ -434,8 +473,8 @@ impl LevelSearch<'_> {
         fine_idx: u16,
         underlay_idx: u16,
         gpu_bytes: u64,
-    ) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
-        let Some((fine, cells)) = self
+    ) -> Result<Option<FineWithUnderlay>, PlanError> {
+        let Some((fine, cells, fine_skips)) = self
             .build(fine_idx, MeshLevel::Fine, true, gpu_bytes)?
             .fit()
         else {
@@ -443,14 +482,14 @@ impl LevelSearch<'_> {
         };
         let remaining = gpu_bytes - fine.iter().map(TileMesh::gpu_bytes).sum::<u64>();
         let underlay = self.build(underlay_idx, MeshLevel::Underlay, true, remaining)?;
-        let Some((mut tiles, _)) = underlay.fit() else {
+        let Some((mut tiles, _, underlay_skips)) = underlay.fit() else {
             return Ok(None);
         };
         if tiles.is_empty() {
             return Ok(None);
         }
         tiles.extend(fine);
-        Ok(Some((tiles, cells)))
+        Ok(Some((tiles, cells, fine_skips, underlay_skips)))
     }
 
     /// Phase 2: the fine level alone. `None` if it is over budget.
@@ -458,7 +497,7 @@ impl LevelSearch<'_> {
         &self,
         fine_idx: u16,
         gpu_bytes: u64,
-    ) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
+    ) -> Result<Option<(Vec<TileMesh>, u32, ResidentSkips)>, PlanError> {
         Ok(self
             .build(fine_idx, MeshLevel::Fine, false, gpu_bytes)?
             .fit())
@@ -466,17 +505,18 @@ impl LevelSearch<'_> {
 
     /// Phase 3: preserve the fine plan and its GPU reservation. If the normal
     /// underlay would need I/O, a complete resident overview can cover it now.
+    /// Returns the substitute's resident skips, if one was taken.
     fn substitute_resident_underlay(
         &self,
         tiles: &mut Vec<TileMesh>,
         coarser: &[(f64, u16, &NativeLevel)],
         resident: &BTreeSet<TileCoord>,
         gpu_bytes: u64,
-    ) {
+    ) -> Option<ResidentSkips> {
         let underlay_len = tiles.partition_point(|m| m.level == MeshLevel::Underlay);
         let is_resident = |m: &TileMesh| resident.contains(&m.tile.coord());
         if resident.is_empty() || tiles[..underlay_len].iter().all(is_resident) {
-            return;
+            return None;
         }
         let used = tiles.iter().map(TileMesh::gpu_bytes).sum::<u64>();
         let underlay_budget = gpu_bytes - used
@@ -499,14 +539,15 @@ impl LevelSearch<'_> {
                 continue;
             }
             if let Ok(outcome) = self.build(id, MeshLevel::Underlay, true, underlay_budget)
-                && let Some((cached, _)) = outcome.fit()
+                && let Some((cached, _, skips)) = outcome.fit()
                 && !cached.is_empty()
                 && cached.iter().all(is_resident)
             {
                 tiles.splice(..underlay_len, cached);
-                break;
+                return Some(skips);
             }
         }
+        None
     }
 }
 
@@ -522,7 +563,7 @@ pub fn plan_native_view_from_rank(
     have: &[TileCoord],
     ranks: RankRange,
     occlusion: Option<&dyn MeshOcclusion>,
-) -> Result<(NativeView, usize, Vec<f64>), PlanError> {
+) -> Result<(NativeView, usize, Vec<f64>, ResidentSkips), PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cog = sources
@@ -579,10 +620,10 @@ pub fn plan_native_view_from_rank(
             Some(&(_, underlay, _)) => search.fine_with_underlay(*idx, underlay, gpu_bytes),
             None => Ok(None),
         };
-        let (mut tiles, fine_cells) = match paired {
+        let (mut tiles, fine_cells, fine_skips, mut underlay_skips) = match paired {
             Ok(Some(pair)) => pair,
             Ok(None) | Err(PlanError::GeometryLimit) => match search.fine_only(*idx, gpu_bytes)? {
-                Some(fine) => fine,
+                Some((tiles, cells, skips)) => (tiles, cells, skips, ResidentSkips::default()),
                 None => continue,
             },
             Err(err) => return Err(err),
@@ -592,7 +633,11 @@ pub fn plan_native_view_from_rank(
             .skip(i + 2)
             .map(|l| (l.0, l.1, &l.2))
             .collect();
-        search.substitute_resident_underlay(&mut tiles, &coarser, &resident, gpu_bytes);
+        if let Some(skips) =
+            search.substitute_resident_underlay(&mut tiles, &coarser, &resident, gpu_bytes)
+        {
+            underlay_skips = skips;
+        }
         let err = tiles.iter().map(|m| m.error).fold(0., f64::max);
         return Ok((
             NativeView {
@@ -605,6 +650,7 @@ pub fn plan_native_view_from_rank(
             },
             i,
             levels.iter().map(|l| l.0).collect(),
+            fine_skips.merge(underlay_skips),
         ));
     }
     Err(PlanError::GpuBudget)
@@ -670,6 +716,8 @@ fn level_meshes(
         let mut tiles = vec![];
         let mut err = 0f64;
         let mut bytes = 0;
+        let mut resident_skips = BTreeSet::new();
+        let mut filter_donors = false;
         let build = |tx: u32, ty: u32| {
             let tile = NativeTileSpec {
                 tile_id: 0, // assigned at manifest assembly
@@ -685,7 +733,10 @@ fn level_meshes(
                 // Cull and charge only after accounting for the projection
                 // tolerance of this tessellation, including hidden tiles.
                 err = err.max(refinement_error);
-                if occlusion.is_some_and(|c| c.hidden(&m)) {
+                if let Some(reason) = occlusion.and_then(|c| c.hidden(&m)) {
+                    if reason == Occlusion::Resident {
+                        resident_skips.insert((tx, ty));
+                    }
                     continue;
                 }
                 bytes += m.gpu_bytes();
@@ -702,6 +753,18 @@ fn level_meshes(
             let mut gutters = BTreeSet::new();
             for t in &tiles {
                 for (dx, dy, x, y) in cover::neighbours(t.tile.tx, t.tile.ty) {
+                    if !c.resident_gutters()
+                        && resident_skips.contains(&(x, y))
+                        && regions
+                            .iter()
+                            .any(|(xs, ys)| xs.contains(&x) && ys.contains(&y))
+                        && c.needs_gutter(t, dx, dy)
+                    {
+                        // The resident cover owns every visible fragment, but a
+                        // later bilinear restyle may need this tile's edge texels.
+                        filter_donors = true;
+                        continue;
+                    }
                     if !kept.contains(&(x, y))
                         && regions
                             .iter()
@@ -714,6 +777,7 @@ fn level_meshes(
                 }
             }
             for (x, y) in gutters {
+                resident_skips.remove(&(x, y));
                 if let Some((m, refinement_error)) = build(x, y)? {
                     bytes += m.gpu_bytes();
                     if bytes > budget {
@@ -746,6 +810,10 @@ fn level_meshes(
             return Ok(LevelOutcome::Fits {
                 tiles,
                 cells: u32::from(cells),
+                skips: ResidentSkips {
+                    tiles: resident_skips.len(),
+                    filter_donors,
+                },
             });
         }
     }

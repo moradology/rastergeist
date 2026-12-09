@@ -246,7 +246,16 @@ impl Engine {
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
                 let mut strip_hist =
                     rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
-                let mut row_views = vec![RowView::Invalid; q.inputs.len()];
+                // A mosaic scene's slots can alias one physical binding, which the
+                // query's deduplicated input list holds only once: size by slot index.
+                let slots = unit
+                    .deps
+                    .iter()
+                    .map(|d| d.input_idx as usize + 1)
+                    .max()
+                    .unwrap_or(0)
+                    .max(q.inputs.len());
+                let mut row_views = vec![RowView::Invalid; slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
                     let mut spans = match clip {
@@ -326,7 +335,16 @@ impl Engine {
             } else {
                 debug_assert!(!matches!(unit.kind, UnitKind::Warped(_)));
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
-                let mut row_views = vec![RowView::Invalid; q.inputs.len()];
+                // A mosaic scene's slots can alias one physical binding, which the
+                // query's deduplicated input list holds only once: size by slot index.
+                let slots = unit
+                    .deps
+                    .iter()
+                    .map(|d| d.input_idx as usize + 1)
+                    .max()
+                    .unwrap_or(0)
+                    .max(q.inputs.len());
+                let mut row_views = vec![RowView::Invalid; slots];
                 // A full-width strip has no gaps between source rows. Bind and evaluate
                 // its contiguous pixels once. Cropped tiles still advance by source stride.
                 let full_width = fused.is_some()
@@ -456,6 +474,15 @@ impl Engine {
             }
             self.native_stats.strips += 1;
             self.native_stats.rows += u64::from(out_rect.height());
+            // The host uploads every strip it receives: the ledger tracks each
+            // texture's row prefix and whether it holds any nodata word.
+            let holes = format == PixelFormat::R32ui
+                && data
+                    .as_chunks::<4>()
+                    .0
+                    .contains(&rg_core::r32ui::NODATA.to_le_bytes());
+            self.residency
+                .observe_strip(qid, tile.tile_id, out_rect.y1, holes);
             return Some(Action::NativeStrip {
                 query: qid,
                 tile_id: tile.tile_id,

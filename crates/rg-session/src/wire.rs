@@ -9,9 +9,10 @@
 //! `count:u32` + items; `bool` is a `u32`. [`Cmd::RegisterSource`] (a parsed index) and
 //! [`Cmd::IngestBytes`] (bulk data plane: `rg_ingest_bytes`) have no wire form.
 //!
-//! `Submit` (op 16): `hist_bins:u32 hist_min:f32 hist_max:f32 | palette:bytes | kind:u32 |
-//! variant fields`, where the first three are the per-query [`SubmitOptions`] histogram and
-//! `palette` the custom palette (empty for none). See [`encode_cmd`] for variant layouts;
+//! `Submit` (op 16): `hist_bins:u32 hist_min:f32 hist_max:f32 | palette:bytes | flags:u32 |
+//! kind:u32 | variant fields`, where the first three are the per-query [`SubmitOptions`]
+//! histogram, `palette` the custom palette (empty for none) and `flags` bit 0
+//! `nearest_filter`, bit 1 `resident_analytics`. See [`encode_cmd`] for variant layouts;
 //! it is the executable specification.
 //!
 //! # Events
@@ -40,6 +41,7 @@ pub const EV_RAMP_LUT: u32 = 26;
 pub const EV_FOREGROUND_BYTES: u32 = 27;
 pub const EV_EARLY_STOP: u32 = 28;
 pub const EV_TIMELINE: u32 = 29;
+pub const EV_RESIDENT_STATS: u32 = 30;
 
 /// A malformed or unsupported command encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,9 +178,15 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         16 => {
             let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
             let palette = r.bytes()?;
+            let flags = r.u32()?;
+            if flags & !3 != 0 {
+                return err("unknown submit flags");
+            }
             let options = SubmitOptions {
                 native_histogram: (bins > 0).then_some((min, max, bins)),
                 custom_palette: (!palette.is_empty()).then_some(palette),
+                nearest_filter: flags & 1 != 0,
+                resident_analytics: flags & 2 != 0,
             };
             Cmd::SubmitWith(decode_submit(r)?, options)
         }
@@ -227,6 +235,13 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         37 => Cmd::SetNativeFixedGpuBytes(r.u64()?),
         38 => Cmd::SetNativeResidencyCap(r.u64()?),
         39 => Cmd::ClearNativeResidency,
+        40 => Cmd::SupplyResidentAnalytics {
+            query: QueryId(r.u32()?),
+            tile: r.u32()?,
+            y: r.u32()?,
+            words: r.words()?,
+        },
+        41 => Cmd::ResidentStats,
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
 }
@@ -553,6 +568,17 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::ReleaseFrag(t) => {
             w.u32(36).u64(t.0);
         }
+        Cmd::SupplyResidentAnalytics {
+            query,
+            tile,
+            y,
+            words,
+        } => {
+            w.u32(40).u32(query.0).u32(*tile).u32(*y).words(words);
+        }
+        Cmd::ResidentStats => {
+            w.u32(41);
+        }
         Cmd::RegisterSource { .. } | Cmd::IngestBytes { .. } => {
             panic!("command has no wire encoding")
         }
@@ -565,6 +591,7 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
     let (min, max, bins) = o.native_histogram.unwrap_or((0.0, 0.0, 0));
     w.u32(16).u32(bins).f32(min).f32(max);
     w.bytes(o.custom_palette.as_deref().unwrap_or(&[]));
+    w.u32(u32::from(o.nearest_filter) | u32::from(o.resident_analytics) << 1);
     match s {
         Submit::SingleBand {
             source,
@@ -804,6 +831,11 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
             record(out, EV_ARENA, &body);
         }
         Reply::CompletedNativeTiles(ids) => record(out, EV_COMPLETED_TILES, &u32s(ids)),
+        Reply::ResidentStats(s) => record(
+            out,
+            EV_RESIDENT_STATS,
+            &s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        ),
         Reply::SketchSummary(s) => record(out, EV_SKETCH_SUMMARY, &s.map_or(vec![], |s| f64s(&s))),
         Reply::SketchRebin(bins) => {
             record(out, EV_SKETCH_REBIN, &bins.as_deref().map_or(vec![], u32s))

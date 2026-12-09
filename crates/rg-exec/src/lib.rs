@@ -55,7 +55,7 @@ mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::QueryExit;
-pub use rg_mosaic::{MosaicResidency, MosaicScene};
+pub use rg_mosaic::{MosaicResidency, MosaicScene, ResidentPixels};
 pub use rg_plan::{Camera3857, NativeTileSpec};
 pub use rg_transport::{
     CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
@@ -301,6 +301,9 @@ pub struct Engine {
     /// Hosted by a GPU renderer: native views are emitted as Manifest v3 and
     /// planned against the ledger's resident set instead of a submitted `have`.
     ledger_residency: bool,
+    /// The host can supply the R32UI words of its complete native textures,
+    /// so viewport analytics of resident tiles need no decode.
+    resident_words: bool,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -346,6 +349,7 @@ impl Engine {
             validity: ValidityCache::default(),
             residency: ResidencyLedger::default(),
             ledger_residency: false,
+            resident_words: false,
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -418,6 +422,13 @@ impl Engine {
     /// `have` and emits plain geometry (planning-only tests and benches).
     pub fn set_ledger_residency(&mut self, on: bool) {
         self.ledger_residency = on;
+    }
+
+    /// Whether the host keeps a CPU mirror of its complete R32UI textures and
+    /// supplies their words on request ([`Self::resident_analytics_request`]).
+    /// Applies to native submissions from now on.
+    pub fn set_resident_analytics(&mut self, on: bool) {
+        self.resident_words = on;
     }
 
     /// The host dropped every native tile (context loss, hidden page, forced replay).
@@ -807,6 +818,12 @@ impl Engine {
             return Action::Idle;
         }
 
+        // The host reduces its resident texture words in bounded strips once
+        // physical I/O and display work yield. Cached reductions bypass this.
+        if self.resident_analytics_request().is_some() {
+            return Action::Yield;
+        }
+
         // Phase 4: Completion and deterministic histogram reduction.
         let is_done = self
             .query
@@ -1003,6 +1020,11 @@ impl Engine {
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
         let cap = self.link.max_span_bytes(self.cfg.coalesce_max_span_bytes);
+        // On a resident delta a gap between blocks of newly exposed tiles can be
+        // exactly the columns already painted. Merge only contiguous ranges.
+        if self.native_stats.resident_tiles_skipped != 0 {
+            return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
+        }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
         let frontier = self

@@ -97,6 +97,10 @@ pub struct MosaicFrontier {
     max_block_len: u64,
     /// Recorded validity of resident textures that stream nothing.
     known: Vec<Option<Option<Rect>>>,
+    /// Tiles whose prefix rows the host retained from an earlier view and this
+    /// plan skips. Their unobserved prefix may hold nodata, so they never
+    /// witness coverage or publish validity.
+    resumed: Vec<bool>,
 }
 
 impl MosaicFrontier {
@@ -109,6 +113,19 @@ impl MosaicFrontier {
         plan: &Plan,
         pinned: impl Fn(usize) -> bool,
         known: impl Fn(usize) -> Option<Option<Rect>>,
+        coarse_units: usize,
+    ) -> Option<Self> {
+        Self::new_with_resumed(dag, plan, pinned, known, |_| false, coarse_units)
+    }
+
+    /// As [`Self::new`], with `is_resumed(tile)` identifying tiles that stream
+    /// only a suffix because the host already holds their prefix rows.
+    pub fn new_with_resumed(
+        dag: impl Into<Arc<OverlapDag>>,
+        plan: &Plan,
+        pinned: impl Fn(usize) -> bool,
+        known: impl Fn(usize) -> Option<Option<Rect>>,
+        is_resumed: impl Fn(usize) -> bool,
         coarse_units: usize,
     ) -> Option<Self> {
         let dag = dag.into();
@@ -172,6 +189,9 @@ impl MosaicFrontier {
         let known: Vec<_> = (0..n)
             .map(|t| units[t].is_empty().then(|| known(t)).flatten())
             .collect();
+        let resumed: Vec<bool> = (0..n)
+            .map(|t| !units[t].is_empty() && is_resumed(t))
+            .collect();
         for (t, range) in units.iter().enumerate() {
             if range.is_empty() && known[t].is_none() {
                 for &l in dag.successors(t) {
@@ -179,17 +199,20 @@ impl MosaicFrontier {
                 }
             }
         }
-        for (tile, range) in dag.tiles().iter().zip(&units) {
+        for (t, (tile, range)) in dag.tiles().iter().zip(&units).enumerate() {
             if let Some(layer) = layers.get_mut(&(tile.scene, tile.level)) {
-                if range.is_empty() {
-                    // A resident texture streams nothing in this query. Keep
-                    // its entire filter support outstanding until preload
-                    // supplies its recorded validity, if any.
+                if range.is_empty() || resumed[t] {
+                    // A resident texture streams nothing in this query, and a
+                    // resumed tile omits its prefix rows. Keep its entire
+                    // filter support outstanding so it never falsely certifies
+                    // coverage (preload may still supply recorded validity).
                     let r = tile.spec.valid_rect;
                     layer.expect(&tile.invalid_cells(Rect::new(0, 0, r.width(), r.height())));
                 }
-                for idx in range.clone() {
-                    layer.expect(&tile.invalid_cells(plan.units[idx].output_rect));
+                if !resumed[t] {
+                    for idx in range.clone() {
+                        layer.expect(&tile.invalid_cells(plan.units[idx].output_rect));
+                    }
                 }
             }
         }
@@ -216,11 +239,19 @@ impl MosaicFrontier {
                     .insert(key, p.offset.saturating_add(len));
             }
         }
+        let invalid = (0..n)
+            .map(|t| {
+                resumed[t].then(|| {
+                    let r = dag.tiles()[t].spec.valid_rect;
+                    Rect::new(0, 0, r.width(), r.height())
+                })
+            })
+            .collect();
         Some(Self {
             blocked,
             max_block_len,
             layers,
-            invalid: vec![None; n],
+            invalid,
             dag,
             counts,
             units,
@@ -228,6 +259,7 @@ impl MosaicFrontier {
             #[cfg(any(test, feature = "test-util"))]
             released_log: BTreeSet::new(),
             known,
+            resumed,
         })
     }
 
@@ -257,6 +289,10 @@ impl MosaicFrontier {
     pub fn preload(&mut self, plan: &Plan, table: &impl StripProgress) -> Vec<Range<usize>> {
         let mut events = Vec::new();
         for t in 0..self.known.len() {
+            if self.resumed[t] {
+                events.push((t, true, false));
+                continue;
+            }
             let Some(invalid) = self.known[t] else {
                 continue;
             };
@@ -296,7 +332,7 @@ impl MosaicFrontier {
         table: &impl StripProgress,
     ) -> Option<(usize, NativeTileSpec, Option<Rect>)> {
         let tile = &self.dag.tiles()[t];
-        (!self.units[t].is_empty() && self.strips_left(t, table) == 0)
+        (!self.resumed[t] && !self.units[t].is_empty() && self.strips_left(t, table) == 0)
             .then_some((tile.scene, tile.spec, self.invalid[t]))
     }
 
@@ -325,7 +361,8 @@ impl MosaicFrontier {
                 .iter()
                 .copied()
                 .filter(|&u| {
-                    (!self.units[u].is_empty() || self.known[u].is_some())
+                    !self.resumed[u]
+                        && (!self.units[u].is_empty() || self.known[u].is_some())
                         && self.invalid[u].is_none_or(|r| r.intersect(region.band).is_none())
                 })
                 .peekable();
@@ -349,8 +386,13 @@ impl MosaicFrontier {
         plan: &Plan,
         table: &impl StripProgress,
     ) -> Vec<Range<usize>> {
-        let tile = &self.dag.tiles()[t];
         let complete = self.strips_left(t, table) == 0;
+        if self.resumed[t] {
+            // The prefix was never observed in this query: this tile can
+            // neither certify coverage nor contribute valid cells to its layer.
+            return self.propagate(vec![(t, true, complete)], plan, table);
+        }
+        let tile = &self.dag.tiles()[t];
         let layer = self.layers.get_mut(&(tile.scene, tile.level));
         let mut invalid: Option<Rect> = None;
         // Search both ends of each row, including the last pixel of the last strip.

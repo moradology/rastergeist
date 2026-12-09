@@ -9,6 +9,8 @@ pub(crate) enum Target {
         camera: Camera3857,
         scenes: Vec<MosaicScene>,
         have: MosaicResidency,
+        /// Opacity of resident textures and the host's sampler state.
+        pixels: rg_mosaic::ResidentPixels,
     },
     Camera {
         analytics: bool,
@@ -289,6 +291,12 @@ pub(crate) struct ActiveQuery {
     pub(crate) warmup: Warmup,
     /// Host clock at submission, when the host supplies one.
     pub(crate) submitted_ms: Option<f64>,
+    /// Manifest tile id -> display rows the host already holds: a partial
+    /// prefix to resume, or the full height of a complete texture whose words
+    /// the host supplies for viewport analytics.
+    pub(crate) retained_rows: BTreeMap<u32, u32>,
+    /// The host supplies complete textures' words for viewport analytics.
+    pub(crate) resident_words: bool,
     pub(crate) phase: QueryPhase,
 }
 
@@ -724,6 +732,8 @@ impl Engine {
             stats,
             warmup: Warmup::Cold,
             submitted_ms: self.clock_ms,
+            retained_rows: BTreeMap::new(),
+            resident_words: self.resident_words,
             phase,
         });
         if self
@@ -1296,6 +1306,32 @@ impl Engine {
         analytics: bool,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
+        self.submit_native_mosaic_with_pixels(
+            scenes,
+            camera,
+            program,
+            have,
+            rg_mosaic::ResidentPixels::default(),
+            analytics,
+            histogram,
+        )
+    }
+
+    /// As [`Self::submit_native_mosaic_with_sketch`], with the opacity of
+    /// resident textures and the host's sampler state. Complete valid upper
+    /// textures then hide lower tiles entirely (incremental pan). With the
+    /// residency ledger in charge, `pixels.opaque` comes from the ledger.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_native_mosaic_with_pixels(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+        pixels: rg_mosaic::ResidentPixels,
+        analytics: bool,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
         let mut inputs: Vec<InputBinding> = Vec::new();
         for input in scenes
             .iter()
@@ -1320,6 +1356,7 @@ impl Engine {
                 camera,
                 scenes,
                 have,
+                pixels,
             },
         )
     }
@@ -1348,6 +1385,67 @@ impl Engine {
                 analytics: false,
             },
         )
+    }
+}
+
+/// Retained rows and resident analytics.
+impl Engine {
+    /// Without the residency ledger (planning-only hosts): declare that the
+    /// host already holds the first `rows` display rows of manifest tile
+    /// `tile` before the query is planned. A partial prefix is resumed; the
+    /// full height of a complete resident texture promises its words for
+    /// viewport analytics. With the ledger in charge it decides this itself.
+    pub fn resume_native_rows(&mut self, query: QueryId, tile: u32, rows: u32) -> bool {
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        if q.id != query
+            || !matches!(
+                q.phase,
+                QueryPhase::Discovering(_) | QueryPhase::Planning(_)
+            )
+            || rows == 0
+            || u64::from(tile) >= self.native_stats.tiles_visible
+        {
+            return false;
+        }
+        q.retained_rows.insert(tile, rows);
+        true
+    }
+
+    /// `[tile, first row, rows, width]` of the next resident R32UI strip the
+    /// host must supply for viewport analytics, if any.
+    pub fn resident_analytics_request(&self) -> Option<[u32; 4]> {
+        self.query
+            .as_ref()?
+            .phase
+            .run()?
+            .analytics
+            .native()?
+            .shadow_request(self.cfg.streaming_band_rows.max(1))
+    }
+
+    /// Supply the words of [`Self::resident_analytics_request`]. False (and
+    /// nothing changes) for a stale query or anything but the requested strip.
+    pub fn supply_resident_analytics(
+        &mut self,
+        query: QueryId,
+        tile: u32,
+        y: u32,
+        words: &[u32],
+    ) -> bool {
+        let band = self.cfg.streaming_band_rows.max(1);
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        let bins = q.output.histogram;
+        q.id == query
+            && q.phase
+                .run_mut()
+                .is_some_and(|run| match &mut run.analytics {
+                    Analytics::Native(hist) => hist.supply_shadow(band, bins, tile, y, words),
+                    _ => false,
+                })
     }
 }
 
@@ -1392,11 +1490,19 @@ impl Engine {
                 let group = self.residency.group(inputs);
                 *have = self.residency.have_single(group);
             }
-            Target::Mosaic { scenes, have, .. } => {
+            Target::Mosaic {
+                scenes,
+                have,
+                pixels,
+                ..
+            } => {
                 self.residency
                     .select_layer(true, inputs, programs, stretch, rgba);
                 let live = scenes.iter().map(|s| s.inputs.clone()).collect();
                 *have = self.residency.have_mosaic(&live);
+                // The ledger saw every strip of these textures: it certifies
+                // the ones without a single nodata texel.
+                pixels.opaque = self.residency.opaque_mosaic(&live);
             }
             _ => {}
         }

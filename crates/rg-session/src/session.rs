@@ -222,6 +222,7 @@ impl Session {
             Err(error) => return vec![Event::Rejected { error }],
         };
         let e = &mut self.engine;
+        e.set_resident_analytics(options.resident_analytics);
         let query = match prepared {
             Prepared::Window(spec) => e.submit(*spec),
             Prepared::Rgb {
@@ -252,11 +253,16 @@ impl Session {
                 program,
                 resident,
                 histogram,
-            } => e.submit_native_mosaic_with_sketch(
+            } => e.submit_native_mosaic_with_pixels(
                 scenes,
                 camera,
                 program,
                 resident,
+                rg_exec::ResidentPixels {
+                    // With the ledger in charge the engine certifies opacity itself.
+                    opaque: Default::default(),
+                    bilinear: !options.nearest_filter,
+                },
                 histogram.is_some(),
                 histogram,
             ),
@@ -352,6 +358,28 @@ impl Session {
                     used: self.arena_used() as u64,
                     peak: self.arena_peak() as u64,
                 })];
+            }
+            Cmd::ResidentStats => {
+                let s = self.engine.native_stats();
+                return vec![Event::Reply(Reply::ResidentStats([
+                    s.resident_tiles_skipped,
+                    s.resident_hidden_tiles,
+                    u64::from(s.filter_donors_omitted),
+                    s.retained_rows,
+                ]))];
+            }
+            Cmd::SupplyResidentAnalytics {
+                query,
+                tile,
+                y,
+                words,
+            } => {
+                if !self
+                    .engine
+                    .supply_resident_analytics(query, tile, y, &words)
+                {
+                    return rejected("stale resident analytics strip".into());
+                }
             }
             Cmd::CompletedNativeTiles { cap } => {
                 let mut ids = self.completed_native_tiles();
@@ -479,6 +507,19 @@ impl Session {
             let action = self.engine.poll(budget);
             let record = match action {
                 Action::Idle => PollRecord::idle(),
+                // A dispatch-only poll never asks the host for analytics work.
+                Action::Yield if budget.0 > 0 => match self.engine.resident_analytics_request() {
+                    Some(request) => PollRecord {
+                        tag: PollTag::ResidentAnalytics,
+                        query: self.query_hint(),
+                        payload: Payload::ResidentAnalytics(request),
+                    },
+                    None => PollRecord {
+                        tag: PollTag::Yield,
+                        query: self.query_hint(),
+                        payload: Payload::None,
+                    },
+                },
                 Action::Yield => PollRecord {
                     tag: PollTag::Yield,
                     query: self.query_hint(),

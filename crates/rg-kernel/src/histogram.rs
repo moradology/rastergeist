@@ -290,6 +290,19 @@ impl<'a> HistogramStrip<'a> {
         self.range::<true>(frame, reg, start, end);
     }
 
+    /// Count displayed R32UI words of a resident native tile (the host's
+    /// texture mirror). Encoded nodata decodes to +infinity and follows the
+    /// camera's finite-only validity, exactly as the evaluated strip would.
+    pub fn accumulate_r32ui(&mut self, words: &[u32]) {
+        let mut values = [0f32; 256];
+        for chunk in words.chunks(values.len()) {
+            for (dst, &word) in values.iter_mut().zip(chunk) {
+                *dst = f32::from_bits(word ^ rg_core::r32ui::XOR_MASK);
+            }
+            self.values::<false, false, true>(&values[..chunk.len()], &[]);
+        }
+    }
+
     /// Legacy output histograms include unmasked infinities.
     pub fn accumulate_non_camera(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
         self.range::<false>(frame, reg, start, end);

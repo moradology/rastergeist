@@ -20,10 +20,13 @@
 //! * `SKIP   id 0 0 0`        — an underlay record dropped to fit the budget;
 //! * `ALLOC  id group 0 0`    — manifest tile `id` gets a texture (and geometry
 //!   if its topology word changed); the tile is tagged `group` so later
-//!   `COMMIT`/`EVICT` can name it.
+//!   `COMMIT`/`EVICT` can name it;
+//! * `RESUME id rows 0 0`     — manifest tile `id` keeps the first `rows` rows
+//!   of its incomplete texture (retained from an earlier view); its strips
+//!   continue from there. Every other incomplete texture restarts at row 0.
 //!
 //! `group` is the ledger's binding-group id (one per scene in a mosaic, one for
-//! a single view). Commands are emitted as `COMMIT* EVICT* (SKIP|ALLOC)*`.
+//! a single view). Commands are emitted as `COMMIT* EVICT* (SKIP|ALLOC|RESUME)*`.
 use crate::residency::Decision;
 
 pub const MAGIC: u32 = 0x5247_4d33;
@@ -31,6 +34,7 @@ pub const OP_COMMIT: u32 = 1;
 pub const OP_EVICT: u32 = 2;
 pub const OP_SKIP: u32 = 3;
 pub const OP_ALLOC: u32 = 4;
+pub const OP_RESUME: u32 = 5;
 /// Words in the header before the commands.
 pub const HEADER_WORDS: usize = 3;
 pub const COMMAND_WORDS: usize = 5;
@@ -55,6 +59,7 @@ pub(crate) fn wrap(
             Decision::Evict(k) => [OP_EVICT, k.0.raw(), u32::from(k.1.ifd), k.1.tx, k.1.ty],
             Decision::Skip(id) => [OP_SKIP, *id, 0, 0, 0],
             Decision::Alloc(k) => [OP_ALLOC, id_of(k), k.0.raw(), 0, 0],
+            Decision::Resume(id, rows) => [OP_RESUME, *id, *rows, 0, 0],
         };
         cmd.into_iter().for_each(&mut word);
     }
