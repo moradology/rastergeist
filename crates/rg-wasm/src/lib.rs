@@ -13,8 +13,8 @@ use rg_exec::{
     StripData, Transport,
 };
 use rg_expr::{Expr, Program};
-use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
 use rg_geo::ReprojTarget;
+use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
 use rg_plan::InputBinding;
 
 /// Opaque handle to a Rastergeist `Engine` instance inside WASM linear memory.
@@ -55,24 +55,54 @@ impl EmitData {
     }
 }
 
+/// Unwrap an FFI buffer check, recording the error on the handle and returning `$ret`.
+macro_rules! ffi_or {
+    ($h:expr, $e:expr, $ret:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => {
+                $h.last_error = String::from(e);
+                return $ret;
+            }
+        }
+    };
+}
+
 /// Allocate `len` bytes in WASM linear memory for JS chunk ingest (`HEAPU8.set(chunk, ptr)`).
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_alloc(len: usize) -> *mut u8 {
     if len == 0 {
         return core::ptr::null_mut();
     }
-    let layout = Layout::from_size_align(len, 16).unwrap();
-    unsafe { alloc(layout) }
+    if len > isize::MAX as usize - 16 {
+        return core::ptr::null_mut();
+    }
+    match Layout::from_size_align(len, 16) {
+        // SAFETY: the layout has a non-zero size.
+        Ok(layout) => unsafe { alloc(layout) },
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Revision of the `rg_*` export ABI; hosts must refuse to run on a mismatch.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_abi_version() -> u32 {
+    1
 }
 
 /// Free a buffer previously allocated by `rg_alloc`.
+///
+/// # Safety
+/// `ptr` must come from `rg_alloc(len)` with the same `len` and not be freed twice.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_free(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn rg_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    let layout = Layout::from_size_align(len, 16).unwrap();
-    unsafe { dealloc(ptr, layout) };
+    if let Ok(layout) = Layout::from_size_align(len, 16) {
+        // SAFETY: caller contract — `ptr` was allocated by `rg_alloc(len)`.
+        unsafe { dealloc(ptr, layout) };
+    }
 }
 
 /// Create a new `Engine` with the specified `arena_bytes` ceiling and `streaming_band_rows`.
@@ -100,16 +130,24 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
 }
 
 /// Destroy an `Engine` handle.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_engine_free(handle: *mut EngineHandle) {
+pub unsafe extern "C" fn rg_engine_free(handle: *mut EngineHandle) {
     if !handle.is_null() {
         unsafe { drop(Box::from_raw(handle)) };
     }
 }
 
 /// Update the arena budget and streaming row-band height on a persistent `Engine`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_budget(
+pub unsafe extern "C" fn rg_set_budget(
     handle: *mut EngineHandle,
     arena_bytes: usize,
     streaming_band_rows: u32,
@@ -122,8 +160,12 @@ pub extern "C" fn rg_set_budget(
 }
 
 /// Cancel the active query on a persistent `Engine`, keeping completed blocks warm in cache.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_cancel_active(handle: *mut EngineHandle) {
+pub unsafe extern "C" fn rg_cancel_active(handle: *mut EngineHandle) {
     if handle.is_null() {
         return;
     }
@@ -132,8 +174,12 @@ pub extern "C" fn rg_cancel_active(handle: *mut EngineHandle) {
 }
 
 /// Detach query output and apply the engine-wide speculative drain limit.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_supersede_active(handle: *mut EngineHandle) {
+pub unsafe extern "C" fn rg_supersede_active(handle: *mut EngineHandle) {
     if let Some(h) = unsafe { handle.as_mut() } {
         h.engine.supersede_active();
     }
@@ -161,8 +207,12 @@ fn pick_ramp_for(h: &EngineHandle, ramp_kind: u32, vmin: f32, vmax: f32) -> Colo
 
 /// Install a custom 256×4 RGBA8 discrete palette on `handle` (selected via `ramp_kind = 6`).
 /// Passing null or `len != 1024` clears the custom palette and returns `0`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_custom_palette(
+pub unsafe extern "C" fn rg_set_custom_palette(
     handle: *mut EngineHandle,
     ptr: *const u8,
     len: usize,
@@ -175,7 +225,10 @@ pub extern "C" fn rg_set_custom_palette(
         h.custom_palette = None;
         return 0;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, 1024) };
+    let Ok(bytes) = (unsafe { ffi_bytes(ptr, 1024, 1) }) else {
+        h.custom_palette = None;
+        return 0;
+    };
     let mut lut = [[0u8; 4]; 256];
     for (i, px) in bytes.chunks_exact(4).enumerate() {
         lut[i] = [px[0], px[1], px[2], px[3]];
@@ -191,12 +244,18 @@ pub extern "C" fn rg_set_custom_palette(
 
 /// Write the 256 RGBA8 LUT entries for continuous ramps (0=Gray, 1=NDVI, 2=Viridis, 3=Magma)
 /// or discrete categorical palettes (4=NLCD, 5=ESA WorldCover).
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
+pub unsafe extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
     if kind > 5 || out_ptr.is_null() {
         return 0;
     }
-    pick_ramp(kind, 0.0, 1.0).fill_lut(unsafe { &mut *out_ptr.cast::<[u8; 1024]>() });
+    let mut lut = [0u8; 1024];
+    pick_ramp(kind, 0.0, 1.0).fill_lut(&mut lut);
+    unsafe { std::ptr::copy_nonoverlapping(lut.as_ptr(), out_ptr, lut.len()) };
     1024
 }
 
@@ -212,8 +271,12 @@ fn transport(connections: u32) -> Transport {
 /// Associate a source with an origin and update the shared pool's transport.
 /// `connections = 0` selects multiplexed HTTP/2+. Positive values set the HTTP/1
 /// connection limit. The current manual or adaptive coalescing policy is preserved.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_transport(
+pub unsafe extern "C" fn rg_set_transport(
     handle: *mut EngineHandle,
     source: u32,
     origin: u32,
@@ -226,8 +289,12 @@ pub extern "C" fn rg_set_transport(
 }
 
 /// Submit RTT and monotonic body timestamps (integer milliseconds) for a network response.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_observe_fetch(
+pub unsafe extern "C" fn rg_observe_fetch(
     handle: *mut EngineHandle,
     fetch_id: u64,
     rtt_ms: u32,
@@ -241,16 +308,24 @@ pub extern "C" fn rg_observe_fetch(
 }
 
 /// Resume adaptive coalescing using the registered transports and learned timings.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_use_adaptive_coalescing(handle: *mut EngineHandle) {
+pub unsafe extern "C" fn rg_use_adaptive_coalescing(handle: *mut EngineHandle) {
     if let Some(h) = unsafe { handle.as_mut() } {
         h.engine.use_adaptive_coalescing();
     }
 }
 
 /// Tune range coalescing, concurrency, and header probe size for HTTP/1.1 vs HTTP/2+ transports.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_coalescing(
+pub unsafe extern "C" fn rg_set_coalescing(
     handle: *mut EngineHandle,
     max_gap_bytes: u64,
     max_span_bytes: u64,
@@ -270,8 +345,16 @@ pub extern "C" fn rg_set_coalescing(
 }
 
 /// Select the tail budget for a physical GET once its transport is known.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_fetch_transport(handle: *mut EngineHandle, id: u64, multiplexed: bool) {
+pub unsafe extern "C" fn rg_set_fetch_transport(
+    handle: *mut EngineHandle,
+    id: u64,
+    multiplexed: bool,
+) {
     if let Some(h) = unsafe { handle.as_mut() } {
         let policy = if multiplexed {
             DrainPolicy::MULTIPLEXED
@@ -283,16 +366,24 @@ pub extern "C" fn rg_set_fetch_transport(handle: *mut EngineHandle, id: u64, mul
 }
 
 /// Enable or disable speculative background reads for the whole engine.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_draining_enabled(handle: *mut EngineHandle, enabled: bool) {
+pub unsafe extern "C" fn rg_set_draining_enabled(handle: *mut EngineHandle, enabled: bool) {
     if let Some(h) = unsafe { handle.as_mut() } {
         h.engine.set_draining_enabled(enabled);
     }
 }
 
 /// Submit a single-band streaming query (`ramp_kind`: 0=Gray, 1=RdYlGn, 2=Viridis, 3=Magma).
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_single_band(
+pub unsafe extern "C" fn rg_submit_single_band(
     handle: *mut EngineHandle,
     source_id: u32,
     ifd: u32,
@@ -333,8 +424,12 @@ pub extern "C" fn rg_submit_single_band(
 /// Submit an arbitrary expression compiled from compact binary IR (`rg_expr::Program::compile_ir`).
 /// `source_ids_ptr` points to `num_inputs` `u32` stable `SourceId`s (if null, falls back to `0..num_inputs`).
 /// Returns `QueryId` (`> 0`) on success, or `0` on compile error (inspectable via `rg_last_error_*`).
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_ir(
+pub unsafe extern "C" fn rg_submit_ir(
     handle: *mut EngineHandle,
     source_ids_ptr: *const u32,
     num_inputs: u32,
@@ -353,7 +448,7 @@ pub extern "C" fn rg_submit_ir(
         return 0;
     }
     let h = unsafe { &mut *handle };
-    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    let ir_bytes = ffi_or!(h, unsafe { ffi_bytes(ir_ptr, ir_len, 1) }, 0);
     let prog = match Program::compile_ir(ir_bytes) {
         Ok(p) => p,
         Err(e) => {
@@ -368,7 +463,12 @@ pub extern "C" fn rg_submit_ir(
                 format!("IR requires {n_in} inputs but only {num_inputs} source IDs were supplied");
             return 0;
         }
-        unsafe { core::slice::from_raw_parts(source_ids_ptr, num_inputs as usize).to_vec() }
+        ffi_or!(
+            h,
+            unsafe { ffi_slice(source_ids_ptr, num_inputs as usize) },
+            0
+        )
+        .to_vec()
     } else {
         (0..num_inputs.max(prog.num_inputs as u32)).collect()
     };
@@ -393,8 +493,12 @@ pub extern "C" fn rg_submit_ir(
 }
 
 /// Submit a 2-band separate-COG normalized difference query: `(b1 - b0) / (b1 + b0)`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_ndvi(
+pub unsafe extern "C" fn rg_submit_ndvi(
     handle: *mut EngineHandle,
     src_a: u32,
     src_b: u32,
@@ -432,16 +536,23 @@ pub extern "C" fn rg_submit_ndvi(
     qid.0
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_native_gpu_budget(handle: *mut EngineHandle, bytes: u32) {
+pub unsafe extern "C" fn rg_set_native_gpu_budget(handle: *mut EngineHandle, bytes: u32) {
     if let Some(h) = unsafe { handle.as_mut() } {
         h.engine.set_native_gpu_budget(u64::from(bytes));
     }
 }
 
 /// Configure viewport analytics for subsequent native camera submissions.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_native_histogram(
+pub unsafe extern "C" fn rg_set_native_histogram(
     handle: *mut EngineHandle,
     min: f32,
     max: f32,
@@ -454,8 +565,12 @@ pub extern "C" fn rg_set_native_histogram(
 
 /// Submit native TIFF tiles for a Mercator camera. Bindings are (source,band)
 /// pairs. Resident keys are (primary IFD,tx,ty) triples scoped to this layer.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_native_3857(
+pub unsafe extern "C" fn rg_submit_native_3857(
     handle: *mut EngineHandle,
     bindings: *const u32,
     n: u32,
@@ -485,7 +600,7 @@ pub extern "C" fn rg_submit_native_3857(
         h.last_error = "invalid native bindings, expression or resident list".into();
         return 0;
     }
-    let prog = match Program::compile_ir(unsafe { std::slice::from_raw_parts(ir, ir_len) }) {
+    let prog = match Program::compile_ir(ffi_or!(h, unsafe { ffi_bytes(ir, ir_len, 1) }, 0)) {
         Ok(p) if p.num_inputs as u32 <= n => p,
         Ok(_) => {
             h.last_error = "IR reads an unbound input".into();
@@ -497,7 +612,7 @@ pub extern "C" fn rg_submit_native_3857(
         }
     };
     let mut inputs = Vec::new();
-    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+    for pair in ffi_or!(h, unsafe { ffi_slice(bindings, n as usize * 2) }, 0).chunks_exact(2) {
         let Ok(band) = u16::try_from(pair[1]) else {
             h.last_error = "invalid band".into();
             return 0;
@@ -506,8 +621,7 @@ pub extern "C" fn rg_submit_native_3857(
     }
     let mut keys = Vec::new();
     if n_have > 0 {
-        for key in unsafe { std::slice::from_raw_parts(have, n_have as usize * 3) }.chunks_exact(3)
-        {
+        for key in ffi_or!(h, unsafe { ffi_slice(have, n_have as usize * 3) }, 0).chunks_exact(3) {
             let Ok(ifd) = u16::try_from(key[0]) else {
                 h.last_error = "invalid IFD".into();
                 return 0;
@@ -557,6 +671,22 @@ unsafe fn ffi_bytes<'a>(
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
+/// Typed variant of [`ffi_bytes`]: also rejects misaligned element pointers.
+///
+/// # Safety
+/// Same contract as [`ffi_bytes`] for `count * size_of::<T>()` bytes.
+unsafe fn ffi_slice<'a, T>(ptr: *const T, count: usize) -> Result<&'a [T], &'static str> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if !ptr.is_aligned() {
+        return Err("misaligned FFI buffer");
+    }
+    let bytes = unsafe { ffi_bytes(ptr.cast(), count, size_of::<T>()) }?;
+    // SAFETY: `ffi_bytes` validated non-null, size and range; alignment checked above.
+    Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), count) })
+}
+
 fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     bytes
         .chunks_exact(4)
@@ -581,9 +711,13 @@ fn tile_key(bytes: &[u8]) -> Result<(u16, u32, u32), &'static str> {
 /// Unflagged records remain exact-key residency only for unknown-validity data.
 /// Scalar expressions only (RGB mosaics are rejected by the client).
 /// Viewport analytics follow `rg_set_native_histogram`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn rg_submit_native_mosaic_3857(
+pub unsafe extern "C" fn rg_submit_native_mosaic_3857(
     handle: *mut EngineHandle,
     bindings: *const u32,
     n_bindings: u32,
@@ -703,7 +837,9 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
     })
 }
 
-fn compile_rgb_programs(
+/// # Safety
+/// Each non-null `ir_*` pointer must reference `ir_*_len` readable bytes.
+unsafe fn compile_rgb_programs(
     h: &mut EngineHandle,
     n: u32,
     ir_r: *const u8,
@@ -724,8 +860,8 @@ fn compile_rgb_programs(
         return None;
     }
     let compile_one = |ptr: *const u8, len: usize| -> Result<Program, String> {
-        let p = Program::compile_ir(unsafe { std::slice::from_raw_parts(ptr, len) })
-            .map_err(|e| e.to_string())?;
+        let p =
+            Program::compile_ir(unsafe { ffi_bytes(ptr, len, 1) }?).map_err(|e| e.to_string())?;
         if p.num_inputs as u32 > n {
             return Err("IR reads an unbound input".into());
         }
@@ -757,9 +893,13 @@ fn compile_rgb_programs(
 
 /// Submit 3-channel True-Color RGB native TIFF tiles (`PixelFormat::Rgba8`) for a Mercator camera.
 /// Bindings are `(source, band)` pairs. Resident keys are `(primary IFD, tx, ty)` triples.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn rg_submit_native_3857_rgb(
+pub unsafe extern "C" fn rg_submit_native_3857_rgb(
     handle: *mut EngineHandle,
     bindings: *const u32,
     n: u32,
@@ -794,12 +934,13 @@ pub extern "C" fn rg_submit_native_3857_rgb(
         h.last_error = "invalid native RGB bindings or resident list".into();
         return 0;
     }
-    let Some(progs) = compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len)
+    let Some(progs) =
+        (unsafe { compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len) })
     else {
         return 0;
     };
     let mut inputs = Vec::with_capacity(n as usize);
-    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+    for pair in ffi_or!(h, unsafe { ffi_slice(bindings, n as usize * 2) }, 0).chunks_exact(2) {
         let Ok(band) = u16::try_from(pair[1]) else {
             h.last_error = "invalid band".into();
             return 0;
@@ -808,8 +949,7 @@ pub extern "C" fn rg_submit_native_3857_rgb(
     }
     let mut keys = Vec::new();
     if n_have > 0 {
-        for key in unsafe { std::slice::from_raw_parts(have, n_have as usize * 3) }.chunks_exact(3)
-        {
+        for key in ffi_or!(h, unsafe { ffi_slice(have, n_have as usize * 3) }, 0).chunks_exact(3) {
             let Ok(ifd) = u16::try_from(key[0]) else {
                 h.last_error = "invalid IFD".into();
                 return 0;
@@ -835,9 +975,13 @@ pub extern "C" fn rg_submit_native_3857_rgb(
 
 /// Submit a 3-channel True-Color RGB reprojected Web Mercator (`EPSG:3857`) viewport query.
 /// Bindings are `(source, band)` pairs.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn rg_submit_viewport_3857_rgb(
+pub unsafe extern "C" fn rg_submit_viewport_3857_rgb(
     handle: *mut EngineHandle,
     bindings: *const u32,
     n: u32,
@@ -877,12 +1021,13 @@ pub extern "C" fn rg_submit_viewport_3857_rgb(
         h.last_error = "invalid RGB EPSG:3857 viewport bounds, dimensions, or bindings".into();
         return 0;
     }
-    let Some(progs) = compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len)
+    let Some(progs) =
+        (unsafe { compile_rgb_programs(h, n, ir_r, ir_r_len, ir_g, ir_g_len, ir_b, ir_b_len) })
     else {
         return 0;
     };
     let mut inputs = Vec::with_capacity(n as usize);
-    for pair in unsafe { std::slice::from_raw_parts(bindings, n as usize * 2) }.chunks_exact(2) {
+    for pair in ffi_or!(h, unsafe { ffi_slice(bindings, n as usize * 2) }, 0).chunks_exact(2) {
         let Ok(band) = u16::try_from(pair[1]) else {
             h.last_error = "invalid band".into();
             return 0;
@@ -937,8 +1082,12 @@ pub extern "C" fn rg_submit_viewport_3857_rgb(
 
 /// Declare host-visible row frontiers [manifest tile, contiguous ready rows].
 /// Complete R32UI entries opt into clipped analytics using the host's word mirror.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_native_row_frontiers(
+pub unsafe extern "C" fn rg_native_row_frontiers(
     handle: *mut EngineHandle,
     query: u32,
     entries: *const u32,
@@ -961,8 +1110,12 @@ pub extern "C" fn rg_native_row_frontiers(
 }
 
 /// Write [tile, first row, row count, width] after rg_poll returns 8.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_resident_analytics_request(
+pub unsafe extern "C" fn rg_resident_analytics_request(
     handle: *const EngineHandle,
     out: *mut u32,
 ) -> bool {
@@ -979,8 +1132,11 @@ pub extern "C" fn rg_resident_analytics_request(
     true
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_supply_resident_analytics(
+pub unsafe extern "C" fn rg_supply_resident_analytics(
     handle: *mut EngineHandle,
     query: u32,
     tile: u32,
@@ -1002,8 +1158,12 @@ pub extern "C" fn rg_supply_resident_analytics(
 }
 
 /// Query-local tile IDs safe to retain when interrupting a partial generation.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_native_completed_tiles(
+pub unsafe extern "C" fn rg_native_completed_tiles(
     handle: *const EngineHandle,
     out: *mut u32,
     cap: usize,
@@ -1025,20 +1185,31 @@ pub extern "C" fn rg_native_completed_tiles(
 }
 
 /// Manifest storage remains valid until the next native view or engine destruction.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_native_view_ptr(handle: *const EngineHandle) -> *const u8 {
+pub unsafe extern "C" fn rg_native_view_ptr(handle: *const EngineHandle) -> *const u8 {
     unsafe { handle.as_ref() }.map_or(std::ptr::null(), |h| h.view.as_ptr())
 }
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_native_view_len(handle: *const EngineHandle) -> usize {
+pub unsafe extern "C" fn rg_native_view_len(handle: *const EngineHandle) -> usize {
     unsafe { handle.as_ref() }.map_or(0, |h| h.view.len())
 }
 
 /// Load only the TIFF headers of `n` sources (`u32` IDs at `source_ids_ptr`), fetching no pixel
 /// blocks. Cancels the active query. Poll until `3 = Done` (or a negative failure code), then read
 /// each footprint with `rg_source_bounds_3857`. Returns the probe `QueryId`, or `0` on bad arguments.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_probe(
+pub unsafe extern "C" fn rg_submit_probe(
     handle: *mut EngineHandle,
     source_ids_ptr: *const u32,
     n: u32,
@@ -1050,7 +1221,7 @@ pub extern "C" fn rg_submit_probe(
         h.last_error = "probe needs 1..=256 source IDs".into();
         return 0;
     }
-    let ids: Vec<SourceId> = unsafe { std::slice::from_raw_parts(source_ids_ptr, n as usize) }
+    let ids: Vec<SourceId> = ffi_or!(h, unsafe { ffi_slice(source_ids_ptr, n as usize) }, 0)
         .iter()
         .map(|&id| SourceId(id))
         .collect();
@@ -1067,8 +1238,12 @@ pub extern "C" fn rg_submit_probe(
 /// `x` is unwrapped across the antimeridian with the footprint center in `[-π·R, π·R)`, so
 /// `min_x`/`max_x` may extend past `±20037508.34`. Returns `1` on success, `0` (leaving the
 /// output untouched) if metadata is not loaded yet or the CRS/geotransform is missing or invalid.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_source_bounds_3857(
+pub unsafe extern "C" fn rg_source_bounds_3857(
     handle: *mut EngineHandle,
     source_id: u32,
     out_f64_6: *mut f64,
@@ -1109,8 +1284,12 @@ pub extern "C" fn rg_source_bounds_3857(
 /// footprint and its covering blocks are resident (including nodata pixels, distinguished by
 /// `valid == 0.0`). Returns `0`, leaving the output untouched, when outside the footprint,
 /// metadata is missing, or no block is cached.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_inspect_3857(
+pub unsafe extern "C" fn rg_inspect_3857(
     handle: *mut EngineHandle,
     x_3857: f64,
     y_3857: f64,
@@ -1136,16 +1315,24 @@ pub extern "C" fn rg_inspect_3857(
 
 /// Painter index of the mosaic scene behind the last successful `rg_inspect_3857`
 /// (0 for a single layer).
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_inspect_scene(handle: *const EngineHandle) -> u32 {
+pub unsafe extern "C" fn rg_last_inspect_scene(handle: *const EngineHandle) -> u32 {
     unsafe { handle.as_ref() }.map_or(0, |h| h.last_inspect_scene)
 }
 
 /// Submit a continuous Web Mercator (`EPSG:3857`) reprojected viewport query with automatic
 /// cross-CRS overview selection (`IfdChoice::Auto`) and binary IR expression.
 /// `resample_mode`: `0 = Nearest`, `1 = Bilinear`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_viewport_3857(
+pub unsafe extern "C" fn rg_submit_viewport_3857(
     handle: *mut EngineHandle,
     source_ids_ptr: *const u32,
     num_inputs: u32,
@@ -1162,29 +1349,36 @@ pub extern "C" fn rg_submit_viewport_3857(
     ir_ptr: *const u8,
     ir_len: usize,
 ) -> u32 {
-    rg_submit_viewport_3857_with_bands(
-        handle,
-        source_ids_ptr,
-        num_inputs,
-        min_x,
-        min_y,
-        max_x,
-        max_y,
-        width,
-        height,
-        resample_mode,
-        vmin,
-        vmax,
-        ramp_kind,
-        ir_ptr,
-        ir_len,
-        std::ptr::null(),
-    )
+    // SAFETY: forwards this export's caller contract unchanged.
+    unsafe {
+        rg_submit_viewport_3857_with_bands(
+            handle,
+            source_ids_ptr,
+            num_inputs,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            width,
+            height,
+            resample_mode,
+            vmin,
+            vmax,
+            ramp_kind,
+            ir_ptr,
+            ir_len,
+            std::ptr::null(),
+        )
+    }
 }
 
 /// Band-aware viewport submission. A null bands pointer selects band zero in each source.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_viewport_3857_with_bands(
+pub unsafe extern "C" fn rg_submit_viewport_3857_with_bands(
     handle: *mut EngineHandle,
     source_ids_ptr: *const u32,
     num_inputs: u32,
@@ -1218,7 +1412,7 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
         h.last_error = "invalid EPSG:3857 viewport bounds or dimensions".to_string();
         return 0;
     }
-    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    let ir_bytes = ffi_or!(h, unsafe { ffi_bytes(ir_ptr, ir_len, 1) }, 0);
     let prog = match Program::compile_ir(ir_bytes) {
         Ok(p) => p,
         Err(e) => {
@@ -1236,14 +1430,16 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
             format!("IR requires {n_in} inputs but only {num_inputs} source IDs were supplied");
         return 0;
     }
+    let source_ids = ffi_or!(h, unsafe { ffi_slice(source_ids_ptr, n_in) }, 0);
+    let bands = if bands_ptr.is_null() {
+        None
+    } else {
+        Some(ffi_or!(h, unsafe { ffi_slice(bands_ptr, n_in) }, 0))
+    };
     let mut inputs = Vec::with_capacity(n_in);
-    for i in 0..n_in {
-        let source = SourceId(unsafe { *source_ids_ptr.add(i) });
-        let band = if bands_ptr.is_null() {
-            0
-        } else {
-            unsafe { *bands_ptr.add(i) }
-        };
+    for (i, &src_id) in source_ids.iter().enumerate() {
+        let source = SourceId(src_id);
+        let band = bands.map_or(0, |b| b[i]);
         let Ok(band) = u16::try_from(band) else {
             h.last_error = "invalid band".into();
             return 0;
@@ -1306,8 +1502,12 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
 
 /// Submit a standard Web Mercator XYZ/TMS tile (`z/x/y`, `tms_flip = 1` for bottom-origin TMS).
 /// Thin wrapper over `cogzilla_raster::tile_bounds_3857` + `rg_submit_viewport_3857`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_submit_xyz_tile(
+pub unsafe extern "C" fn rg_submit_xyz_tile(
     handle: *mut EngineHandle,
     source_ids_ptr: *const u32,
     num_inputs: u32,
@@ -1349,28 +1549,35 @@ pub extern "C" fn rg_submit_xyz_tile(
         x,
         y: y_xyz,
     });
-    rg_submit_viewport_3857(
-        handle,
-        source_ids_ptr,
-        num_inputs,
-        min_x,
-        min_y,
-        max_x,
-        max_y,
-        tile_size,
-        tile_size,
-        resample_mode,
-        vmin,
-        vmax,
-        ramp_kind,
-        ir_ptr,
-        ir_len,
-    )
+    // SAFETY: forwards this export's caller contract unchanged.
+    unsafe {
+        rg_submit_viewport_3857(
+            handle,
+            source_ids_ptr,
+            num_inputs,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            tile_size,
+            tile_size,
+            resample_mode,
+            vmin,
+            vmax,
+            ramp_kind,
+            ir_ptr,
+            ir_len,
+        )
+    }
 }
 
 /// Read the resolved IFD index chosen by the planner for the last completed query.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_resolved_ifd(handle: *const EngineHandle) -> u32 {
+pub unsafe extern "C" fn rg_last_resolved_ifd(handle: *const EngineHandle) -> u32 {
     if handle.is_null() {
         return 0;
     }
@@ -1384,8 +1591,12 @@ pub extern "C" fn rg_last_resolved_ifd(handle: *const EngineHandle) -> u32 {
 
 /// Validate HTTP response headers (`status`, `range_start`, `has_range_start`).
 /// Returns `0` if accepted, `-1` if rejected.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_response_begin(
+pub unsafe extern "C" fn rg_response_begin(
     handle: *mut EngineHandle,
     fetch_id: u64,
     status: u32,
@@ -1418,8 +1629,12 @@ pub extern "C" fn rg_response_begin(
 
 /// Ingest a chunk of bytes from a `ReadableStream` directly into the engine's streaming decoder.
 /// Returns `0` on success, `-1` on error.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_ingest_bytes(
+pub unsafe extern "C" fn rg_ingest_bytes(
     handle: *mut EngineHandle,
     fetch_id: u64,
     ptr: *const u8,
@@ -1429,11 +1644,7 @@ pub extern "C" fn rg_ingest_bytes(
         return -1;
     }
     let h = unsafe { &mut *handle };
-    let slice = if len == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(ptr, len) }
-    };
+    let slice = ffi_or!(h, unsafe { ffi_bytes(ptr, len, 1) }, -1);
     match h.engine.ingest_bytes(FetchId(fetch_id), slice) {
         Ok(()) => 0,
         Err(e) => {
@@ -1444,14 +1655,26 @@ pub extern "C" fn rg_ingest_bytes(
 }
 
 /// Number of bytes at the current fetch cursor attributable to the active query.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_foreground_bytes(handle: *const EngineHandle, id: u64, len: usize) -> usize {
+pub unsafe extern "C" fn rg_foreground_bytes(
+    handle: *const EngineHandle,
+    id: u64,
+    len: usize,
+) -> usize {
     unsafe { handle.as_ref() }.map_or(0, |h| h.engine.foreground_bytes(FetchId(id), len))
 }
 
 /// Signal fetch completion (`ok != 0`) or failure (`ok == 0`).
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_fetch_end(handle: *mut EngineHandle, fetch_id: u64, ok: u32) {
+pub unsafe extern "C" fn rg_fetch_end(handle: *mut EngineHandle, fetch_id: u64, ok: u32) {
     if handle.is_null() {
         return;
     }
@@ -1467,8 +1690,12 @@ pub extern "C" fn rg_fetch_end(handle: *mut EngineHandle, fetch_id: u64, ok: u32
 /// Fail an in-flight fetch with a host-supplied UTF-8 reason (for example a
 /// header or idle-body timeout), so the query's error names the actual cause
 /// instead of the generic `host fetch failed`. Invalid UTF-8 is replaced.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_fetch_fail(
+pub unsafe extern "C" fn rg_fetch_fail(
     handle: *mut EngineHandle,
     fetch_id: u64,
     msg: *const u8,
@@ -1490,8 +1717,12 @@ pub extern "C" fn rg_fetch_fail(
 
 /// Release an emitted fragment buffer after rendering completes, recycling its backing Vec
 /// back into the engine's fragment buffer pool.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
+pub unsafe extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
     if handle.is_null() {
         return;
     }
@@ -1508,8 +1739,12 @@ pub extern "C" fn rg_release_frag(handle: *mut EngineHandle, token: u64) {
 
 /// Poll the engine by up to `work_budget` deterministic units.
 /// Return codes: `0 = Idle`, `1 = Fetch`, `2 = Emit`, `3 = Done`, `4 = Yield`, `5 = Cancel`, `6 = NativeView`, `7 = NativeStrip`, `8 = ResidentAnalytics`, `-1 = Failed`, `-2 = GridMismatch`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
+pub unsafe extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
     if handle.is_null() {
         return -1;
     }
@@ -1605,8 +1840,15 @@ pub extern "C" fn rg_poll(handle: *mut EngineHandle, work_budget: u64) -> i32 {
 }
 
 /// Read the last `Fetch` (or `Cancel`) descriptor into `out_u64_4`: `[fetch_id, source_id, offset, len]`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_fetch_info(handle: *const EngineHandle, out_u64_4: *mut u64) -> u32 {
+pub unsafe extern "C" fn rg_last_fetch_info(
+    handle: *const EngineHandle,
+    out_u64_4: *mut u64,
+) -> u32 {
     if handle.is_null() || out_u64_4.is_null() {
         return 0;
     }
@@ -1623,8 +1865,12 @@ pub extern "C" fn rg_last_fetch_info(handle: *const EngineHandle, out_u64_4: *mu
 }
 
 /// Zero-copy pointer into WASM linear memory for the last emitted fragment's pixel bytes.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_emit_ptr(handle: *const EngineHandle) -> *const u8 {
+pub unsafe extern "C" fn rg_last_emit_ptr(handle: *const EngineHandle) -> *const u8 {
     if handle.is_null() {
         return core::ptr::null();
     }
@@ -1634,8 +1880,11 @@ pub extern "C" fn rg_last_emit_ptr(handle: *const EngineHandle) -> *const u8 {
         .map_or(core::ptr::null(), |e| e.data.bytes().as_ptr())
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_emit_len(handle: *const EngineHandle) -> usize {
+pub unsafe extern "C" fn rg_last_emit_len(handle: *const EngineHandle) -> usize {
     if handle.is_null() {
         return 0;
     }
@@ -1645,8 +1894,11 @@ pub extern "C" fn rg_last_emit_len(handle: *const EngineHandle) -> usize {
         .map_or(0, |e| e.data.bytes().len())
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut u32) -> u64 {
+pub unsafe extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut u32) -> u64 {
     if handle.is_null() || out_xywh.is_null() {
         return 0;
     }
@@ -1665,8 +1917,12 @@ pub extern "C" fn rg_last_emit_rect(handle: *const EngineHandle, out_xywh: *mut 
 
 /// Write [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format].
 /// Native Mesh format 3 (R32UI) carries one aligned little-endian u32 per texel.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u32) -> u64 {
+pub unsafe extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u32) -> u64 {
     if handle.is_null() || out.is_null() {
         return 0;
     }
@@ -1684,8 +1940,12 @@ pub extern "C" fn rg_last_native_strip(handle: *const EngineHandle, out: *mut u3
 }
 
 /// Number of mosaic display tiles satisfied by current resident GPU textures.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_resident_tiles_skipped(handle: *const EngineHandle) -> u32 {
+pub unsafe extern "C" fn rg_resident_tiles_skipped(handle: *const EngineHandle) -> u32 {
     unsafe { handle.as_ref() }.map_or(0, |h| {
         h.engine
             .native_stats()
@@ -1695,8 +1955,12 @@ pub extern "C" fn rg_resident_tiles_skipped(handle: *const EngineHandle) -> u32 
 }
 
 /// Subset of resident skips established by coverage from a higher painter layer.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_resident_hidden_tiles(handle: *const EngineHandle) -> u32 {
+pub unsafe extern "C" fn rg_resident_hidden_tiles(handle: *const EngineHandle) -> u32 {
     unsafe { handle.as_ref() }.map_or(0, |h| {
         h.engine
             .native_stats()
@@ -1706,14 +1970,22 @@ pub extern "C" fn rg_resident_hidden_tiles(handle: *const EngineHandle) -> u32 {
 }
 
 /// Whether enabling bilinear filtering needs a new camera plan for donor tiles.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_resident_filter_refresh(handle: *const EngineHandle) -> u32 {
+pub unsafe extern "C" fn rg_resident_filter_refresh(handle: *const EngineHandle) -> u32 {
     unsafe { handle.as_ref() }.is_some_and(|h| h.engine.native_stats().filter_donors_omitted) as u32
 }
 
 /// Write the twelve original live counters, preserving the existing array ABI.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_native_stats(handle: *const EngineHandle, out_u64_12: *mut u64) -> u32 {
+pub unsafe extern "C" fn rg_native_stats(handle: *const EngineHandle, out_u64_12: *mut u64) -> u32 {
     if handle.is_null() || out_u64_12.is_null() {
         return 0;
     }
@@ -1740,8 +2012,12 @@ pub extern "C" fn rg_native_stats(handle: *const EngineHandle, out_u64_12: *mut 
 
 /// Read completion stats into `out_u64_8`:
 /// `[bytes_meta, bytes_blocks, total_planned_bytes, first_emit_bytes, units_emitted, blocks_fetched, http_fetches, peak_arena_bytes]`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_stats(handle: *const EngineHandle, out_u64_8: *mut u64) -> u32 {
+pub unsafe extern "C" fn rg_last_stats(handle: *const EngineHandle, out_u64_8: *mut u64) -> u32 {
     if handle.is_null() || out_u64_8.is_null() {
         return 0;
     }
@@ -1769,8 +2045,12 @@ pub extern "C" fn rg_last_stats(handle: *const EngineHandle, out_u64_8: *mut u64
 
 /// Set the host's monotonic clock (`performance.now()` in milliseconds). The engine only
 /// stamps `QueryStats::timeline` with it; scheduling never reads time.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_set_clock_ms(handle: *mut EngineHandle, now_ms: f64) {
+pub unsafe extern "C" fn rg_set_clock_ms(handle: *mut EngineHandle, now_ms: f64) {
     if handle.is_null() {
         return;
     }
@@ -1780,8 +2060,12 @@ pub extern "C" fn rg_set_clock_ms(handle: *mut EngineHandle, now_ms: f64) {
 /// Read the last completed query's host-clock milestones into `out_f64_3`:
 /// `[first_emit_ms, coarse_coverage_ms, complete_ms]`, each relative to submission and
 /// `NaN` when it does not apply or no clock was set.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_timeline(handle: *const EngineHandle, out_f64_3: *mut f64) -> u32 {
+pub unsafe extern "C" fn rg_last_timeline(handle: *const EngineHandle, out_f64_3: *mut f64) -> u32 {
     if handle.is_null() || out_f64_3.is_null() {
         return 0;
     }
@@ -1798,8 +2082,15 @@ pub extern "C" fn rg_last_timeline(handle: *const EngineHandle, out_f64_3: *mut 
 
 /// Read the last completed query's early-stop counters into `out_u64_6`:
 /// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled, partial_refetches]`.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_early_stop(handle: *const EngineHandle, out_u64_6: *mut u64) -> u32 {
+pub unsafe extern "C" fn rg_last_early_stop(
+    handle: *const EngineHandle,
+    out_u64_6: *mut u64,
+) -> u32 {
     if handle.is_null() || out_u64_6.is_null() {
         return 0;
     }
@@ -1825,8 +2116,12 @@ pub extern "C" fn rg_last_early_stop(handle: *const EngineHandle, out_u64_6: *mu
 }
 
 /// Copy final histogram bin counts (`u32`) into `out_bins` (up to `max_bins`). Returns number of bins written.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_histogram(
+pub unsafe extern "C" fn rg_last_histogram(
     handle: *const EngineHandle,
     out_bins: *mut u32,
     max_bins: usize,
@@ -1851,8 +2146,15 @@ pub extern "C" fn rg_last_histogram(
 }
 
 /// Last completed native viewport. An empty viewport has counts of zero and NaN statistics.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_sketch_summary(handle: *const EngineHandle, out_f64_10: *mut f64) -> u32 {
+pub unsafe extern "C" fn rg_last_sketch_summary(
+    handle: *const EngineHandle,
+    out_f64_10: *mut f64,
+) -> u32 {
     let Some(sketch) =
         (unsafe { handle.as_ref() }).and_then(|h| h.last_stats.as_ref()?.sketch.as_ref())
     else {
@@ -1882,8 +2184,12 @@ pub extern "C" fn rg_last_sketch_summary(handle: *const EngineHandle, out_f64_10
 }
 
 /// Copy a re-binned view of the completed sketch into caller-owned aligned u32 storage.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_sketch_rebin(
+pub unsafe extern "C" fn rg_last_sketch_rebin(
     handle: *const EngineHandle,
     vmin: f32,
     vmax: f32,
@@ -1898,37 +2204,51 @@ pub extern "C" fn rg_last_sketch_rebin(
     if out_ptr.is_null() || !out_ptr.is_aligned() || max_bins as usize > isize::MAX as usize / 4 {
         return 0;
     }
-    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, max_bins as usize) };
+    let n = max_bins as usize;
+    unsafe { std::ptr::write_bytes(out_ptr, 0, n) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, n) };
     sketch.rebin(vmin, vmax, out);
     max_bins
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_arena_used(handle: *const EngineHandle) -> usize {
+pub unsafe extern "C" fn rg_arena_used(handle: *const EngineHandle) -> usize {
     if handle.is_null() {
         return 0;
     }
     unsafe { (&*handle).engine.arena_used() }
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_arena_peak(handle: *const EngineHandle) -> usize {
+pub unsafe extern "C" fn rg_arena_peak(handle: *const EngineHandle) -> usize {
     if handle.is_null() {
         return 0;
     }
     unsafe { (&*handle).engine.arena_peak() }
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_error_ptr(handle: *const EngineHandle) -> *const u8 {
+pub unsafe extern "C" fn rg_last_error_ptr(handle: *const EngineHandle) -> *const u8 {
     if handle.is_null() {
         return core::ptr::null();
     }
     unsafe { (&*handle).last_error.as_ptr() }
 }
 
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_last_error_len(handle: *const EngineHandle) -> usize {
+pub unsafe extern "C" fn rg_last_error_len(handle: *const EngineHandle) -> usize {
     if handle.is_null() {
         return 0;
     }
@@ -1961,33 +2281,61 @@ mod mosaic_ffi_tests {
         bytes[ir..ir + 12].copy_from_slice(&[1, 0, 0, 1, 0, 0, 128, 63, 0, 0, 0, 0]);
         let base = bytes.as_mut_ptr();
         let submit = |n_bindings, count_ptr| {
-            rg_submit_native_mosaic_3857(
-                handle,
-                base.wrapping_add(pairs).cast(),
-                n_bindings,
-                count_ptr,
-                1,
-                base.wrapping_add(bounds).cast(),
-                0.,
-                0.,
-                1.,
-                1.,
-                1,
-                1,
-                base.wrapping_add(ir),
-                12,
-                base.wrapping_add(have).cast(),
-                1,
-            )
+            // SAFETY: all pointers address `storage`, which outlives the closure.
+            unsafe {
+                rg_submit_native_mosaic_3857(
+                    handle,
+                    base.wrapping_add(pairs).cast(),
+                    n_bindings,
+                    count_ptr,
+                    1,
+                    base.wrapping_add(bounds).cast(),
+                    0.,
+                    0.,
+                    1.,
+                    1.,
+                    1,
+                    1,
+                    base.wrapping_add(ir),
+                    12,
+                    base.wrapping_add(have).cast(),
+                    1,
+                )
+            }
         };
         let count_ptr = base.wrapping_add(counts).cast();
         assert_ne!(submit(2, count_ptr), 0);
-        assert_eq!(rg_poll(handle, u64::MAX), 6); // empty manifest without metadata GET
+        assert_eq!(unsafe { rg_poll(handle, u64::MAX) }, 6); // empty manifest without metadata GET
         assert_eq!(submit(1, count_ptr), 0);
         assert_eq!(submit(2, std::ptr::null()), 0);
         unsafe { base.add(have).write(1) }; // refers to a scene beyond the end
         assert_eq!(submit(2, count_ptr), 0);
         assert!(unsafe { ffi_bytes(base, usize::MAX, 4) }.is_err());
-        rg_engine_free(handle);
+        unsafe { rg_engine_free(handle) };
+    }
+
+    #[test]
+    fn abi_version_is_one() {
+        assert_eq!(rg_abi_version(), 1);
+    }
+
+    #[test]
+    fn alloc_rejects_zero_and_oversized_lengths_without_panicking() {
+        assert!(rg_alloc(0).is_null());
+        assert!(rg_alloc(usize::MAX).is_null());
+        assert!(rg_alloc(isize::MAX as usize).is_null());
+        let p = rg_alloc(64);
+        assert!(!p.is_null());
+        // SAFETY: `p` came from `rg_alloc(64)`.
+        unsafe { rg_free(p, 64) };
+    }
+
+    #[test]
+    fn free_null_and_invalid_lengths_are_no_ops() {
+        // SAFETY: null pointers are explicitly accepted.
+        unsafe {
+            rg_free(std::ptr::null_mut(), 0);
+            rg_free(std::ptr::null_mut(), usize::MAX);
+        }
     }
 }

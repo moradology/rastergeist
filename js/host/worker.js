@@ -692,6 +692,8 @@ function uploadFragment(x, y, w, h, ptr, len) {
   }
 }
 
+// Keep in sync with `RG_ABI_VERSION` in `crates/rg-wasm/src/lib.rs`.
+const EXPECTED_WASM_ABI_VERSION = 1;
 let wasmPromise = null;
 function ensureWasm() {
   if (!wasmPromise) {
@@ -700,6 +702,12 @@ function ensureWasm() {
       const resp = await fetch(wasmUrl);
       const { instance } = await WebAssembly.instantiateStreaming(resp, {});
       const ex = instance.exports;
+      const abi = ex.rg_abi_version?.();
+      if (abi !== EXPECTED_WASM_ABI_VERSION) {
+        throw new Error(
+          `rg_wasm ABI mismatch: expected ${EXPECTED_WASM_ABI_VERSION}, got ${abi ?? "none"} (rebuild rg_wasm.wasm)`
+        );
+      }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const fPtr = ex.rg_alloc(32);
       const rPtr = ex.rg_alloc(40);
@@ -1175,7 +1183,12 @@ self.onmessage = async (ev) => {
         restoreContext();
       });
     }
-    await ensureWasm();
+    try {
+      await ensureWasm();
+    } catch (e) {
+      self.postMessage({ type: "error", message: "Init failed: " + (e?.message || e) });
+      return;
+    }
     reportReady("ready");
     return;
   }
@@ -1596,6 +1609,7 @@ function runQuery(msg, filterUpgrade = false) {
         throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
       }
       const pPtr = wasm.rg_alloc(1024);
+      if (!pPtr) throw Error("Failed to allocate custom palette buffer");
       try {
         new Uint8Array(memory.buffer, pPtr, 1024).set(msg.paletteBytes);
         if (wasm.rg_set_custom_palette(handle, pPtr, 1024) !== 1024) {

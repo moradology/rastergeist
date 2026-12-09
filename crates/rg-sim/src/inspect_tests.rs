@@ -10,8 +10,8 @@ use rg_exec::{
 };
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
-use rg_kernel::ResampleMode;
 use rg_geo::Camera3857;
+use rg_kernel::ResampleMode;
 use rg_plan::InputBinding;
 
 const SIZE: u32 = 512;
@@ -467,65 +467,68 @@ fn fitted_native_camera_streams_whole_footprint_and_inspects_finest_resident_ifd
 
 #[test]
 fn wasm_abi_probe_bounds_and_inspect_round_trip() {
-    use rg_wasm::*;
-    let c = &CASES[0];
-    let bytes = cog_bytes(c.epsg, case_bbox(c), 0, false);
-    let expected: SourceBounds3857 = footprint_3857(&parse_cog(&bytes).unwrap()).unwrap();
+    // SAFETY: every pointer below is a live local buffer or the handle from `rg_engine_new`.
+    unsafe {
+        use rg_wasm::*;
+        let c = &CASES[0];
+        let bytes = cog_bytes(c.epsg, case_bbox(c), 0, false);
+        let expected: SourceBounds3857 = footprint_3857(&parse_cog(&bytes).unwrap()).unwrap();
 
-    let h = rg_engine_new(16 << 20, 16);
-    let mut out = [f64::NAN; 6];
-    let mut ins = [f64::NAN; 10];
-    assert_eq!(
-        rg_source_bounds_3857(h, 7, out.as_mut_ptr()),
-        0,
-        "metadata not loaded yet"
-    );
-    assert_eq!(rg_inspect_3857(h, 0.0, 0.0, ins.as_mut_ptr()), 0);
-    assert!(
-        out.iter().chain(&ins).all(|v| v.is_nan()),
-        "0 leaves the output untouched"
-    );
-    assert_eq!(rg_submit_probe(h, std::ptr::null(), 1), 0);
+        let h = rg_engine_new(16 << 20, 16);
+        let mut out = [f64::NAN; 6];
+        let mut ins = [f64::NAN; 10];
+        assert_eq!(
+            rg_source_bounds_3857(h, 7, out.as_mut_ptr()),
+            0,
+            "metadata not loaded yet"
+        );
+        assert_eq!(rg_inspect_3857(h, 0.0, 0.0, ins.as_mut_ptr()), 0);
+        assert!(
+            out.iter().chain(&ins).all(|v| v.is_nan()),
+            "0 leaves the output untouched"
+        );
+        assert_eq!(rg_submit_probe(h, std::ptr::null(), 1), 0);
 
-    let ids = [7u32];
-    assert!(rg_submit_probe(h, ids.as_ptr(), 1) > 0);
-    let mut info = [0u64; 4];
-    let mut done = false;
-    for _ in 0..64 {
-        match rg_poll(h, u64::MAX) {
-            1 => {
-                assert_eq!(rg_last_fetch_info(h, info.as_mut_ptr()), 1);
-                let [fid, src, off, len] = info;
-                assert_eq!(src, 7);
-                let end = (off + len).min(bytes.len() as u64) as usize;
-                assert_eq!(rg_response_begin(h, fid, 206, 1, off), 0);
-                let chunk = &bytes[off as usize..end];
-                assert_eq!(rg_ingest_bytes(h, fid, chunk.as_ptr(), chunk.len()), 0);
-                rg_fetch_end(h, fid, 1);
+        let ids = [7u32];
+        assert!(rg_submit_probe(h, ids.as_ptr(), 1) > 0);
+        let mut info = [0u64; 4];
+        let mut done = false;
+        for _ in 0..64 {
+            match rg_poll(h, u64::MAX) {
+                1 => {
+                    assert_eq!(rg_last_fetch_info(h, info.as_mut_ptr()), 1);
+                    let [fid, src, off, len] = info;
+                    assert_eq!(src, 7);
+                    let end = (off + len).min(bytes.len() as u64) as usize;
+                    assert_eq!(rg_response_begin(h, fid, 206, 1, off), 0);
+                    let chunk = &bytes[off as usize..end];
+                    assert_eq!(rg_ingest_bytes(h, fid, chunk.as_ptr(), chunk.len()), 0);
+                    rg_fetch_end(h, fid, 1);
+                }
+                3 => {
+                    done = true;
+                    break;
+                }
+                0 | 4 | 5 => {}
+                code => panic!("unexpected poll code {code}"),
             }
-            3 => {
-                done = true;
-                break;
-            }
-            0 | 4 | 5 => {}
-            code => panic!("unexpected poll code {code}"),
         }
+        assert!(done, "probe must complete");
+        assert_eq!(rg_source_bounds_3857(h, 7, out.as_mut_ptr()), 1);
+        assert_eq!(out, expected.to_array());
+        let (cx, cy) = ((out[0] + out[2]) * 0.5, (out[1] + out[3]) * 0.5);
+        assert_eq!(
+            rg_inspect_3857(h, cx, cy, ins.as_mut_ptr()),
+            0,
+            "no pixel blocks were fetched"
+        );
+        assert_eq!(
+            rg_source_bounds_3857(std::ptr::null_mut(), 7, out.as_mut_ptr()),
+            0
+        );
+        assert_eq!(rg_inspect_3857(h, cx, cy, std::ptr::null_mut()), 0);
+        rg_engine_free(h);
     }
-    assert!(done, "probe must complete");
-    assert_eq!(rg_source_bounds_3857(h, 7, out.as_mut_ptr()), 1);
-    assert_eq!(out, expected.to_array());
-    let (cx, cy) = ((out[0] + out[2]) * 0.5, (out[1] + out[3]) * 0.5);
-    assert_eq!(
-        rg_inspect_3857(h, cx, cy, ins.as_mut_ptr()),
-        0,
-        "no pixel blocks were fetched"
-    );
-    assert_eq!(
-        rg_source_bounds_3857(std::ptr::null_mut(), 7, out.as_mut_ptr()),
-        0
-    );
-    assert_eq!(rg_inspect_3857(h, cx, cy, std::ptr::null_mut()), 0);
-    rg_engine_free(h);
 }
 
 #[test]
