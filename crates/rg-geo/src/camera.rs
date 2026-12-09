@@ -548,10 +548,28 @@ pub fn plan_native_view_with_residency(
     .map(|(view, _, _, _)| view)
 }
 
-/// Upper mosaic layers which can hide, or still need gutter taps from, a lower tile.
-pub(super) enum Occlusion {
-    Resident,
-    Planned,
+/// Why upper mosaic layers hide a lower tile.
+#[derive(Clone, Copy)]
+pub(super) struct Occlusion {
+    /// Complete resident upper textures (rather than planned geometry) hide it.
+    pub resident: bool,
+    /// Only a proof padded in planned camera pixels hides it, which holds
+    /// only while the host draws at least `MOSAIC_MIN_DRAW_FRACTION` of the
+    /// planned camera size.
+    pub screen: bool,
+    /// A planned coarse upper tile on the same registration hides it, so the
+    /// coarse level alone still paints this location.
+    pub coarse: bool,
+}
+
+/// A bilinear gutter a kept tile could read from a hidden neighbour.
+pub(super) enum Gutter {
+    /// The neighbour's texels are sampled by visible fragments.
+    Needed,
+    /// Every consumer lies inside upper coverage padded in camera pixels.
+    Covered,
+    /// No triangle of the kept tile touches the gutter band.
+    Unused,
 }
 
 /// Savings and potential bilinear donors on the finally selected geometry.
@@ -559,6 +577,10 @@ pub(super) enum Occlusion {
 pub(super) struct ResidentSkips {
     pub tiles: usize,
     pub filter_donors: bool,
+    /// Some tile, or a gutter it needs, is omitted only by a camera-pixel proof.
+    pub screen: bool,
+    /// Some coarse tile is omitted on evidence the coarse level does not paint.
+    pub coarse_holes: bool,
 }
 
 impl ResidentSkips {
@@ -566,6 +588,8 @@ impl ResidentSkips {
         Self {
             tiles: self.tiles + other.tiles,
             filter_donors: self.filter_donors || other.filter_donors,
+            screen: self.screen || other.screen,
+            coarse_holes: self.coarse_holes || other.coarse_holes,
         }
     }
 }
@@ -573,7 +597,7 @@ impl ResidentSkips {
 pub(super) trait MeshOcclusion {
     fn hidden(&self, tile: &TileMesh) -> Option<Occlusion>;
     fn resident_gutters(&self) -> bool;
-    fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool;
+    fn gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> Gutter;
 }
 
 // Ranks index compatible IFDs from fine to coarse. Return their actual
@@ -643,6 +667,10 @@ pub(super) fn plan_native_view_from_rank(
                 occlusion,
             )
         };
+        // Every underlay tile hidden: the fine-only fallback must still report
+        // how (a camera-pixel proof needs the floor; fine evidence is a hole
+        // in the coarse level).
+        let hidden_underlay = Cell::new(ResidentSkips::default());
         let build_pair = |underlay| -> Result<_, PlanError> {
             let Some((fine, cells, fine_skipped)) =
                 build_level(*idx, MeshLevel::Fine, true, gpu_bytes)?
@@ -656,6 +684,11 @@ pub(super) fn plan_native_view_from_rank(
                 return Ok(None);
             };
             if tiles.is_empty() {
+                hidden_underlay.set(ResidentSkips {
+                    screen: coarse_skipped.screen,
+                    coarse_holes: coarse_skipped.coarse_holes,
+                    ..ResidentSkips::default()
+                });
                 return Ok(None);
             }
             tiles.extend(fine);
@@ -672,7 +705,7 @@ pub(super) fn plan_native_view_from_rank(
                 let Some(fine) = build_level(*idx, MeshLevel::Fine, false, gpu_bytes)? else {
                     continue;
                 };
-                (fine.0, fine.1, fine.2, ResidentSkips::default())
+                (fine.0, fine.1, fine.2, hidden_underlay.get())
             }
             Err(err) => return Err(err),
         };
@@ -781,6 +814,10 @@ fn level_meshes(
         let mut err = 0f64;
         let mut bytes = 0;
         let mut resident_skips = BTreeSet::new();
+        // Every hidden tile and the proof that hides it.
+        let mut omitted = BTreeMap::new();
+        // Hidden neighbours whose gutter consumers only a camera-pixel proof hides.
+        let mut covered_gutters = BTreeSet::new();
         let mut filter_donors = false;
         let build = |tx: u32, ty: u32| {
             let x = tx * ifd.tile_width;
@@ -806,9 +843,10 @@ fn level_meshes(
                 // tolerance of this tessellation, including hidden tiles.
                 err = err.max(m.refinement_error);
                 if let Some(reason) = occlusion.and_then(|c| c.hidden(&m)) {
-                    if matches!(reason, Occlusion::Resident) {
+                    if reason.resident {
                         resident_skips.insert((tx, ty));
                     }
+                    omitted.insert((tx, ty), reason);
                     continue;
                 }
                 bytes += m.gpu_bytes();
@@ -838,20 +876,29 @@ fn level_meshes(
                             filter_donors = true;
                             continue;
                         }
-                        if !kept.contains(&(x, y))
-                            && regions
+                        if kept.contains(&(x, y))
+                            || !regions
                                 .iter()
                                 .any(|(xs, ys)| xs.contains(&x) && ys.contains(&y))
-                            && c.needs_gutter(t, dx, dy)
                         {
-                            kept.insert((x, y));
-                            gutters.insert((x, y));
+                            continue;
+                        }
+                        match c.gutter(t, dx, dy) {
+                            Gutter::Needed => {
+                                kept.insert((x, y));
+                                gutters.insert((x, y));
+                            }
+                            Gutter::Covered => {
+                                covered_gutters.insert((x, y));
+                            }
+                            Gutter::Unused => {}
                         }
                     }
                 }
             }
             for (x, y) in gutters {
                 resident_skips.remove(&(x, y));
+                omitted.remove(&(x, y));
                 if let Some(mut m) = build(x, y)? {
                     m.level = role;
                     bytes += m.gpu_bytes();
@@ -866,6 +913,9 @@ fn level_meshes(
         // Prefer the tighter refinement target while preserving the public
         // quarter-pixel contract at the finest supported shared grid.
         if err <= mesh::TARGET_ERROR_PX || (cells == 32 && err <= 0.25) {
+            // A kept tile's gutter consumers are hidden only by upper fine
+            // coverage padded in camera pixels, and its neighbour is omitted.
+            let covered_gap = covered_gutters.iter().any(|k| omitted.contains_key(k));
             let [cx, cy] = mix(
                 [camera.bounds[0], camera.bounds[1]],
                 [camera.bounds[2], camera.bounds[3]],
@@ -888,6 +938,11 @@ fn level_meshes(
                 ResidentSkips {
                     tiles: resident_skips.len(),
                     filter_donors,
+                    screen: omitted.values().any(|o: &Occlusion| o.screen) || covered_gap,
+                    // A coarse preview paints no fine coverage: a gutter only
+                    // it hides would expose a missing bilinear tap.
+                    coarse_holes: role == MeshLevel::Underlay
+                        && (omitted.values().any(|o: &Occlusion| !o.coarse) || covered_gap),
                 },
             )));
         }

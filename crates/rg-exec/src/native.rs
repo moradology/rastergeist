@@ -52,6 +52,15 @@ pub struct NativeStats {
     /// Lower display tiles culled by higher resident pixels, excluding exact-key hits.
     pub resident_hidden_tiles: u64,
     pub filter_donors_omitted: bool,
+    /// The published mosaic manifest needs the drawable floor
+    /// (`rg_geo::MOSAIC_MIN_DRAW_FRACTION`): a tile is omitted, or may be
+    /// cancelled, only by a proof padded in planned camera pixels. While its
+    /// overlap DAG is still being built this is conservatively true; it only
+    /// ever drops to false afterwards, never rises, for the same manifest.
+    pub mosaic_needs_draw_floor: bool,
+    /// Painting only the published mosaic's coarse tiles leaves no hole where
+    /// a coarse tile was omitted on fine evidence (`MosaicLayout::coarse_preview`).
+    pub mosaic_coarse_preview: bool,
 }
 
 /// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.

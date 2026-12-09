@@ -216,30 +216,101 @@ struct SceneView {
     weight: f64,
 }
 
+/// A planned upper tile on a lower tile's registration (IFD and tile key).
+/// Ordered so the strongest witness is the maximum: exact, then coarse.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Witness {
+    /// Both meshes have the same packed origin and outline, so they cover the
+    /// same fragments at any drawable size. Otherwise paired and fine-only
+    /// plans (or different grids) may chord a curved boundary differently,
+    /// within both meshes' projection error: a proof padded in camera pixels.
+    exact: bool,
+    /// The witness is a coarse tile, which a coarse-only preview also paints.
+    coarse: bool,
+}
+
+/// Directed boundary edges of a mesh, keyed by packed vertex bits.
+fn outline(m: &TileMesh) -> BTreeSet<([u32; 4], [u32; 4])> {
+    let key = |i: u16| {
+        let v = m.vertices[usize::from(i)];
+        [v.off_hi[0], v.off_hi[1], v.off_lo[0], v.off_lo[1]].map(f32::to_bits)
+    };
+    let mut edges = BTreeSet::new();
+    for &[i, j, k] in m.indices.as_chunks::<3>().0 {
+        for (a, b) in [(i, j), (j, k), (k, i)] {
+            let (a, b) = (key(a), key(b));
+            if !edges.remove(&(b, a)) {
+                edges.insert((a, b));
+            }
+        }
+    }
+    edges
+}
+
+/// Two meshes with the same packed origin and outline rasterize the same
+/// fragments, whatever their interior triangulation or level.
+fn same_outline(a: &TileMesh, b: &TileMesh) -> bool {
+    a.origin.map(f64::to_bits) == b.origin.map(f64::to_bits) && outline(a) == outline(b)
+}
+
 impl SceneView {
-    /// An opaque upper scene hides a lower tile its fine coverage certifies,
-    /// or a lower tile on the same pixel-edge grid that it also plans (a fine
-    /// upper hides either level; a coarse upper only a coarse lower). Equal
+    /// An opaque upper scene hides a lower tile on the same pixel-edge grid
+    /// that it also plans (a fine upper hides either level; a coarse upper only
+    /// a coarse lower), or a lower tile its fine coverage certifies. Equal
     /// footprints may still be tessellated differently (paired underlay
-    /// perimeters), so compare registration rather than packed vertices.
+    /// perimeters, or another grid size), so registration is exact only for
+    /// an identical outline; otherwise it pads by the meshes' error, as
+    /// coverage pads by a planned camera pixel.
     fn occludes(
         &self,
         tile: &TileMesh,
         same_grid: bool,
         camera: Camera3857,
         analytics: bool,
-    ) -> bool {
-        self.coverage.as_ref().is_some_and(|c| {
-            (!analytics && c.covers(&self.view, camera::footprint_bounds(tile, camera)))
-                || (same_grid
-                    && self.view.tiles.iter().any(|upper| {
-                        // Settled frames draw no underlays: a coarse upper
-                        // cannot hide a fine lower.
-                        (upper.level == MeshLevel::Fine || tile.level == MeshLevel::Underlay)
-                            && (upper.tile.primary_ifd, upper.tile.tx, upper.tile.ty)
-                                == (tile.tile.primary_ifd, tile.tile.tx, tile.tile.ty)
-                    }))
-        })
+    ) -> Option<camera::Occlusion> {
+        let c = self.coverage.as_ref()?;
+        let planned = |screen, coarse| camera::Occlusion {
+            resident: false,
+            screen,
+            coarse,
+        };
+        if let Some(w) = self.registered_witness(tile, same_grid) {
+            return Some(planned(!w.exact, w.exact && w.coarse));
+        }
+        (!analytics && c.covers(&self.view, camera::footprint_bounds(tile, camera)))
+            .then(|| planned(true, false))
+    }
+
+    /// The strongest tile this opaque scene plans on the lower tile's
+    /// registration that hides it. Settled frames draw no underlays: a coarse
+    /// upper cannot hide a fine lower. A witness with another outline counts
+    /// (as a padded proof) only while both meshes' errors fit one camera pixel.
+    fn registered_witness(&self, tile: &TileMesh, same_grid: bool) -> Option<Witness> {
+        if !same_grid || self.coverage.is_none() {
+            return None;
+        }
+        let key = (tile.tile.primary_ifd, tile.tile.tx, tile.tile.ty);
+        let mut best = None;
+        for upper in &self.view.tiles {
+            if (upper.tile.primary_ifd, upper.tile.tx, upper.tile.ty) != key {
+                continue;
+            }
+            let coarse = match (upper.level, tile.level) {
+                (MeshLevel::Underlay, MeshLevel::Underlay) => true,
+                (MeshLevel::Fine, _) => false,
+                _ => continue,
+            };
+            let exact = same_outline(upper, tile);
+            if !exact && upper.error + tile.error >= 1. {
+                continue;
+            }
+            let w = Witness { exact, coarse };
+            best = best.max(Some(w));
+            if exact && coarse {
+                break;
+            }
+        }
+        best
     }
 }
 
@@ -300,69 +371,122 @@ struct UpperViews<'a> {
     analytics: bool,
 }
 
+impl UpperViews<'_> {
+    /// The best exact registration witness among upper scenes: `Some(true)`
+    /// for a coarse one, which the coarse level alone also paints. Witnesses
+    /// with another outline are padded proofs and never qualify.
+    fn exact_witness(&self, tile: &TileMesh) -> Option<bool> {
+        let mut witness = None;
+        for (s, &same) in self.upper.iter().zip(&self.same) {
+            match s.registered_witness(tile, same) {
+                Some(Witness {
+                    exact: true,
+                    coarse: true,
+                }) => return Some(true),
+                Some(Witness { exact: true, .. }) => witness = Some(false),
+                _ => {}
+            }
+        }
+        witness
+    }
+
+    /// Prefer exact (and coarse) registration witnesses to a camera-pixel
+    /// proof, so the drawable floor and coarse preview are needed only when
+    /// no other proof hides the tile.
+    fn strongest(&self, tile: &TileMesh, found: camera::Occlusion) -> camera::Occlusion {
+        if !found.screen && (found.coarse || tile.level == MeshLevel::Fine) {
+            return found;
+        }
+        match self.exact_witness(tile) {
+            Some(coarse) => camera::Occlusion {
+                screen: false,
+                coarse: coarse || found.coarse,
+                ..found
+            },
+            None => found,
+        }
+    }
+
+    fn resident_occlusion(&self, tile: &TileMesh) -> Option<camera::Occlusion> {
+        let resident = |screen| camera::Occlusion {
+            resident: true,
+            screen,
+            coarse: false,
+        };
+        let grid = self.lower_grids.get(tile.tile.primary_ifd).ok()?;
+        let mut proof = (!self.analytics)
+            .then(|| RectangleProof::new(tile, self.lower_grids.cog, grid, self.camera));
+        let lower_step = std::cell::OnceCell::new();
+        for (i, scene) in self.upper.iter().enumerate() {
+            let Some(footprint) = &scene.resident else {
+                continue;
+            };
+            if !(self.common_crs[i] && footprint.at_least_as_fine(grid)) {
+                let min = lower_step.get_or_init(|| resident::mesh_steps(tile).map(|s| s.0));
+                if !min
+                    .zip(footprint.max_texel_step(&scene.view))
+                    .is_some_and(|(min, max)| max <= min)
+                {
+                    continue;
+                }
+            }
+            if self.common_crs[i] && footprint.coincides(&scene.view, tile, grid) {
+                return Some(resident(false));
+            }
+            // Analytics requires exact native-center ownership (half-open
+            // native predicates and exact forward projections). Never drop
+            // analytics work based on closed-rectangle unions or sampled
+            // mesh.error curved footprints. Both display proofs below pad
+            // by planned camera pixels.
+            if let Some(proof) = &mut proof {
+                if footprint.interior_covers(&scene.view, proof.footprint) {
+                    return Some(resident(true));
+                }
+                for rect in &footprint.rectangles {
+                    if proof.add(rect) {
+                        return Some(resident(true));
+                    }
+                }
+            }
+        }
+        proof.is_some_and(|p| p.complete()).then(|| resident(true))
+    }
+}
+
 impl camera::MeshOcclusion for UpperViews<'_> {
     fn hidden(&self, tile: &TileMesh) -> Option<camera::Occlusion> {
         // Only complete, currently drawable fine textures of higher painter layers
         // can satisfy another layer. An underlay can never hide a zoom upgrade.
-        if self.has_resident
-            && let Ok(grid) = self.lower_grids.get(tile.tile.primary_ifd)
-        {
-            let mut proof = (!self.analytics)
-                .then(|| RectangleProof::new(tile, self.lower_grids.cog, grid, self.camera));
-            let lower_step = std::cell::OnceCell::new();
-            for (i, scene) in self.upper.iter().enumerate() {
-                let Some(footprint) = &scene.resident else {
-                    continue;
-                };
-                if !(self.common_crs[i] && footprint.at_least_as_fine(grid)) {
-                    let min = lower_step.get_or_init(|| resident::mesh_steps(tile).map(|s| s.0));
-                    if !min
-                        .zip(footprint.max_texel_step(&scene.view))
-                        .is_some_and(|(min, max)| max <= min)
-                    {
-                        continue;
-                    }
-                }
-                if self.common_crs[i] && footprint.coincides(&scene.view, tile, grid) {
-                    return Some(camera::Occlusion::Resident);
-                }
-                // Analytics requires exact native-center ownership (half-open
-                // native predicates and exact forward projections). Never drop
-                // analytics work based on closed-rectangle unions or sampled
-                // mesh.error curved footprints.
-                if let Some(proof) = &mut proof {
-                    if footprint.interior_covers(&scene.view, proof.footprint) {
-                        return Some(camera::Occlusion::Resident);
-                    }
-                    for rect in &footprint.rectangles {
-                        if proof.add(rect) {
-                            return Some(camera::Occlusion::Resident);
-                        }
-                    }
-                }
-            }
-            if proof.is_some_and(|p| p.complete()) {
-                return Some(camera::Occlusion::Resident);
-            }
-        }
-        self.upper
-            .iter()
-            .zip(&self.same)
-            .any(|(s, &same)| s.occludes(tile, same, self.camera, self.analytics))
-            .then_some(camera::Occlusion::Planned)
+        let found = self
+            .has_resident
+            .then(|| self.resident_occlusion(tile))
+            .flatten()
+            .or_else(|| {
+                self.upper
+                    .iter()
+                    .zip(&self.same)
+                    .find_map(|(s, &same)| s.occludes(tile, same, self.camera, self.analytics))
+            })?;
+        Some(self.strongest(tile, found))
     }
 
     fn resident_gutters(&self) -> bool {
         self.bilinear
     }
 
-    fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool {
-        gutter_footprint(tile, dx, dy).is_some_and(|b| {
-            !self
-                .upper
-                .iter()
-                .any(|s| s.coverage.as_ref().is_some_and(|c| c.covers(&s.view, b)))
-        })
+    fn gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> camera::Gutter {
+        match gutter_footprint(tile, dx, dy) {
+            None => camera::Gutter::Unused,
+            Some(b)
+                if self
+                    .upper
+                    .iter()
+                    .any(|s| s.coverage.as_ref().is_some_and(|c| c.covers(&s.view, b))) =>
+            {
+                camera::Gutter::Covered
+            }
+            Some(_) => camera::Gutter::Needed,
+        }
     }
 }
 
@@ -766,6 +890,11 @@ impl MosaicFit {
         } in self.views
         {
             skips = skips.merge(skipped);
+            // A coarse-only preview paints nothing of a scene that keeps fine
+            // tiles without any underlay (no coarser IFD, or a fine-only
+            // fallback): a lower scene's coarse tile would show in its place.
+            let level = |l| v.tiles.iter().any(|m| m.level == l);
+            skips.coarse_holes |= level(MeshLevel::Fine) && !level(MeshLevel::Underlay);
             view.proj_points += v.proj_points;
             view.max_err_micro_px = view.max_err_micro_px.max(v.max_err_micro_px);
             view.row_streaming &= v.row_streaming;
@@ -783,6 +912,8 @@ impl MosaicFit {
             resolved,
             resident_skipped: skips.tiles,
             filter_donors_omitted: skips.filter_donors,
+            needs_draw_floor: skips.screen,
+            coarse_preview: !skips.coarse_holes,
         }
     }
 }
@@ -803,6 +934,18 @@ pub struct MosaicLayout {
     pub resident_skipped: usize,
     /// A live nearest-to-bilinear style change needs a new gutter plan.
     pub filter_donors_omitted: bool,
+    /// Some tile (or a bilinear gutter a kept tile reads) is omitted only by
+    /// a proof padded in planned camera pixels. Hosts must then draw at least
+    /// 1/[`MOSAIC_MIN_DRAW_FRACTION`] of the planned camera size on each axis.
+    /// Exact registration and bit-identical resident geometry need no floor.
+    /// Dynamic overlap cancellation is reported separately
+    /// ([`OverlapDag::needs_draw_floor`]).
+    pub needs_draw_floor: bool,
+    /// No coarse tile is omitted on evidence other than a planned coarse tile
+    /// of a higher scene on the same registration. Painting only the coarse
+    /// level (a preview below the floor) then leaves no hole where a hidden
+    /// coarse tile relied on fine pixels. Overlap DAGs never cancel coarse tiles.
+    pub coarse_preview: bool,
     pub view: NativeView,
     /// Painter index of each manifest tile.
     pub scene_ids: Vec<usize>,
@@ -851,6 +994,8 @@ impl MosaicLayout {
                 scene_ids: vec![],
                 resident_skipped: 0,
                 filter_donors_omitted: false,
+                needs_draw_floor: false,
+                coarse_preview: true,
                 resolved: BTreeMap::new(),
             },
         );
@@ -1071,8 +1216,8 @@ impl MosaicMasks {
             proj_points: 0,
         };
         let range = self.tile..(self.tile + MASK_TILES_PER_STEP).min(view.tiles.len());
-        let step = camera::clip_masks_range(&mut view, self.camera, cog, range.clone())
-            .and_then(|scene| {
+        let step = camera::clip_masks_range(&mut view, self.camera, cog, range.clone()).and_then(
+            |scene| {
                 scene
                     .into_iter()
                     .zip(&view.tiles[range.clone()])
@@ -1080,7 +1225,8 @@ impl MosaicMasks {
                         (self.exclude)(mask, mesh, cog, view.resolved_ifd, self.camera, &uppers)
                     })
                     .collect::<Result<Vec<_>, _>>()
-            });
+            },
+        );
         self.layout.view.proj_points += view.proj_points;
         self.last_cost = tiles_area(&view.tiles[range.clone()]);
         self.parts[self.group].1 = view.tiles;
@@ -1162,6 +1308,298 @@ mod tests {
             })
             .build();
         CogIndexBuilder::from_ifd(ifd).epsg(epsg).build()
+    }
+
+    /// Opaque single-band 3857 raster with one 2x overview, north-west corner
+    /// `corner`, `size` px at `res` units/px, square `tile` px tiles.
+    fn pyramid(corner: [f64; 2], size: u32, tile: u32, res: f64) -> CogIndex {
+        raster(3857, corner, size, tile, res, 2)
+    }
+
+    /// As [`pyramid`], in `epsg` with `levels` IFDs (each a 2x overview).
+    fn raster(
+        epsg: u16,
+        corner: [f64; 2],
+        size: u32,
+        tile: u32,
+        res: f64,
+        levels: u32,
+    ) -> CogIndex {
+        let level = |size: u32, res: f64| {
+            // Every tile present: no sparse (zero offset or length) tile.
+            let n = size.div_ceil(tile).pow(2) as usize;
+            IfdMetaBuilder::new(size, size)
+                .tile_size(tile, tile)
+                .offsets_and_counts(vec![4096; n], vec![128; n])
+                .sample_type(cogzilla_raster::SampleType::Uint16)
+                .pixel_to_crs(Affine2D {
+                    a: res,
+                    b: 0.,
+                    c: corner[0],
+                    d: 0.,
+                    e: -res,
+                    f: corner[1],
+                })
+                .build()
+        };
+        let ifds = (0..levels)
+            .map(|l| level(size >> l, res * f64::from(1u32 << l)))
+            .collect();
+        CogIndexBuilder::from_ifds(ifds).epsg(epsg).build()
+    }
+
+    /// Plan opaque, identity-band scenes (bottom to top) without analytics, so
+    /// the planner may hide lower tiles statically.
+    fn opaque_layout(cogs: Vec<CogIndex>, camera: Camera3857) -> MosaicLayout {
+        fit_layout(cogs, camera, false)
+    }
+
+    /// As [`opaque_layout`], driving a [`MosaicFit`] with viewport `analytics`.
+    fn fit_layout(cogs: Vec<CogIndex>, camera: Camera3857, analytics: bool) -> MosaicLayout {
+        let sources: BTreeMap<_, _> = cogs
+            .into_iter()
+            .enumerate()
+            .map(|(id, cog)| (SourceId(id as u32), cog))
+            .collect();
+        let scenes: Vec<_> = sources
+            .keys()
+            .map(|&source| MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            })
+            .collect();
+        assert!(sources.values().all(opaque));
+        let mut fit = MosaicFit::new(&scenes, camera, 1 << 30, true)
+            .unwrap()
+            .with_analytics(analytics);
+        while !fit.advance(&sources, &scenes, &Default::default()).unwrap() {}
+        fit.finish()
+    }
+
+    const FLOOR_CAMERA: Camera3857 = Camera3857 {
+        bounds: [-4., -4., 68., 68.],
+        width: 72,
+        height: 72,
+    };
+
+    fn levels(layout: &MosaicLayout, scene: usize) -> Vec<MeshLevel> {
+        layout
+            .view
+            .tiles
+            .iter()
+            .zip(&layout.scene_ids)
+            .filter_map(|(m, &id)| (id == scene).then_some(m.level))
+            .collect()
+    }
+
+    #[test]
+    fn disjoint_and_identical_scenes_need_no_draw_floor() {
+        // Disjoint footprints hide nothing.
+        let disjoint = opaque_layout(
+            vec![
+                pyramid([0., 64.], 64, 16, 1.),
+                pyramid([200., 64.], 64, 16, 1.),
+            ],
+            Camera3857 {
+                bounds: [-4., -4., 268., 68.],
+                width: 272,
+                height: 72,
+            },
+        );
+        assert!(levels(&disjoint, 0).contains(&MeshLevel::Fine));
+        assert!(!disjoint.needs_draw_floor);
+        assert!(disjoint.coarse_preview);
+        // Identical grids: every lower tile is hidden by an upper tile on the
+        // same registration (fine by fine, coarse by coarse). Exact at any
+        // drawable size, and the upper coarse level paints where the lower's was.
+        let identical = opaque_layout(
+            vec![
+                pyramid([0., 64.], 64, 16, 1.),
+                pyramid([0., 64.], 64, 16, 1.),
+            ],
+            FLOOR_CAMERA,
+        );
+        assert!(
+            levels(&identical, 0).is_empty(),
+            "the lower scene is fully hidden"
+        );
+        assert!(levels(&identical, 1).contains(&MeshLevel::Underlay));
+        assert!(!identical.needs_draw_floor);
+        assert!(identical.coarse_preview);
+    }
+
+    #[test]
+    fn padded_screen_coverage_needs_the_draw_floor_and_voids_the_coarse_preview() {
+        // A finer upper grid offset by half a pixel covers the left half of
+        // the lower raster. Only the camera-pixel-padded coverage proof hides
+        // lower tiles, coarse ones included, on fine evidence.
+        let layout = opaque_layout(
+            vec![
+                pyramid([0., 64.], 64, 16, 1.),
+                pyramid([-8.5, 72.5], 98, 14, 0.5),
+            ],
+            FLOOR_CAMERA,
+        );
+        let lower = levels(&layout, 0);
+        assert!(lower.contains(&MeshLevel::Fine) && lower.contains(&MeshLevel::Underlay));
+        assert!(lower.len() < 16 + 4, "no lower tile hidden: {lower:?}");
+        assert!(layout.needs_draw_floor);
+        assert!(!layout.coarse_preview);
+        // Viewport analytics never drop tiles on padded proofs. (The upper
+        // scene plans its coarsest IFD, without an underlay, so its coarse
+        // level still cannot preview it.)
+        let analytics = fit_layout(
+            vec![
+                pyramid([0., 64.], 64, 16, 1.),
+                pyramid([-8.5, 72.5], 98, 14, 0.5),
+            ],
+            FLOOR_CAMERA,
+            true,
+        );
+        assert!(!levels(&analytics, 1).contains(&MeshLevel::Underlay));
+        assert!(!analytics.needs_draw_floor);
+        assert!(!analytics.coarse_preview);
+    }
+
+    #[test]
+    fn a_wholly_hidden_coarse_level_still_voids_the_coarse_preview() {
+        // The upper scene covers the entire lower raster: every lower tile is
+        // hidden, so its fine-only fallback plan has no coarse tile at all.
+        let layout = opaque_layout(
+            vec![
+                pyramid([0., 64.], 64, 16, 1.),
+                pyramid([-16.5, 80.5], 196, 14, 0.5),
+            ],
+            Camera3857 {
+                bounds: [-8., -8., 72., 72.],
+                width: 80,
+                height: 80,
+            },
+        );
+        assert!(levels(&layout, 0).is_empty(), "{:?}", levels(&layout, 0));
+        assert!(layout.needs_draw_floor);
+        assert!(!layout.coarse_preview);
+    }
+
+    /// Hides every underlay tile for one reason and no fine tile.
+    struct HideUnderlays(camera::Occlusion);
+
+    impl camera::MeshOcclusion for HideUnderlays {
+        fn hidden(&self, tile: &TileMesh) -> Option<camera::Occlusion> {
+            (tile.level == MeshLevel::Underlay).then_some(self.0)
+        }
+        fn resident_gutters(&self) -> bool {
+            true
+        }
+        fn gutter(&self, _: &TileMesh, _: i32, _: i32) -> camera::Gutter {
+            camera::Gutter::Unused
+        }
+    }
+
+    #[test]
+    fn a_wholly_hidden_underlay_keeps_its_screen_bit_in_the_fine_only_fallback() {
+        // Every coarse tile is hidden, so the pair falls back to a fine-only
+        // plan. How the coarse tiles were hidden still constrains the host:
+        // a camera-pixel proof needs the floor (needs_draw_floor), fine
+        // evidence voids the coarse preview.
+        let sources = BTreeMap::from([(SourceId(0), pyramid([0., 64.], 64, 16, 1.))]);
+        let inputs = [InputBinding::auto(SourceId(0), 0)];
+        let plan = |screen, coarse| {
+            let hide = HideUnderlays(camera::Occlusion {
+                resident: false,
+                screen,
+                coarse,
+            });
+            let (view, _, _, skips) = camera::plan_native_view_from_rank(
+                &sources,
+                &inputs,
+                FLOOR_CAMERA,
+                1 << 30,
+                &[],
+                0..usize::MAX,
+                Some(&hide),
+            )
+            .unwrap();
+            assert!(!view.tiles.is_empty());
+            assert!(view.tiles.iter().all(|m| m.level == MeshLevel::Fine));
+            (skips.screen, skips.coarse_holes)
+        };
+        assert_eq!(plan(true, true), (true, false), "screen-proof underlay");
+        assert_eq!(plan(false, false), (false, true), "fine-evidence underlay");
+        assert_eq!(plan(false, true), (false, false), "coarse-witness underlay");
+    }
+
+    #[test]
+    fn an_upper_scene_without_an_underlay_voids_the_coarse_preview() {
+        // Analytics hide nothing on padded proofs, so no tile is omitted at
+        // all. An upper scene that keeps fine tiles over the lower raster
+        // still has to paint in a coarse-only preview, or the lower scene's
+        // underlay would show in its place.
+        let upper = |ifds| raster(3857, [16.5, 48.5], 32, 16, 1., ifds);
+        for (ifds, preview) in [(2, true), (1, false)] {
+            let layout = fit_layout(
+                vec![pyramid([0., 64.], 64, 16, 1.), upper(ifds)],
+                FLOOR_CAMERA,
+                true,
+            );
+            let lower = levels(&layout, 0);
+            assert!(lower.contains(&MeshLevel::Fine) && lower.contains(&MeshLevel::Underlay));
+            assert!(levels(&layout, 1).contains(&MeshLevel::Fine));
+            assert_eq!(levels(&layout, 1).contains(&MeshLevel::Underlay), ifds > 1);
+            assert!(!layout.needs_draw_floor);
+            assert_eq!(layout.coarse_preview, preview, "{ifds} upper IFDs");
+        }
+    }
+
+    #[test]
+    fn paired_and_fine_only_outlines_are_no_exact_registration_witness() {
+        // Identical polar stereographic pyramids: every lower coarse tile is
+        // hidden by its exact upper twin, so the lower scene falls back to a
+        // fine-only plan, whose curved outer chords are not subdivided as the
+        // upper's paired fine tiles are. Same tile keys, different outlines:
+        // hiding those lower tiles is only a padded proof.
+        let p = project(3413, 15., 78.);
+        let c = project(3857, 15., 78.);
+        let cog = |ifds| raster(3413, [p[0] - 4_000., p[1] + 4_000.], 64, 16, 200., ifds);
+        let camera = Camera3857 {
+            bounds: [c[0] - 6_000., c[1] - 6_000., c[0] + 6_000., c[1] + 6_000.],
+            width: 80,
+            height: 80,
+        };
+        // Precondition: the same tiles planned paired and fine-only.
+        let tiles = |ifds| {
+            let sources = BTreeMap::from([(SourceId(0), cog(ifds))]);
+            let (view, ..) = camera::plan_native_view_from_rank(
+                &sources,
+                &[InputBinding::auto(SourceId(0), 0)],
+                camera,
+                1 << 30,
+                &[],
+                0..usize::MAX,
+                None,
+            )
+            .unwrap();
+            view.tiles
+                .into_iter()
+                .filter(|m| m.level == MeshLevel::Fine)
+                .map(|m| ((m.tile.tx, m.tile.ty), m))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let (paired, fine_only) = (tiles(2), tiles(1));
+        assert_eq!(
+            paired.keys().collect::<Vec<_>>(),
+            fine_only.keys().collect::<Vec<_>>()
+        );
+        assert!(paired.iter().any(|(k, m)| !same_outline(m, &fine_only[k])));
+        assert!(paired.iter().any(|(k, m)| same_outline(m, &fine_only[k])));
+        let layout = opaque_layout(vec![cog(2), cog(2)], camera);
+        assert!(
+            levels(&layout, 0).is_empty(),
+            "the lower scene is fully hidden"
+        );
+        assert!(levels(&layout, 1).contains(&MeshLevel::Underlay));
+        assert!(layout.needs_draw_floor);
+        assert!(layout.coarse_preview);
     }
 
     fn project(epsg: u16, lon: f64, lat: f64) -> [f64; 2] {

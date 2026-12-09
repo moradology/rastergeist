@@ -2060,6 +2060,18 @@ impl Engine {
                                         (layout.resident_skipped + exact) as u64;
                                     manifest =
                                         Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
+                                    // Until a possible overlap DAG is built, its
+                                    // screen-grid edges must be assumed.
+                                    let dag_possible = q.output.format == PixelFormat::R32ui
+                                        && self.cfg.dynamic_coverage
+                                        && rg_geo::OverlapDagBuilder::applies(
+                                            &layout.view,
+                                            &layout.scene_ids,
+                                            *camera,
+                                        );
+                                    self.native_stats.mosaic_needs_draw_floor =
+                                        layout.needs_draw_floor || dag_possible;
+                                    self.native_stats.mosaic_coarse_preview = layout.coarse_preview;
                                     if *analytics {
                                         // Publish the geometry now; masks follow in later polls.
                                         rg_geo::MosaicMasks::new(
@@ -2164,6 +2176,7 @@ impl Engine {
                     )?;
                     q.underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
+                    let mut dynamic_floor = false;
                     if let Some(dag) = dag {
                         let masks = q.native_hist.as_ref().map(|h| &h.masks);
                         let validity = &self.validity;
@@ -2196,9 +2209,13 @@ impl Engine {
                             coarse_units,
                         );
                         if let Some(f) = &mut q.frontier {
+                            dynamic_floor = f.needs_draw_floor();
                             preloaded = f.preload(&plan);
                         }
                     }
+                    // The DAG is final: keep the floor only for padded proofs.
+                    self.native_stats.mosaic_needs_draw_floor =
+                        layout.needs_draw_floor || dynamic_floor;
                     manifest.get_or_insert((0, None));
                     Ok(Some(plan))
                 })

@@ -315,6 +315,18 @@ impl MosaicFrontier {
         })
     }
 
+    /// Whether any streamed tile may still be cancelled through the padded
+    /// screen grid (no exact witness), so the host must hold the drawable
+    /// floor (`rg_geo::MOSAIC_MIN_DRAW_FRACTION`). Pinned tiles, tiles that
+    /// stream nothing, and exact-witness edges never need it.
+    pub fn needs_draw_floor(&self) -> bool {
+        (0..self.dag.tiles.len()).any(|t| {
+            self.dag.predecessors[t] > 0
+                && self.dag.exact[t].is_empty()
+                && !self.units[t].is_empty()
+        })
+    }
+
     /// Apply the recorded validity of resident textures. Returns the unit
     /// ranges this already proves hidden.
     pub fn preload(&mut self, plan: &Plan) -> Vec<Range<usize>> {
@@ -741,6 +753,29 @@ mod tests {
             assert_eq!(f.ready, BTreeSet::from([2, 3, 4, 5]));
             assert_eq!(finish_top(&mut f, &plan, false), vec![0..1, 1..2]);
         }
+    }
+
+    #[test]
+    fn only_streamed_screen_grid_cancellations_need_the_draw_floor() {
+        // Tile 0 is congruent with the upper tile (an exact witness); tiles 1-3
+        // can be cancelled only through the padded screen grid.
+        let (Some(dag), plan) = make_dag(MeshLevel::Fine, MeshLevel::Fine, true) else {
+            panic!("overlapping fine tiles build a DAG");
+        };
+        assert!(dag.needs_draw_floor());
+        let screen = |t: usize| dag.exact[t].is_empty() && dag.predecessors[t] > 0;
+        assert!(!screen(0) && (1..4).any(screen));
+        let pinned: Vec<bool> = (0..dag.tiles.len()).map(screen).collect();
+        let f = MosaicFrontier::new(dag, &plan, |_| false, |_| None, 0).unwrap();
+        assert!(f.needs_draw_floor());
+        // Pinning every screen-path tile (e.g. analytics still count it) leaves
+        // only the exact edge: valid at any drawable size.
+        let (Some(dag), plan) = make_dag(MeshLevel::Fine, MeshLevel::Fine, true) else {
+            unreachable!()
+        };
+        let f = MosaicFrontier::new(dag, &plan, |t| pinned[t], |_| None, 0).unwrap();
+        assert!(!f.dag.exact[0].is_empty() && f.dag.predecessors[0] > 0);
+        assert!(!f.needs_draw_floor());
     }
 
     #[test]

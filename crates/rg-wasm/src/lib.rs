@@ -1979,6 +1979,33 @@ pub unsafe extern "C" fn rg_resident_filter_refresh(handle: *const EngineHandle)
     unsafe { handle.as_ref() }.is_some_and(|h| h.engine.native_stats().filter_donors_omitted) as u32
 }
 
+/// Bit flag of [`rg_mosaic_draw_flags`]: the mosaic needs the drawable floor.
+pub const MOSAIC_NEEDS_DRAW_FLOOR: u32 = 1;
+/// Bit flag of [`rg_mosaic_draw_flags`]: its coarse tiles alone leave no hole.
+pub const MOSAIC_COARSE_PREVIEW: u32 = 2;
+
+/// Draw constraints of the last published mosaic manifest, as bit flags.
+/// [`MOSAIC_NEEDS_DRAW_FLOOR`]: some tile is omitted, or may be cancelled, only
+/// by a proof padded in planned camera pixels, so the host must draw at least
+/// 1/`rg_geo::MOSAIC_MIN_DRAW_FRACTION` of the planned camera size on each axis.
+/// It is conservatively set while the overlap DAG is pending and may clear
+/// later for the same manifest, never set again. [`MOSAIC_COARSE_PREVIEW`]:
+/// painting only the coarse tiles below that floor leaves no hole where a
+/// coarse tile was omitted on fine evidence. A null handle reports the floor.
+/// Additive export: hosts that predate it keep the floor unconditionally.
+///
+/// # Safety
+/// Handle pointers must be null or come from `rg_engine_new` (not yet freed); each
+/// non-null buffer pointer must be valid for the length the call describes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_mosaic_draw_flags(handle: *const EngineHandle) -> u32 {
+    unsafe { handle.as_ref() }.map_or(MOSAIC_NEEDS_DRAW_FLOOR, |h| {
+        let s = h.engine.native_stats();
+        u32::from(s.mosaic_needs_draw_floor) * MOSAIC_NEEDS_DRAW_FLOOR
+            | u32::from(s.mosaic_coarse_preview) * MOSAIC_COARSE_PREVIEW
+    })
+}
+
 /// Write the twelve original live counters, preserving the existing array ABI.
 ///
 /// # Safety
