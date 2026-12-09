@@ -11,6 +11,8 @@ members = [
     "crates/rg-exec",
     "crates/rg-wasm",
     "crates/rg-sim",
+    "crates/rg-codec-blosc",
+    "crates/rg-codec-blosc-wasm",
 ]
 
 [workspace.package]

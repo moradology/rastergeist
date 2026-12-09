@@ -1,0 +1,17 @@
+[package]
+name = "rg-codec-blosc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust, panic-free Blosc1 decoder (BloscLZ, LZ4/LZ4HC, Zlib, Zstd; shuffle + bitshuffle)"
+
+[features]
+default = ["zlib", "zstd"]
+# Optional inner codecs. BloscLZ and LZ4/LZ4HC are always built in (tiny, in-crate).
+zlib = ["dep:flate2"]
+zstd = ["dep:ruzstd"]
+
+[dependencies]
+flate2 = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }

@@ -7,12 +7,15 @@ import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker } from "./fetch_timing.mjs";
 import { createTexture, NativeBudgetError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE } from "./gl_native.js";
 import { headlessGL, relayRendererClass } from "./relay.js";
+import { createCodecRegistry, fetchModule } from "./codecs.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
 } from "./scheduler.js";
 
 const RelayRenderer = relayRendererClass(NativeRenderer);
+// Optional codec modules (blosc.wasm, ...) are fetched on first use, never with rg_wasm.wasm.
+const codecs = createCodecRegistry({ load: fetchModule });
 
 const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
@@ -1119,6 +1122,20 @@ self.onmessage = async (ev) => {
     }
     // `resubmit: false` when the host follows up with its own (new-source) query.
     if (msg.resubmit !== false && lastQuery && contextState === "active") await submit(lastQuery);
+    return;
+  }
+  // { type: "codecDecode", id, codec: "blosc", bytes: ArrayBuffer | TypedArray, maxBytes? }
+  // -> { type: "codecDecoded", id, bytes } (transferred) | { type: "codecError", id, code, message }
+  if (msg.type === "codecDecode") {
+    try {
+      const src = ArrayBuffer.isView(msg.bytes)
+        ? new Uint8Array(msg.bytes.buffer, msg.bytes.byteOffset, msg.bytes.byteLength)
+        : new Uint8Array(msg.bytes);
+      const out = await codecs.decode(msg.codec, src, { maxBytes: msg.maxBytes ?? undefined });
+      self.postMessage({ type: "codecDecoded", id: msg.id, bytes: out.buffer }, [out.buffer]);
+    } catch (e) {
+      self.postMessage({ type: "codecError", id: msg.id, codec: msg.codec, code: e.code ?? 0, message: e.message });
+    }
     return;
   }
   if (msg.type === "init") {

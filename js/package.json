@@ -33,6 +33,7 @@
       "default": "./stac/viewport-controller.js"
     },
     "./expr": "./host/expr.js",
+    "./codecs": "./host/codecs.js",
     "./worker": "./host/worker.js",
     "./package.json": "./package.json"
   },
@@ -41,6 +42,7 @@
     "rastergeist.d.ts",
     "host/worker.js",
     "host/expr.js",
+    "host/codecs.js",
     "host/gl_native.js",
     "host/scheduler.js",
     "host/fetch_timing.mjs",
