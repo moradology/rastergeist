@@ -159,8 +159,8 @@
         <option value="s2_sf_ndvi_10m">LIVE S3: SF Bay 10m Full-Res Sentinel-2 (B04+B08, 1024²)</option>
         <option value="s2_sf_nir">LIVE S3: San Francisco Bay Sentinel-2 NIR (B08, 1373²)</option>
         <option value="s2_sf_red">LIVE S3: San Francisco Bay Sentinel-2 Red (B04, 1373²)</option>
-        <option value="sar_vv">Local Fixture: OPERA SAR VV — DEFLATE+P3 (1024²)</option>
-        <option value="coastal">Local Fixture: Coastal Sparse 4K — Zstd+P3 (1024²)</option>
+        <option value="svalbard">Local Fixture: Svalbard ArcticDEM — DEFLATE (1024²)</option>
+        <option value="nlcd">Local Fixture: CONUS NLCD Land Cover — Discrete (1024²)</option>
       </select>
     </div>
 
@@ -300,31 +300,31 @@
         vmax: 2500,
         rampKind: 3, // Magma
       },
-      sar_vv: {
-        sources: ["/fixtures/opera_rtc_s1_VV.tif"],
-        env: { vv: { idx: 0 } },
-        formula: "10 * log10(vv)",
-        ifd: 1,
+      svalbard: {
+        sources: [new URL("./fixtures/svalbard_deflate_3413.tif", location.href).href],
+        env: { elev: { idx: 0 } },
+        formula: "elev",
+        ifd: 0,
         x0: 0,
         y0: 0,
         width: 1024,
         height: 1024,
-        vmin: -14,
-        vmax: -3,
-        rampKind: 3,
+        vmin: 0,
+        vmax: 925,
+        rampKind: 2, // Viridis
       },
-      coastal: {
-        sources: ["/fixtures/coastal_sparse_4k_zstd_p3.tif"],
-        env: { z: { idx: 0 } },
-        formula: "z",
-        ifd: 2,
+      nlcd: {
+        sources: [new URL("./fixtures/landcover_nlcd_5070.tif", location.href).href],
+        env: { cls: { idx: 0 } },
+        formula: "cls",
+        ifd: 0,
         x0: 0,
         y0: 0,
         width: 1024,
         height: 1024,
-        vmin: 480,
-        vmax: 920,
-        rampKind: 2,
+        vmin: 0,
+        vmax: 255,
+        rampKind: 4, // NLCD Land Cover
       },
     };
 
