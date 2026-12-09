@@ -17,7 +17,7 @@ pub use footprint::{
     Footprint, Point, Trace, ViewProjection, clip_segment, contains, corners, coverage_scale, mix,
     target_scale,
 };
-pub use grid::{GeoGrid, SourceGrids, nearest_world_x, source_grids, source_point_to_pixel};
+pub use grid::{GeoGrid, Georef, SourceGrids, nearest_world_x, source_grids, source_point_to_pixel};
 pub use native::{
     NativeLevel, NativeTileMode, NativeTileSpec, equivalent_crs, resolve_cached_grid,
     resolve_common_grid,

@@ -302,12 +302,13 @@ impl Engine {
             } => {
                 // Establish coarse-first admission before computing liveness. Preserve
                 // caller order within each level, even when IFD indices are unordered.
-                if let Some(cog) = q
+                if let Some(source) = q
                     .inputs
                     .first()
                     .filter(|_| adaptive)
                     .and_then(|i| self.sources.index(i.source))
                 {
+                    let cog = source.tiff();
                     tiles.sort_by_key(|tile| {
                         let area = cog
                             .ifds

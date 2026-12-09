@@ -125,9 +125,9 @@ impl NativeView {
     pub fn clip_masks(
         &mut self,
         camera: Camera3857,
-        cog: &CogIndex,
+        source: &SourceIndex,
     ) -> Result<Vec<ClipMask>, PlanError> {
-        let (masks, points) = clip_masks(&self.tiles, self.resolved_ifd, camera, cog)?;
+        let (masks, points) = clip_masks(&self.tiles, self.resolved_ifd, camera, source)?;
         self.proj_points += points;
         Ok(masks)
     }
@@ -140,11 +140,12 @@ pub fn clip_masks(
     tiles: &[TileMesh],
     resolved_ifd: u16,
     camera: Camera3857,
-    cog: &CogIndex,
+    source: &SourceIndex,
 ) -> Result<(Vec<ClipMask>, u64), PlanError> {
+    let cog = source.tiff();
     let pieces = camera.pieces()?;
     let points = Cell::new(0);
-    let proj = Projection::for_ifd(cog, resolved_ifd, &points)?;
+    let proj = Projection::for_ifd(source, resolved_ifd, &points)?;
     if tiles.is_empty() {
         return Ok((Vec::new(), 0));
     }

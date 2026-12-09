@@ -3,7 +3,8 @@
 use super::*;
 use std::cell::OnceCell;
 
-pub(crate) fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
+pub(crate) fn physical_level_boundaries(source: &SourceIndex) -> Vec<u64> {
+    let cog = source.tiff();
     if cog.ifds.len() < 2 {
         return Vec::new();
     }
@@ -52,17 +53,17 @@ pub(crate) fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
 /// ready; derived caches live inside `Ready`, so replacing the entry drops them.
 pub(crate) enum SourceEntry {
     Parsing {
-        parser: SparseCogParser,
+        probe: SourceProbe,
         /// Header ranges awaiting dispatch (FIFO per source).
         queued: VecDeque<std::ops::Range<u64>>,
-        /// The parser has new bytes (or has not run yet) and must be polled.
+        /// The probe has new bytes (or has not run yet) and must be polled.
         poll_needed: bool,
         /// Validator pinned by metadata responses; carried into `Ready`.
         validator: Option<String>,
     },
     Ready {
         // The parsed index itself lives in `SourceTable::indices` so planners can
-        // borrow a plain `BTreeMap<SourceId, CogIndex>`; it is always present
+        // borrow a plain `BTreeMap<SourceId, SourceIndex>`; it is always present
         // exactly when the entry is `Ready`.
         validator: Option<String>,
         level_boundaries: OnceCell<Vec<u64>>,
@@ -73,16 +74,17 @@ pub(crate) enum SourceEntry {
 #[derive(Default)]
 pub(crate) struct SourceTable {
     entries: BTreeMap<SourceId, SourceEntry>,
-    indices: BTreeMap<SourceId, CogIndex>,
+    indices: BTreeMap<SourceId, SourceIndex>,
+    kinds: BTreeMap<SourceId, SourceKind>,
 }
 
 impl SourceTable {
     /// Ready indices, for planners.
-    pub(crate) fn indices(&self) -> &BTreeMap<SourceId, CogIndex> {
+    pub(crate) fn indices(&self) -> &BTreeMap<SourceId, SourceIndex> {
         &self.indices
     }
 
-    pub(crate) fn index(&self, id: SourceId) -> Option<&CogIndex> {
+    pub(crate) fn index(&self, id: SourceId) -> Option<&SourceIndex> {
         self.indices.get(&id)
     }
 
@@ -94,10 +96,14 @@ impl SourceTable {
         self.indices.keys().next().copied()
     }
 
+    pub(crate) fn set_kind(&mut self, id: SourceId, kind: SourceKind) {
+        self.kinds.insert(id, kind);
+    }
+
     /// Install `index` as `Ready` with fresh derived caches, replacing any previous
     /// entry. Returns whether a `Ready` entry was replaced (a `SourceReplaced`).
     /// A pending parse's validator pin is kept; a replaced ready entry's is dropped.
-    pub(crate) fn install(&mut self, id: SourceId, index: CogIndex) -> bool {
+    pub(crate) fn install(&mut self, id: SourceId, index: SourceIndex) -> bool {
         let prev = self.entries.remove(&id);
         let replaced = matches!(prev, Some(SourceEntry::Ready { .. }));
         let validator = match prev {
@@ -118,11 +124,12 @@ impl SourceTable {
 
     /// Ensure a not-yet-ready source is parsing and due for a poll.
     pub(crate) fn want_parse(&mut self, id: SourceId) {
+        let kind = self.kinds.get(&id).copied().unwrap_or_default();
         match self
             .entries
             .entry(id)
             .or_insert_with(|| SourceEntry::Parsing {
-                parser: SparseCogParser::default(),
+                probe: SourceProbe::new(kind),
                 queued: VecDeque::new(),
                 poll_needed: true,
                 validator: None,
@@ -164,18 +171,18 @@ impl SourceTable {
         matches!(self.entries.get(&id), Some(SourceEntry::Parsing { queued, .. }) if !queued.is_empty())
     }
 
-    pub(crate) fn parser_mut(&mut self, id: SourceId) -> Option<&mut SparseCogParser> {
+    pub(crate) fn probe_mut(&mut self, id: SourceId) -> Option<&mut SourceProbe> {
         match self.entries.get_mut(&id) {
-            Some(SourceEntry::Parsing { parser, .. }) => Some(parser),
+            Some(SourceEntry::Parsing { probe, .. }) => Some(probe),
             _ => None,
         }
     }
 
-    /// The parser asked for ranges: stop polling until their bytes arrive.
-    pub(crate) fn queue_ranges(
+    /// The probe asked for ranges: stop polling until their bytes arrive.
+    pub(crate) fn queue_probe_reqs(
         &mut self,
         id: SourceId,
-        ranges: impl IntoIterator<Item = (u64, u64)>,
+        reqs: impl IntoIterator<Item = ProbeReq>,
     ) {
         if let Some(SourceEntry::Parsing {
             queued,
@@ -184,9 +191,11 @@ impl SourceTable {
         }) = self.entries.get_mut(&id)
         {
             *poll_needed = false;
-            for (start, end) in ranges {
-                if end > start {
-                    queued.push_back(start..end);
+            for req in reqs {
+                if let Some(range) = req.range
+                    && range.end > range.start
+                {
+                    queued.push_back(range);
                 }
             }
         }
@@ -195,12 +204,10 @@ impl SourceTable {
     /// Feed a fetched header chunk to a still-parsing source.
     pub(crate) fn push_chunk(&mut self, id: SourceId, offset: u64, buf: Vec<u8>) {
         if let Some(SourceEntry::Parsing {
-            parser,
-            poll_needed,
-            ..
+            probe, poll_needed, ..
         }) = self.entries.get_mut(&id)
         {
-            parser.push_chunk(offset, buf);
+            probe.push(0, offset, buf);
             *poll_needed = true;
         }
     }
@@ -276,11 +283,12 @@ impl SourceTable {
     }
 
     pub(crate) fn crs(&self, id: SourceId) -> Option<Option<CrsModel>> {
-        let (Some(SourceEntry::Ready { crs, .. }), Some(cog)) =
+        let (Some(SourceEntry::Ready { crs, .. }), Some(source)) =
             (self.entries.get(&id), self.indices.get(&id))
         else {
             return None;
         };
+        let cog = source.tiff();
         Some(
             crs.get_or_init(|| {
                 cog.has_geo_transform()
@@ -293,8 +301,13 @@ impl SourceTable {
 }
 
 impl Engine {
-    pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
-        if self.sources.install(source, index) {
+    /// Declare the format kind for `source` before its first probe (defaults to `SourceKind::Tiff`).
+    pub fn open_source(&mut self, source: SourceId, kind: SourceKind) {
+        self.sources.set_kind(source, kind);
+    }
+
+    pub fn register_source_index(&mut self, source: SourceId, index: impl Into<SourceIndex>) {
+        if self.sources.install(source, index.into()) {
             self.source_replaced(source);
         }
     }

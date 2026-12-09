@@ -51,7 +51,7 @@ pub(crate) struct Occluder {
 
 impl Occluder {
     pub(crate) fn new(
-        cog: &CogIndex,
+        source: &SourceIndex,
         tiles: &[TileMesh],
         camera: Camera3857,
     ) -> Result<Option<Self>, PlanError> {
@@ -64,12 +64,12 @@ impl Occluder {
         if bbox[0] > bbox[2] {
             return Ok(None);
         }
-        let grid = rg_georef::SourceGrids::new(cog)
+        let grid = rg_georef::SourceGrids::new(source)
             .get(0)
             .map_err(|_| PlanError::InvalidNativeTile("missing IFD0 grid for mosaic analytics"))?
             .clone();
         Ok(Some(Self {
-            src: CrsModel::from_geo_keys(&cog.geo_keys)?,
+            src: CrsModel::from_geo_keys(&source.tiff().geo_keys)?,
             grid,
             bbox,
         }))
@@ -434,7 +434,7 @@ fn setup<'p>(mesh: &TileMesh, camera: Camera3857, occluders: &[&'p Occluder]) ->
 pub(crate) fn exclude_occluded(
     mask: ClipMask,
     mesh: &TileMesh,
-    cog: &CogIndex,
+    source: &SourceIndex,
     ifd: u16,
     camera: Camera3857,
     occluders: &[&Occluder],
@@ -446,7 +446,7 @@ pub(crate) fn exclude_occluded(
         return Ok(mask);
     };
     let points = Cell::new(0);
-    let proj = Projection::for_ifd(cog, ifd, &points)?;
+    let proj = Projection::for_ifd(source, ifd, &points)?;
     let mut classifier = Classifier {
         proj: &proj,
         rect: r,
@@ -487,7 +487,7 @@ pub(crate) fn exclude_occluded(
 pub(crate) fn exclude_occluded_reference(
     mask: ClipMask,
     mesh: &TileMesh,
-    cog: &CogIndex,
+    source: &SourceIndex,
     ifd: u16,
     camera: Camera3857,
     occluders: &[&Occluder],
@@ -498,7 +498,7 @@ pub(crate) fn exclude_occluded_reference(
         return Ok(mask);
     }
     let points = Cell::new(0);
-    let proj = Projection::for_ifd(cog, ifd, &points)?;
+    let proj = Projection::for_ifd(source, ifd, &points)?;
     let (w, h) = (r.width(), r.height());
     let visible = |x: u32, y: u32| {
         let Some(p) = proj.forward_exact([f64::from(r.x0 + x) + 0.5, f64::from(r.y0 + y) + 0.5])

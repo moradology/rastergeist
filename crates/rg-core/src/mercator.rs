@@ -1,4 +1,9 @@
-//! Spherical Web Mercator (`EPSG:3857`) constants, periodic wrapping and `[f64; 4]` boxes.
+//! Spherical Web Mercator (`EPSG:3857`) constants.
+//!
+//! Generic 2D planar box and periodic-wrapping helpers live in [`crate::plane`]
+//! and are re-exported here for compatibility.
+
+pub use crate::plane::{Bounds, EMPTY, extend, touches, wrap_near};
 
 /// Sphere radius of spherical Web Mercator, in metres.
 pub const EARTH_RADIUS: f64 = cogzilla_raster::mercator::WEB_MERCATOR_R;
@@ -9,51 +14,6 @@ pub const WORLD: f64 = 2.0 * CAP;
 /// Latitude (degrees) at which spherical Web Mercator reaches `±CAP`.
 pub const MAX_LAT: f64 = cogzilla_raster::mercator::WEB_MERCATOR_MAX_LAT;
 
-/// The copy of `x` (modulo `period`) nearest to `reference`.
-///
-/// Tie rule: when `x` is already exactly half a period from `reference`, both
-/// copies are equally near and `x` is returned unchanged. This lets a global
-/// raster keep ownership of its left edge and exclude its right edge.
-///
-/// Further out, an exact tie (an odd number of half periods, at least three)
-/// resolves to the copy on the far side of `reference` from `x`.
-#[inline]
-pub fn wrap_near(x: f64, reference: f64, period: f64) -> f64 {
-    if (reference - x).abs() <= period * 0.5 {
-        x
-    } else {
-        x + ((reference - x) / period).round() * period
-    }
-}
-
-/// Axis-aligned box `[min_x, min_y, max_x, max_y]`.
-///
-/// Distinct from the named-field [`crate::Bounds`].
-pub type Bounds = [f64; 4];
-
-/// The box containing nothing: the identity for [`extend`].
-pub const EMPTY: Bounds = [
-    f64::INFINITY,
-    f64::INFINITY,
-    f64::NEG_INFINITY,
-    f64::NEG_INFINITY,
-];
-
-/// Grow `b` to contain the point `p`.
-#[inline]
-pub fn extend(b: &mut Bounds, p: [f64; 2]) {
-    for i in 0..2 {
-        b[i] = b[i].min(p[i]);
-        b[i + 2] = b[i + 2].max(p[i]);
-    }
-}
-
-/// Whether two closed boxes intersect, including along an edge or at a corner.
-#[inline]
-pub fn touches(a: Bounds, b: Bounds) -> bool {
-    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,41 +23,5 @@ mod tests {
         assert_eq!(CAP, std::f64::consts::PI * EARTH_RADIUS);
         let edge = EARTH_RADIUS * MAX_LAT.to_radians().tan().asinh();
         assert!((edge - CAP).abs() < 1e-6);
-    }
-
-    #[test]
-    fn wrap_near_picks_the_nearest_copy() {
-        for period in [360., WORLD, std::f64::consts::TAU] {
-            let x = period * 0.125;
-            for k in [-3., -1., 0., 1., 3.] {
-                let got = wrap_near(x + k * period, 0., period);
-                assert!((got - x).abs() < period * 1e-12, "{period} {k} {got}");
-            }
-        }
-    }
-
-    #[test]
-    fn wrap_near_keeps_x_at_a_half_period_tie() {
-        for (period, half) in [(360., 180.), (WORLD, CAP)] {
-            assert_eq!(wrap_near(half, 0., period), half);
-            assert_eq!(wrap_near(-half, 0., period), -half);
-            assert_eq!(wrap_near(0., half, period), 0.);
-            assert_eq!(wrap_near(0., -half, period), 0.);
-        }
-        // Three half periods out, the tie resolves past the reference.
-        assert_eq!(wrap_near(540., 0., 360.), -180.);
-        assert_eq!(wrap_near(-540., 0., 360.), 180.);
-    }
-
-    #[test]
-    fn boxes_extend_from_empty_and_touch_when_closed() {
-        let mut b = EMPTY;
-        assert!(!touches(b, [0., 0., 1., 1.]));
-        extend(&mut b, [2., -1.]);
-        assert_eq!(b, [2., -1., 2., -1.]);
-        extend(&mut b, [-3., 4.]);
-        assert_eq!(b, [-3., -1., 2., 4.]);
-        assert!(touches(b, [2., 4., 5., 5.]));
-        assert!(!touches(b, [2.5, 0., 5., 1.]));
     }
 }

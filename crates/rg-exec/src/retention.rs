@@ -586,7 +586,7 @@ mod tests {
             assert!(engine.query.is_none(), "{ctx}");
             assert!(engine.histogram_cache.leased.is_empty(), "{ctx}: leases");
             assert_eq!(
-                engine.sources.parser_mut(SourceId(9)).is_none(),
+                engine.sources.probe_mut(SourceId(9)).is_none(),
                 e.parsing_dropped,
                 "{ctx}: parsing"
             );

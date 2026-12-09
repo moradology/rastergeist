@@ -2,8 +2,9 @@
 use crate::{IfdChoice, InputBinding, PlanError, ResolvedBinding, SourceGrids, source_grids};
 use cogzilla_codec::Compression;
 use cogzilla_proj::CrsModel;
-use cogzilla_tiff::{CogIndex, IfdMeta};
+use cogzilla_tiff::IfdMeta;
 use rg_core::{Rect, SourceId, TileCoord};
+use rg_format::SourceIndex;
 use std::collections::BTreeMap;
 
 /// Pixel-edge coordinates in the primary IFD. The rectangle excludes TIFF padding.
@@ -45,7 +46,8 @@ pub struct NativeLevel {
     pub row_streaming: bool,
 }
 
-pub fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
+pub fn equivalent_crs(primary: &SourceIndex, other: &SourceIndex) -> bool {
+    let (primary, other) = (primary.tiff(), other.tiff());
     // Projection models may approximate two distinct datums by the same formula.
     // Preserve EPSG identity when both files supply it (3785 is the legacy Web Mercator code).
     let canonical = |code| if code == 3785 { 3857 } else { code };
@@ -67,7 +69,7 @@ pub fn equivalent_crs(primary: &CogIndex, other: &CogIndex) -> bool {
 
 /// Resolve an explicit primary image level to actual compatible IFDs in input-slot order.
 pub fn resolve_common_grid(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     primary_ifd: u16,
 ) -> Result<NativeLevel, PlanError> {
@@ -80,18 +82,19 @@ pub fn resolve_cached_grid(
     primary_ifd: u16,
 ) -> Result<NativeLevel, PlanError> {
     let first = inputs.first().ok_or(PlanError::NoInputs)?;
-    let primary = grids[&first.source].cog;
+    let primary = grids[&first.source].source;
     let grid = grids[&first.source].require(first.source, primary_ifd)?;
     let mut bindings = Vec::with_capacity(inputs.len());
     let mut row_streaming = true;
     for (slot, input) in inputs.iter().enumerate() {
-        let cog = grids[&input.source].cog;
+        let source = grids[&input.source].source;
+        let cog = source.tiff();
         let mismatch = |reason| PlanError::GridMismatch {
             source_id: input.source,
             primary_ifd,
             reason,
         };
-        if !equivalent_crs(primary, cog) || !cog.has_geo_transform() {
+        if !equivalent_crs(primary, source) || !cog.has_geo_transform() {
             return Err(mismatch("missing or incompatible affine CRS"));
         }
 

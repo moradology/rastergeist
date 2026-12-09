@@ -139,7 +139,7 @@ fn point_in_uv_tri(u: f64, v: f64, t: [[f64; 4]; 3]) -> bool {
 /// then verifies every emitted triangle for world-spanning edges and interpolation accuracy.
 fn evaluate_case(name: &'static str, cog: &CogIndex, camera: Camera3857) -> (CaseMetrics, Option<NativeView>) {
     let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
-    let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog.clone()))]);
 
     let t0 = Instant::now();
     let plan_res = plan_native_view(&sources, &[binding()], camera);

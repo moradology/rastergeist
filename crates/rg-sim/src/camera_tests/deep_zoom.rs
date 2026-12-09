@@ -36,7 +36,7 @@ fn split_vertices_and_half_pixel_camera_motion() {
         d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
         let affine = d.pixel_to_crs;
         let (cx, cy) = affine.forward(128., 128.);
-        let sources = BTreeMap::from([(SourceId(1), cog)]);
+        let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
         for z in [16, 18, 20, 22] {
             let res = resolution(z);
             let plan =
@@ -142,7 +142,7 @@ fn reported_error_includes_clip_rounding_on_an_affine_grid() {
     let cog = grid(3857, [0., 0.], 512.);
     let affine = cog.ifds[0].pixel_to_crs;
     let camera = view(-128.125, 128.375, 311, 283, 0.923);
-    let sources = BTreeMap::from([(SourceId(1), cog)]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
     let plan = plan_native_view(&sources, &[binding()], camera).unwrap();
     let mut worst = 0_f64;
     for mesh in &plan.tiles {
@@ -194,7 +194,7 @@ fn curved_deep_zoom_vertices_match_projected_screen_positions() {
             src.transform_point(&CrsModel::Epsg3857, x, y).unwrap()
         };
         let (cx, cy) = project(128., 128.);
-        let sources = BTreeMap::from([(SourceId(1), cog)]);
+        let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
         for z in 16..=22 {
             let res = resolution(z);
             let camera = view(cx + 3.173 * res, cy - 7.345 * res, 257, 241, res);

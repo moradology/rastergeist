@@ -11,7 +11,7 @@ use rg_core::mercator::CAP;
 use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, TileCoord, WorkBudget};
 use rg_exec::{
     Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta,
-    StripData, Transport,
+    SourceKind, StripData, TargetGrid, Transport,
 };
 use rg_expr::{Expr, Program};
 use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
@@ -466,6 +466,63 @@ pub extern "C" fn rg_set_native_histogram(
 ) {
     if let Some(h) = unsafe { handle.as_mut() } {
         h.native_histogram = (num_bins > 0).then_some((min, max, num_bins as usize));
+    }
+}
+
+/// Declare the format kind of `source_id` before its first probe (`0 = Tiff`).
+/// Returns `1` on success, `0` if the handle is null or `kind` is unsupported.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_source_open(handle: *mut EngineHandle, source_id: u32, kind: u32) -> u32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    let Some(kind) = SourceKind::from_u32(kind) else {
+        h.last_error = format!("unsupported source kind: {kind}");
+        return 0;
+    };
+    h.engine.open_source(SourceId(source_id), kind);
+    1
+}
+
+/// Grid-parameterized native view submission (`grid`: `0 = Mercator3857`, `1 = PixelPlane`).
+///
+/// Phase 0 pass-through: `Mercator3857` delegates to [`rg_submit_native_3857`]; `PixelPlane`
+/// is reserved for `#54` (PR 1B).
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_submit_native_view(
+    handle: *mut EngineHandle,
+    grid: u32,
+    bindings: *const u32,
+    n: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    width: u32,
+    height: u32,
+    ir: *const u8,
+    ir_len: usize,
+    have: *const u32,
+    n_have: u32,
+) -> u32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    match TargetGrid::from_u32(grid) {
+        Some(TargetGrid::Mercator3857) => rg_submit_native_3857(
+            handle, bindings, n, min_x, min_y, max_x, max_y, width, height, ir, ir_len, have,
+            n_have,
+        ),
+        Some(TargetGrid::PixelPlane) => {
+            h.reset_mailboxes();
+            h.last_error = "PixelPlane target grid is not yet implemented (#54)".into();
+            0
+        }
+        None => {
+            h.reset_mailboxes();
+            h.last_error = format!("unsupported target grid: {grid}");
+            0
+        }
     }
 }
 
@@ -1065,6 +1122,37 @@ pub extern "C" fn rg_inspect_3857(
     h.last_inspect_scene = hit.scene;
     unsafe { out_f64_10.cast::<[f64; 10]>().write_unaligned(hit.to_array_ex()) };
     if hit.rgb.is_some() { 2 } else { 1 }
+}
+
+/// Grid-parameterized source bounds (`grid`: `0 = Mercator3857`, `1 = PixelPlane`).
+/// Phase 0 pass-through: `Mercator3857` delegates to [`rg_source_bounds_3857`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_source_bounds(
+    handle: *mut EngineHandle,
+    source_id: u32,
+    grid: u32,
+    out_f64_6: *mut f64,
+) -> u32 {
+    match TargetGrid::from_u32(grid) {
+        Some(TargetGrid::Mercator3857) => rg_source_bounds_3857(handle, source_id, out_f64_6),
+        _ => 0,
+    }
+}
+
+/// Grid-parameterized point inspection (`grid`: `0 = Mercator3857`, `1 = PixelPlane`).
+/// Phase 0 pass-through: `Mercator3857` delegates to [`rg_inspect_3857`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_inspect(
+    handle: *mut EngineHandle,
+    grid: u32,
+    x: f64,
+    y: f64,
+    out_f64_10: *mut f64,
+) -> u32 {
+    match TargetGrid::from_u32(grid) {
+        Some(TargetGrid::Mercator3857) => rg_inspect_3857(handle, x, y, out_f64_10),
+        _ => 0,
+    }
 }
 
 /// Painter index of the mosaic scene behind the last successful `rg_inspect_3857`

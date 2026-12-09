@@ -265,7 +265,8 @@ fn source_bounds_3857_polar_and_utm_footprints_match_dense_perimeter() {
 fn source_bounds_3857_pole_containing_grid_spans_world_and_clamps_latitude() {
     for (epsg, north) in [(3413, true), (3031, false)] {
         let bytes = cog_bytes(epsg, [-1.5e6, -1.5e6, 1.5e6, 1.5e6], 0, false);
-        let b = footprint_3857(&parse_cog(&bytes).unwrap()).expect("bounds");
+        let b = footprint_3857(&rg_format::SourceIndex::from_tiff(parse_cog(&bytes).unwrap()))
+            .expect("bounds");
         assert_eq!((b.min_x, b.max_x), (-MERCATOR_CAP, MERCATOR_CAP));
         let (_, y75) = to_3857(0.0, 75.0);
         if north {
@@ -284,7 +285,7 @@ fn source_bounds_3857_is_none_without_metadata_or_crs() {
     assert!(engine.source_bounds_3857(SourceId(9)).is_none());
     let mut cog = parse_cog(&cog_bytes(3413, case_bbox(&CASES[0]), 0, false)).unwrap();
     cog.geo_keys = Default::default();
-    assert!(footprint_3857(&cog).is_none());
+    assert!(footprint_3857(&rg_format::SourceIndex::from_tiff(cog)).is_none());
 }
 
 fn pixel_center_3857(cog: &CogIndex, ifd: usize, px: u32, py: u32) -> (f64, f64) {
@@ -469,7 +470,8 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
     use rg_wasm::*;
     let c = &CASES[0];
     let bytes = cog_bytes(c.epsg, case_bbox(c), 0, false);
-    let expected: SourceBounds3857 = footprint_3857(&parse_cog(&bytes).unwrap()).unwrap();
+    let expected: SourceBounds3857 =
+        footprint_3857(&rg_format::SourceIndex::from_tiff(parse_cog(&bytes).unwrap())).unwrap();
 
     let h = rg_engine_new(16 << 20, 16);
     let mut out = [f64::NAN; 6];

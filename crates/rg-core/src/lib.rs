@@ -3,6 +3,7 @@
 pub use cogzilla_raster::{Affine2D, BandIndex, Bounds, ByteRange, Crs, SampleType};
 
 pub mod mercator;
+pub mod plane;
 
 /// Fixed SIMD vector chunk length (256 lanes = 1 KiB per f32 register).
 /// Fits comfortably inside 32 KiB L1d (~20 KiB for 12 live registers + masks + LUT).

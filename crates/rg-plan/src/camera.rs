@@ -20,6 +20,87 @@ pub(crate) use occlusion::{Occluder, exclude_occluded};
 mod mesh;
 pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileMesh};
 
+/// Planar display target grid discriminant (wire-stable for the WASM C-ABI).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(u32)]
+pub enum TargetGrid {
+    #[default]
+    Mercator3857 = 0,
+    PixelPlane = 1,
+}
+
+impl TargetGrid {
+    #[inline]
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Mercator3857),
+            1 => Some(Self::PixelPlane),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn domain(self) -> rg_core::plane::PlaneDomain {
+        match self {
+            Self::Mercator3857 => rg_core::plane::PlaneDomain::MERCATOR_3857,
+            Self::PixelPlane => rg_core::plane::PlaneDomain::UNBOUNDED,
+        }
+    }
+}
+
+/// Grid-parameterized planar camera.
+///
+/// Phase 0 keeps [`Camera3857`] intact for existing callers and `rg-sim` tests;
+/// [`From<Camera3857>`] lifts it to `TargetGrid::Mercator3857`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Camera {
+    pub grid: TargetGrid,
+    pub bounds: [f64; 4],
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Camera {
+    #[inline]
+    pub const fn mercator_3857(bounds: [f64; 4], width: u32, height: u32) -> Self {
+        Self {
+            grid: TargetGrid::Mercator3857,
+            bounds,
+            width,
+            height,
+        }
+    }
+
+    #[inline]
+    pub const fn pixel_plane(bounds: [f64; 4], width: u32, height: u32) -> Self {
+        Self {
+            grid: TargetGrid::PixelPlane,
+            bounds,
+            width,
+            height,
+        }
+    }
+
+    #[inline]
+    pub const fn as_3857(self) -> Option<Camera3857> {
+        match self.grid {
+            TargetGrid::Mercator3857 => Some(Camera3857 {
+                bounds: self.bounds,
+                width: self.width,
+                height: self.height,
+            }),
+            TargetGrid::PixelPlane => None,
+        }
+    }
+}
+
+impl From<Camera3857> for Camera {
+    #[inline]
+    fn from(c: Camera3857) -> Self {
+        Self::mercator_3857(c.bounds, c.width, c.height)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Camera3857 {
     pub bounds: [f64; 4],
@@ -94,10 +175,11 @@ struct Projection<'a> {
 
 impl<'a> Projection<'a> {
     /// A self-contained projection of one resolved IFD, for analytics clipping.
-    fn for_ifd(cog: &'a CogIndex, ifd: u16, points: &'a Cell<u64>) -> Result<Self, PlanError> {
+    fn for_ifd(source: &'a SourceIndex, ifd: u16, points: &'a Cell<u64>) -> Result<Self, PlanError> {
+        let cog = source.tiff();
         let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
         let missing = || PlanError::InvalidNativeTile("missing resolved IFD for clipping");
-        let grids = SourceGrids::new(cog);
+        let grids = SourceGrids::new(source);
         Ok(Self {
             src: Cow::Owned(src),
             ifd: cog.ifds.get(usize::from(ifd)).ok_or_else(missing)?,
@@ -298,7 +380,7 @@ pub struct NativeView {
 }
 
 pub fn plan_native_view(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
 ) -> Result<NativeView, PlanError> {
@@ -306,7 +388,7 @@ pub fn plan_native_view(
 }
 
 pub fn plan_native_view_with_budget(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
@@ -316,7 +398,7 @@ pub fn plan_native_view_with_budget(
 
 /// Prefer an already rendered underlay covering this camera when the adjacent level needs I/O.
 pub fn plan_native_view_with_residency(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
@@ -382,7 +464,7 @@ impl LevelOutcome {
 }
 
 struct LevelSearch<'a> {
-    cog: &'a CogIndex,
+    source: &'a SourceIndex,
     src: &'a CrsModel,
     cache: &'a SourceGrids<'a>,
     primary: SourceId,
@@ -398,7 +480,7 @@ impl LevelSearch<'_> {
         let grid = self.cache.require(self.primary, idx)?;
         Ok(Projection {
             src: Cow::Borrowed(self.src),
-            ifd: &self.cog.ifds[usize::from(idx)],
+            ifd: &self.source.tiff().ifds[usize::from(idx)],
             grid: Cow::Borrowed(grid),
             points: self.points,
         })
@@ -513,7 +595,7 @@ impl LevelSearch<'_> {
 // its physical scale. Tile IDs are left for the caller, which assembles the
 // manifest.
 pub(super) fn plan_native_view_from_rank(
-    sources: &BTreeMap<SourceId, CogIndex>,
+    sources: &BTreeMap<SourceId, SourceIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
@@ -523,15 +605,16 @@ pub(super) fn plan_native_view_from_rank(
 ) -> Result<(NativeView, usize, Vec<f64>), PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
-    let cog = sources
+    let source = sources
         .get(&primary)
         .ok_or(PlanError::MissingSource(primary))?;
+    let cog = source.tiff();
     let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
     let points = Cell::new(0);
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
     let base = LevelSearch {
-        cog,
+        source,
         src: &src,
         cache,
         primary,
@@ -908,7 +991,9 @@ mod tests {
         // geographic image. At depth eight its chord still misses by pixels.
         ifd.pixel_to_crs = Affine2D::from_gdal([0., 1e-5, 0., 60., 0., -1e-5]);
         ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
-        let grids = SourceGrids::new(&cog);
+        let source = SourceIndex::from_tiff(cog);
+        let cog = source.tiff();
+        let grids = SourceGrids::new(&source);
         let points = Cell::new(0);
         let proj = Projection {
             src: Cow::Borrowed(&CrsModel::Geographic),

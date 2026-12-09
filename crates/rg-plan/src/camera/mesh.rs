@@ -1014,11 +1014,14 @@ mod tests {
 
     #[test]
     fn capped_perimeter_keeps_triangle_and_reports_measured_error() {
-        let cog = cogzilla_tiff::parse_cog(include_bytes!(
-            "../../../../js/demo/fixtures/svalbard_deflate_3413.tif"
-        ))
-        .unwrap();
-        let grids = SourceGrids::new(&cog);
+        let source = SourceIndex::from_tiff(
+            cogzilla_tiff::parse_cog(include_bytes!(
+                "../../../../js/demo/fixtures/svalbard_deflate_3413.tif"
+            ))
+            .unwrap(),
+        );
+        let cog = source.tiff();
+        let grids = SourceGrids::new(&source);
         let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
         let points = Cell::new(0);
         let proj = Projection {

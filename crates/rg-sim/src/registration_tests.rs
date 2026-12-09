@@ -211,7 +211,7 @@ fn measure_native_mesh_outer_edge_error(
     cog: &CogIndex,
     cam: Camera3857,
 ) -> (u16, Option<u16>, f64, f64) {
-    let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog.clone()))]);
     let view = plan_native_view(&sources, &[InputBinding::auto(SourceId(1), 0)], cam).unwrap();
     let ifd0 = &cog.ifds[0];
     let src_crs = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
@@ -536,8 +536,8 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
 
     // Case A: Coincident pixel-edge grid (Area + half-pixel-shifted Point) MUST BE ACCEPTED!
     let aligned_sources = BTreeMap::from([
-        (SourceId(0), area_cog.clone()),
-        (SourceId(1), point_aligned_cog.clone()),
+        (SourceId(0), rg_format::SourceIndex::from_tiff(area_cog.clone())),
+        (SourceId(1), rg_format::SourceIndex::from_tiff(point_aligned_cog.clone())),
     ]);
     let level = resolve_common_grid(&aligned_sources, &inputs, 0)
         .expect("half-pixel-shifted PixelIsPoint matching PixelIsArea pixel-edge grid must be accepted!");
@@ -556,8 +556,8 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
 
     // Case B: Unaligned Point + Area (same raw tiepoint -> 0.5px shift) MUST return GridMismatch!
     let unaligned_sources = BTreeMap::from([
-        (SourceId(0), area_cog.clone()),
-        (SourceId(1), point_unaligned_cog.clone()),
+        (SourceId(0), rg_format::SourceIndex::from_tiff(area_cog.clone())),
+        (SourceId(1), rg_format::SourceIndex::from_tiff(point_unaligned_cog.clone())),
     ]);
     assert!(
         matches!(
@@ -593,8 +593,8 @@ fn pixel_is_point_vs_area_single_and_multiband_registration() {
     patch_raster_type_geokey(&mut bad_bytes, 3);
     let bad_cog = parse_cog(&bad_bytes).unwrap();
     let bad_sources = BTreeMap::from([
-        (SourceId(0), area_cog),
-        (SourceId(1), bad_cog),
+        (SourceId(0), rg_format::SourceIndex::from_tiff(area_cog)),
+        (SourceId(1), rg_format::SourceIndex::from_tiff(bad_cog)),
     ]);
     assert!(
         matches!(
@@ -667,7 +667,10 @@ fn odd_overview_2505_edge_tile_457_native_and_screen_execution() {
     let mut engine2 = Engine::new(Config::default());
     engine2.register_source_index(SourceId(0), cog);
     let err = Plan::build_reprojected(
-        &BTreeMap::from([(SourceId(0), parse_cog(&bytes).unwrap())]),
+        &BTreeMap::from([(
+            SourceId(0),
+            rg_format::SourceIndex::from_tiff(parse_cog(&bytes).unwrap()),
+        )]),
         &[InputBinding::fixed(SourceId(0), 0, 1)],
         &ReprojTarget {
             dst_crs: CrsModel::Epsg3857,
@@ -821,7 +824,7 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
             height,
         };
         let view = plan_native_view(
-            &BTreeMap::from([(SourceId(1), cog.clone())]),
+            &BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog.clone()))]),
             &[InputBinding::fixed(SourceId(1), 1, 0)],
             camera,
         )
@@ -918,12 +921,16 @@ fn unordered_overviews_and_nominal_odd_ifd_bounds() {
         resample_halo: 0,
     };
     assert_eq!(
-        rg_plan::select_overview_for_target(&cog, &CrsModel::Epsg3857, &target),
+        rg_plan::select_overview_for_target(
+            &rg_format::SourceIndex::from_tiff(cog.clone()),
+            &CrsModel::Epsg3857,
+            &target,
+        ),
         1
     );
     let id = SourceId(7);
     let view = plan_native_view(
-        &BTreeMap::from([(id, cog)]),
+        &BTreeMap::from([(id, rg_format::SourceIndex::from_tiff(cog))]),
         &[InputBinding::fixed(id, 1, 0)],
         Camera3857 {
             bounds: [13_999_990., 6_999_760., 14_001_000., 7_000_200.],
@@ -953,7 +960,7 @@ fn overview_footprint_owns_both_lower_edges_and_excludes_upper_edges() {
     // A representable f64 sentinel that would collide with a valid f32 if rounded.
     cog.nodata_f64 = Some(100.0 + 1e-9);
     cog.nodata = Some(100.);
-    let sources = BTreeMap::from([(SourceId(1), cog)]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
     let mut net = SimNet::new(4, 512, 4096);
     net.add_source(SourceId(1), bytes, "v1");
     let mut engine = Engine::new(Config::default());
@@ -1034,7 +1041,7 @@ fn arctic_mesh_perimeter_interpolates_ifd0_edges() {
                 ];
             }
         }
-        let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
+        let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog.clone()))]);
         let mut transitions = std::collections::BTreeSet::new();
         for width in [256, 512, 1024, 2048] {
             let camera = Camera3857 {

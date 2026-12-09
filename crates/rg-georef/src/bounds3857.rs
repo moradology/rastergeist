@@ -1,7 +1,7 @@
 //! Geographic footprint of a source in `EPSG:3857`.
 use cogzilla_proj::CrsModel;
-use cogzilla_tiff::CogIndex;
 use rg_core::mercator::{CAP as MERCATOR_CAP, EARTH_RADIUS, MAX_LAT as MERCATOR_MAX_LAT};
+use rg_format::SourceIndex;
 use std::f64::consts::FRAC_PI_4;
 
 /// Pixel-edge samples per raster edge. Polar and UTM edges are curves in Web Mercator, so the
@@ -53,7 +53,8 @@ fn mercator_y(lat_deg: f64) -> f64 {
 ///
 /// Returns `None` without an affine/GCP geotransform, a recognized CRS, a non-empty grid, or any
 /// part of the footprint inside the Web Mercator domain.
-pub fn footprint_3857(cog: &CogIndex) -> Option<SourceBounds3857> {
+pub fn footprint_3857(source: &SourceIndex) -> Option<SourceBounds3857> {
+    let cog = source.tiff();
     if !cog.has_geo_transform() {
         return None;
     }

@@ -83,16 +83,16 @@ impl Scene {
         band_rows: u32,
         mut sample: impl FnMut(f32),
     ) -> (Histogram, Vec<TileCoord>) {
-        let sources = self
+        let sources: BTreeMap<_, _> = self
             .sources
             .iter()
             .enumerate()
-            .map(|(i, (cog, _))| (SourceId(i as u32), cog.clone()))
+            .map(|(i, (cog, _))| (SourceId(i as u32), rg_format::SourceIndex::from_tiff(cog.clone())))
             .collect();
         let mut view = plan_native_view(&sources, &self.inputs(), camera).unwrap();
         let cog = &self.sources[0].0;
         let baseline = view.proj_points;
-        let masks = view.clip_masks(camera, cog).unwrap();
+        let masks = view.clip_masks(camera, &sources[&SourceId(0)]).unwrap();
         // Bound extra forward projections by tile perimeter on these fixtures.
         // A pixel-by-pixel planning fallback would fail even on the 512-wide tiles.
         let perimeter: u64 = view

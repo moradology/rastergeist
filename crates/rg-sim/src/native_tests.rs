@@ -719,7 +719,7 @@ fn repeated_painter_uses_one_physical_gpu_allocation_and_one_stream() {
     use rg_plan::{Camera3857, MosaicPlan, MosaicScene};
     let file = single(32, 32, 11, Compression::Deflate);
     let source = SourceId(0);
-    let sources = BTreeMap::from([(source, parse_cog(&file).unwrap())]);
+    let sources = BTreeMap::from([(source, rg_format::SourceIndex::from_tiff(parse_cog(&file).unwrap()))]);
     let a = MosaicScene {
         inputs: vec![binding(0, 0)],
         bounds: None,
@@ -914,7 +914,12 @@ fn lzw_streams_first_strip_then_matches_whole_block() {
     let cog = parse_cog(&files[0]).unwrap();
     let spec = query(&cog, &[(0, 0)], vec![binding(0, 0)], Expr::band(0));
     let level =
-        resolve_common_grid(&BTreeMap::from([(SourceId(0), cog)]), &spec.inputs, 0).unwrap();
+        resolve_common_grid(
+            &BTreeMap::from([(SourceId(0), rg_format::SourceIndex::from_tiff(cog))]),
+            &spec.inputs,
+            0,
+        )
+        .unwrap();
     assert!(level.row_streaming);
     let mut engine = register(&files, Config::default());
     engine.submit_native(spec.clone());
@@ -939,7 +944,12 @@ fn native_grid_checks_every_corner_registration_crs_shape_and_band() {
     let primary = parse_cog(&file).unwrap();
     let inputs = vec![binding(0, 0), binding(1, 0)];
     let spec = query(&primary, &[(0, 0)], inputs.clone(), Expr::band(1));
-    let grid = |other| BTreeMap::from([(SourceId(0), primary.clone()), (SourceId(1), other)]);
+    let grid = |other| {
+        BTreeMap::from([
+            (SourceId(0), rg_format::SourceIndex::from_tiff(primary.clone())),
+            (SourceId(1), rg_format::SourceIndex::from_tiff(other)),
+        ])
+    };
     for mismatch in [
         "half pixel",
         "scale drift",
@@ -2335,7 +2345,7 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
     assert!(cog.full_res().jpeg_tables.is_some());
 
     let mut sources = BTreeMap::new();
-    sources.insert(SourceId(0), cog);
+    sources.insert(SourceId(0), rg_format::SourceIndex::from_tiff(cog));
     let inputs = vec![binding(0, 0), binding(0, 1), binding(0, 2)];
     let level = resolve_common_grid(&sources, &inputs, 0).unwrap();
     assert!(!level.row_streaming, "JPEG must set row_streaming = false");
@@ -2384,7 +2394,7 @@ fn mosaic_planner_step_count_and_budget_parity() {
             d.pixel_to_crs.c += f64::from(id) * 24.;
             d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
         }
-        sources.insert(SourceId(id), cog);
+        sources.insert(SourceId(id), rg_format::SourceIndex::from_tiff(cog));
         scenes.push(MosaicScene {
             inputs: vec![binding(id, 0)],
             bounds: None,

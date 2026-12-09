@@ -6,16 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::{CogIndex, TileLocation};
+use cogzilla_tiff::TileLocation;
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, TileCoord, UnitId};
-use rg_format::{BlockSpec, tile_block_index};
+use rg_format::{BlockSpec, SourceIndex, tile_block_index};
 
 mod camera;
 mod cover;
 pub use camera::{
-    Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel, MeshTopology,
-    MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
-    plan_native_view_with_residency,
+    Camera, Camera3857, ClipMask, ClipRows, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
+    MeshTopology, MeshVertex, NativeView, TargetGrid, TileMesh, plan_native_view,
+    plan_native_view_with_budget, plan_native_view_with_residency,
 };
 mod mosaic;
 pub use mosaic::{
@@ -195,15 +195,15 @@ pub struct MinSimReport {
 /// local Jacobian in **source IFD0 pixels per destination pixel** (CRS-agnostic: works identically
 /// for EPSG:4326 degrees, UTM meters, Albers, rotated grids, and Web Mercator `cos(lat)` stretch).
 pub fn select_overview_for_target(
-    cog: &CogIndex,
+    source: &SourceIndex,
     src_crs: &CrsModel,
     target: &ReprojTarget,
 ) -> u16 {
-    select_cached_overview(&SourceGrids::new(cog), src_crs, target)
+    select_cached_overview(&SourceGrids::new(source), src_crs, target)
 }
 
 fn select_cached_overview(grids: &SourceGrids, src_crs: &CrsModel, target: &ReprojTarget) -> u16 {
-    if grids.cog.ifds.len() <= 1 {
+    if grids.source.tiff().ifds.len() <= 1 {
         return 0;
     }
     let Ok(grid) = grids.get(0) else {
@@ -312,7 +312,7 @@ fn check_footprint(
 impl Plan {
     /// Build a static bipartite plan for aligned-grid inputs over `window`.
     pub fn build(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[ResolvedBinding],
         window: Rect,
         streaming_band_rows: u32,
@@ -329,7 +329,7 @@ impl Plan {
     }
 
     pub fn build_with_format(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[ResolvedBinding],
         window: Rect,
         streaming_band_rows: u32,
@@ -343,9 +343,10 @@ impl Plan {
             return Err(PlanError::EmptyWindow);
         }
         let primary = inputs[0];
-        let primary_cog = sources
+        let primary_src = sources
             .get(&primary.source)
             .ok_or(PlanError::MissingSource(primary.source))?;
+        let primary_cog = primary_src.tiff();
         let primary_ifd = primary_cog
             .ifds
             .get(primary.ifd as usize)
@@ -354,7 +355,8 @@ impl Plan {
         for binding in inputs {
             let cog = sources
                 .get(&binding.source)
-                .ok_or(PlanError::MissingSource(binding.source))?;
+                .ok_or(PlanError::MissingSource(binding.source))?
+                .tiff();
             let ifd = cog
                 .ifds
                 .get(usize::from(binding.ifd))
@@ -375,10 +377,11 @@ impl Plan {
                 .collect();
             let primary_grid = grids[&primary.source].require(primary.source, primary.ifd)?;
             for binding in &inputs[1..] {
-                let cog = grids[&binding.source].cog;
+                let src = grids[&binding.source].source;
+                let cog = src.tiff();
                 let grid = grids[&binding.source].require(binding.source, binding.ifd)?;
                 let same_crs = (cog.geo_keys == primary_cog.geo_keys)
-                    || rg_georef::equivalent_crs(primary_cog, cog);
+                    || rg_georef::equivalent_crs(primary_src, src);
                 if !same_crs || !primary_grid.same_pixel_edge_grid(grid) {
                     return Err(PlanError::GridMismatch {
                         source_id: binding.source,
@@ -518,7 +521,7 @@ impl PlanBuilder {
 
     fn append_tile_rows(
         &mut self,
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[ResolvedBinding],
         tx: u32,
         ty: u32,
@@ -529,7 +532,7 @@ impl PlanBuilder {
         arena_budget: usize,
         kind: UnitKind,
     ) -> Result<(), PlanError> {
-        let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
+        let primary = &sources[&inputs[0].source].tiff().ifds[inputs[0].ifd as usize];
         let (tw, th) = (primary.tile_width, primary.tile_height);
         let mut y = vis.y0;
         while y < vis.y1 {
@@ -544,7 +547,8 @@ impl PlanBuilder {
             for (inp_idx, binding) in inputs.iter().enumerate() {
                 let cog = sources
                     .get(&binding.source)
-                    .ok_or(PlanError::MissingSource(binding.source))?;
+                    .ok_or(PlanError::MissingSource(binding.source))?
+                    .tiff();
                 let ifd = cog
                     .ifds
                     .get(binding.ifd as usize)
@@ -605,7 +609,7 @@ impl Plan {
     ///   queries degrade gracefully instead of failing unnecessarily.
     /// - Stores only lightweight `src_rect` per unit (no viewport-sized `u`/`v` buffers in `Plan`).
     pub fn build_reprojected(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         target: &ReprojTarget,
         arena_budget: usize,
@@ -620,7 +624,7 @@ impl Plan {
     }
 
     pub fn build_reprojected_with_format(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         target: &ReprojTarget,
         format: PixelFormat,
@@ -639,7 +643,8 @@ impl Plan {
         for inp in inputs {
             let cog = sources
                 .get(&inp.source)
-                .ok_or(PlanError::MissingSource(inp.source))?;
+                .ok_or(PlanError::MissingSource(inp.source))?
+                .tiff();
             let crs = CrsModel::from_geo_keys(&cog.geo_keys).map_err(|err| {
                 if cog.epsg().is_none() {
                     PlanError::MissingSourceCrs(inp.source)
@@ -718,7 +723,7 @@ impl Plan {
     }
 
     fn try_build_reprojected_with_patch(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         grids: &BTreeMap<SourceId, SourceGrids>,
         src_crs_models: &[CrsModel],
@@ -764,7 +769,7 @@ impl Plan {
 
                 for (inp_idx, binding) in inputs.iter().enumerate() {
                     let ifd_idx = resolved_ifds[inp_idx];
-                    let cog = &sources[&binding.source];
+                    let cog = sources[&binding.source].tiff();
                     let ifd = &cog.ifds[ifd_idx as usize];
                     let (bounds, _) = meta.fill_patch(
                         inp_idx,

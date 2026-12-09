@@ -43,9 +43,9 @@ fn unwrap(x: f64, reference: f64) -> f64 {
 
 fn check(cog: CogIndex, camera: Camera3857) -> (usize, u32) {
     let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
-    let sources = BTreeMap::from([(SourceId(1), cog)]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
     let v = plan_native_view(&sources, &[binding()], camera).unwrap();
-    let d = &sources[&SourceId(1)].ifds[usize::from(v.resolved_ifd)];
+    let d = &sources[&SourceId(1)].tiff().ifds[usize::from(v.resolved_ifd)];
     let [x0, y0, x1, y1] = camera.bounds;
     let resolution = [
         (x1 - x0) / f64::from(camera.width),
@@ -247,7 +247,10 @@ fn common_level_uses_covered_sliver_and_actual_decimation() {
     cog.ifds = vec![cog.ifds[0].clone(), half].into();
     let mut other = cog.clone();
     std::sync::Arc::make_mut(&mut other.ifds).swap(0, 1);
-    let sources = BTreeMap::from([(SourceId(1), cog), (SourceId(2), other)]);
+    let sources = BTreeMap::from([
+        (SourceId(1), rg_format::SourceIndex::from_tiff(cog)),
+        (SourceId(2), rg_format::SourceIndex::from_tiff(other)),
+    ]);
     for (res, expected) in [(1.72, 0), (1.78, 1)] {
         let cam = view(511. + res * 128., 0., 256, 160, res);
         let v = plan_native_view(
@@ -267,7 +270,10 @@ fn native_camera_refines_uniformly_and_reports_an_unattainable_tolerance() {
     let (x, y) = src
         .transform_point(&CrsModel::Epsg3857, 1080000., -650000.)
         .unwrap();
-    let sources = BTreeMap::from([(SourceId(1), grid(3413, [1080000., -650000.], 80_000.))]);
+    let sources = BTreeMap::from([(
+        SourceId(1),
+        rg_format::SourceIndex::from_tiff(grid(3413, [1080000., -650000.], 80_000.)),
+    )]);
     let mut chosen = std::collections::BTreeSet::new();
     for res in [1000., 100., 10., 1., 0.1, 0.01] {
         let result = plan_native_view(&sources, &[binding()], view(x, y, 96, 96, res));
@@ -381,7 +387,10 @@ const GRADIENT: &[u8] = include_bytes!("../../../js/demo/fixtures/seam_3857.tif"
 
 #[test]
 fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
-    let sources = BTreeMap::from([(SourceId(1), parse_cog(GRADIENT).unwrap())]);
+    let sources = BTreeMap::from([(
+        SourceId(1),
+        rg_format::SourceIndex::from_tiff(parse_cog(GRADIENT).unwrap()),
+    )]);
     let cam = view(1042., 1957., 100, 100, 1.);
     let v = plan_native_view(&sources, &[binding()], cam).unwrap();
     let order: Vec<_> = v
@@ -501,7 +510,10 @@ fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
 
 #[test]
 fn native_gpu_budget_and_one_texel_corner_support() {
-    let sources = BTreeMap::from([(SourceId(1), parse_cog(GRADIENT).unwrap())]);
+    let sources = BTreeMap::from([(
+        SourceId(1),
+        rg_format::SourceIndex::from_tiff(parse_cog(GRADIENT).unwrap()),
+    )]);
     // Camera is inside the top left tile, a quarter pixel short of its corner.
     let cam = view(1031.5, 1968.5, 4, 4, 0.125);
     let plan = |bytes| rg_plan::plan_native_view_with_budget(&sources, &[binding()], cam, bytes);
@@ -631,7 +643,12 @@ fn cap_and_seam_meshes_pair_shared_edges_after_packing() {
             height: pixels,
         };
         let view =
-            plan_native_view(&BTreeMap::from([(SourceId(1), cog)]), &[binding()], camera).unwrap();
+            plan_native_view(
+                &BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]),
+                &[binding()],
+                camera,
+            )
+            .unwrap();
         // Count undirected *segments*, using the actual packed UVs in a common
         // image coordinate system. A hanging vertex leaves three unpaired edges.
         let mut edges = BTreeMap::new();
@@ -708,7 +725,7 @@ fn regular_classifier_falls_back_on_hidden_tm_cap_crossing() {
     }
     assert!(at(256., 0.).1 > CAP);
     let camera = view(0., CAP - 2_000_000., 600, 500, 20_000.);
-    let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog.clone()))]);
     let view = plan_native_view(&sources, &[binding()], camera).unwrap();
     assert!(view.tiles.iter().any(|m| {
         matches!(m.topology, MeshTopology::Explicit(_))
@@ -731,7 +748,7 @@ fn adaptive_geometry_identity_survives_pan_and_tracks_zoom_in_wire_records() {
     geographic.geo_keys.projected_cs_type = None;
     geographic.geo_keys.geographic_type = Some(4326);
     for (cog, cx) in [(grid(3413, [0., 0.], 1_800_000.), 0.), (geographic, CAP)] {
-        let sources = BTreeMap::from([(SourceId(1), cog)]);
+        let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
         let records = |x, res| {
             let camera = view(x, CAP - 600_000., 300, 240, res);
             let view = plan_native_view(&sources, &[binding()], camera).unwrap();
@@ -798,7 +815,7 @@ fn affine_cap_crossings_keep_the_solved_uv_and_packed_y() {
             ifd.pixel_to_crs.d = span / 7000.;
             ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
             let affine = ifd.pixel_to_crs;
-            let sources = BTreeMap::from([(SourceId(1), cog)]);
+            let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
             let view = plan_native_view(
                 &sources,
                 &[binding()],
@@ -832,7 +849,7 @@ fn one_web_mercator_tile_can_pack_both_caps() {
     d.pixel_to_crs.f = CAP + 1500.;
     d.pixel_to_crs.e = -(WORLD + 3000.) / 512.;
     d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
-    let sources = BTreeMap::from([(SourceId(1), cog)]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
     let camera = Camera3857 {
         bounds: [-CAP, -CAP, CAP, CAP],
         width: 500,
@@ -868,7 +885,12 @@ fn high_offset_underlay_gets_its_own_first_range_in_both_targets() {
     }
     let coarse_start = cog.ifds[1].tile_offsets[0];
     let cam = view(1042., 1957., 100, 100, 1.);
-    let view = plan_native_view(&BTreeMap::from([(src, cog.clone())]), &[binding()], cam).unwrap();
+    let view = plan_native_view(
+        &BTreeMap::from([(src, rg_format::SourceIndex::from_tiff(cog.clone()))]),
+        &[binding()],
+        cam,
+    )
+    .unwrap();
     let program = Program::compile(&Expr::band(0)).unwrap();
     for camera in [false, true] {
         let mut e = Engine::new(Config::default());
@@ -933,7 +955,12 @@ fn interleaved_fine_coarse_fine_never_redownloads_underlay() {
     let start = cog.ifds[1].tile_offsets[0];
     let end = start + u64::from(cog.ifds[1].tile_byte_counts[0]);
     let cam = view(1042., 1957., 100, 100, 1.);
-    let view = plan_native_view(&BTreeMap::from([(src, cog.clone())]), &[binding()], cam).unwrap();
+    let view = plan_native_view(
+        &BTreeMap::from([(src, rg_format::SourceIndex::from_tiff(cog.clone()))]),
+        &[binding()],
+        cam,
+    )
+    .unwrap();
     let tiles: Vec<_> = view.tiles.iter().rev().map(|m| m.tile).collect();
     for cached in [false, true] {
         let mut engine = Engine::new(Config::default());
@@ -1035,7 +1062,12 @@ fn native_and_camera_wait_for_first_headers_only_for_large_h2_bodies() {
         fine.tile_offsets = vec![1 << 20, 2 << 20, 3 << 20, 4 << 20].into();
         fine.tile_byte_counts = vec![bytes; 4].into();
         let view =
-            plan_native_view(&BTreeMap::from([(src, cog.clone())]), &[binding()], cam).unwrap();
+            plan_native_view(
+                &BTreeMap::from([(src, rg_format::SourceIndex::from_tiff(cog.clone()))]),
+                &[binding()],
+                cam,
+            )
+            .unwrap();
         for camera in [false, true] {
             let mut engine = Engine::new(Config::default());
             engine.register_source_index(src, cog.clone());
@@ -1103,7 +1135,7 @@ fn resident_underlay_requires_every_visible_tile_and_preserves_fine_geometry() {
             d
         })
         .collect();
-    let sources = BTreeMap::from([(SourceId(1), cog)]);
+    let sources = BTreeMap::from([(SourceId(1), rg_format::SourceIndex::from_tiff(cog))]);
     let plan = |have: &[_]| {
         rg_plan::plan_native_view_with_residency(
             &sources,

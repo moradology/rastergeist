@@ -1,7 +1,7 @@
 use crate::{NativeLevel, NativeTileMode, NativeTileSpec, Plan, PlanBuilder, PlanError, PlanKind};
 use crate::{NativeOutput, UnitKind};
-use cogzilla_tiff::CogIndex;
 use rg_core::{PixelFormat, Rect, SourceId, TileCoord};
+use rg_format::SourceIndex;
 use rg_georef::{InputBinding, SourceGrids, resolve_cached_grid};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,7 @@ fn unit_kind(mode: NativeTileMode, tile: NativeTileSpec) -> UnitKind {
 /// rectangles are tile-local. Grids and resolved levels are built on first use
 /// and shared by every later tile.
 pub struct NativeRowPlanner<'a> {
-    sources: &'a BTreeMap<SourceId, CogIndex>,
+    sources: &'a BTreeMap<SourceId, SourceIndex>,
     band_rows: u32,
     format: PixelFormat,
     arena_budget: usize,
@@ -31,7 +31,7 @@ pub struct NativeRowPlanner<'a> {
 
 impl<'a> NativeRowPlanner<'a> {
     pub fn new(
-        sources: &'a BTreeMap<SourceId, CogIndex>,
+        sources: &'a BTreeMap<SourceId, SourceIndex>,
         band_rows: u32,
         format: PixelFormat,
         arena_budget: usize,
@@ -74,7 +74,7 @@ impl<'a> NativeRowPlanner<'a> {
         };
         // Slot 0 of a resolved level is the primary at `tile.primary_ifd`.
         let primary = level.bindings[0];
-        let ifd = &self.sources[&primary.source].ifds[usize::from(primary.ifd)];
+        let ifd = &self.sources[&primary.source].tiff().ifds[usize::from(primary.ifd)];
         if tile.tx >= ifd.tiles_across || tile.ty >= ifd.tiles_down {
             return Err(PlanError::InvalidNativeTile("coordinates outside IFD"));
         }
@@ -111,7 +111,7 @@ impl<'a> NativeRowPlanner<'a> {
 impl Plan {
     /// Build one graph across all requested tiles and levels. Output rectangles are tile-local.
     pub fn build_native_rows(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         tiles: &[NativeTileSpec],
         have: &[TileCoord],
@@ -138,7 +138,7 @@ impl Plan {
     }
 
     pub fn build_selected_native_rows(
-        sources: &BTreeMap<SourceId, CogIndex>,
+        sources: &BTreeMap<SourceId, SourceIndex>,
         inputs: &[InputBinding],
         tiles: &[NativeTileSpec],
         band_rows: u32,

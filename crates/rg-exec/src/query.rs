@@ -787,7 +787,7 @@ impl Engine {
                 let jpeg_tables = self
                     .sources
                     .index(block.key.source)
-                    .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
+                    .and_then(|src| src.tiff().ifds.get(block.key.ifd as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
                 let decoder =
                     StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?;

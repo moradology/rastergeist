@@ -840,7 +840,7 @@ mod tests {
     #[test]
     fn utm_tile_boundary_packs_identical_vertices_across_pans() {
         let sw = &fixtures().0[0];
-        let sources = BTreeMap::from([(sw.source_id, sw.cog.clone())]);
+        let sources = BTreeMap::from([(sw.source_id, rg_format::SourceIndex::from_tiff(sw.cog.clone()))]);
         let inputs = [InputBinding::fixed(sw.source_id, 0, 0)];
         let mut camera = Camera3857 {
             width: 8,
@@ -1043,8 +1043,8 @@ mod tests {
         let mut upper = files[0].cog.clone();
         let plan = |index: CogIndex| {
             let sources = BTreeMap::from([
-                (scenes[0].inputs[0].source, files[0].cog.clone()),
-                (scenes[1].inputs[0].source, index),
+                (scenes[0].inputs[0].source, rg_format::SourceIndex::from_tiff(files[0].cog.clone())),
+                (scenes[1].inputs[0].source, rg_format::SourceIndex::from_tiff(index)),
             ]);
             MosaicPlan::build(
                 &sources,
@@ -1088,7 +1088,10 @@ mod tests {
         upper.cog.nodata_raw = None;
         upper.cog.nodata_i64 = None;
         upper.cog.nodata_u64 = None;
-        let src = BTreeMap::from([(lower.source_id, lower.cog), (upper.source_id, upper.cog)]);
+        let src = BTreeMap::from([
+            (lower.source_id, rg_format::SourceIndex::from_tiff(lower.cog)),
+            (upper.source_id, rg_format::SourceIndex::from_tiff(upper.cog)),
+        ]);
         let camera = Camera3857 {
             bounds: [0., 0., 1408., 1024.],
             width: 1408,
@@ -1174,7 +1177,10 @@ mod tests {
         upper.cog.nodata_i64 = None;
         upper.cog.nodata_u64 = None;
         let scenes = [scene(&lower), scene(&upper)];
-        let src = BTreeMap::from([(lower.source_id, lower.cog), (upper.source_id, upper.cog)]);
+        let src = BTreeMap::from([
+            (lower.source_id, rg_format::SourceIndex::from_tiff(lower.cog)),
+            (upper.source_id, rg_format::SourceIndex::from_tiff(upper.cog)),
+        ]);
         let camera = Camera3857 {
             bounds: [0., 0., 1536., 1536.],
             width: 1536,
@@ -1263,8 +1269,8 @@ mod tests {
         });
         for right in [1280., 900.] {
             let sources = BTreeMap::from([
-                (SourceId(1), source(1024, camera.bounds)),
-                (SourceId(2), source(256, [-256., -256., right, 1280.])),
+                (SourceId(1), rg_format::SourceIndex::from_tiff(source(1024, camera.bounds))),
+                (SourceId(2), rg_format::SourceIndex::from_tiff(source(256, [-256., -256., right, 1280.]))),
             ]);
             let build = |gpu| {
                 MosaicPlan::build(
@@ -1303,7 +1309,10 @@ mod tests {
         let center = make_scene(0, "center", 3857, [0., 0., 1024., 1024.], false);
         let edge = make_scene(1, "edge", 3857, [900., 0., 1924., 1024.], false);
         let scenes = [scene(&center), scene(&edge)];
-        let src = BTreeMap::from([(center.source_id, center.cog), (edge.source_id, edge.cog)]);
+        let src = BTreeMap::from([
+            (center.source_id, rg_format::SourceIndex::from_tiff(center.cog)),
+            (edge.source_id, rg_format::SourceIndex::from_tiff(edge.cog)),
+        ]);
         let camera = Camera3857 {
             bounds: [0., 0., 1200., 1024.],
             width: 1200,
@@ -1374,7 +1383,10 @@ mod tests {
     #[test]
     fn shared_gpu_downgrade_and_strict_arena() {
         let (files, camera) = fixtures();
-        let sources = files.iter().map(|f| (f.source_id, f.cog.clone())).collect();
+        let sources: BTreeMap<_, _> = files
+            .iter()
+            .map(|f| (f.source_id, rg_format::SourceIndex::from_tiff(f.cog.clone())))
+            .collect();
         let scenes: Vec<_> = files.iter().map(scene).collect();
         let build = |budget| {
             MosaicPlan::build(

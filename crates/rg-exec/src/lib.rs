@@ -7,13 +7,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cogzilla_proj::CrsModel;
-use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
     BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, TileCoord, UnitId,
     WorkBudget,
 };
 use rg_expr::{Expr, Program};
-use rg_format::{DecodedBlock, FormatError, SparseCogParser, StreamBlockDecoder};
+use rg_format::{
+    DecodedBlock, FormatError, ProbeReq, ProbeStep, SourceProbe, StreamBlockDecoder,
+};
 use rg_kernel::{
     ColorRamp, DdSketch, Frame, Histogram, ResampleMode, RgbStretch, RowView, SourceWindow,
     decode_sample_f64, pack_rgb_rgba8,
@@ -51,7 +52,8 @@ mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::QueryExit;
-pub use rg_plan::{Camera3857, MosaicResidency, MosaicScene, NativeTileSpec};
+pub use rg_format::{SourceIndex, SourceKind};
+pub use rg_plan::{Camera, Camera3857, MosaicResidency, MosaicScene, NativeTileSpec, TargetGrid};
 pub use rg_transport::{
     CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
     coalesce_block_ranges_where, optimize_block_ranges,
@@ -553,15 +555,15 @@ impl Engine {
                     .as_ref()
                     .and_then(|q| q.mosaic_slots.as_ref())
                     .map_or(budget, |s| s.probe_bytes(source, budget));
-                let Some(parser) = self.sources.parser_mut(source) else {
+                let Some(probe_sm) = self.sources.probe_mut(source) else {
                     continue;
                 };
-                match parser.poll_parse(probe) {
-                    Ok(SparseParseResult::Complete(index)) => {
+                match probe_sm.poll(probe) {
+                    Ok(ProbeStep::Done(index)) => {
                         self.sources.install(source, *index);
                     }
-                    Ok(SparseParseResult::NeedsRanges(ranges)) => {
-                        self.sources.queue_ranges(source, ranges);
+                    Ok(ProbeStep::Need(reqs)) => {
+                        self.sources.queue_probe_reqs(source, reqs);
                     }
                     Err(e) => {
                         let qid = self.query.as_ref().unwrap().id;

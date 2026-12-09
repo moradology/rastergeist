@@ -3,7 +3,8 @@
 
 use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::CrsModel;
-use cogzilla_tiff::{CogIndex, TileLocation};
+use cogzilla_tiff::TileLocation;
+use rg_format::SourceIndex;
 use rg_core::mercator::WORLD;
 use rg_core::{BlockKey, F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
 use rg_expr::{Expr, Program};
@@ -86,15 +87,16 @@ struct Located {
 ///
 /// [`GeoGrid`]: rg_plan::source_point_to_pixel
 fn locate(
-    cog: &CogIndex,
+    source: &SourceIndex,
     crs: &CrsModel,
     binding: &InputBinding,
     ifd_idx: u16,
     sx: f64,
     sy: f64,
 ) -> Option<Located> {
+    let cog = source.tiff();
     let ifd = cog.ifds.get(usize::from(ifd_idx))?;
-    let (u, v) = source_point_to_pixel(cog, ifd_idx, crs, sx, sy)?;
+    let (u, v) = source_point_to_pixel(source, ifd_idx, crs, sx, sy)?;
     if !(u >= 0.0 && v >= 0.0 && u < f64::from(ifd.width) && v < f64::from(ifd.height)) {
         return None;
     }
@@ -170,7 +172,8 @@ fn inspect(
         });
         points.push((cog, point));
     }
-    let (primary_cog, primary_point) = &points[0];
+    let (primary_src, primary_point) = &points[0];
+    let primary_cog = primary_src.tiff();
     let (primary_crs, (psx, psy)) = primary_point.as_ref()?;
 
     let levels: Vec<u16> = match inputs[0].ifd {
@@ -178,14 +181,15 @@ fn inspect(
         IfdChoice::Auto => (0..primary_cog.ifds.len() as u16).collect(),
     };
     'level: for k in levels {
-        let Some(primary) = locate(primary_cog, primary_crs, &inputs[0], k, *psx, *psy) else {
+        let Some(primary) = locate(primary_src, primary_crs, &inputs[0], k, *psx, *psy) else {
             continue;
         };
         let pd = &primary_cog.ifds[usize::from(k)];
         let mut locs = Vec::with_capacity(inputs.len());
         locs.push(Some(primary));
         for (i, b) in inputs.iter().enumerate().skip(1) {
-            let (cog, point) = &points[i];
+            let (src, point) = &points[i];
+            let cog = src.tiff();
             // Same-grid bands pair by dimensions, as the native planner does; otherwise by index.
             let idx = match b.ifd {
                 IfdChoice::Fixed(f) => f,
@@ -198,7 +202,7 @@ fn inspect(
             locs.push(
                 point
                     .as_ref()
-                    .and_then(|(crs, (sx, sy))| locate(cog, crs, b, idx, *sx, *sy)),
+                    .and_then(|(crs, (sx, sy))| locate(src, crs, b, idx, *sx, *sy)),
             );
         }
         if !locs.iter().flatten().all(|l| resident(blocks, l)) {
