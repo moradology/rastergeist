@@ -3,7 +3,10 @@
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 
-import { GpuAllocationError, GpuLedger, ManifestSequenceError, NativeRenderer, createTexture } from "../host/gl_native.js";
+import {
+  GpuAllocationError, GpuLedger, INSTANCE_BUFFER_BYTES, LUT_BYTES, ManifestSequenceError, NativeRenderer, createTexture,
+  sceneGeometryBytes,
+} from "../host/gl_native.js";
 import { SharedTileRenderer } from "../maplibre/internals.js";
 import { MockWebGL2, buildManifest, encodeR32ui, relayMirror, stripDesc, v3Wrap } from "./maplibre_harness.mjs";
 
@@ -32,6 +35,30 @@ const direct = (gl = new MockWebGL2()) => {
 };
 const forwarder = () => relayMirror(CAPS);
 const resident = (r) => [...r.tiles.values()].map((t) => t.tx).sort();
+
+// Rust's byte model of the resident tiles (rg-exec residency.rs): padded four-byte texels per
+// texture, and each scene's merged geometry priced as a whole.
+function modelBytes(r) {
+  let bytes = 0;
+  const scenes = new Map();
+  for (const t of r.tiles.values()) {
+    if (t.tex) bytes += (t.w + 2) * (t.h + 2) * 4;
+    const scene = scenes.get(t.prefix) ?? scenes.set(t.prefix, [0, 0]).get(t.prefix);
+    scene[0] += t.vertices.length / 6;
+    scene[1] += t.indices.length;
+  }
+  for (const [vertices, indices] of scenes.values()) bytes += sceneGeometryBytes(vertices, indices);
+  return bytes;
+}
+// What the mock context actually holds: every live buffer and (four bytes per texel) texture.
+const glBytes = (gl) => gl.objects.filter((o) => gl.alive(o))
+  .reduce((sum, o) => sum + (o.type === "Buffer" ? o.bytes ?? 0 : o.type === "Texture" ? o.w * o.h * 4 : 0), 0);
+// The renderer's ledger, Rust's model and the GL context agree to the byte.
+function assertExactBytes(r) {
+  assert.equal(r.bytes, modelBytes(r), "tile bytes follow Rust's model");
+  assert.equal(r.fixedGpuBytes(), LUT_BYTES + INSTANCE_BUFFER_BYTES, "everything else is fixed");
+  assert.equal(r.gpuBytes, glBytes(r.gl), "the ledger counts exactly what GL holds");
+}
 
 describe("direct executor", () => {
   test("a rejected submit leaves residency alone: resubmitting the first layer finds its tiles (no blanks)", () => {
@@ -75,7 +102,7 @@ describe("direct executor", () => {
     r.manifest(v3(3, [[DROP_TEXTURES, 0, 0, 0, 0], alloc(0, 1)], buildManifest([a])));
     assert.equal(r.v3.divergences, 0);
     assert.equal(r.tiles.get("0/0/0").genRows, 0, "a fresh texture restarts its rows");
-    assert.equal(r.gpuBytes - r.fixedGpuBytes(), r.bytes + r.sharedBytes);
+    assertExactBytes(r);
   });
 
   test("executes alloc/evict/commit verbatim, with no eviction search of its own", () => {
@@ -93,7 +120,7 @@ describe("direct executor", () => {
     assert.deepEqual(r.v3, { manifests: 2, commands: 6, divergences: 0 });
     assert.equal(r.lastSeq, 2);
     // The budget accounting stays exact after executing evictions.
-    assert.equal(r.gpuBytes - r.fixedGpuBytes(), r.bytes + r.sharedBytes);
+    assertExactBytes(r);
   });
 
   test("a skipped underlay is never installed", () => {
@@ -171,12 +198,13 @@ describe("direct executor", () => {
     assert.throws(() => r.manifest(v3(1, [alloc(0)], buildManifest([tile(0, 0)]))), GpuAllocationError);
   });
 
-  test("fixedGpuBytes excludes tiles and shared grids", () => {
+  test("fixedGpuBytes excludes tiles and their scene geometry", () => {
     const r = direct();
     const base = r.fixedGpuBytes();
-    assert.ok(base >= 1024, "at least the LUT");
+    assert.equal(base, LUT_BYTES + INSTANCE_BUFFER_BYTES, "the LUT and the world-copy origins");
     r.manifest(v3(1, [alloc(0)], buildManifest([tile(0, 0)])));
     assert.equal(r.fixedGpuBytes(), base);
+    assertExactBytes(r);
   });
 });
 

@@ -89,8 +89,9 @@ How it fits together:
 - **Precision.** Tile origins are made camera-relative in doubles. The camera ground point is solved from the matrix
   itself, so this holds under pitch and bearing. MapLibre's Mercator matrix is composed with the EPSG:3857 → [0,1]
   Y-flip in float64, and the GPU only sees the df64 `(hi, lo)` offsets via the existing TwoSum vertex path. z18–z22
-  scenes are sub-millimetre exact (see the tests), world copies (`k·WORLD`) wrap across the antimeridian, and the
-  Mercator cap is clipped per fragment.
+  scenes are sub-millimetre exact (see the tests), world copies (`k·WORLD`) wrap across the antimeridian as
+  instances of one draw call per tile (`getTelemetry()` reports `drawCalls` and `instances`), and the Mercator cap
+  is clipped per fragment.
 - **Planner bounds** come from unprojecting the screen corners and edges onto the ground (horizon-clamped for steep
   pitch). The center ground resolution picks the overview level, and steep pitch is capped to 2.5× the drawing buffer.
 - **Context loss.** On MapLibre v4 the layer rebuilds programs and LUT in place and resyncs the worker. On v5, which

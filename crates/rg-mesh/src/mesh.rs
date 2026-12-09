@@ -61,17 +61,18 @@ impl GeometryKey {
     }
 }
 
-/// How the renderer obtains a tile's index buffer.
+/// What identifies a tile's mesh to the renderer, which merges it into its
+/// scene's buffers and keeps it while this identity is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshTopology {
-    /// Row-major grid of this dimension, sharing one index buffer per size.
+    /// Row-major grid of this dimension: every tile of that size has the same indices.
     SharedGrid(u8),
-    /// Per-tile indices, cached under their content key.
+    /// Irregular indices, identified by their content key.
     Explicit(GeometryKey),
 }
 
 impl MeshTopology {
-    /// The manifest record word on which `gl_native.js` keys its geometry cache.
+    /// The manifest record word by which `gl_native.js` tells a resident mesh from a new one.
     pub fn to_wire(&self) -> u32 {
         match *self {
             Self::SharedGrid(n) => u32::from(n),
@@ -165,7 +166,8 @@ impl TileMesh {
         [self.origin[0] + dx, self.origin[1] + dy]
     }
 
-    // Conservative for regular grids whose index buffer is shared in WebGL.
+    // The texture plus this mesh's share of its scene's merged WebGL buffers
+    // while the scene's indices are 16-bit (`rg_exec`'s residency byte model).
     pub fn gpu_bytes(&self) -> u64 {
         let r = self.tile.valid_rect;
         (u64::from(r.width()) + 2)

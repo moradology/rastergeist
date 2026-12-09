@@ -500,6 +500,7 @@ export class RastergeistLayer {
       activeTiles: r ? r.drawTiles.length : 0,
       residentTiles: r ? r.tiles.size : 0,
       drawCalls: this._stats?.draws ?? 0,
+      instances: this._stats?.instances ?? 0,
       culledCopies: this._stats?.culled ?? 0,
       worldCopies: this._stats ? [...this._stats.copies].sort((a, b) => a - b) : [],
       queuedUploads: this._queue.length - this._queueHead,

@@ -1,7 +1,7 @@
 import { CAP, WORLD } from "../geo/mercator.js";
 import {
-  BG, COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MESH_OVERLAY_FS, SCALAR_SAMPLING_GLSL,
-  RGBA_FS as rgbaData, SCALAR_FS as data, TILE_VS as vertex, buffer, createTexture, linkProgram, probe, program,
+  BG, COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MESH_OVERLAY_FS, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL,
+  RGBA_FS as rgbaData, SCALAR_FS as data, TILE_VS as vertex, createTexture, linkProgram, probe, program,
 } from "./gl/programs.js";
 import {
   ManifestSequenceError, V3_ALLOC, V3_CLEAR_LAYER, V3_COMMIT, V3_DROP_TEXTURES, V3_EVICT, V3_RESUME, V3_SKIP, VERTEX_BYTES, geometryLayout, readV3,
@@ -10,12 +10,16 @@ import {
   FallbackCoverage, TileQueries, decodeR32ui, intersects, meshFromVertices, meshPixel, solidRectangle,
 } from "./gl/coverage.js";
 import { PAN_TELEMETRY_IDLE, PanCache, isPan } from "./gl/pan_cache.js";
+import {
+  INSTANCE_BUFFER_BYTES, InstanceOrigins, MAX_INSTANCES, SceneGeometry, sceneGeometryBytes,
+} from "./gl/scene_geometry.js";
 
-// The renderer's shader chunks, program/texture helpers, Manifest v3 codec, coverage and
-// pan cache live in ./gl/; their public names are re-exported here unchanged.
+// The renderer's shader chunks, program/texture helpers, Manifest v3 codec, coverage, pan
+// cache and scene geometry live in ./gl/; their public names are re-exported here unchanged.
 export {
-  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MESH_OVERLAY_FS, ManifestSequenceError, PAN_TELEMETRY_IDLE,
-  SCALAR_SAMPLING_GLSL, createTexture, decodeR32ui, linkProgram, meshFromVertices, meshPixel, program,
+  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, INSTANCE_BUFFER_BYTES, MESH_OVERLAY_FS, ManifestSequenceError,
+  PAN_TELEMETRY_IDLE, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL, createTexture, decodeR32ui, linkProgram, meshFromVertices,
+  meshPixel, program, sceneGeometryBytes,
 };
 
 const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
@@ -23,10 +27,9 @@ const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
 // Both RGBA8 and R32UI use four bytes per texel, including the one-texel gutter.
 const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
 
-// Index 255 is reserved for primitive restart. The common 8-cell grid
-// has only 81 vertices, so single-byte indices preserve the exact topology.
-const gridWords = cells => (cells + 1) ** 2 <= 255 ? Uint8Array : Uint16Array;
 export const LUT_BYTES = 256 * 4;
+/** GPU bytes a renderer holds before its first tile: the colour ramp and the world-copy origins. */
+export const RENDERER_BYTES = LUT_BYTES + INSTANCE_BUFFER_BYTES;
 export class GpuLedger {
   bytes = 0;
   peak = 0;
@@ -65,7 +68,7 @@ export class NativeRenderer {
     caps ??= NativeRenderer.capabilities(gl, {}, this.ledger);
     if (caps.reason) throw Error(caps.reason);
     this.texture = createTexture;
-    this.data = this.rgbaData = this.overlay = null;
+    this.data = this.rgbaData = this.overlay = this.origins = null;
     try {
       if (options.programs !== false) {
         this.data = program(gl, data);
@@ -73,9 +76,12 @@ export class NativeRenderer {
         this.overlay = program(gl, MESH_OVERLAY_FS, vertex, true);
       }
       this.df64Verified = caps.df64Verified ?? false;
+      // Camera-relative origins of the world copies each pass draws (one per instance).
+      this.origins = new InstanceOrigins(gl);
       this.lut = createTexture(gl.RGBA8, 256, 1);
     } catch (error) {
       for (const pass of [this.data, this.rgbaData, this.overlay]) if (pass) gl.deleteProgram(pass.p);
+      this.origins?.dispose();
       throw error;
     }
     this.capabilities = caps;
@@ -90,9 +96,11 @@ export class NativeRenderer {
     const renderer = this;
     // `kind`: "pan" (ring shift + edge strips), "full" (whole view into the ring) or
     // "direct" (legacy draw into the bound framebuffer). `shadedPx` counts the view
-    // pixels the data pass re-shaded; `bounds` is the camera the pixels show.
+    // pixels the data pass re-shaded; `bounds` is the camera the pixels show. `draws`
+    // counts the frame's instanced tile draw calls (data and overlay passes) and
+    // `instances` the world copies they drew.
     this.frame = { get labels() { return renderer.frameLabels(); }, flashing: false,
-      kind: "direct", shadedPx: 0, miss: null, bounds: null, snapped: false };
+      kind: "direct", shadedPx: 0, miss: null, bounds: null, snapped: false, draws: 0, instances: 0 };
     this.pan = {
       enabled: Boolean(options.panCache) && options.programs !== false,
       fbo: null, tex: null, copy: null, bytes: 0, w: 0, h: 0,
@@ -112,10 +120,14 @@ export class NativeRenderer {
     this.stripsSinceCommit = 0;
     this.lutCopy = null;
     this.tiles = new Map();
-    this.shared = new Map();
+    // Scene key (a mosaic painter's bindings; null for a single view) -> its merged geometry.
+    this.scenes = new Map();
+    // [tile, first staged origin, world copies] of the pass being drawn.
+    this.runs = [];
     this.visible = [];
-    this.bytes = this.sharedBytes = 0;
-    this.account(LUT_BYTES);
+    // GPU bytes of the tiles: their textures and their scenes' geometry.
+    this.bytes = 0;
+    this.account(RENDERER_BYTES);
     this.defaultByteCap = caps.gpuBudgetBytes;
     this.cpuBytes = 0;
     this.byteCap = this.defaultByteCap;
@@ -146,8 +158,8 @@ export class NativeRenderer {
     this.v3 = { manifests: 0, commands: 0, divergences: 0 };
   }
 
-  /** GPU bytes held outside tiles and shared grids (LUT, drawable, patches): Rust's ledger input. */
-  fixedGpuBytes() { return this.gpuBytes - this.bytes - (this.sharedBytes ?? 0); }
+  /** GPU bytes held outside tiles (LUT, world-copy origins, drawable, patches): Rust's ledger input. */
+  fixedGpuBytes() { return this.gpuBytes - this.bytes; }
 
   /** A replacement engine restarts its sequence at 1. */
   resetSequence() { this.lastSeq = 0; }
@@ -198,6 +210,11 @@ export class NativeRenderer {
   }
 
   account(delta) { (this.ledger ??= new GpuLedger()).account(delta); }
+  /** Account bytes Rust's ledger charges to tiles (see `bytes`). */
+  accountTiles(delta) {
+    this.bytes += delta;
+    this.account(delta);
+  }
   get gpuBytes() { return this.ledger?.bytes ?? 0; }
   get peakGpuBytes() { return this.ledger?.peak ?? 0; }
 
@@ -253,8 +270,8 @@ export class NativeRenderer {
   }
 
   dropMesh(t) {
-    if (t.mesh) this.cpuBytes -= t.mesh.byteLength + (t.ownIndices ? t.indices.byteLength : 0);
-    t.mesh = t.indices = null;
+    if (t.mesh) this.cpuBytes -= t.mesh.byteLength + t.vertices.byteLength + t.indices.byteLength;
+    t.mesh = t.vertices = t.indices = null;
   }
 
   dropTexture(t) {
@@ -262,8 +279,7 @@ export class NativeRenderer {
     if (!t.tex) return;
     if (this.panShows(t)) this.invalidatePan("evict");
     this.gl.deleteTexture(t.tex);
-    this.bytes -= t.textureBytes;
-    this.account(-t.textureBytes);
+    this.accountTiles(-t.textureBytes);
     t.tex = t.edges = null;
     t.genRows = t.readyRows = 0;
     t.flash = -Infinity;
@@ -292,6 +308,7 @@ export class NativeRenderer {
     // Cleared layers hold no pixels worth caching: free the ring's VRAM now.
     this.releasePan("clear");
     for (const [key, t] of this.tiles) this.evict(key, t);
+    this.syncGeometry();
     this.groupIndex?.clear();
     this.visible = [];
     this.rebuildDrawTiles();
@@ -305,8 +322,9 @@ export class NativeRenderer {
     this.pan.copy = null;
     this.pan.enabled = false;
     this.gl.deleteTexture(this.lut);
-    this.account(-LUT_BYTES);
-    this.lut = null;
+    this.origins.dispose();
+    this.account(-RENDERER_BYTES);
+    this.lut = this.origins = null;
     for (const pass of [this.data, this.rgbaData, this.overlay]) if (pass) this.gl.deleteProgram(pass.p);
     this.data = this.rgbaData = this.overlay = null;
   }
@@ -319,31 +337,36 @@ export class NativeRenderer {
     this.tiles.delete(key);
   }
 
+  // The tile's mesh leaves its scene. The scene's buffers shrink at the next syncGeometry().
   dropGeometry(t) {
     if (this.panShows(t)) this.invalidatePan("geometry");
+    t.geometry?.remove(t);
     this.dropMesh(t);
     t.solidRect = undefined;
-    const gl = this.gl;
-    gl.deleteVertexArray(t.vao ?? null);
-    if (t.vbo) {
-      gl.deleteBuffer(t.vbo);
-      this.account(-t.vertexBytes);
-    }
-    if (t.ebo) {
-      gl.deleteBuffer(t.ebo);
-      this.account(t.vertexBytes - t.geometryBytes);
-    }
-    t.vao = t.vbo = t.ebo = null;
-    this.bytes -= t.geometryBytes;
-    const grid = this.shared.get(t.cells);
-    if (grid && --grid.users === 0) {
-      gl.deleteBuffer(grid.buffer);
-      this.sharedBytes -= grid.bytes;
-      this.account(-grid.bytes);
-      this.shared.delete(t.cells);
-    }
-    t.geometryBytes = 0;
     t.cells = undefined;
+  }
+
+  // The merged geometry of the scene whose tiles carry `prefix`.
+  sceneOf(prefix) {
+    let scene = this.scenes.get(prefix);
+    if (!scene) {
+      scene = new SceneGeometry(this.gl, this.origins, (delta) => this.accountTiles(delta));
+      this.scenes.set(prefix, scene);
+    }
+    return scene;
+  }
+
+  // Bring every scene's buffers back to its member tiles: one exactly fitting upload
+  // for each scene whose tiles changed, and no GL object for a scene left without any.
+  syncGeometry() {
+    for (const [prefix, scene] of this.scenes) {
+      if (!scene.tiles.size) {
+        scene.dispose();
+        this.scenes.delete(prefix);
+      } else if (scene.stale) {
+        scene.upload();
+      }
+    }
   }
 
   // Active mosaic painters belong to the current view and scene set.
@@ -402,25 +425,6 @@ export class NativeRenderer {
     }
   }
 
-  grid(n) {
-    if (!this.shared.has(n)) {
-      const indices = [];
-      for (let y = 0; y < n; y++) {
-        for (let x = 0; x < n; x++) {
-          const a = y * (n + 1) + x, b = a + 1, c = b + n + 1, d = c - 1;
-          indices.push(a, b, c, a, c, d);
-        }
-      }
-      const words = gridWords(n).from(indices);
-      this.shared.set(n, { buffer: buffer(this.gl, this.gl.ELEMENT_ARRAY_BUFFER, words), words, users: 0, bytes: words.byteLength });
-      this.account(words.byteLength);
-      this.sharedBytes = (this.sharedBytes ?? 0) + words.byteLength;
-    }
-    const grid = this.shared.get(n);
-    grid.users++;
-    return grid;
-  }
-
   /** Install a manifest synchronously (see `manifestSteps`). */
   manifest(bytes, onDropped = null) {
     for (const _ of this.manifestSteps(bytes, onDropped));
@@ -428,8 +432,9 @@ export class NativeRenderer {
 
   /**
    * Incremental manifest installation: a generator that yields after the
-   * command prelude and after each tile's geometry and texture are
-   * created, so a host can spread 16-64-scene manifests over frame slices.
+   * command prelude (which also merges every tile's mesh into its scene's
+   * geometry) and after each tile's texture is created, so a host can spread
+   * 16-64-scene manifests over frame slices.
    * Until it completes, `installing` is true and `draw()` must not be called:
    * evicted tiles may still be referenced by the previous draw list. The
    * WebGL drawing buffer is preserved, so the last frame stays on screen.
@@ -444,6 +449,10 @@ export class NativeRenderer {
     this.installing = true;
     try {
       yield* this._installManifest(bytes, onDropped);
+    } catch (error) {
+      // A failed install may already have evicted tiles: the draw list names none of them.
+      this.rebuildDrawTiles();
+      throw error;
     } finally {
       this.installing = false;
     }
@@ -527,7 +536,7 @@ export class NativeRenderer {
         if (word(p + 72) === 1) { this.skipped.add(word(p)); continue; }
         throw new GpuAllocationError("Padded native tile exceeds MAX_TEXTURE_SIZE");
       }
-      entries.push({ key: this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12)), w, h, cells: word(p + 76),
+      entries.push({ p, key: this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12)), w, h, cells: word(p + 76),
         origin: [dv.getFloat64(p + 24, true), dv.getFloat64(p + 32, true)] });
     }
     // Tile residency wins over the pan cache: release the ring before applying
@@ -555,6 +564,47 @@ export class NativeRenderer {
       else if (t.cells !== entry.cells || t.origin?.[0] !== entry.origin[0] ||
         t.origin?.[1] !== entry.origin[1]) this.dropGeometry(t);
     }
+    // Every mesh joins its scene before the first yield, so each scene is packed once per
+    // manifest: evicted tiles leave its buffers and new ones enter in the same upload.
+    for (const { p, key, w, h, cells, origin } of entries) {
+      let t = this.tiles.get(key);
+      if (!t) {
+        t = {
+          key,
+          prefix: prefixOf(p),
+          ifd: word(p + 4),
+          tx: word(p + 8),
+          ty: word(p + 12),
+          w,
+          h,
+          genRows: 0,
+          readyRows: 0,
+          flash: -Infinity,
+          textureBytes: textureBytes(w, h),
+        };
+        this.tiles.set(key, t);
+      }
+      // Indexed meshes carry a content key. A resident pan reuses the scene's buffers.
+      if (t.cells === cells) continue;
+      t.origin = origin;
+      t.bbox = Array.from({ length: 4 }, (_, j) => dv.getFloat32(p + 56 + j * 4, true));
+      // A resident tile remeshed into the cached view changes its pixels. (Its old
+      // mesh was checked against the view when dropGeometry() released it.)
+      if (this.panShows(t)) this.invalidatePan("geometry");
+      // Own copies: the manifest blob is released, and the scene re-packs them when its tiles change.
+      t.vertices = new Float32Array(
+        bytes.buffer,
+        bytes.byteOffset + vertexBase + VERTEX_BYTES * word(p + 40),
+        word(p + 44) * VERTEX_BYTES / Float32Array.BYTES_PER_ELEMENT,
+      ).slice();
+      t.ni = word(p + 52);
+      t.indices = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), t.ni).slice();
+      t.mesh = meshFromVertices(t.vertices);
+      this.cpuBytes += t.mesh.byteLength + t.vertices.byteLength + t.indices.byteLength;
+      t.cells = cells;
+      this.sceneOf(t.prefix).add(t);
+    }
+    this.syncGeometry();
     this.cells = word(head + 4);
     this.underlayIfd = null;
     this.rowStreaming = !!word(head + 12);
@@ -577,70 +627,9 @@ export class NativeRenderer {
       if (i) yield;
       const p = first + i * stride, id = word(p), ifd = word(p + 4), tx = word(p + 8), ty = word(p + 12);
       const prefix = prefixOf(p), w = word(p + 16), h = word(p + 20), key = this.tileKey(prefix, ifd, tx, ty);
-      const nv = word(p + 44), ni = word(p + 52), cells = word(p + 76);
       if (this.skipped.has(id)) { this.visible[id] = null; continue; }
       if (word(p + 72) === 1 && !mosaic) this.underlayIfd = ifd;
-      let t = this.tiles.get(key);
-      if (!t) {
-        t = {
-          key,
-          prefix,
-          ifd,
-          tx,
-          ty,
-          w,
-          h,
-          genRows: 0,
-          readyRows: 0,
-          flash: -Infinity,
-          geometryBytes: 0,
-          textureBytes: textureBytes(w, h),
-        };
-        this.tiles.set(key, t);
-      }
-      // Indexed meshes carry a content key. A resident pan reuses both buffers.
-      if (t.cells !== cells) {
-        t.origin = [dv.getFloat64(p + 24, true), dv.getFloat64(p + 32, true)];
-        t.bbox = Array.from({ length: 4 }, (_, j) => dv.getFloat32(p + 56 + j * 4, true));
-        // A resident tile remeshed into the cached view changes its pixels. (Its old
-        // mesh was checked against the view when dropGeometry() released it.)
-        if (this.panShows(t)) this.invalidatePan("geometry");
-        const verts = new Float32Array(
-          bytes.buffer,
-          bytes.byteOffset + vertexBase + VERTEX_BYTES * word(p + 40),
-          nv * VERTEX_BYTES / Float32Array.BYTES_PER_ELEMENT,
-        );
-        const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
-        t.vao = gl.createVertexArray();
-        if (!t.vao) throw new GpuAllocationError("Cannot allocate GL vertex array");
-        gl.bindVertexArray(t.vao);
-        t.vbo = buffer(gl, gl.ARRAY_BUFFER, verts);
-        t.vertexBytes = verts.byteLength;
-        t.geometryBytes = verts.byteLength;
-        this.bytes += verts.byteLength;
-        this.account(verts.byteLength);
-        for (const a of [0, 1, 2]) {
-          gl.enableVertexAttribArray(a);
-          gl.vertexAttribPointer(a, 2, gl.FLOAT, false, VERTEX_BYTES, 8 * a);
-        }
-        const grid = (cells & 0x80000000) ? null : this.grid(cells);
-        t.cells = cells;
-        t.ebo = grid ? null : buffer(gl, gl.ELEMENT_ARRAY_BUFFER, idx);
-        if (!grid) {
-          t.geometryBytes += idx.byteLength;
-          this.bytes += idx.byteLength;
-          this.account(idx.byteLength);
-        }
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ebo ?? grid.buffer);
-        gl.bindVertexArray(null);
-        // Own copies so the manifest blob can be released; regular grids share their indices.
-        t.mesh = meshFromVertices(verts);
-        t.ownIndices = !grid;
-        t.indices = grid ? grid.words : idx.slice();
-        this.cpuBytes += t.mesh.byteLength + (grid ? 0 : t.indices.byteLength);
-        t.indexType = grid && gridWords(cells) === Uint8Array ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT;
-        t.ni = ni;
-      }
+      const t = this.tiles.get(key);
       // Rust allocates exactly the tiles lacking a texture; anything else is drift, healed below.
       if (allocs.has(id) === Boolean(t.tex)) this.v3.divergences++;
       if (allocs.has(id)) {
@@ -655,8 +644,7 @@ export class NativeRenderer {
         t.tex = this.texture(this.isRgba ? gl.RGBA8 : gl.R32UI, w + 2, h + 2);
         const Arr = this.isRgba ? Uint8Array : Uint32Array;
         const comps = this.isRgba ? 4 : 1;
-        this.bytes += t.textureBytes;
-        this.account(t.textureBytes);
+        this.accountTiles(t.textureBytes);
         t.edges = {
           left: new Arr(comps * h),
           right: new Arr(comps * h),
@@ -825,6 +813,7 @@ export class NativeRenderer {
     const paint = options?.paint === "coarse" ? "coarse" : options?.paint !== false;
     const previewView = options?.previewView;
     this.syncDrawable();
+    this.frame.draws = this.frame.instances = 0;
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
     // A lost context draws nothing: drop the ring and report the frame, no GL work.
     if (gl.isContextLost?.()) {
@@ -964,24 +953,44 @@ export class NativeRenderer {
   }
 
   // Draw every world copy of every tile that meets `cull` = [x0, y0, x1, y1], relative
-  // to the camera center (mx, my). Returns whether an overlay strip is still flashing.
-  // `list` overrides the tiles of both passes (a coarse preview).
+  // to the camera center (mx, my): one instanced draw per tile. Returns whether an
+  // overlay strip is still flashing. `list` overrides the tiles of both passes (a coarse
+  // preview).
   drawPassTiles(pass, dataPass, mx, my, cull, now, list = null) {
-    const gl = this.gl;
+    const gl = this.gl, origins = this.origins, runs = this.runs;
     const x0 = cull[0], y0 = cull[1], x1 = cull[2], y1 = cull[3];
+    const glow = (t) => Math.max(0, 1 - (now - t.flash) / 300);
     let flashing = false;
     const tiles = list ?? (pass === dataPass ? (this.paintTiles ?? this.drawTiles) : this.drawTiles);
+    // Stage the camera-relative origin of every visible copy first, in doubles, so the
+    // pass uploads its instances once.
+    origins.begin();
+    runs.length = 0;
     for (let j = 0; j < tiles.length; j++) {
       const t = tiles[j];
       const ox = t.origin[0], oy = t.origin[1];
       const left = t.bbox[0], bottom = t.bbox[1], right = t.bbox[2], top = t.bbox[3];
       if (oy + top < y0 || oy + bottom > y1) continue;
+      // A tile without a world copy in range draws nothing; the overlay pass still
+      // reports its flashing strip.
+      if (pass !== dataPass) flashing ||= glow(t) > 0;
       const first = Math.ceil((x0 - ox - right) / WORLD), last = Math.floor((x1 - ox - left) / WORLD);
-      // The data pass skips tiles without a world copy in range before binding anything;
-      // the overlay pass still visits them to report a flashing strip.
-      if (pass === dataPass && first > last) continue;
+      if (first > last) continue;
+      const start = origins.count;
+      for (let k = first; k <= last; k++) {
+        const x = ox + k * WORLD;
+        const dx = x - mx, dy = oy - my;
+        const hx = Math.fround(dx), hy = Math.fround(dy);
+        origins.push(hx, hy, Math.fround(dx - hx), Math.fround(dy - hy));
+      }
+      runs.push(t, origins.run(start), last - first + 1);
+    }
+    origins.bind();
+    let scene = null;
+    for (let j = 0; j < runs.length; j += 3) {
+      const t = runs[j];
       if (pass === dataPass && t.readyRows) t.lastUse = ++this.useSerial;
-      gl.bindVertexArray(t.vao);
+      if (t.geometry !== scene) gl.bindVertexArray((scene = t.geometry).vao);
       gl.uniform2f(pass.u_size, t.w, t.h);
       gl.uniform1f(pass.u_ready, t.readyRows);
       if (pass === dataPass) {
@@ -989,21 +998,26 @@ export class NativeRenderer {
         gl.bindTexture(gl.TEXTURE_2D, t.tex);
         if (!this.isRgba) gl.uniform2i(pass.u_band, t.band?.[0] ?? 0, t.band?.[1] ?? 0);
       } else {
-        const glow = Math.max(0, 1 - (now - t.flash) / 300);
-        flashing ||= glow > 0;
         gl.uniform1f(pass.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
-        gl.uniform3f(pass.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
+        gl.uniform3f(pass.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow(t));
       }
-      for (let k = first; k <= last; k++) {
-        const x = ox + k * WORLD;
-        const dx = x - mx, dy = oy - my;
-        const hx = Math.fround(dx), hy = Math.fround(dy);
-        gl.uniform2f(pass.u_origin_hi, hx, hy);
-        gl.uniform2f(pass.u_origin_lo, Math.fround(dx - hx), Math.fround(dy - hy));
-        gl.drawElements(gl.TRIANGLES, t.ni, t.indexType, 0);
-      }
+      this.drawCopies(t, runs[j + 1], runs[j + 2]);
     }
     return flashing;
+  }
+
+  // Draw tile `t` at the `count` world copies staged from origin record `first`: one
+  // instanced draw (more only past MAX_INSTANCES copies). The tile's scene vertex array
+  // and the origin buffer are bound.
+  drawCopies(t, first, count) {
+    const gl = this.gl, scene = t.geometry, frame = this.frame;
+    for (let n; count > 0; first += n, count -= n) {
+      n = Math.min(count, MAX_INSTANCES);
+      scene.pointInstances(this.origins.locate(first, n));
+      gl.drawElementsInstanced(gl.TRIANGLES, t.ni, scene.indexType, t.indexOffset, n);
+      frame.draws++;
+      frame.instances += n;
+    }
   }
 
 }

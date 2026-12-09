@@ -480,7 +480,7 @@ impl Engine {
         self.residency.overflows
     }
 
-    /// Bytes the ledger says the host holds (tiles, shared grids, fixed).
+    /// Bytes the ledger says the host holds (textures, scene geometry, fixed).
     pub fn residency_gpu_bytes(&self) -> u64 {
         self.residency.gpu_bytes()
     }

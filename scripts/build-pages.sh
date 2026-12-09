@@ -17,7 +17,7 @@ cp js/host/worker.js dist/host/worker.js
 cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
 cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
-cp js/host/gl/programs.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js dist/host/gl/
+cp js/host/gl/programs.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js dist/host/gl/
 cp js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
@@ -59,7 +59,8 @@ w.write_text(ws)
 # submodules is cache-busted, and must exist (a renamed import fails the build here).
 for path, modules in [
     (Path("dist/host/gl_native.js"), ["../geo/mercator.js", "./gl/programs.js", "./gl/manifest_codec.js",
-                                      "./gl/coverage.js", "./gl/pan_cache.js"]),
+                                      "./gl/coverage.js", "./gl/pan_cache.js", "./gl/scene_geometry.js"]),
+    (Path("dist/host/gl/scene_geometry.js"), ["./programs.js", "./manifest_codec.js"]),
     (Path("dist/host/gl/pan_cache.js"), ["../../geo/mercator.js", "./programs.js", "./coverage.js"]),
     (Path("dist/host/gl/coverage.js"), ["../../geo/mercator.js"]),
     (Path("dist/maplibre/internals.js"), ["../geo/mercator.js"]),

@@ -38,7 +38,7 @@ test("js/host and js/maplibre are non-empty (the scan reads real files)", () => 
   assert.ok(files.length >= 8, files.map((f) => f.name).join());
   assert.ok(files.some((f) => f.file === "gl_native.js") && files.some((f) => f.file === "worker.js"));
   assert.ok(files.some((f) => f.file === "internals.js") && files.some((f) => f.file === "rastergeist-layer.js"));
-  for (const sub of ["programs.js", "pan_cache.js", "coverage.js", "manifest_codec.js"]) {
+  for (const sub of ["programs.js", "pan_cache.js", "coverage.js", "manifest_codec.js", "scene_geometry.js"]) {
     assert.ok(files.some((f) => f.name === "host/gl/" + sub), "scans host/gl/" + sub);
   }
 });

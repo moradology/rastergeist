@@ -8,7 +8,7 @@
 //
 // Ordering is carried by the monotonic v3 sequence number inside each manifest.
 
-import { LUT_BYTES, PAN_TELEMETRY_IDLE } from "./gl_native.js";
+import { PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
 
 const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
 const copy = (view) => view.slice();
@@ -26,7 +26,7 @@ export class RelayForwarder {
     this.rowStreaming = false;
     this.cells = undefined;
     this.panCacheBytes = 0;
-    this.frame = { labels: [], flashing: false };
+    this.frame = { labels: [], flashing: false, draws: 0, instances: 0 };
   }
 
   panTelemetry() { return { ...PAN_TELEMETRY_IDLE }; }
@@ -34,8 +34,8 @@ export class RelayForwarder {
   resetPanStats() {}
   reservePan() {}
 
-  /** GPU bytes the host renderer holds outside tiles: its colour ramp (the drawable is MapLibre's). */
-  fixedGpuBytes() { return LUT_BYTES; }
+  /** GPU bytes the host renderer holds outside tiles: its colour ramp and world-copy origins (the drawable is MapLibre's). */
+  fixedGpuBytes() { return RENDERER_BYTES; }
 
   // Mosaics are not relayed: the host renderer is single-view.
   setScenes() {}

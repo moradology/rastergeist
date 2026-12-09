@@ -19,6 +19,7 @@ export const GL = {
   PIXEL_UNPACK_BUFFER: 0x88ec, PIXEL_UNPACK_BUFFER_BINDING: 0x88ef,
   PIXEL_PACK_BUFFER: 0x88eb, PIXEL_PACK_BUFFER_BINDING: 0x88ed,
   PACK_ALIGNMENT: 0x0d05, PACK_ROW_LENGTH: 0x0d02, PACK_SKIP_ROWS: 0x0d03, PACK_SKIP_PIXELS: 0x0d04, STATIC_DRAW: 0x88e4, STREAM_READ: 0x88e1,
+  DYNAMIC_DRAW: 0x88e8,
   TRANSFORM_FEEDBACK_BUFFER: 0x8c8e, TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8c8f,
   CULL_FACE: 0x0b44, BLEND: 0x0be2, DITHER: 0x0bd0, STENCIL_TEST: 0x0b90, DEPTH_TEST: 0x0b71, SCISSOR_TEST: 0x0c11,
   POLYGON_OFFSET_FILL: 0x8037, SAMPLE_ALPHA_TO_COVERAGE: 0x809e, RASTERIZER_DISCARD: 0x8c89,
@@ -47,6 +48,38 @@ const PIXEL_STORE = ["UNPACK_ALIGNMENT", "UNPACK_ROW_LENGTH", "UNPACK_SKIP_ROWS"
   "UNPACK_COLORSPACE_CONVERSION_WEBGL", "PACK_ALIGNMENT", "PACK_ROW_LENGTH", "PACK_SKIP_ROWS", "PACK_SKIP_PIXELS"];
 const UNITS = 8;
 
+// Attribute locations of the tile vertex shaders (TILE_INPUTS_GLSL): per-vertex, then per-instance.
+// Shared with the worker tests' mock (gl_mock.mjs), like the two fetch helpers below.
+export const VERTEX_ATTRIBUTES = [0, 1, 2], INSTANCE_ATTRIBUTES = [3, 4];
+
+/** The two floats attribute `a` ({ buffer: { store }, stride, offset }) fetches for `element`, or null past its buffer. */
+export function attributeWords(a, element) {
+  const at = a.offset + element * (a.stride || 8);
+  return at + 8 <= a.buffer.store.length ? Array.from(new Float32Array(a.buffer.store.slice(at, at + 8).buffer)) : null;
+}
+
+/**
+ * What an instanced indexed tile draw fetches through `attribute(location)` and the element
+ * buffer bytes `elements`: `vertices` holds [off_hi.xy, off_lo.xy, px.uv] for every drawn
+ * index and `origins` [hi.xy, lo.xy] for every instance. `error` names a fetch past a buffer.
+ */
+export function tileDrawFetch(attribute, elements, width, offset, count, instances) {
+  if (offset + count * width > elements.length) return { error: "index range past the element buffer" };
+  const indices = new (width === 4 ? Uint32Array : Uint16Array)(elements.slice(offset, offset + count * width).buffer);
+  const words = (locations, element) => locations.flatMap((i) => attributeWords(attribute(i), element) ?? [null]);
+  const vertices = Array.from(indices, (index) => words(VERTEX_ATTRIBUTES, index));
+  const origins = Array.from({ length: instances }, (_, i) => words(INSTANCE_ATTRIBUTES, i));
+  if (vertices.flat().includes(null)) return { error: "an index past the vertex buffer" };
+  if (origins.flat().includes(null)) return { error: "an instance past the origin buffer" };
+  return { vertices, origins };
+}
+
+/** DF64_GLSL's relativePosition() for one coordinate, every operation rounded to binary32. */
+export function df64Sum(originHi, originLo, offHi, offLo) {
+  const f = Math.fround, sum = f(originHi + offHi), b = f(sum - originHi), a = f(sum - b);
+  return f(sum + f(f(f(originHi - a) + f(offHi - b)) + f(originLo + offLo)));
+}
+
 function uniformNames(source) {
   const names = [];
   for (const m of source.matchAll(/^\s*uniform\s+(?:(?:highp|mediump|lowp)\s+)?\w+\s+([^;]+);/gm)) {
@@ -63,6 +96,10 @@ class MockObject {
  * Strict WebGL2 state machine. Every mutating call is logged; `state()` returns a canonical
  * snapshot of all tracked state for deep comparison; `violations` collects uploads with
  * non-default unpack state, draws with non-compositing state, use of deleted objects, etc.
+ *
+ * Vertex arrays own their element buffer, attribute pointers and divisors, and buffers keep
+ * their bytes: an instanced draw is validated against what it would fetch (index range,
+ * per-vertex and per-instance attributes) and records the df64 origin of each instance.
  */
 export class MockWebGL2 {
   constructor({ width = 1024, height = 768, selfTestPixel = [37, 149, 213, 255], df64 = true, failLink = 0 } = {}) {
@@ -86,7 +123,7 @@ export class MockWebGL2 {
   }
 
   resetState() {
-    this.defaultVao = { type: "VertexArray", elementBuffer: null, default: true };
+    this.defaultVao = { type: "VertexArray", elementBuffer: null, attributes: new Map(), default: true };
     this.s = {
       program: null, vao: null, arrayBuffer: null, unpackBuffer: null, packBuffer: null, tfBuffer: null,
       activeTexture: GL.TEXTURE0,
@@ -135,6 +172,8 @@ export class MockWebGL2 {
       textures: [...s.textures], samplers: [...s.samplers], pixel: { ...s.pixel }, caps: { ...s.caps },
       blend: [...s.blend], depthMask: s.depthMask, colorMask: [...s.colorMask], viewport: [...s.viewport],
       clearColor: [...s.clearColor], drawFbo: s.drawFbo, readFbo: s.readFbo, tf: s.tf,
+      // Divisors of the bound vertex array: the layer may only ever set them on its own.
+      divisors: Object.fromEntries([...vao.attributes].filter(([, a]) => a.divisor).map(([i, a]) => [i, a.divisor])),
     };
   }
 
@@ -273,7 +312,7 @@ export class MockWebGL2 {
   // ---- objects
   createTexture() { this.log("createTexture", []); return this.make("Texture"); }
   createBuffer() { this.log("createBuffer", []); return this.make("Buffer"); }
-  createVertexArray() { this.log("createVertexArray", []); return this.make("VertexArray", { elementBuffer: null, attribs: new Set() }); }
+  createVertexArray() { this.log("createVertexArray", []); return this.make("VertexArray", { elementBuffer: null, attributes: new Map() }); }
   createProgram() { this.log("createProgram", []); return this.make("Program", { shaders: [], uniforms: {}, values: {}, linked: false }); }
   createShader(type) { this.log("createShader", [type]); return this.make("Shader", { shaderType: type, source: "" }); }
   createFramebuffer() { this.log("createFramebuffer", []); return this.make("Framebuffer"); }
@@ -357,18 +396,59 @@ export class MockWebGL2 {
   }
 
   // ---- buffers / vertex state
-  bufferData(target, data) {
-    const b = target === GL.ARRAY_BUFFER ? this.s.arrayBuffer : target === GL.ELEMENT_ARRAY_BUFFER
+  boundBuffer(target) {
+    return target === GL.ARRAY_BUFFER ? this.s.arrayBuffer : target === GL.ELEMENT_ARRAY_BUFFER
       ? (this.s.vao ?? this.defaultVao).elementBuffer : target === GL.TRANSFORM_FEEDBACK_BUFFER ? this.s.tfBuffer : null;
+  }
+  bufferData(target, data, usage) {
+    this.log("bufferData", [target, typeof data === "number" ? data : data.byteLength, usage]);
+    const b = this.boundBuffer(target);
     if (!b) return this.violate("bufferData with no bound buffer");
-    b.bytes = typeof data === "number" ? data : data.byteLength;
+    b.store = typeof data === "number" ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    b.bytes = b.store.length;
+  }
+  bufferSubData(target, at, data, from = 0, length = data.length - from) {
+    this.log("bufferSubData", [target, at, length * data.BYTES_PER_ELEMENT]);
+    const b = this.boundBuffer(target);
+    if (!b?.store) return this.violate("bufferSubData with no allocated buffer bound");
+    const bytes = new Uint8Array(data.buffer, data.byteOffset + from * data.BYTES_PER_ELEMENT, length * data.BYTES_PER_ELEMENT);
+    if (at + bytes.length > b.store.length) return this.violate("bufferSubData past the end of the buffer");
+    b.store.set(bytes, at);
   }
   getBufferSubData(target, offset, dst) {
-    if (this.df64) dst.set([3 / 256, 1 + 2 ** -23, 0, 1]);
+    const b = this.boundBuffer(target);
+    dst.set(new dst.constructor(b.store.slice(offset, offset + dst.byteLength).buffer));
   }
-  enableVertexAttribArray(i) { (this.s.vao ?? this.defaultVao).attribs?.add(i); }
-  vertexAttribPointer(i) {
-    if (!this.s.arrayBuffer) this.violate("vertexAttribPointer without ARRAY_BUFFER");
+  attribute(i) {
+    const { attributes } = this.s.vao ?? this.defaultVao;
+    if (!attributes.has(i)) attributes.set(i, { enabled: false, divisor: 0, buffer: null, stride: 0, offset: 0 });
+    return attributes.get(i);
+  }
+  enableVertexAttribArray(i) { this.attribute(i).enabled = true; }
+  vertexAttribPointer(i, size, type, normalized, stride, offset) {
+    if (!this.s.arrayBuffer) return this.violate("vertexAttribPointer without ARRAY_BUFFER");
+    if (size !== 2 || type !== GL.FLOAT) this.violate("vertexAttribPointer: tile attributes are vec2 floats");
+    Object.assign(this.attribute(i), { buffer: this.s.arrayBuffer, stride, offset });
+  }
+  vertexAttribDivisor(i, divisor) {
+    this.log("vertexAttribDivisor", [i, divisor]);
+    // The default vertex array is MapLibre's: a divisor left there breaks its draws.
+    if (!this.s.vao) this.violate("vertexAttribDivisor on the default vertex array");
+    this.attribute(i).divisor = divisor;
+  }
+  /** Validate the bound vertex array for a tile program; returns the per-instance origin attributes. */
+  tileAttributes(what, perVertex = VERTEX_ATTRIBUTES) {
+    const { attributes } = this.s.vao ?? this.defaultVao;
+    const live = (i, divisor) => {
+      const a = attributes.get(i);
+      if (!a?.enabled || !this.alive(a.buffer) || !a.buffer.store) this.violate(`${what}: attribute ${i} has no live buffer`);
+      else if (a.divisor !== divisor) this.violate(`${what}: attribute ${i} has divisor ${a.divisor}, not ${divisor}`);
+      else return a;
+      return null;
+    };
+    const ok = perVertex.map((i) => live(i, 0)).every(Boolean);
+    const origins = INSTANCE_ATTRIBUTES.map((i) => live(i, 1));
+    return ok && origins.every(Boolean) ? origins : null;
   }
 
   // ---- textures
@@ -408,12 +488,32 @@ export class MockWebGL2 {
   beginTransformFeedback() {}
   endTransformFeedback() {}
   drawArrays(mode, first, count) { this.log("drawArrays", [mode, first, count]); }
-  drawElements(mode, count, type, offset) {
-    this.log("drawElements", [mode, count, type, offset]);
+  // The df64 self-test: one point through the instanced attribute path into transform feedback.
+  // Run the shader's TwoSum (or, with `df64: false`, a driver's naive sum) on what it fetches.
+  drawArraysInstanced(mode, first, count, instances) {
+    this.log("drawArraysInstanced", [mode, first, count, instances]);
+    const origins = this.tileAttributes("drawArraysInstanced", [0, 1]), p = this.s.program;
+    if (!origins || !p || !this.s.tfBuffer?.store) return this.violate("drawArraysInstanced: incomplete df64 probe");
+    const [originHi, originLo] = origins.map((a) => attributeWords(a, 0));
+    const [offHi, offLo] = [0, 1].map((i) => attributeWords(this.attribute(i), first));
+    const clip = [0, 1].map((i) => (this.df64 ? df64Sum(originHi[i], originLo[i], offHi[i], offLo[i])
+      : Math.fround(originHi[i] + offHi[i])) * p.values.u_scale[i]);
+    this.s.tfBuffer.store.set(new Uint8Array(Float32Array.of(clip[0], clip[1], 0, 1).buffer));
+  }
+  drawElements() { this.violate("drawElements: tiles draw with drawElementsInstanced"); }
+  drawElementsInstanced(mode, count, type, offset, instances) {
+    this.log("drawElementsInstanced", [mode, count, type, offset, instances]);
     const s = this.s, p = s.program;
-    if (!p) return this.violate("drawElements without a program");
-    if (!s.vao) this.violate("drawElements on the default VAO");
-    else if (!s.vao.elementBuffer) this.violate("drawElements without an element buffer");
+    if (!p) return this.violate("drawElementsInstanced without a program");
+    if (!s.vao) return this.violate("drawElementsInstanced on the default VAO");
+    if (!s.vao.elementBuffer) return this.violate("drawElementsInstanced without an element buffer");
+    const width = type === GL.UNSIGNED_SHORT ? 2 : type === GL.UNSIGNED_INT ? 4 : 0;
+    if (mode !== GL.TRIANGLES || !width || offset % width || count % 3) return this.violate("drawElementsInstanced: mode, index type, offset or count");
+    if (!this.alive(s.vao.elementBuffer)) return this.violate("drawElementsInstanced with a deleted element buffer");
+    if (!(instances > 0)) this.violate("drawElementsInstanced without instances");
+    if (!this.tileAttributes("drawElementsInstanced")) return;
+    const { vertices, origins, error } = tileDrawFetch((i) => this.attribute(i), s.vao.elementBuffer.store, width, offset, count, instances);
+    if (error) return this.violate("drawElementsInstanced: " + error);
     if (!s.caps.BLEND) this.violate("draw with BLEND disabled");
     if (s.blend[0] !== GL.ONE || s.blend[1] !== GL.ONE_MINUS_SRC_ALPHA || s.blend[2] !== GL.ONE ||
         s.blend[3] !== GL.ONE_MINUS_SRC_ALPHA || s.blend[4] !== GL.FUNC_ADD || s.blend[5] !== GL.FUNC_ADD) {
@@ -429,9 +529,15 @@ export class MockWebGL2 {
       const tex = s.textures[p.values.u_tile];
       if (!tex || !this.alive(tex)) this.violate("draw with no live tile texture on u_tile's unit");
     }
-    this.draws.push({ program: p, vao: s.vao, count, type, texture: s.textures[0], lut: s.textures[1],
-      uniforms: structuredClone(p.values), drawFbo: s.drawFbo });
+    // `vertices`: the words of every drawn index; `origins`: those of every instance (world copy).
+    this.draws.push({ program: p, vao: s.vao, count, type, offset, vertices, origins, texture: s.textures[0],
+      lut: s.textures[1], uniforms: structuredClone(p.values), drawFbo: s.drawFbo });
   }
+}
+
+/** One record per drawn world copy: each draw repeated for every instance, with its df64 origin words. */
+export function drawnCopies(gl) {
+  return gl.draws.flatMap((d) => d.origins.map(([hx, hy, lx, ly]) => ({ ...d, originHi: [hx, hy], originLo: [lx, ly] })));
 }
 
 /** Put the mock in a deliberately "dirty" MapLibre-like state and return the objects involved. */

@@ -1,5 +1,5 @@
 // Mosaic geometry v3 host contract (inside the Manifest v3 envelope): per-tile gutter owner bands reach the
-// scalar sampler, a regular grid's VBO is keyed on its origin as well as its
+// scalar sampler, a regular grid's mesh is keyed on its origin as well as its
 // cell count, and HUD labels sit at each tile's world-space bounds center.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -51,13 +51,13 @@ test("each tile's gutter owner band is bound for its data draw", t => {
 test("a new origin at the same cell count replaces the resident geometry", t => {
   const { r, view } = setup(t);
   view([{ scene: 0, corners: rect(0, 4) }]);
-  const tile = r.visible[0], vbo = tile.vbo;
+  const tile = r.visible[0], { vbo } = tile.geometry;
   view([{ scene: 0, corners: rect(0, 4) }]);
-  assert.equal(r.visible[0].vbo, vbo, "unchanged geometry is reused");
+  assert.equal(vbo.uploads, 1, "unchanged geometry is reused");
   // A tile-local fallback origin: the same world rectangle, new offsets.
   view([{ scene: 0, origin: [2, 2], corners: rect(-2, 2, -2, 2) }]);
   assert.equal(r.visible[0], tile);
-  assert.notEqual(r.visible[0].vbo, vbo);
+  assert.equal(vbo.uploads, 2, "the scene is packed again with the new offsets");
   assert.deepEqual(r.visible[0].origin, [2, 2]);
 });
 
@@ -98,10 +98,10 @@ test("a resident tile's new owner band invalidates the pan cache and re-shades",
   draw(0);
   draw(1);
   assert.equal(draw(2).kind, "pan");
-  const tile = r.visible[0], vbo = tile.vbo;
+  const tile = r.visible[0], { vbo } = tile.geometry;
   r.manifest(mosaicManifest(records([0, 1]).map(rec => ({ ...rec, alloc: false }))));
   assert.equal(r.visible[0], tile);
-  assert.equal(tile.vbo, vbo, "geometry is unchanged");
+  assert.equal(vbo.uploads, 1, "geometry is unchanged");
   assert.deepEqual(tile.band, [0, 1]);
   const f = draw(3);
   assert.equal(f.miss, "band");

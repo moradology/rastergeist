@@ -1,18 +1,31 @@
 // Deterministic WebGL2 mock shared by the worker tests: a GL allocation ledger,
 // a frame clock (`now`) that draws and strip uploads advance, and an
 // independent decoder for the native R32UI tile word. Draw cost and `shaded`
-// count the pixels a draw can touch (viewport ∩ scissor). Set `state.log = []`
-// to record clears, data-pass draws and pan-cache presents with their target,
-// viewport and scissor box.
+// count the pixels a draw can touch (viewport ∩ scissor), once per instance. Set
+// `state.log = []` to record clears, data-pass draws and pan-cache presents with
+// their target, viewport and scissor box.
+//
+// Tiles draw instanced: `draws` counts drawElementsInstanced calls, `instances` the
+// world copies they drew, `glCalls` every GL function called and `calls` how often
+// each one was. Vertex arrays keep their own element buffer, attribute pointers and
+// divisors, buffers keep their bytes, and each tile draw is checked against them
+// (index range, per-vertex and per-instance attributes) and logs the vertices it
+// indexes (`vertices`) and the df64 origin of every instance (`origins`); see
+// tileDrawFetch in maplibre_harness.mjs.
 import assert from "node:assert/strict";
+import { INSTANCE_ATTRIBUTES, VERTEX_ATTRIBUTES, attributeWords, df64Sum, tileDrawFetch } from "./maplibre_harness.mjs";
 
 export function gpu(fault = {}) {
   const live = new Set(), formats = new Map(), bindings = new Map();
-  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, clears: 0, errors: 0,
+  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, instances: 0, glCalls: 0, calls: {}, clears: 0, errors: 0,
     now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
     uploadCost: 0, frame: 0, uploadFrames: [], shaded: 0, presents: 0, log: null };
   let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
   let box = [0, 0, 0, 0];
+  // Vertex array state (element buffer, attribute pointers, divisors) is per object.
+  const defaultVao = { kind: "VertexArray", attributes: [] };
+  const bound = (target) => target === "ELEMENT_ARRAY_BUFFER" ? (vao ?? defaultVao).indices : formats.get(target);
+  const attribute = (index) => (vao ?? defaultVao).attributes[index] ??= { enabled: false, divisor: 0 };
   // Pixels of the bound framebuffer a draw or clear can write: viewport ∩ scissor.
   function region() {
     const [vx, vy, vw, vh] = viewport;
@@ -38,6 +51,19 @@ export function gpu(fault = {}) {
     obj.bytes = size;
     state.peak = Math.max(state.peak, state.bytes);
   }
+  // The bound vertex array feeds a tile program: per-vertex offsets and pixel
+  // coordinates, per-instance origins. Returns the origin attributes.
+  function tileAttributes(perVertex = VERTEX_ATTRIBUTES) {
+    for (const index of perVertex) {
+      const a = valid(vao).attributes[index];
+      assert.ok(a?.enabled && valid(a.buffer) && a.divisor === 0, "per-vertex attribute " + index);
+    }
+    return INSTANCE_ATTRIBUTES.map((index) => {
+      const a = vao.attributes[index];
+      assert.ok(a?.enabled && valid(a.buffer) && a.divisor === 1, "per-instance attribute " + index);
+      return a;
+    });
+  }
   const gl = {
     NO_ERROR: 0, getError: () => state.errors,
     getParameter(key) {
@@ -59,8 +85,8 @@ export function gpu(fault = {}) {
     bindTransformFeedback(_, o) { tf = valid(o); },
     bindBufferBase(k, i, o) { formats.set(k, valid(o)); },
     getBufferSubData(k, off, dest) {
-      valid(formats.get(k));
-      dest.set([3/256, fault.df64 ? 1 : 1 + 2**-23, 0, 1]);
+      const { store } = valid(formats.get(k));
+      dest.set(new dest.constructor(store.slice(off, off + dest.byteLength).buffer));
     },
     getShaderPrecisionFormat: (_, format) => format === "HIGH_FLOAT"
       ? { precision: fault.precision ?? 23, rangeMax: 127, rangeMin: 127 }
@@ -111,13 +137,32 @@ export function gpu(fault = {}) {
       }
     },
     bindBuffer(target, buf) {
-      formats.set(target, valid(buf));
-      if (vao && target === "ELEMENT_ARRAY_BUFFER") vao.indices = buf;
+      if (target === "ELEMENT_ARRAY_BUFFER") (vao ?? defaultVao).indices = valid(buf);
+      else formats.set(target, valid(buf));
     },
-    vertexAttribPointer(index) {
-      (valid(vao).attributes ??= [])[index] = valid(formats.get("ARRAY_BUFFER"));
+    enableVertexAttribArray(index) { attribute(index).enabled = true; },
+    vertexAttribPointer(index, size, type, normalized, stride, offset) {
+      assert.deepEqual([size, type], [2, "FLOAT"]);
+      Object.assign(attribute(index), { buffer: valid(formats.get("ARRAY_BUFFER")), stride, offset });
     },
-    bufferData(target, data) { allocate(formats.get(target), data.byteLength ?? data); },
+    vertexAttribDivisor(index, divisor) {
+      // A divisor on the default vertex array would leak into every other draw of the context.
+      assert.ok(valid(vao), "vertexAttribDivisor on the default vertex array");
+      attribute(index).divisor = divisor;
+    },
+    bufferData(target, data) {
+      const buf = bound(target);
+      allocate(buf, data.byteLength ?? data);
+      buf.uploads = (buf.uploads ?? 0) + 1;
+      buf.store = typeof data === "number" ? new Uint8Array(data)
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    },
+    bufferSubData(target, at, data, from = 0, length = data.length - from) {
+      const { store } = valid(bound(target));
+      const bytes = new Uint8Array(data.buffer, data.byteOffset + from * data.BYTES_PER_ELEMENT, length * data.BYTES_PER_ELEMENT);
+      assert.ok(at + bytes.length <= store.length, "bufferSubData past the end of the buffer");
+      store.set(bytes, at);
+    },
     bindVertexArray(o) { vao = valid(o); state.log?.push({ op: "bindVertexArray", vao: o }); },
     bindFramebuffer(_, f) { fb = valid(f); },
     framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
@@ -144,21 +189,40 @@ export function gpu(fault = {}) {
     readPixels(x, y, w, h, format, type, dest) {
       if (fb) { state.reads++; dest.set(fb.attachment.image); }
     },
-    drawElements() {
+    // The df64 probe: one point through the instanced attribute path into transform
+    // feedback. Run the shader's TwoSum on what the vertex array actually fetches.
+    drawArraysInstanced(mode, first, count, instances) {
+      assert.deepEqual([mode, first, count, instances], ["POINTS", 0, 1, 1]);
+      const [originHi, originLo] = tileAttributes([0, 1]).map((a) => attributeWords(a, 0));
+      const [offHi, offLo] = [0, 1].map((index) => attributeWords(vao.attributes[index], first));
+      const [sx, sy] = uniforms.get("u_scale");
+      const clip = [0, 1].map((i) => fault.df64 ? Math.fround(originHi[i] + offHi[i])
+        : df64Sum(originHi[i], originLo[i], offHi[i], offLo[i]));
+      valid(formats.get("TRANSFORM_FEEDBACK_BUFFER")).store
+        .set(new Uint8Array(Float32Array.of(clip[0] * sx, clip[1] * sy, 0, 1).buffer));
+    },
+    // Tiles never draw one call per world copy.
+    drawElements() { assert.fail("tiles draw with drawElementsInstanced"); },
+    drawElementsInstanced(mode, count, type, offset, instances) {
       state.draws++;
+      state.instances += instances;
       valid(prog);
-      assert.ok(valid(vao)?.indices);
-      valid(vao.indices);
-      for (const buffer of vao.attributes) valid(buffer);
+      assert.equal(mode, "TRIANGLES");
+      assert.ok(instances > 0, "an instanced draw without instances");
+      const width = { UNSIGNED_SHORT: 2, UNSIGNED_INT: 4 }[type];
+      assert.ok(width && offset % width === 0 && count % 3 === 0, "index type, offset and count");
+      tileAttributes();
+      const { vertices, origins, error } = tileDrawFetch((i) => vao.attributes[i], valid(vao.indices).store, width, offset, count, instances);
+      assert.equal(error, undefined);
       valid(bindings.get("TEXTURE1"));
       const tex = valid(bindings.get("TEXTURE0"));
       if (!prog.uniforms.includes("u_max_taps")) return;
       // Measure submitted pixels and the actual bound tap uniform. Preserve a
       // decoded interior texel as an independent nearest-sample control.
       const [, , w, h] = region();
-      state.shaded += w * h;
-      record("draw", { tile: tex, band: uniforms.get("u_band") });
-      const cost = state.load * w * h / (192*192) * (0.6 + 0.4*state.taps/24);
+      state.shaded += w * h * instances;
+      record("draw", { tile: tex, band: uniforms.get("u_band"), vao, vertices, origins });
+      const cost = instances * state.load * w * h / (192*192) * (0.6 + 0.4*state.taps/24);
       if (state.measureWork) state.now += cost;
       state.drawCost += cost;
       if (tex.image) state.sample = new Float32Array(Uint32Array.of(tex.image[tex.w+1] ^ 0x7f800000).buffer)[0];
@@ -179,10 +243,23 @@ export function gpu(fault = {}) {
       for (const map of [bindings, formats]) {
         for (const [k, v] of map) if (v === obj) map.delete(k);
       }
+      // Deleting a buffer detaches it from the bound vertex array only.
+      if ((vao ?? defaultVao).indices === obj) (vao ?? defaultVao).indices = undefined;
       live.delete(obj);
     };
   }
-  state.gl = new Proxy(gl, { get: (obj, k) => obj[k] ?? (k === k.toUpperCase() ? k : () => {}) });
+  gl.createVertexArray = () => { const obj = { kind: "VertexArray", bytes: 0, attributes: [] }; live.add(obj); return obj; };
+  const noop = () => {};
+  state.gl = new Proxy(gl, { get(obj, k) {
+    if (typeof k !== "string" || k === k.toUpperCase()) return obj[k] ?? k;
+    const fn = obj[k] ?? noop;
+    if (typeof fn !== "function") return fn;
+    return (...args) => {
+      state.glCalls++;
+      state.calls[k] = (state.calls[k] ?? 0) + 1;
+      return fn.apply(obj, args);
+    };
+  } });
   return state;
 }
 
@@ -215,6 +292,8 @@ export function mosaicManifest(records, size = 4, { evict = [] } = {}) {
       dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
       dv.setFloat32(v+16, uv[k][0], true); dv.setFloat32(v+20, uv[k][1], true);
     });
+    // Tile-local indices of the one-cell row-major grid, as rg-mesh packs them.
+    [0, 1, 3, 0, 3, 2].forEach((index, k) => dv.setUint16(vertices + 24*nv*records.length + 2*(i*ni+k), index, true));
   });
   const commands = evict.map(([group, ifd, tx, ty]) => [2, group, ifd, tx, ty]);
   records.forEach(({ scene, group = scene, alloc = true, resume = 0 }, i) => {

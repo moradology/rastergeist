@@ -354,6 +354,10 @@ export interface ProofCounters {
   firstBytes: number;
   drawMs: number;
   rows: number;
+  /** Instanced tile draw calls of the last frame: one per drawn tile and pass, whatever the number of world copies. */
+  draws: number;
+  /** World copies those draws covered (instances). */
+  instances: number;
   /** GPU pan cache: frames served by shifting the cached view and shading only the exposed edge strips. */
   panBlits: number;
   /** Frames whose data pass shaded the whole view (cache misses, bypasses, no cache). */

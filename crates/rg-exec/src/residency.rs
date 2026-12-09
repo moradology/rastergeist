@@ -12,14 +12,14 @@
 //! Exactly the quantities `gl_native.js` adds to its `GpuLedger`:
 //! * texture: `(w + 2) * (h + 2) * 4` — R32UI and RGBA8 are both four bytes per
 //!   texel, including the one-texel gutter (`textureBytes`);
-//! * vertex buffer: `vertices * 24` (`VERTEX_BYTES`);
-//! * explicit (content-keyed) index buffer: `indices * 2`;
-//! * shared regular-grid index buffer, once per distinct `cells` while any tile
-//!   uses it: `6 * cells^2` indices of one byte when `(cells + 1)^2 <= 255`,
-//!   else two (`gridWords`).
+//! * scene geometry: the host merges the meshes of each scene (binding group)
+//!   into one vertex and one index buffer that always fit its tiles exactly.
+//!   A scene of `V` vertices and `I` indices holds `V * 24` (`VERTEX_BYTES`)
+//!   plus `I * 2`, or `I * 4` once `V` exceeds what 16-bit indices address
+//!   (`sceneGeometryBytes` in `gl/scene_geometry.js`).
 //!
 //! No safety factor is applied. Bytes the renderer holds outside tiles (ramp
-//! LUT, owned drawable) are host state; supply them with
+//! LUT, world-copy origins, owned drawable) are host state; supply them with
 //! [`ResidencyLedger::set_fixed_bytes`].
 //!
 //! # Order
@@ -34,19 +34,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// `VERTEX_BYTES` in `gl_native.js`: vec2 offset high, vec2 offset low, vec2 pixel.
 pub(crate) const VERTEX_BYTES: u64 = 24;
-/// High bit of a manifest record's topology word: content-keyed explicit indices.
-const EXPLICIT: u32 = 0x8000_0000;
+/// Most vertices 16-bit indices address: WebGL2 always restarts primitives at
+/// the all-ones index.
+const MAX_SHORT_VERTICES: u64 = 0xffff;
 
 /// `textureBytes(w, h)`.
 pub(crate) fn texture_bytes(w: u32, h: u32) -> u64 {
     (u64::from(w) + 2) * (u64::from(h) + 2) * 4
 }
 
-/// Bytes of the shared index buffer for an `n`-cell regular grid.
-pub(crate) fn grid_bytes(cells: u32) -> u64 {
-    let n = u64::from(cells);
-    let width = if (n + 1) * (n + 1) <= 255 { 1 } else { 2 };
-    6 * n * n * width
+/// `sceneGeometryBytes(vertices, indices)`: the merged vertex and index
+/// buffers of one scene's tiles.
+pub(crate) fn scene_geometry_bytes(vertices: u64, indices: u64) -> u64 {
+    let index_bytes = if vertices <= MAX_SHORT_VERTICES { 2 } else { 4 };
+    vertices * VERTEX_BYTES + indices * index_bytes
 }
 
 /// Owner binding group (one scene's inputs, or the whole input list of a single view).
@@ -71,7 +72,7 @@ pub(crate) struct ViewEntry {
     pub h: u32,
     pub vertices: u32,
     pub indices: u32,
-    /// Topology word: grid cells, or a content key with the high bit set.
+    /// Topology word (grid cells or a content key): the identity of the mesh.
     pub cells: u32,
     pub underlay: bool,
 }
@@ -91,23 +92,26 @@ impl ViewEntry {
         }
     }
 
-    fn explicit(&self) -> bool {
-        self.cells & EXPLICIT != 0
-    }
-
-    /// Texture, vertex buffer and (for explicit geometry) index buffer.
-    fn bytes(&self) -> u64 {
-        texture_bytes(self.w, self.h) + geometry_bytes(self.vertices, self.indices, self.cells)
+    fn mesh(&self) -> Mesh {
+        Mesh {
+            vertices: u64::from(self.vertices),
+            indices: u64::from(self.indices),
+        }
     }
 }
 
-fn geometry_bytes(vertices: u32, indices: u32, cells: u32) -> u64 {
-    u64::from(vertices) * VERTEX_BYTES
-        + if cells & EXPLICIT != 0 {
-            u64::from(indices) * 2
-        } else {
-            0
-        }
+/// Vertex and index counts: one tile's mesh, or the sum over a scene's tiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Mesh {
+    vertices: u64,
+    indices: u64,
+}
+
+impl Mesh {
+    /// Bytes of a scene holding exactly these counts.
+    fn bytes(self) -> u64 {
+        scene_geometry_bytes(self.vertices, self.indices)
+    }
 }
 
 /// What the ledger decided; the content of a future Manifest v3.
@@ -224,7 +228,8 @@ struct Tile {
     h: u32,
     /// Topology word of the live geometry; `None` once dropped.
     cells: Option<u32>,
-    geometry_bytes: u64,
+    /// The live geometry's share of its scene's buffers; zero once dropped.
+    mesh: Mesh,
     texture: Texture,
     /// Rows generated for the current view (`genRows`); `h` means fully streamed.
     rows: u32,
@@ -232,13 +237,12 @@ struct Tile {
 }
 
 impl Tile {
-    fn bytes(&self) -> u64 {
-        self.geometry_bytes
-            + if self.texture == Texture::Absent {
-                0
-            } else {
-                texture_bytes(self.w, self.h)
-            }
+    fn texture_bytes(&self) -> u64 {
+        if self.texture == Texture::Absent {
+            0
+        } else {
+            texture_bytes(self.w, self.h)
+        }
     }
 }
 
@@ -248,25 +252,28 @@ enum Mode {
     Mosaic,
 }
 
-/// Running total with `_installManifest`'s `charge` semantics for shared grids.
+/// Running byte total of a candidate resident set. Textures add up tile by
+/// tile; geometry is priced per scene, whose index width follows its size.
 struct Charge {
     total: u64,
-    grids: BTreeMap<u32, i64>,
+    scenes: BTreeMap<GroupId, Mesh>,
 }
 
 impl Charge {
-    fn add(&mut self, bytes: u64, cells: Option<u32>, sign: i64) {
-        self.total = self.total.wrapping_add_signed(sign * bytes as i64);
-        let Some(cells) = cells.filter(|c| c & EXPLICIT == 0) else {
-            return;
-        };
-        let refs = self.grids.get(&cells).copied().unwrap_or(0) + sign;
-        if refs == 0 || (refs == 1 && sign == 1) {
-            self.total = self
-                .total
-                .wrapping_add_signed(sign * grid_bytes(cells) as i64);
-        }
-        self.grids.insert(cells, refs);
+    fn add(&mut self, group: GroupId, texture: u64, mesh: Mesh) {
+        let scene = self.scenes.entry(group).or_default();
+        self.total -= scene.bytes();
+        scene.vertices += mesh.vertices;
+        scene.indices += mesh.indices;
+        self.total += scene.bytes() + texture;
+    }
+
+    fn remove(&mut self, group: GroupId, texture: u64, mesh: Mesh) {
+        let scene = self.scenes.entry(group).or_default();
+        self.total -= scene.bytes() + texture;
+        scene.vertices -= mesh.vertices;
+        scene.indices -= mesh.indices;
+        self.total += scene.bytes();
     }
 }
 
@@ -283,7 +290,6 @@ struct ViewState {
     tiles: BTreeMap<TileKey, Tile>,
     lru: BTreeMap<u64, TileKey>,
     clock: u64,
-    grids: BTreeMap<u32, u32>,
     visible: Vec<Option<TileKey>>,
     view_query: Option<rg_core::QueryId>,
     decisions: Vec<Decision>,
@@ -322,8 +328,6 @@ pub(crate) struct ResidencyLedger {
     /// Tile keys by last-touch tick (oldest first).
     lru: BTreeMap<u64, TileKey>,
     clock: u64,
-    /// Users of each shared grid, by `cells`.
-    grids: BTreeMap<u32, u32>,
     /// Entries of the installed manifest by tile id.
     visible: Vec<Option<TileKey>>,
     /// The query whose manifest is installed (for settling).
@@ -441,7 +445,6 @@ impl ResidencyLedger {
             tiles: self.tiles.clone(),
             lru: self.lru.clone(),
             clock: self.clock,
-            grids: self.grids.clone(),
             visible: self.visible.clone(),
             view_query: self.view_query,
             decisions: self.decisions.clone(),
@@ -453,7 +456,6 @@ impl ResidencyLedger {
         self.tiles = v.tiles;
         self.lru = v.lru;
         self.clock = v.clock;
-        self.grids = v.grids;
         self.visible = v.visible;
         self.view_query = v.view_query;
         self.decisions = v.decisions;
@@ -686,11 +688,17 @@ impl ResidencyLedger {
         dropped
     }
 
-    /// Total bytes the model says the host holds: tiles, shared grids, fixed.
+    /// Total bytes the model says the host holds: fixed, textures and each
+    /// scene's merged geometry.
     pub fn gpu_bytes(&self) -> u64 {
-        self.fixed_bytes
-            + self.tiles.values().map(Tile::bytes).sum::<u64>()
-            + self.grids.keys().map(|&c| grid_bytes(c)).sum::<u64>()
+        let mut charge = Charge {
+            total: self.fixed_bytes,
+            scenes: BTreeMap::new(),
+        };
+        for (key, t) in &self.tiles {
+            charge.add(key.0, t.texture_bytes(), t.mesh);
+        }
+        charge.total
     }
 
     #[cfg(test)]
@@ -826,7 +834,7 @@ impl ResidencyLedger {
         };
         let mut charge = Charge {
             total: self.fixed_bytes,
-            grids: BTreeMap::new(),
+            scenes: BTreeMap::new(),
         };
         let mut skipped: BTreeSet<u32> = entries
             .iter()
@@ -834,7 +842,7 @@ impl ResidencyLedger {
             .map(|e| e.id)
             .collect();
         for e in entries.iter().filter(|e| !skipped.contains(&e.id)) {
-            charge.add(e.bytes(), Some(e.cells), 1);
+            charge.add(e.key.0, texture_bytes(e.w, e.h), e.mesh());
         }
         let mut offscreen = Vec::new();
         for key in self.lru.values() {
@@ -842,8 +850,8 @@ impl ResidencyLedger {
                 continue;
             }
             let t = &self.tiles[key];
-            charge.add(t.bytes(), t.cells, 1);
-            offscreen.push((*key, t.bytes(), t.cells));
+            charge.add(key.0, t.texture_bytes(), t.mesh);
+            offscreen.push((*key, t.texture_bytes(), t.mesh));
         }
         let mut evictions = Vec::new();
         for e in entries.iter().filter(|e| skipped.contains(&e.id)) {
@@ -851,12 +859,12 @@ impl ResidencyLedger {
                 evictions.push(e.key);
             }
         }
-        for &(key, bytes, cells) in &offscreen {
+        for &(key, texture, mesh) in &offscreen {
             if charge.total <= cap {
                 break;
             }
             evictions.push(key);
-            charge.add(bytes, cells, -1);
+            charge.remove(key.0, texture, mesh);
         }
         for e in entries {
             if charge.total <= cap {
@@ -869,7 +877,7 @@ impl ResidencyLedger {
             if self.tiles.contains_key(&e.key) {
                 evictions.push(e.key);
             }
-            charge.add(e.bytes(), Some(e.cells), -1);
+            charge.remove(e.key.0, texture_bytes(e.w, e.h), e.mesh());
         }
         if charge.total > cap {
             self.overflows += 1;
@@ -907,17 +915,14 @@ impl ResidencyLedger {
                 w: e.w,
                 h: e.h,
                 cells: None,
-                geometry_bytes: 0,
+                mesh: Mesh::default(),
                 texture: Texture::Absent,
                 rows: 0,
                 tick: 0,
             });
             if t.cells.is_none() {
                 t.cells = Some(e.cells);
-                t.geometry_bytes = geometry_bytes(e.vertices, e.indices, e.cells);
-                if !e.explicit() {
-                    *self.grids.entry(e.cells).or_default() += 1;
-                }
+                t.mesh = e.mesh();
             }
             match &mut t.texture {
                 Texture::Absent => {
@@ -989,19 +994,10 @@ impl ResidencyLedger {
     }
 
     fn drop_geometry(&mut self, key: TileKey) {
-        let Some(t) = self.tiles.get_mut(&key) else {
-            return;
-        };
-        if let Some(cells) = t.cells.take()
-            && cells & EXPLICIT == 0
-            && let Some(users) = self.grids.get_mut(&cells)
-        {
-            *users -= 1;
-            if *users == 0 {
-                self.grids.remove(&cells);
-            }
+        if let Some(t) = self.tiles.get_mut(&key) {
+            t.cells = None;
+            t.mesh = Mesh::default();
         }
-        t.geometry_bytes = 0;
     }
 
     /// Drop a tile entirely; false if it was not resident. Callers record the
@@ -1030,7 +1026,7 @@ mod tests {
         TileCoord { ifd: 0, tx, ty: 0 }
     }
 
-    /// 512² tile on an 8-cell grid: 81 vertices.
+    /// 512² tile on an 8-cell grid: 81 vertices, 384 indices.
     fn grid_entry(id: u32, tx: u32) -> ViewEntry {
         ViewEntry {
             id,
@@ -1044,7 +1040,9 @@ mod tests {
         }
     }
 
-    const TILE: u64 = 514 * 514 * 4 + 81 * 24;
+    /// A grid tile's share of its scene's buffers (16-bit indices).
+    const MESH: u64 = 81 * 24 + 384 * 2;
+    const TILE: u64 = 514 * 514 * 4 + MESH;
 
     fn ledger() -> ResidencyLedger {
         let mut l = ResidencyLedger::default();
@@ -1057,28 +1055,83 @@ mod tests {
         // R32UI and RGBA8 are both four bytes per texel, gutter included.
         assert_eq!(texture_bytes(512, 512), 514 * 514 * 4);
         assert_eq!(texture_bytes(1, 1), 36);
-        // Shared grids: 8 cells -> 81 vertices <= 255 -> bytes; 16 cells -> 289 -> shorts.
-        assert_eq!(grid_bytes(8), 6 * 64);
-        assert_eq!(grid_bytes(14), 6 * 196); // 225 <= 255
-        assert_eq!(grid_bytes(15), 6 * 225 * 2); // 256 > 255
-        assert_eq!(grid_bytes(16), 6 * 256 * 2);
+        // A scene's merged buffers: 24 B vertices and 16-bit indices, 32-bit once
+        // its vertices outnumber the indices below WebGL2's restart index 65535.
+        assert_eq!(scene_geometry_bytes(81, 384), 81 * 24 + 384 * 2);
+        assert_eq!(scene_geometry_bytes(65_535, 384), 65_535 * 24 + 384 * 2);
+        assert_eq!(scene_geometry_bytes(65_536, 384), 65_536 * 24 + 384 * 4);
         let mut l = ledger();
         l.begin_view(Q, u64::MAX, &[grid_entry(0, 0), grid_entry(1, 1)])
             .unwrap();
-        // Two tiles share one grid buffer.
-        assert_eq!(l.gpu_bytes(), 2 * TILE + 6 * 64);
-        // An explicit tile pays its own index buffer and no shared grid.
+        // Two tiles of one scene: each adds its vertices and its own indices.
+        assert_eq!(l.gpu_bytes(), 2 * TILE);
+        // A content-keyed mesh is priced the same way.
         let explicit = ViewEntry {
-            cells: EXPLICIT | 7,
+            cells: 0x8000_0007,
             indices: 30,
             ..grid_entry(0, 9)
         };
         let mut l = ledger();
         l.begin_view(Q, u64::MAX, &[explicit]).unwrap();
         assert_eq!(l.gpu_bytes(), 514 * 514 * 4 + 81 * 24 + 60);
-        // Fixed host bytes (LUT, drawable) ride along.
+        // Fixed host bytes (LUT, world-copy origins, drawable) ride along.
         l.set_fixed_bytes(1000);
         assert_eq!(l.gpu_bytes(), 514 * 514 * 4 + 81 * 24 + 60 + 1000);
+    }
+
+    #[test]
+    fn index_width_is_priced_per_scene_and_follows_its_vertex_count() {
+        // 1x1 textures (36 B) keep the arithmetic about geometry.
+        let big = |id: u32, group: u32, tx: u32, vertices: u32| ViewEntry {
+            id,
+            key: (GroupId(group), coord(tx)),
+            w: 1,
+            h: 1,
+            vertices,
+            indices: 300,
+            cells: 0x8000_0000 | id,
+            underlay: false,
+        };
+        let mut l = ledger();
+        // Two scenes of 40000 vertices each: neither outgrows 16-bit indices,
+        // though together they hold 80000 vertices.
+        l.begin_view(Q, u64::MAX, &[big(0, 0, 0, 40_000), big(1, 1, 0, 40_000)])
+            .unwrap();
+        assert_eq!(l.gpu_bytes(), 2 * (36 + 40_000 * 24 + 300 * 2));
+        // A second tile takes scene 0 to 65536 vertices: every index of that
+        // scene, the resident tile's included, becomes 32-bit. Scene 1 is unchanged.
+        let q2 = QueryId(2);
+        l.begin_view(
+            q2,
+            u64::MAX,
+            &[
+                big(0, 0, 0, 40_000),
+                big(1, 1, 0, 40_000),
+                big(2, 0, 1, 25_536),
+            ],
+        )
+        .unwrap();
+        let wide = 2 * 36 + 65_536 * 24 + 600 * 4;
+        assert_eq!(l.gpu_bytes(), wide + 36 + 40_000 * 24 + 300 * 2);
+        // The budget sees the same step: a cap that fits the 16-bit price of the
+        // offscreen tile but not the scene's 32-bit one evicts it.
+        let q3 = QueryId(3);
+        let cap = wide + 36 + 40_000 * 24 + 300 * 2 - 1;
+        l.begin_view(q3, cap, &[big(0, 0, 0, 40_000), big(2, 0, 1, 25_536)])
+            .unwrap();
+        assert_eq!(l.decisions(), [Decision::Evict((GroupId(1), coord(0)))]);
+        assert_eq!(l.gpu_bytes(), wide);
+        // Evicting a tile takes the scene back under the limit, and to 16-bit indices.
+        l.begin_view(QueryId(4), u64::MAX, &[big(0, 0, 0, 40_000)])
+            .unwrap();
+        l.begin_view(
+            QueryId(5),
+            36 + 40_000 * 24 + 300 * 2,
+            &[big(0, 0, 0, 40_000)],
+        )
+        .unwrap();
+        assert_eq!(l.decisions(), [Decision::Evict((GroupId(0), coord(1)))]);
+        assert_eq!(l.gpu_bytes(), 36 + 40_000 * 24 + 300 * 2);
     }
 
     #[test]
@@ -1122,7 +1175,7 @@ mod tests {
     #[test]
     fn budget_evicts_offscreen_tiles_oldest_first() {
         let mut l = ledger();
-        let cap = 3 * TILE + 6 * 64;
+        let cap = 3 * TILE;
         l.begin_view(
             Q,
             cap,
@@ -1157,7 +1210,7 @@ mod tests {
         };
         let fine = grid_entry(1, 1);
         // Both fit only if the underlay is dropped.
-        let cap = TILE + 6 * 64;
+        let cap = TILE;
         l.begin_view(Q, cap, &[under, fine]).unwrap();
         assert_eq!(
             l.decisions(),
@@ -1215,16 +1268,16 @@ mod tests {
                 Decision::Alloc((G, coord(0)))
             ]
         );
-        assert_eq!(l.gpu_bytes(), 102 * 102 * 4 + 81 * 24 + 6 * 64);
+        assert_eq!(l.gpu_bytes(), 102 * 102 * 4 + MESH);
     }
 
     #[test]
-    fn shared_grid_is_released_with_its_last_user() {
+    fn a_scene_shrinks_with_each_evicted_tile_and_is_released_with_its_last() {
         let mut l = ledger();
         l.begin_view(Q, u64::MAX, &[grid_entry(0, 0), grid_entry(1, 1)])
             .unwrap();
         l.evict((G, coord(0)));
-        assert_eq!(l.gpu_bytes(), TILE + 6 * 64);
+        assert_eq!(l.gpu_bytes(), TILE);
         l.evict((G, coord(1)));
         assert_eq!(l.gpu_bytes(), 0);
     }
@@ -1251,7 +1304,7 @@ mod tests {
         // A pixel-format change drops the texture but keeps geometry.
         l.select_layer(false, &a, std::slice::from_ref(&prog), None, true);
         assert!(l.complete().is_empty());
-        assert_eq!(l.gpu_bytes(), 81 * 24 + 6 * 64);
+        assert_eq!(l.gpu_bytes(), MESH);
         // Another source set clears the single view entirely.
         l.select_layer(false, &other, std::slice::from_ref(&prog), None, true);
         assert_eq!((l.tile_count(), l.gpu_bytes()), (0, 0));
@@ -1290,7 +1343,7 @@ mod tests {
     fn v3_view_orders_commands_and_rolls_back_when_undelivered() {
         use crate::manifest_v3::*;
         let mut l = ledger();
-        let cap = 2 * TILE + 6 * 64;
+        let cap = 2 * TILE;
         let blob = vec![7u8; 8];
         let out = l
             .plan_view(
@@ -1373,7 +1426,7 @@ mod tests {
     fn warm() -> (ResidencyLedger, GroupId, u64) {
         let mut l = ResidencyLedger::default();
         let g = l.group(&[InputBinding::fixed(SourceId(1), 0, 0)]);
-        let cap = 4 * TILE + 6 * 64;
+        let cap = 4 * TILE;
         let e = |id, tx| ViewEntry {
             key: (g, coord(tx)),
             ..grid_entry(id, tx)
@@ -1629,7 +1682,7 @@ mod tests {
         assert!(l.failed(2));
         assert!(!l.contains(&(G, coord(1))) && l.contains(&(G, coord(0))));
         assert_ne!(l.generation(), gen_before);
-        assert_eq!(l.gpu_bytes(), TILE + 6 * 64 + 11);
+        assert_eq!(l.gpu_bytes(), TILE + 11);
         // Once a strip lands on a delivered view, its rollback snapshot is retired.
         l.plan_view(QueryId(3), u64::MAX / 2, &[grid_entry(0, 2)], true, vec![])
             .unwrap();
@@ -1665,7 +1718,7 @@ mod tests {
             [Decision::Skip(0), Decision::Alloc((G, coord(1)))]
         );
         assert!(!l.contains(&(G, coord(0))));
-        assert_eq!(l.gpu_bytes(), texture_bytes(510, 510) + 81 * 24 + 6 * 64);
+        assert_eq!(l.gpu_bytes(), texture_bytes(510, 510) + MESH);
         // Unbounded again: the same underlay is recorded.
         l.set_max_texture_size(0);
         l.begin_view(Q, u64::MAX, &[under, fine]).unwrap();

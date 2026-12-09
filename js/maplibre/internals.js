@@ -6,7 +6,7 @@
 // MapLibre's context, and option normalizers. Exported for tests, debugging and advanced hosts.
 
 import {
-  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, SCALAR_SAMPLING_GLSL,
+  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL,
   createTexture, program as linkPass,
 } from "../host/gl_native.js";
 import {
@@ -72,7 +72,9 @@ const sameValue = (a, b) => {
 /**
  * Snapshot / restore of every WebGL2 state the layer can touch. `full` adds the
  * framebuffer, transform-feedback and viewport state touched by the one-time GLSL
- * self-test in `onAdd`. Texture and sampler bindings are tracked per unit.
+ * self-test in `onAdd`. Texture and sampler bindings are tracked per unit. Attribute
+ * pointers and divisors are vertex-array state, and the layer sets them on its own
+ * vertex arrays only: restoring the binding restores MapLibre's.
  */
 export class GLStateGuard {
   constructor(gl, { units = TEXTURE_UNITS } = {}) {
@@ -476,10 +478,7 @@ bool outsideCap() {
 export const LAYER_VERTEX_SHADER = `#version 300 es
 precision highp float;
 precision highp int;
-layout(location=0) in vec2 a_off_hi;
-layout(location=1) in vec2 a_off_lo;
-layout(location=2) in vec2 a_px;
-uniform vec2 u_origin_hi, u_origin_lo;
+${TILE_INPUTS_GLSL}
 // Camera-relative EPSG:3857 meters -> clip (MapLibre MVP composed in doubles on the CPU).
 uniform mat4 u_matrix;
 // Distance of the tile origin to the Mercator caps: (CAP - y, CAP + y), meters.
@@ -658,17 +657,50 @@ export class SharedTileRenderer extends NativeRenderer {
   }
 
   /**
-   * Draw every resident tile (underlay first) for each visible world copy. `frame` carries
-   * the camera-relative matrix (f64 for culling, f32 for the GPU), the camera center and the
-   * visible X range. Returns draw statistics.
+   * Draw every resident tile (underlay first) at each of its visible world copies: one
+   * instanced draw per tile and pass. `frame` carries the camera-relative matrix (f64 for
+   * culling, f32 for the GPU), the camera center and the visible X range. Returns draw statistics.
    */
   drawLayer(frame) {
-    const gl = this.gl, now = performance.now();
+    const gl = this.gl, now = performance.now(), origins = this.origins, runs = this.runs;
     const { u64, u32, center, x0, x1, opacity, hillshade, light, showMesh, maxCopies } = frame;
     const pass = this.isRgba ? this.passes.rgba : this.passes.data;
-    const stats = { draws: 0, culled: 0, copies: new Set(), flashing: false };
-    const passes = showMesh ? [pass, this.passes.mesh] : [pass];
-    for (const p of passes) {
+    const stats = { draws: 0, instances: 0, culled: 0, copies: new Set(), flashing: false };
+    const glow = (t) => Math.max(0, 1 - (now - t.flash) / 300);
+    // Cull every world copy in doubles and stage the survivors' camera-relative df64
+    // origins once: both passes draw the same instances.
+    origins.begin();
+    runs.length = 0;
+    for (const t of this.drawTiles) {
+      const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
+      if (showMesh) stats.flashing ||= glow(t) > 0;
+      let [k0, k1] = worldCopyRange(ox, left, right, x0, x1);
+      if (maxCopies < 0) {
+        // renderWorldCopies: false — only the canonical world [−CAP, CAP).
+        k0 = k1 = -Math.floor((ox + CAP) / WORLD) || 0;
+      } else {
+        // Bound the number of copies drawn on each side of the camera when zoomed far out.
+        const kc = Math.round((center[0] - ox) / WORLD);
+        k0 = Math.max(k0, kc - maxCopies);
+        k1 = Math.min(k1, kc + maxCopies);
+      }
+      const first = origins.count;
+      for (let k = k0; k <= k1; k++) {
+        const rx = ox + k * WORLD - center[0], ry = oy - center[1];
+        if (outsideFrustum(u64, rx, ry, left, bottom, right, top)) {
+          stats.culled++;
+          continue;
+        }
+        const [hx, lx] = splitDf64(rx), [hy, ly] = splitDf64(ry);
+        origins.push(hx, hy, lx, ly);
+        stats.copies.add(k || 0); // normalize −0
+      }
+      const copies = origins.count - first;
+      if (copies) runs.push(t, origins.run(first), copies);
+    }
+    this.frame.draws = this.frame.instances = 0;
+    origins.bind();
+    for (const p of showMesh ? [pass, this.passes.mesh] : [pass]) {
       gl.useProgram(p.p);
       gl.uniformMatrix4fv(p.u_matrix, false, u32);
       if (p === pass) {
@@ -687,48 +719,26 @@ export class SharedTileRenderer extends NativeRenderer {
         }
         gl.activeTexture(gl.TEXTURE0);
       }
-      for (const t of this.drawTiles) {
-        const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
-        gl.bindVertexArray(t.vao);
+      let scene = null;
+      for (let j = 0; j < runs.length; j += 3) {
+        const t = runs[j], oy = t.origin[1];
+        if (t.geometry !== scene) gl.bindVertexArray((scene = t.geometry).vao);
         gl.uniform2f(p.u_size, t.w, t.h);
         gl.uniform1f(p.u_ready, t.readyRows);
         if (p === pass) {
           gl.bindTexture(gl.TEXTURE_2D, t.tex);
           if (!this.isRgba) gl.uniform1f(p.u_origin_y, oy);
         } else {
-          const glow = Math.max(0, 1 - (now - t.flash) / 300);
-          stats.flashing ||= glow > 0;
           gl.uniform1f(p.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
-          gl.uniform3f(p.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow);
+          gl.uniform3f(p.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow(t));
         }
-        const [capHi, capLo] = [CAP - oy, CAP + oy];
-        if (p.u_cap) gl.uniform2f(p.u_cap, capHi, capLo);
-        let [k0, k1] = worldCopyRange(ox, left, right, x0, x1);
-        if (maxCopies < 0) {
-          // renderWorldCopies: false — only the canonical world [−CAP, CAP).
-          k0 = k1 = -Math.floor((ox + CAP) / WORLD) || 0;
-        } else {
-          // Bound the number of copies drawn on each side of the camera when zoomed far out.
-          const kc = Math.round((center[0] - ox) / WORLD);
-          k0 = Math.max(k0, kc - maxCopies);
-          k1 = Math.min(k1, kc + maxCopies);
-        }
-        for (let k = k0; k <= k1; k++) {
-          const rx = ox + k * WORLD - center[0], ry = oy - center[1];
-          if (outsideFrustum(u64, rx, ry, left, bottom, right, top)) {
-            stats.culled++;
-            continue;
-          }
-          const [hx, lx] = splitDf64(rx), [hy, ly] = splitDf64(ry);
-          gl.uniform2f(p.u_origin_hi, hx, hy);
-          gl.uniform2f(p.u_origin_lo, lx, ly);
-          gl.drawElements(gl.TRIANGLES, t.ni, t.indexType, 0);
-          stats.draws++;
-          stats.copies.add(k || 0); // normalize −0
-        }
+        if (p.u_cap) gl.uniform2f(p.u_cap, CAP - oy, CAP + oy);
+        this.drawCopies(t, runs[j + 1], runs[j + 2]);
       }
     }
     gl.bindVertexArray(null);
+    stats.draws = this.frame.draws;
+    stats.instances = this.frame.instances;
     return stats;
   }
 
