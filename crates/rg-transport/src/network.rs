@@ -2,8 +2,8 @@
 //! contribute bytes or time, even when cached responses overlap on the same pool.
 use std::collections::BTreeMap;
 
+use crate::{NetworkCost, Transport};
 use rg_core::{FetchId, SourceId};
-use rg_plan::{NetworkCost, Transport};
 
 struct Pool {
     cost: NetworkCost,
@@ -81,7 +81,7 @@ struct Body {
 }
 
 #[derive(Default)]
-pub(super) struct Network {
+pub struct Network {
     origins: BTreeMap<SourceId, u32>,
     pools: BTreeMap<u32, Pool>,
     bodies: BTreeMap<FetchId, Body>,

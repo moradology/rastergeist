@@ -202,6 +202,7 @@ dependencies = [
  "rg-format",
  "rg-kernel",
  "rg-plan",
+ "rg-transport",
  "thiserror",
 ]
 
@@ -263,6 +264,13 @@ dependencies = [
  "rg-kernel",
  "rg-plan",
  "rg-wasm",
+]
+
+[[package]]
+name = "rg-transport"
+version = "0.1.0"
+dependencies = [
+ "rg-core",
 ]
 
 [[package]]

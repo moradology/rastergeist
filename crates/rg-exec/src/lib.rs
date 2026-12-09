@@ -19,9 +19,8 @@ use rg_kernel::{
     decode_sample_f64, pack_rgb_rgba8,
 };
 use rg_plan::{
-    ClipMask, CoalescedBlock, CoalescedRange, InputBinding, MinSimReport, NativeTileMode,
-    OverlapDag, Plan, PlanError, ReprojTarget, coalesce_block_ranges_where,
-    optimize_block_ranges,
+    ClipMask, InputBinding, MinSimReport, NativeTileMode, OverlapDag, Plan, PlanError,
+    ReprojTarget,
 };
 use thiserror::Error;
 
@@ -38,13 +37,14 @@ pub use inspect::{
 
 mod native;
 use native::{HistogramCache, NativeHistogram, SceneSlots, TileAnalytics};
-mod network;
 mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
 use retention::RangeUse;
-pub use rg_plan::{
-    Camera3857, MosaicResidency, MosaicScene, NativeTileSpec, NetworkCost, Transport,
+pub use rg_plan::{Camera3857, MosaicResidency, MosaicScene, NativeTileSpec};
+pub use rg_transport::{
+    CoalescedBlock, CoalescedRange, NetworkCost, Transport, coalesce_block_ranges,
+    coalesce_block_ranges_where, optimize_block_ranges,
 };
 
 #[derive(Debug, Error)]
@@ -485,7 +485,7 @@ fn enqueue_ready(queue: &mut VecDeque<UnitId>, id: UnitId, target: &Target) {
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
     cfg: Config,
-    network: network::Network,
+    network: rg_transport::Network,
     fixed_coalescing: bool,
     split_block: Option<SplitBlock>,
     native_gpu_bytes: u64,
@@ -587,7 +587,7 @@ impl Engine {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg,
-            network: network::Network::default(),
+            network: rg_transport::Network::default(),
             fixed_coalescing: false,
             split_block: None,
             native_gpu_bytes: rg_plan::DEFAULT_GPU_BYTES,
