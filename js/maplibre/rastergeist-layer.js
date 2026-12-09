@@ -35,6 +35,33 @@ export { COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET };
 
 const EVENTS = ["ready", "view", "progress", "done", "styled", "error", "telemetry", "context"];
 
+// Layer lifecycle: state -> states it may move to (`onAdd` starts over from "detached").
+// "ready" means the worker and WASM engine are up. A WebGL context loss overlaps every other
+// phase and is undone by the restore, so each phase has a "-lost" twin.
+const LAYER_TRANSITIONS = {
+  detached: ["starting"],
+  starting: ["ready", "starting-lost", "failed", "removed"],
+  ready: ["ready-lost", "failed", "removed"],
+  failed: ["failed-lost"],
+  removed: ["removed-lost", "failed"],
+  "starting-lost": ["starting", "ready-lost", "failed-lost", "removed-lost"],
+  "ready-lost": ["ready", "failed-lost", "removed-lost"],
+  "failed-lost": ["failed"],
+  "removed-lost": ["failed-lost"],
+};
+
+// Telemetry `state` per lifecycle state; "ready" is refined to "uploading" / "streaming" / "idle".
+const TELEMETRY_STATES = {
+  detached: "detached",
+  starting: "starting",
+  failed: "failed",
+  removed: "removed",
+  "starting-lost": "context-lost",
+  "ready-lost": "context-lost",
+  "failed-lost": "failed",
+  "removed-lost": "context-lost",
+};
+
 /**
  * MapLibre GL JS custom layer streaming a Cloud-Optimized GeoTIFF through Rastergeist.
  *
@@ -49,7 +76,6 @@ export class RastergeistLayer {
     this.type = "custom";
     this.renderingMode = "2d";
     const o = options;
-    this._wasAdded = false; // telemetry: "detached" before the first onAdd, "removed" after onRemove
     this._workerUrl = o.workerUrl ?? new URL("../host/worker.js", import.meta.url);
     this._workerFactory = o.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._uploadBudget = { ...DEFAULT_UPLOAD_BUDGET, ...(o.uploadBudget ?? {}) };
@@ -84,16 +110,14 @@ export class RastergeistLayer {
   }
 
   _resetRuntime() {
+    this._state = "detached"; // see LAYER_TRANSITIONS; afterwards written only by _transition()
     this.map = null;
     this._gl = null;
     this._worker = null;
     this._renderer = null;
     this._guard = null;
     this._caps = null;
-    this._ready = false;
-    this._lost = false;
     this._replanOnRestore = false;
-    this._failed = null;
     this._epoch = 1;
     this._queue = [];
     this._queueHead = 0;
@@ -122,6 +146,21 @@ export class RastergeistLayer {
     this._run = { bytes: 0, gets: 0 };
   }
 
+  // ------------------------------------------------------------------ lifecycle state
+
+  _transition(next) {
+    const prev = this._state;
+    if (next === prev) return;
+    if (!LAYER_TRANSITIONS[prev].includes(next)) {
+      throw new Error(`RastergeistLayer "${this.id}": illegal state transition ${prev} -> ${next}`);
+    }
+    this._state = next;
+  }
+
+  get _lost() { return this._state.endsWith("-lost"); }
+
+  get _failed() { return this._state === "failed" || this._state === "failed-lost"; }
+
   // ------------------------------------------------------------------ events
 
   /** Subscribe to `ready`, `view`, `progress`, `done`, `styled`, `error`, `telemetry` or `context`. */
@@ -148,7 +187,7 @@ export class RastergeistLayer {
   onAdd(map, gl) {
     if (this.map) throw new Error(`RastergeistLayer "${this.id}" is already added to a map`);
     this._resetRuntime();
-    this._wasAdded = true;
+    this._transition("starting");
     this.map = map;
     this._gl = gl;
     if (!gl || typeof gl.texStorage2D !== "function" || typeof gl.bindVertexArray !== "function") {
@@ -216,7 +255,8 @@ export class RastergeistLayer {
     this._terminateWorker();
     this._queue = [];
     this._queueHead = this._queuedBytes = 0;
-    this._ready = false;
+    // A failed layer stays failed; a context loss still outstanding stays recorded.
+    if (!this._failed && this._state !== "detached") this._transition(this._lost ? "removed-lost" : "removed");
     this.map = null;
     this._gl = null;
     this._emit("context", { state: "removed" });
@@ -262,7 +302,7 @@ export class RastergeistLayer {
     // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
     // byte window and mirror), drop the host cache, then stream the new source.
     // A lost context has no cache or queue, and a resync would wake the suspended worker.
-    if (this._worker && this._ready && !this._lost) this._resync("source changed", false);
+    if (this._worker && this._state === "ready") this._resync("source changed", false);
     this._plan(true);
     this._requestRepaint();
     return this;
@@ -369,7 +409,7 @@ export class RastergeistLayer {
     const [x, y] = lonLatTo3857(lng, lat);
     const gpu = this._lookup(x, y);
     let exact = null;
-    if (this._worker && this._ready) {
+    if (this._worker && this.ready) {
       const reply = await this._request({ type: "inspect", x, y }, timeoutMs);
       exact = reply?.exact ?? null;
     }
@@ -391,7 +431,7 @@ export class RastergeistLayer {
    */
   async getSourceBounds({ timeoutMs = 20000 } = {}) {
     if (!this._source) return null;
-    if (!this._worker || !this._ready) await this._whenReady(timeoutMs);
+    if (!this._worker || !this.ready) await this._whenReady(timeoutMs);
     const reply = await this._request({ type: "probe", sources: this._source.urls }, timeoutMs);
     // Whatever superseded the probe is already running: re-planning would cut it off.
     if (reply?.superseded) throw Object.assign(new Error(reply.message), { superseded: true });
@@ -418,7 +458,7 @@ export class RastergeistLayer {
   getTelemetry() {
     const t = this._t, r = this._renderer, g = this._guard;
     return {
-      state: this._failed ? "failed" : this._lost ? "context-lost" : !this.map ? (this._wasAdded ? "removed" : "detached") : !this._ready ? "starting"
+      state: this._state !== "ready" ? TELEMETRY_STATES[this._state]
         : this._queue.length > this._queueHead ? "uploading" : t.inFlight ? "streaming" : "idle",
       apiVersion: this._apiVersion ?? null,
       projection: this._projection ?? null,
@@ -461,7 +501,7 @@ export class RastergeistLayer {
   }
 
   /** True once the worker and WASM engine are ready. */
-  get ready() { return this._ready; }
+  get ready() { return this._state === "ready" || this._state === "ready-lost"; }
 
   // ------------------------------------------------------------------ GPU lifecycle
 
@@ -512,7 +552,7 @@ export class RastergeistLayer {
 
   _onContextLost() {
     if (this._lost) return;
-    this._lost = true;
+    this._transition(`${this._state}-lost`);
     this._epoch++; // In-flight relay batches belong to the dead context.
     this._renderer = null;
     this._queue = [];
@@ -525,7 +565,7 @@ export class RastergeistLayer {
 
   _onContextRestored() {
     if (!this._lost || !this.map) return;
-    this._lost = false;
+    this._transition(this._state.slice(0, -"-lost".length));
     try {
       // A restored context may come back on a different driver path: re-run the GLSL self-test.
       this._caps = { ...this._caps, ...this._runProbe() };
@@ -583,11 +623,10 @@ export class RastergeistLayer {
   }
 
   _fail(error) {
-    this._failed = error;
+    this._transition(this._lost ? "failed-lost" : "failed");
     // Nothing will be drawn or acknowledged again: stop the worker before listeners run.
     clearTimeout(this._planTimer);
     this._terminateWorker();
-    this._ready = false;
     this._queue = [];
     this._queueHead = this._queuedBytes = this._pendingAck = 0;
     this._t.inFlight = false;
@@ -712,7 +751,7 @@ export class RastergeistLayer {
     clearTimeout(this._planTimer);
     this._planTimer = 0;
     if (this._lost) this._replanOnRestore = true;
-    if (!this._ready || !this._source || !this._matrix || this._lost || this._failed) return false;
+    if (this._state !== "ready" || !this._source || !this._matrix) return false;
     const [width, height] = this._viewport;
     const plan = planViewport(this._matrix, width, height, { maxExtent: this._maxPitchExtent });
     if (!plan) return false;
@@ -767,7 +806,7 @@ export class RastergeistLayer {
   }
 
   _sendStyle(patch) {
-    if (this._ready) this._post({ type: "nativeStyle", style: patch });
+    if (this.ready) this._post({ type: "nativeStyle", style: patch });
     this._requestRepaint();
   }
 
@@ -840,7 +879,7 @@ export class RastergeistLayer {
   }
 
   _whenReady(timeoutMs) {
-    if (this._ready) return Promise.resolve(true);
+    if (this.ready) return Promise.resolve(true);
     if (this._failed) return Promise.resolve(false);
     return new Promise((resolve) => {
       const timer = setTimeout(() => { off(); resolve(false); }, timeoutMs);
@@ -858,7 +897,8 @@ export class RastergeistLayer {
     const t = this._t;
     switch (m.type) {
       case "ready":
-        this._ready = true;
+        if (this._state === "starting") this._transition("ready");
+        else if (this._state === "starting-lost") this._transition("ready-lost");
         this._emit("ready", { renderer: m.renderer, capabilities: this._caps });
         this._plan(true);
         break;

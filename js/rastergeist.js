@@ -497,6 +497,15 @@ function normalizeProbe(m) {
   };
 }
 
+// Client lifecycle: state -> states it may move to. A failed `init()` can only be disposed.
+const CLIENT_TRANSITIONS = {
+  uninit: ["initializing", "disposed"],
+  initializing: ["ready", "failed", "disposed"],
+  ready: ["disposed"],
+  failed: ["disposed"],
+  disposed: [],
+};
+
 export class RastergeistClient {
   constructor(options = {}) {
     this._workerUrl = options.workerUrl ?? new URL("./host/worker.js", import.meta.url);
@@ -505,8 +514,8 @@ export class RastergeistClient {
     this._debounceMs = options.debounceMs ?? 80;
     this._dedupe = options.dedupe !== false;
     this._worker = null;
-    this._ready = false;
-    this._disposed = false;
+    // Lifecycle (`CLIENT_TRANSITIONS`); written only by `_transition()`.
+    this._state = "uninit";
     this._mode = "native";
     this._renderer = null;
     this._contextState = null;
@@ -517,7 +526,7 @@ export class RastergeistClient {
     this._lastKey = null;
     // Posted `nativeStyle` messages awaiting their ack: { seq, posted, renderId }.
     this._restyles = [];
-    // The init failure, once terminal.
+    // The init failure; kept through `dispose()` so `failed` stays true.
     this._failure = null;
     this._initWaiter = null;
     this._pixelWaiters = [];
@@ -533,8 +542,8 @@ export class RastergeistClient {
     this._probeWaiters = new Map();
   }
 
-  get ready() { return this._ready; }
-  get disposed() { return this._disposed; }
+  get ready() { return this._state === "ready"; }
+  get disposed() { return this._state === "disposed"; }
   /** True once `init()` has failed; the client then only accepts `dispose()`. */
   get failed() { return this._failure !== null; }
   get mode() { return this._mode; }
@@ -550,10 +559,42 @@ export class RastergeistClient {
   /** True while a `scheduleRender()` is waiting to fire. */
   get renderPending() { return this._pending !== null; }
 
+  /**
+   * The only writer of the lifecycle state; throws on an illegal move. `arg` is the init waiter
+   * (initializing) or the error (failed). Settles the init waiter on `ready`; the terminal states
+   * drop queued and scheduled renders, reject every waiter and terminate the worker.
+   */
+  _transition(next, arg) {
+    const prev = this._state;
+    if (!CLIENT_TRANSITIONS[prev].includes(next)) {
+      throw new Error(`RastergeistClient: illegal state transition ${prev} -> ${next}`);
+    }
+    this._state = next;
+    if (next === "initializing") {
+      this._initWaiter = arg;
+    } else if (next === "ready") {
+      const w = this._initWaiter;
+      this._initWaiter = null;
+      w?.resolve({ renderer: this._renderer });
+    } else {
+      let err = arg;
+      if (next === "failed") this._failure = err;
+      else err = new Error("RastergeistClient disposed");
+      this._queued = null;
+      this._lastKey = null;
+      this._takePending()?.resolve(next === "failed"
+        ? { status: "error", renderId: this._renderSeq, error: err }
+        : { status: "disposed", renderId: this._renderSeq });
+      this._rejectAll(err);
+      if (next === "disposed") this._listeners.clear();
+      this._terminate();
+    }
+  }
+
   init(canvas, opts = {}) {
-    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
     if (this._failure) return Promise.reject(this._failure);
-    if (this._worker) return Promise.reject(new Error("RastergeistClient is already initialized"));
+    if (this._state !== "uninit") return Promise.reject(new Error("RastergeistClient is already initialized"));
     let offscreen = canvas;
     try {
       if (canvas && typeof canvas.transferControlToOffscreen === "function") {
@@ -566,9 +607,11 @@ export class RastergeistClient {
     }
     const testHooks = opts.testHooks ?? this._testHooks;
     this._testHooks = Boolean(testHooks);
-    const promise = new Promise((resolve, reject) => { this._initWaiter = { resolve, reject }; });
+    let waiter;
+    const promise = new Promise((resolve, reject) => { waiter = { resolve, reject }; });
     this._worker.onmessage = (ev) => this._onMessage(ev.data);
     this._worker.onerror = (e) => this._onWorkerError(e);
+    this._transition("initializing", waiter);
     const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
     if (globalThis.document) {
       init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
@@ -607,22 +650,19 @@ export class RastergeistClient {
   }
 
   _post(msg, transfer) {
-    if (this._disposed || !this._worker) return false;
+    if (this.disposed || !this._worker) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
     else this._worker.postMessage(msg);
     return true;
   }
 
   _onMessage(m) {
-    if (this._disposed || !m || typeof m !== "object") return;
+    if (this.disposed || !m || typeof m !== "object") return;
     if (m.type === "ready") {
-      this._ready = true;
       this._renderer = m.renderer ?? null;
-      const w = this._initWaiter;
-      this._initWaiter = null;
-      w?.resolve({ renderer: this._renderer });
+      if (this._state === "initializing") this._transition("ready");
       this._emit("ready", m);
-      if (this._queued && !this._disposed) {
+      if (this._queued && !this.disposed) {
         const q = this._queued;
         this._queued = null;
         this._post(q);
@@ -674,7 +714,7 @@ export class RastergeistClient {
     if (m.type === "error") {
       const err = new Error(m.message);
       // Before `ready` the only errors are init failures.
-      if (this._initWaiter) this._fail(err);
+      if (this._state === "initializing") this._transition("failed", err);
       else for (const w of this._pixelWaiters.splice(0)) w.reject(err);
     }
     const event = WORKER_EVENT[m.type];
@@ -715,26 +755,16 @@ export class RastergeistClient {
   }
 
   _onWorkerError(e) {
-    if (this._disposed) return;
+    if (this.disposed) return;
     this._lastKey = null;
     const message = e?.message ?? String(e);
     const err = new Error("Worker error: " + message);
-    if (this._initWaiter) this._fail(err);
+    if (this._state === "initializing") this._transition("failed", err);
     else {
       for (const w of this._pixelWaiters.splice(0)) w.reject(err);
       this._rejectInspections(err);
     }
     this._emit("error", { type: "error", message, error: e });
-  }
-
-  /** Enter the terminal Failed state (init never completed). */
-  _fail(err) {
-    this._failure = err;
-    this._queued = null;
-    this._lastKey = null;
-    this._takePending()?.resolve({ status: "error", renderId: this._renderSeq, error: err });
-    this._rejectAll(err);
-    this._terminate();
   }
 
   _rejectInspections(err) {
@@ -789,7 +819,7 @@ export class RastergeistClient {
   }
 
   setCamera(bounds, width, height, opts) {
-    if (!this._ready) return false;
+    if (!this.ready) return false;
     const msg = { type: "camera", bounds, width, height };
     if (opts?.dpr) msg.dpr = opts.dpr;
     if (opts && hasOwn(opts, "reverseWheel")) msg.reverseWheel = Boolean(opts.reverseWheel);
@@ -891,7 +921,7 @@ export class RastergeistClient {
   }
 
   _submit(opts, forceSubmit = false) {
-    if (this._disposed) return { status: "disposed", renderId: this._renderSeq };
+    if (this.disposed) return { status: "disposed", renderId: this._renderSeq };
     if (this._failure) return { status: "error", renderId: this._renderSeq, error: this._failure };
     const { msg, mode, style } = this._buildRenderMessage(opts); // throws synchronously on formula errors
     const key = renderKey(msg);
@@ -912,7 +942,7 @@ export class RastergeistClient {
     this._lastKey = key;
     msg.viewportId = ++this._renderSeq;
     this._sketch = null;
-    if (!this._ready) {
+    if (!this.ready) {
       this._queued = msg;
       return { status: "queued", renderId: msg.viewportId };
     }
@@ -928,7 +958,7 @@ export class RastergeistClient {
    * returns the same promise, resolved with the eventual `RenderResult` (never rejected).
    */
   scheduleRender(optsOrFactory, delayOrOptions) {
-    if (this._disposed) return Promise.resolve({ status: "disposed", renderId: this._renderSeq });
+    if (this.disposed) return Promise.resolve({ status: "disposed", renderId: this._renderSeq });
     if (this._failure) return Promise.resolve({ status: "error", renderId: this._renderSeq, error: this._failure });
     const o = typeof delayOrOptions === "object" && delayOrOptions !== null ? delayOrOptions : { delayMs: delayOrOptions };
     const delayMs = o.delayMs ?? this._debounceMs;
@@ -1010,7 +1040,7 @@ export class RastergeistClient {
   }
 
   setStyle(style = {}) {
-    if (this._disposed) return null;
+    if (this.disposed) return null;
     const rgb = this.rgb;
     const patch = normalizeStyle(style);
     const prev = this.lastStyle;
@@ -1026,7 +1056,7 @@ export class RastergeistClient {
     // vmin/vmax/gamma needs a re-render; resampling alone stays a zero-GET GPU update.
     const restretch = rgb && RGB_STRETCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== prev[k]);
     if (this._mode === "native" && !restretch) {
-      if (this._ready) {
+      if (this.ready) {
         const posted = rgb ? { ...merged, discrete: false } : { ...merged };
         const seq = ++this._requestSeq;
         this._restyles = this._restyles.filter((r) => r.renderId === this._renderSeq);
@@ -1094,9 +1124,9 @@ export class RastergeistClient {
    * `timeoutMs` (default 5000; `0` disables).
    */
   inspect(x, y, opts = {}) {
-    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
     if (this._failure) return Promise.reject(this._failure);
-    if (!this._ready) return Promise.resolve(null);
+    if (!this.ready) return Promise.resolve(null);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return Promise.resolve(null);
     const seq = ++this._requestSeq;
     const timeoutMs = opts.timeoutMs ?? 5000;
@@ -1117,9 +1147,9 @@ export class RastergeistClient {
    * render, probe or `cancel()` rejects at once with `error.superseded === true`.
    */
   probe(urls, opts = {}) {
-    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
     if (this._failure) return Promise.reject(this._failure);
-    if (!this._ready) return Promise.reject(new Error("RastergeistClient is not ready"));
+    if (!this.ready) return Promise.reject(new Error("RastergeistClient is not ready"));
     let sources;
     try {
       sources = parseSourceUrls(urls, opts.base);
@@ -1143,7 +1173,7 @@ export class RastergeistClient {
   }
 
   readPixels() {
-    if (this._disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
+    if (this.disposed) return Promise.reject(new Error("RastergeistClient is disposed"));
     if (this._failure) return Promise.reject(this._failure);
     if (!this._worker) return Promise.reject(new Error("RastergeistClient is not initialized"));
     if (!this._testHooks) return Promise.reject(new Error("readPixels() requires testHooks: true"));
@@ -1154,14 +1184,6 @@ export class RastergeistClient {
   }
 
   dispose() {
-    if (this._disposed) return;
-    this._disposed = true;
-    this._ready = false;
-    this._takePending()?.resolve({ status: "disposed", renderId: this._renderSeq });
-    this._queued = null;
-    this._lastKey = null;
-    this._rejectAll(new Error("RastergeistClient disposed"));
-    this._listeners.clear();
-    this._terminate();
+    if (!this.disposed) this._transition("disposed");
   }
 }
