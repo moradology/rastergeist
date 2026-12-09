@@ -1329,7 +1329,7 @@ self.onmessage = async (ev) => {
       initRelay(msg);
       await ensureWasm();
     } catch (e) {
-      self.postMessage({ type: "error", message: "Relay init failed: " + e.message });
+      self.postMessage({ type: "error", message: "Relay init failed: " + e.message, fatal: true, startup: true });
       return;
     }
     reportReady("ready");
@@ -1379,7 +1379,7 @@ self.onmessage = async (ev) => {
       deviceProfile = msg.deviceProfile;
       openContext();
     } catch (e) {
-      self.postMessage({ type: "error", message: "WebGL2 init failed: " + e.message });
+      self.postMessage({ type: "error", message: "WebGL2 init failed: " + e.message, fatal: true, startup: true });
       return;
     }
     if (!gl) {
@@ -1407,7 +1407,7 @@ self.onmessage = async (ev) => {
     try {
       await ensureWasm();
     } catch (e) {
-      self.postMessage({ type: "error", message: "WASM init failed: " + e.message });
+      self.postMessage({ type: "error", message: "WASM init failed: " + e.message, fatal: true, startup: true });
       return;
     }
     reportReady("ready");

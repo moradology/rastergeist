@@ -224,14 +224,15 @@ describe("requestRender dedup", () => {
     assert.equal(worker.renders(), 1);
   });
 
-  test("a render submitted from a ready listener supersedes the queued one", async () => {
+  test("a render submitted from a ready listener follows the flushed queued one and wins", async () => {
     const { client, worker } = makeClient();
     client.on("ready", () => client.requestRender({ ...BASE, vmax: 2 }));
     const p = client.init({});
     client.requestRender(BASE);
     worker.emit({ type: "ready", renderer: "webgl2" });
     await p;
-    assert.equal(worker.renders(), 1);
+    // The queued render is flushed before `ready` is emitted; the listener's render supersedes it.
+    assert.equal(worker.renders(), 2);
     assert.equal(worker.last("nativeTiles3857").vmax, 2);
     assert.equal(worker.last("nativeTiles3857").viewportId, client.renderId);
   });

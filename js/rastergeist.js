@@ -288,6 +288,7 @@ const WORKER_EVENT = {
   nativeView: "view",
   cancelled: "cancelled",
 };
+const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
 /** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
 export const MAX_MOSAIC_SCENES = 256;
@@ -651,12 +652,20 @@ export class RastergeistClient {
     if (m.type === "ready") {
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
-      this._emit("ready", m);
+      // The queued pre-ready render goes out first so a `ready` listener's setStyle()/render()
+      // is ordered after it (init -> render -> nativeStyle), never before.
       if (this._queued && !this.disposed) {
         const q = this._queued;
         this._queued = null;
-        this._post(q);
+        try { this._post(q); } catch (e) { this._lastKey = null; setTimeout(() => { throw e; }, 0); }
       }
+      this._emit("ready", m);
+      return;
+    }
+    // Render-scoped messages of a superseded render must not touch mode, dedup key, style acks or
+    // analytics. Worker-wide failures (no viewportId) take the unscoped path below.
+    if (RENDER_SCOPED.has(m.type) && m.viewportId !== undefined && m.viewportId !== this._renderSeq) {
+      if (m.type === "nativeStyled" && m.seq !== undefined) this._restyles = this._restyles.filter((r) => r.seq !== m.seq);
       return;
     }
     if (m.type === "pixelsUnavailable") {
@@ -750,10 +759,7 @@ export class RastergeistClient {
     const message = e?.message ?? String(e);
     const err = new Error("Worker error: " + message);
     if (this._state === "initializing") this._transition("failed", err);
-    else {
-      for (const w of this._pixelWaiters.splice(0)) w.reject(err);
-      this._rejectInspections(err);
-    }
+    else this._rejectAll(err);
     this._emit("error", { type: "error", message, error: e });
   }
 
@@ -929,16 +935,23 @@ export class RastergeistClient {
     if (!force && last && sameKey(last, key)) {
       return { status: "deduped", renderId: this._renderSeq };
     }
-    this._lastKey = key;
-    msg.viewportId = ++this._renderSeq;
-    this._sketch = null;
+    const viewportId = this._renderSeq + 1;
+    msg.viewportId = viewportId;
     if (!this.ready) {
+      this._lastKey = key;
+      this._renderSeq = viewportId;
+      this._sketch = null;
       this._queued = msg;
-      return { status: "queued", renderId: msg.viewportId };
+      return { status: "queued", renderId: viewportId };
     }
-    // A render posted from a `ready` listener supersedes the queued pre-ready one.
+    // A render posted from a `ready` listener supersedes the queued pre-ready one. The dedup key
+    // is committed only once the post succeeded: a clone failure must stay retryable.
+    const posted = this._post(msg);
     this._queued = null;
-    return { status: this._post(msg) ? "submitted" : "disposed", renderId: msg.viewportId };
+    this._lastKey = key;
+    this._renderSeq = viewportId;
+    this._sketch = null;
+    return { status: posted ? "submitted" : "disposed", renderId: viewportId };
   }
 
   /**
