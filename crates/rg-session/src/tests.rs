@@ -777,6 +777,21 @@ fn config_commands_and_palette() {
         .is_empty()
     );
     s.command(Cmd::SetNativeGpuBudget(1 << 20));
+    s.command(Cmd::SetNativeFixedGpuBytes(4096));
+    s.command(Cmd::SetNativeResidencyCap(1 << 20));
+    s.command(Cmd::SetManifestVersion(3));
+    for cmd in [
+        Cmd::SetNativeFixedGpuBytes(u64::MAX),
+        Cmd::SetNativeResidencyCap(7),
+        Cmd::SetManifestVersion(3),
+    ] {
+        let bytes = encode_cmd(&cmd);
+        assert_eq!(
+            format!("{:?}", decode_cmd(&bytes).unwrap()),
+            format!("{cmd:?}")
+        );
+        assert!(decode_cmd(&bytes[..bytes.len() - 1]).is_err());
+    }
     s.command(Cmd::SetTransport {
         source: SourceId(1),
         origin: 0,

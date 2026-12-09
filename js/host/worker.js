@@ -1254,6 +1254,9 @@ function runQuery(msg) {
     if (!replacement) throw Error("Failed to recreate the streaming engine");
     wasm.rg_engine_free(abi.handle);
     abi.handle = replacement;
+    // The replacement engine's residency ledger and Manifest v3 sequence start empty.
+    native?.clear();
+    native?.resetSequence();
     if (!cold) replay++;
   }
   lastSlow = slowMo;
@@ -1307,6 +1310,11 @@ function runQuery(msg) {
     // resident-set check try that shared-grid saving before lowering the IFD.
     const tileBudget = byteCap - 1024 - 8;
     abi.setNativeGpuBudget(Math.max(1, msg.planBudget ?? Math.ceil(tileBudget * 1.5)));
+    // Manifest v3: Rust's residency ledger decides evict/alloc/commit against the renderer's
+    // real byte cap and its exact non-tile bytes (LUT, drawable); the renderer only executes.
+    abi.setManifestVersion(3);
+    abi.setNativeResidencyCap(native.byteCap);
+    abi.setNativeFixedGpuBytes(native.fixedGpuBytes());
   } else {
     native?.dispose();
     native = null;

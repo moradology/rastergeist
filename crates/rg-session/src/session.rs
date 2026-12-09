@@ -271,6 +271,9 @@ impl Session {
                 streaming_band_rows,
             } => self.engine.set_budget(arena_bytes, streaming_band_rows),
             Cmd::SetNativeGpuBudget(bytes) => self.engine.set_native_gpu_budget(bytes),
+            Cmd::SetNativeFixedGpuBytes(bytes) => self.engine.set_native_fixed_gpu_bytes(bytes),
+            Cmd::SetNativeResidencyCap(bytes) => self.engine.set_native_residency_cap(bytes),
+            Cmd::SetManifestVersion(v) => self.engine.set_manifest_version(v),
             Cmd::SetTransport {
                 source,
                 origin,

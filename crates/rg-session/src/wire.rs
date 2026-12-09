@@ -225,6 +225,9 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             reason: r.str()?,
         },
         36 => Cmd::ReleaseFrag(FragToken(r.u64()?)),
+        37 => Cmd::SetNativeFixedGpuBytes(r.u64()?),
+        38 => Cmd::SetNativeResidencyCap(r.u64()?),
+        39 => Cmd::SetManifestVersion(r.u32()?),
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
 }
@@ -427,6 +430,15 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::SetNativeGpuBudget(b) => {
             w.u32(2).u64(*b);
+        }
+        Cmd::SetNativeFixedGpuBytes(b) => {
+            w.u32(37).u64(*b);
+        }
+        Cmd::SetNativeResidencyCap(b) => {
+            w.u32(38).u64(*b);
+        }
+        Cmd::SetManifestVersion(v) => {
+            w.u32(39).u32(*v);
         }
         Cmd::SetTransport {
             source,

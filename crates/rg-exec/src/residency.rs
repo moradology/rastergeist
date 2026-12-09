@@ -52,6 +52,12 @@ pub(crate) fn grid_bytes(cells: u32) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GroupId(u32);
 
+impl GroupId {
+    pub(crate) fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 pub(crate) type TileKey = (GroupId, TileCoord);
 
 /// One record of an installed manifest, as `_installManifest` reads it.
@@ -122,6 +128,7 @@ pub(crate) struct Overflow {
     pub cap: u64,
 }
 
+#[derive(Clone)]
 struct Tile {
     w: u32,
     h: u32,
@@ -174,7 +181,7 @@ impl Charge {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ResidencyLedger {
     mode: Option<Mode>,
     program: Option<Program>,
@@ -192,6 +199,14 @@ pub(crate) struct ResidencyLedger {
     view_query: Option<rg_core::QueryId>,
     fixed_bytes: u64,
     decisions: Vec<Decision>,
+    /// Real host budget; `None` shadows with the caller's planning budget.
+    cap: Option<u64>,
+    /// Tiles committed since the last view, emitted ahead of the next view's commands.
+    commits: Vec<TileKey>,
+    /// Sequence number of the last v3 manifest emitted.
+    seq: u32,
+    /// State before the latest v3 view, until the host has been handed its manifest.
+    undelivered: Option<Box<ResidencyLedger>>,
     pub compares: u64,
     pub mismatches: u64,
     pub overflows: u64,
@@ -200,6 +215,59 @@ pub(crate) struct ResidencyLedger {
 impl ResidencyLedger {
     pub fn set_fixed_bytes(&mut self, bytes: u64) {
         self.fixed_bytes = bytes;
+    }
+
+    /// The host's real GPU budget (`byteCap`), distinct from the planning budget.
+    pub fn set_cap(&mut self, bytes: u64) {
+        self.cap = (bytes > 0).then_some(bytes);
+    }
+
+    pub fn cap_or(&self, planning: u64) -> u64 {
+        self.cap.unwrap_or(planning)
+    }
+
+    /// Plan a view and, for Manifest v3, wrap `blob` with the ordered commands.
+    /// On [`Overflow`] (or when `v3` is off) `blob` is returned as plain v2 and
+    /// the ledger is unchanged. A v3 view stays *undelivered* (see
+    /// [`Self::rollback`]) until [`Self::delivered`].
+    pub fn plan_view(
+        &mut self,
+        query: rg_core::QueryId,
+        cap: u64,
+        entries: &[ViewEntry],
+        v3: bool,
+        blob: Vec<u8>,
+    ) -> Vec<u8> {
+        let snapshot = v3.then(|| Box::new(self.clone()));
+        if self.begin_view(query, cap, entries).is_err() {
+            return blob;
+        }
+        if !v3 {
+            self.commits.clear();
+            return blob;
+        }
+        self.seq += 1;
+        let mut commands: Vec<Decision> = self.commits.drain(..).map(Decision::Commit).collect();
+        commands.extend_from_slice(&self.decisions);
+        let ids: BTreeMap<TileKey, u32> = entries.iter().map(|e| (e.key, e.id)).collect();
+        self.undelivered = snapshot;
+        crate::manifest_v3::wrap(self.seq, &commands, |k| ids[k], &blob)
+    }
+
+    /// The host received the latest manifest.
+    pub fn delivered(&mut self) {
+        self.undelivered = None;
+    }
+
+    /// The latest v3 manifest was dropped before delivery (superseded or
+    /// cancelled): forget its decisions so the ledger keeps matching the host.
+    pub fn rollback(&mut self) {
+        if let Some(mut before) = self.undelivered.take() {
+            before.compares = self.compares;
+            before.mismatches = self.mismatches;
+            before.overflows = self.overflows;
+            *self = *before;
+        }
     }
 
     pub fn group(&mut self, inputs: &[InputBinding]) -> GroupId {
@@ -485,12 +553,14 @@ impl ResidencyLedger {
             {
                 t.complete = true;
                 self.decisions.push(Decision::Commit(*key));
+                self.commits.push(*key);
             }
         }
         self.view_query = None;
     }
 
     fn drop_texture(&mut self, key: TileKey) {
+        self.commits.retain(|k| *k != key);
         if let Some(t) = self.tiles.get_mut(&key) {
             t.textured = false;
             t.complete = false;
@@ -518,6 +588,7 @@ impl ResidencyLedger {
         if !self.tiles.contains_key(&key) {
             return;
         }
+        self.commits.retain(|k| *k != key);
         self.drop_geometry(key);
         let t = self.tiles.remove(&key).expect("checked");
         self.lru.remove(&t.tick);
@@ -752,5 +823,73 @@ mod tests {
         assert_eq!(l.compare_single(G, &[coord(0), coord(1)]), 0);
         assert_eq!(l.compare_single(G, &[coord(0), coord(7)]), 2);
         assert_eq!((l.compares, l.mismatches), (2, 2));
+    }
+
+    #[test]
+    fn v3_view_orders_commands_and_rolls_back_when_undelivered() {
+        use crate::manifest_v3::*;
+        let mut l = ledger();
+        let cap = 2 * TILE + 6 * 64;
+        let blob = vec![7u8; 8];
+        let out = l.plan_view(
+            Q,
+            cap,
+            &[grid_entry(0, 0), grid_entry(1, 1)],
+            true,
+            blob.clone(),
+        );
+        let d = decode(&out).unwrap();
+        assert_eq!((d.seq, d.geometry), (1, &blob[..]));
+        assert_eq!(d.commands, [[OP_ALLOC, 0, 0, 0, 0], [OP_ALLOC, 1, 0, 0, 0]]);
+        l.delivered();
+        l.advance_rows(0, 512);
+        l.advance_rows(1, 512);
+        l.commit();
+        // Next view: tile 0 stays, tile 1 is evicted for tile 2; commits lead (an evicted tile's is dropped).
+        let out = l.plan_view(
+            Q,
+            cap,
+            &[grid_entry(0, 0), grid_entry(1, 2)],
+            true,
+            blob.clone(),
+        );
+        let d = decode(&out).unwrap();
+        assert_eq!(d.seq, 2);
+        assert_eq!(
+            d.commands,
+            [
+                [OP_COMMIT, 0, 0, 0, 0],
+                [OP_EVICT, 0, 0, 1, 0],
+                [OP_ALLOC, 1, 0, 0, 0],
+            ]
+        );
+        // Dropped before the host saw it: tile 1 is resident again, seq 2 is reusable.
+        l.rollback();
+        assert!(l.contains(&(G, coord(1))) && !l.contains(&(G, coord(2))));
+        assert_eq!(l.complete().len(), 2);
+        let out = l.plan_view(
+            Q,
+            cap,
+            &[grid_entry(0, 0), grid_entry(1, 1)],
+            true,
+            blob.clone(),
+        );
+        assert_eq!(decode(&out).unwrap().seq, 2);
+        // Overflow and v2 hand the blob back untouched, consuming no sequence number.
+        let tiny = TILE;
+        assert_eq!(
+            l.plan_view(
+                Q,
+                tiny,
+                &[grid_entry(0, 5), grid_entry(1, 6)],
+                true,
+                blob.clone()
+            ),
+            blob
+        );
+        assert_eq!(
+            l.plan_view(Q, cap, &[grid_entry(0, 0)], false, blob.clone()),
+            blob
+        );
     }
 }

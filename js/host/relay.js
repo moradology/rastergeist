@@ -63,9 +63,12 @@ export function relayRendererClass(NativeRenderer) {
     }
 
     *manifestSteps(bytes, fitFramebuffer) {
+      const before = this.lastSeq;
       yield* super.manifestSteps(bytes, fitFramebuffer);
       const blob = copy(bytes);
-      this.sink.op({ op: "manifest", bytes: blob, byteCap: this.byteCap, check: this.check() },
+      // Only a v3 manifest advances the sequence; a v2 fallback carries none.
+      const seq = this.lastSeq !== before ? this.lastSeq : undefined;
+      this.sink.op({ op: "manifest", bytes: blob, byteCap: this.byteCap, seq, check: this.check() },
         [blob.buffer], blob.byteLength);
     }
 
@@ -84,6 +87,12 @@ export function relayRendererClass(NativeRenderer) {
     clear() {
       super.clear();
       this.sink.op({ op: "clear" });
+    }
+
+    // A replacement engine restarts its Manifest v3 sequence.
+    resetSequence() {
+      super.resetSequence();
+      this.sink.op({ op: "resetSequence" });
     }
 
     // Nothing to draw here; the main thread renders. Keep the frame contract.

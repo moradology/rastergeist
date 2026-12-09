@@ -10,6 +10,11 @@ const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
 // Mosaic manifests (rg_plan MOSAIC_MAGIC, version 2) prefix the single-view
 // header with [magic, version] and append each record's painter scene index.
 const MOSAIC_MAGIC = 0x52474d32;
+// Manifest v3 (rg_exec::manifest_v3): [magic, seq, n, n x [op, a, b, c, d], ...v2 blob].
+// Rust's residency ledger decides every evict/alloc/commit; the host executes them in order.
+const V3_MAGIC = 0x52474d33;
+const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
+const V3_COMMIT = 1, V3_EVICT = 2, V3_SKIP = 3, V3_ALLOC = 4;
 // Both RGBA8 and R32UI use four bytes per texel, including the one-texel gutter.
 const textureBytes = (w, h) => (w + 2) * (h + 2) * Uint32Array.BYTES_PER_ELEMENT;
 // Shared GLSL chunks. Hosts that draw the same native tiles in another WebGL2
@@ -394,6 +399,8 @@ export class GpuLedger {
   }
 }
 export class NativeBudgetError extends Error {}
+/** A v3 manifest arrived out of order (replayed, reordered or from a stale engine). */
+export class ManifestSequenceError extends Error {}
 
 function intersects(t, [x0, y0, x1, y1]) {
   const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
@@ -593,7 +600,18 @@ export class NativeRenderer {
     this.sceneOrder = new Map();
     this.viewSerial = 0;
     this.settled = false;
+    // Manifest v3 executor: last applied sequence number, `group/ifd/tx/ty` -> tile key
+    // (so evict/commit commands can name tiles), and counters tests assert on.
+    this.lastSeq = 0;
+    this.groupIndex = new Map();
+    this.v3 = { manifests: 0, commands: 0, divergences: 0 };
   }
+
+  /** GPU bytes held outside tiles and shared grids (LUT, drawable, patches): Rust's ledger input. */
+  fixedGpuBytes() { return this.gpuBytes - this.bytes - (this.sharedBytes ?? 0); }
+
+  /** A replacement engine restarts its sequence at 1. */
+  resetSequence() { this.lastSeq = 0; }
 
   // Select single-view (null) or mosaic mode with each scene's binding key, bottom first.
   // Call before have() and before the query's manifest arrives.
@@ -700,6 +718,7 @@ export class NativeRenderer {
   clear() {
     this.streaming = false;
     for (const [key, t] of this.tiles) this.evict(key, t);
+    this.groupIndex?.clear();
     this.visible = [];
     this.rebuildDrawTiles();
     if (this.labels) this.labels.length = this.labelPool.length = 0;
@@ -715,6 +734,7 @@ export class NativeRenderer {
   }
 
   evict(key, t) {
+    if (t.gkey !== undefined) this.groupIndex.delete(t.gkey);
     this.dropTexture(t);
     this.dropGeometry(t);
     this.tiles.delete(key);
@@ -821,9 +841,54 @@ export class NativeRenderer {
     }
   }
 
+  // Parse a v3 header without mutating anything. Returns the commands and the v2 geometry.
+  _readV3(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const seq = dv.getUint32(4, true), n = dv.getUint32(8, true);
+    const body = 4 * (V3_HEADER_WORDS + V3_COMMAND_WORDS * n);
+    if (body > bytes.byteLength) throw Error("Truncated Manifest v3 command stream");
+    if (!(seq > this.lastSeq)) {
+      throw new ManifestSequenceError(`Manifest v3 sequence ${seq} does not follow ${this.lastSeq}`);
+    }
+    const commands = [];
+    for (let i = 0; i < n; i++) {
+      const at = 4 * (V3_HEADER_WORDS + V3_COMMAND_WORDS * i);
+      commands.push(Array.from({ length: V3_COMMAND_WORDS }, (_, j) => dv.getUint32(at + 4 * j, true)));
+    }
+    return { seq, commands, geometry: bytes.subarray(body) };
+  }
+
+  _groupKey(group, ifd, tx, ty) { return group + "/" + ifd + "/" + tx + "/" + ty; }
+
+  // Execute Rust's residency decisions in order. Nothing here searches: an evict
+  // names its tile, a commit acknowledges rows already generated. A command that
+  // names a tile this renderer does not hold is a divergence (counted, never fatal:
+  // hidden-page trims and context loss legitimately drop tiles Rust still lists).
+  _applyV3(plan) {
+    const allocs = new Map();
+    for (const [op, a, b, c, d] of plan.commands) {
+      this.v3.commands++;
+      if (op === V3_ALLOC) { allocs.set(a, b); continue; }
+      if (op === V3_SKIP) { this.skipped.add(a); continue; }
+      const key = this.groupIndex.get(this._groupKey(a, b, c, d)), t = key === undefined ? undefined : this.tiles.get(key);
+      if (!t) { this.v3.divergences++; continue; }
+      if (op === V3_EVICT) this.evict(key, t);
+      else if (op === V3_COMMIT) {
+        if (t.tex && t.genRows === t.h) t.complete = true;
+        else this.v3.divergences++;
+      } else throw Error("Unknown Manifest v3 command " + op);
+    }
+    this.lastSeq = plan.seq;
+    this.v3.manifests++;
+    return allocs;
+  }
+
   *_installManifest(bytes, fitFramebuffer) {
     this.syncDrawable();
     this.streaming = true;
+    const v3 = bytes.byteLength >= 12 && new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === V3_MAGIC
+      ? this._readV3(bytes) : null;
+    if (v3) bytes = v3.geometry;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
     const mosaic = bytes.byteLength >= 8 && word(0) === MOSAIC_MAGIC;
@@ -854,8 +919,11 @@ export class NativeRenderer {
     };
     const fits = () => total <= this.byteCap;
     this.skipped = new Set();
+    // v3: Rust's skipped underlays are known up front (no mutation yet).
+    if (v3) for (const [op, a] of v3.commands) if (op === V3_SKIP) this.skipped.add(a);
     for (let i = 0; i < count; i++) {
       const p = first + i * stride, w = word(p + 16), h = word(p + 20);
+      if (v3 && this.skipped.has(word(p))) continue;
       if (Math.max(w, h) + 2 > this.capabilities?.maxTextureSize) {
         if (word(p + 72) === 1) { this.skipped.add(word(p)); continue; }
         throw new NativeBudgetError("Padded native tile exceeds MAX_TEXTURE_SIZE");
@@ -865,10 +933,10 @@ export class NativeRenderer {
         bytes: textureBytes(w, h) + word(p + 44) * VERTEX_BYTES + (word(p + 76) & 0x80000000 ? word(p + 52) * 2 : 0) });
       wanted.add(key);
       const entry = entries.at(-1);
-      charge(entry.bytes, entry.cells, 1);
+      if (!v3) charge(entry.bytes, entry.cells, 1);
     }
     const offscreen = [];
-    for (const [key, t] of this.tiles) {
+    for (const [key, t] of v3 ? [] : this.tiles) {
       if (wanted.has(key)) continue;
       const bytes = t.geometryBytes + (t.tex ? t.textureBytes : 0);
       charge(bytes, t.cells, 1);
@@ -876,21 +944,22 @@ export class NativeRenderer {
     }
     const evictions = [];
     for (const entry of offscreen) {
-      if (fits()) break;
+      if (v3 || fits()) break;
       evictions.push(entry.key);
       charge(entry.bytes, entry.cells, -1);
     }
-    for (const entry of entries) {
+    for (const entry of v3 ? [] : entries) {
       if (fits()) break;
       if (!entry.underlay) continue;
       this.skipped.add(entry.id);
       if (this.tiles.has(entry.key)) evictions.push(entry.key);
       charge(entry.bytes, entry.cells, -1);
     }
-    if (!fits() && fitFramebuffer && total > this.byteCap) {
+    if (!v3 && !fits() && fitFramebuffer && total > this.byteCap) {
       total -= fitFramebuffer(total - this.byteCap);
     }
-    if (!fits()) throw new NativeBudgetError("Visible native tiles exceed the GPU cache budget");
+    if (!v3 && !fits()) throw new NativeBudgetError("Visible native tiles exceed the GPU cache budget");
+    const allocs = v3 ? this._applyV3(v3) : null;
     for (const key of evictions) this.evict(key, this.tiles.get(key));
     // Release every obsolete mesh before creating the first replacement. This
     // also bounds transient usage when two visible meshes trade sizes.
@@ -972,6 +1041,14 @@ export class NativeRenderer {
         this.cpuBytes += t.mesh.byteLength + (grid ? 0 : t.indices.byteLength);
         t.indexType = grid && gridWords(cells) === Uint8Array ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT;
         t.ni = ni;
+      }
+      if (allocs) {
+        // Rust allocates exactly the tiles lacking a texture; anything else is drift, healed below.
+        if (allocs.has(id) === Boolean(t.tex)) this.v3.divergences++;
+        if (allocs.has(id)) {
+          t.gkey = this._groupKey(allocs.get(id), ifd, tx, ty);
+          this.groupIndex.set(t.gkey, key);
+        }
       }
       if (!t.tex) {
         // worker.createTex uses texStorage2D with one mip level and NEAREST for

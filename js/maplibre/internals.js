@@ -6,7 +6,7 @@
 // MapLibre's context, and option normalizers. Exported for tests, debugging and advanced hosts.
 
 import {
-  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, SCALAR_SAMPLING_GLSL,
+  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, ManifestSequenceError, MESH_OVERLAY_FS, NativeRenderer, SCALAR_SAMPLING_GLSL,
   createTexture, program as linkPass,
 } from "../host/gl_native.js";
 import {
@@ -659,7 +659,15 @@ export class SharedTileRenderer extends NativeRenderer {
       case "style": this.style(op.min, op.max, op.bilinear, op.lut, op.discrete); return;
       case "manifest": {
         this.byteCap = op.byteCap ?? this.byteCap;
+        // Manifest v3: the worker's sequence number is checked before anything is applied,
+        // and must be the one the blob itself carries (so commands replay in strict order).
+        if (op.seq !== undefined && !(op.seq > this.lastSeq)) {
+          throw new ManifestSequenceError(`Manifest v3 sequence ${op.seq} does not follow ${this.lastSeq}`);
+        }
         this.manifest(op.bytes);
+        if (op.seq !== undefined && this.lastSeq !== op.seq) {
+          throw new MirrorDriftError(`manifest sequence worker ${op.seq} / host ${this.lastSeq}`);
+        }
         const c = op.check;
         if (c) {
           const host = { tiles: this.tiles.size, bytes: this.bytes, gpuBytes: this.gpuBytes, ifd: this.ifd ?? null };
@@ -674,6 +682,7 @@ export class SharedTileRenderer extends NativeRenderer {
       case "strip": this.upload(op.desc, op.values); return;
       case "trim": this.trim(op.bounds); return;
       case "clear": this.clear(); return;
+      case "resetSequence": this.resetSequence(); return;
       default: throw Error(`Unknown relay op ${op.op}`);
     }
   }

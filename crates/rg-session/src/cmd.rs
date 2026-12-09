@@ -220,6 +220,13 @@ pub enum Cmd {
         streaming_band_rows: u32,
     },
     SetNativeGpuBudget(u64),
+    /// GPU bytes the host renderer holds outside tiles (ramp LUT, drawable, ...).
+    SetNativeFixedGpuBytes(u64),
+    /// The host renderer's real GPU budget; Manifest v3 decisions are made against it.
+    SetNativeResidencyCap(u64),
+    /// Native view manifest version: 3 emits ordered `evict`/`alloc`/`commit` commands,
+    /// anything else the v2 blob.
+    SetManifestVersion(u32),
     /// Associate `source` with `origin`. `connections == 0` is multiplexed HTTP/2+.
     SetTransport {
         source: SourceId,
