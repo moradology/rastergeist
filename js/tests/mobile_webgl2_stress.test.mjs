@@ -567,6 +567,108 @@ test("a hidden restore defers its probe and a failed relink can be retried", asy
   assert.equal(h.g.gl.getError(), 0);
 });
 
+const contexts = h => h.events.filter(e => e.type === "context");
+const states = (h, from) => contexts(h).slice(from).map(e => e.state);
+
+test("generation advances only on leaving Active; hidden loss and restore resume the latest query", async t => {
+  const h = await worker(t);
+  await h.run({});
+  const hide = hidden => h.send({ type: "visibility", hidden });
+  await hide(true);
+  await hide(true);
+  let seen = contexts(h).length;
+  h.lose();
+  h.restore();
+  h.restore();
+  assert.deepEqual(states(h, seen), ["lost"], "a hidden restore is deferred");
+  // Losing the context again cancels the deferred restore.
+  h.lose();
+  await hide(false);
+  assert.deepEqual(states(h, seen), ["lost", "lost"]);
+  // Lost: hiding, showing and submitting neither restore nor render.
+  await hide(true);
+  await hide(false);
+  await h.send({ ...query, viewportId: 7 });
+  assert.deepEqual(states(h, seen), ["lost", "lost"]);
+  assert.equal(h.count("done"), 1);
+  h.restore();
+  await h.until(() => h.count("done") === 2);
+  assert.deepEqual(states(h, seen), ["lost", "lost", "restoring", "active"]);
+  assert.equal(h.events.filter(e => e.type === "done").at(-1).viewportId, 7);
+  // One departure from Active so far (Active -> Hidden), despite two losses while away.
+  assert.ok(contexts(h).slice(seen).every(e => e.generation === 1));
+
+  // Hidden -> visible replays the query submitted while hidden.
+  await hide(true);
+  await h.send({ ...query, viewportId: 8 });
+  assert.equal(h.frames.size, 0);
+  await hide(false);
+  await h.until(() => h.count("done") === 3);
+  assert.equal(h.events.filter(e => e.type === "done").at(-1).viewportId, 8);
+
+  // A cancel while hidden leaves nothing to resume.
+  await hide(true);
+  await h.send({ type: "cancel" });
+  await hide(false);
+  for (let i = 0; i < 20; i++) { await flush(); h.frame(); }
+  assert.equal(h.count("done"), 3);
+  seen = contexts(h).length;
+  h.lose();
+  assert.equal(contexts(h)[seen].generation, 4);
+});
+
+test("a failed context retries once on submit, then waits for the browser", async t => {
+  const fault = {}, h = await worker(t, fault);
+  await h.run({});
+  h.lose();
+  fault.compile = true;
+  let seen = contexts(h).length;
+  h.restore();
+  assert.deepEqual(states(h, seen), ["restoring", "failed"]);
+
+  // The first submit after a browser-driven failure retries the restore.
+  seen = contexts(h).length;
+  await h.send(query);
+  assert.deepEqual(states(h, seen), ["restoring", "failed"]);
+
+  // That retry failed too: the failure is permanent. Each submit is answered with
+  // "failed" (so the client drops its dedupe key) but never probes the context again,
+  // even once a probe would succeed. Visibility changes do not retry either.
+  fault.compile = false;
+  seen = contexts(h).length;
+  await h.send(query);
+  await h.send({ type: "visibility", hidden: true });
+  await h.send({ ...query, viewportId: 9 });
+  await h.send({ type: "visibility", hidden: false });
+  assert.deepEqual(states(h, seen), ["failed", "failed"]);
+  assert.ok(contexts(h).slice(seen).every(e => typeof e.reason === "string" && e.generation === 1));
+  assert.equal(h.count("restored"), 0);
+  assert.equal(h.g.live.size, 0);
+
+  // A new browser restore leaves Failed cleanly and replays the latest query.
+  seen = contexts(h).length;
+  h.restore();
+  await h.until(() => h.count("done") === 2);
+  assert.deepEqual(states(h, seen), ["restoring", "active"]);
+  assert.equal(h.events.filter(e => e.type === "done").at(-1).viewportId, 9);
+  assert.equal(h.g.gl.getError(), 0);
+});
+
+test("a retry requested while hidden runs on show and is still the only one", async t => {
+  const fault = {}, h = await worker(t, fault);
+  await h.run({});
+  h.lose();
+  fault.compile = true;
+  h.restore();
+  await h.send({ type: "visibility", hidden: true });
+  const seen = contexts(h).length;
+  await h.send(query);
+  assert.deepEqual(states(h, seen), [], "the retry is deferred");
+  await h.send({ type: "visibility", hidden: false });
+  await h.send(query);
+  assert.deepEqual(states(h, seen), ["restoring", "failed", "failed"]);
+});
+
 async function exerciseMobile(makeWorker, compileFormula, fixture) {
   const worker = makeWorker();
   const canvas = document.createElement("canvas");

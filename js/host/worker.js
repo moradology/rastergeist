@@ -119,8 +119,34 @@ let lastQuery = null;
 let submittedQid = 0; // engine QueryId of the latest accepted render submission
 let sketchReady = false;
 let rampColors = [];
-let contextState = "active", hidden = false, generation = 0;
-let restorePending = false;
+// Surface lifecycle. `surface` is exactly one of:
+//   { name: "active" }                    visible, with a usable context: the only drawing state
+//   { name: "hidden", resumeQuery, under } `under` is the context state (any of the others)
+//                                         that surfaces again when the page is shown
+//   { name: "lost" }                      waiting for webglcontextrestored
+//   { name: "restoring", retryOnSubmit }  rebuilding GL objects; under "hidden", deferred until shown
+//   { name: "failed", retryOnSubmit, reason }
+// A restore driven by webglcontextrestored that fails allows one retry, by the next submit. If that
+// retry fails too, the failure is permanent: submits only record the query and report "failed"
+// again, until the browser signals a new context (lost or restored).
+const ACTIVE = { name: "active" };
+let surface = ACTIVE;
+// Counts departures from "active"; async work stamped with an older value is stale.
+let generation = 0;
+
+// The only writer of `surface` and `generation`.
+function transition(next) {
+  if (surface.name === "active" && next.name !== "active") generation++;
+  surface = next;
+}
+function hiddenOver(under) {
+  // `lastQuery` stays the single record of what to replay: a submit or cancel while hidden updates it.
+  return { name: "hidden", under, get resumeQuery() { return lastQuery; } };
+}
+// The context's state, whether or not the page is visible.
+function contextOf() {
+  return surface.name === "hidden" ? surface.under : surface;
+}
 const ledger = new GpuLedger();
 let byteCap, bufferBytes = 0;
 let capabilities, deviceProfile;
@@ -274,7 +300,7 @@ function resize(width, height) {
 
 function requestDraw() {
   if (relay) return; // The host schedules its own frames when relayed ops arrive.
-  if (framePending || contextState !== "active" || hidden) return;
+  if (framePending || surface.name !== "active") return;
   framePending = true;
   const epoch = generation, requested = performance.now();
   frameId = requestAnimationFrame(() => {
@@ -288,7 +314,7 @@ function requestDraw() {
     // the frame clock parked, or every later requestDraw() becomes a no-op.
     framePending = false;
     try {
-      if (contextState !== "active" || hidden) return;
+      if (surface.name !== "active") return;
       drawFrame(epoch, requested);
     } catch (error) {
       // Report and keep the frame loop and ingestion alive; the next frame retries.
@@ -376,7 +402,7 @@ function drawFrame(epoch, requested) {
     // Idle: restore full quality in one step, so the drawing buffer is
     // reallocated once instead of once per level every 500 ms.
     idleTimer = setTimeout(() => {
-      if (generation === epoch && nativeMode && native && !hidden && !framePending) setLevel(0);
+      if (generation === epoch && nativeMode && native && !framePending) setLevel(0);
     }, 500);
   }
 }
@@ -576,7 +602,7 @@ function computeBoundsXf(srcBounds, viewBounds) {
 }
 
 function presentFrame(backOnly = false) {
-  if (!gl || hidden || contextState !== "active") return;
+  if (!gl || surface.name !== "active") return;
   gl.useProgram(glProg);
   gl.bindVertexArray(null);
   gl.viewport(0,0,canvas.width,canvas.height);
@@ -819,7 +845,7 @@ function exactAt(x, y) {
 // Value @ cursor: the exact drawn R32UI texel (native GPU mode, scalar layers) plus the engine
 // readout. Pure reads: no draw is requested and no query is touched.
 function inspectAt(x, y) {
-  const gpu = nativeMode && native && contextState === "active" ? native.lookup(x, y) : null;
+  const gpu = nativeMode && native && contextOf().name === "active" ? native.lookup(x, y) : null;
   return { gpu, exact: exactAt(x, y) };
 }
 
@@ -829,7 +855,7 @@ async function probe(msg) {
   const fail = (message) => self.postMessage({ type: "probeError", seq: msg.seq, message });
   try {
     if (!wasm) await ensureWasm();
-    if (contextState !== "active") throw Error("WebGL context lost");
+    if (contextOf().name !== "active") throw Error("WebGL context lost");
     const sources = msg.sources;
     if (!Array.isArray(sources) || !sources.length || sources.length > MAX_INPUTS) {
       throw Error(`probe needs 1..${MAX_INPUTS} source URLs`);
@@ -915,21 +941,24 @@ async function probe(msg) {
 
 async function submit(msg) {
   lastQuery = msg;
-  if (contextState === "failed") {
-    restorePending = true;
-    return restoreContext();
+  const context = contextOf();
+  if (context.name === "failed") {
+    // A successful restore replays `lastQuery`, so nothing else is left to do here.
+    if (context.retryOnSubmit) requestRestore(false);
+    else reportContext("failed", context.reason);
+    return;
   }
   // A suspended relay only records the query: `relayResync` restarts it.
-  if (contextState !== "active" || hidden || relay?.suspended) return;
+  if (surface.name !== "active" || relay?.suspended) return;
   const epoch = generation;
   try {
     if (!wasm) await ensureWasm();
-    if (msg !== lastQuery || epoch !== generation || hidden || relay?.suspended) return;
+    if (msg !== lastQuery || epoch !== generation || relay?.suspended) return;
     if (NATIVE_TYPES.includes(msg.type) && capabilities.reason) {
       fallback(msg, capabilities.reason);
     } else runQuery(msg);
   } catch (err) {
-    if (msg !== lastQuery || epoch !== generation || hidden) return;
+    if (msg !== lastQuery || epoch !== generation) return;
     abortActive();
     self.postMessage({ type: "error", message: err.message, qid: 0, viewportId: msg.viewportId });
   }
@@ -972,19 +1001,30 @@ function openContext() {
   capabilities = NativeRenderer.capabilities(gl, deviceProfile, ledger);
   byteCap = capabilities.gpuBudgetBytes;
 }
-function setContext(state, reason) {
-  contextState = state;
+function reportContext(state, reason) {
   self.postMessage({ type: "context", state, generation, reason });
 }
 
-function restoreContext() {
-  if (!restorePending || hidden) return;
-  restorePending = false;
-  setContext("restoring");
+// Move the context to `next`, keeping the page's visibility, and tell the host.
+function setContext(next) {
+  transition(surface.name === "hidden" ? hiddenOver(next) : next);
+  reportContext(next.name, next.reason);
+}
+
+// `retryOnSubmit` is what a "failed" outcome of this attempt will allow.
+function requestRestore(retryOnSubmit) {
+  const restoring = { name: "restoring", retryOnSubmit };
+  // A hidden page defers the probe (and its report) until it is shown.
+  if (surface.name === "hidden") transition(hiddenOver(restoring));
+  else restoreContext(restoring);
+}
+
+function restoreContext(restoring) {
+  setContext(restoring);
   try {
     openContext();
     if (!gl) throw Error("Restored WebGL2 context unavailable");
-    setContext("active");
+    setContext(ACTIVE);
     reportReady("restored");
     if (lastQuery) void submit(lastQuery);
   } catch (error) {
@@ -992,7 +1032,7 @@ function restoreContext() {
     glProg = gl = null;
     ledger.account(-bufferBytes);
     bufferBytes = 0;
-    setContext("failed", error.message);
+    setContext({ name: "failed", retryOnSubmit: restoring.retryOnSubmit, reason: error.message });
   }
 }
 
@@ -1091,7 +1131,7 @@ self.onmessage = async (ev) => {
       native.rampKind = undefined;
     }
     // `resubmit: false` when the host follows up with its own (new-source) query.
-    if (msg.resubmit !== false && lastQuery && contextState === "active") await submit(lastQuery);
+    if (msg.resubmit !== false && lastQuery && surface.name === "active") await submit(lastQuery);
     return;
   }
   if (msg.type === "init") {
@@ -1110,10 +1150,8 @@ self.onmessage = async (ev) => {
     if (gl) {
       canvas.addEventListener("webglcontextlost", (event) => {
         event.preventDefault();
-        if (contextState === "lost") return;
-        generation++;
-        restorePending = false;
-        setContext("lost");
+        if (contextOf().name === "lost") return;
+        setContext({ name: "lost" });
         resetFrames();
         abortActive();
         native?.dispose();
@@ -1126,9 +1164,7 @@ self.onmessage = async (ev) => {
         glProg = gl = null;
       });
       canvas.addEventListener("webglcontextrestored", () => {
-        if (contextState !== "lost" && contextState !== "failed") return;
-        restorePending = true;
-        restoreContext();
+        if (contextOf().name !== "active") requestRestore(true);
       });
     }
     try {
@@ -1141,17 +1177,21 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "visibility") {
-    if (hidden === Boolean(msg.hidden)) return;
-    hidden = Boolean(msg.hidden);
-    if (!hidden && restorePending) return restoreContext();
-    if (contextState !== "active") return;
-    if (hidden) {
-      generation++;
+    if (Boolean(msg.hidden) === (surface.name === "hidden")) return;
+    if (msg.hidden) {
+      const under = surface;
+      transition(hiddenOver(under));
+      if (under.name !== "active") return;
       resetFrames();
       abortActive();
       native?.trim(curBounds);
       releasePatchTextures();
-    } else if (lastQuery) await submit(lastQuery);
+    } else {
+      const { under, resumeQuery } = surface;
+      transition(under);
+      if (under.name === "restoring") return restoreContext(under);
+      if (under.name === "active" && resumeQuery) await submit(resumeQuery);
+    }
     return;
   }
   if (msg.type === "cancel") {
@@ -1187,7 +1227,7 @@ self.onmessage = async (ev) => {
         fullWidth = msg.width;
         fullHeight = msg.height;
         dpr = Math.max(1, msg.dpr ?? dpr);
-      } else if (gl && contextState === "active" && !hidden) {
+      } else if (gl && surface.name === "active") {
         const scale = fitScale(msg.width, msg.height, (byteCap - glTexW * glTexH * 9) / 8);
         resize(Math.max(1, Math.floor(msg.width * scale)), Math.max(1, Math.floor(msg.height * scale)));
       }
@@ -1209,7 +1249,7 @@ self.onmessage = async (ev) => {
     }
     Object.assign(lastQuery, msg.style);
     let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
-    if (native && contextState === "active" && !hidden && nativeMode) {
+    if (native && surface.name === "active" && nativeMode) {
       try {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
@@ -1248,16 +1288,16 @@ self.onmessage = async (ev) => {
     const loss = gl.getExtension("WEBGL_lose_context");
     canvas.addEventListener("webglcontextlost", () => {
       const epoch = generation;
-      setTimeout(() => { if (contextState !== "active" && epoch === generation) loss.restoreContext(); }, 10);
+      setTimeout(() => { if (contextOf().name !== "active" && epoch === generation) loss.restoreContext(); }, 10);
     }, {once:true});
     loss.loseContext();
     return;
   }
-  if (testHooks && msg.type === "readPixels" && (hidden || contextState !== "active" || !nativeMode || !native)) {
+  if (testHooks && msg.type === "readPixels" && (surface.name !== "active" || !nativeMode || !native)) {
     self.postMessage({ type: "pixelsUnavailable", reason: "Native framebuffer unavailable" });
     return;
   }
-  if (testHooks && msg.type === "readPixels" && nativeMode && native && !hidden && contextState === "active") {
+  if (testHooks && msg.type === "readPixels" && nativeMode && native && surface.name === "active") {
     if (frameCleared) drawFrame(generation, performance.now());
     else native.draw(curBounds, canvas.width, canvas.height, meshOverlay);
     const pixels = new Uint8Array(canvas.width * canvas.height * 4);
