@@ -284,7 +284,7 @@ fn rotated_viewport_sketch_matches_sorted_pixels_across_seeds_and_resident_pans(
             assert_hist(&stats, &hist);
             let sketch = stats.sketch.unwrap();
             assert_eq!(
-                (sketch.valid_count, sketch.invalid_count),
+                (sketch.valid_count(), sketch.invalid_count()),
                 (hist.valid_count, hist.invalid_count)
             );
             assert_eq!(
@@ -452,7 +452,7 @@ fn evicted_blocks_use_full_tile_cache_and_refetch_partial_tiles_without_strips()
     let hit = scene.run(&mut e, &mut net, full, &have);
     assert_eq!((hit.native.tiles_scheduled, hit.http_block_fetches), (0, 0));
     assert_hist(&hit, &first);
-    assert_eq!(hit.sketch.as_ref().unwrap().valid_count, first.valid_count);
+    assert_eq!(hit.sketch.as_ref().unwrap().valid_count(), first.valid_count);
     // Move both horizontal edges strictly past the first and last row centers.
     let pan = Camera3857 {
         bounds: [
@@ -892,7 +892,7 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
         let mut reference: Option<String> = None;
         let mut same_sketch = |stats: &QueryStats| {
             let sketch = stats.sketch.as_ref().expect("camera sketch");
-            assert_eq!(sketch.valid_count, oracle.valid_count);
+            assert_eq!(sketch.valid_count(), oracle.valid_count);
             let key = format!("{sketch:?}");
             assert_eq!(reference.get_or_insert_with(|| key.clone()), &key);
         };

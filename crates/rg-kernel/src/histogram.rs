@@ -1,5 +1,6 @@
+use crate::sketch::SketchWriter;
 use crate::{DdSketch, Frame};
-use rg_core::Summary;
+use crate::Validity;
 
 /// Deterministic streaming histogram + scalar statistics accumulator (dual output port).
 /// Per-unit partials are merged in `UnitId` order so `sum` is bit-identical across any
@@ -54,41 +55,235 @@ fn histogram_bins4(v: [f32; 4], min: f32, scale: f32, last: usize) -> [usize; 4]
     ]
 }
 
-/// Keep independent counters across all chunks of a strip. Folding only at the
-/// strip boundary avoids a read-after-write dependency for constant-valued runs.
-pub struct HistogramStrip<'a> {
-    hist: Option<&'a mut Histogram>,
-    sketch: Option<&'a mut DdSketch>,
-    local: [[u64; 128]; 4],
-    inv_span: f32,
+/// Independent per-lane counters for histograms of at most `LOCAL_BINS` bins.
+const LOCAL_BINS: usize = 128;
+type LocalBins = [[u64; LOCAL_BINS]; 4];
+
+/// Where fixed-bin counts land while a strip is open.
+// `Local` stays inline: boxing it would allocate per strip.
+#[allow(clippy::large_enum_variant)]
+enum Bins<'a> {
+    /// Folded into `hist.bins` by [`HistogramStrip::finish`].
+    Local {
+        hist: &'a mut Histogram,
+        lanes: LocalBins,
+    },
+    Direct(&'a mut Histogram),
+}
+
+enum Target<'a> {
+    Bins(Bins<'a>),
+    Sketch(SketchWriter<'a>),
+    Both(Bins<'a>, SketchWriter<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct Binning {
+    min: f32,
+    scale: f32,
     last: usize,
 }
 
-impl<'a> HistogramStrip<'a> {
-    pub fn new(hist: &'a mut Histogram) -> Self {
-        Self::build(Some(hist), None)
-    }
+trait Counters {
+    /// Bin indices fit in 32 bits.
+    const NARROW: bool;
+    fn add(&mut self, lane: usize, bin: usize, n: u64);
+}
 
-    pub fn with_sketch(sketch: &'a mut DdSketch, hist: Option<&'a mut Histogram>) -> Self {
-        Self::build(hist, Some(sketch))
+impl Counters for LocalBins {
+    const NARROW: bool = true;
+    #[inline(always)]
+    fn add(&mut self, lane: usize, bin: usize, n: u64) {
+        self[lane][bin & (LOCAL_BINS - 1)] += n;
     }
+}
 
-    fn build(hist: Option<&'a mut Histogram>, sketch: Option<&'a mut DdSketch>) -> Self {
-        let (min, max, n) = hist
-            .as_ref()
-            .map_or((0., 0., 1), |h| (h.min, h.max, h.bins.len()));
-        let inv_span = if max > min {
-            n as f32 / (max - min)
+impl Counters for [u64] {
+    const NARROW: bool = false;
+    #[inline(always)]
+    fn add(&mut self, _lane: usize, bin: usize, n: u64) {
+        self[bin] += n;
+    }
+}
+
+impl<'a> Bins<'a> {
+    #[inline]
+    fn new(hist: &'a mut Histogram) -> Self {
+        if hist.bins.len() <= LOCAL_BINS {
+            Self::Local {
+                hist,
+                lanes: [[0; LOCAL_BINS]; 4],
+            }
         } else {
-            0.
+            Self::Direct(hist)
+        }
+    }
+
+    fn hist(&mut self) -> &mut Histogram {
+        match self {
+            Self::Local { hist, .. } | Self::Direct(hist) => hist,
+        }
+    }
+
+    #[inline]
+    fn count<const MASKED: bool, const FINITE: bool, const FINITE_ONLY: bool>(
+        &mut self,
+        vals: &[f32],
+        mask: &[u8],
+        binning: Binning,
+        sketch: Option<&mut SketchWriter<'_>>,
+    ) {
+        let valid = match self {
+            Self::Local { hist, lanes } => count::<MASKED, FINITE, FINITE_ONLY, _>(
+                vals,
+                mask,
+                binning,
+                lanes,
+                &mut hist.sum,
+                sketch,
+            ),
+            Self::Direct(hist) => count::<MASKED, FINITE, FINITE_ONLY, _>(
+                vals,
+                mask,
+                binning,
+                hist.bins.as_mut_slice(),
+                &mut hist.sum,
+                sketch,
+            ),
         };
-        Self {
-            hist,
-            sketch,
-            local: [[0; 128]; 4],
-            inv_span,
+        let hist = self.hist();
+        hist.valid_count += valid;
+        hist.invalid_count += vals.len() as u64 - valid;
+    }
+}
+
+/// Scatter one run into `counters`, `sum` and the optional sketch. Returns the
+/// number of lanes the fixed bins accepted.
+#[inline]
+fn count<const MASKED: bool, const FINITE: bool, const FINITE_ONLY: bool, C: Counters + ?Sized>(
+    vals: &[f32],
+    mask: &[u8],
+    Binning { min, scale, last }: Binning,
+    counters: &mut C,
+    sum: &mut f64,
+    mut sketch: Option<&mut SketchWriter<'_>>,
+) -> u64 {
+    let index = |v: f32| {
+        let t = (v - min) * scale;
+        if C::NARROW {
+            ((t as u32).min(last as u32)) as usize
+        } else {
+            (t as usize).min(last)
+        }
+    };
+    let valid_value = |v: f32| FINITE || if FINITE_ONLY { v.is_finite() } else { !v.is_nan() };
+    let mut total = *sum;
+    let mut valid = 0;
+    let (quads, tail) = vals.as_chunks::<4>();
+    for (i, &v) in quads.iter().enumerate() {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let bins = histogram_bins4(v, min, scale, last);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let bins = v.map(index);
+        let ok: [bool; 4] =
+            std::array::from_fn(|k| valid_value(v[k]) && (!MASKED || mask[4 * i + k] != 0));
+        for k in 0..4 {
+            // Adding -0 leaves every finite f64 unchanged, even a -0
+            // accumulator. Invalid lanes thus need no data-dependent branch.
+            if ok[k]
+                && let Some(sketch) = &mut sketch
+            {
+                sketch.record::<FINITE_ONLY>(v[k]);
+            }
+            let addend = if ok[k] { v[k] } else { -0.0 };
+            total += f64::from(addend);
+            let increment = u64::from(ok[k]);
+            counters.add(k, bins[k], increment);
+            valid += increment;
+        }
+    }
+    for (k, &v) in tail.iter().enumerate() {
+        let i = 4 * quads.len() + k;
+        let ok = valid_value(v) && (!MASKED || mask[i] != 0);
+        if ok {
+            if let Some(sketch) = &mut sketch {
+                sketch.record::<FINITE_ONLY>(v);
+            }
+            total += f64::from(v);
+            counters.add(k, index(v), 1);
+            valid += 1;
+        }
+    }
+    *sum = total;
+    if let Some(sketch) = sketch {
+        sketch.add_invalid(vals.len() as u64 - valid);
+    }
+    valid
+}
+
+/// Keep independent counters across all chunks of a strip. Folding only at the
+/// strip boundary avoids a read-after-write dependency for constant-valued runs.
+///
+/// Call [`finish`](Self::finish) to publish the bins and sketch moments.
+#[must_use = "a strip publishes its counts only through `finish`"]
+pub struct HistogramStrip<'a> {
+    target: Target<'a>,
+    binning: Binning,
+    finished: bool,
+}
+
+impl<'a> HistogramStrip<'a> {
+    #[inline]
+    pub fn new(hist: &'a mut Histogram) -> Self {
+        let binning = Self::binning(Some(hist));
+        Self::build(Target::Bins(Bins::new(hist)), binning)
+    }
+
+    #[inline]
+    pub fn with_sketch(sketch: &'a mut DdSketch, hist: Option<&'a mut Histogram>) -> Self {
+        let binning = Self::binning(hist.as_deref());
+        let sketch = SketchWriter::new(sketch);
+        let target = match hist {
+            Some(hist) => Target::Both(Bins::new(hist), sketch),
+            None => Target::Sketch(sketch),
+        };
+        Self::build(target, binning)
+    }
+
+    fn binning(hist: Option<&Histogram>) -> Binning {
+        let (min, max, n) = hist.map_or((0., 0., 1), |h| (h.min, h.max, h.bins.len()));
+        Binning {
+            min,
+            scale: if max > min {
+                n as f32 / (max - min)
+            } else {
+                0.
+            },
             last: n - 1,
         }
+    }
+
+    #[inline]
+    fn build(target: Target<'a>, binning: Binning) -> Self {
+        Self {
+            target,
+            binning,
+            finished: false,
+        }
+    }
+
+    /// Fold local bins into the histogram and finalize the sketch moments.
+    #[inline]
+    pub fn finish(mut self) {
+        self.finished = true;
+        if let Target::Bins(Bins::Local { hist, lanes })
+        | Target::Both(Bins::Local { hist, lanes }, _) = &mut self.target
+        {
+            for (i, dst) in hist.bins.iter_mut().enumerate() {
+                *dst += lanes.iter().map(|lane| lane[i]).sum::<u64>();
+            }
+        }
+        // Dropping `self` drops any `SketchWriter`, which finalizes the moments.
     }
 
     pub fn accumulate(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
@@ -119,16 +314,9 @@ impl<'a> HistogramStrip<'a> {
 
     fn range<const FINITE_ONLY: bool>(&mut self, frame: &Frame, reg: usize, start: usize, end: usize) {
         let vals = &frame.f[reg].0[start..end];
-        match frame.s[reg] {
-            Summary::NoneValid => {
-                if let Some(hist) = &mut self.hist {
-                    hist.invalid_count += vals.len() as u64;
-                }
-                if let Some(sketch) = &mut self.sketch {
-                    sketch.invalid_count += vals.len() as u64;
-                }
-            }
-            Summary::AllValid => {
+        match frame.validity(reg) {
+            Validity::None => self.add_invalid(vals.len() as u64),
+            Validity::All => {
                 let largest = vals.iter().fold(0, |m, v| m.max(v.to_bits() & 0x7fff_ffff));
                 if largest < f32::INFINITY.to_bits() {
                     self.values::<false, true, FINITE_ONLY>(vals, &[]);
@@ -136,8 +324,19 @@ impl<'a> HistogramStrip<'a> {
                     self.values::<false, false, FINITE_ONLY>(vals, &[]);
                 }
             }
-            Summary::Mixed => {
-                self.values::<true, false, FINITE_ONLY>(vals, &frame.m[reg].0[start..end])
+            Validity::Mixed(mask) => {
+                self.values::<true, false, FINITE_ONLY>(vals, &mask[start..end])
+            }
+        }
+    }
+
+    fn add_invalid(&mut self, n: u64) {
+        match &mut self.target {
+            Target::Bins(bins) => bins.hist().invalid_count += n,
+            Target::Sketch(sketch) => sketch.add_invalid(n),
+            Target::Both(bins, sketch) => {
+                bins.hist().invalid_count += n;
+                sketch.add_invalid(n);
             }
         }
     }
@@ -148,118 +347,42 @@ impl<'a> HistogramStrip<'a> {
         vals: &[f32],
         mask: &[u8],
     ) {
-        if self.hist.is_none() {
-            let sketch = self.sketch.as_deref_mut().expect("sketch-only strip");
-            for (i, &v) in vals.iter().enumerate() {
-                let ok = (FINITE || v.is_finite()) && (!MASKED || mask[i] != 0);
-                if ok {
-                    sketch.add_finite(v);
-                } else {
-                    sketch.invalid_count += 1;
+        let binning = self.binning;
+        match &mut self.target {
+            Target::Bins(bins) => {
+                bins.count::<MASKED, FINITE, FINITE_ONLY>(vals, mask, binning, None);
+            }
+            Target::Both(bins, sketch) => {
+                bins.count::<MASKED, FINITE, FINITE_ONLY>(vals, mask, binning, Some(sketch));
+            }
+            Target::Sketch(sketch) => {
+                for (i, &v) in vals.iter().enumerate() {
+                    if (FINITE || v.is_finite()) && (!MASKED || mask[i] != 0) {
+                        sketch.record::<true>(v);
+                    } else {
+                        sketch.add_invalid(1);
+                    }
                 }
             }
-            return;
-        }
-        if self.last < 128 {
-            self.count::<MASKED, FINITE, true, FINITE_ONLY>(vals, mask);
-        } else {
-            self.count::<MASKED, FINITE, false, FINITE_ONLY>(vals, mask);
-        }
-    }
-
-    #[inline]
-    fn count<const MASKED: bool, const FINITE: bool, const LOCAL: bool, const FINITE_ONLY: bool>(
-        &mut self,
-        vals: &[f32],
-        mask: &[u8],
-    ) {
-        let hist = self.hist.as_deref_mut().expect("fixed-bin strip");
-        let (min, scale, last) = (hist.min, self.inv_span, self.last);
-        let index = |v: f32| {
-            let t = (v - min) * scale;
-            if LOCAL {
-                ((t as u32).min(last as u32)) as usize
-            } else {
-                (t as usize).min(last)
-            }
-        };
-        let valid_value = |v: f32| FINITE || if FINITE_ONLY { v.is_finite() } else { !v.is_nan() };
-        let mut sum = hist.sum;
-        let mut valid = 0;
-        let (quads, tail) = vals.as_chunks::<4>();
-        for (i, &v) in quads.iter().enumerate() {
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            let bins = histogram_bins4(v, min, scale, last);
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            let bins = v.map(index);
-            let ok: [bool; 4] = std::array::from_fn(|k| {
-                valid_value(v[k]) && (!MASKED || mask[4 * i + k] != 0)
-            });
-            for k in 0..4 {
-                // Adding -0 leaves every finite f64 unchanged, even a -0
-                // accumulator. Invalid lanes thus need no data-dependent branch.
-                if ok[k]
-                    && let Some(sketch) = &mut self.sketch
-                {
-                    sketch.record::<FINITE_ONLY>(v[k]);
-                }
-                let addend = if ok[k] { v[k] } else { -0.0 };
-                sum += f64::from(addend);
-                let increment = u64::from(ok[k]);
-                if LOCAL {
-                    self.local[k][bins[k] & 127] += increment;
-                } else {
-                    hist.bins[bins[k]] += increment;
-                }
-                valid += increment;
-            }
-        }
-        for (k, &v) in tail.iter().enumerate() {
-            let i = 4 * quads.len() + k;
-            let ok = valid_value(v) && (!MASKED || mask[i] != 0);
-            if ok {
-                if let Some(sketch) = &mut self.sketch {
-                    sketch.record::<FINITE_ONLY>(v);
-                }
-                sum += f64::from(v);
-                let bin = index(v);
-                if LOCAL {
-                    self.local[k][bin & 127] += 1;
-                } else {
-                    hist.bins[bin] += 1;
-                }
-                valid += 1;
-            }
-        }
-        hist.sum = sum;
-        hist.valid_count += valid;
-        let invalid = vals.len() as u64 - valid;
-        hist.invalid_count += invalid;
-        if let Some(sketch) = &mut self.sketch {
-            sketch.invalid_count += invalid;
         }
     }
 }
 
 impl Drop for HistogramStrip<'_> {
     fn drop(&mut self) {
-        if let Some(sketch) = &mut self.sketch {
-            sketch.finish_moments();
-        }
-        if self.last < 128
-            && let Some(hist) = &mut self.hist
-        {
-            for (i, dst) in hist.bins.iter_mut().enumerate() {
-                *dst += self.local.iter().map(|lane| lane[i]).sum::<u64>();
-            }
-        }
+        debug_assert!(
+            self.finished || std::thread::panicking(),
+            "HistogramStrip dropped without finish()"
+        );
     }
 }
 
 impl Frame {
     /// Accumulate `len` pixels from `reg` into a per-unit `Histogram` partial.
     pub fn accumulate_histogram(&self, reg: usize, len: usize, hist: &mut Histogram) {
-        HistogramStrip::new(hist).accumulate_non_camera(self, reg, 0, len);
+        let mut strip = HistogramStrip::new(hist);
+        strip.accumulate_non_camera(self, reg, 0, len);
+        strip.finish();
     }
 
     /// Accumulate finite camera lanes into a sketch and optional exact fixed bins.
@@ -270,7 +393,9 @@ impl Frame {
         sketch: &mut DdSketch,
         hist: Option<&mut Histogram>,
     ) {
-        HistogramStrip::with_sketch(sketch, hist).accumulate(self, reg, 0, len);
+        let mut strip = HistogramStrip::with_sketch(sketch, hist);
+        strip.accumulate(self, reg, 0, len);
+        strip.finish();
     }
 
     /// Accumulate finite camera samples in the half-open lane interval.
@@ -284,13 +409,14 @@ impl Frame {
     ) {
         let mut strip = HistogramStrip::new(hist);
         strip.accumulate(self, reg, start, end);
+        strip.finish();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rg_core::{LANES, r32ui};
+    use rg_core::{LANES, Summary, r32ui};
 
     #[test]
     fn non_camera_histogram_counts_unmasked_infinities() {
@@ -342,5 +468,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn finish_publishes_bins_and_moments_for_every_target() {
+        let mut frame = Frame::new();
+        for i in 0..LANES {
+            frame.f[0].0[i] = (i % 7) as f32;
+        }
+        for n in [1, LOCAL_BINS, LOCAL_BINS + 1] {
+            let mut reference = DdSketch::new();
+            frame.f[0].0.iter().for_each(|&v| reference.add(v));
+
+            let mut bins_only = Histogram::new(0., 7., n);
+            let mut strip = HistogramStrip::new(&mut bins_only);
+            // Several chunks must fold exactly once.
+            strip.accumulate(&frame, 0, 0, 100);
+            strip.accumulate(&frame, 0, 100, LANES);
+            strip.finish();
+            assert_eq!(bins_only.bins.iter().sum::<u64>(), LANES as u64);
+
+            let mut sketch_only = DdSketch::new();
+            let mut strip = HistogramStrip::with_sketch(&mut sketch_only, None);
+            strip.accumulate(&frame, 0, 0, 100);
+            strip.accumulate(&frame, 0, 100, LANES);
+            strip.finish();
+            assert_eq!(sketch_only, reference);
+
+            let mut both_hist = Histogram::new(0., 7., n);
+            let mut both_sketch = DdSketch::new();
+            let mut strip = HistogramStrip::with_sketch(&mut both_sketch, Some(&mut both_hist));
+            strip.accumulate(&frame, 0, 0, 100);
+            strip.accumulate(&frame, 0, 100, LANES);
+            strip.finish();
+            assert_eq!(both_sketch, reference);
+            assert_eq!(both_hist, bins_only);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "dropped without finish")]
+    fn dropping_an_unfinished_strip_is_a_debug_error() {
+        let mut hist = Histogram::new(0., 1., 1);
+        drop(HistogramStrip::new(&mut hist));
     }
 }

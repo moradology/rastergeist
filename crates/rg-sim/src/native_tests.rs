@@ -510,7 +510,7 @@ fn mosaic_analytics_count_each_location_once_and_inspection_matches_the_painter(
             })
             .unwrap();
         // Deterministic and cache-stable across a warm resubmission.
-        assert_eq!(stats.sketch.unwrap().valid_count, expected);
+        assert_eq!(stats.sketch.unwrap().valid_count(), expected);
     }
     // Inspection draws the topmost valid scene: the upper wherever it is valid,
     // the lower through the upper's nodata, and the lower alone west of x=16.
@@ -604,8 +604,8 @@ fn cold_mosaic_caches_the_histogram_of_every_scene() {
         (0, 0)
     );
     assert_eq!(
-        warm.sketch.unwrap().valid_count,
-        cold.sketch.unwrap().valid_count
+        warm.sketch.unwrap().valid_count(),
+        cold.sketch.unwrap().valid_count()
     );
 }
 
@@ -688,8 +688,8 @@ fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_increment
         })
         .unwrap();
     let sliced = sliced.unwrap();
-    assert_eq!(sliced.sketch.as_ref().unwrap().valid_count, whole.sketch.as_ref().unwrap().valid_count);
-    assert!(whole.sketch.unwrap().valid_count > 0);
+    assert_eq!(sliced.sketch.as_ref().unwrap().valid_count(), whole.sketch.as_ref().unwrap().valid_count());
+    assert!(whole.sketch.unwrap().valid_count() > 0);
 }
 
 #[test]
@@ -709,7 +709,7 @@ fn small_poll_budgets_reach_identical_mosaic_analytics() {
                 Ok(())
             })
             .unwrap();
-        counts.push(stats.sketch.unwrap().valid_count);
+        counts.push(stats.sketch.unwrap().valid_count());
     }
     assert!(counts.iter().all(|&c| c == counts[0] && c > 0), "{counts:?}");
 }

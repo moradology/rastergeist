@@ -26,7 +26,7 @@ mod resample;
 pub use resample::{ResampleMode, SourceWindow};
 
 mod vm;
-pub use vm::Frame;
+pub use vm::{Frame, Validity};
 
 // Shared names that `quad` and `r32ui_tests` resolve through `super`.
 use load::exact_f32;

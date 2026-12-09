@@ -25,12 +25,44 @@ struct MomentGroup {
 pub struct DdSketch {
     buckets: Vec<Bucket>,
     groups: Vec<MomentGroup>,
-    pub valid_count: u64,
-    pub invalid_count: u64,
+    valid_count: u64,
+    invalid_count: u64,
     pub min_val: f64,
     pub max_val: f64,
-    pub mean: f64,
-    pub m2: f64,
+    mean: f64,
+    m2: f64,
+}
+
+/// The only route for streaming samples into a [`DdSketch`] from outside this
+/// module. It holds the sketch exclusively and materializes the moments when it
+/// goes away, so no reader can see a `mean`/`m2` that lags the samples.
+pub(crate) struct SketchWriter<'a>(&'a mut DdSketch);
+
+impl<'a> SketchWriter<'a> {
+    pub(crate) fn new(sketch: &'a mut DdSketch) -> Self {
+        Self(sketch)
+    }
+
+    /// Fixed-bin non-camera clients can count infinities. Sketches always exclude them.
+    #[inline]
+    pub(crate) fn record<const KNOWN_FINITE: bool>(&mut self, v: f32) {
+        if KNOWN_FINITE || v.is_finite() {
+            self.0.add_finite(v);
+        } else {
+            self.0.invalid_count += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_invalid(&mut self, n: u64) {
+        self.0.invalid_count += n;
+    }
+}
+
+impl Drop for SketchWriter<'_> {
+    fn drop(&mut self) {
+        self.0.finish_moments();
+    }
 }
 
 impl Default for DdSketch {
@@ -62,21 +94,28 @@ impl DdSketch {
             + self.groups.capacity() * size_of::<MomentGroup>()
     }
 
+    pub fn valid_count(&self) -> u64 {
+        self.valid_count
+    }
+
+    pub fn invalid_count(&self) -> u64 {
+        self.invalid_count
+    }
+
+    pub fn mean(&self) -> f64 {
+        self.mean
+    }
+
+    /// Sum of squared deviations from the mean.
+    pub fn m2(&self) -> f64 {
+        self.m2
+    }
+
     pub fn add(&mut self, v: f32) {
-        self.record::<false>(v);
-        self.finish_moments();
+        SketchWriter::new(self).record::<false>(v);
     }
 
-    /// Fixed-bin non-camera clients can count infinities. Sketches always exclude them.
-    pub(super) fn record<const KNOWN_FINITE: bool>(&mut self, v: f32) {
-        if KNOWN_FINITE || v.is_finite() {
-            self.add_finite(v);
-        } else {
-            self.invalid_count += 1;
-        }
-    }
-
-    pub(super) fn add_finite(&mut self, v: f32) {
+    fn add_finite(&mut self, v: f32) {
         let bits = v.to_bits();
         let mag = bits & 0x7fff_ffff;
         let negative = bits >> 31 != 0;
@@ -170,7 +209,7 @@ impl DdSketch {
 
     // Materialize moments once per strip/merge. Centering in integer space avoids
     // subtracting two rounded, nearly equal squared sums for a narrow distribution.
-    pub(super) fn finish_moments(&mut self) {
+    fn finish_moments(&mut self) {
         let mut n = 0u64;
         let mut mean = 0.;
         let mut m2 = 0.;

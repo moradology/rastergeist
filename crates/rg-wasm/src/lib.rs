@@ -1721,14 +1721,14 @@ pub extern "C" fn rg_last_sketch_summary(handle: *const EngineHandle, out_f64_10
     if out_f64_10.is_null() {
         return 0;
     }
-    let observed = |v| if sketch.valid_count == 0 { f64::NAN } else { v };
+    let observed = |v| if sketch.valid_count() == 0 { f64::NAN } else { v };
     let percentile = |q| sketch.quantile(q).map_or(f64::NAN, f64::from);
     let values = [
-        sketch.valid_count as f64,
-        sketch.invalid_count as f64,
+        sketch.valid_count() as f64,
+        sketch.invalid_count() as f64,
         observed(sketch.min_val),
         observed(sketch.max_val),
-        observed(sketch.mean),
+        observed(sketch.mean()),
         sketch.stddev(),
         percentile(0.02),
         percentile(0.5),

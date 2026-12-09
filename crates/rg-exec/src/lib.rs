@@ -3232,6 +3232,7 @@ impl Engine {
                         x = end;
                     }
                 }
+                strip_hist.finish();
             } else {
                 debug_assert!(!matches!(unit.kind, UnitKind::Warped(_)));
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
