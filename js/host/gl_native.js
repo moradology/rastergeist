@@ -723,7 +723,8 @@ export class NativeRenderer {
 
   // Select single-view (null) or mosaic mode with each scene's binding key, bottom first.
   // Call before have() and before the query's manifest arrives.
-  setScenes(keys) {
+  // `eligible[i] === false` marks a scene whose catalog bounds miss the camera.
+  setScenes(keys, eligible = null) {
     const mosaic = Array.isArray(keys);
     if (mosaic !== Boolean(this.sceneKeys)) this.clear();
     const next = mosaic ? keys.map(String) : null;
@@ -732,10 +733,20 @@ export class NativeRenderer {
       this.invalidatePan("scenes");
     }
     this.sceneKeys = next;
+    const installed = this.sceneOrder;
     this.sceneOrder = new Map();
-    // Default to the last occurrence of duplicate keys; the manifest updates
-    // each active key with the planner's actual resolved painter index.
-    this.sceneKeys?.forEach((key, i) => { this.sceneOrder.set(key, i); });
+    // A repeated binding paints at its last index whose bounds reach the camera,
+    // as the planner keeps it there (A/B/A: the top A owns every valid A pixel
+    // and may certify B as hidden). Each manifest then sets the index the
+    // planner actually used, per tile.
+    this.sceneKeys?.forEach((key, i) => {
+      if (eligible?.[i] !== false || !this.sceneOrder.has(key)) this.sceneOrder.set(key, i);
+    });
+    // Until the next manifest, a repeated binding keeps the index the installed
+    // one gave it, while that index still holds the same binding.
+    for (const [key, i] of installed ?? []) {
+      if (this.sceneKeys?.[i] === key && this.sceneOrder.has(key)) this.sceneOrder.set(key, i);
+    }
     for (const t of this.tiles.values()) t.scene = undefined;
     this.pendingView = mosaic;
     if (mosaic) this.captureFallback(t => this.drawable(t));
@@ -1050,6 +1061,19 @@ export class NativeRenderer {
     }
   }
 
+  // Whether frames paint fallback tiles of an earlier manifest below the current ones.
+  get showsFallback() {
+    return Boolean(this.sceneKeys) && this.paintTiles !== this.drawTiles;
+  }
+
+  // Stop painting fallback tiles. They stay resident in the tile LRU.
+  releaseFallback() {
+    if (!this.fallbackTiles.length) return;
+    this.fallbackTiles = [];
+    this.updateSceneHistory();
+    this.updatePaintOrder();
+  }
+
   pruneFallback(t, notify = true) {
     if (!this.fallbackTiles.length || t.level !== 0 || !t.opaque || t.genRows !== t.h) return;
     const rect = solidRectangle(t);
@@ -1083,8 +1107,8 @@ export class NativeRenderer {
   }
 
   /** Install a manifest synchronously (see `manifestSteps`). */
-  manifest(bytes, fitFramebuffer) {
-    for (const _ of this.manifestSteps(bytes, fitFramebuffer));
+  manifest(bytes, fitFramebuffer, reserve = 0) {
+    for (const _ of this.manifestSteps(bytes, fitFramebuffer, reserve));
   }
 
   /**
@@ -1094,17 +1118,19 @@ export class NativeRenderer {
    * Until it completes, `installing` is true and `draw()` must not be called:
    * evicted tiles may still be referenced by the previous draw list. The
    * WebGL drawing buffer is preserved, so the last frame stays on screen.
+   * `reserve` bytes are charged on top of the current drawable, e.g. to grow
+   * it to a minimum size after installation. Offscreen tiles are evicted for them.
    */
-  *manifestSteps(bytes, fitFramebuffer) {
+  *manifestSteps(bytes, fitFramebuffer, reserve = 0) {
     this.installing = true;
     try {
-      yield* this._installManifest(bytes, fitFramebuffer);
+      yield* this._installManifest(bytes, fitFramebuffer, reserve);
     } finally {
       this.installing = false;
     }
   }
 
-  *_installManifest(bytes, fitFramebuffer) {
+  *_installManifest(bytes, fitFramebuffer, reserve = 0) {
     this.syncDrawable();
     this.streaming = true;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1128,7 +1154,8 @@ export class NativeRenderer {
     // Start with the final allocation for each requested tile, plus retained neighbours.
     // Tile residency always wins over the pan cache: budget the tiles as if its ring
     // were already released, then keep the ring only if everything still fits.
-    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0) - (this.pan?.bytes ?? 0);
+    // `reserve` is charged on top (e.g. the drawable's coverage floor).
+    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0) - (this.pan?.bytes ?? 0) + reserve;
     const charge = (bytes, cells, sign) => {
       total += sign * bytes;
       if (!(cells & 0x80000000)) {
@@ -1289,6 +1316,8 @@ export class NativeRenderer {
       t.retainedRows = t.genRows;
       t.level = word(p + 72);
       if (mosaic) {
+        // Paint where the planner placed this scene: with a repeated binding it
+        // picks among the occurrences whose bounds reach the camera.
         const scene = word(p + 80);
         t.scene = scene;
         this.sceneOrder.set(prefix, scene);
@@ -1498,8 +1527,12 @@ export class NativeRenderer {
   // re-presents the ring. `options.exact` (or `true`) asks for the exact camera: hosts
   // pass it once motion settles, and for readbacks. `options.repaint` shades an
   // unchanged camera in full: the worker asks when a host re-sends the same camera.
+  // `options.paint === false` clears to the background without drawing tiles (a
+  // mosaic whose drawable is below its coverage floor); it bypasses and
+  // invalidates the ring, so no retained pixel of those tiles is shown either.
   draw(bounds, width, height, showMesh, options = false) {
     const exact = options === true || Boolean(options?.exact), repaint = Boolean(options?.repaint);
+    const paint = options?.paint !== false;
     this.syncDrawable();
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
     // A lost context draws nothing: drop the ring and report the frame, no GL work.
@@ -1514,6 +1547,10 @@ export class NativeRenderer {
     stats.frames++;
     stats.viewPx += width * height;
     let bypass = !pan.enabled ? "disabled" : pan.failed;
+    if (!paint) {
+      this.invalidatePan("floor");
+      bypass = "floor";
+    }
     // Tiles always win: a manifest or resize that left the ring over budget drops it.
     if (pan.tex && this.gpuBytes > this.byteCap) {
       stats.budgetEvictions++;
@@ -1546,7 +1583,7 @@ export class NativeRenderer {
       pan.last = "direct";
       pan.snapped = false;
       this.frame.miss = bypass;
-      return this.drawDirect(bounds, width, height, showMesh, now);
+      return this.drawDirect(bounds, width, height, showMesh, now, paint);
     }
     try {
       return this.drawCached(bounds, width, height, showMesh, exact, repaint, moved, now, target);
@@ -1562,7 +1599,7 @@ export class NativeRenderer {
   }
 
   // Legacy path: shade every view pixel straight into the bound framebuffer.
-  drawDirect(bounds, width, height, showMesh, now) {
+  drawDirect(bounds, width, height, showMesh, now, paint = true) {
     const gl = this.gl;
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
@@ -1584,11 +1621,13 @@ export class NativeRenderer {
     for (let i = 0; i < (showMesh ? 2 : 1); i++) {
       const pass = i === 0 ? dataPass : this.overlay;
       this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
-      flashing = this.drawPassTiles(pass, dataPass, mx, my, bounds, now) || flashing;
+      if (paint) flashing = this.drawPassTiles(pass, dataPass, mx, my, bounds, now) || flashing;
     }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
+    // A floor clear shades no tile: neither a full draw nor a quality sample.
+    if (!paint) return this.finishFrame("floor", 0, bounds, flashing, false);
     this.panStats.fullDraws++;
     this.panStats.shadedPx += width * height;
     return this.finishFrame("direct", width * height, bounds, flashing, false);

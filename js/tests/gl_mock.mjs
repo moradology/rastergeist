@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 
 export function gpu(fault = {}) {
   const live = new Set(), formats = new Map(), bindings = new Map();
-  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, errors: 0,
+  const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, clears: 0, errors: 0,
     now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
     uploadCost: 0, frame: 0, uploadFrames: [], shaded: 0, presents: 0, log: null };
   let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
@@ -81,11 +81,14 @@ export function gpu(fault = {}) {
     uniform2f(name, x, y) { uniforms.set(name, [x, y]); },
     uniform2i(name, x, y) { uniforms.set(name, [x, y]); },
     scissor(x, y, w, h) { box = [x, y, w, h]; },
-    clear() { record("clear"); },
+    clear() { state.clears++; record("clear"); },
     activeTexture(u) { unit = u; },
     bindTexture(_, t) { bindings.set(unit, valid(t)); state.log?.push({ op: "bindTexture", unit, tex: t }); },
     texStorage2D(_, levels, fmt, w, h) {
       const tex = bindings.get(unit);
+      // Optional per-texture cost, e.g. to spread a manifest install over slices.
+      state.textures = (state.textures ?? 0) + 1;
+      state.now += state.textureCost ?? 0;
       allocate(tex, w * h * (fmt === "R8" ? 1 : 4));
       tex.w = w;
       tex.h = h;

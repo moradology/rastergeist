@@ -95,6 +95,8 @@ pub struct Config {
     /// cancel HTTP ranges whose blocks all reached theirs (default: true). `false` decodes
     /// whole blocks, the full-tile baseline.
     pub early_stop: bool,
+    /// Cancel mosaic tiles once streamed upper data provably hides them (default: true).
+    pub dynamic_coverage: bool,
 }
 
 impl Default for Config {
@@ -109,6 +111,7 @@ impl Default for Config {
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
             early_stop: true,
+            dynamic_coverage: true,
         }
     }
 }
@@ -1991,7 +1994,7 @@ impl Engine {
                                 }
                                 Ok(true) => {
                                     let (layout, masks) = job.finish();
-                                    if q.output.format == PixelFormat::R32ui {
+                                    if q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage {
                                         if let Some(builder) = rg_geo::OverlapDagBuilder::new(
                                             &layout.view,
                                             &layout.scene_ids,
@@ -2069,7 +2072,9 @@ impl Engine {
                                             q.staged = Some(StagedView::MosaicMasks(job));
                                             None
                                         })
-                                    } else if q.output.format == PixelFormat::R32ui {
+                                    } else if q.output.format == PixelFormat::R32ui
+                                        && self.cfg.dynamic_coverage
+                                    {
                                         self.native_stats.tiles_scheduled =
                                             (layout.view.tiles.len() - exact) as u64;
                                         if let Some(builder) = rg_geo::OverlapDagBuilder::new(

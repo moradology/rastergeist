@@ -29,7 +29,7 @@ use grid::{GeoGrid, SourceGrids, source_grids};
 
 mod mosaic;
 pub use mosaic::{
-    MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicResidency, MosaicScene, OverlapDag,
+    MOSAIC_MIN_DRAW_FRACTION, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicResidency, MosaicScene, OverlapDag,
     OverlapDagBuilder, ResidentPixels, ScreenMask,
 };
 

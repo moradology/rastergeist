@@ -15,10 +15,12 @@ pub enum MeshLevel {
 }
 
 impl MeshLevel {
-    /// A data-dependent witness must belong to the same rendering stage.
-    /// In particular, coarse fill cannot wait for fine data across scenes.
+    /// A data-dependent witness must belong to the same rendering stage, so
+    /// coarse fill never waits for fine data across scenes. Only fine tiles
+    /// qualify: the host may drop any coarse tile from a manifest (texture
+    /// size or GPU budget) without telling the engine.
     pub fn may_cover(self, lower: Self) -> bool {
-        self == lower
+        self == lower && self == Self::Fine
     }
 }
 
