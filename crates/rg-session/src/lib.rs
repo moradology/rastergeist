@@ -12,16 +12,42 @@
 //! supersedes a running render or probe. Per-query results (stats, histogram, sketch,
 //! errors) live in that query's [`RunRecord`]; there are no `last_*` mailboxes to clear.
 //!
+//! # Fragment ownership (`unreleased_frags`)
+//!
+//! Every `Emit` / `NativeStrip` poll record hands the host one pooled buffer, identified by
+//! its `token`. The session keeps the bytes (`Session::fragment`) until the host sends
+//! `Cmd::ReleaseFrag(token)` (wasm: `rg_release_frag`), which returns the buffer to the
+//! engine pool. A fragment the host never releases is leaked for the life of the session and
+//! counts against the arena, so the host must release **exactly once per record, including
+//! on upload errors and for records of already-superseded queries**. A token's bytes stay
+//! readable across polls; they are not invalidated by later `command`s or `poll`s. The
+//! `NativeView` manifest is the exception: it is a single buffer replaced by the next
+//! `NativeView` (`Session::view`) and needs no release.
+//!
+//! # Registry and limits
+//!
+//! `Cmd::ResolveSource` / `ResolveOrigin` own the URL -> `SourceId` and origin -> id maps, so
+//! hosts hold no registry of their own. Input-count caps live in [`limits`] (`Cmd::Limits`);
+//! a host UX cap may be tighter than these but never looser.
+//!
 //! No WASM/DOM/JS dependencies: everything here is plain Rust.
 
 mod cmd;
+pub mod limits;
 mod prepare;
 mod record;
+mod registry;
 mod session;
+mod wire;
 
-pub use cmd::{Cmd, Event, Inspection, Outcome, RunKind, Submit, Terminal};
+pub use cmd::{Cmd, Event, Inspection, Outcome, Reply, RunKind, Submit, SubmitOptions, Terminal};
+pub use limits::{
+    Limits, MAX_BINDINGS, MAX_INPUTS_PER_SCENE, MAX_MOSAIC_INPUTS, MAX_PROBE_SOURCES, MAX_SCENES,
+};
 pub use record::{DoneSummary, Payload, PollRecord, PollTag, WireError};
+pub use registry::Registry;
 pub use session::{RunRecord, RunState, Session, SessionConfig, ramp_lut};
+pub use wire::{WireCmdError, decode_cmd, encode_cmd, encode_events};
 
 #[cfg(test)]
 mod tests;

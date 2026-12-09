@@ -11,6 +11,9 @@ use rg_kernel::{ColorRamp, ResampleMode, RgbStretch};
 use rg_plan::{Camera3857, InputBinding, ReprojTarget};
 
 use crate::cmd::Submit;
+use crate::limits::{
+    MAX_BINDINGS, MAX_INPUTS_PER_SCENE, MAX_MOSAIC_INPUTS, MAX_PROBE_SOURCES, MAX_SCENES,
+};
 
 type Histogram = Option<(f32, f32, usize)>;
 
@@ -372,7 +375,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             gamma,
         } => {
             if pairs.is_empty()
-                || pairs.len() > 256
+                || pairs.len() > MAX_BINDINGS as usize
                 || width == 0
                 || height == 0
                 || !finite_bounds(bounds)
@@ -406,7 +409,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             ir,
             have,
         } => {
-            if pairs.is_empty() || pairs.len() > 256 || ir.is_empty() {
+            if pairs.is_empty() || pairs.len() > MAX_BINDINGS as usize || ir.is_empty() {
                 return Err("invalid native bindings, expression or resident list".into());
             }
             let program = match Program::compile_ir(&ir) {
@@ -437,7 +440,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             gamma,
             have,
         } => {
-            if pairs.is_empty() || pairs.len() > 256 {
+            if pairs.is_empty() || pairs.len() > MAX_BINDINGS as usize {
                 return Err("invalid native RGB bindings or resident list".into());
             }
             let programs = compile_rgb(pairs.len(), &ir)?;
@@ -464,7 +467,11 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             ir,
             have,
         } => {
-            if !(1..=256).contains(&n_scenes) || pairs.len() > n_scenes as usize * 256 {
+            if !(1..=MAX_SCENES).contains(&n_scenes)
+                || pairs.len()
+                    > (n_scenes as usize * MAX_INPUTS_PER_SCENE as usize)
+                        .min(MAX_MOSAIC_INPUTS as usize)
+            {
                 return Err("invalid mosaic size".into());
             }
             let counts = match counts {
@@ -473,10 +480,9 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 Some(_) => return Err("invalid mosaic size".into()),
             };
             let program = Program::compile_ir(&ir).map_err(|e| e.to_string())?;
-            if counts
-                .iter()
-                .any(|&n| !(1..=256).contains(&n) || n < u32::from(program.num_inputs()))
-                || counts.iter().map(|&n| u64::from(n)).sum::<u64>() != pairs.len() as u64
+            if counts.iter().any(|&n| {
+                !(1..=MAX_INPUTS_PER_SCENE).contains(&n) || n < u32::from(program.num_inputs())
+            }) || counts.iter().map(|&n| u64::from(n)).sum::<u64>() != pairs.len() as u64
             {
                 return Err(
                     "invalid input count or unbound expression slot in mosaic scene".into(),
@@ -531,7 +537,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             })
         }
         Submit::Probe { sources } => {
-            if sources.is_empty() || sources.len() > 256 {
+            if sources.is_empty() || sources.len() > MAX_PROBE_SOURCES as usize {
                 return Err("probe needs 1..=256 source IDs".into());
             }
             Ok(Prepared::Probe(sources.into_iter().map(SourceId).collect()))

@@ -27,6 +27,7 @@
 // recompute the golden values live from another build instead.
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { Abi } from "../host/abi.js";
 import { compileFormula } from "../host/expr.js";
 
 const R = 6378137;
@@ -250,33 +251,26 @@ const NDVI = compileFormula("(nir - red) / (nir + red)", { red: { idx: 0 }, nir:
 export function runOnce(wasm, name, { complete = true } = {}) {
   const { camera, cogs } = buildScenario(name);
   const handle = wasm.rg_engine_new(64 << 20, 64);
-  wasm.rg_set_native_gpu_budget(handle, 512 << 20);
-  wasm.rg_set_native_histogram(handle, -1, 1, BINS);
+  const abi = new Abi(wasm, handle);
+  abi.setNativeGpuBudget(512 << 20);
   const mem = () => wasm.memory.buffer;
-  const scratch = wasm.rg_alloc(4096);
   const bindings = cogs.flatMap((c) => [c.id, 0, c.id, 1]);
   const counts = cogs.map(() => 2);
-  const put = (Type, values) => {
-    const ptr = wasm.rg_alloc(Math.max(1, values.length * Type.BYTES_PER_ELEMENT));
-    new Type(mem(), ptr, values.length).set(values);
-    return ptr;
-  };
   const t0 = performance.now();
-  const qid = wasm.rg_submit_native_mosaic_3857(
-    handle, put(Uint32Array, bindings), bindings.length / 2, put(Uint32Array, counts), counts.length,
-    put(Float64Array, cogs.flatMap(() => [NaN, NaN, NaN, NaN])), ...camera, 1024, 1024,
-    put(Uint8Array, NDVI), NDVI.length, 0, 0,
-  );
-  if (!qid) throw Error("submit failed");
+  abi.submit("nativeMosaic", {
+    bindings, counts, nScenes: counts.length, envelopes: cogs.flatMap(() => [NaN, NaN, NaN, NaN]),
+    bounds: camera, width: 1024, height: 1024, ir: NDVI, have: [],
+  }, { histogram: { min: -1, max: 1, bins: BINS } });
   // view: the poll returning NativeView. total: submit -> NativeView.
   // planMax: slowest single poll from submit until planning completes (the
   // first non-Yield action after NativeView). runMax: slowest poll overall.
   const result = { view: NaN, total: NaN, planMs: NaN, planMax: 0, planPolls: 0, runMax: 0, polls: 0 };
-  let sawView = false, planning = true, done = false;
+  let sawView = false, planning = true, done = false, doneRec = null;
   const ingest = wasm.rg_alloc(1 << 20);
   for (let guard = 0; guard < 1_000_000 && !done; guard++) {
     const s = performance.now();
-    const code = wasm.rg_poll(handle, 1_000_000n);
+    const rec = abi.poll(1_000_000);
+    const code = rec.code;
     const ms = performance.now() - s;
     result.polls++;
     result.runMax = Math.max(result.runMax, ms);
@@ -296,38 +290,30 @@ export function runOnce(wasm, name, { complete = true } = {}) {
         sawView = true;
         break;
       case 1: {
-        wasm.rg_last_fetch_info(handle, scratch);
-        const [id, source, offset, len] = new BigUint64Array(mem(), scratch, 4);
-        const cog = cogs[Number(source) - 1];
-        if (wasm.rg_response_begin(handle, id, 206, 1, offset) !== 0) throw Error("response rejected");
+        const { fetchId: id, source, offset, len } = rec;
+        const cog = cogs[source - 1];
+        abi.responseBegin(id, 206, offset);
         const body = cog.read(Number(offset), Math.min(Number(len), cog.length - Number(offset)));
         for (let at = 0; at < body.length; at += 1 << 20) {
           const chunk = body.subarray(at, at + (1 << 20));
           new Uint8Array(mem(), ingest, chunk.length).set(chunk);
-          if (wasm.rg_ingest_bytes(handle, id, ingest, chunk.length) !== 0) throw Error(`ingest failed: ${new TextDecoder().decode(new Uint8Array(mem(), wasm.rg_last_error_ptr(handle), wasm.rg_last_error_len(handle)))} (offset ${offset} len ${len} file ${cog.length})`);
+          if (wasm.rg_ingest_bytes(handle, id, ingest, chunk.length) !== 0) throw Error(`ingest failed: ${abi.ingestError()} (offset ${offset} len ${len} file ${cog.length})`);
         }
-        wasm.rg_fetch_end(handle, id, 1);
+        abi.fetchEnd(id, true);
         break;
       }
-      case 2: wasm.rg_release_frag(handle, wasm.rg_last_emit_rect(handle, scratch)); break;
-      case 7: wasm.rg_release_frag(handle, wasm.rg_last_native_strip(handle, scratch)); break;
-      case 3: done = true; break;
+      case 2: case 7: abi.releaseFrag(rec.token); break;
+      case 3: done = true; doneRec = rec; break;
       case 0: case 4: case 5: break;
-      default: {
-        const msg = new TextDecoder().decode(new Uint8Array(mem(), wasm.rg_last_error_ptr(handle), wasm.rg_last_error_len(handle)));
-        throw Error(`rg_poll failed (${code}): ${msg}`);
-      }
+      default:
+        throw Error(`rg_poll failed (${code}): ${rec.message}`);
     }
     if (code === 0 && sawView && !planning && !done) throw Error("engine idle before Done");
   }
   if (complete) {
     if (!done) throw Error("query did not complete");
-    const bins = new Uint32Array(BINS);
-    const binPtr = wasm.rg_alloc(BINS * 4);
-    const n = wasm.rg_last_histogram(handle, binPtr, BINS);
-    bins.set(new Uint32Array(mem(), binPtr, n));
-    wasm.rg_last_sketch_summary(handle, scratch);
-    const summary = new Float64Array(mem(), scratch, 10);
+    const bins = doneRec.histogram;
+    const summary = abi.sketchSummary(doneRec.query);
     result.histogram = Array.from(bins);
     result.valid = summary[0];
     result.invalid = summary[1];

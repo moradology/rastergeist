@@ -777,16 +777,6 @@ fn config_commands_and_palette() {
         .is_empty()
     );
     s.command(Cmd::SetNativeGpuBudget(1 << 20));
-    s.command(Cmd::SetNativeHistogram {
-        min: 0.0,
-        max: 1.0,
-        num_bins: 8,
-    });
-    s.command(Cmd::SetNativeHistogram {
-        min: 0.0,
-        max: 1.0,
-        num_bins: 0,
-    });
     s.command(Cmd::SetTransport {
         source: SourceId(1),
         origin: 0,
@@ -817,14 +807,28 @@ fn config_commands_and_palette() {
     });
     assert!(s.network_estimate(SourceId(1)).is_some());
     // Custom palette: a 1024-byte LUT makes ramp 6 discrete; a wrong length clears it.
-    s.command(Cmd::SetCustomPalette(Some(vec![7; 1024])));
     let mut sub = viewport(&[1]);
     if let Submit::Viewport { ramp, resample, .. } = &mut sub {
         *ramp = 6;
         *resample = 1;
     }
-    submit(&mut s, sub);
-    s.command(Cmd::SetCustomPalette(Some(vec![7; 10])));
+    let events = s.command(Cmd::SubmitWith(
+        sub.clone(),
+        SubmitOptions {
+            native_histogram: Some((0.0, 1.0, 8)),
+            custom_palette: Some(vec![7; 1024]),
+        },
+    ));
+    assert!(matches!(events.last(), Some(Event::Submitted { .. })));
+    // A wrong-length palette is ignored (ramp 6 falls back to the built-in ramp).
+    let events = s.command(Cmd::SubmitWith(
+        sub,
+        SubmitOptions {
+            native_histogram: None,
+            custom_palette: Some(vec![7; 10]),
+        },
+    ));
+    assert!(matches!(events.last(), Some(Event::Submitted { .. })));
     assert_eq!(ramp_lut(2).unwrap().len(), 1024);
     assert!(ramp_lut(6).is_none());
     assert_eq!(s.arena_used(), 0);
@@ -1009,4 +1013,129 @@ fn randomized_sequences_reach_every_outcome() {
         seen, [true; 4],
         "Done/Failed/Superseded/Cancelled all exercised"
     );
+}
+
+// ---- wire codec, registry, limits ----------------------------------------------------------
+
+#[test]
+fn wire_round_trips_submits_and_rejects_malformed_commands() {
+    let subs = [
+        viewport(&[1, 2]),
+        Submit::Probe {
+            sources: vec![3, 4],
+        },
+        Submit::NativeMosaic {
+            bindings: vec![(1, 0), (2, 1)],
+            counts: Some(vec![1, 1]),
+            n_scenes: 2,
+            envelopes: Some(vec![[0.0, 1.0, 2.0, 3.0], [f64::NAN; 4]]).map(|v| v[..1].to_vec()),
+            bounds: BBOX,
+            width: 4,
+            height: 4,
+            ir: BAND0_IR.to_vec(),
+            have: vec![[0, 0, 1, 2]],
+        },
+    ];
+    for sub in subs {
+        let opts = SubmitOptions {
+            native_histogram: Some((0.0, 9.0, 32)),
+            custom_palette: Some(vec![9; 1024]),
+        };
+        let bytes = encode_cmd(&Cmd::SubmitWith(sub.clone(), opts.clone()));
+        match decode_cmd(&bytes).unwrap() {
+            Cmd::SubmitWith(back, o) => {
+                assert_eq!(format!("{back:?}"), format!("{sub:?}"));
+                assert_eq!(o, opts);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Every strict prefix is rejected, never a panic or a huge allocation.
+        for n in 0..bytes.len() {
+            assert!(decode_cmd(&bytes[..n]).is_err());
+        }
+    }
+    assert!(decode_cmd(&[0xff, 0, 0, 0]).is_err());
+    let mut huge = encode_cmd(&Cmd::Submit(Submit::Probe { sources: vec![] }));
+    let at = huge.len() - 4;
+    huge[at..].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_cmd(&huge).is_err());
+    let mut trailing = encode_cmd(&Cmd::CancelActive);
+    trailing.push(0);
+    assert!(decode_cmd(&trailing).is_err());
+}
+
+#[test]
+fn registry_assigns_stable_ids_and_limits_are_shared() {
+    let mut s = session();
+    let reply = |s: &mut Session, cmd| match s.command(cmd).pop() {
+        Some(Event::Reply(r)) => r,
+        other => panic!("{other:?}"),
+    };
+    let a = reply(
+        &mut s,
+        Cmd::ResolveSource {
+            url: "a.tif".into(),
+            revision: "".into(),
+        },
+    );
+    let b = reply(
+        &mut s,
+        Cmd::ResolveSource {
+            url: "b.tif".into(),
+            revision: "".into(),
+        },
+    );
+    let a2 = reply(
+        &mut s,
+        Cmd::ResolveSource {
+            url: "a.tif".into(),
+            revision: "2".into(),
+        },
+    );
+    let again = reply(
+        &mut s,
+        Cmd::ResolveSource {
+            url: "a.tif".into(),
+            revision: "".into(),
+        },
+    );
+    assert_eq!(
+        (&a, &b, &again),
+        (&Reply::Source(SourceId(1)), &Reply::Source(SourceId(2)), &a)
+    );
+    assert_eq!(a2, Reply::Source(SourceId(3)));
+    assert_eq!(
+        reply(&mut s, Cmd::SourceUrl(SourceId(2))),
+        Reply::Url(Some("b.tif".into()))
+    );
+    assert_eq!(reply(&mut s, Cmd::SourceUrl(SourceId(9))), Reply::Url(None));
+    assert_eq!(
+        reply(&mut s, Cmd::ResolveOrigin("https://x".into())),
+        Reply::Origin(1)
+    );
+    assert_eq!(
+        reply(&mut s, Cmd::ResolveOrigin("https://y".into())),
+        Reply::Origin(2)
+    );
+    assert_eq!(
+        reply(&mut s, Cmd::ResolveOrigin("https://x".into())),
+        Reply::Origin(1)
+    );
+    assert_eq!(reply(&mut s, Cmd::Limits), Reply::Limits(Limits::current()));
+    // The mosaic input cap is enforced by the session, not by the host.
+    let too_many = Submit::NativeMosaic {
+        bindings: vec![(1, 0); MAX_MOSAIC_INPUTS as usize + 1],
+        counts: Some(vec![MAX_INPUTS_PER_SCENE; 17]),
+        n_scenes: 17,
+        envelopes: None,
+        bounds: BBOX,
+        width: 1,
+        height: 1,
+        ir: BAND0_IR.to_vec(),
+        have: vec![],
+    };
+    match s.command(Cmd::Submit(too_many)).as_slice() {
+        [Event::Rejected { error }] => assert_eq!(error, "invalid mosaic size"),
+        other => panic!("{other:?}"),
+    }
 }
