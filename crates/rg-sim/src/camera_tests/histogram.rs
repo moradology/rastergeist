@@ -5,7 +5,6 @@ use rg_kernel::Histogram;
 use rg_plan::{ClipMask, MeshLevel};
 use std::collections::BTreeSet;
 
-type Key = (u16, u32, u32);
 type Bins = (f32, f32, usize);
 
 struct Scene {
@@ -47,7 +46,7 @@ impl Scene {
         engine: &mut Engine,
         net: &mut SimNet,
         cam: Camera3857,
-        have: &[Key],
+        have: &[TileCoord],
     ) -> QueryStats {
         engine.submit_native_camera_with_histogram(
             self.inputs(),
@@ -61,7 +60,7 @@ impl Scene {
                 Action::NativeStrip {
                     ifd, tx, ty, token, ..
                 } => {
-                    assert!(!have.contains(&(ifd, tx, ty)), "resident strip");
+                    assert!(!have.contains(&TileCoord { ifd, tx, ty }), "resident strip");
                     e.release(token);
                 }
                 Action::NativeView(_) => (),
@@ -74,7 +73,7 @@ impl Scene {
 
     // Enumerate the whole resolved IFD including tiles absent from the manifest.
     // Decode values with the TIFF whole-block decoder and evaluate scalar math.
-    fn oracle(&self, camera: Camera3857, band_rows: u32) -> (Histogram, Vec<Key>) {
+    fn oracle(&self, camera: Camera3857, band_rows: u32) -> (Histogram, Vec<TileCoord>) {
         self.oracle_samples(camera, band_rows, |_| {})
     }
 
@@ -83,7 +82,7 @@ impl Scene {
         camera: Camera3857,
         band_rows: u32,
         mut sample: impl FnMut(f32),
-    ) -> (Histogram, Vec<Key>) {
+    ) -> (Histogram, Vec<TileCoord>) {
         let sources = self
             .sources
             .iter()
@@ -115,7 +114,7 @@ impl Scene {
         let keys = view
             .tiles
             .iter()
-            .map(|m| (m.tile.primary_ifd, m.tile.tx, m.tile.ty))
+            .map(|m| m.tile.coord())
             .collect();
         let level = view.resolved_ifd as usize;
         let d = &cog.ifds[level];
@@ -340,7 +339,7 @@ fn world_copies_and_coarse_underlay_never_duplicate_fine_samples() {
         assert_eq!(oracle.valid_count + oracle.invalid_count, expected);
         if expected > 0 {
             assert_eq!(
-                keys.iter().map(|k| k.0).collect::<BTreeSet<_>>(),
+                keys.iter().map(|k| k.ifd).collect::<BTreeSet<_>>(),
                 BTreeSet::from([0, 1])
             );
         }
@@ -886,7 +885,7 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
             height: 100,
         };
         let (oracle, keys) = scene.oracle(cam, cfg.streaming_band_rows);
-        assert_eq!(keys.iter().map(|k| k.0).collect::<BTreeSet<_>>(), levels);
+        assert_eq!(keys.iter().map(|k| k.ifd).collect::<BTreeSet<_>>(), levels);
         assert!(oracle.valid_count > 0);
         // DDSketch buckets and moment groups are integers, so every arrival order
         // must reproduce the first run's sketch exactly, including f64 moments.

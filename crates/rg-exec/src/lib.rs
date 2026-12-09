@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cogzilla_tiff::{CogIndex, SparseParseResult};
 use rg_core::{
-    BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, UnitId, WorkBudget,
+    BlockKey, FetchId, FragToken, LANES, PixelFormat, QueryId, Rect, SourceId, TileCoord, UnitId,
+    WorkBudget,
 };
 use cogzilla_proj::CrsModel;
 use rg_expr::{Expr, Program};
@@ -24,6 +25,7 @@ use rg_plan::{
 };
 use thiserror::Error;
 
+mod cache;
 mod coverage;
 use coverage::{MosaicFrontier, ValidityCache};
 mod first_paint;
@@ -334,7 +336,7 @@ enum Target {
     Camera {
         analytics: bool,
         camera: Camera3857,
-        have: Vec<(u16, u32, u32)>,
+        have: Vec<TileCoord>,
     },
     Window {
         window: Rect,
@@ -342,7 +344,7 @@ enum Target {
     },
     Native {
         tiles: Vec<NativeTileSpec>,
-        have: Vec<(u16, u32, u32)>,
+        have: Vec<TileCoord>,
         band_rows: u32,
     },
     /// Header-only metadata probe: plans zero units and completes once every source is parsed.
@@ -844,7 +846,7 @@ impl Engine {
         inputs: Vec<InputBinding>,
         camera: Camera3857,
         program: Program,
-        have: Vec<(u16, u32, u32)>,
+        have: Vec<TileCoord>,
     ) -> QueryId {
         self.start_query(
             inputs,
@@ -870,7 +872,7 @@ impl Engine {
         inputs: Vec<InputBinding>,
         camera: Camera3857,
         program: Program,
-        have: Vec<(u16, u32, u32)>,
+        have: Vec<TileCoord>,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
         if histogram.is_some() {
@@ -886,7 +888,7 @@ impl Engine {
         inputs: Vec<InputBinding>,
         camera: Camera3857,
         program: Program,
-        have: Vec<(u16, u32, u32)>,
+        have: Vec<TileCoord>,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
         self.start_query(
@@ -966,7 +968,7 @@ impl Engine {
         camera: Camera3857,
         programs: [Program; 3],
         stretch: RgbStretch,
-        have: Vec<(u16, u32, u32)>,
+        have: Vec<TileCoord>,
     ) -> QueryId {
         self.start_query(
             inputs,
@@ -1040,7 +1042,7 @@ impl Engine {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
                 tiles
                     .iter()
-                    .any(|t| !resident.contains(&(t.primary_ifd, t.tx, t.ty)))
+                    .any(|t| !resident.contains(&t.coord()))
             }
         };
         if needs_sources {
@@ -1651,7 +1653,7 @@ impl Engine {
                     }
                     let resident = |id: usize, t: &NativeTileSpec| {
                         have.get(&scenes[id].inputs)
-                            .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
+                            .is_some_and(|keys| keys.contains(&t.coord()))
                     };
                     let (plan, coarse_units) = layout.schedule(
                         &self.sources,
@@ -1692,7 +1694,7 @@ impl Engine {
                                         validity.borrow_mut().get(
                                             &scenes[ids[t]].inputs,
                                             program,
-                                            (s.primary_ifd, s.tx, s.ty),
+                                            s.coord(),
                                         )
                                     })
                                     .flatten()
@@ -1773,7 +1775,7 @@ impl Engine {
                         q.output.format,
                         self.cfg.arena_bytes,
                         |t| {
-                            if !resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
+                            if !resident.contains(&t.coord()) {
                                 NativeTileMode::Display
                             } else if q.native_hist.as_ref().is_some_and(|h| {
                                 !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
@@ -3352,8 +3354,8 @@ impl Engine {
                 if let (Some((scene, spec, invalid)), Target::Mosaic { scenes, .. }, Some(program)) =
                     (f.completed(t), &q.target, q.program.scalar())
                 {
-                    let key = (spec.primary_ifd, spec.tx, spec.ty);
-                    self.validity.insert(&scenes[scene].inputs, program, key, invalid);
+                    self.validity
+                        .insert(&scenes[scene].inputs, program, spec.coord(), invalid);
                 }
                 if !skipped.is_empty() {
                     self.skip_units(skipped);

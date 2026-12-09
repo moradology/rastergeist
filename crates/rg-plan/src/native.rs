@@ -11,6 +11,17 @@ pub struct NativeTileSpec {
     pub valid_rect: Rect,
 }
 
+impl NativeTileSpec {
+    /// Identity of the tile's texture, independent of the query's `tile_id`.
+    pub fn coord(&self) -> TileCoord {
+        TileCoord {
+            ifd: self.primary_ifd,
+            tx: self.tx,
+            ty: self.ty,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeLevel {
     pub bindings: Vec<InputBinding>,
@@ -111,7 +122,7 @@ impl Plan {
         sources: &BTreeMap<SourceId, CogIndex>,
         inputs: &[InputBinding],
         tiles: &[NativeTileSpec],
-        have: &[(u16, u32, u32)],
+        have: &[TileCoord],
         band_rows: u32,
         format: PixelFormat,
         arena_budget: usize,
@@ -125,7 +136,7 @@ impl Plan {
             format,
             arena_budget,
             |t| {
-                if resident.contains(&(t.primary_ifd, t.tx, t.ty)) {
+                if resident.contains(&t.coord()) {
                     NativeTileMode::Skip
                 } else {
                     NativeTileMode::Display
@@ -150,7 +161,7 @@ impl Plan {
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
         for &tile in tiles {
-            let key = (tile.primary_ifd, tile.tx, tile.ty);
+            let key = tile.coord();
             if !ids.insert(tile.tile_id) || !keys.insert(key) {
                 return Err(PlanError::InvalidNativeTile(
                     "duplicate tile ID or coordinates",

@@ -2,7 +2,7 @@
 use super::*;
 use cogzilla_raster::{Affine2D, BandIndex, SampleValue};
 use cogzilla_tiff::{CogIndex, geotiff::*, parse_cog};
-use rg_core::{PixelFormat, Rect, r32ui};
+use rg_core::{PixelFormat, Rect, TileCoord, r32ui};
 use rg_exec::{Config, ExecError, NativeQuerySpec, NativeRgbQuerySpec, NativeTileSpec};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
@@ -144,7 +144,7 @@ fn native_strips(
             };
             let tile = spec.tiles.iter().find(|t| t.tile_id == tile_id).unwrap();
             assert_eq!(query, qid);
-            assert_eq!((ifd, tx, ty), (tile.primary_ifd, tile.tx, tile.ty));
+            assert_eq!(TileCoord { ifd, tx, ty }, tile.coord());
             assert_eq!(
                 (tile_w, tile_h),
                 (tile.valid_rect.width(), tile.valid_rect.height())
@@ -433,7 +433,7 @@ fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
                     }
                     have.entry(bindings.clone())
                         .or_default()
-                        .insert((ifd, tx, ty));
+                        .insert(TileCoord { ifd, tx, ty });
                     engine.release(token);
                 }
                 _ => unreachable!(),
@@ -586,7 +586,7 @@ fn cold_mosaic_caches_the_histogram_of_every_scene() {
                 } => {
                     have.entry(scenes[tile_scenes[tile_id as usize]].inputs.clone())
                         .or_default()
-                        .insert((ifd, tx, ty));
+                        .insert(TileCoord { ifd, tx, ty });
                     engine.release(token);
                 }
                 _ => unreachable!(),
@@ -1033,7 +1033,7 @@ fn resident_tiles_skip_fetch_eval_and_output() {
         vec![binding(0, 0)],
         Expr::band(0),
     );
-    spec.have = vec![(0, 1, 0), (0, 0, 0)];
+    spec.have = vec![TileCoord { ifd: 0, tx: 1, ty: 0 }, TileCoord { ifd: 0, tx: 0, ty: 0 }];
     let mut engine = Engine::new(Config::default());
     engine.submit_native(spec.clone());
     let Action::Done { stats, .. } = engine.poll(WorkBudget::UNLIMITED) else {
@@ -1600,7 +1600,7 @@ fn near_complete_range_warms_cache_after_foreground_done() {
         .unwrap();
 
     let mut resident = spec.clone();
-    resident.have = vec![(0, 0, 0)];
+    resident.have = vec![TileCoord { ifd: 0, tx: 0, ty: 0 }];
     let second = engine.submit_native(resident);
     assert!(
         matches!(engine.poll(WorkBudget::UNLIMITED), Action::Done { query, .. } if query == second)

@@ -1,9 +1,12 @@
-use rg_core::{PixelFormat, SourceId};
+use crate::cache::{Budget, Layer, LayerId, Limits, TileCache};
+use rg_core::{PixelFormat, SourceId, TileCoord};
 use rg_expr::Program;
 use rg_kernel::{DdSketch, Histogram, RgbStretch};
 use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    ops::{Deref, DerefMut},
     sync::Arc,
 };
 
@@ -14,7 +17,7 @@ pub struct NativeQuerySpec {
     pub inputs: Vec<InputBinding>,
     pub program: Program,
     pub output_format: PixelFormat,
-    pub have: Vec<(u16, u32, u32)>,
+    pub have: Vec<TileCoord>,
     pub band_rows: u32,
 }
 
@@ -25,7 +28,7 @@ pub struct NativeRgbQuerySpec {
     pub inputs: Vec<InputBinding>,
     pub programs: [Program; 3],
     pub stretch: RgbStretch,
-    pub have: Vec<(u16, u32, u32)>,
+    pub have: Vec<TileCoord>,
     pub band_rows: u32,
 }
 
@@ -73,14 +76,26 @@ impl std::ops::Deref for StripData {
     }
 }
 
-/// Canonical reduction order (IFD, tile row, tile column).
-type TileKey = (u16, u32, u32);
-/// Mosaics reduce scene by scene in painter order. A single layer is group 0.
-type GroupKey = (usize, TileKey);
+/// Canonical reduction order (IFD, tile row, tile column). Floating-point sums
+/// depend on it, and it differs from `TileCoord`'s own order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowMajor(TileCoord);
 
-fn tile_key(t: NativeTileSpec) -> TileKey {
-    (t.primary_ifd, t.ty, t.tx)
+impl Ord for RowMajor {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |t: TileCoord| (t.ifd, t.ty, t.tx);
+        key(self.0).cmp(&key(other.0))
+    }
 }
+
+impl PartialOrd for RowMajor {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Mosaics reduce scene by scene in painter order. A single layer is group 0.
+type GroupKey = (usize, RowMajor);
 
 #[derive(Clone, Default)]
 pub(super) struct TileAnalytics {
@@ -98,36 +113,52 @@ impl TileAnalytics {
 }
 
 // Source IDs scope immutable source revisions, as for the decoded block cache.
-// Include strip height because it sets the grouping of floating-point additions.
-struct HistogramLayer {
-    inputs: Vec<InputBinding>,
-    program: Program,
+#[derive(PartialEq)]
+pub(super) struct HistogramParams {
     bins: Option<(u32, u32, usize)>,
+    /// Strip height sets the grouping of floating-point additions.
     band_rows: u32,
 }
 
-type CacheKey = (u64, TileKey);
 const HISTOGRAM_CACHE_BYTES: usize = 4 << 20;
 
-#[derive(Default)]
-pub(super) struct HistogramCache {
-    // A layer ID is the clock tick at which its query signature was first seen.
-    layers: BTreeMap<u64, HistogramLayer>,
-    /// Layers selected by the active query. Their records outlive their tiles
-    /// until `release_leases`, so the query's `NativeHistogram` can fill them.
-    pub(super) leased: BTreeSet<u64>,
-    tiles: BTreeMap<CacheKey, (Arc<TileAnalytics>, u64)>,
-    lru: BTreeMap<u64, CacheKey>,
-    clock: u64,
-    bytes: usize,
+pub(super) struct HistogramCache(TileCache<Arc<TileAnalytics>, HistogramParams>);
+
+impl Default for HistogramCache {
+    fn default() -> Self {
+        Self(TileCache::new(Limits {
+            budget: Budget::Total(HISTOGRAM_CACHE_BYTES),
+            max_layers: usize::MAX,
+            // Include both tree entries and reference-counted allocation overhead.
+            tile_weight: |h| {
+                size_of::<TileAnalytics>()
+                    + 192
+                    + h.sketch.heap_bytes()
+                    + h.histogram
+                        .as_ref()
+                        .map_or(0, |hist| hist.bins.capacity() * size_of::<u64>())
+            },
+            layer_weight: |l| {
+                size_of::<Layer<HistogramParams>>()
+                    + 96
+                    + l.inputs.capacity() * size_of::<InputBinding>()
+                    + l.program.insns.capacity() * size_of::<rg_expr::Insn>()
+            },
+        }))
+    }
 }
 
-impl HistogramLayer {
-    fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + 96
-            + self.inputs.capacity() * size_of::<InputBinding>()
-            + self.program.insns.capacity() * size_of::<rg_expr::Insn>()
+impl Deref for HistogramCache {
+    type Target = TileCache<Arc<TileAnalytics>, HistogramParams>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for HistogramCache {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -139,118 +170,11 @@ impl HistogramCache {
         program: &Program,
         bins: Option<(f32, f32, usize)>,
         band_rows: u32,
-    ) -> u64 {
+    ) -> LayerId {
         let bins = bins.map(|(min, max, n)| (min.to_bits(), max.to_bits(), n));
-        if let Some((&id, _)) = self.layers.iter().find(|(_, l)| {
-            l.bins == bins
-                && l.band_rows == band_rows
-                && l.inputs == inputs
-                && l.program.same_bytecode(program)
-        }) {
-            self.leased.insert(id);
-            return id;
-        }
-        self.clock += 1;
-        let id = self.clock;
-        let layer = HistogramLayer {
-            inputs: inputs.to_vec(),
-            program: program.clone(),
-            bins,
-            band_rows,
-        };
-        if layer.bytes() < HISTOGRAM_CACHE_BYTES {
-            self.bytes += layer.bytes();
-            self.layers.insert(id, layer);
-            self.leased.insert(id);
-            self.trim();
-        }
+        let id = self.intern(inputs, program, HistogramParams { bins, band_rows });
+        self.lease(id);
         id
-    }
-
-    /// End the active query's leases, dropping signatures it left empty
-    /// (cancelled, wholly clipped, or evicted while leased).
-    pub(super) fn release_leases(&mut self) {
-        for id in std::mem::take(&mut self.leased) {
-            if !self.has_tiles(id)
-                && let Some(layer) = self.layers.remove(&id)
-            {
-                self.bytes -= layer.bytes();
-            }
-        }
-        self.trim();
-    }
-
-    fn has_tiles(&self, id: u64) -> bool {
-        self.tiles
-            .range((id, (0, 0, 0))..)
-            .next()
-            .is_some_and(|(k, _)| k.0 == id)
-    }
-
-    fn cost(h: &TileAnalytics) -> usize {
-        // Include both tree entries and reference-counted allocation overhead.
-        size_of::<TileAnalytics>()
-            + 192
-            + h.sketch.heap_bytes()
-            + h.histogram
-                .as_ref()
-                .map_or(0, |hist| hist.bins.capacity() * size_of::<u64>())
-    }
-
-    fn lookup(&mut self, key: CacheKey) -> Option<Arc<TileAnalytics>> {
-        let (hist, age) = self.tiles.get_mut(&key)?;
-        self.lru.remove(age);
-        self.clock += 1;
-        *age = self.clock;
-        self.lru.insert(*age, key);
-        Some(Arc::clone(hist))
-    }
-
-    fn insert(&mut self, key: CacheKey, hist: Arc<TileAnalytics>) {
-        if !self.layers.contains_key(&key.0) || Self::cost(&hist) > HISTOGRAM_CACHE_BYTES {
-            return;
-        }
-        self.clock += 1;
-        self.bytes += Self::cost(&hist);
-        if let Some((old, age)) = self.tiles.insert(key, (hist, self.clock)) {
-            self.bytes -= Self::cost(&old);
-            self.lru.remove(&age);
-        }
-        self.lru.insert(self.clock, key);
-        self.trim();
-    }
-
-    fn trim(&mut self) {
-        while self.bytes > HISTOGRAM_CACHE_BYTES {
-            // Only leased layer records may remain: they are never evicted.
-            let Some((_, key)) = self.lru.pop_first() else {
-                break;
-            };
-            let (old, _) = self.tiles.remove(&key).unwrap();
-            self.bytes -= Self::cost(&old);
-            if !self.leased.contains(&key.0) && !self.has_tiles(key.0) {
-                self.bytes -= self.layers.remove(&key.0).unwrap().bytes();
-            }
-        }
-    }
-
-    pub(super) fn invalidate(&mut self, source: SourceId) {
-        self.layers.retain(|id, layer| {
-            if !layer.inputs.iter().any(|i| i.source == source) {
-                return true;
-            }
-            self.tiles.retain(|(l, _), (h, age)| {
-                if l != id {
-                    return true;
-                }
-                self.bytes -= Self::cost(h);
-                self.lru.remove(age);
-                false
-            });
-            self.bytes -= layer.bytes();
-            self.leased.remove(id);
-            false
-        });
     }
 }
 
@@ -279,7 +203,7 @@ pub(super) struct NativeHistogram {
     /// Group (mosaic painter index) of each manifest tile ID.
     groups: Vec<usize>,
     /// Cache layer of each group.
-    layers: BTreeMap<usize, u64>,
+    layers: BTreeMap<usize, LayerId>,
 }
 
 impl NativeHistogram {
@@ -287,7 +211,7 @@ impl NativeHistogram {
         masks: Vec<ClipMask>,
         tiles: &[NativeTileSpec],
         cache: &mut HistogramCache,
-        layer: Option<u64>,
+        layer: Option<LayerId>,
     ) -> Self {
         let groups = vec![0; masks.len()];
         let layers = layer.map(|id| (0, id)).into_iter().collect();
@@ -299,19 +223,19 @@ impl NativeHistogram {
         mut masks: Vec<ClipMask>,
         tiles: &[NativeTileSpec],
         groups: Vec<usize>,
-        layers: BTreeMap<usize, u64>,
+        layers: BTreeMap<usize, LayerId>,
         cache: &mut HistogramCache,
     ) -> Self {
         let mut sums = BTreeMap::new();
         for &tile in tiles {
             let group = groups[tile.tile_id as usize];
-            let key = tile_key(tile);
+            let key = tile.coord();
             let mask = &mut masks[tile.tile_id as usize];
             if matches!(mask, ClipMask::Full)
                 && let Some(hit) = layers.get(&group).and_then(|&id| cache.lookup((id, key)))
             {
                 sums.insert(
-                    (group, key),
+                    (group, RowMajor(key)),
                     TileReduction {
                         hist: Some(hit),
                         ..Default::default()
@@ -338,7 +262,7 @@ impl NativeHistogram {
         let group = self.groups[tile.tile_id as usize];
         let sum = self
             .sums
-            .entry((group, tile_key(tile)))
+            .entry((group, RowMajor(tile.coord())))
             .or_insert_with(|| TileReduction {
                 cache_full: matches!(self.masks[tile.tile_id as usize], ClipMask::Full),
                 ..Default::default()
@@ -354,7 +278,7 @@ impl NativeHistogram {
     }
 
     pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut TileAnalytics) {
-        for ((group, key), tile) in self.sums {
+        for ((group, RowMajor(key)), tile) in self.sums {
             debug_assert!(tile.pending.is_empty());
             let hist = tile.hist.expect("tile has a complete row sequence");
             merged.merge(&hist);
@@ -502,6 +426,20 @@ mod tests {
     use rg_core::Rect;
     use rg_expr::Expr;
 
+    fn tile(tx: u32) -> TileCoord {
+        TileCoord { ifd: 0, tx, ty: 0 }
+    }
+
+    #[test]
+    fn reduction_order_is_row_major_unlike_the_coordinate_order() {
+        let at = |ifd, tx, ty| TileCoord { ifd, tx, ty };
+        let mut coords = [at(1, 0, 0), at(0, 0, 1), at(0, 1, 0)];
+        coords.sort();
+        assert_eq!(coords, [at(0, 0, 1), at(0, 1, 0), at(1, 0, 0)]);
+        coords.sort_by_key(|&c| RowMajor(c));
+        assert_eq!(coords, [at(0, 1, 0), at(0, 0, 1), at(1, 0, 0)]);
+    }
+
     #[test]
     fn nested_catalog_sources_share_the_probe_and_disjoint_sources_keep_their_budget() {
         let camera = rg_plan::Camera3857 {
@@ -592,13 +530,13 @@ mod tests {
             histogram: Some(Histogram::new(0., 1., n)),
             ..Default::default()
         });
-        let k1 = (a, (0, 0, 0));
-        let k2 = (a, (0, 0, 1));
+        let k1 = (a, tile(0));
+        let k2 = (a, tile(1));
         cache.insert(k1, h.clone());
         cache.insert(k2, h.clone());
         assert!(cache.lookup(k1).is_some());
         let b = layer(&mut cache, 2);
-        let k3 = (b, (0, 0, 0));
+        let k3 = (b, tile(0));
         cache.insert(k3, h);
         assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
         assert!(cache.lookup(k2).is_none());
@@ -623,7 +561,7 @@ mod tests {
                 16,
             )
         };
-        let tile = NativeTileSpec {
+        let spec = NativeTileSpec {
             tile_id: 0,
             primary_ifd: 0,
             tx: 0,
@@ -635,31 +573,31 @@ mod tests {
             ..Default::default()
         };
         let a = layer(&mut cache, 1);
-        cache.insert((a, (0, 0, 0)), Arc::new(analytics()));
+        cache.insert((a, tile(0)), Arc::new(analytics()));
         // One cached tile and one still to be computed.
         let fresh = NativeTileSpec {
             tile_id: 1,
             tx: 1,
-            ..tile
+            ..spec
         };
         let mut native = NativeHistogram::new(
             vec![ClipMask::Full, ClipMask::Full],
-            &[tile, fresh],
+            &[spec, fresh],
             &mut cache,
             Some(a),
         );
         // Another layer's tile evicts every tile of `a`, but not `a` itself.
         let b = layer(&mut cache, 2);
-        cache.insert((b, (0, 0, 0)), Arc::new(analytics()));
-        assert!(cache.lookup((a, (0, 0, 0))).is_none());
+        cache.insert((b, tile(0)), Arc::new(analytics()));
+        assert!(cache.lookup((a, tile(0))).is_none());
         assert!(cache.layers.contains_key(&a));
         // So the live reduction can still publish into it.
         native.add_strip(fresh, 0, 1, analytics());
         native.finish(&mut cache, &mut analytics());
-        assert!(cache.lookup((a, (0, 0, 1))).is_some());
+        assert!(cache.lookup((a, tile(1))).is_some());
         assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
         // Released, an emptied layer is dropped like any other.
-        cache.insert((b, (0, 0, 0)), Arc::new(analytics()));
+        cache.insert((b, tile(0)), Arc::new(analytics()));
         assert!(cache.layers.contains_key(&a));
         cache.release_leases();
         assert!(!cache.layers.contains_key(&a));

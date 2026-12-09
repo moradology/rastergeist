@@ -8,7 +8,7 @@ use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, TileLocation};
-use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
+use rg_core::{BlockKey, PixelFormat, Rect, SourceId, TileCoord, UnitId};
 use rg_format::{BlockSpec, tile_block_index};
 use thiserror::Error;
 

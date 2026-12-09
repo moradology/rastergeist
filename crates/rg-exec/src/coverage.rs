@@ -1,9 +1,10 @@
 //! Per-query mosaic frontier and validity from the emitted R32UI strips.
-use rg_core::{BlockKey, Rect, SourceId, r32ui};
+use crate::cache::{Budget, Limits, TileCache};
+use rg_core::{BlockKey, Rect, SourceId, TileCoord, r32ui};
 use rg_expr::Program;
 use rg_plan::InputBinding;
 use rg_plan::{MeshLevel, OverlapDag, Plan, ScreenMask};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// The counter includes every tile whose expanded packed footprint reaches
@@ -48,91 +49,47 @@ impl CoverageLayer {
 /// and expression. A later query reads them for textures the host still has
 /// resident, so warm upper scenes keep certifying the tiles they hide.
 /// Both layers and their tiles are evicted least recently used first.
-#[derive(Default)]
-pub(super) struct ValidityCache {
-    /// Most recently used first.
-    layers: VecDeque<ValidityLayer>,
-    clock: u64,
-}
+pub(super) struct ValidityCache(TileCache<Option<Rect>>);
 
-struct ValidityLayer {
-    inputs: Vec<InputBinding>,
-    program: Program,
-    /// Bounds and the clock tick of each tile's last use.
-    tiles: BTreeMap<TileKey, (Option<Rect>, u64)>,
-    /// Tiles by that tick, oldest first.
-    lru: BTreeMap<u64, TileKey>,
-}
-
-type TileKey = (u16, u32, u32);
 const VALIDITY_LAYERS: usize = 16;
 const VALIDITY_TILES: usize = 1 << 14;
 
+impl Default for ValidityCache {
+    fn default() -> Self {
+        Self(TileCache::new(Limits {
+            budget: Budget::PerLayer(VALIDITY_TILES),
+            max_layers: VALIDITY_LAYERS,
+            // Fixed-size records: the budget counts tiles.
+            tile_weight: |_| 1,
+            layer_weight: |_| 0,
+        }))
+    }
+}
+
 impl ValidityCache {
-    fn layer(&self, inputs: &[InputBinding], program: &Program) -> Option<usize> {
-        self.layers
-            .iter()
-            .position(|l| l.inputs == inputs && l.program.same_bytecode(program))
-    }
-
-    fn promote(&mut self, index: usize) -> &mut ValidityLayer {
-        let layer = self.layers.remove(index).unwrap();
-        self.layers.push_front(layer);
-        &mut self.layers[0]
-    }
-
     pub fn get(
         &mut self,
         inputs: &[InputBinding],
         program: &Program,
-        key: TileKey,
+        key: TileCoord,
     ) -> Option<Option<Rect>> {
-        let index = self.layer(inputs, program)?;
-        self.clock += 1;
-        let tick = self.clock;
-        let layer = &mut self.layers[index];
-        let (invalid, used) = layer.tiles.get_mut(&key)?;
-        layer.lru.remove(used);
-        layer.lru.insert(tick, key);
-        *used = tick;
-        let invalid = *invalid;
-        self.promote(index);
-        Some(invalid)
+        let layer = self.0.find(inputs, program, &())?;
+        self.0.lookup((layer, key))
     }
 
     pub fn insert(
         &mut self,
         inputs: &[InputBinding],
         program: &Program,
-        key: TileKey,
+        key: TileCoord,
         invalid: Option<Rect>,
     ) {
-        self.clock += 1;
-        let tick = self.clock;
-        let index = self.layer(inputs, program).unwrap_or_else(|| {
-            self.layers.truncate(VALIDITY_LAYERS - 1);
-            self.layers.push_front(ValidityLayer {
-                inputs: inputs.to_vec(),
-                program: program.clone(),
-                tiles: BTreeMap::new(),
-                lru: BTreeMap::new(),
-            });
-            0
-        });
-        let layer = self.promote(index);
-        if let Some((_, used)) = layer.tiles.insert(key, (invalid, tick)) {
-            layer.lru.remove(&used);
-        }
-        layer.lru.insert(tick, key);
-        if layer.tiles.len() > VALIDITY_TILES {
-            let (_, oldest) = layer.lru.pop_first().unwrap();
-            layer.tiles.remove(&oldest);
-        }
+        let layer = self.0.intern(inputs, program, ());
+        self.0.insert((layer, key), invalid);
     }
 
     pub fn invalidate(&mut self, source: SourceId) {
-        self.layers
-            .retain(|l| !l.inputs.iter().any(|i| i.source == source));
+        self.0.invalidate(source);
     }
 }
 
@@ -723,28 +680,32 @@ mod tests {
         assert!(f.ready.contains(&0));
     }
 
+    fn at(tx: u32, ty: u32) -> TileCoord {
+        TileCoord { ifd: 0, tx, ty }
+    }
+
     #[test]
     fn validity_is_recorded_per_binding_group_and_expression() {
         let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
         let other = rg_expr::Program::compile(&rg_expr::Expr::band(1)).unwrap();
         let inputs = [InputBinding::auto(SourceId(1), 0)];
         let mut cache = ValidityCache::default();
-        cache.insert(&inputs, &program, (0, 1, 2), Some(Rect::new(0, 0, 1, 1)));
+        cache.insert(&inputs, &program, at(1, 2), Some(Rect::new(0, 0, 1, 1)));
         assert_eq!(
-            cache.get(&inputs, &program, (0, 1, 2)),
+            cache.get(&inputs, &program, at(1, 2)),
             Some(Some(Rect::new(0, 0, 1, 1)))
         );
-        assert_eq!(cache.get(&inputs, &other, (0, 1, 2)), None);
-        assert_eq!(cache.get(&inputs, &program, (0, 2, 2)), None);
+        assert_eq!(cache.get(&inputs, &other, at(1, 2)), None);
+        assert_eq!(cache.get(&inputs, &program, at(2, 2)), None);
         cache.invalidate(SourceId(1));
-        assert_eq!(cache.get(&inputs, &program, (0, 1, 2)), None);
+        assert_eq!(cache.get(&inputs, &program, at(1, 2)), None);
     }
 
     #[test]
     fn validity_evicts_the_least_recently_used_tile_not_the_smallest_key() {
         let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
         let inputs = [InputBinding::auto(SourceId(1), 0)];
-        let key = |i: usize| (0, 0, i as u32);
+        let key = |i: usize| at(0, i as u32);
         let mut cache = ValidityCache::default();
         for i in 0..VALIDITY_TILES {
             cache.insert(&inputs, &program, key(i), None);
@@ -758,8 +719,8 @@ mod tests {
         for (i, kept) in [(0, true), (1, true), (2, false), (3, false), (4, true)] {
             assert_eq!(cache.get(&inputs, &program, key(i)).is_some(), kept, "{i}");
         }
-        assert_eq!(cache.layers[0].tiles.len(), VALIDITY_TILES);
-        assert_eq!(cache.layers[0].lru.len(), VALIDITY_TILES);
+        assert_eq!(cache.0.tiles.len(), VALIDITY_TILES);
+        assert_eq!(cache.0.lru.len(), VALIDITY_TILES);
     }
 
     #[test]
@@ -768,12 +729,12 @@ mod tests {
         let inputs = |id: usize| [InputBinding::auto(SourceId(id as u32), 0)];
         let mut cache = ValidityCache::default();
         for id in 0..VALIDITY_LAYERS {
-            cache.insert(&inputs(id), &program, (0, 0, 0), None);
+            cache.insert(&inputs(id), &program, at(0, 0), None);
         }
-        assert!(cache.get(&inputs(0), &program, (0, 0, 0)).is_some());
-        cache.insert(&inputs(VALIDITY_LAYERS), &program, (0, 0, 0), None);
-        assert!(cache.get(&inputs(0), &program, (0, 0, 0)).is_some());
-        assert!(cache.get(&inputs(1), &program, (0, 0, 0)).is_none());
+        assert!(cache.get(&inputs(0), &program, at(0, 0)).is_some());
+        cache.insert(&inputs(VALIDITY_LAYERS), &program, at(0, 0), None);
+        assert!(cache.get(&inputs(0), &program, at(0, 0)).is_some());
+        assert!(cache.get(&inputs(1), &program, at(0, 0)).is_none());
     }
 
     #[test]

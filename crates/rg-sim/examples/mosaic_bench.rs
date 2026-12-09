@@ -24,7 +24,7 @@ use cogzilla_tiff::geotiff::{
     write_geotiff_with_options,
 };
 use cogzilla_tiff::{CogIndex, parse_cog};
-use rg_core::{FetchId, SourceId, WorkBudget};
+use rg_core::{FetchId, SourceId, TileCoord, WorkBudget};
 use rg_exec::{Action, Config, Engine, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
@@ -332,7 +332,7 @@ struct Tile {
     rows: u32,
 }
 
-type Key = (usize, u16, u32, u32);
+type Key = (usize, TileCoord);
 type Pixels = BTreeMap<Key, (u32, Vec<f32>)>;
 
 #[derive(Default, Debug)]
@@ -461,7 +461,7 @@ fn seam(
         .iter()
         .map(|f| CrsModel::from_geo_keys(&f.cog.geo_keys).unwrap())
         .collect();
-    let sharp_ifds: BTreeMap<_, _> = meshes.iter().map(|m| (m.key.0, m.key.1)).collect();
+    let sharp_ifds: BTreeMap<_, _> = meshes.iter().map(|m| (m.key.0, m.key.1.ifd)).collect();
     let [x0, y0, x1, y1] = camera.bounds;
     let mut error = 0f64;
     let (mut samples, mut holes, mut wrong) = (0, 0, 0);
@@ -493,7 +493,7 @@ fn seam(
                 let Some(uv) = mesh.sample([x, y]) else {
                     continue;
                 };
-                let (sid, ifd, tx, ty) = mesh.key;
+                let (sid, TileCoord { ifd, tx, ty }) = mesh.key;
                 let m = &fixtures[sid].cog.ifds[usize::from(ifd)];
                 let (sx, sy) = CrsModel::Epsg3857.transform_point(&crs[sid], x, y).unwrap();
                 let (px, py) = m.crs_to_pixel.forward(sx, sy);
@@ -586,7 +586,7 @@ fn run(
                             pixels
                                 .keys()
                                 .filter(|k| k.0 == f.scene_id)
-                                .map(|k| (k.1, k.2, k.3))
+                                .map(|k| k.1)
                                 .collect(),
                         )
                     })
@@ -668,7 +668,7 @@ fn run(
                                 f64::from_le_bytes(blob[offset..offset + 8].try_into().unwrap())
                             };
                             metrics.sharp_meshes.push(PackedMesh {
-                                key: (sid, ifd, tx, ty),
+                                key: (sid, TileCoord { ifd, tx, ty }),
                                 size: [w, h],
                                 origin: [double(p + 24), double(p + 32)],
                                 bounds: std::array::from_fn(|i| float(p + 56 + i * 4)),
@@ -686,7 +686,7 @@ fn run(
                             });
                         }
                         let m = &fixtures[sid].cog.ifds[ifd as usize];
-                        let resident = pixels.contains_key(&(sid, ifd, tx, ty));
+                        let resident = pixels.contains_key(&(sid, TileCoord { ifd, tx, ty }));
                         if !resident {
                             metrics.useful +=
                                 u64::from(m.tile_byte_counts[(ty * m.tiles_across + tx) as usize]);
@@ -724,7 +724,7 @@ fn run(
                     let t = tiles.get_mut(&tile_id).unwrap();
                     assert_eq!((t.ifd, t.tx, t.ty, t.rows), (ifd, tx, ty, row_start));
                     let (_, buf) = pixels
-                        .entry((t.scene, ifd, tx, ty))
+                        .entry((t.scene, TileCoord { ifd, tx, ty }))
                         .or_insert_with(|| (t.w, vec![0.; (t.w * t.h * 2) as usize]));
                     // R32UI words decode to the (value, validity) pairs the oracle reads.
                     let start = (row_start * t.w * 2) as usize;

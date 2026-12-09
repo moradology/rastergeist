@@ -6,8 +6,8 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::BTreeMap;
 
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{Affine2D, TileCoord, tile_bounds_3857};
-use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, WorkBudget};
+use cogzilla_raster::{Affine2D, TileCoord as XyzTile, tile_bounds_3857};
+use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, TileCoord, WorkBudget};
 use rg_exec::{
     Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta,
     StripData, Transport,
@@ -529,7 +529,11 @@ pub extern "C" fn rg_submit_native_3857(
                 h.last_error = "invalid IFD".into();
                 return 0;
             };
-            keys.push((ifd, key[1], key[2]));
+            keys.push(TileCoord {
+                ifd,
+                tx: key[1],
+                ty: key[2],
+            });
         }
     }
     h.engine
@@ -580,13 +584,13 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-fn tile_key(bytes: &[u8]) -> Result<(u16, u32, u32), &'static str> {
+fn tile_coord(bytes: &[u8]) -> Result<TileCoord, &'static str> {
     let mut w = words(bytes);
-    Ok((
-        u16::try_from(w.next().unwrap()).map_err(|_| "invalid resident IFD")?,
-        w.next().unwrap(),
-        w.next().unwrap(),
-    ))
+    Ok(TileCoord {
+        ifd: u16::try_from(w.next().unwrap()).map_err(|_| "invalid resident IFD")?,
+        tx: w.next().unwrap(),
+        ty: w.next().unwrap(),
+    })
 }
 
 /// Native mosaic over painter-ordered scenes (bottom to top). `bindings` are
@@ -676,7 +680,7 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
             resident
                 .entry(scene.inputs.clone())
                 .or_default()
-                .insert(tile_key(&key[4..])?);
+                .insert(tile_coord(&key[4..])?);
         }
         Ok(h.engine
             .submit_native_mosaic_with_sketch(
@@ -752,7 +756,7 @@ fn compile_rgb_programs(
 }
 
 /// Submit 3-channel True-Color RGB native TIFF tiles (`PixelFormat::Rgba8`) for a Mercator camera.
-/// Bindings are `(source, band)` pairs. Resident keys are `(primary IFD, tx, ty)` triples.
+/// Bindings are `(source, band)` pairs. Resident records are `[primary IFD, tx, ty]` words.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn rg_submit_native_3857_rgb(
@@ -811,7 +815,11 @@ pub extern "C" fn rg_submit_native_3857_rgb(
                 h.last_error = "invalid IFD".into();
                 return 0;
             };
-            keys.push((ifd, key[1], key[2]));
+            keys.push(TileCoord {
+                ifd,
+                tx: key[1],
+                ty: key[2],
+            });
         }
     }
     let stretch = RgbStretch::uniform(vmin, vmax, gamma);
@@ -1276,7 +1284,7 @@ pub extern "C" fn rg_submit_xyz_tile(
     } else {
         y
     };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord {
+    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(XyzTile {
         z: z as u8,
         x,
         y: y_xyz,

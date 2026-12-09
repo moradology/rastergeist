@@ -19,7 +19,7 @@ use cogzilla_tiff::geotiff::{
     write_geotiff_with_options,
 };
 use cogzilla_tiff::{CogIndex, parse_cog};
-use rg_core::{FetchId, SourceId, WorkBudget, r32ui};
+use rg_core::{FetchId, SourceId, TileCoord, WorkBudget, r32ui};
 use rg_exec::{Action, Config, Engine, MosaicScene, ResponseMeta};
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
@@ -451,7 +451,7 @@ struct TileInfo {
 
 #[derive(Debug)]
 struct PackedMesh {
-    key: (usize, u16, u32, u32),
+    key: (usize, TileCoord),
     size: [u32; 2],
     origin: [f64; 2],
     bounds: [f64; 4],
@@ -492,7 +492,7 @@ impl PackedMesh {
     }
 }
 
-type Key = (usize, u16, u32, u32);
+type Key = (usize, TileCoord);
 type Pixels = BTreeMap<Key, (u32, Vec<f32>)>;
 
 #[derive(Debug, Default, PartialEq)]
@@ -547,7 +547,7 @@ fn verify_exactness(
             let Some(uv) = mesh.sample([x, y]) else {
                 continue;
             };
-            let (sid, ifd, tx, ty) = mesh.key;
+            let (sid, TileCoord { ifd, tx, ty }) = mesh.key;
             let f = &fixtures[sid];
             let m = &f.cog.ifds[usize::from(ifd)];
             let (ix, iy) = (
@@ -660,7 +660,7 @@ fn run_scenario(
                             f64::from_le_bytes(blob[offset..offset + 8].try_into().unwrap())
                         };
                         sharp_meshes.push(PackedMesh {
-                            key: (sid, ifd, tx, ty),
+                            key: (sid, TileCoord { ifd, tx, ty }),
                             size: [w, h],
                             origin: [double(p + 24), double(p + 32)],
                             bounds: std::array::from_fn(|j| float(p + 56 + j * 4)),
@@ -707,7 +707,7 @@ fn run_scenario(
                 let t = tiles.get_mut(&tile_id).unwrap();
                 assert_eq!((t.ifd, t.tx, t.ty, t.rows), (ifd, tx, ty, row_start));
                 let (_, buf) = pixels
-                    .entry((t.scene, ifd, tx, ty))
+                    .entry((t.scene, TileCoord { ifd, tx, ty }))
                     .or_insert_with(|| (t.w, vec![0.0; (t.w * t.h * 2) as usize]));
                 let start = (row_start * t.w * 2) as usize;
                 // R32UI words: decode to (value, validity) pairs.
@@ -778,7 +778,17 @@ fn run_scenario(
         #[cfg(test)]
         tile_rows: tiles
             .values()
-            .map(|t| ((t.scene, t.ifd, t.tx, t.ty), (t.rows, t.h)))
+            .map(|t| (
+                    (
+                        t.scene,
+                        TileCoord {
+                            ifd: t.ifd,
+                            tx: t.tx,
+                            ty: t.ty,
+                        },
+                    ),
+                    (t.rows, t.h),
+                ))
             .collect(),
         #[cfg(test)]
         samples: extra_probes
@@ -881,7 +891,7 @@ mod tests {
             let Some([u, v]) = mesh.sample(point) else {
                 continue;
             };
-            let (sid, ifd, tx, ty) = mesh.key;
+            let (sid, TileCoord { ifd, tx, ty }) = mesh.key;
             let fixture = &fixtures[sid];
             let m = &fixture.cog.ifds[usize::from(ifd)];
             let x = f64::from(tx * m.tile_width) + u;
@@ -897,7 +907,14 @@ mod tests {
                         return None;
                     }
                     if emitted {
-                        let (w, rg) = pixels.get(&(sid, ifd, cx, cy))?;
+                        let (w, rg) = pixels.get(&(
+                            sid,
+                            TileCoord {
+                                ifd,
+                                tx: cx,
+                                ty: cy,
+                            },
+                        ))?;
                         let i = 2 * ((iy % m.tile_height) * w + ix % m.tile_width) as usize;
                         return (rg[i + 1] >= 0.5).then(|| f64::from(rg[i]));
                     }
@@ -985,7 +1002,7 @@ mod tests {
         let camera = camera_centered_on_utm(32610, bbox, 8000.);
         let point = world_point(&scenes[1], 511.75, 512.25);
         let result = run_scenario("border", &scenes, camera, &[point]);
-        assert_eq!(result.tile_rows[&(0, 0, 1, 2)], (256, 256));
+        assert_eq!(result.tile_rows[&(0, TileCoord { ifd: 0, tx: 1, ty: 2 })], (256, 256));
         // The hole reveals a lower sample whose four taps span a tile corner.
         let sample = &result.samples[0];
         assert!(sample.source.is_some());
@@ -993,7 +1010,7 @@ mod tests {
         assert_ne!(sample.rendered, sample.without_lower_east_gutter);
         for tx in [1, 2] {
             for ty in [1, 2] {
-                assert_eq!(result.tile_rows[&(0, 0, tx, ty)], (256, 256));
+                assert_eq!(result.tile_rows[&(0, TileCoord { ifd: 0, tx, ty })], (256, 256));
             }
         }
         assert!(result.pinhole_ok);

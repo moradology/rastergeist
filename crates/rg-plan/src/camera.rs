@@ -564,7 +564,7 @@ pub fn plan_native_view_with_residency(
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
-    have: &[(u16, u32, u32)],
+    have: &[TileCoord],
 ) -> Result<NativeView, PlanError> {
     plan_native_view_from_rank(
         sources,
@@ -592,7 +592,7 @@ pub(super) fn plan_native_view_from_rank(
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
-    have: &[(u16, u32, u32)],
+    have: &[TileCoord],
     ranks: std::ops::Range<usize>,
     occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<(NativeView, usize, Vec<f64>), PlanError> {
@@ -685,7 +685,7 @@ pub(super) fn plan_native_view_from_rank(
         // would need I/O, a complete resident overview can cover it immediately.
         let underlay_len = tiles.partition_point(|m| m.level == MeshLevel::Underlay);
         let resident_tile =
-            |m: &TileMesh| resident.contains(&(m.tile.primary_ifd, m.tile.tx, m.tile.ty));
+            |m: &TileMesh| resident.contains(&m.tile.coord());
         if !resident.is_empty() && tiles[..underlay_len].iter().any(|m| !resident_tile(m)) {
             let used = tiles.iter().map(TileMesh::gpu_bytes).sum::<u64>();
             let underlay_budget = gpu_bytes - used
@@ -695,7 +695,17 @@ pub(super) fn plan_native_view_from_rank(
                     .sum::<u64>();
             for (_, id, _) in levels.iter().skip(i + 2) {
                 if resident
-                    .range((*id, 0, 0)..=(*id, u32::MAX, u32::MAX))
+                    .range(
+                        TileCoord {
+                            ifd: *id,
+                            tx: 0,
+                            ty: 0,
+                        }..=TileCoord {
+                            ifd: *id,
+                            tx: u32::MAX,
+                            ty: u32::MAX,
+                        },
+                    )
                     .next()
                     .is_none()
                 {

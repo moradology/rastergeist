@@ -13,7 +13,7 @@ pub struct MosaicScene {
 }
 
 /// Completed textures for the submitted expression, grouped by ordered input bindings.
-pub type MosaicResidency = BTreeMap<Vec<InputBinding>, BTreeSet<(u16, u32, u32)>>;
+pub type MosaicResidency = BTreeMap<Vec<InputBinding>, BTreeSet<TileCoord>>;
 
 impl MosaicScene {
     pub fn intersects(&self, camera: Camera3857) -> Result<bool, PlanError> {
@@ -196,8 +196,7 @@ impl SceneView {
                         // Settled frames draw no underlays: a coarse upper
                         // cannot hide a fine lower.
                         (upper.level == MeshLevel::Fine || tile.level == MeshLevel::Underlay)
-                            && (upper.tile.primary_ifd, upper.tile.tx, upper.tile.ty)
-                                == (tile.tile.primary_ifd, tile.tile.tx, tile.tile.ty)
+                            && upper.tile.coord() == tile.tile.coord()
                     }))
         })
     }
@@ -951,7 +950,7 @@ impl MosaicPlan {
             |id, t| {
                 if have
                     .get(&scenes[id].inputs)
-                    .is_some_and(|keys| keys.contains(&(t.primary_ifd, t.tx, t.ty)))
+                    .is_some_and(|keys| keys.contains(&t.coord()))
                 {
                     NativeTileMode::Skip
                 } else {

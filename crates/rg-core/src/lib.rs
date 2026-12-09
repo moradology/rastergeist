@@ -29,6 +29,15 @@ pub struct BlockKey {
     pub block_idx: u32,
 }
 
+/// One internal tile of one image level: column `tx`, row `ty` of IFD `ifd`.
+/// Ordered column-major within a level (`ifd`, `tx`, `ty`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TileCoord {
+    pub ifd: u16,
+    pub tx: u32,
+    pub ty: u32,
+}
+
 /// Byte order of multi-byte samples in a decoded block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ByteOrder {
