@@ -612,6 +612,11 @@ impl Session {
         self.runs.get(&query)?.stats.as_ref()
     }
 
+    /// The eight `rg_last_stats` counters of a completed `query`.
+    pub fn counters(&self, query: QueryId) -> Option<[u64; 8]> {
+        Some(summarize(self.stats(query)?).counters)
+    }
+
     /// Resolved IFD chosen by the planner for a completed `query`.
     pub fn resolved_ifd(&self, query: QueryId) -> Option<u32> {
         Some(u32::from(self.stats(query)?.resolved_ifd))

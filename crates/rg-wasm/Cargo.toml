@@ -10,10 +10,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rg-core.workspace = true
-rg-expr.workspace = true
-rg-kernel.workspace = true
-rg-exec.workspace = true
-rg-plan.workspace = true
-rg-mosaic.workspace = true
-cogzilla-raster.workspace = true
-cogzilla-proj.workspace = true
+rg-session.workspace = true

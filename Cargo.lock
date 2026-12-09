@@ -336,14 +336,8 @@ dependencies = [
 name = "rg-wasm"
 version = "0.1.0"
 dependencies = [
- "cogzilla-proj",
- "cogzilla-raster",
  "rg-core",
- "rg-exec",
- "rg-expr",
- "rg-kernel",
- "rg-mosaic",
- "rg-plan",
+ "rg-session",
 ]
 
 [[package]]
