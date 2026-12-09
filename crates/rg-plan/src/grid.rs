@@ -1,5 +1,6 @@
 //! GeoTIFF registration and the pixel-edge coordinate system shared by all renderers.
 use super::*;
+use rg_core::mercator::{WORLD, wrap_near};
 
 use std::cell::OnceCell;
 
@@ -229,15 +230,9 @@ pub(super) fn nearest_world_x(crs: &CrsModel, x: f64, center: f64) -> f64 {
     let period = if crs.is_geographic() {
         360.
     } else if crs.is_web_mercator() {
-        2. * camera::CAP
+        WORLD
     } else {
         return x;
     };
-    // Keep the original copy at a half-world tie so a global raster retains
-    // ownership of its left edge and excludes its right edge.
-    if (center - x).abs() <= period * 0.5 {
-        x
-    } else {
-        x + ((center - x) / period).round() * period
-    }
+    wrap_near(x, center, period)
 }

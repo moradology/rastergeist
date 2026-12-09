@@ -442,12 +442,12 @@ impl<'a, 'b> Builder<'a, 'b> {
             return Ok(());
         }
         let ref_x = center.world.map_or(self.mesh.origin[0], |p| {
-            near(p[0], self.mesh.origin[0], WORLD)
+            wrap_near(p[0], self.mesh.origin[0], WORLD)
         });
         let valid = probes.clone().all(|p| p.world.is_some());
         let mut bounds = EMPTY;
         for p in probes.filter_map(|s| s.world) {
-            extend(&mut bounds, [near(p[0], ref_x, WORLD), p[1]]);
+            extend(&mut bounds, [wrap_near(p[0], ref_x, WORLD), p[1]]);
         }
         if !valid || bounds[2] - bounds[0] >= CAP {
             return Err(PlanError::GeometryLimit);
@@ -504,7 +504,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             ] {
                 let Some([x, y]) = probe.world else { continue };
                 let linear = mix(start, end, weight);
-                let (dx, dy) = (near(x, ref_x, WORLD) - linear[0], y - linear[1]);
+                let (dx, dy) = (wrap_near(x, ref_x, WORLD) - linear[0], y - linear[1]);
                 edge_error =
                     edge_error.max((dx / self.resolution[0]).hypot(dy / self.resolution[1]));
                 split |= dx.hypot(dy) > self.perimeter_tolerance;
@@ -581,7 +581,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             .chain([center])
             .filter_map(|s| s.world)
         {
-            extend(&mut bounds, [near(p[0], ref_x, WORLD), p[1]]);
+            extend(&mut bounds, [wrap_near(p[0], ref_x, WORLD), p[1]]);
         }
         for (s, w) in [
             (oracle[0], [1., 0., 0.]),
@@ -595,7 +595,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             let Some(exact) = s.world else { continue };
             let interp = |axis: usize| (0..3).map(|j| actual[j][axis] * w[j]).sum::<f64>();
             error = error.max(
-                ((near(exact[0], ref_x, WORLD) - interp(0)) / self.resolution[0])
+                ((wrap_near(exact[0], ref_x, WORLD) - interp(0)) / self.resolution[0])
                     .hypot((exact[1] - interp(1)) / self.resolution[1]),
             );
         }

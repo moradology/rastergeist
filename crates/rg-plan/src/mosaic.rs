@@ -1,5 +1,6 @@
 //! Native mosaic geometry, shared GPU level selection and tile execution order.
 use super::*;
+use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 mod overlap;
 pub use overlap::{OverlapDag, OverlapDagBuilder, ScreenMask};
 use std::collections::VecDeque;
@@ -58,16 +59,11 @@ fn opaque(cog: &CogIndex) -> bool {
 }
 
 type Point = [f64; 2];
-type Bounds = [f64; 4];
 
 fn mesh_bounds(mesh: &TileMesh) -> Bounds {
     let [x, y] = mesh.origin;
     let [l, b, r, t] = mesh.bounds.map(f64::from);
     [x + l, y + b, x + r, y + t]
-}
-
-fn touches(a: Bounds, b: Bounds) -> bool {
-    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
 /// Boundaries of the *fine* mesh. Match edges by native pixel topology; a
@@ -240,7 +236,7 @@ fn gutter_footprint(mesh: &TileMesh, dx: i32, dy: i32) -> Option<Bounds> {
         for p in v {
             let [x, y] = mesh.position(p);
             let b = bounds.get_or_insert([x, y, x, y]);
-            *b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            extend(b, [x, y]);
         }
     }
     bounds
@@ -276,27 +272,17 @@ fn priority(view: &NativeView, camera: Camera3857) -> (Bounds, f64) {
     let [x0, y0, x1, y1] = camera.bounds;
     let (w, h) = (x1 - x0, y1 - y0);
     let mut area = 0.;
-    let mut footprint = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
+    let mut footprint = EMPTY;
     for mesh in view.tiles.iter().filter(|m| m.level == MeshLevel::Fine) {
         let [l, b, r, t] = mesh_bounds(mesh);
-        let world = 2. * camera::CAP;
-        let shift = (((x0 + x1 - l - r) * 0.5) / world).round() * world;
+        let shift = (((x0 + x1 - l - r) * 0.5) / WORLD).round() * WORLD;
         let (l, r) = (
             ((l + shift - x0) / w).clamp(0., 1.),
             ((r + shift - x0) / w).clamp(0., 1.),
         );
         let (b, t) = (((b - y0) / h).clamp(0., 1.), ((t - y0) / h).clamp(0., 1.));
-        footprint = [
-            footprint[0].min(l),
-            footprint[1].min(b),
-            footprint[2].max(r),
-            footprint[3].max(t),
-        ];
+        extend(&mut footprint, [l, b]);
+        extend(&mut footprint, [r, t]);
         let radius2 = (r + l - 1.).powi(2) + (t + b - 1.).powi(2);
         area += (r - l) * (t - b) / (1. + radius2);
     }

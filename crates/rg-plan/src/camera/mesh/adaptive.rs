@@ -35,7 +35,7 @@ impl Builder<'_, '_> {
             // two valid endpoints, or a valid midpoint between two invalid ones.
             return false;
         };
-        let pb = [near(pb[0], pa[0], WORLD), pb[1]];
+        let pb = [wrap_near(pb[0], pa[0], WORLD), pb[1]];
         // Keep a one-percent margin from the ambiguous half-world unwrap.
         if (pb[0] - pa[0]).abs() >= 0.99 * CAP {
             return true;
@@ -47,7 +47,7 @@ impl Builder<'_, '_> {
         ] {
             let linear = mix(pa, pb, t);
             let Some(q) = p.world else { return true };
-            if ((near(q[0], linear[0], WORLD) - linear[0]) / self.resolution[0])
+            if ((wrap_near(q[0], linear[0], WORLD) - linear[0]) / self.resolution[0])
                 .hypot((q[1] - linear[1]) / self.resolution[1])
                 > TARGET_ERROR_PX
             {
@@ -87,9 +87,7 @@ impl Builder<'_, '_> {
         // even for rotated TIFFs or an endpoint beyond a geographic pole.
         let level = match self.proj.src {
             CrsModel::Epsg3857 => Some(target),
-            CrsModel::Geographic => {
-                Some(f64::from(sign) * cogzilla_raster::mercator::WEB_MERCATOR_MAX_LAT)
-            }
+            CrsModel::Geographic => Some(f64::from(sign) * MAX_LAT),
             _ => None,
         };
         let mut p = if let Some(level) = level {
@@ -196,12 +194,12 @@ impl Builder<'_, '_> {
         // the three already-accepted boundary edges.
         let [a, b, c] = t.map(|p| p.world.unwrap());
         let expected = [
-            (a[0] + near(b[0], a[0], WORLD) + near(c[0], a[0], WORLD)) / 3.,
+            (a[0] + wrap_near(b[0], a[0], WORLD) + wrap_near(c[0], a[0], WORLD)) / 3.,
             (a[1] + b[1] + c[1]) / 3.,
         ];
         if self.cap_side(center) != 0 && [a, b, c].iter().all(|p| p[1].abs() < CAP)
             || center.world.is_none_or(|p| {
-                ((near(p[0], expected[0], WORLD) - expected[0]) / self.resolution[0])
+                ((wrap_near(p[0], expected[0], WORLD) - expected[0]) / self.resolution[0])
                     .hypot((p[1] - expected[1]) / self.resolution[1])
                     > TARGET_ERROR_PX
             })

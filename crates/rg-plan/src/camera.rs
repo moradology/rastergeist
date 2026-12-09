@@ -1,6 +1,7 @@
 //! Native image selection in the periodic Web Mercator display domain.
 use super::*;
 use cogzilla_tiff::IfdMeta;
+use rg_core::mercator::{Bounds, CAP, EMPTY, MAX_LAT, WORLD, extend, wrap_near};
 use std::cell::Cell;
 
 mod clip;
@@ -13,10 +14,7 @@ pub(crate) use occlusion::{exclude_occluded_reference, footprint_bounds};
 mod mesh;
 pub use mesh::{MeshVertex, TileMesh};
 
-pub const CAP: f64 = 20_037_508.342_789_244;
-const WORLD: f64 = 2.0 * CAP;
 type Point = [f64; 2];
-type Bounds = [f64; 4];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera3857 {
@@ -89,9 +87,6 @@ struct Projection<'a> {
     refine_perimeter: bool,
     points: &'a Cell<u64>,
 }
-fn near(x: f64, reference: f64, period: f64) -> f64 {
-    x + ((reference - x) / period).round() * period
-}
 /// A source pixel-edge grid viewed through one display projection. Native
 /// Mesh planning and Screen Patch overview selection share this footprint.
 pub(super) trait ViewProjection {
@@ -160,7 +155,7 @@ impl ViewProjection for Projection<'_> {
         self.grid
     }
     fn wrap_x(&self, x: f64, reference: f64) -> f64 {
-        near(x, reference, WORLD)
+        wrap_near(x, reference, WORLD)
     }
     fn forward(&self, p: Point) -> Option<Point> {
         self.points.set(self.points.get() + 1);
@@ -241,7 +236,7 @@ impl ViewProjection for Projection<'_> {
             }
         }
         let radius = WORLD / std::f64::consts::TAU;
-        let max_lat = cogzilla_raster::mercator::WEB_MERCATOR_MAX_LAT.to_radians();
+        let max_lat = MAX_LAT.to_radians();
         if let CrsModel::DatumShifted { helmert, .. } = self.src {
             // Longitude is also the ECEF azimuth. Bound its change by the
             // Helmert translation and rotation relative to the smallest
@@ -288,7 +283,7 @@ impl ViewProjection for Projection<'_> {
             let q = self.forward(uv)?;
             // Accept the local TM chart only if it closes in display space and
             // preserves the orientation of the raster affine.
-            if (near(q[0], p[0], WORLD) - p[0]).hypot(q[1] - p[1]) > 0.01 {
+            if (wrap_near(q[0], p[0], WORLD) - p[0]).hypot(q[1] - p[1]) > 0.01 {
                 return None;
             }
             let [a, b] = self.jacobian(uv, q, f64::INFINITY)?;
@@ -313,18 +308,6 @@ fn contains(b: Bounds, p: Point) -> bool {
 fn corners(b: Bounds) -> [Point; 4] {
     [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
 }
-fn extend(b: &mut Bounds, p: Point) {
-    for i in 0..2 {
-        b[i] = b[i].min(p[i]);
-        b[i + 2] = b[i + 2].max(p[i]);
-    }
-}
-const EMPTY: Bounds = [
-    f64::INFINITY,
-    f64::INFINITY,
-    f64::NEG_INFINITY,
-    f64::NEG_INFINITY,
-];
 
 // Parametric segment/box intersection, including a camera edge grazing the footprint.
 fn clip_segment(a: Point, b: Point, rect: Bounds) -> Option<[Point; 2]> {
@@ -880,7 +863,7 @@ fn level_meshes(
                         *coordinate += (f64::from(m.bounds[i]) + f64::from(m.bounds[i + 2])) * 0.5;
                     }
                 }
-                ((near(center[0], cx, WORLD) - cx) / rx).hypot((center[1] - cy) / ry)
+                ((wrap_near(center[0], cx, WORLD) - cx) / rx).hypot((center[1] - cy) / ry)
             };
             tiles.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
             return Ok(Some((tiles, cells)));
@@ -999,7 +982,7 @@ mod tests {
                         continue;
                     };
                     let (ex, ey) = src.transform_point(&CrsModel::Epsg3857, x, y).unwrap();
-                    assert!((near(q[0], ex, WORLD) - ex).hypot(q[1] - ey) < 1e-6);
+                    assert!((wrap_near(q[0], ex, WORLD) - ex).hypot(q[1] - ey) < 1e-6);
                 }
             }
             assert!(mesh::polar_mercator(&ps, ps.false_easting, ps.false_northing).is_none());

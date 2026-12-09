@@ -282,7 +282,7 @@ fn tile_mask(
             y.abs() <= CAP
                 && y0 <= y
                 && y <= y1
-                && (x1 - x0 >= WORLD || (x0..=x1).contains(&near(x, mid, WORLD)))
+                && (x1 - x0 >= WORLD || (x0..=x1).contains(&wrap_near(x, mid, WORLD)))
         })
     };
     let bbox = std::array::from_fn(|i| mesh.origin[i % 2] + f64::from(mesh.bounds[i]));
@@ -379,7 +379,7 @@ fn tile_mask(
             && (e0 >= 500_000. || e1 <= 500_000.)
             && northing.contains(&n0)
             && northing.contains(&n1)
-            && (near(mesh.origin[0], mid, WORLD) - mid).abs() < CAP * 0.5
+            && (wrap_near(mesh.origin[0], mid, WORLD) - mid).abs() < CAP * 0.5
             && let Some(rows) = monotone_rows(mesh, proj, camera)
         {
             return rows.finish(mesh);
@@ -492,7 +492,7 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
         let world = |i| {
             let p = proj
                 .forward_exact([f64::from(r.x0 + i) + 0.5, f64::from(r.y0 + y) + 0.5])?;
-            Some([near(p[0], mid, WORLD), p[1]])
+            Some([wrap_near(p[0], mid, WORLD), p[1]])
         };
         let first = world(0)?;
         let last = world(w - 1)?;

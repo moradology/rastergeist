@@ -1,6 +1,7 @@
 //! Conservative footprints in the coordinate system of the packed display mesh.
-use super::{Camera3857, MeshLevel, NativeView, Point, TileMesh, camera};
+use super::{Camera3857, MeshLevel, NativeView, Point, TileMesh};
 use rg_core::Rect;
+use rg_core::mercator::{WORLD, extend, touches};
 use std::collections::{BTreeMap, BTreeSet};
 
 const GRID: usize = 128;
@@ -512,11 +513,10 @@ impl OverlapDagBuilder {
         }
         // A periodic copy requires its own coverage proof. Fall back to the
         // normal scheduler when the renderer can draw another world copy.
-        let world = 2. * camera::CAP;
         if view.tiles.iter().any(|m| {
             let b = super::mesh_bounds(m);
-            ((camera.bounds[0] - b[2]) / world).ceil() != 0.
-                || ((camera.bounds[2] - b[0]) / world).floor() != 0.
+            ((camera.bounds[0] - b[2]) / WORLD).ceil() != 0.
+                || ((camera.bounds[2] - b[0]) / WORLD).floor() != 0.
         }) {
             return None;
         }
@@ -525,14 +525,12 @@ impl OverlapDagBuilder {
         for (mesh, &scene) in view.tiles.iter().zip(scenes) {
             let b = super::mesh_bounds(mesh);
             let envelope = bounds.entry(scene).or_insert(b);
-            for axis in 0..2 {
-                envelope[axis] = envelope[axis].min(b[axis]);
-                envelope[axis + 2] = envelope[axis + 2].max(b[axis + 2]);
-            }
+            extend(envelope, [b[0], b[1]]);
+            extend(envelope, [b[2], b[3]]);
         }
         if !bounds
             .iter()
-            .any(|(&s, &a)| bounds.range(..s).any(|(_, &b)| super::touches(a, b)))
+            .any(|(&s, &a)| bounds.range(..s).any(|(_, &b)| touches(a, b)))
         {
             return None;
         }

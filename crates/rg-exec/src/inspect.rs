@@ -7,6 +7,7 @@ use std::f64::consts::FRAC_PI_4;
 use cogzilla_codec::PlanarConfig;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::{CogIndex, TileLocation};
+use rg_core::mercator::{EARTH_RADIUS, WORLD};
 use rg_core::{BlockKey, F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
 use rg_expr::{Expr, Program};
 use rg_format::tile_block_index;
@@ -15,12 +16,7 @@ use rg_plan::{IfdChoice, InputBinding, source_point_to_pixel};
 
 use crate::{CachedBlock, Engine, OutputSpec, QueryProgram, Target};
 
-/// Spherical Web Mercator half-extent (`π · 6378137` m); `EPSG:3857` is periodic in `x` by twice this.
-pub const MERCATOR_CAP: f64 = 20_037_508.342_789_244;
-/// Latitude (degrees) at which spherical Web Mercator reaches `±MERCATOR_CAP`.
-pub const MERCATOR_MAX_LAT: f64 = 85.051_128_779_806_59;
-const WORLD: f64 = 2.0 * MERCATOR_CAP;
-const EARTH_RADIUS: f64 = 6_378_137.0;
+pub use rg_core::mercator::{CAP as MERCATOR_CAP, MAX_LAT as MERCATOR_MAX_LAT};
 /// Pixel-edge samples per raster edge. Polar and UTM edges are curves in Web Mercator, so the
 /// extremes generally lie between the corners.
 const EDGE_SAMPLES: u32 = 256;

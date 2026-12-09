@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, TileCoord as XyzTile, tile_bounds_3857};
+use rg_core::mercator::CAP;
 use rg_core::{FetchId, FragToken, PixelFormat, Rect, SourceId, TileCoord, WorkBudget};
 use rg_exec::{
     Action, Config, DrainPolicy, Engine, OutputSpec, QuerySpec, QueryStats, ResponseMeta,
@@ -902,8 +903,7 @@ pub extern "C" fn rg_submit_viewport_3857_rgb(
             return 0;
         }
     };
-    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
-    if min_y >= ORIGIN_SHIFT || max_y <= -ORIGIN_SHIFT {
+    if min_y >= CAP || max_y <= -CAP {
         h.last_error = "viewport Y completely outside Web Mercator domain".to_string();
         return 0;
     }
@@ -1199,8 +1199,7 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
     };
 
     // Keep exact unclamped bounds in dst_affine so partial polar viewports never stretch vertically!
-    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
-    if min_y >= ORIGIN_SHIFT || max_y <= -ORIGIN_SHIFT {
+    if min_y >= CAP || max_y <= -CAP {
         h.last_error = "viewport Y completely outside Web Mercator domain".to_string();
         return 0;
     }

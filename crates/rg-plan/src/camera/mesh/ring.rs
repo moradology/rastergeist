@@ -150,7 +150,7 @@ impl PolarRing {
                 .map(|p| p[1])
                 .sum::<f64>()
                 .atan2(poly.iter().map(|p| p[0]).sum::<f64>());
-            let theta = poly.map(|p| near(p[1].atan2(p[0]), reference, TAU) / da);
+            let theta = poly.map(|p| wrap_near(p[1].atan2(p[0]), reference, TAU) / da);
             (
                 theta.into_iter().fold(f64::INFINITY, f64::min).floor() as i64,
                 theta.into_iter().fold(f64::NEG_INFINITY, f64::max).ceil() as i64,
