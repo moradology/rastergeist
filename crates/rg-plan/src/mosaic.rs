@@ -719,7 +719,7 @@ impl MosaicLayout {
         }
         let mut grids = BTreeMap::new();
         let mut levels = BTreeMap::new();
-        let mut plan = Plan::row_plan(Rect::new(0, 0, 0, 0));
+        let mut plan = PlanBuilder::default();
         let mut coarse_units = 0;
         for stage in 0..2 {
             loop {
@@ -755,9 +755,9 @@ impl MosaicLayout {
                         r,
                         (r.x0, r.y0),
                         rows.max(1),
-                        (mode == NativeTileMode::Display).then_some(format),
+                        format,
                         arena,
-                        Some(t),
+                        mode.unit_kind(t),
                     )?;
                 }
                 if !progress {
@@ -768,6 +768,7 @@ impl MosaicLayout {
                 coarse_units = plan.units.len();
             }
         }
+        let plan = plan.finish(Rect::new(0, 0, 0, 0), PlanKind::Native);
         Ok((plan, coarse_units))
     }
 }

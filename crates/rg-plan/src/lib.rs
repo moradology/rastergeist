@@ -115,16 +115,35 @@ pub struct ReprojTarget {
 }
 
 /// Dependency of an output unit on a specific row range `[row_start, row_end)` inside a source block.
+///
+/// Field meaning depends on the owning unit's [`UnitKind`]:
+///
+/// - **Aligned** ([`UnitKind::Aligned`] and [`UnitKind::Native`]): source pixels map 1:1 onto
+///   output pixels. There is at most one dep per input slot (none for a sparse block).
+/// - **Warped** ([`UnitKind::Warped`]): the block is one of possibly several that cover an
+///   input's [`UnitInputWarp::src_rect`], which execution copies into a window and resamples.
+///
+/// In both cases the unit can run once the block has decoded `row_end` rows.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockDep {
+    /// Expression input slot this dependency feeds.
     pub input_idx: u8,
     pub block: BlockKey,
+    /// Aligned: block-local column of the unit's leftmost output pixel.
+    /// Warped: unused, always 0.
     pub tile_x_off: u32,
+    /// First required block-local row. Aligned: the source row of output row 0, with later
+    /// output rows following consecutively. Warped: first row overlapping `src_rect`
+    /// (window assembly does not read it; it clips by `block_origin_*` and `src_rect`).
     pub row_start: u32,
+    /// Exclusive end of the required block-local rows. Aligned: `row_start` plus the unit
+    /// height. Warped: last row overlapping `src_rect`, plus one.
     pub row_end: u32,
+    /// Sample index of the band within a pixel (0 for planar sources).
     pub band_offset: u16,
-    /// Block's top-left pixel origin in source IFD coordinates (used for reprojected window assembly).
+    /// Block's left pixel column in source IFD coordinates. Read only for warped units.
     pub block_origin_x: u32,
+    /// Block's top pixel row in source IFD coordinates. Read only for warped units.
     pub block_origin_y: u32,
 }
 
@@ -151,6 +170,28 @@ pub struct ReprojPlanMeta {
     pub resolved_ifds: Vec<u16>,
 }
 
+/// Whether a native tile strip is emitted or only counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeOutput {
+    Display,
+    /// The texture is already resident: evaluate for analytics, write no output.
+    HistogramOnly,
+}
+
+/// How a unit reads its inputs and what it produces.
+#[derive(Debug, Clone)]
+pub enum UnitKind {
+    /// Zero-copy streaming over source rows into a window fragment.
+    Aligned,
+    /// A row strip of one native tile, read the same way as `Aligned`.
+    Native {
+        tile: NativeTileSpec,
+        output: NativeOutput,
+    },
+    /// Reprojected: resample one source window per input.
+    Warped(Vec<UnitInputWarp>),
+}
+
 /// One schedulable output rectangle.
 #[derive(Debug, Clone)]
 pub struct PlannedUnit {
@@ -161,15 +202,29 @@ pub struct PlannedUnit {
     pub output_rect: Rect,
     /// Exact block-row dependencies.
     pub deps: Vec<BlockDep>,
-    pub native_tile: Option<NativeTileSpec>,
-    pub histogram_only: bool,
-    /// Present for reprojected/warped units; `None` for aligned zero-copy streaming units.
-    pub warps: Option<Vec<UnitInputWarp>>,
+    pub kind: UnitKind,
 }
 
 impl PlannedUnit {
+    pub fn native_tile(&self) -> Option<NativeTileSpec> {
+        match self.kind {
+            UnitKind::Native { tile, .. } => Some(tile),
+            UnitKind::Aligned | UnitKind::Warped(_) => None,
+        }
+    }
+
+    pub fn histogram_only(&self) -> bool {
+        matches!(
+            self.kind,
+            UnitKind::Native {
+                output: NativeOutput::HistogramOnly,
+                ..
+            }
+        )
+    }
+
     pub fn output_bytes(&self, format: PixelFormat) -> usize {
-        if self.histogram_only {
+        if self.histogram_only() {
             0
         } else {
             self.output_rect.area() as usize * format.bytes_per_pixel()
@@ -308,6 +363,19 @@ fn overview_levels(grids: &SourceGrids) -> Vec<(f64, u16)> {
     levels
 }
 
+/// Which builder produced a plan, with any plan-wide execution context.
+#[derive(Debug, Clone)]
+// One per plan, so boxing the reprojection context would save nothing worthwhile.
+#[allow(clippy::large_enum_variant)]
+pub enum PlanKind {
+    /// Aligned window rows (also the empty probe plan).
+    Rows,
+    /// Native tile strips, single-scene or mosaic.
+    Native,
+    /// Warped units; the context enables on-the-fly coordinate grid evaluation in `rg-exec`.
+    Reprojected(ReprojPlanMeta),
+}
+
 /// Static bipartite execution plan (`blocks <-> units`) with exact liveness.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -316,8 +384,7 @@ pub struct Plan {
     pub blocks: BTreeMap<BlockKey, PlannedBlock>,
     /// Reverse index: `block -> list of UnitIds waiting on it`.
     pub block_to_units: BTreeMap<BlockKey, Vec<UnitId>>,
-    /// Present for reprojected plans; enables on-the-fly coordinate grid evaluation in `rg-exec`.
-    pub reproj_meta: Option<ReprojPlanMeta>,
+    pub kind: PlanKind,
 }
 
 /// Compute footprints before narrowing to wasm32 pointer-sized arithmetic.
@@ -439,7 +506,7 @@ impl Plan {
         let ty0 = clamped.y0 / th;
         let ty1 = clamped.y1.div_ceil(th);
 
-        let mut plan = Self::row_plan(clamped);
+        let mut plan = PlanBuilder::default();
         for ty in ty0..ty1 {
             for tx in tx0..tx1 {
                 let tile_rect = Rect::new(
@@ -460,27 +527,96 @@ impl Plan {
                     vis,
                     (clamped.x0, clamped.y0),
                     band_h,
-                    Some(format),
+                    format,
                     arena_budget,
-                    None,
+                    UnitKind::Aligned,
                 )?;
             }
         }
-        Ok(plan)
+        Ok(plan.finish(clamped, PlanKind::Rows))
     }
 
     /// A plan with no units or blocks (metadata-only probes complete as soon as headers load).
     pub fn empty() -> Self {
-        Self::row_plan(Rect::new(0, 0, 0, 0))
+        PlanBuilder::default().finish(Rect::new(0, 0, 0, 0), PlanKind::Rows)
+    }
+}
+
+/// Accumulates units and their block liveness. Each unit is a run of
+/// [`Self::register`] calls closed by [`Self::finish_unit`].
+#[derive(Default)]
+struct PlanBuilder {
+    units: Vec<PlannedUnit>,
+    blocks: BTreeMap<BlockKey, PlannedBlock>,
+    block_to_units: BTreeMap<BlockKey, Vec<UnitId>>,
+    /// Dependencies of the open unit.
+    deps: Vec<BlockDep>,
+    /// Distinct blocks of the open unit, and their total decoded size.
+    seen_in_unit: BTreeSet<BlockKey>,
+    unit_block_bytes: u128,
+}
+
+impl PlanBuilder {
+    /// Add `dep` to the open unit. Liveness and footprint count each physical block once
+    /// per unit, even when several input slots read it.
+    fn register(&mut self, dep: BlockDep, offset: u64, compressed_len: u32, spec: BlockSpec) {
+        let key = dep.block;
+        let order_idx = self.units.len();
+        let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
+            key,
+            offset,
+            compressed_len,
+            spec,
+            total_uses: 0,
+            use_positions: Vec::new(),
+        });
+        if self.seen_in_unit.insert(key) {
+            pb.total_uses += 1;
+            pb.use_positions.push(order_idx);
+            self.block_to_units
+                .entry(key)
+                .or_default()
+                .push(UnitId(order_idx as u32));
+            self.unit_block_bytes += decoded_bytes(spec);
+        }
+        self.deps.push(dep);
     }
 
-    fn row_plan(window: Rect) -> Self {
-        Self {
+    /// Close the open unit, rejecting it if it cannot fit in the arena on its own.
+    fn finish_unit(
+        &mut self,
+        output_rect: Rect,
+        kind: UnitKind,
+        format: PixelFormat,
+        arena_budget: usize,
+    ) -> Result<(), PlanError> {
+        let order_idx = self.units.len();
+        let unit = PlannedUnit {
+            id: UnitId(order_idx as u32),
+            order_idx,
+            output_rect,
+            deps: std::mem::take(&mut self.deps),
+            kind,
+        };
+        check_footprint(
+            self.unit_block_bytes,
+            output_rect,
+            (!unit.histogram_only()).then_some(format),
+            arena_budget,
+        )?;
+        self.seen_in_unit.clear();
+        self.unit_block_bytes = 0;
+        self.units.push(unit);
+        Ok(())
+    }
+
+    fn finish(self, window: Rect, kind: PlanKind) -> Plan {
+        Plan {
             window,
-            units: Vec::new(),
-            blocks: BTreeMap::new(),
-            block_to_units: BTreeMap::new(),
-            reproj_meta: None,
+            units: self.units,
+            blocks: self.blocks,
+            block_to_units: self.block_to_units,
+            kind,
         }
     }
 
@@ -493,27 +629,21 @@ impl Plan {
         vis: Rect,
         origin: (u32, u32),
         band_h: u32,
-        format: Option<PixelFormat>,
+        format: PixelFormat,
         arena_budget: usize,
-        native_tile: Option<NativeTileSpec>,
+        kind: UnitKind,
     ) -> Result<(), PlanError> {
         let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
         let (tw, th) = (primary.tile_width, primary.tile_height);
         let mut y = vis.y0;
         while y < vis.y1 {
             let y_end = y.saturating_add(band_h).min(vis.y1);
-            let unit_id = UnitId(self.units.len() as u32);
-            let order_idx = self.units.len();
             let out_rect = Rect::new(
                 vis.x0 - origin.0,
                 y - origin.1,
                 vis.x1 - origin.0,
                 y_end - origin.1,
             );
-
-            let mut deps = Vec::with_capacity(inputs.len());
-            let mut min_unit_bytes = 0u128;
-            let mut seen_in_unit = BTreeSet::new();
 
             for (inp_idx, binding) in inputs.iter().enumerate() {
                 let cog = sources
@@ -547,26 +677,11 @@ impl Plan {
                     block_idx,
                     cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
                 );
-                let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
-                    key,
-                    offset,
-                    compressed_len: len,
-                    spec,
-                    total_uses: 0,
-                    use_positions: Vec::new(),
-                });
-                if seen_in_unit.insert(key) {
-                    pb.total_uses += 1;
-                    pb.use_positions.push(order_idx);
-                    self.block_to_units.entry(key).or_default().push(unit_id);
-                    min_unit_bytes += decoded_bytes(spec);
-                }
-
                 let band_offset = match ifd.planar_config {
                     PlanarConfig::Chunky => binding.band,
                     PlanarConfig::Planar => 0,
                 };
-                deps.push(BlockDep {
+                let dep = BlockDep {
                     input_idx: inp_idx as u8,
                     block: key,
                     tile_x_off: vis.x0 - tx * tw,
@@ -575,25 +690,18 @@ impl Plan {
                     band_offset,
                     block_origin_x: tx * tw,
                     block_origin_y: ty * th,
-                });
+                };
+                self.register(dep, offset, len, spec);
             }
 
-            check_footprint(min_unit_bytes, out_rect, format, arena_budget)?;
-
-            self.units.push(PlannedUnit {
-                id: unit_id,
-                order_idx,
-                output_rect: out_rect,
-                deps,
-                warps: None,
-                native_tile,
-                histogram_only: format.is_none(),
-            });
+            self.finish_unit(out_rect, kind.clone(), format, arena_budget)?;
             y = y_end;
         }
         Ok(())
     }
+}
 
+impl Plan {
     /// Build a static bipartite plan with full CRS reprojection using `cogzilla-proj::fill_adaptive_grid`.
     ///
     /// - Resolves `IfdChoice::Auto` per input via CRS-agnostic Jacobian overview selection.
@@ -736,9 +844,7 @@ impl Plan {
                 .collect::<Result<_, _>>()?,
             resolved_ifds: resolved_ifds.to_vec(),
         };
-        let mut units: Vec<PlannedUnit> = Vec::new();
-        let mut blocks: BTreeMap<BlockKey, PlannedBlock> = BTreeMap::new();
-        let mut block_to_units: BTreeMap<BlockKey, Vec<UnitId>> = BTreeMap::new();
+        let mut plan = PlanBuilder::default();
 
         // Reusable scratch u/v buffers for bounds discovery (never stored on PlannedUnit!).
         let max_px = (patch as usize) * (patch as usize);
@@ -758,13 +864,7 @@ impl Plan {
                 let uw = out_rect.width() as usize;
                 let uh = out_rect.height() as usize;
 
-                let unit_id = UnitId(units.len() as u32);
-                let order_idx = units.len();
-
-                let mut deps: Vec<BlockDep> = Vec::new();
                 let mut warps: Vec<UnitInputWarp> = Vec::with_capacity(inputs.len());
-                let mut min_unit_bytes = 0u128;
-                let mut seen_in_unit = BTreeSet::new();
 
                 for (inp_idx, binding) in inputs.iter().enumerate() {
                     let ifd_idx = resolved_ifds[inp_idx];
@@ -826,27 +926,12 @@ impl Plan {
                                     block_idx,
                                     cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
                                 );
-                                let pb = blocks.entry(key).or_insert_with(|| PlannedBlock {
-                                    key,
-                                    offset,
-                                    compressed_len: len,
-                                    spec,
-                                    total_uses: 0,
-                                    use_positions: Vec::new(),
-                                });
-                                if seen_in_unit.insert(key) {
-                                    pb.total_uses += 1;
-                                    pb.use_positions.push(order_idx);
-                                    block_to_units.entry(key).or_default().push(unit_id);
-                                    min_unit_bytes += decoded_bytes(spec);
-                                }
-
                                 let block_y0 = ty * th;
                                 let row_start = src_rect.y0.saturating_sub(block_y0);
                                 let row_end =
                                     (src_rect.y1.saturating_sub(block_y0)).min(spec.height);
 
-                                deps.push(BlockDep {
+                                let dep = BlockDep {
                                     input_idx: inp_idx as u8,
                                     block: key,
                                     tile_x_off: 0,
@@ -855,7 +940,8 @@ impl Plan {
                                     band_offset,
                                     block_origin_x: tx * tw,
                                     block_origin_y: block_y0,
-                                });
+                                };
+                                plan.register(dep, offset, len, spec);
                             }
                         }
                     }
@@ -868,27 +954,14 @@ impl Plan {
                     });
                 }
 
-                check_footprint(min_unit_bytes, out_rect, Some(format), arena_budget)?;
-
-                units.push(PlannedUnit {
-                    id: unit_id,
-                    order_idx,
-                    output_rect: out_rect,
-                    deps,
-                    native_tile: None,
-                    histogram_only: false,
-                    warps: Some(warps),
-                });
+                plan.finish_unit(out_rect, UnitKind::Warped(warps), format, arena_budget)?;
             }
         }
 
-        Ok(Self {
-            window: Rect::new(0, 0, target.width, target.height),
-            units,
-            blocks,
-            block_to_units,
-            reproj_meta: Some(meta),
-        })
+        Ok(plan.finish(
+            Rect::new(0, 0, target.width, target.height),
+            PlanKind::Reprojected(meta),
+        ))
     }
 
     /// Offline Belady's MIN simulation over `π`: predicts exact peak decoded bytes and refetches

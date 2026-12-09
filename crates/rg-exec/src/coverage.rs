@@ -128,11 +128,11 @@ impl MosaicFrontier {
         // no validity evidence. They are always runnable and never skipped.
         let mut ready = BTreeSet::new();
         for (idx, unit) in plan.units.iter().enumerate() {
-            let tile = unit.native_tile?.tile_id as usize;
+            let tile = unit.native_tile()?.tile_id as usize;
             if idx != unit.order_idx || tile >= n {
                 return None;
             }
-            if unit.histogram_only {
+            if unit.histogram_only() {
                 ready.insert(idx);
                 continue;
             }
@@ -442,7 +442,8 @@ mod tests {
     use super::*;
     use rg_core::UnitId;
     use rg_plan::{
-        Camera3857, MeshLevel, MeshVertex, NativeTileSpec, NativeView, PlannedUnit, TileMesh,
+        Camera3857, MeshLevel, MeshVertex, NativeOutput, NativeTileSpec, NativeView, PlanKind,
+        PlannedUnit, TileMesh, UnitKind,
     };
 
     const VALID: [u8; 4] = r32ui::encode(0.).to_le_bytes();
@@ -492,7 +493,7 @@ mod tests {
             units: vec![],
             blocks: BTreeMap::new(),
             block_to_units: BTreeMap::new(),
-            reproj_meta: None,
+            kind: PlanKind::Native,
         };
         for (id, [x, y, right, top]) in rects.into_iter().enumerate() {
             let (w, h) = (right - x, top - y);
@@ -532,9 +533,10 @@ mod tests {
                     order_idx: i,
                     output_rect: Rect::new(0, row, w as u32, row + rows),
                     deps: vec![],
-                    native_tile: Some(tile),
-                    histogram_only: false,
-                    warps: None,
+                    kind: UnitKind::Native {
+                        tile,
+                        output: NativeOutput::Display,
+                    },
                 });
             }
         }
@@ -643,6 +645,15 @@ mod tests {
         assert!(!f.dag.successors[4].contains(&3));
     }
 
+    fn make_histogram_only(units: &mut [PlannedUnit]) {
+        for unit in units {
+            let UnitKind::Native { output, .. } = &mut unit.kind else {
+                panic!("fixture units are native");
+            };
+            *output = NativeOutput::HistogramOnly;
+        }
+    }
+
     #[test]
     fn pinned_analytics_tiles_and_histogram_only_units_never_wait() {
         let fine = MeshLevel::Fine;
@@ -651,9 +662,7 @@ mod tests {
         let f = MosaicFrontier::new(dag.unwrap(), &plan, |t| t == 1, |_| None, 0).unwrap();
         assert!(f.ready.contains(&1) && !f.ready.contains(&0));
         // A resident upper texture streams no validity: tiles under it wait on nothing.
-        for u in &mut plan.units[4..] {
-            u.histogram_only = true;
-        }
+        make_histogram_only(&mut plan.units[4..]);
         let (dag, _) = make_dag(fine, fine, false);
         assert!(MosaicFrontier::new(dag.unwrap(), &plan, |_| false, |_| None, 0).is_none());
     }
@@ -663,9 +672,7 @@ mod tests {
         let fine = MeshLevel::Fine;
         let (_, mut plan) = make_dag(fine, fine, false);
         // The top texture is resident: it only feeds analytics in this query.
-        for u in &mut plan.units[4..] {
-            u.histogram_only = true;
-        }
+        make_histogram_only(&mut plan.units[4..]);
         let (dag, _) = make_dag(fine, fine, false);
         let known = |t| (t == 4).then_some(None);
         let mut f = MosaicFrontier::new(dag.unwrap(), &plan, |_| false, known, 0).unwrap();

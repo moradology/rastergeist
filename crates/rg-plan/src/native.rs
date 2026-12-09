@@ -116,6 +116,18 @@ pub enum NativeTileMode {
     HistogramOnly,
 }
 
+impl NativeTileMode {
+    /// Unit kind for a scheduled tile; callers drop `Skip` tiles first.
+    pub(super) fn unit_kind(self, tile: NativeTileSpec) -> UnitKind {
+        let output = if self == Self::Display {
+            NativeOutput::Display
+        } else {
+            NativeOutput::HistogramOnly
+        };
+        UnitKind::Native { tile, output }
+    }
+}
+
 impl Plan {
     /// Build one graph across all requested tiles and levels. Output rectangles are tile-local.
     pub fn build_native_rows(
@@ -155,7 +167,7 @@ impl Plan {
         select: impl Fn(&NativeTileSpec) -> NativeTileMode,
     ) -> Result<Self, PlanError> {
         let primary = inputs.first().ok_or(PlanError::NoInputs)?;
-        let mut plan = Self::row_plan(Rect::new(0, 0, 0, 0));
+        let mut plan = PlanBuilder::default();
         let mut grids = None;
         let mut levels = BTreeMap::new();
         let mut ids = BTreeSet::new();
@@ -206,11 +218,11 @@ impl Plan {
                 rect,
                 (x, y),
                 band_rows.max(1),
-                (mode == NativeTileMode::Display).then_some(format),
+                format,
                 arena_budget,
-                Some(tile),
+                mode.unit_kind(tile),
             )?;
         }
-        Ok(plan)
+        Ok(plan.finish(Rect::new(0, 0, 0, 0), PlanKind::Native))
     }
 }

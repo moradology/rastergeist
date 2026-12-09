@@ -19,8 +19,8 @@ use rg_kernel::{
     decode_sample_f64, pack_rgb_rgba8,
 };
 use rg_plan::{
-    ClipMask, InputBinding, MinSimReport, NativeTileMode, OverlapDag, Plan, PlanError,
-    ReprojTarget,
+    ClipMask, InputBinding, MinSimReport, NativeTileMode, OverlapDag, Plan, PlanError, PlanKind,
+    ReprojTarget, UnitKind,
 };
 use thiserror::Error;
 
@@ -995,8 +995,8 @@ impl Engine {
             .filter(|q| q.failed.is_none())
             .flat_map(|q| {
                 q.plan.iter().flat_map(|plan| &plan.units).filter_map(|u| {
-                    let t = u.native_tile?;
-                    (!u.histogram_only
+                    let t = u.native_tile()?;
+                    (!u.histogram_only()
                         && u.output_rect.y1 == t.valid_rect.height()
                         && q.completed_units.contains(&u.id)
                         && u.deps.iter().all(|d| {
@@ -1790,7 +1790,7 @@ impl Engine {
                         .units
                         .iter()
                         .take_while(|u| {
-                            u.native_tile
+                            u.native_tile()
                                 .is_some_and(|t| t.primary_ifd != view.resolved_ifd)
                         })
                         .count();
@@ -1835,7 +1835,7 @@ impl Engine {
                             .units
                             .iter()
                             .take_while(|unit| {
-                                unit.native_tile
+                                unit.native_tile()
                                     .is_some_and(|t| t.primary_ifd != finest.primary_ifd)
                             })
                             .count();
@@ -1893,14 +1893,15 @@ impl Engine {
         self.native_stats.tiles_scheduled = plan
             .units
             .iter()
-            .filter(|u| u.native_tile.is_some() && u.output_rect.y0 == 0)
+            .filter(|u| u.native_tile().is_some() && u.output_rect.y0 == 0)
             .count() as u64;
         q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
-        q.stats.resolved_ifd = plan
-            .reproj_meta
-            .as_ref()
-            .and_then(|m| m.resolved_ifds.first().copied())
+        let reprojected_ifd = match &plan.kind {
+            PlanKind::Reprojected(meta) => meta.resolved_ifds.first().copied(),
+            PlanKind::Rows | PlanKind::Native => None,
+        };
+        q.stats.resolved_ifd = reprojected_ifd
             .unwrap_or_else(|| q.inputs.first().map_or(0, |i| i.ifd));
         // GPU-resident and off-screen tiles have no plan units. Keep a
         // sparse index of physical IFD transitions for those gaps too.
@@ -2321,7 +2322,7 @@ impl Engine {
                     index,
                     unit.id,
                     unit.order_idx,
-                    unit.native_tile
+                    unit.native_tile()
                         .filter(|_| q.prioritize_levels)
                         .map(|t| t.primary_ifd),
                     missing,
@@ -2950,8 +2951,8 @@ impl Engine {
         let q = self.query.as_mut()?;
         q.ready_queue.pop_front();
         let unit = &q.plan.as_ref()?.units[unit_id.0 as usize];
-        let tile = unit.native_tile;
-        let histogram_only = unit.histogram_only;
+        let tile = unit.native_tile();
+        let histogram_only = unit.histogram_only();
         let mut strip = tile
             .filter(|_| !histogram_only)
             .map(|_| StripData::new(out_size));
@@ -3043,11 +3044,11 @@ impl Engine {
                 }
             };
 
-            if let Some(ref warps) = unit.warps {
+            if let (PlanKind::Reprojected(meta), UnitKind::Warped(warps)) = (&plan.kind, &unit.kind)
+            {
                 // Reprojected path: assemble halo-padded SourceWindow per input, compute
                 // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
                 // viewport-sized warp arrays!), resample rows, and feed into the 256-lane SIMD VM.
-                let meta = plan.reproj_meta.as_ref().expect("reprojected plan must have reproj_meta");
                 let mut windows: Vec<SourceWindow> = Vec::with_capacity(warps.len());
                 for warp in warps {
                     let sw = warp.src_rect.width() as usize;
@@ -3232,6 +3233,7 @@ impl Engine {
                     }
                 }
             } else {
+                debug_assert!(!matches!(unit.kind, UnitKind::Warped(_)));
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
                 let mut row_views = vec![RowView::Invalid; q.inputs.len()];
                 // A full-width strip has no gaps between source rows. Bind and evaluate
