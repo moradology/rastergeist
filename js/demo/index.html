@@ -51,6 +51,15 @@
       font-weight: 600;
     }
     .sub { margin: 4px 0 0; font-size: 0.8rem; color: var(--muted); line-height: 1.4; }
+    .demo-nav { display: flex; flex-wrap: wrap; gap: 4px; }
+    .demo-nav a {
+      flex: 1 1 auto; text-align: center; text-decoration: none;
+      font-size: 0.72rem; font-weight: 600; padding: 5px 7px; border-radius: 6px;
+      color: var(--muted); background: #0b101b; border: 1px solid var(--border);
+      transition: color .15s, border-color .15s, background .15s;
+    }
+    .demo-nav a:hover { color: var(--text); border-color: rgba(148,163,184,0.45); }
+    .demo-nav a[aria-current="page"] { color: var(--accent); background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); }
     label { display: block; font-size: 0.75rem; color: var(--muted); margin-bottom: 5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
     select, button, input {
       width: 100%;
@@ -135,6 +144,13 @@
       <h1>Rastergeist <span class="badge">WASM SIMD128</span></h1>
       <p class="sub">Sans-IO streaming raster engine. Push-incremental DEFLATE/Zstd + 256-lane SIMD VM + Belady MIN arena. Zero <code>wasm-bindgen</code>.</p>
     </div>
+
+    <nav class="demo-nav" aria-label="Demos">
+      <a href="./map.html">TMS Map</a>
+      <a href="./stac-mosaic.html">STAC Mosaic</a>
+      <a href="./maplibre.html">MapLibre</a>
+      <a href="./stream.html" aria-current="page">Stream</a>
+    </nav>
 
     <div>
       <label for="dataset">Dataset</label>

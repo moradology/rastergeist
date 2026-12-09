@@ -34,6 +34,15 @@
     .hdr { display: flex; align-items: center; justify-content: space-between; }
     .hdr h1 { margin: 0; font-size: 1.05rem; letter-spacing: -0.02em; }
     .badge { font-size: 0.66rem; padding: 2px 7px; border-radius: 999px; background: rgba(56,189,248,0.16); color: var(--accent); font-weight: 600; }
+    .demo-nav { display: flex; flex-wrap: wrap; gap: 4px; }
+    .demo-nav a {
+      flex: 1 1 auto; text-align: center; text-decoration: none;
+      font-size: 0.7rem; font-weight: 600; padding: 4px 7px; border-radius: 6px;
+      color: var(--muted); background: #0b101b; border: 1px solid var(--border);
+      transition: color .15s, border-color .15s, background .15s;
+    }
+    .demo-nav a:hover { color: var(--text); border-color: rgba(148,163,184,0.45); }
+    .demo-nav a[aria-current="page"] { color: var(--accent); background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); }
     label { display: block; font-size: 0.68rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; margin-bottom: 4px; }
     input, select, button {
       width: 100%; padding: 7px 9px; border-radius: 7px;
@@ -98,6 +107,12 @@
         <h1>Rastergeist TMS</h1>
         <span class="badge" id="codec">EPSG:3857</span>
       </div>
+      <nav class="demo-nav" aria-label="Demos">
+        <a href="./map.html" aria-current="page">TMS Map</a>
+        <a href="./stac-mosaic.html">STAC Mosaic</a>
+        <a href="./maplibre.html">MapLibre</a>
+        <a href="./stream.html">Stream</a>
+      </nav>
 
       <div class="modes" role="group" aria-label="Mode (M)">
         <button id="native" aria-pressed="true">Native Mesh · GPU</button>

@@ -51,6 +51,15 @@
     .badge.utm-a { background: rgba(56,189,248,0.18); color: #38bdf8; }
     .badge.utm-b { background: rgba(167,139,250,0.20); color: #c4b5fd; }
     .badge.utm-c { background: rgba(52,211,153,0.18); color: #34d399; }
+    .demo-nav { display: flex; flex-wrap: wrap; gap: 4px; }
+    .demo-nav a {
+      flex: 1 1 auto; text-align: center; text-decoration: none;
+      font-size: 0.7rem; font-weight: 600; padding: 4px 7px; border-radius: 6px;
+      color: var(--muted); background: #0b101b; border: 1px solid var(--border);
+      transition: color .15s, border-color .15s, background .15s;
+    }
+    .demo-nav a:hover { color: var(--text); border-color: rgba(148,163,184,0.45); }
+    .demo-nav a[aria-current="page"] { color: var(--accent); background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); }
     label {
       display: flex; align-items: center; justify-content: space-between;
       font-size: 0.68rem; color: var(--muted); text-transform: uppercase;
@@ -170,6 +179,12 @@
         <h1>STAC → Multi-COG Mosaic</h1>
         <span class="badge" id="crsBadge">Earth Search v1</span>
       </div>
+      <nav class="demo-nav" aria-label="Demos">
+        <a href="./map.html">TMS Map</a>
+        <a href="./stac-mosaic.html" aria-current="page">STAC Mosaic</a>
+        <a href="./maplibre.html">MapLibre</a>
+        <a href="./stream.html">Stream</a>
+      </nav>
 
       <div>
         <label for="jumpPreset">Global Jump (Lazy Sentinel-2 L2A)</label>
