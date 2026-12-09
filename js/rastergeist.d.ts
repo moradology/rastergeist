@@ -111,7 +111,12 @@ export interface FitCameraOptions {
 /** Camera framing EPSG:3857 `bounds` (e.g. a `probe()` footprint). Throws `RangeError` on empty bounds. */
 export declare function fitCamera(bounds: Bounds3857, width: number, height: number, opts?: FitCameraOptions): Camera;
 
-/** Max source URLs (bands) per layer. */
+/**
+ * Max source URLs (bands) per layer or mosaic scene. This is the client's UX cap. The engine's
+ * hard caps live in one place, `rg-session`'s `limits` (read by the worker through
+ * `Cmd::Limits`): 256 scenes per mosaic, 256 inputs per scene, 4096 inputs per mosaic. The UX
+ * cap is deliberately tighter; it is never looser than the engine's.
+ */
 export declare const MAX_SOURCES: 16;
 /**
  * Parse comma-separated http(s) COG URLs (or an array), one per band. Relative URLs resolve
@@ -211,7 +216,7 @@ export type MosaicScene =
   | string
   | (SourceInput & { bounds3857?: Bounds3857 })
   | { inputs: SourceInput[]; bounds3857?: Bounds3857 };
-/** Max scenes per mosaic. */
+/** Max scenes per mosaic; equals the engine's hard cap (`MAX_SCENES` in `rg-session`). */
 export declare const MAX_MOSAIC_SCENES: 256;
 /** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
 export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
@@ -683,3 +688,20 @@ export declare class RastergeistClient {
   /** Idempotent: terminates the worker, rejects pending promises, drops listeners. */
   dispose(): void;
 }
+
+/*
+ * Engine ABI notes (worker <-> WASM; see `host/abi.js`)
+ *
+ * The worker talks to the engine through two control-plane exports, `rg_command` (one binary
+ * `Cmd` in, binary events out) and `rg_poll` (one tagged `PollRecord` out), plus a handful of
+ * direct data-plane exports (`rg_alloc`/`rg_free`, `rg_ingest_bytes`, `rg_release_frag`,
+ * `rg_fragment_ptr`/`rg_fragment_len`, `rg_view_ptr`/`rg_view_len`). Source ids and origin ids
+ * are assigned by the engine (`ResolveSource` / `ResolveOrigin`); hosts keep no registry.
+ *
+ * Fragment ownership (`unreleased_frags`): every `emit` / `strip` poll record hands the host
+ * one pooled buffer named by its `token`. The bytes stay readable until the host calls
+ * `rg_release_frag(token)`, which must happen exactly once per record, including after upload
+ * errors and for records of already superseded queries. An unreleased fragment stays pinned
+ * (and counts against the arena) until the engine is freed. The `view` (manifest) buffer is
+ * replaced by the next `view` record and needs no release.
+ */

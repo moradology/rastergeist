@@ -122,7 +122,7 @@ const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.ti
 /**
  * Boot the worker with a mock GL, frame clock and range server.
  * `heavyMs` makes every CPU-budgeted engine call (rg_poll with a nonzero
- * budget, rg_ingest_bytes) advance the clock, simulating expensive decoding;
+ * work budget, rg_ingest_bytes) advance the clock, simulating expensive decoding;
  * `serve(start, end, signal)` may replace the default 206 response.
  */
 async function worker(t, { heavyMs = 0, serve } = {}) {
@@ -159,9 +159,9 @@ async function worker(t, { heavyMs = 0, serve } = {}) {
     t.mock.method(WebAssembly, "instantiateStreaming", async (...args) => {
       const { instance, module } = await instantiate(...args);
       const ex = { ...instance.exports };
-      ex.rg_poll = (handle, budget) => {
-        if (budget > 0n) g.now += heavyMs;
-        return instance.exports.rg_poll(handle, budget);
+      ex.rg_poll = (handle, budgetBytes, budgetWork, ...rest) => {
+        if (budgetWork > 0n) g.now += heavyMs;
+        return instance.exports.rg_poll(handle, budgetBytes, budgetWork, ...rest);
       };
       ex.rg_ingest_bytes = (...a) => {
         g.now += heavyMs;

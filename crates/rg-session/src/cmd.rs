@@ -45,6 +45,34 @@ pub struct Inspection {
     pub rgb: bool,
 }
 
+/// Per-query settings carried by [`Cmd::SubmitWith`]. Nothing persists on the session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubmitOptions {
+    /// Viewport analytics `(min, max, num_bins)` for native camera / mosaic queries;
+    /// `None` or `num_bins == 0` disables them.
+    pub native_histogram: Option<(f32, f32, u32)>,
+    /// A 1024-byte RGBA8 LUT that `ramp = 6` selects (viewport queries); other lengths are
+    /// ignored.
+    pub custom_palette: Option<Vec<u8>>,
+}
+
+/// Data answered by a read-only or registry [`Cmd`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Source(SourceId),
+    Origin(u32),
+    Url(Option<String>),
+    Limits(crate::Limits),
+    SourceBounds(Option<[f64; 6]>),
+    NativeStats([u64; 12]),
+    Arena { used: u64, peak: u64 },
+    CompletedNativeTiles(Vec<u32>),
+    SketchSummary(Option<[f64; 10]>),
+    SketchRebin(Option<Vec<u32>>),
+    RampLut(Option<Box<[u8; 1024]>>),
+    ForegroundBytes(u64),
+}
+
 /// Result of applying a [`Cmd`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -55,6 +83,8 @@ pub enum Event {
     /// The command was refused (validation, IR compile, range contract, ...). Nothing was
     /// submitted and no run table entry was created or disturbed.
     Rejected { error: String },
+    /// Answer to a registry or read-only command.
+    Reply(Reply),
     /// Answer to [`Cmd::Inspect`]; `None` when outside the footprint or not resident.
     Inspected(Option<Inspection>),
 }
@@ -190,14 +220,6 @@ pub enum Cmd {
         streaming_band_rows: u32,
     },
     SetNativeGpuBudget(u64),
-    /// `num_bins == 0` disables viewport analytics.
-    SetNativeHistogram {
-        min: f32,
-        max: f32,
-        num_bins: u32,
-    },
-    /// A 1024-byte RGBA8 LUT selects `ramp = 6`; anything else clears it.
-    SetCustomPalette(Option<Vec<u8>>),
     /// Associate `source` with `origin`. `connections == 0` is multiplexed HTTP/2+.
     SetTransport {
         source: SourceId,
@@ -222,6 +244,17 @@ pub enum Cmd {
         multiplexed: bool,
     },
     SetDrainingEnabled(bool),
+    /// Stable id for `(url, revision)`; a new revision of a URL is a new source.
+    ResolveSource {
+        url: String,
+        revision: String,
+    },
+    /// Stable id (from 1) for an origin string such as `https://host:443`.
+    ResolveOrigin(String),
+    /// The URL a `SourceId` was resolved from.
+    SourceUrl(SourceId),
+    /// The engine's input-count limits (see [`crate::Limits`]).
+    Limits,
     /// Install an already parsed TIFF index for `source`.
     RegisterSource {
         source: SourceId,
@@ -230,6 +263,8 @@ pub enum Cmd {
 
     // ---- query lifecycle -----------------------------------------------------------
     Submit(Submit),
+    /// `Submit` with per-query settings (they apply to this query only).
+    SubmitWith(Submit, SubmitOptions),
     /// Cancel the active run, keeping completed blocks warm.
     CancelActive,
     /// Cancel `query` if it is the running run; otherwise a no-op.
@@ -240,6 +275,31 @@ pub enum Cmd {
     Inspect {
         x: f64,
         y: f64,
+    },
+
+    // ---- read-only queries ---------------------------------------------------------
+    /// `[min_x, min_y, max_x, max_y, width, height]` of a source footprint.
+    SourceBounds(SourceId),
+    NativeStats,
+    ArenaStats,
+    /// Query-local tile ids safe to retain after interrupting a native generation; at most
+    /// `cap` are returned.
+    CompletedNativeTiles {
+        cap: u32,
+    },
+    SketchSummary(QueryId),
+    SketchRebin {
+        query: QueryId,
+        vmin: f32,
+        vmax: f32,
+        bins: u32,
+    },
+    /// 1024-byte RGBA8 LUT of a built-in ramp (0..=5).
+    RampLut(u32),
+    /// Bytes at the current fetch cursor attributable to the active query.
+    ForegroundBytes {
+        fetch: FetchId,
+        len: u64,
     },
 
     // ---- host I/O ------------------------------------------------------------------

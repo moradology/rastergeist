@@ -1,0 +1,130 @@
+// The rg_command / rg_poll ABI against the real WASM engine: registry, limits, per-query
+// submit options, error reporting and the data-plane helpers.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { Abi, AbiError, POLL } from "../host/abi.js";
+import { compileFormula } from "../../dist/host/expr.js";
+
+const bytes = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url));
+const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const wasm = instance.exports;
+const ir = compileFormula("b0", { b0: 0 });
+
+function engine(t) {
+  const abi = new Abi(wasm, wasm.rg_engine_new(1 << 24, 8));
+  t.after(() => wasm.rg_engine_free(abi.handle));
+  return abi;
+}
+
+test("the registry assigns stable source and origin ids and remembers URLs", (t) => {
+  const abi = engine(t);
+  const a = abi.resolveSource("https://x/a.tif", undefined);
+  const b = abi.resolveSource("https://x/b.tif", undefined);
+  assert.deepEqual([a, b], [1, 2]);
+  assert.equal(abi.resolveSource("https://x/a.tif", undefined), a);
+  assert.notEqual(abi.resolveSource("https://x/a.tif", "v2"), a, "a new revision is a new source");
+  assert.equal(abi.sourceUrl(b), "https://x/b.tif");
+  assert.equal(abi.sourceUrl(99), undefined);
+  assert.deepEqual([abi.resolveOrigin("https://x"), abi.resolveOrigin("https://y"), abi.resolveOrigin("https://x")], [1, 2, 1]);
+});
+
+test("limits come from the engine and the engine enforces them", (t) => {
+  const abi = engine(t);
+  const limits = abi.limits();
+  assert.deepEqual(limits, {
+    maxScenes: 256, maxInputsPerScene: 256, maxMosaicInputs: 4096, maxBindings: 256, maxProbeSources: 256,
+  });
+  const tooMany = limits.maxMosaicInputs + 1;
+  assert.throws(() => abi.submit("nativeMosaic", {
+    bindings: Array.from({ length: tooMany }, (_, i) => [1 + i, 0]).flat(),
+    counts: Array(17).fill(limits.maxInputsPerScene), nScenes: 17, envelopes: null,
+    bounds: [0, 0, 1, 1], width: 1, height: 1, ir, have: [],
+  }), (e) => e instanceof AbiError && e.message === "invalid mosaic size");
+  assert.throws(() => abi.submit("probe", { sources: [] }), /probe needs 1\.\.=256 source IDs/);
+});
+
+test("rejections carry their own message and leave the engine usable", (t) => {
+  const abi = engine(t);
+  const bad = (irBytes) => () => abi.submit("ir", {
+    sources: null, numInputs: 1, ifd: 0, window: [0, 0, 1, 1], vmin: 0, vmax: 1, ramp: 0, ir: irBytes,
+  });
+  assert.throws(bad(new Uint8Array([255, 255, 255])), /^AbiError: IR compile error/);
+  assert.throws(bad(new Uint8Array(0)), /empty expression IR/);
+  assert.ok(abi.submit("singleBand", { source: 1, ifd: 0, band: 0, window: [0, 0, 1, 1], vmin: 0, vmax: 1, ramp: 0 }) > 0);
+  assert.ok(abi.poll(0).code >= 0, "the accepted query polls normally");
+});
+
+test("a native camera streams to Done with per-query histogram options", (t) => {
+  const abi = engine(t);
+  const id = abi.resolveSource("https://t/seam.tif", undefined);
+  const qid = abi.submit("nativeCamera", {
+    bindings: [id, 0], bounds: [1016, 1952, 1048, 1984], width: 192, height: 192, ir, have: [],
+  }, { histogram: { min: 0, max: 255, bins: 32 } });
+  const scratch = wasm.rg_alloc(1 << 16);
+  let done = null, strips = 0;
+  for (let i = 0; i < 10_000 && !done; i++) {
+    const rec = abi.poll(1_000_000);
+    switch (rec.code) {
+      case POLL.fetch: {
+        assert.equal(abi.sourceUrl(rec.source), "https://t/seam.tif");
+        const end = Math.min(Number(rec.offset + rec.len), tiff.length);
+        const chunk = tiff.subarray(Number(rec.offset), end);
+        abi.responseBegin(rec.fetchId, 206, rec.offset);
+        for (let at = 0; at < chunk.length; at += 1 << 16) {
+          const part = chunk.subarray(at, at + (1 << 16));
+          new Uint8Array(wasm.memory.buffer, scratch, part.length).set(part);
+          assert.equal(wasm.rg_ingest_bytes(abi.handle, rec.fetchId, scratch, part.length), 0);
+        }
+        abi.fetchEnd(rec.fetchId, true);
+        break;
+      }
+      case POLL.view:
+        assert.equal(abi.view().length, rec.len);
+        break;
+      case POLL.strip: {
+        strips++;
+        assert.equal(rec.query, qid);
+        const ptr = abi.fragmentPtr(rec.token);
+        assert.ok(ptr && wasm.rg_fragment_len(abi.handle, rec.token) === rec.len);
+        abi.releaseFrag(rec.token);
+        assert.equal(wasm.rg_fragment_ptr(abi.handle, rec.token), 0, "released tokens are gone");
+        break;
+      }
+      case POLL.done:
+        done = rec;
+        break;
+      case POLL.idle: case POLL.yield: case POLL.cancel:
+        break;
+      default:
+        assert.fail(`poll ${rec.code}: ${rec.message}`);
+    }
+  }
+  assert.ok(done && strips > 0);
+  assert.equal(done.query, qid);
+  assert.equal(done.histogram.length, 32, "histogram was requested by this submit alone");
+  assert.equal(abi.sketchSummary(qid)[0], 1023);
+  assert.equal(abi.sketchRebin(qid, 0, 255, 64).length, 64);
+  assert.equal(abi.sketchSummary(qid + 100), null);
+  assert.ok(abi.arena().peak >= abi.arena().used);
+  assert.equal(abi.nativeStats().length, 12);
+  // The next submit without options gets no histogram: nothing persisted on the handle.
+  const next = abi.submit("nativeCamera", {
+    bindings: [id, 0], bounds: [1016, 1952, 1048, 1984], width: 64, height: 64, ir, have: [],
+  });
+  assert.ok(next > qid);
+  wasm.rg_free(scratch, 1 << 16);
+});
+
+test("unknown and malformed commands are refused without touching the engine", (t) => {
+  const abi = engine(t);
+  const send = (u8) => {
+    new Uint8Array(wasm.memory.buffer, abi.inPtr, u8.length).set(u8);
+    return wasm.rg_command(abi.handle, abi.inPtr, u8.length, abi.outPtr, 256);
+  };
+  assert.equal(send(new Uint8Array([0xee, 0, 0, 0])), -2);
+  assert.equal(send(new Uint8Array([9, 0, 0, 0])), -2, "truncated ResolveSource");
+  assert.equal(wasm.rg_command(0, abi.inPtr, 0, abi.outPtr, 256), -4);
+  assert.equal(abi.limits().maxScenes, 256);
+});

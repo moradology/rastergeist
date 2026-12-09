@@ -49,6 +49,7 @@
     "host/quality.js",
     "host/frame_clock.js",
     "host/patches.js",
+    "host/abi.js",
     "maplibre/rastergeist-layer.js",
     "maplibre/rastergeist-layer.d.ts",
     "maplibre/internals.js",

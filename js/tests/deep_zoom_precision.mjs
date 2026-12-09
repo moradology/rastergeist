@@ -21,38 +21,32 @@ function coarseFixture(fixture, scale, x, y) {
 
 // Drive the production WASM planner and decoder, serving its range requests
 // from the rescaled fixture. Count every fetch and strip, including metadata.
-function submit(wasm, engine, scratch, fixture, ir, renderer, bounds, w, h) {
+function submit(wasm, abi, scratch, fixture, ir, renderer, bounds, w, h) {
   const mem = () => wasm.memory.buffer;
   const have = renderer.have();
-  new Uint32Array(mem(), scratch, 2).set([1, 0]);
-  new Uint8Array(mem(), scratch + 16, ir.length).set(ir);
-  new Uint32Array(mem(), scratch + 64, have.length).set(have);
-  if (!wasm.rg_submit_native_3857(engine, scratch, 1, ...bounds, w, h,
-    scratch + 16, ir.length, scratch + 64, have.length / 3)) throw Error("submit failed");
+  abi.submit("nativeCamera", { bindings: [1, 0], bounds, width: w, height: h, ir, have });
   let gets = 0, strips = 0;
   for (;;) {
-    switch (wasm.rg_poll(engine, 1000000n)) {
+    const rec = abi.poll(1000000);
+    switch (rec.code) {
       case 1: {
         gets++;
-        wasm.rg_last_fetch_info(engine, scratch);
-        const [id, , start, len] = new BigUint64Array(mem(), scratch, 4);
-        const chunk = fixture.subarray(Number(start), Number(start + len));
+        const chunk = fixture.subarray(Number(rec.offset), Number(rec.offset + rec.len));
         new Uint8Array(mem(), scratch, chunk.length).set(chunk);
-        if (wasm.rg_response_begin(engine, id, 206, 1, start) ||
-          wasm.rg_ingest_bytes(engine, id, scratch, chunk.length)) throw Error("range ingest failed");
-        wasm.rg_fetch_end(engine, id, 1);
+        abi.responseBegin(rec.fetchId, 206, rec.offset);
+        if (wasm.rg_ingest_bytes(abi.handle, rec.fetchId, scratch, chunk.length)) throw Error("range ingest failed");
+        abi.fetchEnd(rec.fetchId, true);
         break;
       }
       case 6:
-        renderer.manifest(new Uint8Array(mem(), wasm.rg_native_view_ptr(engine), wasm.rg_native_view_len(engine)));
+        renderer.manifest(abi.view());
         break;
       case 7: {
         strips++;
-        const token = wasm.rg_last_native_strip(engine, scratch);
         // Native strips are R32UI words (finite f32 bits ^ 0x7f800000, 0 = nodata).
-        renderer.upload(new Uint32Array(mem(), scratch, 10),
-          new Uint32Array(mem(), wasm.rg_last_emit_ptr(engine), wasm.rg_last_emit_len(engine) / 4));
-        wasm.rg_release_frag(engine, token);
+        renderer.upload(rec.desc,
+          new Uint32Array(mem(), abi.fragmentPtr(rec.token), rec.len / 4));
+        abi.releaseFrag(rec.token);
         break;
       }
       case 4: break;
@@ -64,7 +58,7 @@ function submit(wasm, engine, scratch, fixture, ir, renderer, bounds, w, h) {
   }
 }
 
-export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir) {
+export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
   const w = 192, h = 160;
   const cap = Math.PI * 6378137, x = -cap + 1000.123456, y = cap - 500.654321;
   const assert = (ok, msg) => { if (!ok) throw Error(msg); };
@@ -123,6 +117,7 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir) {
     const scale = [span * 1.000001234567 / 32, span * 0.999998765431 / 32];
     const bytes = coarseFixture(fixture, scale, x, y);
     const engine = wasm.rg_engine_new(1 << 24, 8), scratch = wasm.rg_alloc(bytes.length);
+    const abi = new Abi(wasm, engine);
     renderer.clear();
     let resident;
     try {
@@ -137,7 +132,7 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir) {
         for (let step = 0; step <= (z === 22 ? 40 : 0); step++) {
           const px = 85.173 - step * 0.5, py = 91.731 + step * 0.5;
           const camera = bounds(px, py), before = uploads;
-          const { gets, strips } = submit(wasm, engine, scratch, bytes, ir, renderer, camera, w, h);
+          const { gets, strips } = submit(wasm, abi, scratch, bytes, ir, renderer, camera, w, h);
           const [tile] = renderer.visible;
           assert(renderer.visible.length === 1 && tile.key === "0/0/0", "corner fixture selection changed");
           if (resident) {
@@ -163,7 +158,7 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir) {
           // Move exactly 6,000 display pixels east of the last half-pixel step.
           const camera = bounds(85.173 - 20 - 6000, 91.731 + 20);
           const before = uploads;
-          const { gets, strips } = submit(wasm, engine, scratch, bytes, ir, renderer, camera, w, h);
+          const { gets, strips } = submit(wasm, abi, scratch, bytes, ir, renderer, camera, w, h);
           const [tile] = renderer.visible;
           assert(renderer.visible.length === 1 && tile.tex === resident.tex && tile.vbo === resident.vbo &&
             renderer.draw(camera, w, h, false).labels.length === 1, "6,000 px pan lost the resident tile");
@@ -217,6 +212,7 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
     const report = await page.evaluate(async (base) => {
       const { NativeRenderer } = await import(base + "/host/gl_native.js");
       const { compileFormula } = await import(base + "/host/expr.js");
+      const { Abi } = await import(base + "/host/abi.js");
       const { instance } = await WebAssembly.instantiateStreaming(fetch(base + "/wasm/rg_wasm.wasm"));
       const fixture = await (await fetch(base + "/fixtures/seam_3857.tif")).arrayBuffer();
       const canvas = document.createElement("canvas");
@@ -224,7 +220,7 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
       canvas.height = 160;
       const gl = canvas.getContext("webgl2", { antialias: false });
       if (!gl) throw Error("WebGL2 unavailable");
-      return window.verifyDeepZoom(gl, NativeRenderer, instance.exports, new Uint8Array(fixture), compileFormula("b0", { b0: 0 }));
+      return window.verifyDeepZoom(gl, NativeRenderer, instance.exports, new Uint8Array(fixture), compileFormula("b0", { b0: 0 }), Abi);
     }, base);
     console.table(report);
   } finally {

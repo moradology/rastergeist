@@ -1,0 +1,328 @@
+// Host side of the rg-wasm ABI (see crates/rg-wasm/src/lib.rs and crates/rg-session/src/wire.rs).
+//
+// Control plane: every command is one `rg_command` call carrying a little-endian binary
+// `Cmd`; every poll is one `rg_poll` call returning a tagged binary `PollRecord`.
+// Data plane (called directly on the exports): rg_alloc / rg_free, rg_engine_new / free,
+// rg_ingest_bytes, rg_release_frag, rg_fragment_ptr / len, rg_view_ptr / len.
+//
+// Fragment ownership: an `emit` (2) or `strip` (7) record hands out one pooled buffer named
+// by `record.token`. Read it with `abi.fragmentPtr(token)` (length: `record.len`) and call `abi.releaseFrag(token)`
+// exactly once (also on upload errors and for records of superseded queries); an unreleased
+// fragment stays pinned in the engine until the engine is freed.
+
+export const POLL = {
+  idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
+  failed: -1, gridMismatch: -2,
+};
+
+const OUT_CAP = 1 << 16;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+export class AbiError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = "AbiError";
+    this.code = code;
+  }
+}
+
+/** Growable little-endian writer for command bytes. */
+class Writer {
+  constructor() {
+    this.buf = new Uint8Array(256);
+    this.dv = new DataView(this.buf.buffer);
+    this.at = 0;
+  }
+  need(n) {
+    if (this.at + n <= this.buf.length) return;
+    const next = new Uint8Array(Math.max(this.buf.length * 2, this.at + n));
+    next.set(this.buf);
+    this.buf = next;
+    this.dv = new DataView(next.buffer);
+  }
+  u32(v) { this.need(4); this.dv.setUint32(this.at, v >>> 0, true); this.at += 4; return this; }
+  u64(v) { this.need(8); this.dv.setBigUint64(this.at, BigInt(v), true); this.at += 8; return this; }
+  f32(v) { this.need(4); this.dv.setFloat32(this.at, v, true); this.at += 4; return this; }
+  f64(v) { this.need(8); this.dv.setFloat64(this.at, v, true); this.at += 8; return this; }
+  bool(v) { return this.u32(v ? 1 : 0); }
+  bytes(v) {
+    const b = v instanceof Uint8Array ? v : new Uint8Array(v.buffer ?? v, v.byteOffset ?? 0, v.byteLength);
+    this.u32(b.length);
+    this.need(b.length);
+    this.buf.set(b, this.at);
+    this.at += b.length;
+    return this;
+  }
+  str(s) { return this.bytes(enc.encode(s)); }
+  words(a) { this.u32(a.length); for (const w of a) this.u32(w); return this; }
+  optWords(a) { return a ? this.bool(true).words(a) : this.bool(false); }
+  pairs(flat) { this.u32(flat.length / 2); for (const w of flat) this.u32(w); return this; }
+  keys(flat, n) { this.u32(flat.length / n); for (const w of flat) this.u32(w); return this; }
+  f64s(a) { for (const v of a) this.f64(v); return this; }
+  u32s(a) { for (const v of a) this.u32(v); return this; }
+  out() { return this.buf.subarray(0, this.at); }
+}
+
+const cmd = (op) => new Writer().u32(op);
+
+// Submit payloads by kind (field order = `decode_submit` in wire.rs). `bindings` is a flat
+// [source, band, source, band, ...] array; `have` is a flat resident-key array.
+export const SUBMIT = {
+  singleBand: (w, a) => w.u32(0).u32(a.source).u32(a.ifd).u32(a.band).u32s(a.window)
+    .f32(a.vmin).f32(a.vmax).u32(a.ramp),
+  ir: (w, a) => w.u32(1).optWords(a.sources ?? null).u32(a.numInputs).u32(a.ifd).u32s(a.window)
+    .f32(a.vmin).f32(a.vmax).u32(a.ramp).bytes(a.ir),
+  ndvi: (w, a) => w.u32(2).u32(a.srcA).u32(a.srcB).u32(a.ifd).u32s(a.window)
+    .f32(a.vmin).f32(a.vmax).u32(a.ramp),
+  viewport: (w, a) => w.u32(3).words(a.sources).optWords(a.bands ?? null).f64s(a.bounds)
+    .u32(a.width).u32(a.height).u32(a.resample).f32(a.vmin).f32(a.vmax).u32(a.ramp).bytes(a.ir),
+  xyzTile: (w, a) => w.u32(4).words(a.sources).u32(a.z).u32(a.x).u32(a.y).bool(a.tmsFlip)
+    .u32(a.tileSize).u32(a.resample).f32(a.vmin).f32(a.vmax).u32(a.ramp).bytes(a.ir),
+  viewportRgb: (w, a) => w.u32(5).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
+    .u32(a.resample).bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2])
+    .f32(a.vmin).f32(a.vmax).f32(a.gamma),
+  nativeCamera: (w, a) => w.u32(6).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
+    .bytes(a.ir).keys(a.have, 3),
+  nativeCameraRgb: (w, a) => w.u32(7).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
+    .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma)
+    .keys(a.have, 3),
+  nativeMosaic: (w, a) => {
+    w.u32(8).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
+    if (a.envelopes) w.bool(true).u32(a.envelopes.length / 4).f64s(a.envelopes);
+    else w.bool(false);
+    return w.f64s(a.bounds).u32(a.width).u32(a.height).bytes(a.ir).keys(a.have, 4);
+  },
+  probe: (w, a) => w.u32(9).words(a.sources),
+};
+
+/** Event records `{ tag, view }` from a reply buffer (`view` is a DataView over the body). */
+function parseEvents(u8) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const events = [];
+  for (let at = 0; at < u8.length;) {
+    const tag = dv.getUint32(at, true), len = dv.getUint32(at + 4, true);
+    events.push({ tag, view: new DataView(u8.buffer, u8.byteOffset + at + 8, len), len });
+    at += 8 + len;
+  }
+  return events;
+}
+
+const EV = {
+  submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
+  sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
+  sketchRebin: 25, rampLut: 26, foregroundBytes: 27,
+};
+
+/** Decode one binary `PollRecord` (layout in crates/rg-session/src/record.rs). */
+export function decodePoll(u8) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const code = dv.getInt32(0, true);
+  const rec = { code, query: dv.getUint32(4, true) };
+  const u32 = (o) => dv.getUint32(16 + o, true);
+  const u64 = (o) => dv.getBigUint64(16 + o, true);
+  switch (code) {
+    case POLL.fetch:
+      Object.assign(rec, { fetchId: u64(0), offset: u64(8), len: u64(16), source: u32(24) });
+      break;
+    case POLL.cancel:
+      rec.fetchId = u64(0);
+      break;
+    case POLL.emit:
+      Object.assign(rec, {
+        rect: [u32(0), u32(4), u32(8), u32(12)], format: u32(16), token: u64(24), len: Number(u64(32)),
+      });
+      break;
+    case POLL.strip:
+      Object.assign(rec, {
+        // [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format]
+        desc: [rec.query, ...Array.from({ length: 9 }, (_, i) => u32(4 * i))],
+        token: u64(40), len: Number(u64(48)),
+      });
+      break;
+    case POLL.view:
+      rec.len = Number(u64(0));
+      break;
+    case POLL.done: {
+      const n = u32(68);
+      rec.stats = {
+        bytesMeta: Number(u64(0)), bytesBlocks: Number(u64(8)), totalPlannedBytes: Number(u64(16)),
+        firstEmitBlockBytes: Number(u64(24)), unitsEmitted: Number(u64(32)),
+        blocksFetched: Number(u64(40)), httpBlockFetches: Number(u64(48)),
+        peakArenaBytes: Number(u64(56)), resolvedIfd: u32(64),
+      };
+      rec.histogram = Array.from({ length: n }, (_, i) => u32(72 + 4 * i));
+      break;
+    }
+    case POLL.failed:
+    case POLL.gridMismatch:
+      rec.message = dec.decode(new Uint8Array(u8.buffer, u8.byteOffset + 20, u32(0)));
+      break;
+    default:
+      break;
+  }
+  return rec;
+}
+
+/**
+ * Typed wrapper over the wasm exports. Exports are looked up per call (hosts and tests may
+ * wrap them), memory views are created after each call (the call may grow memory).
+ */
+export class Abi {
+  constructor(exports, handle = 0) {
+    this.x = exports;
+    this.handle = handle;
+    this.inCap = 4096;
+    this.inPtr = exports.rg_alloc(this.inCap);
+    this.outPtr = exports.rg_alloc(OUT_CAP);
+    if (!this.inPtr || !this.outPtr) throw new Error("WASM scratch allocation failed");
+  }
+
+  get memory() { return this.x.memory; }
+
+  /** Run one command; returns the parsed event records or throws `AbiError`. */
+  run(writer) {
+    const bytes = writer.out();
+    if (bytes.length > this.inCap) {
+      this.x.rg_free(this.inPtr, this.inCap);
+      this.inCap = Math.max(bytes.length, this.inCap * 2);
+      this.inPtr = this.x.rg_alloc(this.inCap);
+      if (!this.inPtr) throw new AbiError("WASM allocation failed", -4);
+    }
+    new Uint8Array(this.memory.buffer, this.inPtr, bytes.length).set(bytes);
+    const n = this.x.rg_command(this.handle, this.inPtr, bytes.length, this.outPtr, OUT_CAP);
+    const out = new Uint8Array(this.memory.buffer, this.outPtr, Math.max(n, 0));
+    if (n < 0) {
+      const text = dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, OUT_CAP));
+      throw new AbiError(text.replace(/\0[\s\S]*$/, ""), n);
+    }
+    return parseEvents(out.slice());
+  }
+
+  one(writer, tag) {
+    const event = this.run(writer).find((e) => e.tag === tag);
+    if (!event) throw new AbiError(`missing reply ${tag}`, -2);
+    return event;
+  }
+
+  // ---- registry & limits ------------------------------------------------------------
+  /** Stable SourceId for a URL at a revision (any JSON-able value or undefined). */
+  resolveSource(url, revision) {
+    return this.one(cmd(9).str(url).str(JSON.stringify(revision ?? null)), EV.source).view.getUint32(0, true);
+  }
+  resolveOrigin(origin) {
+    return this.one(cmd(10).str(origin), EV.origin).view.getUint32(0, true);
+  }
+  sourceUrl(source) {
+    const { view, len } = this.one(cmd(11).u32(source), EV.url);
+    return len ? dec.decode(new Uint8Array(view.buffer, view.byteOffset + 4, len - 4)) : undefined;
+  }
+  /** The engine's input-count limits (the single source of truth; see rg-session `limits`). */
+  limits() {
+    const v = this.one(cmd(12), EV.limits).view;
+    const [maxScenes, maxInputsPerScene, maxMosaicInputs, maxBindings, maxProbeSources] =
+      Array.from({ length: 5 }, (_, i) => v.getUint32(4 * i, true));
+    return { maxScenes, maxInputsPerScene, maxMosaicInputs, maxBindings, maxProbeSources };
+  }
+
+  // ---- configuration ----------------------------------------------------------------
+  setBudget(arenaBytes, bandRows) { this.run(cmd(1).u64(arenaBytes).u32(bandRows)); }
+  setNativeGpuBudget(bytes) { this.run(cmd(2).u64(bytes)); }
+  setTransport(source, origin, connections) { this.run(cmd(3).u32(source).u32(origin).u32(connections)); }
+  observeFetch(fetchId, rttMs, startMs, endMs) {
+    this.run(cmd(4).u64(fetchId).u32(rttMs).u64(startMs).u64(endMs));
+  }
+  setFetchTransport(fetchId, multiplexed) { this.run(cmd(7).u64(fetchId).bool(multiplexed)); }
+  setDrainingEnabled(on) { this.run(cmd(8).bool(on)); }
+
+  // ---- query lifecycle --------------------------------------------------------------
+  /**
+   * Submit a query; returns its QueryId or throws `AbiError` with the engine's message.
+   * `options` are per query: `{ histogram: { min, max, bins }, palette: Uint8Array(1024) }`.
+   */
+  submit(kind, args, { histogram = null, palette = null } = {}) {
+    const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
+      .bytes(palette ?? new Uint8Array(0));
+    SUBMIT[kind](w, args);
+    return this.one(w, EV.submitted).view.getUint32(0, true);
+  }
+  cancelActive() { this.run(cmd(17)); }
+  supersedeActive() { this.run(cmd(19)); }
+
+  // ---- read-only queries ------------------------------------------------------------
+  /** Exact `value @ cursor`, or null (outside the footprint / not resident). */
+  inspect(x, y) {
+    const { view, len } = this.one(cmd(20).f64(x).f64(y), EV.inspected);
+    if (!len) return null;
+    return {
+      scene: view.getUint32(0, true), rgb: view.getUint32(4, true) === 1,
+      values: Array.from({ length: 10 }, (_, i) => view.getFloat64(8 + 8 * i, true)),
+    };
+  }
+  /** `[min_x, min_y, max_x, max_y, width, height]` or null. */
+  sourceBounds(source) {
+    const { view, len } = this.one(cmd(21).u32(source), EV.sourceBounds);
+    return len ? Array.from({ length: 6 }, (_, i) => view.getFloat64(8 * i, true)) : null;
+  }
+  nativeStats() {
+    const v = this.one(cmd(22), EV.nativeStats).view;
+    return Array.from({ length: 12 }, (_, i) => Number(v.getBigUint64(8 * i, true)));
+  }
+  arena() {
+    const v = this.one(cmd(23), EV.arena).view;
+    return { used: Number(v.getBigUint64(0, true)), peak: Number(v.getBigUint64(8, true)) };
+  }
+  completedTiles(cap) {
+    const { view, len } = this.one(cmd(24).u32(cap), EV.completedTiles);
+    return Array.from({ length: len / 4 }, (_, i) => view.getUint32(4 * i, true));
+  }
+  /** `[valid, invalid, min, max, mean, stddev, p02, p50, p98, buckets]` or null. */
+  sketchSummary(query) {
+    const { view, len } = this.one(cmd(25).u32(query), EV.sketchSummary);
+    return len ? Array.from({ length: 10 }, (_, i) => view.getFloat64(8 * i, true)) : null;
+  }
+  sketchRebin(query, vmin, vmax, bins) {
+    const { view, len } = this.one(cmd(26).u32(query).f32(vmin).f32(vmax).u32(bins), EV.sketchRebin);
+    return Array.from({ length: len / 4 }, (_, i) => view.getUint32(4 * i, true));
+  }
+  /** 1024-byte RGBA8 LUT of a built-in ramp (0..=5), or null. */
+  rampLut(kind) {
+    const { view, len } = this.one(cmd(27).u32(kind), EV.rampLut);
+    return len ? new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + len)) : null;
+  }
+  foregroundBytes(fetchId, len) {
+    return Number(this.one(cmd(28).u64(fetchId).u64(len), EV.foregroundBytes).view.getBigUint64(0, true));
+  }
+
+  // ---- host I/O ---------------------------------------------------------------------
+  /** Throws `AbiError` if the engine rejects the response headers. */
+  responseBegin(fetchId, status, rangeStart) {
+    this.run(cmd(32).u64(fetchId).u32(status).bool(rangeStart !== null && rangeStart !== undefined)
+      .u64(rangeStart ?? 0));
+  }
+  fetchEnd(fetchId, ok) { this.run(cmd(34).u64(fetchId).bool(ok)); }
+  fetchFail(fetchId, reason) { this.run(cmd(35).u64(fetchId).str(reason)); }
+
+  // ---- poll -------------------------------------------------------------------------
+  /** Advance the engine by `work` units (0 = hand out only queued Fetch/Cancel/failures). */
+  poll(work) {
+    const n = this.x.rg_poll(this.handle, 0n, BigInt(work), this.outPtr, OUT_CAP);
+    if (n < 0) throw new AbiError(`rg_poll failed (${n})`, n);
+    return decodePoll(new Uint8Array(this.memory.buffer, this.outPtr, n).slice());
+  }
+
+  // ---- data plane -------------------------------------------------------------------
+  /** Address of an unreleased fragment's bytes in WASM memory (re-read after calls that may grow it). */
+  fragmentPtr(token) { return this.x.rg_fragment_ptr(this.handle, token); }
+  releaseFrag(token) { this.x.rg_release_frag(this.handle, token); }
+  /** Copy of the latest NativeView manifest. */
+  view() {
+    const ptr = this.x.rg_view_ptr(this.handle), len = this.x.rg_view_len(this.handle);
+    return new Uint8Array(this.memory.buffer, ptr, len).slice();
+  }
+  /** Message of the last `rg_ingest_bytes` rejection. */
+  ingestError() {
+    const n = this.x.rg_ingest_error(this.handle, this.outPtr, OUT_CAP);
+    return dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, Math.max(n, 0)));
+  }
+}

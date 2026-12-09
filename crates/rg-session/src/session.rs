@@ -9,9 +9,13 @@ use rg_exec::{
 };
 use rg_kernel::ColorRamp;
 
-use crate::cmd::{Cmd, Event, Inspection, Outcome, RunKind, Submit, Terminal};
+use crate::cmd::{
+    Cmd, Event, Inspection, Outcome, Reply, RunKind, Submit, SubmitOptions, Terminal,
+};
+use crate::limits::Limits;
 use crate::prepare::{Ctx, Prepared, pick_ramp, prepare};
 use crate::record::{DoneSummary, Payload, PollRecord, PollTag};
+use crate::registry::Registry;
 
 /// How many finished run records are retained (running runs are always retained).
 const FINISHED_RETAINED: usize = 32;
@@ -86,8 +90,7 @@ pub struct Session {
     active: Option<QueryId>,
     frags: BTreeMap<u64, Frag>,
     view: Vec<u8>,
-    native_histogram: Option<(f32, f32, usize)>,
-    custom_palette: Option<ColorRamp>,
+    registry: Registry,
 }
 
 /// Write the 256 RGBA8 LUT entries of a built-in ramp (0..=5) as 1024 bytes.
@@ -114,8 +117,7 @@ impl Session {
             active: None,
             frags: BTreeMap::new(),
             view: Vec::new(),
-            native_histogram: None,
-            custom_palette: None,
+            registry: Registry::default(),
         }
     }
 
@@ -190,11 +192,25 @@ impl Session {
         events
     }
 
-    fn submit(&mut self, submit: Submit) -> Vec<Event> {
+    fn submit(&mut self, submit: Submit, options: SubmitOptions) -> Vec<Event> {
         let kind = submit.kind();
         let ctx = Ctx {
-            custom_palette: self.custom_palette,
-            native_histogram: self.native_histogram,
+            custom_palette: options.custom_palette.filter(|b| b.len() == 1024).map(|b| {
+                let mut lut = [[0u8; 4]; 256];
+                for (dst, px) in lut.iter_mut().zip(b.as_chunks::<4>().0) {
+                    *dst = *px;
+                }
+                ColorRamp {
+                    min: 0.0,
+                    max: 255.0,
+                    discrete: true,
+                    lut,
+                }
+            }),
+            native_histogram: options
+                .native_histogram
+                .filter(|&(_, _, bins)| bins > 0)
+                .map(|(min, max, bins)| (min, max, bins as usize)),
         };
         let prepared = match prepare(&ctx, submit) {
             Ok(p) => p,
@@ -255,23 +271,6 @@ impl Session {
                 streaming_band_rows,
             } => self.engine.set_budget(arena_bytes, streaming_band_rows),
             Cmd::SetNativeGpuBudget(bytes) => self.engine.set_native_gpu_budget(bytes),
-            Cmd::SetNativeHistogram { min, max, num_bins } => {
-                self.native_histogram = (num_bins > 0).then_some((min, max, num_bins as usize));
-            }
-            Cmd::SetCustomPalette(bytes) => {
-                self.custom_palette = bytes.filter(|b| b.len() == 1024).map(|b| {
-                    let mut lut = [[0u8; 4]; 256];
-                    for (dst, px) in lut.iter_mut().zip(b.as_chunks::<4>().0) {
-                        *dst = *px;
-                    }
-                    ColorRamp {
-                        min: 0.0,
-                        max: 255.0,
-                        discrete: true,
-                        lut,
-                    }
-                });
-            }
             Cmd::SetTransport {
                 source,
                 origin,
@@ -318,7 +317,60 @@ impl Session {
                 self.engine.register_source_index(source, *index);
             }
 
-            Cmd::Submit(s) => return self.submit(s),
+            Cmd::ResolveSource { url, revision } => {
+                let id = self.registry.source(&url, &revision);
+                return vec![Event::Reply(Reply::Source(id))];
+            }
+            Cmd::ResolveOrigin(origin) => {
+                return vec![Event::Reply(Reply::Origin(self.registry.origin(&origin)))];
+            }
+            Cmd::SourceUrl(source) => {
+                let url = self.registry.url(source).map(str::to_owned);
+                return vec![Event::Reply(Reply::Url(url))];
+            }
+            Cmd::Limits => return vec![Event::Reply(Reply::Limits(Limits::current()))],
+
+            Cmd::Submit(s) => return self.submit(s, SubmitOptions::default()),
+            Cmd::SubmitWith(s, options) => return self.submit(s, options),
+            Cmd::SourceBounds(source) => {
+                return vec![Event::Reply(Reply::SourceBounds(
+                    self.source_bounds_3857(source),
+                ))];
+            }
+            Cmd::NativeStats => return vec![Event::Reply(Reply::NativeStats(self.native_stats()))],
+            Cmd::ArenaStats => {
+                return vec![Event::Reply(Reply::Arena {
+                    used: self.arena_used() as u64,
+                    peak: self.arena_peak() as u64,
+                })];
+            }
+            Cmd::CompletedNativeTiles { cap } => {
+                let mut ids = self.completed_native_tiles();
+                ids.truncate(cap as usize);
+                return vec![Event::Reply(Reply::CompletedNativeTiles(ids))];
+            }
+            Cmd::SketchSummary(q) => {
+                return vec![Event::Reply(Reply::SketchSummary(self.sketch_summary(q)))];
+            }
+            Cmd::SketchRebin {
+                query,
+                vmin,
+                vmax,
+                bins,
+            } => {
+                let bins = bins.min(4096) as usize;
+                let mut out = vec![0u32; bins];
+                let ok = self.sketch_rebin(query, vmin, vmax, &mut out);
+                return vec![Event::Reply(Reply::SketchRebin(ok.then_some(out)))];
+            }
+            Cmd::RampLut(kind) => {
+                let lut = ramp_lut(kind).map(Box::new);
+                return vec![Event::Reply(Reply::RampLut(lut))];
+            }
+            Cmd::ForegroundBytes { fetch, len } => {
+                let n = self.foreground_bytes(fetch, len as usize) as u64;
+                return vec![Event::Reply(Reply::ForegroundBytes(n))];
+            }
             Cmd::CancelActive => {
                 self.engine.cancel_active();
                 return self.cancel_run(self.active);

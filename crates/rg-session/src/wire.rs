@@ -1,0 +1,805 @@
+//! Compact binary encoding of [`Cmd`] (host -> session) and of [`Event`]s (session -> host)
+//! for the `rg_command` ABI.
+//!
+//! Everything is little-endian with no padding or alignment (hosts use `DataView`).
+//!
+//! # Command
+//!
+//! `op:u32` followed by the op's fields. `str`/`bytes` are `len:u32` + data; lists are
+//! `count:u32` + items; `bool` is a `u32`. [`Cmd::RegisterSource`] (a parsed index) and
+//! [`Cmd::IngestBytes`] (bulk data plane: `rg_ingest_bytes`) have no wire form.
+//!
+//! `Submit` (op 16): `hist_bins:u32 hist_min:f32 hist_max:f32 | palette:bytes | kind:u32 |
+//! variant fields`, where the first three are the per-query [`SubmitOptions`] histogram and
+//! `palette` the custom palette (empty for none). See [`encode_cmd`] for variant layouts;
+//! it is the executable specification.
+//!
+//! # Events
+//!
+//! A concatenation of `tag:u32 | len:u32 | body[len]` records, one per [`Event`]; the
+//! tag numbers are the `EV_*` constants.
+
+use rg_core::{FetchId, FragToken, QueryId, SourceId};
+
+use crate::cmd::{Cmd, Event, Outcome, Reply, RunKind, Submit, SubmitOptions};
+
+pub const EV_SUBMITTED: u32 = 1;
+pub const EV_TERMINAL: u32 = 2;
+pub const EV_INSPECTED: u32 = 3;
+pub const EV_SOURCE: u32 = 16;
+pub const EV_ORIGIN: u32 = 17;
+pub const EV_URL: u32 = 18;
+pub const EV_LIMITS: u32 = 19;
+pub const EV_SOURCE_BOUNDS: u32 = 20;
+pub const EV_NATIVE_STATS: u32 = 21;
+pub const EV_ARENA: u32 = 22;
+pub const EV_COMPLETED_TILES: u32 = 23;
+pub const EV_SKETCH_SUMMARY: u32 = 24;
+pub const EV_SKETCH_REBIN: u32 = 25;
+pub const EV_RAMP_LUT: u32 = 26;
+pub const EV_FOREGROUND_BYTES: u32 = 27;
+
+/// A malformed or unsupported command encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireCmdError(pub String);
+
+impl std::fmt::Display for WireCmdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+type R<T> = Result<T, WireCmdError>;
+
+fn err<T>(msg: &str) -> R<T> {
+    Err(WireCmdError(msg.to_owned()))
+}
+
+struct Rd<'a>(&'a [u8]);
+
+impl<'a> Rd<'a> {
+    fn take(&mut self, n: usize) -> R<&'a [u8]> {
+        if self.0.len() < n {
+            return err("truncated command");
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+    fn u32(&mut self) -> R<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> R<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> R<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+    fn f64(&mut self) -> R<f64> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+    fn bool(&mut self) -> R<bool> {
+        Ok(self.u32()? != 0)
+    }
+    fn bytes(&mut self) -> R<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn str(&mut self) -> R<String> {
+        String::from_utf8(self.bytes()?).or_else(|_| err("invalid UTF-8 string"))
+    }
+    /// `count` items of `stride` bytes; the whole range is validated before allocating.
+    fn items<T>(&mut self, stride: usize, f: impl Fn(&mut Rd) -> R<T>) -> R<Vec<T>> {
+        let n = self.u32()? as usize;
+        let need = n
+            .checked_mul(stride)
+            .ok_or(WireCmdError("list too long".into()))?;
+        if self.0.len() < need {
+            return err("truncated command");
+        }
+        (0..n).map(|_| f(self)).collect()
+    }
+    fn words(&mut self) -> R<Vec<u32>> {
+        self.items(4, |r| r.u32())
+    }
+    fn opt_words(&mut self) -> R<Option<Vec<u32>>> {
+        Ok(if self.bool()? {
+            Some(self.words()?)
+        } else {
+            None
+        })
+    }
+    fn pairs(&mut self) -> R<Vec<(u32, u32)>> {
+        self.items(8, |r| Ok((r.u32()?, r.u32()?)))
+    }
+    fn have3(&mut self) -> R<Vec<[u32; 3]>> {
+        self.items(12, |r| Ok([r.u32()?, r.u32()?, r.u32()?]))
+    }
+    fn have4(&mut self) -> R<Vec<[u32; 4]>> {
+        self.items(16, |r| Ok([r.u32()?, r.u32()?, r.u32()?, r.u32()?]))
+    }
+    fn window(&mut self) -> R<[u32; 4]> {
+        Ok([self.u32()?, self.u32()?, self.u32()?, self.u32()?])
+    }
+    fn bounds(&mut self) -> R<[f64; 4]> {
+        Ok([self.f64()?, self.f64()?, self.f64()?, self.f64()?])
+    }
+    fn rgb_ir(&mut self) -> R<[Vec<u8>; 3]> {
+        Ok([self.bytes()?, self.bytes()?, self.bytes()?])
+    }
+}
+
+/// Decode one command. Trailing bytes are an error.
+pub fn decode_cmd(bytes: &[u8]) -> Result<Cmd, WireCmdError> {
+    let mut r = Rd(bytes);
+    let cmd = decode(&mut r)?;
+    if !r.0.is_empty() {
+        return err("trailing bytes after command");
+    }
+    Ok(cmd)
+}
+
+fn decode(r: &mut Rd) -> R<Cmd> {
+    Ok(match r.u32()? {
+        1 => Cmd::SetBudget {
+            arena_bytes: usize::try_from(r.u64()?).unwrap_or(usize::MAX),
+            streaming_band_rows: r.u32()?,
+        },
+        2 => Cmd::SetNativeGpuBudget(r.u64()?),
+        3 => Cmd::SetTransport {
+            source: SourceId(r.u32()?),
+            origin: r.u32()?,
+            connections: r.u32()?,
+        },
+        4 => Cmd::ObserveFetch {
+            fetch: FetchId(r.u64()?),
+            rtt_ms: r.u32()?,
+            start_ms: r.u64()?,
+            end_ms: r.u64()?,
+        },
+        5 => Cmd::UseAdaptiveCoalescing,
+        6 => Cmd::SetCoalescing {
+            max_gap_bytes: r.u64()?,
+            max_span_bytes: r.u64()?,
+            max_inflight: r.u32()?,
+            header_probe_bytes: r.u64()?,
+        },
+        7 => Cmd::SetFetchTransport {
+            fetch: FetchId(r.u64()?),
+            multiplexed: r.bool()?,
+        },
+        8 => Cmd::SetDrainingEnabled(r.bool()?),
+        9 => Cmd::ResolveSource {
+            url: r.str()?,
+            revision: r.str()?,
+        },
+        10 => Cmd::ResolveOrigin(r.str()?),
+        11 => Cmd::SourceUrl(SourceId(r.u32()?)),
+        12 => Cmd::Limits,
+        16 => {
+            let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
+            let palette = r.bytes()?;
+            let options = SubmitOptions {
+                native_histogram: (bins > 0).then_some((min, max, bins)),
+                custom_palette: (!palette.is_empty()).then_some(palette),
+            };
+            Cmd::SubmitWith(decode_submit(r)?, options)
+        }
+        17 => Cmd::CancelActive,
+        18 => Cmd::Cancel(QueryId(r.u32()?)),
+        19 => Cmd::SupersedeActive,
+        20 => Cmd::Inspect {
+            x: r.f64()?,
+            y: r.f64()?,
+        },
+        21 => Cmd::SourceBounds(SourceId(r.u32()?)),
+        22 => Cmd::NativeStats,
+        23 => Cmd::ArenaStats,
+        24 => Cmd::CompletedNativeTiles { cap: r.u32()? },
+        25 => Cmd::SketchSummary(QueryId(r.u32()?)),
+        26 => Cmd::SketchRebin {
+            query: QueryId(r.u32()?),
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            bins: r.u32()?,
+        },
+        27 => Cmd::RampLut(r.u32()?),
+        28 => Cmd::ForegroundBytes {
+            fetch: FetchId(r.u64()?),
+            len: r.u64()?,
+        },
+        32 => {
+            let (fetch, status, has, start) = (FetchId(r.u64()?), r.u32()?, r.bool()?, r.u64()?);
+            Cmd::ResponseBegin {
+                fetch,
+                status,
+                range_start: has.then_some(start),
+            }
+        }
+        34 => Cmd::FetchEnd {
+            fetch: FetchId(r.u64()?),
+            ok: r.bool()?,
+        },
+        35 => Cmd::FetchFail {
+            fetch: FetchId(r.u64()?),
+            reason: r.str()?,
+        },
+        36 => Cmd::ReleaseFrag(FragToken(r.u64()?)),
+        op => return Err(WireCmdError(format!("unknown command op {op}"))),
+    })
+}
+
+fn decode_submit(r: &mut Rd) -> R<Submit> {
+    Ok(match r.u32()? {
+        0 => Submit::SingleBand {
+            source: r.u32()?,
+            ifd: r.u32()?,
+            band: r.u32()?,
+            window: r.window()?,
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            ramp: r.u32()?,
+        },
+        1 => Submit::Ir {
+            sources: r.opt_words()?,
+            num_inputs: r.u32()?,
+            ifd: r.u32()?,
+            window: r.window()?,
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            ramp: r.u32()?,
+            ir: r.bytes()?,
+        },
+        2 => Submit::Ndvi {
+            src_a: r.u32()?,
+            src_b: r.u32()?,
+            ifd: r.u32()?,
+            window: r.window()?,
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            ramp: r.u32()?,
+        },
+        3 => Submit::Viewport {
+            sources: r.words()?,
+            bands: r.opt_words()?,
+            bounds: r.bounds()?,
+            width: r.u32()?,
+            height: r.u32()?,
+            resample: r.u32()?,
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            ramp: r.u32()?,
+            ir: r.bytes()?,
+        },
+        4 => Submit::XyzTile {
+            sources: r.words()?,
+            z: r.u32()?,
+            x: r.u32()?,
+            y: r.u32()?,
+            tms_flip: r.bool()?,
+            tile_size: r.u32()?,
+            resample: r.u32()?,
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            ramp: r.u32()?,
+            ir: r.bytes()?,
+        },
+        5 => Submit::ViewportRgb {
+            bindings: r.pairs()?,
+            bounds: r.bounds()?,
+            width: r.u32()?,
+            height: r.u32()?,
+            resample: r.u32()?,
+            ir: r.rgb_ir()?,
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            gamma: r.f32()?,
+        },
+        6 => Submit::NativeCamera {
+            bindings: r.pairs()?,
+            bounds: r.bounds()?,
+            width: r.u32()?,
+            height: r.u32()?,
+            ir: r.bytes()?,
+            have: r.have3()?,
+        },
+        7 => Submit::NativeCameraRgb {
+            bindings: r.pairs()?,
+            bounds: r.bounds()?,
+            width: r.u32()?,
+            height: r.u32()?,
+            ir: r.rgb_ir()?,
+            vmin: r.f32()?,
+            vmax: r.f32()?,
+            gamma: r.f32()?,
+            have: r.have3()?,
+        },
+        8 => {
+            let bindings = r.pairs()?;
+            let counts = r.opt_words()?;
+            let n_scenes = r.u32()?;
+            let envelopes = if r.bool()? {
+                Some(r.items(32, |r| r.bounds())?)
+            } else {
+                None
+            };
+            Submit::NativeMosaic {
+                bindings,
+                counts,
+                n_scenes,
+                envelopes,
+                bounds: r.bounds()?,
+                width: r.u32()?,
+                height: r.u32()?,
+                ir: r.bytes()?,
+                have: r.have4()?,
+            }
+        }
+        9 => Submit::Probe {
+            sources: r.words()?,
+        },
+        k => return Err(WireCmdError(format!("unknown submit kind {k}"))),
+    })
+}
+
+// ---- encoder (hosts in Rust: tests, native drivers; also the layout spec) ----------------
+
+#[derive(Default)]
+struct Wr(Vec<u8>);
+
+impl Wr {
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn f32(&mut self, v: f32) -> &mut Self {
+        self.u32(v.to_bits())
+    }
+    fn f64(&mut self, v: f64) -> &mut Self {
+        self.u64(v.to_bits())
+    }
+    fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+        self
+    }
+    fn words(&mut self, v: &[u32]) -> &mut Self {
+        self.u32(v.len() as u32);
+        v.iter().for_each(|&w| {
+            self.u32(w);
+        });
+        self
+    }
+    fn opt_words(&mut self, v: &Option<Vec<u32>>) -> &mut Self {
+        match v {
+            Some(w) => self.u32(1).words(w),
+            None => self.u32(0),
+        }
+    }
+    fn pairs(&mut self, v: &[(u32, u32)]) -> &mut Self {
+        self.u32(v.len() as u32);
+        v.iter().for_each(|&(a, b)| {
+            self.u32(a).u32(b);
+        });
+        self
+    }
+    fn window(&mut self, v: [u32; 4]) -> &mut Self {
+        v.iter().for_each(|&w| {
+            self.u32(w);
+        });
+        self
+    }
+    fn bounds(&mut self, v: [f64; 4]) -> &mut Self {
+        v.iter().for_each(|&w| {
+            self.f64(w);
+        });
+        self
+    }
+    fn rgb_ir(&mut self, v: &[Vec<u8>; 3]) -> &mut Self {
+        v.iter().for_each(|b| {
+            self.bytes(b);
+        });
+        self
+    }
+    fn keys<const N: usize>(&mut self, v: &[[u32; N]]) -> &mut Self {
+        self.u32(v.len() as u32);
+        v.iter().flatten().for_each(|&w| {
+            self.u32(w);
+        });
+        self
+    }
+}
+
+/// Encode `cmd`. Panics for [`Cmd::RegisterSource`] / [`Cmd::IngestBytes`], which have no
+/// wire form.
+pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
+    let mut w = Wr::default();
+    match cmd {
+        Cmd::SetBudget {
+            arena_bytes,
+            streaming_band_rows,
+        } => {
+            w.u32(1).u64(*arena_bytes as u64).u32(*streaming_band_rows);
+        }
+        Cmd::SetNativeGpuBudget(b) => {
+            w.u32(2).u64(*b);
+        }
+        Cmd::SetTransport {
+            source,
+            origin,
+            connections,
+        } => {
+            w.u32(3).u32(source.0).u32(*origin).u32(*connections);
+        }
+        Cmd::ObserveFetch {
+            fetch,
+            rtt_ms,
+            start_ms,
+            end_ms,
+        } => {
+            w.u32(4)
+                .u64(fetch.0)
+                .u32(*rtt_ms)
+                .u64(*start_ms)
+                .u64(*end_ms);
+        }
+        Cmd::UseAdaptiveCoalescing => {
+            w.u32(5);
+        }
+        Cmd::SetCoalescing {
+            max_gap_bytes,
+            max_span_bytes,
+            max_inflight,
+            header_probe_bytes,
+        } => {
+            w.u32(6)
+                .u64(*max_gap_bytes)
+                .u64(*max_span_bytes)
+                .u32(*max_inflight)
+                .u64(*header_probe_bytes);
+        }
+        Cmd::SetFetchTransport { fetch, multiplexed } => {
+            w.u32(7).u64(fetch.0).u32(u32::from(*multiplexed));
+        }
+        Cmd::SetDrainingEnabled(on) => {
+            w.u32(8).u32(u32::from(*on));
+        }
+        Cmd::ResolveSource { url, revision } => {
+            w.u32(9).bytes(url.as_bytes()).bytes(revision.as_bytes());
+        }
+        Cmd::ResolveOrigin(o) => {
+            w.u32(10).bytes(o.as_bytes());
+        }
+        Cmd::SourceUrl(s) => {
+            w.u32(11).u32(s.0);
+        }
+        Cmd::Limits => {
+            w.u32(12);
+        }
+        Cmd::Submit(s) => return encode_submit(s, &SubmitOptions::default()),
+        Cmd::SubmitWith(s, o) => return encode_submit(s, o),
+        Cmd::CancelActive => {
+            w.u32(17);
+        }
+        Cmd::Cancel(q) => {
+            w.u32(18).u32(q.0);
+        }
+        Cmd::SupersedeActive => {
+            w.u32(19);
+        }
+        Cmd::Inspect { x, y } => {
+            w.u32(20).f64(*x).f64(*y);
+        }
+        Cmd::SourceBounds(s) => {
+            w.u32(21).u32(s.0);
+        }
+        Cmd::NativeStats => {
+            w.u32(22);
+        }
+        Cmd::ArenaStats => {
+            w.u32(23);
+        }
+        Cmd::CompletedNativeTiles { cap } => {
+            w.u32(24).u32(*cap);
+        }
+        Cmd::SketchSummary(q) => {
+            w.u32(25).u32(q.0);
+        }
+        Cmd::SketchRebin {
+            query,
+            vmin,
+            vmax,
+            bins,
+        } => {
+            w.u32(26).u32(query.0).f32(*vmin).f32(*vmax).u32(*bins);
+        }
+        Cmd::RampLut(k) => {
+            w.u32(27).u32(*k);
+        }
+        Cmd::ForegroundBytes { fetch, len } => {
+            w.u32(28).u64(fetch.0).u64(*len);
+        }
+        Cmd::ResponseBegin {
+            fetch,
+            status,
+            range_start,
+        } => {
+            w.u32(32)
+                .u64(fetch.0)
+                .u32(*status)
+                .u32(u32::from(range_start.is_some()))
+                .u64(range_start.unwrap_or(0));
+        }
+        Cmd::FetchEnd { fetch, ok } => {
+            w.u32(34).u64(fetch.0).u32(u32::from(*ok));
+        }
+        Cmd::FetchFail { fetch, reason } => {
+            w.u32(35).u64(fetch.0).bytes(reason.as_bytes());
+        }
+        Cmd::ReleaseFrag(t) => {
+            w.u32(36).u64(t.0);
+        }
+        Cmd::RegisterSource { .. } | Cmd::IngestBytes { .. } => {
+            panic!("command has no wire encoding")
+        }
+    }
+    w.0
+}
+
+fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
+    let mut w = Wr::default();
+    let (min, max, bins) = o.native_histogram.unwrap_or((0.0, 0.0, 0));
+    w.u32(16).u32(bins).f32(min).f32(max);
+    w.bytes(o.custom_palette.as_deref().unwrap_or(&[]));
+    match s {
+        Submit::SingleBand {
+            source,
+            ifd,
+            band,
+            window,
+            vmin,
+            vmax,
+            ramp,
+        } => {
+            w.u32(0).u32(*source).u32(*ifd).u32(*band).window(*window);
+            w.f32(*vmin).f32(*vmax).u32(*ramp);
+        }
+        Submit::Ir {
+            sources,
+            num_inputs,
+            ifd,
+            window,
+            vmin,
+            vmax,
+            ramp,
+            ir,
+        } => {
+            w.u32(1)
+                .opt_words(sources)
+                .u32(*num_inputs)
+                .u32(*ifd)
+                .window(*window);
+            w.f32(*vmin).f32(*vmax).u32(*ramp).bytes(ir);
+        }
+        Submit::Ndvi {
+            src_a,
+            src_b,
+            ifd,
+            window,
+            vmin,
+            vmax,
+            ramp,
+        } => {
+            w.u32(2).u32(*src_a).u32(*src_b).u32(*ifd).window(*window);
+            w.f32(*vmin).f32(*vmax).u32(*ramp);
+        }
+        Submit::Viewport {
+            sources,
+            bands,
+            bounds,
+            width,
+            height,
+            resample,
+            vmin,
+            vmax,
+            ramp,
+            ir,
+        } => {
+            w.u32(3).words(sources).opt_words(bands).bounds(*bounds);
+            w.u32(*width).u32(*height).u32(*resample);
+            w.f32(*vmin).f32(*vmax).u32(*ramp).bytes(ir);
+        }
+        Submit::XyzTile {
+            sources,
+            z,
+            x,
+            y,
+            tms_flip,
+            tile_size,
+            resample,
+            vmin,
+            vmax,
+            ramp,
+            ir,
+        } => {
+            w.u32(4).words(sources).u32(*z).u32(*x).u32(*y);
+            w.u32(u32::from(*tms_flip)).u32(*tile_size).u32(*resample);
+            w.f32(*vmin).f32(*vmax).u32(*ramp).bytes(ir);
+        }
+        Submit::ViewportRgb {
+            bindings,
+            bounds,
+            width,
+            height,
+            resample,
+            ir,
+            vmin,
+            vmax,
+            gamma,
+        } => {
+            w.u32(5).pairs(bindings).bounds(*bounds);
+            w.u32(*width).u32(*height).u32(*resample).rgb_ir(ir);
+            w.f32(*vmin).f32(*vmax).f32(*gamma);
+        }
+        Submit::NativeCamera {
+            bindings,
+            bounds,
+            width,
+            height,
+            ir,
+            have,
+        } => {
+            w.u32(6)
+                .pairs(bindings)
+                .bounds(*bounds)
+                .u32(*width)
+                .u32(*height);
+            w.bytes(ir).keys(have);
+        }
+        Submit::NativeCameraRgb {
+            bindings,
+            bounds,
+            width,
+            height,
+            ir,
+            vmin,
+            vmax,
+            gamma,
+            have,
+        } => {
+            w.u32(7)
+                .pairs(bindings)
+                .bounds(*bounds)
+                .u32(*width)
+                .u32(*height);
+            w.rgb_ir(ir).f32(*vmin).f32(*vmax).f32(*gamma).keys(have);
+        }
+        Submit::NativeMosaic {
+            bindings,
+            counts,
+            n_scenes,
+            envelopes,
+            bounds,
+            width,
+            height,
+            ir,
+            have,
+        } => {
+            w.u32(8).pairs(bindings).opt_words(counts).u32(*n_scenes);
+            match envelopes {
+                Some(e) => {
+                    w.u32(1).u32(e.len() as u32);
+                    e.iter().for_each(|b| {
+                        w.bounds(*b);
+                    });
+                }
+                None => {
+                    w.u32(0);
+                }
+            }
+            w.bounds(*bounds)
+                .u32(*width)
+                .u32(*height)
+                .bytes(ir)
+                .keys(have);
+        }
+        Submit::Probe { sources } => {
+            w.u32(9).words(sources);
+        }
+    }
+    w.0
+}
+
+// ---- events -------------------------------------------------------------------------------
+
+fn record(out: &mut Vec<u8>, tag: u32, body: &[u8]) {
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+fn f64s(v: &[f64]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn u32s(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Encode `events` as event records. `Err(message)` if any event is `Rejected` (nothing
+/// useful was applied, so the message replaces the whole reply).
+pub fn encode_events(events: &[Event]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for event in events {
+        match event {
+            Event::Rejected { error } => return Err(error.clone()),
+            Event::Submitted { query, kind } => {
+                record(&mut out, EV_SUBMITTED, &u32s(&[query.0, kind_code(*kind)]));
+            }
+            Event::Terminal(t) => {
+                let (code, by, err) = match &t.outcome {
+                    Outcome::Done => (0, 0, 0),
+                    Outcome::Failed { code, .. } => (1, 0, *code as u32),
+                    Outcome::Superseded { by } => (2, by.map_or(0, |q| q.0), 0),
+                    Outcome::Cancelled => (3, 0, 0),
+                };
+                record(
+                    &mut out,
+                    EV_TERMINAL,
+                    &u32s(&[t.query.0, kind_code(t.kind), code, by, err]),
+                );
+            }
+            Event::Inspected(None) => record(&mut out, EV_INSPECTED, &[]),
+            Event::Inspected(Some(hit)) => {
+                let mut body = u32s(&[hit.scene, u32::from(hit.rgb)]);
+                body.extend(f64s(&hit.values));
+                record(&mut out, EV_INSPECTED, &body);
+            }
+            Event::Reply(reply) => encode_reply(&mut out, reply),
+        }
+    }
+    Ok(out)
+}
+
+fn kind_code(kind: RunKind) -> u32 {
+    match kind {
+        RunKind::Render => 0,
+        RunKind::Probe => 1,
+    }
+}
+
+fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
+    match reply {
+        Reply::Source(id) => record(out, EV_SOURCE, &u32s(&[id.0])),
+        Reply::Origin(id) => record(out, EV_ORIGIN, &u32s(&[*id])),
+        Reply::Url(None) => record(out, EV_URL, &[]),
+        Reply::Url(Some(url)) => {
+            let mut body = vec![1, 0, 0, 0];
+            body.extend_from_slice(url.as_bytes());
+            record(out, EV_URL, &body);
+        }
+        Reply::Limits(l) => record(out, EV_LIMITS, &u32s(&l.words())),
+        Reply::SourceBounds(b) => record(out, EV_SOURCE_BOUNDS, &b.map_or(vec![], |b| f64s(&b))),
+        Reply::NativeStats(s) => record(
+            out,
+            EV_NATIVE_STATS,
+            &s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        ),
+        Reply::Arena { used, peak } => {
+            let mut body = used.to_le_bytes().to_vec();
+            body.extend_from_slice(&peak.to_le_bytes());
+            record(out, EV_ARENA, &body);
+        }
+        Reply::CompletedNativeTiles(ids) => record(out, EV_COMPLETED_TILES, &u32s(ids)),
+        Reply::SketchSummary(s) => record(out, EV_SKETCH_SUMMARY, &s.map_or(vec![], |s| f64s(&s))),
+        Reply::SketchRebin(bins) => {
+            record(out, EV_SKETCH_REBIN, &bins.as_deref().map_or(vec![], u32s))
+        }
+        Reply::RampLut(lut) => record(out, EV_RAMP_LUT, lut.as_deref().map_or(&[][..], |l| &l[..])),
+        Reply::ForegroundBytes(n) => record(out, EV_FOREGROUND_BYTES, &n.to_le_bytes()),
+    }
+}

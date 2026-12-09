@@ -195,7 +195,7 @@ and the next frame retries.
   charged, because the clock only runs while awaiting the network.
 
 When a deadline expires, the request is aborted and failed through
-`rg_fetch_fail(handle, id, msg, len)`. The query error then names the cause,
+`Cmd::FetchFail { fetch, reason }` (`rg_command`). The query error then names the cause,
 for example `…/scene.tif: timed out after 20000 ms waiting for response headers
 from https://host`.
 
