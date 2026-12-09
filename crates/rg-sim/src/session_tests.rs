@@ -138,7 +138,7 @@ fn session_window_render_matches_direct_engine_run() {
         }
     };
     assert_eq!(terminals, 1);
-    assert_eq!(s.outcome(query), Some(&Outcome::Done));
+    assert_eq!(s.outcome(query), Some(Outcome::Done));
     assert_eq!(canvas, expected, "pixels differ from the direct engine run");
     let hist = expected_stats.histogram.unwrap();
     assert_eq!(

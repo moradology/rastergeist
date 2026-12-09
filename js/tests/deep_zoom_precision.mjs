@@ -42,7 +42,7 @@ function submit(wasm, abi, scratch, fixture, ir, renderer, bounds, w, h) {
         break;
       }
       case 6:
-        renderer.manifest(abi.view());
+        renderer.manifest(abi.view(rec.query));
         break;
       case 7: {
         strips++;

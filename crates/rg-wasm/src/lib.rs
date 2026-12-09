@@ -22,16 +22,17 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 
-use rg_core::{FetchId, FragToken, WorkBudget};
+use rg_core::{FetchId, FragToken, QueryId, WorkBudget};
 use rg_session::{Cmd, Event, Session, SessionConfig, decode_cmd, encode_events};
 
 /// The command was understood but refused; the output holds the UTF-8 message.
 pub const ERR_REJECTED: i32 = -1;
 /// The command bytes were malformed; the output holds the UTF-8 message.
 pub const ERR_BAD_COMMAND: i32 = -2;
-/// The output buffer was too small. A poll record is kept and returned by the next
-/// `rg_poll` with a larger buffer; a command had already been applied (size reply buffers
-/// for the largest reply: 64 KiB is always enough).
+/// The output buffer was too small. For `rg_poll` the record stays held by the session:
+/// `rg_poll_len` returns its exact size, and the retry with a buffer that large returns that
+/// same record. A command had already been applied (size reply buffers for the largest
+/// reply: 64 KiB is always enough).
 pub const ERR_OUT_TOO_SMALL: i32 = -3;
 /// Null handle or invalid FFI buffer.
 pub const ERR_BAD_ARGS: i32 = -4;
@@ -39,8 +40,6 @@ pub const ERR_BAD_ARGS: i32 = -4;
 /// Opaque handle to a Rastergeist `Session` inside WASM linear memory.
 pub struct EngineHandle {
     session: Session,
-    /// A polled record that did not fit the host's buffer; replayed by the next `rg_poll`.
-    pending: Option<Vec<u8>>,
     /// Why the latest `rg_ingest_bytes` was rejected (cleared by the next accepted chunk).
     ingest_error: String,
 }
@@ -50,7 +49,7 @@ fn hnd<'a>(h: *mut EngineHandle) -> Option<&'a mut EngineHandle> {
 }
 
 /// Control-plane/data-plane WASM ABI version (`rg_command`/`rg_poll` v2).
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// Return the compiled WASM ABI version so JS hosts detect stale `.wasm` bundles early.
 #[unsafe(no_mangle)]
@@ -93,7 +92,6 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
             streaming_band_rows,
             ..SessionConfig::default()
         }),
-        pending: None,
         ingest_error: String::new(),
     }))
 }
@@ -193,15 +191,23 @@ pub extern "C" fn rg_poll(
     let (Some(h), Some(out)) = (hnd(handle), out_slice(out_ptr, out_cap)) else {
         return ERR_BAD_ARGS;
     };
-    let record = h
-        .pending
-        .take()
-        .unwrap_or_else(|| h.session.poll(WorkBudget(budget_work)).encode());
-    let n = write_out(out, &record);
-    if n == ERR_OUT_TOO_SMALL {
-        h.pending = Some(record);
+    // Nothing is consumed unless the record fits: an oversized one stays held by the session.
+    let len = h.session.peek_len(WorkBudget(budget_work));
+    if len > out.len() || len > i32::MAX as usize {
+        return ERR_OUT_TOO_SMALL;
     }
-    n
+    write_out(out, &h.session.poll(WorkBudget(0)).encode())
+}
+
+/// Byte length of the record the next `rg_poll` returns (advancing the engine by up to
+/// `budget_work` units if no record is held yet). The record is held by the session, so the
+/// host grows its buffer to this size and calls `rg_poll` again for the same record.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_poll_len(handle: *mut EngineHandle, budget_work: u64) -> i32 {
+    let Some(h) = hnd(handle) else {
+        return ERR_BAD_ARGS;
+    };
+    i32::try_from(h.session.peek_len(WorkBudget(budget_work))).unwrap_or(ERR_BAD_ARGS)
 }
 
 /// Feed a chunk of response bytes straight into the engine's streaming decoder (no command
@@ -271,15 +277,18 @@ pub extern "C" fn rg_fragment_len(handle: *const EngineHandle, token: u64) -> us
         .map_or(0, <[u8]>::len)
 }
 
-/// The latest `NativeView` manifest; valid until the next `NativeView` record.
+/// The latest `NativeView` manifest of `query`; valid until the next `NativeView` record.
+/// Empty (length 0) for any other query.
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_view_ptr(handle: *const EngineHandle) -> *const u8 {
-    unsafe { handle.as_ref() }.map_or(core::ptr::null(), |h| h.session.view().as_ptr())
+pub extern "C" fn rg_view_ptr(handle: *const EngineHandle, query: u32) -> *const u8 {
+    unsafe { handle.as_ref() }.map_or(core::ptr::null(), |h| {
+        h.session.view(QueryId(query)).as_ptr()
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rg_view_len(handle: *const EngineHandle) -> usize {
-    unsafe { handle.as_ref() }.map_or(0, |h| h.session.view().len())
+pub extern "C" fn rg_view_len(handle: *const EngineHandle, query: u32) -> usize {
+    unsafe { handle.as_ref() }.map_or(0, |h| h.session.view(QueryId(query)).len())
 }
 
 #[cfg(test)]
@@ -418,22 +427,36 @@ mod tests {
     }
 
     #[test]
-    fn poll_record_that_does_not_fit_is_kept_for_the_next_call() {
+    fn oversized_poll_record_grows_the_buffer_without_zombie_or_replay() {
         let h = rg_engine_new(1 << 20, 16);
         command(h, &Cmd::Submit(single_band())).unwrap();
-        // Every record is at least 16 bytes, so an 8-byte buffer never fits one.
+        // Every record is at least 16 bytes, so an 8-byte buffer never fits one: nothing is
+        // consumed, and the exact size is reported.
         let mut tiny = [0u8; 8];
         assert_eq!(
             rg_poll(h, 0, u64::MAX, tiny.as_mut_ptr(), 8),
             ERR_OUT_TOO_SMALL
         );
-        let record = poll(h, 4096).unwrap();
-        // The kept record, not a fresh poll, is replayed.
+        let need = rg_poll_len(h, u64::MAX);
+        assert!(need >= 16);
+        assert_eq!(
+            rg_poll(h, 0, u64::MAX, tiny.as_mut_ptr(), 8),
+            ERR_OUT_TOO_SMALL
+        );
+        // A command between the attempts does not disturb the held record.
+        command(h, &Cmd::SetClockMs(1.0)).unwrap();
+        let first = poll(h, need as usize).unwrap();
+        assert_ne!(first.tag, PollTag::Idle);
         assert!(matches!(
-            record.payload,
+            first.payload,
             Payload::Fetch { .. } | Payload::Failed { .. }
         ));
-        assert_ne!(record.tag, PollTag::Idle);
+        // Consumed exactly once: the next poll is a new record, not a replay.
+        let second = poll(h, 4096).unwrap();
+        assert_ne!(
+            (second.tag, format!("{:?}", second.payload)),
+            (first.tag, format!("{:?}", first.payload))
+        );
         rg_engine_free(h);
     }
 }

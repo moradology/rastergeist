@@ -81,7 +81,7 @@ test("a native camera streams to Done with per-query histogram options", (t) => 
         break;
       }
       case POLL.view:
-        assert.equal(abi.view().length, rec.len);
+        assert.equal(abi.view(rec.query).length, rec.len);
         break;
       case POLL.strip: {
         strips++;
@@ -108,7 +108,7 @@ test("a native camera streams to Done with per-query histogram options", (t) => 
   assert.equal(abi.sketchRebin(qid, 0, 255, 64).length, 64);
   assert.equal(abi.sketchSummary(qid + 100), null);
   assert.ok(abi.arena().peak >= abi.arena().used);
-  assert.equal(abi.nativeStats().length, 12);
+  assert.equal(abi.nativeStats(qid).length, 12);
   // The next submit without options gets no histogram: nothing persisted on the handle.
   const next = abi.submit("nativeCamera", {
     bindings: [id, 0], bounds: [1016, 1952, 1048, 1984], width: 64, height: 64, ir, have: [],
@@ -127,4 +127,35 @@ test("unknown and malformed commands are refused without touching the engine", (
   assert.equal(send(new Uint8Array([9, 0, 0, 0])), -2, "truncated ResolveSource");
   assert.equal(wasm.rg_command(0, abi.inPtr, 0, abi.outPtr, 256), -4);
   assert.equal(abi.limits().maxScenes, 256);
+});
+
+test("poll grows its buffer for an oversized record and never replays or loses it", (t) => {
+  const abi = engine(t);
+  const src = abi.resolveSource("https://x/a.tif", undefined);
+  const q = abi.submit("probe", { sources: [src] });
+  // A scratch buffer smaller than any record: `rg_poll` reports -3 until the buffer grows.
+  wasm.rg_free(abi.outPtr, abi.outCap);
+  abi.outCap = 8;
+  abi.outPtr = wasm.rg_alloc(8);
+  const first = abi.poll(1_000_000);
+  assert.ok(abi.outCap >= 16, "the buffer grew to the record's size");
+  assert.equal(first.query, q);
+  assert.equal(first.code, POLL.fetch);
+  // The held record was consumed exactly once: the next poll is not the same fetch.
+  const second = abi.poll(0);
+  assert.ok(second.code !== POLL.fetch || second.fetchId !== first.fetchId);
+});
+
+test("engine QueryIds are disjoint across engines and mailboxes are query-scoped", (t) => {
+  const a = engine(t), b = engine(t);
+  const srcA = a.resolveSource("https://x/a.tif", undefined), srcB = b.resolveSource("https://x/a.tif", undefined);
+  const qa = a.submit("probe", { sources: [srcA] }), qb = b.submit("probe", { sources: [srcB] });
+  assert.notEqual(qa, qb);
+  assert.ok(qa !== 0 && qb !== 0);
+  assert.notEqual(a.nativeStats(qa), null);
+  assert.equal(a.nativeStats(qb), null, "another query's counters are never returned");
+  assert.equal(a.residentStats(qb), null);
+  assert.equal(a.mosaicDrawFlags(qb), null);
+  assert.deepEqual(a.completedTiles(qb, 8), []);
+  assert.equal(a.view(qb).length, 0);
 });

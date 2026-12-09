@@ -71,27 +71,32 @@ pub enum Reply {
     Url(Option<String>),
     Limits(crate::Limits),
     SourceBounds(Option<[f64; 6]>),
-    NativeStats([u64; 12]),
+    /// Live counters of the latest submitted query; `None` for any other `QueryId`.
+    NativeStats(Option<[u64; 12]>),
     /// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled,
     /// partial_refetches]` of a completed run, or `None` before `Done`.
     EarlyStop(Option<[u64; 6]>),
     /// `[first_emit_ms, coarse_coverage_ms, complete_ms]` of a completed run; a milestone
     /// that never happened (or whose clock was never set) is NaN. `None` before `Done`.
     Timeline(Option<[f64; 3]>),
-    Arena { used: u64, peak: u64 },
+    Arena {
+        used: u64,
+        peak: u64,
+    },
+    /// Empty for any query but the latest submitted one.
     CompletedNativeTiles(Vec<u32>),
     /// `[resident_tiles_skipped, resident_hidden_tiles, filter_refresh, retained_rows]` of
     /// the current (or last) native view: display tiles satisfied by exact resident keys or
     /// hidden under valid resident pixels of higher scenes, the hidden subset, whether a
     /// bilinear restyle needs a new plan for omitted gutter donors (0/1), and partial rows
     /// the host retained instead of streaming them again.
-    ResidentStats([u64; 4]),
+    ResidentStats(Option<[u64; 4]>),
     /// Whether [`Cmd::DropMosaicTiles`] was accepted (`false`: stale query, no published
     /// mosaic manifest, or an ID outside it; nothing was recorded).
     DropMosaicTiles(bool),
     /// Draw constraints of the last published mosaic manifest as bit flags:
     /// [`MOSAIC_NEEDS_DRAW_FLOOR`] and [`MOSAIC_COARSE_PREVIEW`].
-    MosaicDrawFlags(u32),
+    MosaicDrawFlags(Option<u32>),
     SketchSummary(Option<[f64; 10]>),
     SketchRebin(Option<Vec<u32>>),
     RampLut(Option<Box<[u8; 1024]>>),
@@ -310,15 +315,18 @@ pub enum Cmd {
     // ---- read-only queries ---------------------------------------------------------
     /// `[min_x, min_y, max_x, max_y, width, height]` of a source footprint.
     SourceBounds(SourceId),
-    NativeStats,
+    /// Scoped to `QueryId`: answers `None` unless it is the latest submitted query (the
+    /// engine resets these counters at every submission).
+    NativeStats(QueryId),
     ArenaStats,
     /// Query-local tile ids safe to retain after interrupting a native generation; at most
     /// `cap` are returned.
     CompletedNativeTiles {
+        query: QueryId,
         cap: u32,
     },
     /// Incremental-pan counters (see [`Reply::ResidentStats`]).
-    ResidentStats,
+    ResidentStats(QueryId),
     /// Draw constraints of the last published mosaic manifest (see
     /// [`Reply::MosaicDrawFlags`]). [`MOSAIC_NEEDS_DRAW_FLOOR`]: some tile is
     /// omitted, or may be cancelled, only by a proof padded in planned camera
@@ -327,7 +335,7 @@ pub enum Cmd {
     /// overlap DAG is pending and may clear later for the same manifest, never set
     /// again. [`MOSAIC_COARSE_PREVIEW`]: painting only the coarse tiles below that
     /// floor leaves no hole where a coarse tile was omitted on fine evidence.
-    MosaicDrawFlags,
+    MosaicDrawFlags(QueryId),
     SketchSummary(QueryId),
     /// Early-stop counters of a completed run (see [`Reply::EarlyStop`]).
     EarlyStop(QueryId),

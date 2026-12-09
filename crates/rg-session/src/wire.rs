@@ -200,9 +200,12 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             y: r.f64()?,
         },
         21 => Cmd::SourceBounds(SourceId(r.u32()?)),
-        22 => Cmd::NativeStats,
+        22 => Cmd::NativeStats(QueryId(r.u32()?)),
         23 => Cmd::ArenaStats,
-        24 => Cmd::CompletedNativeTiles { cap: r.u32()? },
+        24 => Cmd::CompletedNativeTiles {
+            query: QueryId(r.u32()?),
+            cap: r.u32()?,
+        },
         25 => Cmd::SketchSummary(QueryId(r.u32()?)),
         29 => Cmd::EarlyStop(QueryId(r.u32()?)),
         30 => Cmd::Timeline(QueryId(r.u32()?)),
@@ -243,12 +246,12 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             y: r.u32()?,
             words: r.words()?,
         },
-        41 => Cmd::ResidentStats,
+        41 => Cmd::ResidentStats(QueryId(r.u32()?)),
         42 => Cmd::DropMosaicTiles {
             query: QueryId(r.u32()?),
             tiles: r.words()?,
         },
-        43 => Cmd::MosaicDrawFlags,
+        43 => Cmd::MosaicDrawFlags(QueryId(r.u32()?)),
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
 }
@@ -523,14 +526,14 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::SourceBounds(s) => {
             w.u32(21).u32(s.0);
         }
-        Cmd::NativeStats => {
-            w.u32(22);
+        Cmd::NativeStats(q) => {
+            w.u32(22).u32(q.0);
         }
         Cmd::ArenaStats => {
             w.u32(23);
         }
-        Cmd::CompletedNativeTiles { cap } => {
-            w.u32(24).u32(*cap);
+        Cmd::CompletedNativeTiles { query, cap } => {
+            w.u32(24).u32(query.0).u32(*cap);
         }
         Cmd::SketchSummary(q) => {
             w.u32(25).u32(q.0);
@@ -583,14 +586,14 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         } => {
             w.u32(40).u32(query.0).u32(*tile).u32(*y).words(words);
         }
-        Cmd::ResidentStats => {
-            w.u32(41);
+        Cmd::ResidentStats(q) => {
+            w.u32(41).u32(q.0);
         }
         Cmd::DropMosaicTiles { query, tiles } => {
             w.u32(42).u32(query.0).words(tiles);
         }
-        Cmd::MosaicDrawFlags => {
-            w.u32(43);
+        Cmd::MosaicDrawFlags(q) => {
+            w.u32(43).u32(q.0);
         }
         Cmd::RegisterSource { .. } | Cmd::IngestBytes { .. } => {
             panic!("command has no wire encoding")
@@ -830,7 +833,7 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
         Reply::NativeStats(s) => record(
             out,
             EV_NATIVE_STATS,
-            &s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            &s.map_or(vec![], |s| s.iter().flat_map(|x| x.to_le_bytes()).collect()),
         ),
         Reply::EarlyStop(s) => record(
             out,
@@ -845,11 +848,15 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
         }
         Reply::CompletedNativeTiles(ids) => record(out, EV_COMPLETED_TILES, &u32s(ids)),
         Reply::DropMosaicTiles(ok) => record(out, EV_DROP_MOSAIC_TILES, &u32s(&[u32::from(*ok)])),
-        Reply::MosaicDrawFlags(bits) => record(out, EV_MOSAIC_DRAW_FLAGS, &u32s(&[*bits])),
+        Reply::MosaicDrawFlags(bits) => record(
+            out,
+            EV_MOSAIC_DRAW_FLAGS,
+            &bits.map_or(vec![], |b| u32s(&[b])),
+        ),
         Reply::ResidentStats(s) => record(
             out,
             EV_RESIDENT_STATS,
-            &s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            &s.map_or(vec![], |s| s.iter().flat_map(|x| x.to_le_bytes()).collect()),
         ),
         Reply::SketchSummary(s) => record(out, EV_SKETCH_SUMMARY, &s.map_or(vec![], |s| f64s(&s))),
         Reply::SketchRebin(bins) => {

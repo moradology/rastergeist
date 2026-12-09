@@ -203,6 +203,7 @@ export class Abi {
     this.onTerminal = null;
     this.inCap = 4096;
     this.inPtr = exports.rg_alloc(this.inCap);
+    this.outCap = OUT_CAP;
     this.outPtr = exports.rg_alloc(OUT_CAP);
     if (!this.inPtr || !this.outPtr) throw new Error("WASM scratch allocation failed");
   }
@@ -219,10 +220,10 @@ export class Abi {
       if (!this.inPtr) throw new AbiError("WASM allocation failed", -4);
     }
     new Uint8Array(this.memory.buffer, this.inPtr, bytes.length).set(bytes);
-    const n = this.x.rg_command(this.handle, this.inPtr, bytes.length, this.outPtr, OUT_CAP);
+    const n = this.x.rg_command(this.handle, this.inPtr, bytes.length, this.outPtr, this.outCap);
     const out = new Uint8Array(this.memory.buffer, this.outPtr, Math.max(n, 0));
     if (n < 0) {
-      const text = dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, OUT_CAP));
+      const text = dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, this.outCap));
       throw new AbiError(text.replace(/\0[\s\S]*$/, ""), n);
     }
     const events = parseEvents(out.slice());
@@ -306,8 +307,10 @@ export class Abi {
     const { view, len } = this.one(cmd(21).u32(source), EV.sourceBounds);
     return len ? Array.from({ length: 6 }, (_, i) => view.getFloat64(8 * i, true)) : null;
   }
-  nativeStats() {
-    const v = this.one(cmd(22), EV.nativeStats).view;
+  /** Live counters of `query`, which must be the latest submitted query; null otherwise. */
+  nativeStats(query) {
+    const { view: v, len } = this.one(cmd(22).u32(query), EV.nativeStats);
+    if (!len) return null;
     return Array.from({ length: 12 }, (_, i) => Number(v.getBigUint64(8 * i, true)));
   }
   arena() {
@@ -320,8 +323,10 @@ export class Abi {
    * hidden subset), `filterRefresh` (a bilinear restyle needs a replan for omitted gutter
    * donors) and `retainedRows` (partial rows kept instead of streamed again).
    */
-  residentStats() {
-    const v = this.one(cmd(41), EV.residentStats).view, n = (i) => Number(v.getBigUint64(8 * i, true));
+  residentStats(query) {
+    const { view: v, len } = this.one(cmd(41).u32(query), EV.residentStats);
+    if (!len) return null;
+    const n = (i) => Number(v.getBigUint64(8 * i, true));
     return { tilesSkipped: n(0), hiddenTiles: n(1), filterRefresh: n(2) !== 0, retainedRows: n(3) };
   }
   /** Answer a `residentAnalytics` record with rows of the committed texture. Throws if stale. */
@@ -343,13 +348,16 @@ export class Abi {
    * Draw constraints of the last published mosaic manifest: `MOSAIC_NEEDS_DRAW_FLOOR` (draw at
    * least 1/`MOSAIC_MIN_DRAW_FRACTION` of the planned camera on each axis; set while its
    * overlap DAG is pending, may clear later, never sets again) and `MOSAIC_COARSE_PREVIEW`
-   * (its coarse tiles alone leave no hole below that floor).
+   * (its coarse tiles alone leave no hole below that floor). `null` unless `query` is the
+   * latest submitted query.
    */
-  mosaicDrawFlags() {
-    return this.one(cmd(43), EV.mosaicDrawFlags).view.getUint32(0, true);
+  mosaicDrawFlags(query) {
+    const { view, len } = this.one(cmd(43).u32(query), EV.mosaicDrawFlags);
+    return len ? view.getUint32(0, true) : null;
   }
-  completedTiles(cap) {
-    const { view, len } = this.one(cmd(24).u32(cap), EV.completedTiles);
+  /** Tile ids of `query` safe to retain; empty unless it is the latest submitted query. */
+  completedTiles(query, cap) {
+    const { view, len } = this.one(cmd(24).u32(query).u32(cap), EV.completedTiles);
     return Array.from({ length: len / 4 }, (_, i) => view.getUint32(4 * i, true));
   }
   /** `[valid, invalid, min, max, mean, stddev, p02, p50, p98, buckets]` or null. */
@@ -382,23 +390,40 @@ export class Abi {
   // ---- poll -------------------------------------------------------------------------
   /** Advance the engine by `work` units (0 = hand out only queued Fetch/Cancel/failures). */
   poll(work) {
-    const n = this.x.rg_poll(this.handle, 0n, BigInt(work), this.outPtr, OUT_CAP);
+    let n = this.x.rg_poll(this.handle, 0n, BigInt(work), this.outPtr, this.outCap);
+    if (n === -3) {
+      // The session holds the record: ask its exact size, grow the buffer and take it.
+      const need = this.x.rg_poll_len(this.handle, BigInt(work));
+      if (need < 0) throw new AbiError(`rg_poll_len failed (${need})`, need);
+      this.growOut(need);
+      n = this.x.rg_poll(this.handle, 0n, BigInt(work), this.outPtr, this.outCap);
+    }
     if (n < 0) throw new AbiError(`rg_poll failed (${n})`, n);
     return decodePoll(new Uint8Array(this.memory.buffer, this.outPtr, n).slice());
+  }
+
+  /** Reallocate the output scratch to hold at least `need` bytes. */
+  growOut(need) {
+    if (need <= this.outCap) return;
+    const cap = Math.max(need, this.outCap * 2), ptr = this.x.rg_alloc(cap);
+    if (!ptr) throw new AbiError("WASM allocation failed", -4);
+    this.x.rg_free(this.outPtr, this.outCap);
+    this.outPtr = ptr;
+    this.outCap = cap;
   }
 
   // ---- data plane -------------------------------------------------------------------
   /** Address of an unreleased fragment's bytes in WASM memory (re-read after calls that may grow it). */
   fragmentPtr(token) { return this.x.rg_fragment_ptr(this.handle, token); }
   releaseFrag(token) { this.x.rg_release_frag(this.handle, token); }
-  /** Copy of the latest NativeView manifest. */
-  view() {
-    const ptr = this.x.rg_view_ptr(this.handle), len = this.x.rg_view_len(this.handle);
+  /** Copy of `query`'s latest NativeView manifest (empty for any other query). */
+  view(query) {
+    const ptr = this.x.rg_view_ptr(this.handle, query), len = this.x.rg_view_len(this.handle, query);
     return new Uint8Array(this.memory.buffer, ptr, len).slice();
   }
   /** Message of the last `rg_ingest_bytes` rejection. */
   ingestError() {
-    const n = this.x.rg_ingest_error(this.handle, this.outPtr, OUT_CAP);
+    const n = this.x.rg_ingest_error(this.handle, this.outPtr, this.outCap);
     return dec.decode(new Uint8Array(this.memory.buffer, this.outPtr, Math.max(n, 0)));
   }
 }
