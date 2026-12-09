@@ -20,7 +20,14 @@ function targets(value) {
 
 test("every `files` entry exists", () => {
   assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0);
-  for (const f of pkg.files) assert.ok(existsSync(join(ROOT, f)), `files: ${f} is missing`);
+  // `wasm/` holds build outputs (gitignored); `prepack` refuses to pack without them.
+  for (const f of pkg.files) {
+    if (f === "wasm/") {
+      assert.match(pkg.scripts?.prepack ?? "", /wasm\/rg_wasm\.wasm.*wasm\/blosc\.wasm/, "prepack guards wasm/");
+      continue;
+    }
+    assert.ok(existsSync(join(ROOT, f)), `files: ${f} is missing`);
+  }
   assert.equal(new Set(pkg.files).size, pkg.files.length, "files has duplicates");
 });
 

@@ -898,6 +898,20 @@ test("worker proof counters: resident pans blit, save >85% shading; trim and 5 l
     }
   });
 
+// Polls `predicate` on real timers until it holds or `timeout` ms pass. With
+// `expectTimeout`, the predicate must stay false for the whole window (negative checks).
+async function waitFor(predicate, what, { timeout = 5000, interval = 5, expectTimeout = false } = {}) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      if (expectTimeout) assert.fail(`unexpected: ${what}`);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, interval));
+  }
+  if (!expectTimeout) assert.fail(`timed out after ${timeout} ms waiting for: ${what}`);
+}
+
 test("worker: 1.3 px/frame drags snap onto the ring, then one exact settle frame 100 ms after motion",
   { skip: !haveDist && "run scripts/build-pages.sh first" }, async (t) => {
     const { compileFormula } = await import(new URL("expr.js", workerUrl));
@@ -922,21 +936,22 @@ test("worker: 1.3 px/frame drags snap onto the ring, then one exact settle frame
     assert.equal(h.g.log.filter((e) => e.op === "present").length, 1);
     assert.equal(h.g.log.filter((e) => e.op === "clear" && e.region[2] === 192 && e.region[3] === 192).length, 0);
     h.g.log = [];
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await waitFor(() => h.frames.size === 1, "settle frame queued");
     h.frame();
     const settle = h.g.log.filter((e) => e.op === "clear" && e.fb && e.region[2] === 192 && e.region[3] === 192);
     assert.equal(settle.length, 1, "one exact full frame into the ring");
     const settled = await h.counters();
     assert.equal(settled.fullDraws, moving.fullDraws + 1, "the readback presents the settled ring");
     h.g.log = [];
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Negative check: give a (wrongly) re-armed 100 ms settle timer ample time to fire.
+    await waitFor(() => h.frames.size > 0, "no second settle", { timeout: 400, expectTimeout: true });
     h.frame();
     assert.equal(h.g.log.filter((e) => e.op === "clear").length, 0, "settling happens once");
 
     // Race: the settle timer fires (its frame is queued) and the drag resumes before
     // that frame runs. The resumed frame must be a ring shift, not an exact full draw.
     await pan(h, q, [[1.3 / 6, 0]]);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await waitFor(() => h.frames.size === 1, "settle frame queued after the resumed drag");
     assert.equal(h.frames.size, 1, "the settle frame is queued");
     await h.send({ type: "camera", bounds: q.bounds = q.bounds.map((v, i) => v + (i % 2 ? 0 : 1.3 / 6)) });
     h.g.log = [];

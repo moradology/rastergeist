@@ -846,6 +846,7 @@ describe("probe", () => {
 
   test("probe posts parsed URLs and resolves footprints", async () => {
     const { client, worker } = await readyClient();
+    mock.timers.enable({ apis: ["setTimeout"] });
     client.scheduleRender(BASE, 50);
     const p = client.probe(" https://e.com/b4.tif , https://e.com/b8.tif ");
     const m = worker.last("probe");
@@ -858,7 +859,8 @@ describe("probe", () => {
     assert.equal(r.footprints[1], null);
     assert.deepEqual([r.bytesMeta, r.httpGets], [4096, 2]);
     // A probe supersedes any pending debounced render.
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    // Deterministic: advance mocked time well past the 50 ms debounce.
+    mock.timers.tick(500);
     assert.equal(worker.count("nativeTiles3857"), 0);
   });
 
