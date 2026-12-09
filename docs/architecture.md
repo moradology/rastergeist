@@ -103,11 +103,15 @@ flowchart LR
 ```text
 crates/
   rg-core     Ids, DType, Rect, GridSpec, Affine, Chunk/Window types (no_std + alloc, zero deps)
-  rg-geo      Coverage span sets, polygon scan conversion, footprints, piecewise-affine approx
   rg-expr     Expression AST/IR, type & validity inference, optimizer, bytecode compiler
   rg-kernel   256-lane SIMD128 VM + edge superinstructions (only crate with arch intrinsics)
-  rg-format   Sans-IO TIFF/COG parser (lazy TileOffsets), push-incremental BlockDecoder (DEFLATE)
-  rg-plan     Query × Metadata -> static bipartite Plan, Hilbert/row-band ordering, MIN simulator
+  rg-format   Sans-IO TIFF/COG parser (lazy TileOffsets), push-incremental BlockDecoder (DEFLATE),
+              `Locator` enum (`Cog(CogLocator)` | `OmeTiff(OmeLocator)`) resolving blocks per container
+  rg-plan     Geo-free (`cogzilla-proj`-free) Query × Metadata -> static bipartite Plan, range coalescing, MIN simulator
+  rg-geo      GeoTIFF/CRS projection, Web Mercator warp meshes, cross-CRS overview + patch planning,
+              multi-COG mosaic DAGs (extracted from rg-plan so rg-plan has no `cogzilla-proj` dependency)
+  rg-codec-blosc       Pure-Rust panic-free Blosc1 decoder (Zarr v2 chunk groundwork)
+  rg-codec-blosc-wasm  `blosc.wasm`: stateless lazy-codec ABI v1, loaded by js/host/codecs.js
   rg-exec     Fixed arena, 3-tier cache, atomic admission, poll(budget), telemetry ring
   rg-wasm     cdylib, ~12 raw extern "C" exports (+simd128, +bulk-memory, panic=abort, LTO)
   rg-sim      Native deterministic simulation harness (SimNet) + GDAL oracle + benchmarks
@@ -115,6 +119,14 @@ js/
   host/       ~300-line TS Worker driver, Fetch manager, OffscreenCanvas WebGL2/2D renderer, builder API
   demo/       Interactive telemetry HUD (network / decode / compute / upload Chrome-trace lanes)
 ```
+
+### Landed groundwork (status)
+
+- **`rg-geo`** holds all geo planning (CRS projection, warp meshes, overview selection, mosaics); `rg-plan` no longer depends on `cogzilla-proj`.
+- **`Locator`** (`rg-format`) is a closed enum over containers — `Cog(CogLocator)` and `OmeTiff(OmeLocator)` — with no dynamic dispatch; Zarr v2/v3 are planned as further variants. Blocks may start as `BlockLoc::Pending` and resolve once their directory/offset ranges arrive.
+- **`OmeLocator`** indexes OME-TIFF directories (including sparse `TiffData` plane runs) and tile windows from sparse byte ranges, producing container-agnostic `ImageMeta`.
+- **`ObjectTable`** (`rg-exec`) interns `ObjectRef`s (`SourceId` + relative path) to compact `ObjectId`s used by coalescing and fetch scheduling.
+- **`rg-codec-blosc`** + **`blosc.wasm`** provide a lazily-loaded Blosc1 decoder behind the stateless codec ABI v1 (`js/host/codecs.js`).
 
 > [!TIP]
 > **Determinism rule:** Never use `std::collections::HashMap` with `RandomState` inside `rg-core`/`rg-plan`/`rg-exec` (native uses random seeds, `wasm32-unknown-unknown` does not). Use `BTreeMap` or a fixed-seed hasher so native simulation tests and WASM builds are **bit-identical**.

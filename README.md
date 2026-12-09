@@ -120,12 +120,15 @@ SwiftShader pixel oracle, which is skipped when Chrome is absent.
 - `crates/rg-format`: Sans-IO sparse COG metadata + push-incremental `StreamBlockDecoder` with monotone row watermarks.
 - `crates/rg-expr`: Arena-indexed SSA DAG, CSE, constant folding, liveness regalloc, and compact binary IR decoder.
 - `crates/rg-kernel`: 256-lane SIMD128 bytecode VM, specialized LE loaders, validity algebra, colormaps, and `SourceWindow` resampler.
-- `crates/rg-plan`: Static bipartite planner, Jacobian $\sigma_{\min}$ cross-CRS auto-overview selection, range coalescing, and offline Belady MIN simulator.
+- `crates/rg-plan`: Geo-free (`cogzilla-proj`-free) static bipartite planner (source blocks ↔ output units), exact liveness, streaming range coalescing, GPU view types, and offline Belady MIN simulator. Geo logic lives in `rg-geo`.
+- `crates/rg-geo`: GeoTIFF/CRS projection, Web Mercator adaptive warp-mesh planning, cross-CRS overview selection and reprojected patch planning, and multi-COG mosaic occlusion/overlap DAGs (extracted from `rg-plan` so `rg-plan` stays `cogzilla-proj`-free).
+- `crates/rg-codec-blosc`: Pure-Rust, panic-free, `forbid(unsafe_code)` Blosc1 decoder (shuffle/bitshuffle, BloscLZ, LZ4/LZ4HC, optional Zlib/Zstd) for Zarr v2 chunks.
+- `crates/rg-codec-blosc-wasm`: `blosc.wasm`, the stateless five-export lazy-codec ABI (v1) over `rg-codec-blosc`.
 - `crates/rg-exec`: Sans-IO `Engine`, fixed byte-budgeted arena, warm LRU cache, buffer pools, and deterministic `poll(budget)`.
 - `crates/rg-wasm`: Thin `cdylib` (`rg_submit_ir`, `rg_submit_native_3857`, `rg_submit_viewport_3857`, `rg_submit_xyz_tile`, header-only `rg_submit_probe` + `rg_source_bounds_3857`, `rg_inspect_3857`, raw C-ABI).
 - `crates/rg-sim`: Deterministic simulation harness (`SimNet`) testing chunking, reordering, coalescing, warm cache, cancellation, and reprojection.
 - `js/rastergeist.js`: Zero-dependency embeddable ES module (`RastergeistClient`, Web Mercator/camera/URL-hash helpers) with TypeScript declarations (`rastergeist.d.ts`).
-- `js/host`: Raw-WASM Web Worker (`worker.js`), its frame-slice scheduler / pace gate / fetch deadlines (`scheduler.js`), host-owned GL relay (`relay.js`), and the fluent expression builder & formula parser (`expr.js`).
+- `js/host`: Raw-WASM Web Worker (`worker.js`), its frame-slice scheduler / pace gate / fetch deadlines (`scheduler.js`), host-owned GL relay (`relay.js`), the fluent expression builder & formula parser (`expr.js` + `.d.ts`), and the lazy codec loader (`codecs.js` + `.d.ts`).
 - `js/maplibre`: MapLibre GL JS custom layer (`rastergeist-layer.js` + `.d.ts`), exported as `rastergeist/maplibre`.
 - `js/demo`: Interactive `EPSG:3857` slippy map (`map.html`), MapLibre custom-layer demo (`maplibre.html`), STAC mosaic demo (`stac-mosaic.html`), single-viewport telemetry HUD (`index.html`), and local HTTP `206` dev server (`server.mjs`).
 
@@ -257,6 +260,27 @@ against 967 KiB for a single full-tile view. Every row matches the whole-tile de
 ## GPU pan cache
 
 Standalone native rendering keeps the last view in an `RGBA8` ring-buffer FBO. A pure pan at the same zoom moves the ring by whole pixels. Only the newly exposed edge strips are shaded, under `SCISSOR_TEST`, and one full-screen quad presents the result. Shifts are measured from an f64 anchor every frame and snapped to whole pixels while the camera moves, so pixels are never resampled and the offset stays under half a pixel. One exact frame re-anchors the view 100 ms after motion stops. The ring is accounted in `GpuLedger`, gives way to tiles under budget pressure, and is reported in `proof` (`panBlits`, `fullDraws`, `panSavedRatio`, `panCacheBytes`, `panInvalidations`, `panBudgetEvictions`, `panSubpixelSnaps`). See [docs/pan-cache.md](docs/pan-cache.md).
+
+## Lazy Codecs (`blosc.wasm`)
+
+Optional decoders ship as separate tiny `.wasm` modules so `rg_wasm.wasm` never pays for them. Each module exports the same stateless ABI v1 (`codec_abi_version`, `codec_alloc`, `codec_free`, `codec_decoded_len`, `codec_decode`) and needs zero imports: there are no handles or module-owned outputs, so an instance can be dropped and recreated at any time.
+
+```bash
+# Build target/codecs/blosc.wasm (all inner codecs; wasm-opt is used when available)
+./scripts/build-codec-wasm.sh
+# BloscLZ + LZ4/LZ4HC only (smaller)
+CODEC_FEATURES=none ./scripts/build-codec-wasm.sh
+```
+
+`build-pages.sh` copies it to `dist/wasm/blosc.wasm`. On the JS side, `js/host/codecs.js` (exported as `rastergeist/codecs`) fetches and instantiates a module on first use, then shares it:
+
+```js
+import { createCodecRegistry } from "rastergeist/codecs";
+const codecs = createCodecRegistry();          // defaults to ../wasm/blosc.wasm
+const bytes = await codecs.decode("blosc", chunk, { maxBytes: 64 << 20 });
+```
+
+Decode and ABI errors throw `CodecError` (`code`/`reason` mirror `rg_codec_blosc::Error::code()`), while fetch, compilation, or runtime trap errors propagate their native `Error`/`WebAssembly.*Error`; an instance that traps is retired and reloaded on the next decode.
 
 ## Local Development
 
