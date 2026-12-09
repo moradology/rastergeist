@@ -635,6 +635,8 @@ impl Engine {
         resample: ResampleMode,
         target: Target,
     ) -> QueryId {
+        self.settle_residency();
+        self.compare_residency(&inputs, &program, &output, &target);
         self.detach_query();
 
         let id = QueryId(self.next_query_id);
@@ -1289,5 +1291,52 @@ impl Engine {
                 analytics: false,
             },
         )
+    }
+}
+
+/// Shadow residency ledger hooks (decisions only; nothing reaches the host).
+impl Engine {
+    /// Commit what the superseded (or finished) query streamed, as the host's
+    /// `settleRun`/`commit()` do: tiles whose strips all executed.
+    pub(super) fn settle_residency(&mut self) {
+        let Some(view) = self.residency.view_query() else {
+            return;
+        };
+        if self.active_query_id() == Some(view) {
+            let done: Vec<u32> = self.completed_native_tiles().collect();
+            for id in done {
+                self.residency.advance_rows(id, u32::MAX);
+            }
+        }
+        self.residency.commit();
+    }
+
+    /// `layer()` then `have()`: bring the ledger to the submitted layer, and
+    /// count tiles on which it disagrees with the host's `have`.
+    fn compare_residency(
+        &mut self,
+        inputs: &[InputBinding],
+        program: &QueryProgram,
+        output: &OutputSpec,
+        target: &Target,
+    ) {
+        let programs: &[Program] = match program {
+            QueryProgram::Scalar(p) => std::slice::from_ref(p),
+            QueryProgram::Rgb { programs, .. } => programs,
+        };
+        let rgba = output.format == PixelFormat::Rgba8;
+        match target {
+            Target::Camera { have, .. } => {
+                self.residency.select_layer(false, inputs, &programs[0], rgba);
+                let group = self.residency.group(inputs);
+                self.residency.compare_single(group, have);
+            }
+            Target::Mosaic { scenes, have, .. } => {
+                self.residency.select_layer(true, inputs, &programs[0], rgba);
+                let live = scenes.iter().map(|s| s.inputs.clone()).collect();
+                self.residency.compare_mosaic(&live, have);
+            }
+            _ => {}
+        }
     }
 }

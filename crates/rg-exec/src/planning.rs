@@ -111,6 +111,17 @@ impl Engine {
                             .expect("a fitted mosaic has a layout");
                         self.native_stats.observe_view(&layout.view);
                         manifest = Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
+                        let entries: Vec<_> = layout
+                            .view
+                            .tiles
+                            .iter()
+                            .zip(&layout.scene_ids)
+                            .map(|(m, &scene)| {
+                                let group = self.residency.group(&scenes[scene].inputs);
+                                residency::ViewEntry::from_mesh(group, m)
+                            })
+                            .collect();
+                        let _ = self.residency.begin_view(q.id, self.native_gpu_bytes, &entries);
                     }
                     if outcome.ready.is_none() {
                         stage.staged = Some(StagedView::Mosaic(planner));
@@ -230,6 +241,13 @@ impl Engine {
                     .map(|view| {
                         self.native_stats.observe_camera_view(&view);
                         manifest = Some((view.resolved_ifd, Some(view.pack())));
+                        let group = self.residency.group(&q.inputs);
+                        let entries: Vec<_> = view
+                            .tiles
+                            .iter()
+                            .map(|m| residency::ViewEntry::from_mesh(group, m))
+                            .collect();
+                        let _ = self.residency.begin_view(q.id, self.native_gpu_bytes, &entries);
                         if *analytics && q.program.scalar().is_some() {
                             stage.staged = Some(StagedView::Camera(view));
                             None

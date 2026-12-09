@@ -315,6 +315,7 @@ impl Engine {
         }
         self.histogram_cache.invalidate(source);
         self.validity.invalidate(source);
+        self.residency.invalidate(source);
         // Retained or draining GETs for the old revision must not feed new decoders.
         let stale: Vec<_> = self
             .fetches
