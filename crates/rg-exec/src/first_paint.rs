@@ -1,5 +1,5 @@
 //! First-paint scheduling for multiplexed transports with idle streams.
-use super::{BlockKey, BlockState, CoalescedRange, Engine, Feed, FormatError, Transport, Warmup};
+use super::{BlockKey, BlockState, CoalescedRange, Engine, Feed, FormatError, Transport};
 use cogzilla_tiff::Compression;
 use std::collections::VecDeque;
 
@@ -121,7 +121,8 @@ impl Engine {
         let available = self.arena.free().saturating_sub(q.largest_admitted_output);
         if spare > 0
             && whole_block
-            && let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
+            && let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available)
+        {
             let middle = block.offset + prefix;
             let tail = Vec::with_capacity((end - middle) as usize);
             let charged = tail.capacity();
@@ -130,9 +131,6 @@ impl Engine {
             {
                 *feed = Feed::Split { middle, end, tail };
                 self.arena.charge(charged);
-                if let Some(q) = self.query.as_mut() {
-                    q.warmup = Warmup::SplitFirstTile(key);
-                }
             } else {
                 self.planned_ranges.push_front(lead);
                 return;
@@ -144,7 +142,7 @@ impl Engine {
                 end,
                 blocks: vec![block],
             });
-    }
+        }
         self.planned_ranges.push_front(lead);
     }
 }

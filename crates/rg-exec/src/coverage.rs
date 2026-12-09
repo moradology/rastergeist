@@ -1011,7 +1011,7 @@ mod tests {
             CachedBlock {
                 bytes_seen: 0,
                 last_ingest: 0,
-                state: BlockState::Complete {
+                state: BlockState::Settled {
                     block: rg_format::DecodedBlock {
                         spec,
                         buf: vec![0],
@@ -1019,9 +1019,10 @@ mod tests {
                         height: 1,
                         rows: 1,
                     },
+                    extent: crate::BlockExtent::Full,
                     allocated_bytes: 1,
                 },
-                pins: 0,
+                generation: 0,
                 last_touch: 0,
             },
         );
@@ -1084,7 +1085,7 @@ mod tests {
         // A finished block can still have a live consumer. Only unfinished
         // blocks determine whether more bytes are needed from this response.
         q.install_plan(plan, Some(f));
-        let coalesced = |start, cursor, end, blocks: &[BlockKey], finished: Vec<bool>| {
+        let coalesced = |start, cursor, end, blocks: &[BlockKey]| {
             let mut f = Fetch::blocks(
                 keys[0].source,
                 start..end,
@@ -1100,22 +1101,19 @@ mod tests {
                 DrainPolicy::default(),
             );
             f.cursor = cursor;
-            if let rg_transport::FetchBody::Blocks { shares, .. } = &mut f.body {
-                for (share, done) in shares.iter_mut().zip(finished) {
-                    share.done = done;
-                }
-            }
             f
         };
         let id = FetchId(99);
-        engine.fetches.insert(
-            id,
-            coalesced(0, 15, 30, &keys[..3], vec![true, false, false]),
-        );
+        // Issued to the host, with its first block already delivered.
+        engine
+            .fetches
+            .insert(id, coalesced(0, 15, 30, &keys[..3]).issued());
+        engine.fetches.mark_share_delivered(id, 0);
+        // Planned and queued, never handed to the host.
         let queued = FetchId(100);
         engine
             .fetches
-            .insert(queued, coalesced(30, 30, 40, &keys[3..], vec![false]));
+            .insert(queued, coalesced(30, 30, 40, &keys[3..]));
         engine.pending_actions.push_back(Action::Fetch {
             id: queued,
             source: keys[3].source,

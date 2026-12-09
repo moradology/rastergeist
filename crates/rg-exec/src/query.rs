@@ -158,16 +158,13 @@ impl Admission {
     }
 }
 
-/// Cold-start state of the foreground fetch schedule of one query.
+/// Cold-start state of the foreground fetch schedule of one query. A first-paint
+/// split is a property of the split block's feed, not of this state, and a head
+/// start is the first GET's `FetchPhase::AwaitingHeaders`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Warmup {
     /// No foreground GET dispatched yet.
     Cold,
-    /// First GET dispatched with a head start for `immediate` siblings.
-    #[allow(dead_code)]
-    HeadStart { first: FetchId, immediate: usize },
-    /// The first visible tile was split across two readers; still no GET dispatched.
-    SplitFirstTile(BlockKey),
     /// At least one foreground GET has been dispatched.
     Warm,
 }
@@ -175,7 +172,7 @@ pub(crate) enum Warmup {
 impl Warmup {
     /// True until the first foreground GET leaves the scheduler.
     pub(crate) fn is_cold(self) -> bool {
-        matches!(self, Self::Cold | Self::SplitFirstTile(_))
+        self == Self::Cold
     }
 }
 
@@ -436,11 +433,13 @@ struct Uses {
     remaining: u32,
     /// Uses that executed.
     executed: u32,
+    /// Admitted (not yet executed) units depending on the block.
+    pins: u32,
 }
 
-/// Remaining uses of every planned block. Only [`UnitTable::transition`]
-/// mutates it (`Done` and `Skipped` consume a use), so block residency,
-/// admission and GET truncation all read one count.
+/// Remaining uses and pins of every planned block. Only [`UnitTable::transition`]
+/// mutates it (`Admitted` pins, `Done` unpins, `Done` and `Skipped` consume a
+/// use), so block residency, admission and GET truncation all read one count.
 #[derive(Default)]
 pub(crate) struct Liveness {
     unit_keys: Vec<BTreeSet<BlockKey>>,
@@ -459,7 +458,7 @@ impl Liveness {
                         k,
                         Uses {
                             remaining: p.total_uses,
-                            executed: 0,
+                            ..Uses::default()
                         },
                     )
                 })
@@ -472,12 +471,25 @@ impl Liveness {
         self.uses.get(key).map_or(0, |u| u.remaining)
     }
 
+    /// Admitted, not yet executed units depending on `key`.
+    pub(crate) fn pins(&self, key: &BlockKey) -> u32 {
+        self.uses.get(key).map_or(0, |u| u.pins)
+    }
+
     /// Every consumer of the block was cancelled. A block that fed an executed
     /// unit stays live until its GET is validated, even at zero remaining uses.
     pub(crate) fn cancelled(&self, key: &BlockKey) -> bool {
         self.uses
             .get(key)
             .is_some_and(|u| u.remaining == 0 && u.executed == 0)
+    }
+
+    fn pin(&mut self, pos: usize) {
+        for key in self.unit_keys.get(pos).into_iter().flatten() {
+            if let Some(u) = self.uses.get_mut(key) {
+                u.pins += 1;
+            }
+        }
     }
 
     fn consume(&mut self, pos: usize, executed: bool) {
@@ -488,6 +500,10 @@ impl Liveness {
             if let Some(u) = self.uses.get_mut(key) {
                 u.remaining = u.remaining.saturating_sub(1);
                 u.executed += u32::from(executed);
+                if executed {
+                    debug_assert!(u.pins > 0, "an executed unit was pinned");
+                    u.pins -= 1;
+                }
             }
         }
     }
@@ -661,6 +677,7 @@ impl UnitTable {
             Admitted => {
                 self.eligible.remove(&pos);
                 self.resident.remove(&pos);
+                self.liveness.pin(pos);
                 self.live += 1;
                 if pos == self.low {
                     self.low += 1;
@@ -896,7 +913,8 @@ impl Engine {
                 // pinned block was admitted by this query at this plan's horizon.
                 let usable = |key: &BlockKey| {
                     self.blocks.get(key).is_some_and(|cb| {
-                        cb.pins > 0 || cb.state.can_reach(plan.blocks[key].needed_rows)
+                        run.units.liveness().pins(key) > 0
+                            || cb.state.can_reach(plan.blocks[key].needed_rows)
                     })
                 };
                 for key in all_deps.iter().filter(|key| !usable(key)) {
@@ -963,6 +981,8 @@ impl Engine {
                     StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?
                         .with_stop_row(stop_row);
                 self.tick += 1;
+                self.decoder_generation += 1;
+                let generation = self.decoder_generation;
                 self.blocks.insert(
                     block.key,
                     CachedBlock {
@@ -973,7 +993,7 @@ impl Engine {
                             allocated_bytes: alloc_bytes,
                             feed: Feed::Single,
                         },
-                        pins: 0,
+                        generation,
                         last_touch: self.tick,
                     },
                 );
@@ -989,9 +1009,9 @@ impl Engine {
                 }
             }
 
+            // The unit's pins are taken by its `Admitted` transition below.
             for key in all_deps {
                 if let Some(cb) = self.blocks.get_mut(&key) {
-                    cb.pins += 1;
                     self.tick += 1;
                     cb.last_touch = self.tick;
                 }

@@ -627,8 +627,11 @@ impl Engine {
             for (key, pb) in &run.plan.blocks {
                 if let Some(BlockState::Decoding { decoder, .. }) =
                     self.blocks.get_mut(key).map(|cb| &mut cb.state)
+                    && !decoder.extend_stop_row(self.cfg.early_stop.then_some(pb.needed_rows))
                 {
-                    decoder.extend_stop_row(self.cfg.early_stop.then_some(pb.needed_rows));
+                    // Already stopped short of the new horizon: its discarded input is
+                    // gone, so `can_reach` fails and admission replaces it.
+                    debug_assert!(decoder.is_stopped());
                 }
             }
             for pos in run.units.eligible_positions() {

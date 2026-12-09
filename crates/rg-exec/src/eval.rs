@@ -408,7 +408,6 @@ impl Engine {
         self.stamp_coarse_coverage();
         for key in deps_keys {
             if let Some(cb) = self.blocks.get_mut(&key) {
-                cb.pins = cb.pins.saturating_sub(1);
                 self.tick += 1;
                 cb.last_touch = self.tick;
             }

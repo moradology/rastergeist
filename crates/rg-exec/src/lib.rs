@@ -25,7 +25,10 @@ use rg_plan::{
 use thiserror::Error;
 
 mod blocks;
-use blocks::{Arena, BlockRows, BlockState, BlockStore, CachedBlock, Feed, Residency};
+use blocks::{
+    Arena, BlockExtent, BlockRows, BlockState, BlockStore, CachedBlock, Feed, Residency,
+    share_is_live,
+};
 mod cache;
 mod eval;
 mod planning;
@@ -63,7 +66,7 @@ pub use rg_transport::{
 };
 use rg_transport::{
     ConnectionBudget, Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable, FixedLimits,
-    LinkPolicy, Schedule,
+    LinkPolicy, OwnerChange, Schedule,
 };
 
 #[derive(Debug, Error)]
@@ -276,9 +279,8 @@ pub struct Engine {
 
     /// Engine-wide decoded block cache + arena accounting + reusable buffer pools.
     blocks: BlockStore,
-    /// Blocks that reached their row horizon during the current ingest. Their remaining
-    /// bytes are dropped from every range that carries them (see `retire_stopped_blocks`).
-    stopped_blocks: Vec<BlockKey>,
+    /// Last decoder generation handed out (see `CachedBlock::generation`).
+    decoder_generation: u32,
     /// Host-supplied monotonic clock for `QueryStats::timeline`.
     clock_ms: Option<f64>,
     arena: Arena,
@@ -335,7 +337,7 @@ impl Engine {
             tick: 0,
             sources: sources::SourceTable::default(),
             blocks: BTreeMap::new(),
-            stopped_blocks: Vec::new(),
+            decoder_generation: 0,
             clock_ms: None,
             arena,
             unreleased_frags: BTreeMap::new(),
@@ -533,8 +535,13 @@ impl Engine {
                         // the plan says.
                         && u.deps.iter().all(|d| {
                             self.blocks.get(&d.block).is_none_or(|b| {
-                                matches!(&b.state, BlockState::Complete { block, .. }
-                                    if block.rows == block.height)
+                                matches!(
+                                    &b.state,
+                                    BlockState::Settled {
+                                        extent: BlockExtent::Full,
+                                        ..
+                                    }
+                                )
                             })
                         }))
                     .then_some(t.tile_id)
@@ -628,7 +635,7 @@ impl Engine {
         if self.fetches.get(&id).is_some_and(Fetch::is_metadata) {
             let ingest = self
                 .fetches
-                .ingest(id, chunk, self.query.is_some())
+                .ingest(id, chunk, self.query.is_some(), |_| None)
                 .map_err(|e| ExecError::RangeContract(id, e.0))?;
             if let Some(q) = self.query.as_mut() {
                 q.stats.bytes_ingested_metadata += ingest.metadata_bytes;
@@ -713,8 +720,11 @@ impl Engine {
     /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
         let action = self.poll_inner(budget);
-        if matches!(action, Action::NativeView(_)) {
-            self.residency.delivered();
+        match &action {
+            Action::NativeView(_) => self.residency.delivered(),
+            // The request now belongs to the host: it is no longer `Unissued`.
+            Action::Fetch { id, .. } => self.fetches.mark_issued(*id),
+            _ => {}
         }
         action
     }
@@ -1012,20 +1022,16 @@ impl Engine {
         let id = self.alloc_fetch_id();
         let q = self.query.as_mut().unwrap();
         q.stats.http_block_fetches += 1;
-        q.warmup = match head_start {
-            Some(immediate) => Warmup::HeadStart {
-                first: id,
-                immediate,
-            },
-            None => Warmup::Warm,
-        };
+        q.warmup = Warmup::Warm;
+        let blocks = &self.blocks;
         let mut fetch = Fetch::blocks(
             span.source,
             span.start..span.end,
             span.blocks,
             FetchOwner::Foreground,
             drain_policy,
-        );
+        )
+        .with_generations(|key| blocks.get(key).map_or(0, |cb| cb.generation));
         if head_start.is_some() {
             self.fetches.clear_head_start();
             fetch.phase = FetchPhase::AwaitingHeaders { head_start };
