@@ -57,7 +57,9 @@ jobs:
       - name: Run workspace unit & deterministic simulation tests
         run: cargo test --workspace --locked
       - name: Guard rg-plan against cogzilla-proj in normal deps
-        run: "! cargo tree -p rg-plan -e normal --locked | grep -q cogzilla-proj"
+        run: |
+          tree=$(cargo tree -p rg-plan -e normal --target all --locked)
+          ! grep -q cogzilla-proj <<<"$tree"
       # Lib tests only: tests/vectors.rs decodes zlib/zstd vectors unconditionally and
       # is not yet gated on cargo features.
       - name: Blosc feature matrix
