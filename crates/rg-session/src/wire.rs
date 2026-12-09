@@ -38,6 +38,8 @@ pub const EV_SKETCH_SUMMARY: u32 = 24;
 pub const EV_SKETCH_REBIN: u32 = 25;
 pub const EV_RAMP_LUT: u32 = 26;
 pub const EV_FOREGROUND_BYTES: u32 = 27;
+pub const EV_EARLY_STOP: u32 = 28;
+pub const EV_TIMELINE: u32 = 29;
 
 /// A malformed or unsupported command encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +172,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         10 => Cmd::ResolveOrigin(r.str()?),
         11 => Cmd::SourceUrl(SourceId(r.u32()?)),
         12 => Cmd::Limits,
+        13 => Cmd::SetClockMs(r.f64()?),
         16 => {
             let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
             let palette = r.bytes()?;
@@ -191,6 +194,8 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         23 => Cmd::ArenaStats,
         24 => Cmd::CompletedNativeTiles { cap: r.u32()? },
         25 => Cmd::SketchSummary(QueryId(r.u32()?)),
+        29 => Cmd::EarlyStop(QueryId(r.u32()?)),
+        30 => Cmd::Timeline(QueryId(r.u32()?)),
         26 => Cmd::SketchRebin {
             query: QueryId(r.u32()?),
             vmin: r.f32()?,
@@ -464,6 +469,9 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::SetDrainingEnabled(on) => {
             w.u32(8).u32(u32::from(*on));
         }
+        Cmd::SetClockMs(ms) => {
+            w.u32(13).f64(*ms);
+        }
         Cmd::ResolveSource { url, revision } => {
             w.u32(9).bytes(url.as_bytes()).bytes(revision.as_bytes());
         }
@@ -504,6 +512,12 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::SketchSummary(q) => {
             w.u32(25).u32(q.0);
+        }
+        Cmd::EarlyStop(q) => {
+            w.u32(29).u32(q.0);
+        }
+        Cmd::Timeline(q) => {
+            w.u32(30).u32(q.0);
         }
         Cmd::SketchRebin {
             query,
@@ -778,6 +792,12 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
             EV_NATIVE_STATS,
             &s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
         ),
+        Reply::EarlyStop(s) => record(
+            out,
+            EV_EARLY_STOP,
+            &s.map_or(vec![], |s| s.iter().flat_map(|x| x.to_le_bytes()).collect()),
+        ),
+        Reply::Timeline(t) => record(out, EV_TIMELINE, &t.map_or(vec![], |t| f64s(&t))),
         Reply::Arena { used, peak } => {
             let mut body = used.to_le_bytes().to_vec();
             body.extend_from_slice(&peak.to_le_bytes());

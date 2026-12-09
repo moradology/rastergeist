@@ -428,6 +428,7 @@ mod tests {
                 nodata: None,
             },
             total_uses: use_positions.len() as u32,
+            needed_rows: 1,
             use_positions,
         }
     }
@@ -543,6 +544,7 @@ mod tests {
                         buf: vec![0],
                         stride: 1,
                         height: 1,
+                        rows: 1,
                     },
                     allocated_bytes: 1,
                 },

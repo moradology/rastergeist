@@ -1151,3 +1151,63 @@ fn registry_assigns_stable_ids_and_limits_are_shared() {
         other => panic!("{other:?}"),
     }
 }
+
+// ---- early-stop counters and the host clock -------------------------------------------------
+
+#[test]
+fn early_stop_counters_and_timeline_are_readable_after_done() {
+    let file = cog_bytes();
+    let mut s = session();
+    let mut led = Ledger::default();
+    let mut host = Host::new(file.clone());
+    let mut rng = Rng(0x9E37_79B9);
+    register(&mut s, 1, &file);
+    // Non-finite clocks are ignored; without any clock every milestone is NaN.
+    s.command(Cmd::SetClockMs(f64::NAN));
+    let (q0, events) = submit(&mut s, viewport(&[1]));
+    led.events(&events);
+    assert_eq!(s.early_stop(q0), None, "nothing before Done");
+    assert_eq!(s.timeline(q0), None);
+    for _ in 0..10_000 {
+        if host.step(&mut s, &mut led, &mut rng, u64::MAX).tag == PollTag::Done {
+            break;
+        }
+    }
+    assert!(s.timeline(q0).unwrap().iter().all(|t| t.is_nan()));
+    // The cold run decoded rows; the warm one below decodes none.
+    assert!(s.early_stop(q0).unwrap()[2] > 0);
+
+    s.command(Cmd::SetClockMs(100.0));
+    let (q, events) = submit(&mut s, viewport(&[1]));
+    led.events(&events);
+    for _ in 0..10_000 {
+        if host.step(&mut s, &mut led, &mut rng, u64::MAX).tag == PollTag::Done {
+            break;
+        }
+    }
+    let [first, _coarse, complete] = s.timeline(q).expect("done");
+    // The clock never advanced: stamped milestones are exactly zero.
+    assert_eq!((first, complete), (0.0, 0.0));
+    assert_eq!(s.early_stop(q).expect("done")[2], 0, "warm re-render");
+
+    // Both read-only commands answer on the wire, and decode from their encoded form.
+    for cmd in [Cmd::SetClockMs(12.5), Cmd::EarlyStop(q), Cmd::Timeline(q)] {
+        let back = decode_cmd(&encode_cmd(&cmd)).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{cmd:?}"));
+    }
+    let events = s.command(Cmd::EarlyStop(q));
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Reply(Reply::EarlyStop(Some(_)))]
+    ));
+    let bytes = crate::wire::encode_events(&events).unwrap();
+    assert_eq!(&bytes[..4], &crate::wire::EV_EARLY_STOP.to_le_bytes());
+    assert_eq!(bytes.len(), 8 + 6 * 8);
+    let bytes = crate::wire::encode_events(&s.command(Cmd::Timeline(q))).unwrap();
+    assert_eq!(&bytes[..4], &crate::wire::EV_TIMELINE.to_le_bytes());
+    assert_eq!(bytes.len(), 8 + 3 * 8);
+    assert!(matches!(
+        s.command(Cmd::Timeline(QueryId(999))).as_slice(),
+        [Event::Reply(Reply::Timeline(None))]
+    ));
+}

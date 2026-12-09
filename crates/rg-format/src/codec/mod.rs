@@ -109,9 +109,66 @@ impl StreamBlockDecoder {
         })
     }
 
+    /// Set the initial row horizon before any bytes are pushed. `None`, or any value
+    /// `>= spec.height`, decodes the whole block. JPEG blocks decode whole tiles at
+    /// `finish` and ignore the horizon.
+    pub fn with_stop_row(mut self, stop_row: Option<u32>) -> Self {
+        if !matches!(self.codec, Codec::Jpeg(_)) {
+            debug_assert_eq!(
+                self.sink.written(),
+                0,
+                "stop_row must be set before decoding starts"
+            );
+            self.sink
+                .set_stop_row(stop_row.map(|r| r.max(self.sink.watermark())));
+        }
+        self
+    }
+
+    /// Grow the row horizon monotonically to `max(current, stop_row)` (`None` means the
+    /// whole block). Returns `false` when the decoder already stopped short of the new
+    /// horizon: its discarded input cannot be recovered, so the block must be decoded
+    /// again. Never lowers the horizon.
+    pub fn extend_stop_row(&mut self, stop_row: Option<u32>) -> bool {
+        let wanted = stop_row.map_or(self.sink.spec().height, |r| r.min(self.sink.spec().height));
+        if wanted <= self.sink.stop_row() {
+            return true;
+        }
+        if self.sink.is_stopped() {
+            return false;
+        }
+        self.sink.set_stop_row(Some(wanted));
+        true
+    }
+
+    /// Effective row horizon, clamped to `spec.height`.
+    #[inline]
+    pub fn stop_row(&self) -> u32 {
+        self.sink.stop_row()
+    }
+
+    /// True once the decoder reached a horizon short of the block height. A stopped
+    /// decoder ignores further input and can never publish more rows.
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.sink.is_stopped()
+    }
+
+    /// Bytes the Zstd frame decoder regenerated, or `None` for other codecs.
+    #[cfg(test)]
+    pub(crate) fn zstd_regenerated(&self) -> Option<usize> {
+        match &self.codec {
+            Codec::Zstd(c) => Some(c.regenerated),
+            _ => None,
+        }
+    }
+
     /// Push a slice of compressed (or raw) bytes from the network stream.
-    /// Returns the updated monotone row watermark (`0..=spec.height`).
+    /// Returns the updated monotone row watermark (`0..=stop_row()`).
     pub fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
+        if self.state == Lifecycle::Active && self.sink.is_stopped() {
+            return Ok(self.sink.watermark());
+        }
         self.step(|codec, sink| {
             match codec {
                 Codec::Uncompressed(c) => c.push(input, sink),
@@ -127,7 +184,12 @@ impl StreamBlockDecoder {
     /// Signal end-of-block bytes, validate all rows were decoded and take the block.
     ///
     /// Consumes the decoder, so nothing can be pushed or finished afterwards.
+    ///
+    /// A decoder stopped at its row horizon finishes without reading the stream's trailer.
     pub fn finish(mut self) -> Result<DecodedBlock, FormatError> {
+        if self.state == Lifecycle::Active && self.sink.is_stopped() {
+            return self.sink.finish();
+        }
         self.step(|codec, sink| {
             match codec {
                 Codec::Uncompressed(c) => c.finish(sink),

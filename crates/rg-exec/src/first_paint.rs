@@ -115,33 +115,36 @@ impl Engine {
         // Two readers can deliver the first row band in parallel. Otherwise the
         // full tile still gets its own stream. Keep headroom for a runnable output.
         let spec = plan.blocks[&key].spec;
+        // A block that stops at its row horizon is cancelled once the first rows arrive;
+        // a second reader for its suffix would only fetch bytes nobody decodes.
+        let whole_block = !self.cfg.early_stop || plan.blocks[&key].needed_rows >= spec.height;
         let available = self.arena.free().saturating_sub(q.largest_admitted_output);
-        if spare > 0 {
-            if let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
-                let middle = block.offset + prefix;
-                let tail = Vec::with_capacity((end - middle) as usize);
-                let charged = tail.capacity();
-                if let Some(BlockState::Decoding { feed, .. }) =
-                    self.blocks.get_mut(&key).map(|cb| &mut cb.state)
-                {
-                    *feed = Feed::Split { middle, end, tail };
-                    self.arena.charge(charged);
-                    if let Some(q) = self.query.as_mut() {
-                        q.warmup = Warmup::SplitFirstTile(key);
-                    }
-                } else {
-                    self.planned_ranges.push_front(lead);
-                    return;
+        if spare > 0
+            && whole_block
+            && let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
+            let middle = block.offset + prefix;
+            let tail = Vec::with_capacity((end - middle) as usize);
+            let charged = tail.capacity();
+            if let Some(BlockState::Decoding { feed, .. }) =
+                self.blocks.get_mut(&key).map(|cb| &mut cb.state)
+            {
+                *feed = Feed::Split { middle, end, tail };
+                self.arena.charge(charged);
+                if let Some(q) = self.query.as_mut() {
+                    q.warmup = Warmup::SplitFirstTile(key);
                 }
-                lead.end = middle;
-                self.planned_ranges.push_front(CoalescedRange {
-                    source: key.source,
-                    start: middle,
-                    end,
-                    blocks: vec![block],
-                });
+            } else {
+                self.planned_ranges.push_front(lead);
+                return;
             }
-        }
+            lead.end = middle;
+            self.planned_ranges.push_front(CoalescedRange {
+                source: key.source,
+                start: middle,
+                end,
+                blocks: vec![block],
+            });
+    }
         self.planned_ranges.push_front(lead);
     }
 }

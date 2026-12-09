@@ -173,6 +173,13 @@ pub struct PlannedBlock {
     pub total_uses: u32,
     /// Sorted list of `order_idx` positions in `π` that use this block (for Belady's MIN).
     pub use_positions: Vec<usize>,
+    /// Row horizon: `max(dep.row_end)` over every unit that reads this block, resampling
+    /// halos included. Rows at or past it are never read by this plan, so a decoder may
+    /// stop there. Blocks of displayed native tiles (which also source the GPU gutters)
+    /// use the whole block height: GPU residency is granted only to physically complete,
+    /// validated blocks. `HistogramOnly` units of already-resident tiles read their valid
+    /// rows only.
+    pub needed_rows: u32,
 }
 
 /// Offline Belady's MIN simulation report computed *before* fetching a single byte.
@@ -448,7 +455,17 @@ struct PlanBuilder {
 impl PlanBuilder {
     /// Add `dep` to the open unit. Liveness and footprint count each physical block once
     /// per unit, even when several input slots read it.
-    fn register(&mut self, dep: BlockDep, offset: u64, compressed_len: u32, spec: BlockSpec) {
+    ///
+    /// `whole_block` raises the block's `needed_rows` to its full height (displayed
+    /// native tiles); otherwise it is the unit's `dep.row_end`.
+    fn register(
+        &mut self,
+        dep: BlockDep,
+        offset: u64,
+        compressed_len: u32,
+        spec: BlockSpec,
+        whole_block: bool,
+    ) {
         let key = dep.block;
         let order_idx = self.units.len();
         let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
@@ -458,6 +475,12 @@ impl PlanBuilder {
             spec,
             total_uses: 0,
             use_positions: Vec::new(),
+            needed_rows: 0,
+        });
+        pb.needed_rows = pb.needed_rows.max(if whole_block {
+            spec.height
+        } else {
+            dep.row_end
         });
         if self.seen_in_unit.insert(key) {
             pb.total_uses += 1;
@@ -580,7 +603,14 @@ impl PlanBuilder {
                     block_origin_x: tx * tw,
                     block_origin_y: ty * th,
                 };
-                self.register(dep, offset, len, spec);
+                let whole_block = matches!(
+                    kind,
+                    UnitKind::Native {
+                        output: NativeOutput::Display,
+                        ..
+                    }
+                );
+                self.register(dep, offset, len, spec, whole_block);
             }
 
             self.finish_unit(out_rect, kind.clone(), format, arena_budget)?;
@@ -830,7 +860,7 @@ impl Plan {
                                     block_origin_x: tx * tw,
                                     block_origin_y: block_y0,
                                 };
-                                plan.register(dep, offset, len, spec);
+                                plan.register(dep, offset, len, spec, false);
                             }
                         }
                     }

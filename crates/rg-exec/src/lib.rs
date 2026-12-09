@@ -111,6 +111,10 @@ pub struct Config {
     pub retain_warm: bool,
     /// Default tail budget for a GET until its transport policy is known.
     pub drain_policy: DrainPolicy,
+    /// Stop decoding each block at its exact row horizon (`PlannedBlock::needed_rows`) and
+    /// cancel HTTP ranges whose blocks all reached theirs (default: true). `false` decodes
+    /// whole blocks, the full-tile baseline.
+    pub early_stop: bool,
 }
 
 impl Default for Config {
@@ -124,6 +128,7 @@ impl Default for Config {
             coalesce_max_span_bytes: 2 * 1024 * 1024,
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
+            early_stop: true,
         }
     }
 }
@@ -168,6 +173,40 @@ pub struct QueryStats {
     /// Final histogram reduced in unit order for windows or physical tile/row order for cameras.
     pub histogram: Option<Histogram>,
     pub sketch: Option<DdSketch>,
+    /// Row-horizon early stop and HTTP early-cancel counters for this query's blocks.
+    pub early_stop: EarlyStopStats,
+    /// Milliseconds from submission, on the host clock set by [`Engine::set_clock_ms`].
+    /// Every milestone is `None` when the host never set a clock or it does not apply.
+    pub timeline: Timeline,
+}
+
+/// Decode work and network bytes saved by stopping blocks at their row horizon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EarlyStopStats {
+    /// Blocks settled short of their full height because no unit reads further rows.
+    pub early_stop_blocks: u32,
+    /// Rows never inflated or predictor-reversed (`height - rows` per stopped block).
+    pub rows_saved: u64,
+    /// Rows inflated and predictor-reversed across every block this query settled.
+    pub rows_decoded: u64,
+    /// HTTP ranges cancelled because every block they carried reached its horizon.
+    pub fetches_cancelled: u32,
+    /// Bytes of those ranges never delivered (requested end minus delivered cursor).
+    pub bytes_cancelled: u64,
+    /// Cached partial blocks re-fetched because this query needs rows past their horizon.
+    pub partial_refetches: u32,
+}
+
+/// Host-clock milestones of a query, relative to its submission.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timeline {
+    /// First display output (screen fragment or native strip).
+    pub first_emit_ms: Option<f64>,
+    /// Every coarse underlay unit resolved: the whole view has coarse coverage.
+    /// Only plans with a coarse prefix (native camera, mosaic, adaptive native) set it.
+    pub coarse_coverage_ms: Option<f64>,
+    /// The query reported `Done`.
+    pub complete_ms: Option<f64>,
 }
 
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
@@ -234,6 +273,11 @@ pub struct Engine {
 
     /// Engine-wide decoded block cache + arena accounting + reusable buffer pools.
     blocks: BlockStore,
+    /// Blocks that reached their row horizon during the current ingest. Their remaining
+    /// bytes are dropped from every range that carries them (see `retire_stopped_blocks`).
+    stopped_blocks: Vec<BlockKey>,
+    /// Host-supplied monotonic clock for `QueryStats::timeline`.
+    clock_ms: Option<f64>,
     arena: Arena,
     unreleased_frags: BTreeMap<FragToken, usize>,
     block_buf_pool: Vec<Vec<u8>>,
@@ -285,6 +329,8 @@ impl Engine {
             tick: 0,
             sources: sources::SourceTable::default(),
             blocks: BTreeMap::new(),
+            stopped_blocks: Vec::new(),
+            clock_ms: None,
             arena,
             unreleased_frags: BTreeMap::new(),
             block_buf_pool: Vec::new(),
@@ -332,6 +378,20 @@ impl Engine {
                 );
             }
         }
+    }
+
+    /// Host monotonic clock in milliseconds. Stamps `QueryStats::timeline`; the engine
+    /// itself never reads time, so scheduling stays deterministic. Non-finite values are
+    /// ignored.
+    pub fn set_clock_ms(&mut self, now_ms: f64) {
+        if now_ms.is_finite() {
+            self.clock_ms = Some(now_ms);
+        }
+    }
+
+    /// Host-clock milliseconds since `start`, when the host supplies a clock.
+    pub(crate) fn since(clock: Option<f64>, start: Option<f64>) -> Option<f64> {
+        Some((clock? - start?).max(0.0))
     }
 
     pub fn set_native_gpu_budget(&mut self, bytes: u64) {
@@ -436,10 +496,14 @@ impl Engine {
                     (!u.histogram_only()
                         && u.output_rect.y1 == t.valid_rect.height()
                         && run.units.strips_left(t.tile_id) == 0
+                        // GPU residency needs the physically complete block. A block
+                        // settled at a shorter row horizon never qualifies, whatever
+                        // the plan says.
                         && u.deps.iter().all(|d| {
-                            self.blocks
-                                .get(&d.block)
-                                .is_none_or(|b| matches!(b.state, BlockState::Complete { .. }))
+                            self.blocks.get(&d.block).is_none_or(|b| {
+                                matches!(&b.state, BlockState::Complete { block, .. }
+                                    if block.rows == block.height)
+                            })
                         }))
                     .then_some(t.tile_id)
                 })
@@ -787,6 +851,7 @@ impl Engine {
             // After `finish`, which fills the leased layers.
             self.apply_exit(QueryExit::Completed);
             q.stats.native = self.native_stats;
+            q.stats.timeline.complete_ms = Self::since(self.clock_ms, q.submitted_ms);
             return Action::Done {
                 query: q.id,
                 stats: q.stats,

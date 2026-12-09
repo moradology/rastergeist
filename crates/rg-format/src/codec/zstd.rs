@@ -184,35 +184,51 @@ impl FrameState {
         header: BlockHeader,
         payload: &[u8],
         sink: &mut RowSink,
+        regenerated: &mut usize,
     ) -> Result<bool, FormatError> {
         let (left, right) = decoder.buffered_output();
         let retained = left.len() + right.len();
-        decoder.decode_blocks(
-            header.non_final_bytes().chain(payload),
-            BlockDecodingStrategy::UptoBlocks(1),
-        )?;
+        // A short horizon makes ruzstd stop RLE fills, raw copies and sequence execution
+        // at the horizon, even inside one 128 KiB block. A whole-block horizon keeps full
+        // decoding so oversized blocks are still rejected below.
+        let strategy = if sink.is_short() {
+            BlockDecodingStrategy::BlockPrefix(sink.horizon_room())
+        } else {
+            BlockDecodingStrategy::UptoBlocks(1)
+        };
+        decoder.decode_blocks(header.non_final_bytes().chain(payload), strategy)?;
         let (left, right) = decoder.buffered_output();
         let new_len = left.len() + right.len() - retained;
+        *regenerated += new_len;
         if new_len > decoder.block_maximum_size() {
             return Err(FormatError::Zstd("oversized block"));
         }
         let room = self.output_limit(sink) - sink.written();
-        let dst = sink.spare()[..room]
-            .get_mut(..new_len)
-            .ok_or(FormatError::Zstd("decoded data exceeds output limit"))?;
+        if new_len > room {
+            return Err(FormatError::Zstd("decoded data exceeds output limit"));
+        }
+        // Store only up to the row horizon: bytes past it are never copied or un-predicted.
+        let keep = new_len.min(sink.horizon_room());
+        let dst = &mut sink.spare()[..keep];
         // The retained history may end in either half of the ring.
         let right = &right[retained.saturating_sub(left.len())..];
         let left = &left[retained.min(left.len())..];
-        dst[..left.len()].copy_from_slice(left);
-        dst[left.len()..].copy_from_slice(right);
+        let (head, tail) = dst.split_at_mut(left.len().min(keep));
+        head.copy_from_slice(&left[..head.len()]);
+        tail.copy_from_slice(&right[..tail.len()]);
         if let Some(checksum) = &mut self.checksum {
             checksum.write(dst);
         }
         // ruzstd matches against its own history, so rows may now be reversed in place.
-        sink.commit(new_len)?;
+        sink.commit(keep)?;
         decoder
             .collect_to_writer(std::io::sink())
             .map_err(|_| FormatError::Zstd("failed to discard published output"))?;
+        // Stopped at the horizon: the cut frame cannot continue, and its trailer and
+        // checksum are never read.
+        if sink.past_horizon() {
+            return Ok(false);
+        }
         if !header.last {
             self.unit = Unit::BlockHeader;
             return Ok(false);
@@ -231,6 +247,9 @@ pub(super) struct ZstdDecoder {
     // Only a split header, block, or checksum is staged. Whole units are borrowed.
     pending: Vec<u8>,
     saw_frame: bool,
+    /// Bytes ruzstd regenerated (raw, RLE and executed sequences). With a short row
+    /// horizon this stops at the horizon, even inside a single block.
+    pub(super) regenerated: usize,
 }
 
 impl ZstdDecoder {
@@ -240,6 +259,7 @@ impl ZstdDecoder {
             phase: Phase::Header,
             pending: Vec::new(),
             saw_frame: false,
+            regenerated: 0,
         }
     }
 
@@ -272,7 +292,13 @@ impl ZstdDecoder {
                         remaining: header.size,
                         last: header.last,
                     };
-                } else if state.decode_block(&mut self.frame, header, payload, sink)? {
+                } else if state.decode_block(
+                    &mut self.frame,
+                    header,
+                    payload,
+                    sink,
+                    &mut self.regenerated,
+                )? {
                     self.phase = Phase::Header;
                 }
             }
@@ -371,7 +397,8 @@ impl BlockCodec for ZstdDecoder {
     const TRAILING: Trailing = Trailing::Reject;
 
     fn push(&mut self, mut input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
-        while !input.is_empty() {
+        // A short horizon ends decoding at the first byte past it.
+        while !input.is_empty() && !sink.past_horizon() {
             let used = match &mut self.phase {
                 Phase::Skip(remaining) => {
                     let skip = (*remaining).min(input.len());
@@ -383,14 +410,20 @@ impl BlockCodec for ZstdDecoder {
                 }
                 Phase::Frame(state) => match state.unit {
                     Unit::Raw { remaining, last } => {
-                        let n = remaining.min(input.len());
+                        // Copy raw payload only up to the row horizon.
+                        let n = remaining.min(input.len()).min(sink.horizon_room());
                         let header = BlockHeader {
                             kind: BlockKind::Raw,
                             size: n,
                             last: last && n == remaining,
                         };
-                        let done =
-                            state.decode_block(&mut self.frame, header, &input[..n], sink)?;
+                        let done = state.decode_block(
+                            &mut self.frame,
+                            header,
+                            &input[..n],
+                            sink,
+                            &mut self.regenerated,
+                        )?;
                         if n < remaining {
                             state.unit = Unit::Raw {
                                 remaining: remaining - n,

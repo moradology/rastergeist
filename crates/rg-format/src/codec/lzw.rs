@@ -145,13 +145,35 @@ impl LzwBlockDecoder {
     }
 }
 
+impl LzwBlockDecoder {
+    /// Write `phrase` at the output cursor, never past the row horizon. Under a short
+    /// horizon a crossing phrase is expanded aside and only its prefix is stored. A
+    /// whole-block horizon keeps the strict "phrase exceeds TIFF block size" error.
+    fn write_phrase(&self, phrase: Phrase, sink: &mut RowSink) -> Result<(), FormatError> {
+        let short = sink.is_short();
+        let dst = sink.spare();
+        if phrase.len() <= dst.len() || !short {
+            let n = phrase.write(dst, &self.table)?;
+            sink.advance(n);
+            return Ok(());
+        }
+        let room = dst.len();
+        let mut whole = vec![0; phrase.len().max(8)];
+        phrase.write(&mut whole, &self.table)?;
+        dst.copy_from_slice(&whole[..room]);
+        sink.advance(room);
+        Ok(())
+    }
+}
+
 impl BlockCodec for LzwBlockDecoder {
     // Input after EOI is dropped. Without EOI, a data code past a full block is
     // oversized output and fails.
     const TRAILING: Trailing = Trailing::Ignore;
 
     fn push(&mut self, mut input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
-        while !self.ended {
+        // Stop expanding codes once the horizon's rows are written.
+        while !self.ended && !sink.past_horizon() {
             let Some(code) = self.code(&mut input) else {
                 break;
             };
@@ -191,8 +213,7 @@ impl BlockCodec for LzwBlockDecoder {
                 self.insert(previous, first);
             }
             let phrase = self.table[index];
-            let n = phrase.write(sink.spare(), &self.table)?;
-            sink.advance(n);
+            self.write_phrase(phrase, sink)?;
             self.previous = Some((phrase, code));
         }
         // Publish once per push, so a failing push exposes none of its rows.
