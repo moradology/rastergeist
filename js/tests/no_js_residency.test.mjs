@@ -6,10 +6,14 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
+// Recursive: the renderer's submodules (js/host/gl/*) are scanned too.
 const dirs = ["../host", "../maplibre"].map((d) => new URL(d + "/", import.meta.url));
-const files = dirs.flatMap((dir) => readdirSync(dir)
-  .filter((file) => /\.(js|mjs|ts)$/.test(file) && !/\.test\.mjs$/.test(file))
-  .map((file) => ({ name: dir.pathname.split("/").at(-2) + "/" + file, dir, file })));
+const files = dirs.flatMap((root) => readdirSync(root, { recursive: true })
+  .filter((path) => /\.(js|mjs|ts)$/.test(path) && !/\.test\.mjs$/.test(path))
+  .map((path) => {
+    const url = new URL(path, root), file = path.split("/").at(-1);
+    return { name: root.pathname.split("/").at(-2) + "/" + path, dir: new URL("./", url), file };
+  }));
 
 const stripComments = (text) => text
   .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
@@ -34,6 +38,9 @@ test("js/host and js/maplibre are non-empty (the scan reads real files)", () => 
   assert.ok(files.length >= 8, files.map((f) => f.name).join());
   assert.ok(files.some((f) => f.file === "gl_native.js") && files.some((f) => f.file === "worker.js"));
   assert.ok(files.some((f) => f.file === "internals.js") && files.some((f) => f.file === "rastergeist-layer.js"));
+  for (const sub of ["programs.js", "pan_cache.js", "coverage.js", "manifest_codec.js"]) {
+    assert.ok(files.some((f) => f.name === "host/gl/" + sub), "scans host/gl/" + sub);
+  }
 });
 
 for (const [pattern, what] of FORBIDDEN) {

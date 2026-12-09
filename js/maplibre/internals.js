@@ -10,19 +10,18 @@ import {
   createTexture, program as linkPass,
 } from "../host/gl_native.js";
 import {
-  ORIGIN_SHIFT, RAMP, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
+  RAMP, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
   normalizeResample, parseSourceUrls, splitChannelFormulas,
 } from "../rastergeist.js";
+import { CAP, MAX_LAT, WORLD, worldCopyRange } from "../geo/mercator.js";
 
 // ---------------------------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------------------------
 
-/** EPSG:3857 half-extent in meters (π · 6378137). */
-export const CAP = ORIGIN_SHIFT;
-/** EPSG:3857 world width in meters. */
-export const WORLD = 2 * CAP;
-export const MAX_LAT = 85.0511287798066;
+// EPSG:3857 CAP (half-extent, π · 6378137 m), WORLD (world width) and MAX_LAT, plus
+// worldCopyRange, live in ../geo/mercator.js and are re-exported here.
+export { CAP, MAX_LAT, WORLD, worldCopyRange };
 /** Colormap names accepted by `setColormap()` (plus custom LUTs / color lists). */
 export const COLORMAPS = Object.freeze(Object.keys(RAMP));
 /** Default per-frame GPU upload budget. */
@@ -435,11 +434,6 @@ export function planViewport(m, width, height, opts = {}) {
   h = Math.max(1, Math.min(16384, Math.round(h * scale)));
   return { bounds: [x0, y0, x1, y1], width: w, height: h, center: view.center,
     resolution: view.resolution / scale, clamped: view.clamped || scale < 1 };
-}
-
-/** Inclusive world-copy index range of a tile (origin + local bbox) intersecting `[x0, x1]`. */
-export function worldCopyRange(originX, left, right, x0, x1) {
-  return [Math.ceil((x0 - originX - right) / WORLD) || 0, Math.floor((x1 - originX - left) / WORLD) || 0];
 }
 
 /** True when the four corners of a relative bbox are all outside one clip plane (or behind the eye). */
