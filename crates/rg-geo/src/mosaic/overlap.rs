@@ -513,33 +513,7 @@ impl OverlapDagBuilder {
     /// Start incremental DAG construction, or return `None` if no overlapping
     /// scene pair can exist in this view.
     pub fn new(view: &NativeView, scenes: &[usize], camera: Camera3857) -> Option<Self> {
-        if scenes.first() == scenes.last() {
-            return None;
-        }
-        // A periodic copy requires its own coverage proof. Fall back to the
-        // normal scheduler when the renderer can draw another world copy.
-        let world = 2. * camera::CAP;
-        if view.tiles.iter().any(|m| {
-            let b = super::mesh_bounds(m);
-            ((camera.bounds[0] - b[2]) / world).ceil() != 0.
-                || ((camera.bounds[2] - b[0]) / world).floor() != 0.
-        }) {
-            return None;
-        }
-        // Disjoint scene envelopes need neither rasterization nor triangle pairs.
-        let mut bounds = BTreeMap::new();
-        for (mesh, &scene) in view.tiles.iter().zip(scenes) {
-            let b = super::mesh_bounds(mesh);
-            let envelope = bounds.entry(scene).or_insert(b);
-            for axis in 0..2 {
-                envelope[axis] = envelope[axis].min(b[axis]);
-                envelope[axis + 2] = envelope[axis + 2].max(b[axis + 2]);
-            }
-        }
-        if !bounds
-            .iter()
-            .any(|(&s, &a)| bounds.range(..s).any(|(_, &b)| super::touches(a, b)))
-        {
+        if !Self::applies(view, scenes, camera) {
             return None;
         }
         let n = view.tiles.len();
@@ -561,6 +535,37 @@ impl OverlapDagBuilder {
             successors: Vec::new(),
             predecessors: Vec::new(),
         })
+    }
+
+    /// Whether [`Self::new`] would start a DAG: some overlapping scene pair can
+    /// exist in this view. Cheap (one pass over tile bounds).
+    pub fn applies(view: &NativeView, scenes: &[usize], camera: Camera3857) -> bool {
+        if scenes.first() == scenes.last() {
+            return false;
+        }
+        // A periodic copy requires its own coverage proof. Fall back to the
+        // normal scheduler when the renderer can draw another world copy.
+        let world = 2. * camera::CAP;
+        if view.tiles.iter().any(|m| {
+            let b = super::mesh_bounds(m);
+            ((camera.bounds[0] - b[2]) / world).ceil() != 0.
+                || ((camera.bounds[2] - b[0]) / world).floor() != 0.
+        }) {
+            return false;
+        }
+        // Disjoint scene envelopes need neither rasterization nor triangle pairs.
+        let mut bounds = BTreeMap::new();
+        for (mesh, &scene) in view.tiles.iter().zip(scenes) {
+            let b = super::mesh_bounds(mesh);
+            let envelope = bounds.entry(scene).or_insert(b);
+            for axis in 0..2 {
+                envelope[axis] = envelope[axis].min(b[axis]);
+                envelope[axis + 2] = envelope[axis + 2].max(b[axis + 2]);
+            }
+        }
+        bounds
+            .iter()
+            .any(|(&s, &a)| bounds.range(..s).any(|(_, &b)| super::touches(a, b)))
     }
 
     /// Advance one bounded batch of tiles. Returns `true` when finished.
@@ -785,6 +790,16 @@ impl OverlapDagBuilder {
 }
 
 impl OverlapDag {
+    /// Whether any edge cancels a lower tile through the padded screen grid
+    /// rather than exact witnesses. Such cancellations hold only while the
+    /// host draws at least 1/[`MOSAIC_MIN_DRAW_FRACTION`] of the planned camera.
+    pub fn needs_draw_floor(&self) -> bool {
+        self.predecessors
+            .iter()
+            .zip(&self.exact)
+            .any(|(&n, exact)| n > 0 && exact.is_empty())
+    }
+
     pub fn build(view: &NativeView, scenes: &[usize], camera: Camera3857) -> Option<Self> {
         let mut builder = OverlapDagBuilder::new(view, scenes, camera)?;
         while !builder.advance(view) {}
@@ -912,6 +927,34 @@ mod tests {
             quad_at(0, 0, [10., 10., 50., 50.]),
         ]);
         assert!(OverlapDag::build(&fine, &[0, 1], CAMERA).is_some());
+    }
+
+    #[test]
+    fn only_screen_grid_edges_need_the_draw_floor() {
+        // Bit-identical meshes: an exact witness, valid at any drawable size.
+        let same = view(vec![
+            quad_at(0, 0, [20., 20., 40., 40.]),
+            quad_at(0, 1, [20., 20., 40., 40.]),
+        ]);
+        let dag = OverlapDag::build(&same, &[0, 1], CAMERA).unwrap();
+        assert!(!dag.exact[0].is_empty() && dag.predecessors[0] > 0);
+        assert!(!dag.needs_draw_floor());
+        // A larger upper mesh covers the lower tile only through the grid
+        // padded by one planned camera pixel.
+        let padded = view(vec![
+            quad_at(0, 0, [20., 20., 40., 40.]),
+            quad_at(0, 0, [10., 10., 50., 50.]),
+        ]);
+        let dag = OverlapDag::build(&padded, &[0, 1], CAMERA).unwrap();
+        assert!(dag.exact[0].is_empty() && dag.predecessors[0] > 0);
+        assert!(dag.needs_draw_floor());
+        // Disjoint scenes need no DAG at all.
+        let disjoint = view(vec![
+            quad_at(0, 0, [10., 10., 30., 30.]),
+            quad_at(0, 0, [60., 60., 80., 80.]),
+        ]);
+        assert!(!OverlapDagBuilder::applies(&disjoint, &[0, 1], CAMERA));
+        assert!(OverlapDag::build(&disjoint, &[0, 1], CAMERA).is_none());
     }
 
     // Equal f64 vertex sums from different tile origins can round to different

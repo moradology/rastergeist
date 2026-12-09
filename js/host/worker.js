@@ -143,20 +143,46 @@ let uploadMs = 0, stripMs = 0, frameUploads = 0, idleTimer = 0;
 let fullWidth = 1, fullHeight = 1, dpr = 1;
 // Mosaic coverage proofs pad by one planned camera pixel. With the >= 4
 // subpixel bits OpenGL ES 3.0 guarantees, vertex snapping stays within half a
-// planned pixel only while each drawable pixel spans at most 8 planned pixels
-// (rg_geo::MOSAIC_MIN_DRAW_FRACTION). Neither budget nor quality governor may
-// shrink the drawable below that while a mosaic manifest is displayed or about
-// to be. Plans are { bounds, width, height } as submitted to the engine.
+// planned pixel only while each drawable pixel spans at most
+// MOSAIC_MIN_DRAW_FRACTION planned pixels. Neither budget nor quality governor
+// may shrink the drawable below that while a manifest that relies on such a
+// proof is displayed or about to be. Plans are { bounds, width, height,
+// needsDrawFloor, coarsePreview } as submitted to the engine; the flags come
+// from rg_mosaic_draw_flags once the manifest is published. Exact-only proofs
+// (identical registration, bit-identical meshes) need no floor.
 // displayedPlan is the plan of the drawable mosaic tiles (null when none are);
 // pendingPlan is the active run's plan until its manifest installs.
+// Keep in sync with rg_geo::MOSAIC_MIN_DRAW_FRACTION.
+const MOSAIC_MIN_DRAW_FRACTION = 8;
+// rg_mosaic_draw_flags bits (crates/rg-wasm/src/lib.rs).
+const MOSAIC_NEEDS_DRAW_FLOOR = 1, MOSAIC_COARSE_PREVIEW = 2;
 let displayedPlan = null, pendingPlan = null;
+// Until its manifest says otherwise, a plan is assumed to rely on padded
+// proofs, and its coarse level is not trusted to preview it.
+function mosaicPlan(bounds, width, height) {
+  return { bounds, width, height, needsDrawFloor: true, coarsePreview: false };
+}
+// The engine's flags for its last published mosaic manifest. An engine
+// without the export keeps the floor unconditionally.
+function mosaicDrawFlags() {
+  return wasm.rg_mosaic_draw_flags?.(handle) ?? MOSAIC_NEEDS_DRAW_FLOOR;
+}
+// Apply the engine's flags for the run's published manifest to its plan.
+// Returns whether the plan's floor changed.
+function readDrawFlags(plan) {
+  const flags = mosaicDrawFlags(), needs = Boolean(flags & MOSAIC_NEEDS_DRAW_FLOOR);
+  plan.coarsePreview = Boolean(flags & MOSAIC_COARSE_PREVIEW);
+  if (plan.needsDrawFloor === needs) return false;
+  plan.needsDrawFloor = needs;
+  return true;
+}
 function planFloor(plan) {
-  if (!plan || !curBounds) return [1, 1];
-  // Each drawable pixel may span at most 8 planned pixels: zooming out raises
-  // the floor, zooming in lowers it.
+  if (!plan?.needsDrawFloor || !curBounds) return [1, 1];
+  // Each drawable pixel may span at most MOSAIC_MIN_DRAW_FRACTION planned
+  // pixels: zooming out raises the floor, zooming in lowers it.
   return [0, 1].map(axis => {
     const span = (curBounds[axis + 2] - curBounds[axis]) / (plan.bounds[axis + 2] - plan.bounds[axis]);
-    return Math.max(1, Math.ceil((axis ? plan.height : plan.width) * span / 8));
+    return Math.max(1, Math.ceil((axis ? plan.height : plan.width) * span / MOSAIC_MIN_DRAW_FRACTION));
   });
 }
 // The drawable to aim for: both plans' floors, within the viewport and the
@@ -168,7 +194,7 @@ function drawFloor() {
 }
 // Whether the resident mosaic may be painted at the current drawable. Neither
 // the viewport nor the GPU budget can always reach a zoomed-out floor; below
-// it the frame shows background, never fine tiles whose proof may not hold.
+// it the frame never shows fine tiles whose proof may not hold (paintMode).
 function meetsFloor(plan = displayedPlan) {
   const [w, h] = planFloor(plan);
   // The browser may allocate a smaller drawing buffer than requested.
@@ -204,30 +230,62 @@ function cameraIntersects([x0, y0, x1, y1], b) {
   return pieces.some(p => b[1] <= p[3] && b[3] >= p[1] &&
     Math.ceil((p[0] - b[2]) / WORLD) <= Math.floor((p[2] - b[0]) / WORLD));
 }
-// Plans of the fallback tiles a mosaic still paints below a newer manifest
-// until it settles (NativeRenderer.captureFallback). Each was certified at its
-// own plan's floor. Fallback tiles are only a preview, so they never raise the
-// drawable or charge the budget: below any of these floors they are released.
-let fallbackPlans = [];
+// The plan of each installed manifest, by the renderer's view serial
+// (NativeRenderer.viewSerial, each tile's `view`). The renderer keeps a
+// manifest's tiles resident after it settles or is replaced, and may paint
+// them again as fallback below a newer manifest (captureFallback), so each
+// view keeps its own floor and preview certificate for as long as any tile
+// of it stays resident, however often fallback is hidden in between.
+const viewPlans = new Map();
+// Record the plan of the manifest just installed (displayedPlan).
+function recordViewPlan() {
+  if (native && displayedPlan) viewPlans.set(native.viewSerial, displayedPlan);
+}
+// Fallback tiles were each certified at their own plan's floor. They are
+// only a preview, so they never raise the drawable or charge the budget:
+// below any of those floors (or without a known plan) they are released.
 function holdFallbackFloor() {
-  if (!native?.showsFallback) fallbackPlans = [];
-  else if (!fallbackPlans.every(plan => meetsFloor(plan))) {
+  if (!native) return viewPlans.clear();
+  const live = native.liveViews();
+  for (const view of viewPlans.keys()) {
+    if (view !== native.viewSerial && !live.has(view)) viewPlans.delete(view);
+  }
+  if (native.showsFallback && !native.fallbackTiles.every(t => viewPlans.has(t.view) && meetsFloor(viewPlans.get(t.view)))) {
     native.releaseFallback();
-    fallbackPlans = [];
   }
 }
+// Whether the coarse level of `plan`'s manifest (renderer view `view`) may
+// preview it: the engine certified no coarse tile was omitted on fine evidence
+// or left a scene without one, and the renderer dropped none of its coarse tiles.
+function coarsePreviewable(plan, view) {
+  return Boolean(plan?.coarsePreview) && !native?.coarseDroppedViews.has(view);
+}
+// Fallback underlays may join a preview only if their own view could preview.
+function previewView(view) {
+  return coarsePreviewable(viewPlans.get(view), view);
+}
+// What the renderer may paint at the current drawable: everything (true) at
+// or above the floor; below it only the coarse tiles ("coarse"), a preview,
+// when coarsePreviewable() holds for the displayed manifest; otherwise only
+// background (false). Coarse tiles are never cancelled by overlap proofs, so
+// no proof is at stake.
+function paintMode() {
+  if (meetsFloor()) return true;
+  return native && coarsePreviewable(displayedPlan, native.viewSerial) ? "coarse" : false;
+}
 // `options` as for NativeRenderer.draw (`true` = exact). Below the floor the
-// renderer clears instead of painting, bypassing its pan cache.
+// renderer paints at most the coarse preview, bypassing its pan cache. Such a
+// frame is not painted for inspection or labels (meetsFloor() is false).
 function drawNative(options = {}) {
   const opts = options === true ? { exact: true } : options;
   holdFallbackFloor();
-  return native.draw(curBounds, canvas.width, canvas.height, meshOverlay, { ...opts, paint: meetsFloor() });
+  return native.draw(curBounds, canvas.width, canvas.height, meshOverlay, { ...opts, paint: paintMode(), previewView });
 }
 // Drop the displayed mosaic tiles, and with them their floor.
 function clearMosaic() {
   native?.clear();
   displayedPlan = null;
-  fallbackPlans = [];
+  viewPlans.clear();
   lastPainted = false;
 }
 // Release the native renderer and everything it holds. A frame without a
@@ -241,7 +299,7 @@ function disposeNative(retract = true) {
     if (retract) retractLabels();
   }
   displayedPlan = pendingPlan = null;
-  fallbackPlans = [];
+  viewPlans.clear();
 }
 // The camera that camera messages have moved to since the last submit. A
 // replay (budget retry, visibility, context restore) plans the submitted view
@@ -325,7 +383,8 @@ function sizeNative(maxDrawable = Infinity) {
   // The coverage floor overrides quality and a manifest's request to shrink,
   // never the GPU budget: installing rejects a manifest whose floor does not
   // fit. A zoomed-out preview of a displayed manifest can exceed the viewport
-  // or budget; meetsFloor() then keeps its tiles unpainted.
+  // or budget; paintMode() then paints at most its coarse tiles. A manifest
+  // without padded proofs (needsDrawFloor false) has no floor at all.
   const [fw, fh] = drawFloor();
   if (w < fw || h < fh) {
     w = Math.max(w, fw);
@@ -907,7 +966,10 @@ function finishManifestJob() {
     // The finished tiles are drawable: they bring their plan's floor, or are
     // dropped if it no longer fits (as a completed install would be).
     if (pendingPlan && floorBytes() > drawableBudget()) clearMosaic();
-    else if (pendingPlan) displayedPlan = pendingPlan;
+    else if (pendingPlan) {
+      displayedPlan = pendingPlan;
+      recordViewPlan();
+    }
   } catch {
     clearMosaic();
   }
@@ -1045,7 +1107,8 @@ function exactAt(x, y) {
 // readout. Pure reads: no draw is requested and no query is touched.
 function inspectAt(x, y) {
   // Inspection answers for the frame on screen: none after a clear, a resize or
-  // a below-floor frame, and none mid-install (nothing is drawn then).
+  // a below-floor frame (background or coarse preview), and none mid-install
+  // (nothing is drawn then).
   const gpu = nativeMode && native && contextState === "active" && !frameCleared && !native.installing &&
     lastPainted ? native.lookup(x, y) : null;
   // A fallback texel belongs to an earlier plan; the engine answers for the current one.
@@ -1206,7 +1269,7 @@ function fallback(msg, reason, camera = null) {
     if (capabilities) byteCap = Math.min(msg.gpuBytes ?? capabilities.gpuBudgetBytes, capabilities.gpuBudgetBytes);
     // A planner budget miss on a transient pan or zoom leaves the displayed
     // manifest valid: keep painting it while it still fits this cap. Its floor
-    // still gates every frame (meetsFloor(displayedPlan)), and frames republish
+    // still gates every frame (paintMode()), and frames republish
     // its labels, so neither is retracted here.
     if (native && displayedPlan && !capabilities?.reason && ledger.bytes - bufferBytes + 8 <= byteCap) {
       releasePatchTextures();
@@ -1523,7 +1586,9 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "readPixels" && nativeMode && native && !hidden && contextState === "active") {
     sizeNative();
+    // A coarse preview below the floor is not painted for inspection.
     const painted = !frameCleared && meetsFloor();
+    const preview = !frameCleared && paintMode() === "coarse";
     if (frameCleared) drawFrame(generation, performance.now());
     else drawNative(true);
     // The next frame republishes labels if this readback crossed the floor.
@@ -1539,9 +1604,13 @@ self.onmessage = async (ev) => {
       height: canvas.height,
       bounds: curBounds,
       painted,
+      preview,
+      needsDrawFloor: displayedPlan ? displayedPlan.needsDrawFloor : null,
+      coarsePreview: displayedPlan ? displayedPlan.coarsePreview : null,
+      coarseDropped: native.coarseDroppedViews.has(native.viewSerial),
       counters: liveCounters(), totals,
       activeControllers: activeControllers.size,
-      tiles: native.visible.filter(Boolean).map((t) => ({ key: t.key, rows: t.readyRows })),
+      tiles: native.visible.filter(Boolean).map((t) => ({ key: t.key, rows: t.readyRows, level: t.level })),
     }, [pixels.buffer]);
     return;
   }
@@ -1711,17 +1780,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     const planH = cssPlan ? Math.max(1, Math.round(height / dpr)) : height;
     if (camera?.width && camera.height) ({ width: fullWidth, height: fullHeight } = camera);
     if (camera?.dpr) dpr = Math.max(1, camera.dpr);
-    pendingPlan = mosaic ? { bounds, width: planW, height: planH } : null;
+    pendingPlan = mosaic ? mosaicPlan(bounds, planW, planH) : null;
     // A single view replaces the mosaic painters at once.
     if (!mosaic) displayedPlan = null;
     const maxSize = Number(capabilities.maxTextureSize) || Infinity;
-    if (mosaic && (Math.ceil(planW / 8) > maxSize || Math.ceil(planH / 8) > maxSize)) {
+    // Before its manifest, a mosaic is assumed to need the floor.
+    const [floorW, floorH] = [planW, planH].map(v => Math.ceil(v / MOSAIC_MIN_DRAW_FRACTION));
+    if (mosaic && (floorW > maxSize || floorH > maxSize)) {
       // The coverage floor at the planned camera exceeds the largest drawing buffer.
       disposeNative();
       sizeNative();
       return fallback(msg, "The mosaic's minimum drawable exceeds the GPU's maximum size", camera);
     }
-    if (mosaic && Math.ceil(planW / 8) * Math.ceil(planH / 8) * 8 > byteCap - 1032) {
+    if (mosaic && floorW * floorH * 8 > byteCap - 1032) {
       // Release what the previous, larger cap allowed before rejecting.
       disposeNative();
       sizeNative();
@@ -2000,6 +2071,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   let done = false;
 
   let viewSeen = false, stripBytes = 0, pumpQueued = false;
+  // This run's mosaic plan: its manifest's draw flags land here (readDrawFlags).
+  const runPlan = pendingPlan;
   // Upload backpressure: closed when a frame's upload budget is spent, opened
   // by the next display frame or, if frames stall, by the watchdog.
   const gate = new PaceGate({
@@ -2079,6 +2152,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           throw new NativeBudgetError("Mosaic tiles leave no room for the minimum drawable");
         }
         displayedPlan = pendingPlan;
+        recordViewPlan();
         sizeNative();
         // The browser may allocate a smaller drawing buffer than requested;
         // then no resize can reach the floor these tiles need right now.
@@ -2131,6 +2205,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       const pollMs = performance.now() - pollStart;
       wasmCpuMs += pollMs;
       slice.charge(pollMs);
+      // A finished overlap DAG with only exact edges releases the floor the
+      // published manifest conservatively held while it was being built.
+      if (viewSeen && runPlan?.needsDrawFloor && readDrawFlags(runPlan)) requestDraw();
       if (code === 0) {
         // A zero-budget Idle may hide ready work or completion.
         if (spent) {
@@ -2179,12 +2256,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         // Own the bytes: installation may span turns while readers ingest
         // (which can grow and detach WASM memory).
         const bytes = new Uint8Array(memory.buffer, ptr, len).slice();
+        // The published manifest says whether it relies on padded proofs.
+        // Read it before charging the replacement's floor below.
+        if (runPlan) readDrawFlags(runPlan);
         // The replacement takes over from the outgoing tiles here: only its
         // own floor is charged. If installing fails, the pump clears the
         // outgoing tiles too, so they are never drawn without their floor.
         // The outgoing tiles may stay on screen as fallback until the
-        // replacement settles; they keep their own floor (holdFallbackFloor).
-        if (pendingPlan && displayedPlan && !fallbackPlans.includes(displayedPlan)) fallbackPlans.push(displayedPlan);
+        // replacement settles; they keep their own floor (viewPlans).
         if (pendingPlan) displayedPlan = null;
         // Charge the growth to the coverage floor, so the manifest evicts
         // offscreen tiles for it rather than shrinking the drawable below it.
@@ -2432,8 +2511,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         if (!msg.planBudget) {
           // A mosaic retry is charged only its own floor: installing shrinks
           // the drawable to it (displayedPlan is null by then), and never the
-          // outgoing manifest's floor.
-          pendingPlan = plan;
+          // outgoing manifest's floor. The retry's manifest may rely on padded
+          // proofs even if this one did not: reserve the floor regardless.
+          pendingPlan = plan && { ...plan, needsDrawFloor: true };
           const drawable = plan ? floorBytes() : bufferBytes;
           pendingPlan = null;
           return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - drawable) },

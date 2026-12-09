@@ -718,6 +718,10 @@ export class NativeRenderer {
     this.sceneKeys = null;
     this.sceneOrder = new Map();
     this.viewSerial = 0;
+    // View serials of manifests some of whose coarse tiles the host skipped
+    // (MAX_TEXTURE_SIZE or budget) or later evicted: their coarse level has
+    // holes, so it may not preview them (worker paintMode()).
+    this.coarseDroppedViews = new Set();
     this.settled = false;
   }
 
@@ -920,6 +924,7 @@ export class NativeRenderer {
   }
 
   evict(key, t) {
+    if (t.level && t.view !== undefined) this.coarseDroppedViews.add(t.view);
     this.dropTexture(t);
     this.dropGeometry(t);
     this.tiles.delete(key);
@@ -1059,6 +1064,33 @@ export class NativeRenderer {
     if (notify && this.pan?.valid && this.panSignature(this.paintTiles) !== this.pan.signature) {
       this.invalidatePan("fallback");
     }
+  }
+
+  // Coarse tiles only, in painter order: a mosaic's preview below its coverage
+  // floor. Overlap proofs never cancel a coarse tile, and the worker asks for
+  // this only when no coarse tile was omitted on fine evidence and none was
+  // dropped here (coarseDropped), so no fine tile's proof is at stake and
+  // hidden coarse tiles leave no hole. Settled frames drop underlays from
+  // drawTiles, so collect the current manifest's from residency. Fallback
+  // underlays still painted stay beneath them, but only those of a view
+  // `previewView(view)` certifies the same way and that lost no coarse tile.
+  previewTiles(previewView = () => false) {
+    if (!this.sceneKeys) return [];
+    const order = this.sceneOrder, current = [];
+    for (const t of this.tiles.values()) {
+      if (t.level !== 0 && t.tex && t.view === this.viewSerial && order.has(t.prefix)) current.push(t);
+    }
+    current.sort((a, b) => (a.scene ?? order.get(a.prefix)) - (b.scene ?? order.get(b.prefix)));
+    const fallback = this.showsFallback ? this.fallbackTiles.filter(t => t.level !== 0 && t.tex &&
+      !this.coarseDroppedViews.has(t.view) && previewView(t.view)) : [];
+    return fallback.concat(current);
+  }
+
+  // View serials of resident tiles: the manifests whose tiles may still paint.
+  liveViews() {
+    const views = new Set();
+    for (const t of this.tiles.values()) if (t.view !== undefined) views.add(t.view);
+    return views;
   }
 
   // Whether frames paint fallback tiles of an earlier manifest below the current ones.
@@ -1225,6 +1257,10 @@ export class NativeRenderer {
     this.visible = [];
     if (mosaic) this.captureFallback(t => wanted.has(t.key));
     this.viewSerial++;
+    // Forget views no resident tile belongs to any more.
+    const live = this.liveViews();
+    for (const v of this.coarseDroppedViews) if (!live.has(v)) this.coarseDroppedViews.delete(v);
+    if (mosaic && this.skipped.size) this.coarseDroppedViews.add(this.viewSerial);
     this.settled = false;
     yield;
     for (let i = 0; i < count; i++) {
@@ -1528,11 +1564,15 @@ export class NativeRenderer {
   // pass it once motion settles, and for readbacks. `options.repaint` shades an
   // unchanged camera in full: the worker asks when a host re-sends the same camera.
   // `options.paint === false` clears to the background without drawing tiles (a
-  // mosaic whose drawable is below its coverage floor); it bypasses and
-  // invalidates the ring, so no retained pixel of those tiles is shown either.
+  // mosaic whose drawable is below its coverage floor); `options.paint ===
+  // "coarse"` instead paints only the coarse tiles over it (previewTiles()), a
+  // preview no fine tile contributes to. Both bypass and invalidate the ring,
+  // so no retained pixel of a fine tile is shown either, and neither counts as
+  // a full draw or a quality sample (frame kind "floor").
   draw(bounds, width, height, showMesh, options = false) {
     const exact = options === true || Boolean(options?.exact), repaint = Boolean(options?.repaint);
-    const paint = options?.paint !== false;
+    const paint = options?.paint === "coarse" ? "coarse" : options?.paint !== false;
+    const previewView = options?.previewView;
     this.syncDrawable();
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
     // A lost context draws nothing: drop the ring and report the frame, no GL work.
@@ -1547,7 +1587,7 @@ export class NativeRenderer {
     stats.frames++;
     stats.viewPx += width * height;
     let bypass = !pan.enabled ? "disabled" : pan.failed;
-    if (!paint) {
+    if (paint !== true) {
       this.invalidatePan("floor");
       bypass = "floor";
     }
@@ -1583,7 +1623,7 @@ export class NativeRenderer {
       pan.last = "direct";
       pan.snapped = false;
       this.frame.miss = bypass;
-      return this.drawDirect(bounds, width, height, showMesh, now, paint);
+      return this.drawDirect(bounds, width, height, showMesh, now, paint, previewView);
     }
     try {
       return this.drawCached(bounds, width, height, showMesh, exact, repaint, moved, now, target);
@@ -1599,7 +1639,9 @@ export class NativeRenderer {
   }
 
   // Legacy path: shade every view pixel straight into the bound framebuffer.
-  drawDirect(bounds, width, height, showMesh, now, paint = true) {
+  // `paint` as for draw(): true, false (background only) or "coarse" (with
+  // `previewView` as for previewTiles()).
+  drawDirect(bounds, width, height, showMesh, now, paint = true, previewView = undefined) {
     const gl = this.gl;
     const x0 = bounds[0], y0 = bounds[1], x1 = bounds[2], y1 = bounds[3];
     gl.viewport(0, 0, width, height);
@@ -1618,16 +1660,19 @@ export class NativeRenderer {
     const dataPass = this.isRgba ? this.rgbaData : this.data;
     const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
     this.drawBounds = bounds;
+    // The data and mesh-overlay passes of a preview both see only coarse tiles.
+    const preview = paint === "coarse" ? this.previewTiles(previewView) : null;
     for (let i = 0; i < (showMesh ? 2 : 1); i++) {
       const pass = i === 0 ? dataPass : this.overlay;
       this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
-      if (paint) flashing = this.drawPassTiles(pass, dataPass, mx, my, bounds, now) || flashing;
+      if (paint) flashing = this.drawPassTiles(pass, dataPass, mx, my, bounds, now, preview) || flashing;
     }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
-    // A floor clear shades no tile: neither a full draw nor a quality sample.
-    if (!paint) return this.finishFrame("floor", 0, bounds, flashing, false);
+    // A floor frame (a clear, or a coarse preview over it) is neither a full
+    // draw nor a quality sample.
+    if (paint !== true) return this.finishFrame("floor", 0, bounds, flashing, false);
     this.panStats.fullDraws++;
     this.panStats.shadedPx += width * height;
     return this.finishFrame("direct", width * height, bounds, flashing, false);
@@ -1832,11 +1877,12 @@ export class NativeRenderer {
 
   // Draw every world copy of every tile that meets `cull` = [x0, y0, x1, y1], relative
   // to the camera center (mx, my). Returns whether an overlay strip is still flashing.
-  drawPassTiles(pass, dataPass, mx, my, cull, now) {
+  // `list` overrides the tiles of both passes (a coarse preview).
+  drawPassTiles(pass, dataPass, mx, my, cull, now, list = null) {
     const gl = this.gl;
     const x0 = cull[0], y0 = cull[1], x1 = cull[2], y1 = cull[3];
     let flashing = false;
-    const tiles = pass === dataPass ? (this.paintTiles ?? this.drawTiles) : this.drawTiles;
+    const tiles = list ?? (pass === dataPass ? (this.paintTiles ?? this.drawTiles) : this.drawTiles);
     for (let j = 0; j < tiles.length; j++) {
       const t = tiles[j];
       const ox = t.origin[0], oy = t.origin[1];

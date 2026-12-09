@@ -150,6 +150,15 @@ test("a cleaner newcomer entering on the east costs one COG block and one STAC c
   assert.equal(await drawFilter(), 0);
   assert.deepEqual(ranges, []);
   assert.ok(events.every(e => e.type !== "nativeView" && e.type !== "done"));
+  const waitEvent = async (type, label) => {
+    const deadline = performance.now() + 10000;
+    while (!events.some(e => e.type === type)) {
+      const error = events.find(e => e.type === "error");
+      if (error) throw Error(error.message);
+      assert.ok(performance.now() < deadline, `timed out waiting for ${label}`);
+      await delay(1);
+    }
+  };
   let releaseDonor;
   pendingDonor = new Promise(resolve => { releaseDonor = resolve; });
   // The filter refresh replays the submitted view; it must not rewind a
@@ -157,17 +166,14 @@ test("a cleaner newcomer entering on the east costs one COG block and one STAC c
   const moved = [view[0] + 7, view[1] + 3, view[2] + 7, view[3] + 3];
   await send({ type: "camera", bounds: moved });
   await style({ rampKind: 0, resample: 1 });
+  // Wait for the repair manifest to finish installing across frame slices
+  // before readback (worker rejects readPixels with pixelsUnavailable mid-install).
+  await waitEvent("nativeView", "filter-repair manifest");
   assert.equal(await drawFilter(), 0, "the seamless nearest frame stays drawable during repair");
   await style({ resample: 0 }); // Reverse before the donor arrives.
   releaseDonor();
   pendingDonor = null;
-  const deadline = performance.now() + 10000;
-  while (!events.some(e => e.type === "done")) {
-    const error = events.find(e => e.type === "error");
-    if (error) throw Error(error.message);
-    assert.ok(performance.now() < deadline, "timed out waiting for bilinear seam donor");
-    await delay(1);
-  }
+  await waitEvent("done", "bilinear seam donor");
   assert.deepEqual(ranges, [
     { source: "east", start: header + 2 * tileBytes, end: header + 3 * tileBytes },
   ], "only the neighbour of the eastern margin is needed for bilinear taps");
