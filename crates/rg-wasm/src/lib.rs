@@ -253,7 +253,9 @@ pub unsafe extern "C" fn rg_ramp_lut(kind: u32, out_ptr: *mut u8) -> u32 {
     if kind > 5 || out_ptr.is_null() {
         return 0;
     }
-    pick_ramp(kind, 0.0, 1.0).fill_lut(unsafe { &mut *out_ptr.cast::<[u8; 1024]>() });
+    let mut lut = [0u8; 1024];
+    pick_ramp(kind, 0.0, 1.0).fill_lut(&mut lut);
+    unsafe { std::ptr::copy_nonoverlapping(lut.as_ptr(), out_ptr, lut.len()) };
     1024
 }
 
@@ -1428,14 +1430,16 @@ pub unsafe extern "C" fn rg_submit_viewport_3857_with_bands(
             format!("IR requires {n_in} inputs but only {num_inputs} source IDs were supplied");
         return 0;
     }
+    let source_ids = ffi_or!(h, unsafe { ffi_slice(source_ids_ptr, n_in) }, 0);
+    let bands = if bands_ptr.is_null() {
+        None
+    } else {
+        Some(ffi_or!(h, unsafe { ffi_slice(bands_ptr, n_in) }, 0))
+    };
     let mut inputs = Vec::with_capacity(n_in);
-    for i in 0..n_in {
-        let source = SourceId(unsafe { *source_ids_ptr.add(i) });
-        let band = if bands_ptr.is_null() {
-            0
-        } else {
-            unsafe { *bands_ptr.add(i) }
-        };
+    for (i, &src_id) in source_ids.iter().enumerate() {
+        let source = SourceId(src_id);
+        let band = bands.map_or(0, |b| b[i]);
         let Ok(band) = u16::try_from(band) else {
             h.last_error = "invalid band".into();
             return 0;
@@ -2200,7 +2204,9 @@ pub unsafe extern "C" fn rg_last_sketch_rebin(
     if out_ptr.is_null() || !out_ptr.is_aligned() || max_bins as usize > isize::MAX as usize / 4 {
         return 0;
     }
-    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, max_bins as usize) };
+    let n = max_bins as usize;
+    unsafe { std::ptr::write_bytes(out_ptr, 0, n) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, n) };
     sketch.rebin(vmin, vmax, out);
     max_bins
 }
