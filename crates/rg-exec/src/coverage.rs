@@ -1371,8 +1371,9 @@ mod tests {
     #[test]
     fn a_block_that_fed_an_executed_unit_is_not_cancelled() {
         use crate::retention::{DrainPolicy, RangeUse};
-        use crate::{CoalescedBlock, Config, Engine, FetchKind};
+        use crate::{Config, Engine, FetchKind};
         use rg_core::FetchId;
+        use rg_plan::CoalescedBlock;
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let key = BlockKey::tiff(SourceId(1), 0, 0);
         for pos in [0, 4] {
@@ -1524,8 +1525,9 @@ mod tests {
     #[test]
     fn dead_ranges_are_released_only_when_every_unfinished_block_is_dead() {
         use crate::retention::{DrainPolicy, RangeUse};
-        use crate::{Action, CoalescedBlock, Config, Engine, FetchKind};
+        use crate::{Action, Config, Engine, FetchKind};
         use rg_core::FetchId;
+        use rg_plan::CoalescedBlock;
         let (frontier, mut plan) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let mut engine = Engine::new(Config::default());
         // Deterministically cancel instead of draining a short warm-cache tail.
