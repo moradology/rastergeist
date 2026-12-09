@@ -10,6 +10,7 @@ rg-core.workspace = true
 cogzilla-raster.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
+zune-jpeg.workspace = true
 flate2.workspace = true
 thiserror.workspace = true
 ruzstd.workspace = true

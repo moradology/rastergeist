@@ -43,6 +43,7 @@ cogzilla-raster = "0.15"
 cogzilla-proj = "0.15"
 cogzilla-tiff = { version = "0.15", default-features = false }
 cogzilla-codec = { version = "0.15", default-features = false, features = ["deflate", "zstd", "jpeg"] }
+zune-jpeg = "0.4"
 
 # Minimal external deps
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

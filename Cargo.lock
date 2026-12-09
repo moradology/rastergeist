@@ -229,6 +229,7 @@ dependencies = [
  "twox-hash",
  "weezl",
  "zstd",
+ "zune-jpeg",
 ]
 
 [[package]]

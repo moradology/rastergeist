@@ -1,19 +1,14 @@
-use cogzilla_codec::{
-    BandData, BlockLayout, Compression, PlanarConfig, Predictor, decode_tile_rows_exact_unmasked,
-};
-use cogzilla_raster::SampleType;
-use rg_core::ByteOrder;
+use cogzilla_codec::CodecError;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 use super::{BlockCodec, Trailing};
+use crate::FormatError;
 use crate::sink::RowSink;
-use crate::{FormatError, TiffByteOrder};
 
-fn to_tiff_byte_order(order: ByteOrder) -> TiffByteOrder {
-    match order {
-        ByteOrder::Little => TiffByteOrder::Little,
-        ByteOrder::Big => TiffByteOrder::Big,
-    }
-}
+/// Upper bound on a decoded JPEG block, matching cogzilla-codec's tile cap.
+const MAX_DECODED_BLOCK_BYTES: usize = 1 << 30;
 
 pub(super) struct JpegBlockDecoder {
     jpeg_tables: Option<Box<[u8]>>,
@@ -29,6 +24,27 @@ impl JpegBlockDecoder {
     }
 }
 
+fn jpeg_err(msg: impl Into<String>) -> FormatError {
+    FormatError::Codec(CodecError::Jpeg(msg.into()))
+}
+
+/// Splice shared TIFF JPEGTables (tag 347) in front of an abbreviated tile bitstream.
+fn merge_tables(tables: &[u8], tile: &[u8]) -> Option<Vec<u8>> {
+    if tables.len() < 4 || tile.len() < 2 {
+        return None;
+    }
+    let t_end = if tables.ends_with(&[0xFF, 0xD9]) {
+        tables.len() - 2
+    } else {
+        tables.len()
+    };
+    let c_start = if tile.starts_with(&[0xFF, 0xD8]) { 2 } else { 0 };
+    let mut out = Vec::with_capacity(t_end + tile.len() - c_start);
+    out.extend_from_slice(&tables[..t_end]);
+    out.extend_from_slice(&tile[c_start..]);
+    Some(out)
+}
+
 impl BlockCodec for JpegBlockDecoder {
     // The JPEG decoder stops at the image's end marker.
     const TRAILING: Trailing = Trailing::Ignore;
@@ -38,97 +54,83 @@ impl BlockCodec for JpegBlockDecoder {
         Ok(())
     }
 
-    // The whole image decodes at once; construction rejects predictors.
+    // The whole image decodes at once; construction rejects predictors. This calls zune-jpeg
+    // directly (instead of cogzilla-codec's tile dispatcher) so the wasm build does not link
+    // the unused predictor / WebP / LERC paths that dispatcher branches into.
     fn finish(&mut self, sink: &mut RowSink) -> Result<(), FormatError> {
         let spec = sink.spec();
         let spp = spec.samples_per_pixel as usize;
-        let layout = BlockLayout {
-            tile_width: spec.width,
-            tile_height: spec.height,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: spec.samples_per_pixel,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::Jpeg,
-            predictor: Predictor::None,
-            byte_order: to_tiff_byte_order(spec.byte_order),
-            photometric: spec.photometric,
-            extra_samples: Vec::new(),
-            jpeg_tables: self.jpeg_tables.take(),
-            is_stripped: false,
-            ycbcr: None,
-        };
-        let decoded =
-            decode_tile_rows_exact_unmasked(&self.compressed, &layout, None, spec.height)?;
-        self.compressed.clear();
-        self.compressed.shrink_to_fit();
+        let tile_w = spec.width as usize;
+        let tile_h = spec.height as usize;
 
-        let pixels = (spec.width as usize) * (spec.height as usize);
-        if decoded.bands.len() < spp {
-            return Err(FormatError::Codec(cogzilla_codec::CodecError::Jpeg(
-                format!("JPEG decoded {} bands, expected {spp}", decoded.bands.len()),
+        let merged = self
+            .jpeg_tables
+            .take()
+            .and_then(|t| merge_tables(&t, &self.compressed));
+        let bytes: &[u8] = merged.as_deref().unwrap_or(&self.compressed);
+
+        let opts = DecoderOptions::default()
+            .set_max_width(tile_w.next_multiple_of(16))
+            .set_max_height(tile_h.next_multiple_of(16));
+        let mut dec = JpegDecoder::new_with_options(bytes, opts);
+        dec.decode_headers().map_err(|e| jpeg_err(e.to_string()))?;
+        let (jw, jh) = dec
+            .dimensions()
+            .ok_or_else(|| jpeg_err("JPEG header missing dimensions"))?;
+
+        let out_cs = match (spp, spec.photometric) {
+            (1, _) => ColorSpace::Luma,
+            // Photometric=2 (RGB): keep the stream's own colorspace so zune-jpeg does no
+            // conversion (RGB with Adobe transform=0, YCbCr otherwise).
+            (3, 2) => dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr),
+            (3, _) => ColorSpace::RGB,
+            (4, _) => dec.get_input_colorspace().unwrap_or(ColorSpace::RGBA),
+            _ => return Err(jpeg_err(format!("unsupported JPEG band count: {spp}"))),
+        };
+        if out_cs.num_components() != spp {
+            return Err(jpeg_err(format!(
+                "JPEG colorspace {out_cs:?} has {} components, expected {spp}",
+                out_cs.num_components()
             )));
         }
+        jw.checked_mul(jh)
+            .and_then(|px| px.checked_mul(spp))
+            .filter(|&b| b > 0 && b <= MAX_DECODED_BLOCK_BYTES)
+            .ok_or_else(|| {
+                jpeg_err(format!("JPEG dimensions {jw}x{jh}x{spp} exceed max decoded block size"))
+            })?;
+        dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
 
-        if spp == 1 {
-            match &decoded.bands[0].data {
-                BandData::U8 { data, .. } => {
-                    if data.len() < pixels {
-                        return Err(FormatError::TruncatedBlock {
-                            decoded_rows: (data.len() / spec.width.max(1) as usize) as u32,
-                            expected_rows: spec.height,
-                        });
-                    }
-                    sink.spare()[..pixels].copy_from_slice(&data[..pixels]);
-                }
-                _ => {
-                    return Err(FormatError::UnsupportedCodec {
-                        compression: spec.compression,
-                        predictor: spec.predictor,
-                        sample_type: spec.sample_type,
-                    });
-                }
+        let expected = tile_w * tile_h * spp;
+        let dst = &mut sink.spare()[..expected];
+        if jw == tile_w {
+            let out_len = dec.output_buffer_size().unwrap_or(expected);
+            if out_len <= expected {
+                dec.decode_into(&mut dst[..out_len])
+                    .map_err(|e| jpeg_err(e.to_string()))?;
+                dst[out_len..].fill(0);
+            } else {
+                let pixels = dec.decode().map_err(|e| jpeg_err(e.to_string()))?;
+                dst.copy_from_slice(&pixels[..expected]);
             }
-        } else if spp == 3
-            && let BandData::RgbU8Channel { rgb, .. } = &decoded.bands[0].data
-        {
-            let expected = pixels * 3;
-            if rgb.len() < expected {
-                return Err(FormatError::TruncatedBlock {
-                    decoded_rows: (rgb.len() / sink.stride().max(1)) as u32,
-                    expected_rows: spec.height,
-                });
-            }
-            sink.spare()[..expected].copy_from_slice(&rgb[..expected]);
         } else {
-            let mut band_slices: Vec<&[u8]> = Vec::with_capacity(spp);
-            for b in 0..spp {
-                match &decoded.bands[b].data {
-                    BandData::U8 { data, .. } => {
-                        if data.len() < pixels {
-                            return Err(FormatError::TruncatedBlock {
-                                decoded_rows: (data.len() / spec.width.max(1) as usize) as u32,
-                                expected_rows: spec.height,
-                            });
-                        }
-                        band_slices.push(&data[..pixels]);
-                    }
-                    _ => {
-                        return Err(FormatError::UnsupportedCodec {
-                            compression: spec.compression,
-                            predictor: spec.predictor,
-                            sample_type: spec.sample_type,
-                        });
-                    }
+            // MCU-padded or narrower stream: copy row-by-row so rows don't shear.
+            let pixels = dec.decode().map_err(|e| jpeg_err(e.to_string()))?;
+            let src_stride = jw * spp;
+            let dst_stride = tile_w * spp;
+            let copy_bytes = jw.min(tile_w) * spp;
+            dst.fill(0);
+            for y in 0..jh.min(tile_h) {
+                let so = y * src_stride;
+                if so + copy_bytes > pixels.len() {
+                    break;
                 }
-            }
-            let dst = sink.spare();
-            for i in 0..pixels {
-                let off = i * spp;
-                for (c, slice) in band_slices.iter().enumerate() {
-                    dst[off + c] = slice[i];
-                }
+                dst[y * dst_stride..y * dst_stride + copy_bytes]
+                    .copy_from_slice(&pixels[so..so + copy_bytes]);
             }
         }
+        self.compressed.clear();
+        self.compressed.shrink_to_fit();
 
         sink.commit(sink.capacity())?;
         Ok(())
@@ -139,6 +141,9 @@ impl BlockCodec for JpegBlockDecoder {
 mod jpeg_tests {
     use super::*;
     use crate::{BlockSpec, StreamBlockDecoder};
+    use cogzilla_codec::{Compression, PlanarConfig, Predictor};
+    use cogzilla_raster::SampleType;
+    use rg_core::ByteOrder;
 
     fn make_dc_jpeg(width: u16, height: u16, comps: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let n_comp = comps.len() as u8;
