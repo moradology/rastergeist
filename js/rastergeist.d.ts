@@ -348,6 +348,24 @@ export interface ProofCounters {
   firstBytes: number;
   drawMs: number;
   rows: number;
+  /** GPU pan cache: frames served by shifting the cached view and shading only the exposed edge strips. */
+  panBlits: number;
+  /** Frames whose data pass shaded the whole view (cache misses, bypasses, no cache). */
+  fullDraws: number;
+  /** Fraction of presented view pixels, over every frame, that the data pass did not shade. */
+  panSavedRatio: number;
+  /** GPU bytes held by the pan cache ring (width × height × 4), included in `gpuBytes`. */
+  panCacheBytes: number;
+  /**
+   * Times a change to what the cached view shows (style or palette, strip upload, commit,
+   * clear, layer or scene change, draw-list change, eviction, remesh) made it stale.
+   * Camera-side misses (zoom, resize, mesh toggle, quality step) are counted in `fullDraws`.
+   */
+  panInvalidations: number;
+  /** Times the ring was released so resident tiles fit the GPU budget. */
+  panBudgetEvictions: number;
+  /** Pan frames snapped to whole pixels (shown up to half a pixel off until the settle frame). */
+  panSubpixelSnaps: number;
   [key: string]: number;
 }
 

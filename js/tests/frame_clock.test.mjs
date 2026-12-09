@@ -81,3 +81,22 @@ test("idle and pan state restart and reset", () => {
   assert.equal(h.clock.takeLabels(1), true);
   assert.deepEqual([h.clock.lastStart, h.clock.lastEnd], [-Infinity, -Infinity]);
 });
+
+test("settle timer fires once, a camera move cancels it, and a fired one is retracted", () => {
+  const h = fake();
+  let asked = 0;
+  h.clock.armSettle(() => (asked++, true));
+  h.clock.armSettle(() => assert.fail("armed once"));
+  assert.equal(h.timers.size, 1);
+  h.clock.cancelSettle();
+  assert.equal(h.timers.size, 0);
+  h.clock.armSettle(() => (asked++, true));
+  [...h.timers.values()][0].fn();
+  assert.equal(asked, 1);
+  h.clock.cancelSettle(); // race: fired, frame not yet run
+  assert.equal(h.clock.takeSettle(), false);
+  h.clock.armSettle(() => true);
+  [...h.timers.values()][0].fn();
+  assert.equal(h.clock.takeSettle(), true);
+  assert.equal(h.clock.takeSettle(), false, "taken once");
+});

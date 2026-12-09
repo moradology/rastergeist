@@ -20,10 +20,13 @@ function atLevel(state, level) {
   return { ...state, level, slowFrames: 0, fastFrames: 0, changed: true };
 }
 
-function observeFrame(state, cost) {
+// `cheap`: a pan-cache frame that shaded only edge strips. It can register a slow
+// frame, but never counts toward a quality upgrade: blits would raise quality that
+// the next full frame (zoom, settle) then has to shed again.
+function observeFrame(state, cost, cheap = false) {
   const { level, vsync } = state;
   const slowFrames = cost > (vsync > 25 ? vsync * 1.25 : Math.max(16.6, vsync + 1)) ? state.slowFrames + 1 : 0;
-  const fastFrames = cost < 12 ? state.fastFrames + 1 : 0;
+  const fastFrames = !cheap ? (cost < 12 ? state.fastFrames + 1 : 0) : cost >= 12 ? 0 : state.fastFrames;
   const next = { ...state, frameMs: cost, slowFrames, fastFrames };
   // Hysteresis: a step that shrinks the drawing buffer needs one more slow frame.
   const needed = level + 1 < SCALES.length && SCALES[level + 1] !== SCALES[level] ? 3 : 2;
@@ -34,7 +37,7 @@ function observeFrame(state, cost) {
 
 // A finished draw. `work` is its CPU draw plus upload cost; `previousStart` and
 // `previousEnd` delimit the frame before it; `requested` is when it was scheduled.
-function drawn(state, { start, requested, work, previousStart, previousEnd, gpuTimed }) {
+function drawn(state, { start, requested, work, previousStart, previousEnd, gpuTimed, cheap = false }) {
   const interval = start - previousStart;
   const backlogged = requested <= previousEnd + state.vsync && interval < 250;
   let next = state;
@@ -48,7 +51,7 @@ function drawn(state, { start, requested, work, previousStart, previousEnd, gpuT
   // the time before the request and require a missed display interval.
   const wait = Math.min(interval, start - requested);
   const delayed = backlogged && wait > 1.25 * next.vsync && (next.intervals.length >= 3 || wait > 42);
-  return observeFrame(next, Math.max(work, delayed ? wait : 0));
+  return observeFrame(next, Math.max(work, delayed ? wait : 0), cheap);
 }
 
 /** Returns the next state; never mutates `state`. */
@@ -59,7 +62,7 @@ export function reduceQuality(state, event) {
     case "gpuSample":
       // A timer result from another level says nothing about the current one.
       if (event.level !== state.level || !(event.ms > 0)) return state;
-      return observeFrame(state, Math.max(event.ms, event.cpu) + event.upload);
+      return observeFrame(state, Math.max(event.ms, event.cpu) + event.upload, event.cheap);
     case "idle":
       // Restore full quality in one step, so the drawing buffer is reallocated once.
       return atLevel(state, 0);
