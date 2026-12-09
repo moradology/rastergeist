@@ -138,7 +138,10 @@ impl RunState {
         ordered: bool,
     ) -> Self {
         debug_assert!(
-            plan.units.iter().enumerate().all(|(i, u)| u.id.0 as usize == i),
+            plan.units
+                .iter()
+                .enumerate()
+                .all(|(i, u)| u.id.0 as usize == i),
             "unit ids are plan positions"
         );
         let mut units = UnitTable::for_plan(&plan, ordered, underlay_units);
@@ -484,7 +487,9 @@ impl UnitTable {
         for &step in path {
             let from = self.state[pos];
             let legal = match (from, step) {
-                (Gated, Eligible) | (Eligible, Admitted) | (Admitted, Ready) | (Ready, Done) => true,
+                (Gated, Eligible) | (Eligible, Admitted) | (Admitted, Ready) | (Ready, Done) => {
+                    true
+                }
                 (Gated, Skipped) => true,
                 _ => false,
             };
@@ -556,10 +561,15 @@ impl UnitTable {
 }
 
 /// Every dependency has delivered its rows.
-pub(crate) fn deps_ready(blocks: &BTreeMap<BlockKey, CachedBlock>, unit: &rg_plan::PlannedUnit) -> bool {
-    unit.deps
-        .iter()
-        .all(|dep| blocks.get(&dep.block).is_some_and(|cb| cb.state.watermark() >= dep.row_end))
+pub(crate) fn deps_ready(
+    blocks: &BTreeMap<BlockKey, CachedBlock>,
+    unit: &rg_plan::PlannedUnit,
+) -> bool {
+    unit.deps.iter().all(|dep| {
+        blocks
+            .get(&dep.block)
+            .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+    })
 }
 
 impl Engine {
@@ -578,14 +588,13 @@ impl Engine {
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
-            Target::Window { .. } | Target::Camera { .. } | Target::Mosaic { .. } | Target::Probe => {
-                true
-            }
+            Target::Window { .. }
+            | Target::Camera { .. }
+            | Target::Mosaic { .. }
+            | Target::Probe => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
-                tiles
-                    .iter()
-                    .any(|t| !resident.contains(&t.coord()))
+                tiles.iter().any(|t| !resident.contains(&t.coord()))
             }
         };
         if needs_sources {
@@ -600,10 +609,10 @@ impl Engine {
                 Target::Mosaic { scenes, .. } => scenes.iter().map(|s| s.inputs.clone()).collect(),
                 _ => vec![inputs.clone()],
             };
-            self.inspect_ctx = Some((groups, program.clone()));
+            self.last_rendered_layers = Some((groups, program.clone()));
         }
-        let mut stats = QueryStats::default();
-        stats.peak_arena_bytes = self.arena_used;
+        let stats = QueryStats::default();
+        self.arena.begin_query();
 
         self.native_stats = NativeStats::default();
         let invalid = match &target {
@@ -613,9 +622,7 @@ impl Engine {
             _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
         };
         let mosaic_slots = match &target {
-            Target::Mosaic { scenes, camera, .. } => Some(
-                MosaicSlots::new(scenes, *camera),
-            ),
+            Target::Mosaic { scenes, camera, .. } => Some(MosaicSlots::new(scenes, *camera)),
             _ => None,
         };
         // A manifest published for a superseded query is never delivered.
@@ -639,7 +646,11 @@ impl Engine {
             stats,
             phase,
         });
-        if self.fetches.values().any(rg_transport::Fetch::is_background) {
+        if self
+            .fetches
+            .values()
+            .any(rg_transport::Fetch::is_background)
+        {
             if !self.sources.any_poll_needed()
                 && self.query.as_ref().is_some_and(|q| q.phase.is_planning())
             {
@@ -677,11 +688,16 @@ impl Engine {
 
         // Let fine handshakes overlap the last coarse body only after first paint
         // and after admitting every dependency of the underlay.
-        if self.query.as_ref().and_then(|q| q.phase.run()).is_some_and(|run| {
-            run.underlay_units > 0
-                && run.units.low() == run.underlay_units
-                && run.resolved_units() > 0
-        }) && self.can_pipeline_underlay_tail()
+        if self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .is_some_and(|run| {
+                run.underlay_units > 0
+                    && run.units.low() == run.underlay_units
+                    && run.resolved_units() > 0
+            })
+            && self.can_pipeline_underlay_tail()
         {
             if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
                 run.underlay_units = 0;
@@ -759,7 +775,7 @@ impl Engine {
             let total_needed = needed_block_bytes.saturating_add(headroom);
 
             // Protect this unit's already-resident deps so eviction never drops a block we assume is present!
-            if total_needed > self.cfg.arena_bytes.saturating_sub(self.arena_used) {
+            if total_needed > self.arena.free() {
                 if !self.evict_for(total_needed, order_idx, &all_deps) {
                     break;
                 }
@@ -790,8 +806,7 @@ impl Engine {
                         last_touch: self.tick,
                     },
                 );
-                self.arena_used += alloc_bytes;
-                self.arena_peak = self.arena_peak.max(self.arena_used);
+                self.arena.charge(alloc_bytes);
                 if let Some((_, batch)) = batches.last_mut().filter(|(class, _)| *class == level) {
                     batch.push(block);
                 } else {
@@ -800,7 +815,6 @@ impl Engine {
                 block_count += 1;
                 if let Some(q) = self.query.as_mut() {
                     q.stats.blocks_fetched += 1;
-                    q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
                 }
             }
 
@@ -931,9 +945,7 @@ mod tests {
         let mut engine = Engine::new(Config::default());
         let id = engine.start_query(
             Vec::new(),
-            QueryProgram::Scalar(
-                rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap(),
-            ),
+            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
             OutputSpec {
                 format: PixelFormat::F32,
                 ramp: None,
@@ -972,9 +984,7 @@ mod tests {
         // The program reads band 0 but no inputs are bound.
         let id = engine.start_query(
             Vec::new(),
-            QueryProgram::Scalar(
-                rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap(),
-            ),
+            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
             OutputSpec {
                 format: PixelFormat::F32,
                 ramp: None,
@@ -991,5 +1001,235 @@ mod tests {
             engine.poll(WorkBudget(1)),
             Action::Failed { query, err: ExecError::InvalidInputs } if query == id
         ));
+    }
+}
+
+impl Engine {
+    /// Submit a query, superseding prior output and reusing its in-flight physical blocks.
+    pub fn submit(&mut self, mut spec: QuerySpec) -> QueryId {
+        if spec.output.ramp.as_ref().is_some_and(|r| r.discrete) {
+            spec.resample = ResampleMode::Nearest;
+            if let Some(reproj) = spec.reproj.as_mut() {
+                reproj.resample_halo = 0;
+            }
+        }
+        self.start_query(
+            spec.inputs,
+            QueryProgram::Scalar(spec.program),
+            spec.output,
+            spec.resample,
+            Target::Window {
+                window: spec.window,
+                reproj: spec.reproj,
+            },
+        )
+    }
+
+    /// Submit a 3-channel True-Color RGB query (`PixelFormat::Rgba8`), aligned or reprojected.
+    pub fn submit_rgb(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        window: Rect,
+        reproj: Option<ReprojTarget>,
+        resample: ResampleMode,
+        programs: [Program; 3],
+        stretch: RgbStretch,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Rgb { programs, stretch },
+            OutputSpec {
+                format: PixelFormat::Rgba8,
+                ramp: None,
+                histogram: None,
+            },
+            resample,
+            Target::Window { window, reproj },
+        )
+    }
+
+    pub fn submit_native(&mut self, spec: NativeQuerySpec) -> QueryId {
+        self.start_query(
+            spec.inputs,
+            QueryProgram::Scalar(spec.program),
+            OutputSpec {
+                format: spec.output_format,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Native {
+                tiles: spec.tiles,
+                have: spec.have,
+                band_rows: spec.band_rows,
+            },
+        )
+    }
+
+    pub fn submit_native_rgb(&mut self, spec: NativeRgbQuerySpec) -> QueryId {
+        self.start_query(
+            spec.inputs,
+            QueryProgram::Rgb {
+                programs: spec.programs,
+                stretch: spec.stretch,
+            },
+            OutputSpec {
+                format: PixelFormat::Rgba8,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Native {
+                tiles: spec.tiles,
+                have: spec.have,
+                band_rows: spec.band_rows,
+            },
+        )
+    }
+
+    pub fn submit_native_camera(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<TileCoord>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Scalar(program),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Camera {
+                camera,
+                have,
+                analytics: false,
+            },
+        )
+    }
+
+    /// Optionally count expression results at visible native pixel centers of the resolved IFD.
+    /// Resident tiles contribute analytics without emitting display strips.
+    pub fn submit_native_camera_with_histogram(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<TileCoord>,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        if histogram.is_some() {
+            self.submit_native_camera_with_sketch(inputs, camera, program, have, histogram)
+        } else {
+            self.submit_native_camera(inputs, camera, program, have)
+        }
+    }
+
+    /// Enable the viewport sketch independently of optional exact fixed bins.
+    pub fn submit_native_camera_with_sketch(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        program: Program,
+        have: Vec<TileCoord>,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Scalar(program),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram,
+            },
+            ResampleMode::Nearest,
+            Target::Camera {
+                camera,
+                have,
+                analytics: true,
+            },
+        )
+    }
+
+    /// Native mosaic over painter-ordered scenes (bottom to top). Each scene binds
+    /// the expression's input slots independently; tiles of all scenes share one
+    /// GPU budget, arena and fair HTTP schedule. Resident keys are per binding group.
+    pub fn submit_native_mosaic(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+    ) -> QueryId {
+        self.submit_native_mosaic_with_sketch(scenes, camera, program, have, false, None)
+    }
+
+    /// Mosaic analytics count each visible fine pixel center once, for the
+    /// topmost scene whose raster footprint contains it (see
+    /// [`rg_plan::MosaicLayout::clip_masks`]), reduced in painter order.
+    pub fn submit_native_mosaic_with_sketch(
+        &mut self,
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        have: MosaicResidency,
+        analytics: bool,
+        histogram: Option<(f32, f32, usize)>,
+    ) -> QueryId {
+        let mut inputs: Vec<InputBinding> = Vec::new();
+        for input in scenes
+            .iter()
+            .filter(|s| s.intersects(camera).unwrap_or(true))
+            .flat_map(|s| s.inputs.iter().copied())
+        {
+            if !inputs.contains(&input) {
+                inputs.push(input);
+            }
+        }
+        self.start_query(
+            inputs,
+            QueryProgram::Scalar(program),
+            OutputSpec {
+                format: PixelFormat::R32ui,
+                ramp: None,
+                histogram: histogram.filter(|_| analytics),
+            },
+            ResampleMode::Nearest,
+            Target::Mosaic {
+                analytics,
+                camera,
+                scenes,
+                have,
+            },
+        )
+    }
+
+    /// Submit a 3-channel True-Color RGB camera query emitting `PixelFormat::Rgba8` native strips.
+    pub fn submit_native_camera_rgb(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        camera: Camera3857,
+        programs: [Program; 3],
+        stretch: RgbStretch,
+        have: Vec<TileCoord>,
+    ) -> QueryId {
+        self.start_query(
+            inputs,
+            QueryProgram::Rgb { programs, stretch },
+            OutputSpec {
+                format: PixelFormat::Rgba8,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Camera {
+                camera,
+                have,
+                analytics: false,
+            },
+        )
     }
 }

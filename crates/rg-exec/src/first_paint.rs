@@ -43,7 +43,7 @@ impl Engine {
         let Feed::Split { middle, end, tail } = std::mem::replace(feed, Feed::Single) else {
             return None;
         };
-        Self::release_arena_bytes(&mut self.arena_used, tail.capacity());
+        self.arena.release(tail.capacity());
         Some((middle, end, tail))
     }
 
@@ -85,10 +85,7 @@ impl Engine {
     pub(super) fn isolate_first_paint(&mut self) {
         let Some(q) = self.query.as_ref() else { return };
         let spare = self.budget().spare_streams();
-        if spare == 0
-            || !self.link.allows_head_start()
-            || q.stats.http_block_fetches != 0
-        {
+        if spare == 0 || !self.link.allows_head_start() || q.stats.http_block_fetches != 0 {
             return;
         }
         let Some(run) = q.phase.run() else { return };
@@ -118,11 +115,7 @@ impl Engine {
         // Two readers can deliver the first row band in parallel. Otherwise the
         // full tile still gets its own stream. Keep headroom for a runnable output.
         let spec = plan.blocks[&key].spec;
-        let available = self
-            .cfg
-            .arena_bytes
-            .saturating_sub(self.arena_used)
-            .saturating_sub(q.largest_admitted_output);
+        let available = self.arena.free().saturating_sub(q.largest_admitted_output);
         if spare > 0 {
             if let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
                 let middle = block.offset + prefix;
@@ -132,11 +125,7 @@ impl Engine {
                     self.blocks.get_mut(&key).map(|cb| &mut cb.state)
                 {
                     *feed = Feed::Split { middle, end, tail };
-                    self.arena_used += charged;
-                    self.arena_peak = self.arena_peak.max(self.arena_used);
-                    if let Some(q) = self.query.as_mut() {
-                        q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
-                    }
+                    self.arena.charge(charged);
                 } else {
                     self.planned_ranges.push_front(lead);
                     return;
