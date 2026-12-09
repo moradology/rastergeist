@@ -3,22 +3,14 @@
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 
-import { ManifestSequenceError, NativeRenderer } from "../host/gl_native.js";
+import { GpuAllocationError, GpuLedger, ManifestSequenceError, NativeRenderer, createTexture } from "../host/gl_native.js";
 import { SharedTileRenderer } from "../maplibre/internals.js";
-import { MockWebGL2, buildManifest, encodeR32ui, relayMirror, stripDesc } from "./maplibre_harness.mjs";
+import { MockWebGL2, buildManifest, encodeR32ui, relayMirror, stripDesc, v3Wrap } from "./maplibre_harness.mjs";
 
 const COMMIT = 1, EVICT = 2, SKIP = 3, ALLOC = 4;
-const MAGIC = 0x52474d33;
 const CAPS = { maxTextureSize: 8192, gpuBudgetBytes: 1 << 26, tested: true, reason: null };
 
-/** rg_exec::manifest_v3 wire: [magic, seq, n, n x [op, a, b, c, d], ...v2 blob]. */
-function v3(seq, commands, blob) {
-  const head = new Uint32Array([MAGIC, seq, commands.length, ...commands.flat()]);
-  const out = new Uint8Array(head.byteLength + blob.byteLength);
-  out.set(new Uint8Array(head.buffer), 0);
-  out.set(blob, head.byteLength);
-  return out;
-}
+const v3 = v3Wrap;
 
 const tile = (id, tx, extra = {}) => ({
   id, ifd: 0, tx, ty: 0, w: 64, h: 64, origin: [tx * 640, 0], extent: [0, -640, 640, 0], ...extra,
@@ -32,12 +24,13 @@ function stream(r, t) {
   r.upload(stripDesc(t, 0, t.h), values);
 }
 
-const direct = () => {
-  const mirror = relayMirror(CAPS);
-  mirror.layer("src", "b0", false);
-  mirror.style(0, 1, false, new Uint8Array(1024), false);
-  return mirror;
+const direct = (gl = new MockWebGL2()) => {
+  const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), CAPS, new GpuLedger(), { programs: false });
+  r.layer("src", "b0", false);
+  r.style(0, 1, false, new Uint8Array(1024), false);
+  return r;
 };
+const forwarder = () => relayMirror(CAPS);
 const resident = (r) => [...r.tiles.values()].map((t) => t.tx).sort();
 
 describe("direct executor", () => {
@@ -47,11 +40,12 @@ describe("direct executor", () => {
     r.manifest(v3(1, [alloc(0), alloc(1)], buildManifest([a, b])));
     assert.deepEqual(resident(r), [0, 1]);
     stream(r, a); stream(r, b);
-    // A byte cap that would make the v2 path throw is irrelevant: Rust already decided.
+    // A byte cap far below the resident set is irrelevant: Rust already decided, the renderer never budgets.
     r.byteCap = 1;
     r.manifest(v3(2, [commit(0), commit(1), evict(1), alloc(0)], buildManifest([c])));
     assert.deepEqual(resident(r), [0, 2], "only the named tile is evicted");
-    assert.deepEqual(r.have(), [0, 0, 0], "commit acknowledged tile 0; tile 2 has no rows yet");
+    assert.equal(r.v3.divergences, 0, "the commits named tiles whose rows had all arrived");
+    assert.equal(typeof r.have, "undefined", "the renderer no longer reports what it holds");
     assert.deepEqual(r.v3, { manifests: 2, commands: 6, divergences: 0 });
     assert.equal(r.lastSeq, 2);
     // The budget accounting stays exact after executing evictions.
@@ -96,28 +90,41 @@ describe("direct executor", () => {
     const r = direct();
     r.manifest(v3(1, [alloc(0)], buildManifest([tile(0, 0)])));
     stream(r, tile(0, 0));
-    // Rust names a tile this renderer lost (hidden-page trim) and omits an alloc the tile needs.
-    r.trim([1e9, 1e9, 2e9, 2e9]);
+    // Rust names a tile this renderer lost (context loss) and omits an alloc the tile needs.
+    r.clear();
     r.manifest(v3(2, [evict(0)], buildManifest([tile(0, 0)])));
     assert.equal(r.v3.divergences, 2, "evict of an unknown tile, and a missing alloc");
     assert.ok(r.tiles.get("0/0/0").tex, "healed: the tile is drawable");
   });
 
-  test("manifest v2 still installs, including after v3", () => {
+  test("a bare (Manifest v2) blob is rejected: there is no v2 path", () => {
     const r = direct();
-    r.manifest(v3(1, [alloc(0)], buildManifest([tile(0, 0)])));
-    r.manifest(buildManifest([tile(0, 0), tile(1, 1)]));
-    assert.deepEqual(resident(r), [0, 1]);
-    assert.equal(r.lastSeq, 1, "v2 carries no sequence");
-    r.byteCap = 1;
-    assert.throws(() => r.manifest(buildManifest([tile(0, 5)])), /GPU cache budget/);
+    assert.throws(() => r.manifest(buildManifest([tile(0, 0)])), /Manifest v3/);
+    assert.equal(r.tiles.size, 0);
   });
 
-  test("a v3 blob is recognised by magic, truncated streams are rejected", () => {
+  test("a truncated command stream is rejected before anything is applied", () => {
     const r = direct();
-    const blob = v3(1, [alloc(0)], buildManifest([tile(0, 0)]));
+    const blob = v3(1, [alloc(0), alloc(1)], buildManifest([tile(0, 0)]));
     assert.throws(() => r.manifest(blob.subarray(0, 20)), /Truncated Manifest v3/);
     assert.equal(r.tiles.size, 0);
+  });
+
+  test("a tile beyond MAX_TEXTURE_SIZE is a terminal allocation error, not a budget retry", () => {
+    const r = direct();
+    assert.throws(() => r.manifest(v3(1, [alloc(0)], buildManifest([tile(0, 0, { w: 9000, h: 64 })]))), GpuAllocationError);
+  });
+
+  test("GL out of memory while allocating a tile texture raises GpuAllocationError", () => {
+    const gl = new MockWebGL2();
+    gl.OUT_OF_MEMORY = 0x505;
+    const r = direct(gl);
+    // The next texStorage2D (the tile's) leaves GL_OUT_OF_MEMORY behind, as a real driver does.
+    const storage = gl.texStorage2D.bind(gl);
+    let failing = false;
+    gl.texStorage2D = (...args) => { storage(...args); failing = true; };
+    gl.getError = () => { const e = failing ? gl.OUT_OF_MEMORY : gl.NO_ERROR; failing = false; return e; };
+    assert.throws(() => r.manifest(v3(1, [alloc(0)], buildManifest([tile(0, 0)]))), GpuAllocationError);
   });
 
   test("fixedGpuBytes excludes tiles and shared grids", () => {
@@ -133,24 +140,24 @@ describe("MapLibre relay", () => {
   const caps = CAPS;
   const host = () => new SharedTileRenderer(new MockWebGL2(), caps);
 
-  test("forwards the command stream with monotonic sequence numbers and the main thread replays it", () => {
-    const mirror = direct();
+  test("forwards the command stream verbatim and the main thread executes it", () => {
+    const mirror = forwarder();
     const shared = host();
-    mirror.sink.ops.length = 0;
     const [a, b, c] = [tile(0, 0), tile(1, 1), tile(0, 2)];
     mirror.layer("src", "b0", false);
     mirror.manifest(v3(1, [alloc(0), alloc(1)], buildManifest([a, b])));
     mirror.manifest(v3(2, [evict(1), alloc(0)], buildManifest([c])));
     const ops = mirror.sink.ops.filter((op) => op.op === "manifest");
-    assert.deepEqual(ops.map((op) => op.seq), [1, 2]);
+    assert.equal(ops.length, 2);
     for (const op of mirror.sink.ops) shared.apply(op);
     assert.equal(shared.lastSeq, 2);
-    assert.deepEqual(resident(shared), resident(mirror));
+    assert.deepEqual(resident(shared), [0, 2], "tile 1 was evicted by Rust's command; nothing was searched");
     assert.equal(shared.v3.divergences, 0);
+    assert.equal(mirror.tiles.size, 0, "the relay holds no tile cache of its own");
   });
 
   test("replaying out of order or twice throws before anything is applied", () => {
-    const mirror = direct();
+    const mirror = forwarder();
     mirror.manifest(v3(1, [alloc(0)], buildManifest([tile(0, 0)])));
     mirror.manifest(v3(2, [alloc(0)], buildManifest([tile(0, 1)])));
     const [m1, m2] = mirror.sink.ops.filter((op) => op.op === "manifest");
@@ -163,19 +170,8 @@ describe("MapLibre relay", () => {
     assert.equal(shared.lastSeq, 2);
   });
 
-  test("a v2 manifest op carries no sequence and the main thread accepts it", () => {
-    const mirror = direct();
-    mirror.manifest(v3(3, [alloc(0)], buildManifest([tile(0, 0)])));
-    mirror.manifest(buildManifest([tile(0, 0), tile(1, 1)]));
-    const ops = mirror.sink.ops.filter((op) => op.op === "manifest");
-    assert.deepEqual(ops.map((op) => op.seq), [3, undefined]);
-    const shared = host();
-    for (const op of mirror.sink.ops) shared.apply(op);
-    assert.deepEqual(resident(shared), [0, 1]);
-  });
-
   test("a replacement engine's sequence reset is forwarded", () => {
-    const mirror = direct();
+    const mirror = forwarder();
     mirror.manifest(v3(7, [alloc(0)], buildManifest([tile(0, 0)])));
     mirror.clear();
     mirror.resetSequence();
@@ -186,6 +182,7 @@ describe("MapLibre relay", () => {
   });
 });
 
-test("NativeRenderer exposes the v3 surface", () => {
+test("NativeRenderer exposes the v3 surface and no residency report", () => {
   for (const name of ["fixedGpuBytes", "resetSequence"]) assert.equal(typeof NativeRenderer.prototype[name], "function");
+  for (const name of ["have", "trim"]) assert.equal(typeof NativeRenderer.prototype[name], "undefined", name);
 });

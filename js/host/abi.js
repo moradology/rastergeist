@@ -58,7 +58,6 @@ class Writer {
   words(a) { this.u32(a.length); for (const w of a) this.u32(w); return this; }
   optWords(a) { return a ? this.bool(true).words(a) : this.bool(false); }
   pairs(flat) { this.u32(flat.length / 2); for (const w of flat) this.u32(w); return this; }
-  keys(flat, n) { this.u32(flat.length / n); for (const w of flat) this.u32(w); return this; }
   f64s(a) { for (const v of a) this.f64(v); return this; }
   u32s(a) { for (const v of a) this.u32(v); return this; }
   out() { return this.buf.subarray(0, this.at); }
@@ -67,7 +66,8 @@ class Writer {
 const cmd = (op) => new Writer().u32(op);
 
 // Submit payloads by kind (field order = `decode_submit` in wire.rs). `bindings` is a flat
-// [source, band, source, band, ...] array; `have` is a flat resident-key array.
+// [source, band, source, band, ...] array. Native submits carry no resident-tile list: Rust's
+// residency ledger is the single source of truth for what the renderer holds.
 export const SUBMIT = {
   singleBand: (w, a) => w.u32(0).u32(a.source).u32(a.ifd).u32(a.band).u32s(a.window)
     .f32(a.vmin).f32(a.vmax).u32(a.ramp),
@@ -83,15 +83,14 @@ export const SUBMIT = {
     .u32(a.resample).bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2])
     .f32(a.vmin).f32(a.vmax).f32(a.gamma),
   nativeCamera: (w, a) => w.u32(6).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
-    .bytes(a.ir).keys(a.have, 3),
+    .bytes(a.ir),
   nativeCameraRgb: (w, a) => w.u32(7).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
-    .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma)
-    .keys(a.have, 3),
+    .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma),
   nativeMosaic: (w, a) => {
     w.u32(8).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
     if (a.envelopes) w.bool(true).u32(a.envelopes.length / 4).f64s(a.envelopes);
     else w.bool(false);
-    return w.f64s(a.bounds).u32(a.width).u32(a.height).bytes(a.ir).keys(a.have, 4);
+    return w.f64s(a.bounds).u32(a.width).u32(a.height).bytes(a.ir);
   },
   probe: (w, a) => w.u32(9).words(a.sources),
 };
@@ -245,8 +244,8 @@ export class Abi {
   setNativeFixedGpuBytes(bytes) { this.run(cmd(37).u64(bytes)); }
   /** The renderer's real byte cap; Manifest v3 decisions are made against it. 0 = planning budget. */
   setNativeResidencyCap(bytes) { this.run(cmd(38).u64(bytes)); }
-  /** 3 = ordered evict/alloc/commit commands ahead of the geometry; anything else = the v2 blob. */
-  setManifestVersion(version) { this.run(cmd(39).u32(version)); }
+  /** The renderer dropped every tile (context loss, hidden page, forced replay): empty the ledger. */
+  clearNativeResidency() { this.run(cmd(39)); }
   setTransport(source, origin, connections) { this.run(cmd(3).u32(source).u32(origin).u32(connections)); }
   observeFetch(fetchId, rttMs, startMs, endMs) {
     this.run(cmd(4).u64(fetchId).u32(rttMs).u64(startMs).u64(endMs));

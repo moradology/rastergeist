@@ -140,7 +140,11 @@ pub(crate) enum Admission {
 
 impl Admission {
     pub(crate) fn from_underlay(end: usize) -> Self {
-        if end == 0 { Self::Open } else { Self::Underlay { end } }
+        if end == 0 {
+            Self::Open
+        } else {
+            Self::Underlay { end }
+        }
     }
 
     /// Coarse prefix length tracked by the unit table.
@@ -296,7 +300,14 @@ impl ActiveQuery {
 
     #[cfg(test)]
     pub(crate) fn install_plan(&mut self, plan: Plan, frontier: Option<MosaicFrontier>) {
-        let run = RunState::new(plan, Analytics::None, frontier, Vec::new(), Admission::Open, true);
+        let run = RunState::new(
+            plan,
+            Analytics::None,
+            frontier,
+            Vec::new(),
+            Admission::Open,
+            true,
+        );
         self.phase = QueryPhase::Running(Box::new(run));
     }
 
@@ -638,7 +649,8 @@ impl Engine {
         // A v3 manifest that never reached the host leaves the ledger as it was.
         self.residency.rollback();
         self.settle_residency();
-        self.compare_residency(&inputs, &program, &output, &target);
+        let mut target = target;
+        self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
         self.detach_query();
 
         let id = QueryId(self.next_query_id);
@@ -1296,10 +1308,10 @@ impl Engine {
     }
 }
 
-/// Shadow residency ledger hooks (decisions only; nothing reaches the host).
+/// Residency ledger hooks.
 impl Engine {
     /// Commit what the superseded (or finished) query streamed, as the host's
-    /// `settleRun`/`commit()` do: tiles whose strips all executed.
+    /// `commit()` does: tiles whose strips all executed.
     pub(super) fn settle_residency(&mut self) {
         let Some(view) = self.residency.view_query() else {
             return;
@@ -1313,30 +1325,35 @@ impl Engine {
         self.residency.commit();
     }
 
-    /// `layer()` then `have()`: bring the ledger to the submitted layer, and
-    /// count tiles on which it disagrees with the host's `have`.
-    fn compare_residency(
+    /// Bring the ledger to the submitted layer and, when it owns residency,
+    /// replace the submitted `have` with the tiles it holds complete.
+    fn adopt_ledger_residency(
         &mut self,
         inputs: &[InputBinding],
         program: &QueryProgram,
         output: &OutputSpec,
-        target: &Target,
+        target: &mut Target,
     ) {
-        let programs: &[Program] = match program {
-            QueryProgram::Scalar(p) => std::slice::from_ref(p),
-            QueryProgram::Rgb { programs, .. } => programs,
+        if !self.ledger_residency {
+            return;
+        }
+        let (programs, stretch): (&[Program], _) = match program {
+            QueryProgram::Scalar(p) => (std::slice::from_ref(p), None),
+            QueryProgram::Rgb { programs, stretch } => (programs, Some(stretch)),
         };
         let rgba = output.format == PixelFormat::Rgba8;
         match target {
             Target::Camera { have, .. } => {
-                self.residency.select_layer(false, inputs, &programs[0], rgba);
+                self.residency
+                    .select_layer(false, inputs, programs, stretch, rgba);
                 let group = self.residency.group(inputs);
-                self.residency.compare_single(group, have);
+                *have = self.residency.have_single(group);
             }
             Target::Mosaic { scenes, have, .. } => {
-                self.residency.select_layer(true, inputs, &programs[0], rgba);
+                self.residency
+                    .select_layer(true, inputs, programs, stretch, rgba);
                 let live = scenes.iter().map(|s| s.inputs.clone()).collect();
-                self.residency.compare_mosaic(&live, have);
+                *have = self.residency.have_mosaic(&live);
             }
             _ => {}
         }

@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn mosaic_submit_checks_sizes_and_surfaces_validation_errors() {
         let h = rg_engine_new(1 << 20, 16);
-        let mosaic = |n_bindings: usize, counts: Option<Vec<u32>>, have: Vec<[u32; 4]>| {
+        let mosaic = |n_bindings: usize, counts: Option<Vec<u32>>| {
             Cmd::Submit(Submit::NativeMosaic {
                 bindings: (0..n_bindings as u32).map(|i| (7 + i, i)).collect(),
                 counts,
@@ -334,18 +334,16 @@ mod tests {
                 height: 1,
                 // IR loads input one; the scene envelope is offscreen.
                 ir: vec![1, 0, 0, 1, 0, 0, 128, 63, 0, 0, 0, 0],
-                have,
             })
         };
-        let q = query_of(&command(h, &mosaic(2, Some(vec![2]), vec![])).unwrap());
+        let q = query_of(&command(h, &mosaic(2, Some(vec![2]))).unwrap());
         assert_ne!(q, 0);
         // The empty manifest arrives without a metadata GET.
         let record = poll(h, 4096).unwrap();
         assert_eq!((record.tag, record.query), (PollTag::NativeView, q));
         for bad in [
-            mosaic(1, Some(vec![1]), vec![]), // the expression needs two inputs
-            mosaic(2, None, vec![]),          // default counts bind one input per scene
-            mosaic(2, Some(vec![2]), vec![[1, 0, 0, 0]]), // resident key past the last scene
+            mosaic(1, Some(vec![1])), // the expression needs two inputs
+            mosaic(2, None),          // default counts bind one input per scene
         ] {
             let (code, msg) = command(h, &bad).unwrap_err();
             assert_eq!(code, ERR_REJECTED, "{msg}");

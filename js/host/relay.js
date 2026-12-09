@@ -1,104 +1,78 @@
 // Worker-side relay for hosts that own the WebGL2 context on the main thread
 // (the MapLibre custom layer). The worker keeps planning, fetching and decoding
-// exactly as in standalone native mode, but its NativeRenderer runs against an
-// inert GL. That mirror keeps the authoritative tile-cache bookkeeping (budget
-// decisions, residency, `have()` lists, value lookups) and forwards every cache
-// mutation as an ordered op. The main thread replays the same ops through the
-// same NativeRenderer code on the shared context, so both caches stay identical.
+// exactly as in standalone native mode, but holds no tile cache: Rust's residency
+// ledger decides every evict/alloc/commit, and this forwarder passes the engine's
+// Manifest v3 command stream (and the strips and style that go with it) to the host
+// as ordered ops. The host executes them with the same NativeRenderer code that runs
+// standalone, so there is nothing here to mirror, budget or fingerprint.
 //
-// The base class is injected so the worker and the mirror share one module
-// instance of gl_native.js (the Pages build versions the worker's import).
+// Ordering is carried by the monotonic v3 sequence number inside each manifest.
 
-// Inert WebGL2 stand-in: constants resolve to their names, object factories return
-// fresh tokens and every state call is a no-op. No pixels are ever stored.
-export function headlessGL() {
-  const target = {
-    canvas: { width: 1, height: 1 },
-    NO_ERROR: 0,
-    getError: () => 0,
-    isContextLost: () => false,
-    getParameter: () => null,
-    getExtension: () => null,
-    getShaderParameter: () => true,
-    getProgramParameter: (_, pname) => (pname === "ACTIVE_UNIFORMS" ? 0 : true),
-    getShaderInfoLog: () => "",
-    getProgramInfoLog: () => "",
-  };
-  return new Proxy(target, {
-    get(gl, key) {
-      if (key in gl) return gl[key];
-      if (typeof key !== "string") return undefined;
-      if (/^[A-Z0-9_]+$/.test(key)) return key;
-      if (key.startsWith("create")) return () => ({ headless: key.slice(6) });
-      return () => {};
-    },
-  });
-}
+import { LUT_BYTES } from "./gl_native.js";
 
+const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
 const copy = (view) => view.slice();
 
-// Returns a NativeRenderer subclass whose cache mutations are forwarded to `sink.op(op, transfer, bytes)`.
-export function relayRendererClass(NativeRenderer) {
-  return class RelayRenderer extends NativeRenderer {
-    constructor(gl, createTexture, caps, ledger, sink) {
-      super(gl, createTexture, caps, ledger, { programs: false });
-      this.sink = sink;
-    }
+// Forwards renderer calls to `sink.op(op, transfer, bytes)`. It implements the
+// subset of NativeRenderer the worker drives; every query on resident tiles is the host's.
+export class RelayForwarder {
+  constructor(sink) {
+    this.sink = sink;
+    this.tiles = new Map();   // never populated: the host holds the tiles
+    this.visible = [];
+    this.cpuBytes = 0;
+    this.streaming = false;
+    this.installing = false;
+    this.rowStreaming = false;
+    this.cells = undefined;
+    this.frame = { labels: [], flashing: false };
+  }
 
-    // Fingerprint of the cache after a mutation, checked by the replaying host.
-    check() {
-      return { tiles: this.tiles.size, bytes: this.bytes, gpuBytes: this.gpuBytes, ifd: this.ifd ?? null };
-    }
+  /** GPU bytes the host renderer holds outside tiles: its colour ramp (the drawable is MapLibre's). */
+  fixedGpuBytes() { return LUT_BYTES; }
 
-    layer(sources, expr, isRgba = false) {
-      super.layer(sources, expr, isRgba);
-      this.sink.op({ op: "layer", sources, expr, rgba: Boolean(isRgba) });
-    }
+  // Mosaics are not relayed: the host renderer is single-view.
+  setScenes() {}
 
-    style(min, max, bilinear, lut, discrete = false) {
-      super.style(min, max, bilinear, lut, discrete);
-      const table = lut ? copy(lut) : null;
-      this.sink.op({ op: "style", min, max, bilinear: Boolean(bilinear), discrete: Boolean(discrete), lut: table },
-        table ? [table.buffer] : [], table ? table.byteLength : 0);
-    }
+  layer(sources, expr, isRgba = false) {
+    this.sink.op({ op: "layer", sources, expr, rgba: Boolean(isRgba) });
+  }
 
-    *manifestSteps(bytes, fitFramebuffer) {
-      const before = this.lastSeq;
-      yield* super.manifestSteps(bytes, fitFramebuffer);
-      const blob = copy(bytes);
-      // Only a v3 manifest advances the sequence; a v2 fallback carries none.
-      const seq = this.lastSeq !== before ? this.lastSeq : undefined;
-      this.sink.op({ op: "manifest", bytes: blob, byteCap: this.byteCap, seq, check: this.check() },
-        [blob.buffer], blob.byteLength);
-    }
+  style(min, max, bilinear, lut, discrete = false) {
+    const table = lut ? copy(lut) : null;
+    this.sink.op({ op: "style", min, max, bilinear: Boolean(bilinear), discrete: Boolean(discrete), lut: table },
+      table ? [table.buffer] : [], table ? table.byteLength : 0);
+  }
 
-    upload(desc, values) {
-      if (!super.upload(desc, values)) return false;
-      const pixels = copy(values);
-      this.sink.op({ op: "strip", desc: Array.from(desc), values: pixels }, [pixels.buffer], pixels.byteLength);
-      return true;
-    }
+  *manifestSteps(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const geometry = 4 * (V3_HEADER_WORDS + V3_COMMAND_WORDS * dv.getUint32(8, true));
+    // Single-view geometry header: [count, cells, _, rowStreaming, ifd, ...].
+    this.cells = dv.getUint32(geometry + 4, true);
+    this.rowStreaming = !!dv.getUint32(geometry + 12, true);
+    this.streaming = true;
+    const blob = copy(bytes);
+    this.sink.op({ op: "manifest", bytes: blob }, [blob.buffer], blob.byteLength);
+  }
 
-    trim(bounds) {
-      super.trim(bounds);
-      this.sink.op({ op: "trim", bounds: bounds ? Array.from(bounds) : null });
-    }
+  upload(desc, values) {
+    const pixels = copy(values);
+    this.sink.op({ op: "strip", desc: Array.from(desc), values: pixels }, [pixels.buffer], pixels.byteLength);
+    return true;
+  }
 
-    clear() {
-      super.clear();
-      this.sink.op({ op: "clear" });
-    }
+  commit() { this.streaming = false; }
 
-    // A replacement engine restarts its Manifest v3 sequence.
-    resetSequence() {
-      super.resetSequence();
-      this.sink.op({ op: "resetSequence" });
-    }
+  clear() { this.sink.op({ op: "clear" }); }
 
-    // Nothing to draw here; the main thread renders. Keep the frame contract.
-    draw() {
-      this.frame.flashing = false;
-      return this.frame;
-    }
-  };
+  // The host renderer answers value lookups from the tiles it holds.
+  lookup() { return null; }
+
+  // A replacement engine restarts its Manifest v3 sequence.
+  resetSequence() { this.sink.op({ op: "resetSequence" }); }
+
+  dispose() {}
+
+  // Nothing to draw here; the main thread renders. Keep the frame contract.
+  draw() { return this.frame; }
 }

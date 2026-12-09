@@ -112,12 +112,6 @@ impl<'a> Rd<'a> {
     fn pairs(&mut self) -> R<Vec<(u32, u32)>> {
         self.items(8, |r| Ok((r.u32()?, r.u32()?)))
     }
-    fn have3(&mut self) -> R<Vec<[u32; 3]>> {
-        self.items(12, |r| Ok([r.u32()?, r.u32()?, r.u32()?]))
-    }
-    fn have4(&mut self) -> R<Vec<[u32; 4]>> {
-        self.items(16, |r| Ok([r.u32()?, r.u32()?, r.u32()?, r.u32()?]))
-    }
     fn window(&mut self) -> R<[u32; 4]> {
         Ok([self.u32()?, self.u32()?, self.u32()?, self.u32()?])
     }
@@ -227,7 +221,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         36 => Cmd::ReleaseFrag(FragToken(r.u64()?)),
         37 => Cmd::SetNativeFixedGpuBytes(r.u64()?),
         38 => Cmd::SetNativeResidencyCap(r.u64()?),
-        39 => Cmd::SetManifestVersion(r.u32()?),
+        39 => Cmd::ClearNativeResidency,
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
 }
@@ -304,7 +298,6 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             width: r.u32()?,
             height: r.u32()?,
             ir: r.bytes()?,
-            have: r.have3()?,
         },
         7 => Submit::NativeCameraRgb {
             bindings: r.pairs()?,
@@ -315,7 +308,6 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             vmin: r.f32()?,
             vmax: r.f32()?,
             gamma: r.f32()?,
-            have: r.have3()?,
         },
         8 => {
             let bindings = r.pairs()?;
@@ -335,7 +327,6 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
                 width: r.u32()?,
                 height: r.u32()?,
                 ir: r.bytes()?,
-                have: r.have4()?,
             }
         }
         9 => Submit::Probe {
@@ -408,13 +399,6 @@ impl Wr {
         });
         self
     }
-    fn keys<const N: usize>(&mut self, v: &[[u32; N]]) -> &mut Self {
-        self.u32(v.len() as u32);
-        v.iter().flatten().for_each(|&w| {
-            self.u32(w);
-        });
-        self
-    }
 }
 
 /// Encode `cmd`. Panics for [`Cmd::RegisterSource`] / [`Cmd::IngestBytes`], which have no
@@ -437,8 +421,8 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::SetNativeResidencyCap(b) => {
             w.u32(38).u64(*b);
         }
-        Cmd::SetManifestVersion(v) => {
-            w.u32(39).u32(*v);
+        Cmd::ClearNativeResidency => {
+            w.u32(39);
         }
         Cmd::SetTransport {
             source,
@@ -663,14 +647,13 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             width,
             height,
             ir,
-            have,
         } => {
             w.u32(6)
                 .pairs(bindings)
                 .bounds(*bounds)
                 .u32(*width)
                 .u32(*height);
-            w.bytes(ir).keys(have);
+            w.bytes(ir);
         }
         Submit::NativeCameraRgb {
             bindings,
@@ -681,14 +664,13 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             vmin,
             vmax,
             gamma,
-            have,
         } => {
             w.u32(7)
                 .pairs(bindings)
                 .bounds(*bounds)
                 .u32(*width)
                 .u32(*height);
-            w.rgb_ir(ir).f32(*vmin).f32(*vmax).f32(*gamma).keys(have);
+            w.rgb_ir(ir).f32(*vmin).f32(*vmax).f32(*gamma);
         }
         Submit::NativeMosaic {
             bindings,
@@ -699,7 +681,6 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             width,
             height,
             ir,
-            have,
         } => {
             w.u32(8).pairs(bindings).opt_words(counts).u32(*n_scenes);
             match envelopes {
@@ -713,11 +694,7 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
                     w.u32(0);
                 }
             }
-            w.bounds(*bounds)
-                .u32(*width)
-                .u32(*height)
-                .bytes(ir)
-                .keys(have);
+            w.bounds(*bounds).u32(*width).u32(*height).bytes(ir);
         }
         Submit::Probe { sources } => {
             w.u32(9).words(sources);

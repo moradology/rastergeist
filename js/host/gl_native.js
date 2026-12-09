@@ -10,8 +10,9 @@ const R32UI_FORMAT = 3; // rg_core::PixelFormat::R32ui strip ABI
 // Mosaic manifests (rg_plan MOSAIC_MAGIC, version 2) prefix the single-view
 // header with [magic, version] and append each record's painter scene index.
 const MOSAIC_MAGIC = 0x52474d32;
-// Manifest v3 (rg_exec::manifest_v3): [magic, seq, n, n x [op, a, b, c, d], ...v2 blob].
-// Rust's residency ledger decides every evict/alloc/commit; the host executes them in order.
+// Manifest v3 (rg_exec::manifest_v3): [magic, seq, n, n x [op, a, b, c, d], ...geometry blob].
+// Rust's residency ledger decides every evict/alloc/commit and owns the resident set; this
+// renderer executes them in order and never searches, budgets or reports what it holds.
 const V3_MAGIC = 0x52474d33;
 const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
 const V3_COMMIT = 1, V3_EVICT = 2, V3_SKIP = 3, V3_ALLOC = 4;
@@ -389,7 +390,7 @@ function probe(gl, ledger) {
 // Index 255 is reserved for primitive restart. The common 8-cell grid
 // has only 81 vertices, so single-byte indices preserve the exact topology.
 const gridWords = cells => (cells + 1) ** 2 <= 255 ? Uint8Array : Uint16Array;
-const LUT_BYTES = 256 * 4;
+export const LUT_BYTES = 256 * 4;
 export class GpuLedger {
   bytes = 0;
   peak = 0;
@@ -398,19 +399,17 @@ export class GpuLedger {
     this.peak = Math.max(this.peak, this.bytes);
   }
 }
-export class NativeBudgetError extends Error {}
+/** The GPU refused an allocation (out of memory, or a tile beyond MAX_TEXTURE_SIZE). Terminal for the run. */
+export class GpuAllocationError extends Error {}
 /** A v3 manifest arrived out of order (replayed, reordered or from a stale engine). */
 export class ManifestSequenceError extends Error {}
 
-function intersects(t, [x0, y0, x1, y1]) {
-  const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
-  return oy + top >= y0 && oy + bottom <= y1 &&
-    Math.ceil((x0 - ox - right) / WORLD) <= Math.floor((x1 - ox - left) / WORLD);
-}
+// Drains the GL error flag; true when the driver reported GL_OUT_OF_MEMORY for the last allocation.
+const outOfMemory = (gl) => gl.OUT_OF_MEMORY !== undefined && gl.getError?.() === gl.OUT_OF_MEMORY;
 
 export function createTexture(gl, internalFormat, width, height) {
   const t = gl.createTexture();
-  if (!t) throw Error("Cannot allocate GL texture");
+  if (!t) throw new GpuAllocationError("Cannot allocate GL texture");
   try {
     gl.bindTexture(gl.TEXTURE_2D, t);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -418,6 +417,7 @@ export function createTexture(gl, internalFormat, width, height) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, width, height);
+    if (outOfMemory(gl)) throw new GpuAllocationError(`GL out of memory allocating a ${width}x${height} texture`);
     return t;
   } catch (error) {
     gl.deleteTexture(t);
@@ -467,10 +467,11 @@ export function meshFromVertices(verts) {
 
 function buffer(gl, target, bytes) {
   const buf = gl.createBuffer();
-  if (!buf) throw Error("Cannot allocate GL buffer");
+  if (!buf) throw new GpuAllocationError("Cannot allocate GL buffer");
   try {
     gl.bindBuffer(target, buf);
     gl.bufferData(target, bytes, gl.STATIC_DRAW);
+    if (outOfMemory(gl)) throw new GpuAllocationError(`GL out of memory allocating a ${bytes.byteLength} B buffer`);
     return buf;
   } catch (error) {
     gl.deleteBuffer(buf);
@@ -602,6 +603,7 @@ export class NativeRenderer {
     this.settled = false;
     // Manifest v3 executor: last applied sequence number, `group/ifd/tx/ty` -> tile key
     // (so evict/commit commands can name tiles), and counters tests assert on.
+    // `divergences` counts commands naming a tile this renderer does not hold.
     this.lastSeq = 0;
     this.groupIndex = new Map();
     this.v3 = { manifests: 0, commands: 0, divergences: 0 };
@@ -614,7 +616,7 @@ export class NativeRenderer {
   resetSequence() { this.lastSeq = 0; }
 
   // Select single-view (null) or mosaic mode with each scene's binding key, bottom first.
-  // Call before have() and before the query's manifest arrives.
+  // Call before the query's manifest arrives.
   setScenes(keys) {
     const mosaic = Array.isArray(keys);
     if (mosaic !== Boolean(this.sceneKeys)) this.clear();
@@ -683,36 +685,20 @@ export class NativeRenderer {
     this.bytes -= t.textureBytes;
     this.account(-t.textureBytes);
     t.tex = t.edges = null;
-    t.complete = false;
     t.genRows = t.readyRows = 0;
     t.flash = -Infinity;
   }
 
-  // Only publish complete textures to the next query after the compressed
-  // ranges finish successfully (edge-tile padding can still fail to decode).
+  // The view's rows are all generated: a mosaic settles to its fine level. Which tiles
+  // count as resident-and-complete is Rust's decision (COMMIT commands), not tracked here.
   commit() {
     this.streaming = false;
-    for (const t of this.visible) {
-      if (t && t.genRows === t.h) t.complete = true;
-    }
     // A finished mosaic has every fine tile resident. Its coarse underlays would
     // otherwise show through the fine level's nodata, since mosaic painters discard it.
     if (this.sceneKeys) {
       this.settled = true;
       this.rebuildDrawTiles();
     }
-  }
-
-  // Resident tile records: [ifd, tx, ty] per tile, or [scene, ifd, tx, ty] in mosaic mode
-  // (the scene index in the current painter order, for rg_submit_native_mosaic_3857).
-  have() {
-    const keys = [];
-    for (const t of this.tiles.values()) {
-      if (!t.complete) continue;
-      if (!this.sceneKeys) keys.push(t.ifd, t.tx, t.ty);
-      else if (this.sceneOrder.has(t.prefix)) keys.push(this.sceneOrder.get(t.prefix), t.ifd, t.tx, t.ty);
-    }
-    return keys;
   }
 
   clear() {
@@ -765,20 +751,6 @@ export class NativeRenderer {
     t.cells = undefined;
   }
 
-  trim(bounds) {
-    for (const [key, t] of this.tiles) {
-      const level = this.sceneKeys ? !this.drawable(t) || t.level !== 0 : t.ifd !== this.ifd;
-      if (level || !(bounds ? intersects(t, bounds) : this.visible.includes(t))) {
-        this.evict(key, t);
-      }
-    }
-    for (let i = 0; i < this.visible.length; i++) {
-      if (!this.visible[i]?.tex) this.visible[i] = null;
-    }
-    this.underlayIfd = null;
-    this.rebuildDrawTiles();
-  }
-
   // Mosaic tiles draw only as part of the current view and scene set.
   drawable(t) {
     return t.tex && t.view === this.viewSerial && this.sceneOrder.has(t.prefix) && (t.level === 0 || !this.settled);
@@ -820,29 +792,32 @@ export class NativeRenderer {
   }
 
   /** Install a manifest synchronously (see `manifestSteps`). */
-  manifest(bytes, fitFramebuffer) {
-    for (const _ of this.manifestSteps(bytes, fitFramebuffer));
+  manifest(bytes) {
+    for (const _ of this.manifestSteps(bytes));
   }
 
   /**
    * Incremental manifest installation: a generator that yields after the
-   * budget/eviction prelude and after each tile's geometry and texture are
+   * command prelude and after each tile's geometry and texture are
    * created, so a host can spread 16-64-scene manifests over frame slices.
    * Until it completes, `installing` is true and `draw()` must not be called:
    * evicted tiles may still be referenced by the previous draw list. The
    * WebGL drawing buffer is preserved, so the last frame stays on screen.
    */
-  *manifestSteps(bytes, fitFramebuffer) {
+  *manifestSteps(bytes) {
     this.installing = true;
     try {
-      yield* this._installManifest(bytes, fitFramebuffer);
+      yield* this._installManifest(bytes);
     } finally {
       this.installing = false;
     }
   }
 
-  // Parse a v3 header without mutating anything. Returns the commands and the v2 geometry.
+  // Parse a v3 header without mutating anything. Returns the commands and the geometry blob.
   _readV3(bytes) {
+    if (bytes.byteLength < 4 * V3_HEADER_WORDS || new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) !== V3_MAGIC) {
+      throw Error("Native manifests are Manifest v3: missing command stream header");
+    }
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const seq = dv.getUint32(4, true), n = dv.getUint32(8, true);
     const body = 4 * (V3_HEADER_WORDS + V3_COMMAND_WORDS * n);
@@ -874,8 +849,7 @@ export class NativeRenderer {
       if (!t) { this.v3.divergences++; continue; }
       if (op === V3_EVICT) this.evict(key, t);
       else if (op === V3_COMMIT) {
-        if (t.tex && t.genRows === t.h) t.complete = true;
-        else this.v3.divergences++;
+        if (!(t.tex && t.genRows === t.h)) this.v3.divergences++;
       } else throw Error("Unknown Manifest v3 command " + op);
     }
     this.lastSeq = plan.seq;
@@ -883,12 +857,11 @@ export class NativeRenderer {
     return allocs;
   }
 
-  *_installManifest(bytes, fitFramebuffer) {
+  *_installManifest(bytes) {
     this.syncDrawable();
     this.streaming = true;
-    const v3 = bytes.byteLength >= 12 && new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === V3_MAGIC
-      ? this._readV3(bytes) : null;
-    if (v3) bytes = v3.geometry;
+    const plan = this._readV3(bytes);
+    bytes = plan.geometry;
     const gl = this.gl, dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (i) => dv.getUint32(i, true);
     const mosaic = bytes.byteLength >= 8 && word(0) === MOSAIC_MAGIC;
@@ -904,63 +877,20 @@ export class NativeRenderer {
       if (prefix === undefined) throw Error("Mosaic manifest scene index out of range");
       return prefix;
     };
-    // Reserve the new visible set before allocating. Evict offscreen results in
-    // Map order so a pan never needs both full working sets at once.
-    const entries = [], wanted = new Set(), grids = new Map();
-    // Start with the final allocation for each requested tile, plus retained neighbours.
-    let total = this.gpuBytes - this.bytes - (this.sharedBytes ?? 0);
-    const charge = (bytes, cells, sign) => {
-      total += sign * bytes;
-      if (!(cells & 0x80000000)) {
-        const refs = (grids.get(cells) ?? 0) + sign;
-        if (refs === 0 || (refs === 1 && sign === 1)) total += sign * 6 * cells * cells * gridWords(cells).BYTES_PER_ELEMENT;
-        grids.set(cells, refs);
-      }
-    };
-    const fits = () => total <= this.byteCap;
+    // Rust already fitted the view to the budget: skipped underlays are named up front.
     this.skipped = new Set();
-    // v3: Rust's skipped underlays are known up front (no mutation yet).
-    if (v3) for (const [op, a] of v3.commands) if (op === V3_SKIP) this.skipped.add(a);
+    for (const [op, a] of plan.commands) if (op === V3_SKIP) this.skipped.add(a);
+    const entries = [];
     for (let i = 0; i < count; i++) {
       const p = first + i * stride, w = word(p + 16), h = word(p + 20);
-      if (v3 && this.skipped.has(word(p))) continue;
+      if (this.skipped.has(word(p))) continue;
       if (Math.max(w, h) + 2 > this.capabilities?.maxTextureSize) {
         if (word(p + 72) === 1) { this.skipped.add(word(p)); continue; }
-        throw new NativeBudgetError("Padded native tile exceeds MAX_TEXTURE_SIZE");
+        throw new GpuAllocationError("Padded native tile exceeds MAX_TEXTURE_SIZE");
       }
-      const key = this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12));
-      entries.push({ key, w, h, id: word(p), cells: word(p + 76), underlay: word(p + 72) === 1,
-        bytes: textureBytes(w, h) + word(p + 44) * VERTEX_BYTES + (word(p + 76) & 0x80000000 ? word(p + 52) * 2 : 0) });
-      wanted.add(key);
-      const entry = entries.at(-1);
-      if (!v3) charge(entry.bytes, entry.cells, 1);
+      entries.push({ key: this.tileKey(prefixOf(p), word(p + 4), word(p + 8), word(p + 12)), w, h, cells: word(p + 76) });
     }
-    const offscreen = [];
-    for (const [key, t] of v3 ? [] : this.tiles) {
-      if (wanted.has(key)) continue;
-      const bytes = t.geometryBytes + (t.tex ? t.textureBytes : 0);
-      charge(bytes, t.cells, 1);
-      offscreen.push({ key, bytes, cells: t.cells });
-    }
-    const evictions = [];
-    for (const entry of offscreen) {
-      if (v3 || fits()) break;
-      evictions.push(entry.key);
-      charge(entry.bytes, entry.cells, -1);
-    }
-    for (const entry of v3 ? [] : entries) {
-      if (fits()) break;
-      if (!entry.underlay) continue;
-      this.skipped.add(entry.id);
-      if (this.tiles.has(entry.key)) evictions.push(entry.key);
-      charge(entry.bytes, entry.cells, -1);
-    }
-    if (!v3 && !fits() && fitFramebuffer && total > this.byteCap) {
-      total -= fitFramebuffer(total - this.byteCap);
-    }
-    if (!v3 && !fits()) throw new NativeBudgetError("Visible native tiles exceed the GPU cache budget");
-    const allocs = v3 ? this._applyV3(v3) : null;
-    for (const key of evictions) this.evict(key, this.tiles.get(key));
+    const allocs = this._applyV3(plan);
     // Release every obsolete mesh before creating the first replacement. This
     // also bounds transient usage when two visible meshes trade sizes.
     for (const entry of entries) {
@@ -1013,7 +943,7 @@ export class NativeRenderer {
         );
         const idx = new Uint16Array(bytes.buffer, bytes.byteOffset + indexBase + 2 * word(p + 48), ni);
         t.vao = gl.createVertexArray();
-        if (!t.vao) throw Error("Cannot allocate GL vertex array");
+        if (!t.vao) throw new GpuAllocationError("Cannot allocate GL vertex array");
         gl.bindVertexArray(t.vao);
         t.vbo = buffer(gl, gl.ARRAY_BUFFER, verts);
         t.vertexBytes = verts.byteLength;
@@ -1042,13 +972,11 @@ export class NativeRenderer {
         t.indexType = grid && gridWords(cells) === Uint8Array ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT;
         t.ni = ni;
       }
-      if (allocs) {
-        // Rust allocates exactly the tiles lacking a texture; anything else is drift, healed below.
-        if (allocs.has(id) === Boolean(t.tex)) this.v3.divergences++;
-        if (allocs.has(id)) {
-          t.gkey = this._groupKey(allocs.get(id), ifd, tx, ty);
-          this.groupIndex.set(t.gkey, key);
-        }
+      // Rust allocates exactly the tiles lacking a texture; anything else is drift, healed below.
+      if (allocs.has(id) === Boolean(t.tex)) this.v3.divergences++;
+      if (allocs.has(id)) {
+        t.gkey = this._groupKey(allocs.get(id), ifd, tx, ty);
+        this.groupIndex.set(t.gkey, key);
       }
       if (!t.tex) {
         // worker.createTex uses texStorage2D with one mip level and NEAREST for

@@ -72,11 +72,10 @@ and labels on top). It works with MapLibre v4 (`render(gl, matrix)`) and v5 (`re
 How it fits together:
 
 - **Worker relay.** `host/worker.js` keeps planning, Range-fetching and decoding exactly as in standalone mode, but in
-  relay mode its `NativeRenderer` runs over an inert GL (`host/relay.js`). That mirror owns the budget decisions,
-  residency and `have()` lists, and forwards every cache mutation (manifest, strip, LUT, trim) as an ordered op. The
-  main thread replays the ops through the same `NativeRenderer` code on MapLibre's `gl` (R32UI/RGBA8 strips, one-texel
-  gutters, LUT). A per-manifest fingerprint detects drift; epochs plus `relayResync` rebuild the cache after an error or
-  context loss.
+  relay mode it holds no tile cache: Rust's residency ledger decides every evict/alloc/commit, and `host/relay.js`
+  forwards the engine's Manifest v3 command stream, strips and LUT as ordered ops. The main thread executes them with
+  the same `NativeRenderer` code on MapLibre's `gl` (R32UI/RGBA8 strips, one-texel gutters, LUT); v3 sequence numbers
+  reject out-of-order commands; epochs plus `relayResync` rebuild the cache after an error or context loss.
 - **Bounded uploads, no spin.** Replay is limited per `render()` call (default 4 MiB / 4 ms, `uploadBudget`). The layer
   calls `map.triggerRepaint()` only while ops remain queued, when tiles arrive or when a setting changes. Acked bytes
   are the worker's backpressure (`relayWindow`, default 8 MiB), so decoding never outruns the GPU. An idle map schedules

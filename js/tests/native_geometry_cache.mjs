@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { NativeRenderer } from "../host/gl_native.js";
+import { v3Wrap } from "./maplibre_harness.mjs";
 
 // MeshVertex: [off_hi.x, off_hi.y, off_lo.x, off_lo.y, px.u, px.v] (24 B).
 const VERTEX_FLOATS = 6;
@@ -52,6 +53,7 @@ test("resident manifests reuse GPU buffers and adaptive zoom replaces both", () 
   };
   const renderer = Object.assign(Object.create(NativeRenderer.prototype), {
     gl, tiles: new Map(), shared: new Map(), bytes: 0, byteCap: 1 << 20,
+    lastSeq: 0, groupIndex: new Map(), v3: { manifests: 0, commands: 0, divergences: 0 },
     texture: () => ({}),
     grid(n) {
       assert.ok([8, 16, 32].includes(n), "content key reached shared grid creation");
@@ -59,15 +61,18 @@ test("resident manifests reuse GPU buffers and adaptive zoom replaces both", () 
     },
   });
 
+  // Rust's ledger allocates the tile once; later views keep its texture (no command) while its mesh changes.
+  let seq = 0;
+  const v3 = (blob, commands) => v3Wrap(++seq, commands, blob);
   for (const [key, grid, zoom] of [[0x80000001, false, 1], [0x80000002, false, 2], [8, true, 3]]) {
     uploads.length = 0;
-    renderer.manifest(manifest(key, grid, zoom));
+    renderer.manifest(v3(manifest(key, grid, zoom), seq ? [] : [[4, 0, 0, 0, 0]]));
     assert.deepEqual(uploads, [gl.ARRAY_BUFFER, gl.ELEMENT_ARRAY_BUFFER]);
     assert.deepEqual([...renderer.shared.keys()], grid ? [8] : []);
     const resident = renderer.visible[0];
     const [vbo, ebo, texture] = [resident.vbo, resident.ebo, resident.tex];
     uploads.length = 0;
-    renderer.manifest(manifest(key, grid, zoom));
+    renderer.manifest(v3(manifest(key, grid, zoom), []));
     assert.deepEqual(uploads, []);
     assert.equal(renderer.visible[0].vbo, vbo);
     assert.equal(renderer.visible[0].ebo, ebo);

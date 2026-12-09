@@ -5,8 +5,8 @@
 
 import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker } from "./fetch_timing.mjs";
-import { createTexture, NativeBudgetError, linkProgram, GpuLedger } from "./gl_native.js";
-import { headlessGL, relayRendererClass } from "./relay.js";
+import { createTexture, GpuAllocationError, linkProgram, GpuLedger } from "./gl_native.js";
+import { RelayForwarder } from "./relay.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
@@ -16,7 +16,6 @@ import { FrameClock } from "./frame_clock.js";
 import { Patches } from "./patches.js";
 import { Abi, AbiError } from "./abi.js";
 
-const RelayRenderer = relayRendererClass(NativeRenderer);
 
 const timings = timingTracker(performance);
 const INGEST_SLAB_BYTES = 65536;
@@ -174,7 +173,6 @@ const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
 let meshOverlay = true;
 let lastSlow = "off";
-let replay = 0;
 let testHooks = false;
 let lastDrawMs = 0;
 let previewMs = 0;
@@ -565,13 +563,8 @@ function settleRun() {
       native?.clear();
     }
   }
-  if (native?.streaming && native.visible.length) {
-    for (const id of abi.completedTiles(native.visible.length)) {
-      const t = native.visible[id];
-      if (t && t.genRows === t.h) t.complete = true;
-    }
-    native.streaming = false;
-  }
+  // Which streamed tiles count as complete is Rust's call: it reads the engine's completed set.
+  if (native?.streaming) native.streaming = false;
   run.releaseGate?.();
   if (!run.live) current = idleRun();
 }
@@ -794,7 +787,7 @@ function fallback(msg, reason, qid = 0) {
   }
   // The retained query is patches from here on: a later restyle or resubmission must not treat it
   // as native. It is mutated in place because submit() compares it by identity. It may carry a
-  // newer style than `msg` (a planBudget retry runs a copy).
+  // newer style than `msg`.
   const patches = { type: "viewport3857", slowMo: "off" };
   const next = { ...(lastQuery ?? msg), ...patches };
   if (lastQuery) Object.assign(lastQuery, patches);
@@ -885,7 +878,7 @@ function initRelay(msg) {
   const caps = msg.capabilities ?? {};
   relay = relaySink(msg.epoch ?? 0, Math.max(1 << 20, msg.relayWindow ?? RELAY_WINDOW));
   canvas = { width: 1, height: 1 };
-  gl = headlessGL();
+  gl = null; // The host owns the context; the worker holds no GL objects.
   bufferBytes = 0;
   capabilities = {
     tested: true, reason: null, relay: true,
@@ -940,6 +933,7 @@ self.onmessage = async (ev) => {
     relay.bytes = relay.inflight = 0;
     if (native) {
       native.clear();
+      abi.clearNativeResidency();
       // The host's new renderer starts with an all-zero LUT: forget the uploaded ramp so the
       // next updateStyle() relays the 1024-byte table again (custom palettes always resend).
       native.rampKind = undefined;
@@ -998,7 +992,9 @@ self.onmessage = async (ev) => {
       if (under.name !== "active") return;
       resetFrames();
       abortActive();
-      native?.trim(curBounds);
+      // The ledger tracks only whole-cache drops, so a hidden page releases every tile.
+      native?.clear();
+      abi.clearNativeResidency();
       patches.release();
     } else {
       const { under, resumeQuery } = surface;
@@ -1247,7 +1243,6 @@ function runQuery(msg) {
   const outH = type === "xyzTile" ? width : height;
   const isMap = type === "viewport3857";
   nativeMode = NATIVE_TYPES.includes(type);
-  if (shouldReplay && (cold || slowMo === "paced")) replay++;
   if (replaceEngine) {
     // Deliberately start the network demonstration cold, including displayed rows.
     const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
@@ -1257,20 +1252,22 @@ function runQuery(msg) {
     // The replacement engine's residency ledger and Manifest v3 sequence start empty.
     native?.clear();
     native?.resetSequence();
-    if (!cold) replay++;
   }
   lastSlow = slowMo;
   abi.setDrainingEnabled(slowMo === "off");
   const srcIds = sources.map((url, i) => resolveSource(url, inputs?.[i].revision ?? msg.sourceRevision));
   const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
   if (nativeMode) {
-    if (!gl) throw Error("Native Mesh requires WebGL2");
+    if (!gl && !relay) throw Error("Native Mesh requires WebGL2");
     patches.release();
     if (byteCap < 1032) return fallback(msg, "GPU budget cannot fit the native LUT and tile");
     sizeNative();
     try {
-      native ??= relay ? new RelayRenderer(gl, createTex, capabilities, ledger, relay)
-        : new NativeRenderer(gl, createTex, capabilities, ledger);
+      if (!native) {
+        native = relay ? new RelayForwarder(relay) : new NativeRenderer(gl, createTex, capabilities, ledger);
+        // A new renderer holds no tiles, whatever the engine's ledger still remembers.
+        abi.clearNativeResidency();
+      }
     } catch (error) {
       capabilities.reason = error.message;
       return fallback(msg, error.message);
@@ -1284,8 +1281,8 @@ function runQuery(msg) {
     }
     curBounds = bounds;
     const exprKey = isRgb
-      ? `${replay}/rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
-      : `${replay}/${irBytes.join(",")}`;
+      ? `rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
+      : irBytes.join(",");
     if (mosaic) {
       // Mosaic tiles are keyed by their scene's bindings, so scene edits keep residency.
       native.layer("mosaic", exprKey, false);
@@ -1294,6 +1291,11 @@ function runQuery(msg) {
     } else {
       native.layer(bindings.join(","), exprKey, isRgb);
       native.setScenes(null);
+    }
+    if (shouldReplay && (cold || slowMo === "paced")) {
+      // A forced replay re-renders from scratch: the renderer and the ledger both start empty.
+      native.clear();
+      abi.clearNativeResidency();
     }
     if (cold || shouldReplay) requestDraw();
     updateStyle({
@@ -1305,14 +1307,10 @@ function runQuery(msg) {
       discrete: msg.discrete ?? null,
       rgbIrBytes,
     });
-    // The wire planner charges each tile a private uint16 index array. A
-    // regular grid's indices cost at most half its vertices. Let the exact
-    // resident-set check try that shared-grid saving before lowering the IFD.
-    const tileBudget = byteCap - 1024 - 8;
-    abi.setNativeGpuBudget(Math.max(1, msg.planBudget ?? Math.ceil(tileBudget * 1.5)));
-    // Manifest v3: Rust's residency ledger decides evict/alloc/commit against the renderer's
-    // real byte cap and its exact non-tile bytes (LUT, drawable); the renderer only executes.
-    abi.setManifestVersion(3);
+    // Rust's residency ledger decides evict/alloc/commit against the renderer's real byte cap
+    // and its exact non-tile bytes (LUT, drawable); the renderer only executes. The planner's
+    // budget is that same cap less the fixed bytes: no safety factor, no retry.
+    abi.setNativeGpuBudget(Math.max(1, byteCap - 1024 - 8));
     abi.setNativeResidencyCap(native.byteCap);
     abi.setNativeFixedGpuBytes(native.fixedGpuBytes());
   } else {
@@ -1339,7 +1337,7 @@ function runQuery(msg) {
   if (isRgb) {
     qid = nativeMode
       ? abi.submit("nativeCameraRgb", {
-        bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma, have: native.have(),
+        bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
       })
       : abi.submit("viewportRgb", {
         bindings, bounds, width, height, resample, ir: rgbIrBytes, vmin, vmax, gamma,
@@ -1361,11 +1359,11 @@ function runQuery(msg) {
     if (mosaic) {
       qid = abi.submit("nativeMosaic", {
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
-        bounds, width, height, ir: irBytes, have: native.have(),
+        bounds, width, height, ir: irBytes,
       }, { histogram });
     } else if (nativeMode) {
       qid = abi.submit("nativeCamera", {
-        bindings, bounds, width, height, ir: irBytes, have: native.have(),
+        bindings, bounds, width, height, ir: irBytes,
       }, { histogram });
     } else if (isMap) {
       qid = abi.submit("viewport", {
@@ -1541,11 +1539,7 @@ function runQuery(msg) {
         // Own the bytes: installation may span turns while readers ingest
         // (which can grow and detach WASM memory).
         const bytes = abi.view();
-        run.to("installing", { view: rec.query, job: native.manifestSteps(bytes, deficit => {
-          const before = bufferBytes;
-          sizeNative(before - deficit);
-          return before - bufferBytes;
-        }) });
+        run.to("installing", { view: rec.query, job: native.manifestSteps(bytes) });
         if (!installManifest()) {
           dispatchOnly();
           break;
@@ -1569,7 +1563,7 @@ function runQuery(msg) {
           stripMs += 0.25 * (work - stripMs);
           uploadMs += work;
           frameUploads++;
-          if (testHooks) {
+          if (testHooks && gl) {
             const error = gl.getError();
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
           }
@@ -1692,15 +1686,24 @@ function runQuery(msg) {
     }
   }
 
+  // A real GL allocation failure (out of memory, tile beyond MAX_TEXTURE_SIZE) is terminal for
+  // the run: Failed, then the tiles of the half-installed view are dropped on both sides of the
+  // ledger and the error is reported with the failed query. Nothing retries or re-plans.
+  function failAllocation(err) {
+    if (run.live) run.to("failed", { message: err.message });
+    abortActive();
+    native.clear();
+    abi.clearNativeResidency();
+    requestDraw();
+    self.postMessage({ type: "error", message: err.message, qid, viewportId: msg.viewportId, gpu: true });
+  }
+
   const pump = () => {
     try {
       pumpOnce();
     } catch (err) {
+      if (err instanceof GpuAllocationError) return failAllocation(err);
       abortActive(); // the engine's Cancelled terminal ends the run
-      if (err instanceof NativeBudgetError) {
-        if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - bufferBytes) });
-        return fallback(msg, err.message, qid);
-      }
       if (run.viewed) {
         native.clear();
         requestDraw();

@@ -3,8 +3,7 @@
 // state each upload and draw sees, a MapLibre map double, a scripted relay worker, a native
 // manifest builder and MapLibre's camera matrix (v4 `customLayerMatrix` / v5 `mainMatrix`).
 
-import { NativeRenderer, GpuLedger, createTexture } from "../host/gl_native.js";
-import { headlessGL, relayRendererClass } from "../host/relay.js";
+import { RelayForwarder } from "../host/relay.js";
 
 // ------------------------------------------------------------------------------------------
 // Strict WebGL2 mock
@@ -536,20 +535,47 @@ export class FakeWorker {
   last(type) { return this.of(type).at(-1); }
 }
 
+/** rg_exec::manifest_v3 wire: [magic, seq, n, n x [op, a, b, c, d], ...geometry blob]. */
+export function v3Wrap(seq, commands, blob) {
+  const head = new Uint32Array([0x52474d33, seq, commands.length, ...commands.flat()]);
+  const out = new Uint8Array(head.byteLength + blob.byteLength);
+  out.set(new Uint8Array(head.buffer), 0);
+  out.set(blob, head.byteLength);
+  return out;
+}
+
 /**
- * The worker side of the relay, driven by the real RelayRenderer over the inert GL: tests
- * call `layer()/style()/manifest()/upload()` and `flush(worker)` delivers the ops in order.
+ * The worker side of the relay: the real RelayForwarder. Tests call `layer()/style()/manifest()/upload()`
+ * and `flush(worker)` delivers the ops in order. There is no Rust here, so `manifest(geometry)` plays the
+ * ledger for tests that only need tiles to exist: it wraps bare geometry in a v3 header whose commands
+ * allocate every tile not yet allocated (nothing is ever evicted). Pass a ready v3 manifest to control
+ * the command stream exactly.
  */
 export function relayMirror(capabilities, epoch = 1) {
-  const gl = headlessGL();
   const sink = {
     ops: [], bytes: 0, epoch,
     op(op, transfer, bytes = 0) { this.ops.push(op); this.bytes += bytes; },
   };
-  const RelayRenderer = relayRendererClass(NativeRenderer);
-  const ledger = new GpuLedger();
-  const mirror = new RelayRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), capabilities, ledger, sink);
+  const mirror = new RelayForwarder(sink);
   mirror.byteCap = capabilities.gpuBudgetBytes;
+  let seq = 0;
+  const allocated = new Set();
+  const isV3 = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === 0x52474d33;
+  mirror.manifest = (bytes) => {
+    if (!isV3(bytes)) {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const commands = [];
+      for (let i = 0; i < dv.getUint32(0, true); i++) {
+        const p = 24 + 80 * i, key = [4, 8, 12].map((o) => dv.getUint32(p + o, true)).join("/");
+        if (!allocated.has(key)) { allocated.add(key); commands.push([4, dv.getUint32(p, true), 0, 0, 0]); }
+      }
+      bytes = v3Wrap(++seq, commands, bytes);
+    } else seq = new DataView(bytes.buffer, bytes.byteOffset, 12).getUint32(4, true);
+    for (const _ of mirror.manifestSteps(bytes));
+  };
+  const clear = mirror.clear.bind(mirror), reset = mirror.resetSequence.bind(mirror);
+  mirror.clear = () => { allocated.clear(); clear(); };
+  mirror.resetSequence = () => { seq = 0; reset(); };
   mirror.flush = (worker, ep = sink.epoch) => {
     const ops = sink.ops.splice(0), bytes = sink.bytes;
     sink.bytes = 0;

@@ -30,16 +30,20 @@ test("terminal transitions come only from poll records and session terminal even
   assert.match(source, /current\.to\(outcome\)/);
 });
 
-function mockGl() {
+function mockGl(oomOnTiles = false) {
+  // `oomOnTiles`: the driver runs out of memory on any texture taller than the 1-row LUT.
+  let pending = 0;
   return new Proxy({
     getShaderParameter: () => true,
     getProgramParameter: (_, param) => param === "LINK_STATUS",
     NO_ERROR: 0,
-    getError: () => 0,
+    OUT_OF_MEMORY: 0x505,
+    getError: () => { const e = pending; pending = 0; return e; },
+    texStorage2D: (...[, , , , h]) => { if (oomOnTiles && h > 1) pending = 0x505; },
   }, { get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})) });
 }
 
-async function setup(t, { badStatus = 0, hold = false } = {}) {
+async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false } = {}) {
   const requests = [], events = [];
   t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "http/1.1" }]);
   t.mock.method(globalThis, "fetch", (url, options) => {
@@ -71,7 +75,7 @@ async function setup(t, { badStatus = 0, hold = false } = {}) {
     delete globalThis.self;
     delete globalThis.requestAnimationFrame;
   });
-  await send({ type: "init", canvas: { getContext: mockGl, addEventListener() {} }, testHooks: true });
+  await send({ type: "init", canvas: { getContext: () => mockGl(oomOnTiles), addEventListener() {} }, testHooks: true });
   const view = (extra) => send({
     type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
     irBytes: compileFormula("b0", { b0: 0 }), bounds: [1004, 1976, 1056, 1992], width: 128, height: 128,
@@ -146,4 +150,21 @@ test("a probe failure ends the probe run Failed", async t => {
   for (let i = 0; i < 50 && !h.events.some(e => e.type === "probeError"); i++) await flush();
   assert.equal(h.events.filter(e => e.type === "probeError").length, 1);
   assert.equal((await h.states("probe")).at(-1), "failed");
+});
+
+test("a real GL allocation failure ends the run Failed, reports once and never retries", async t => {
+  const h = await setup(t, { oomOnTiles: true });
+  await h.view();
+  for (const req of h.requests) req.auto = true;
+  for (let i = 0; i < 100 && !h.events.some(e => e.type === "error"); i++) await flush();
+  const errors = h.events.filter(e => e.type === "error");
+  assert.equal(errors.length, 1, JSON.stringify(h.events));
+  assert.match(errors[0].message, /out of memory/i);
+  assert.equal(errors[0].gpu, true);
+  assert.ok(errors[0].qid > 0 && !errors[0].fallback);
+  const states = await h.states("render");
+  assert.equal(states.at(-1), "failed", states.join());
+  assert.ok(!states.includes("cancelled"));
+  // No second query was planned (the old 1.5x budget retry resubmitted with a smaller budget).
+  assert.equal(new Set((await h.log()).log.map(e => e.qid)).size, 1);
 });

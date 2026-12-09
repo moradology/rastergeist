@@ -163,14 +163,13 @@ pub enum Submit {
         vmax: f32,
         gamma: f32,
     },
-    /// Native-tile camera. `have` holds resident `[primary IFD, tx, ty]` keys.
+    /// Native-tile camera. Resident tiles come from the engine's residency ledger.
     NativeCamera {
         bindings: Vec<(u32, u32)>,
         bounds: [f64; 4],
         width: u32,
         height: u32,
         ir: Vec<u8>,
-        have: Vec<[u32; 3]>,
     },
     /// RGB native-tile camera.
     NativeCameraRgb {
@@ -182,11 +181,9 @@ pub enum Submit {
         vmin: f32,
         vmax: f32,
         gamma: f32,
-        have: Vec<[u32; 3]>,
     },
     /// Native mosaic over painter-ordered scenes. `counts == None` is one binding per
-    /// scene. `envelopes` are per-scene Mercator bounds (all-NaN means unknown). `have`
-    /// holds resident `[scene, IFD, tx, ty]` keys.
+    /// scene. `envelopes` are per-scene Mercator bounds (all-NaN means unknown).
     NativeMosaic {
         bindings: Vec<(u32, u32)>,
         counts: Option<Vec<u32>>,
@@ -196,7 +193,6 @@ pub enum Submit {
         width: u32,
         height: u32,
         ir: Vec<u8>,
-        have: Vec<[u32; 4]>,
     },
     /// Header-only probe of `1..=256` sources.
     Probe { sources: Vec<u32> },
@@ -224,9 +220,8 @@ pub enum Cmd {
     SetNativeFixedGpuBytes(u64),
     /// The host renderer's real GPU budget; Manifest v3 decisions are made against it.
     SetNativeResidencyCap(u64),
-    /// Native view manifest version: 3 emits ordered `evict`/`alloc`/`commit` commands,
-    /// anything else the v2 blob.
-    SetManifestVersion(u32),
+    /// The host dropped every native tile (context loss, hidden page, forced replay).
+    ClearNativeResidency,
     /// Associate `source` with `origin`. `connections == 0` is multiplexed HTTP/2+.
     SetTransport {
         source: SourceId,
