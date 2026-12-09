@@ -46,7 +46,7 @@
     .badge {
       font-size: 0.65rem; padding: 2px 7px; border-radius: 999px;
       background: rgba(56,189,248,0.16); color: var(--accent); font-weight: 600;
-      white-space: nowrap;
+      white-space: nowrap; flex-shrink: 0;
     }
     .badge.utm-a { background: rgba(56,189,248,0.18); color: #38bdf8; }
     .badge.utm-b { background: rgba(167,139,250,0.20); color: #c4b5fd; }
@@ -78,17 +78,29 @@
     .card { background: #0b101b; border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; }
     .card .k { font-size: 0.61rem; color: var(--muted); text-transform: uppercase; }
     .card .v { font-size: 0.86rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .card .session { font-size: 0.65rem; margin-top: 2px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .card .delta { font-size: 0.78rem; line-height: 1.35; }
+    @media (max-width: 440px) {
+      .card { padding: 6px 7px; }
+      .card .delta { font-size: 0.71rem; font-weight: 600; }
+    }
     .green { color: var(--green); }
     .accent { color: var(--accent); }
     .amber { color: var(--amber); }
     .stack-hdr {
-      display: flex; align-items: center; justify-content: space-between;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 8px;
       font-size: 0.68rem; color: var(--muted); text-transform: uppercase;
       letter-spacing: 0.04em; font-weight: 600;
     }
+    .stack-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .stack-controls button { width: auto; min-height: 30px; padding: 5px 10px; }
+    .stack-controls button:disabled { color: var(--muted); background: transparent; cursor: default; }
+    .stack-controls button.suggested { color: var(--amber); border-color: #8e6a28; background: #30271a; }
+    .stack-status { font-size: 0.73rem; color: var(--muted); line-height: 1.4; }
+    .stack-controls :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .scene-list {
       display: flex; flex-direction: column; gap: 5px;
-      max-height: 196px; overflow-y: auto;
+      flex-shrink: 0; min-height: 96px; max-height: 196px; overflow-y: auto;
       padding-right: 2px;
     }
     .scene-item {
@@ -101,12 +113,18 @@
     .scene-id {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 0.71rem; color: var(--text);
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      display: flex; min-width: 0; white-space: nowrap; user-select: text;
     }
+    .id-stem { overflow: hidden; text-overflow: ellipsis; }
+    .id-end { flex-shrink: 0; }
     .scene-meta {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
       font-size: 0.69rem; color: var(--muted); font-variant-numeric: tabular-nums;
     }
+    .scene-detail { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .stack-marker, .painter-pill { flex-shrink: 0; white-space: nowrap; }
+    .stack-marker { font-size: 0.65rem; color: var(--accent); }
+    .stack-marker.new { color: var(--green); }
     .painter-pill {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 0.64rem; padding: 1px 5px; border-radius: 4px;
@@ -251,6 +269,8 @@
         <div class="card"><div class="k">TTFP / Total</div><div class="v green" id="mTime">—</div></div>
         <div class="card"><div class="k">Visible / Resident</div><div class="v accent" id="mTiles">—</div></div>
         <div class="card"><div class="k">STAC Cache</div><div class="v amber" id="mStac">0 req · 0 items</div></div>
+        <div class="card" title="Coverage in the latest STAC lookup"><div class="k">STAC cells</div><div class="v amber delta" id="mCells">—</div><div class="session" id="mCellsTotal">Session · 0 saved</div></div>
+        <div class="card" title="Resident tiles reused and lower tiles hidden in the latest view"><div class="k">Tiles skipped</div><div class="v accent delta" id="mSkipped">—</div><div class="session" id="mSkippedTotal">Session · 0 skipped</div></div>
       </div>
 
       <div class="stats" id="statsBox">
@@ -261,10 +281,18 @@
         <div id="statsLine">Waiting for viewport…</div>
       </div>
       <div class="stack-hdr">
-        <span>Live Scene Stack (Top → Bottom)</span>
+        <span>Scene stack · top first</span>
         <span id="stackSummary">0 scenes</span>
       </div>
-      <div class="scene-list" id="sceneList" aria-live="polite">
+      <div class="stack-controls">
+        <div class="check-row">
+          <input type="checkbox" id="stickyStack" checked />
+          <label for="stickyStack">Keep scene order on pan</label>
+        </div>
+        <button id="rerankBtn" class="secondary" type="button" title="Reapply sort priority to all visible scenes" aria-controls="sceneList" aria-describedby="stackStatus" disabled>Re-rank</button>
+      </div>
+      <div class="stack-status" id="stackStatus" aria-live="polite" aria-atomic="true">Waiting for scenes…</div>
+      <div class="scene-list" id="sceneList">
         <div class="empty-stack">Waiting for Earth Search STAC query…</div>
       </div>
 
@@ -320,6 +348,7 @@
     const [initX, initY] = lonLatTo3857(initPreset.lon, initPreset.lat);
     const cam = { cx: initX, cy: initY, res: initPreset.res };
 
+    const currentFormula = () => $("exprInput").value.trim() || DEFAULT_EXPR;
     const catalog = new LazyStacCatalog({
       endpoint: EARTH_SEARCH_V1_ENDPOINT,
       collections: ["sentinel-2-l2a"],
@@ -462,6 +491,10 @@
     const showStacCounters = () => {
       $("mStac").textContent =
         `${catalog.stacQueries} req · ${catalog.cacheHits} hit · ${catalog.sharedRequests} shared`;
+      const { cellsHit, cellsQueried, cellsShared } = catalog.lastDelta;
+      $("mCells").textContent = `${cellsHit} reused · ${cellsQueried} queried` +
+        (cellsShared ? ` · ${cellsShared} shared` : "");
+      $("mCellsTotal").textContent = `Session · ${catalog.deltaStats.cellsSaved.toLocaleString()} saved`;
     };
     function setStackStale(stale) {
       $("sceneList").classList.toggle("stale", stale);
@@ -472,6 +505,9 @@
       stackKey = "";
       setStackStale(false);
       $("crsBadge").textContent = "Earth Search v1";
+      $("rerankBtn").disabled = true;
+      $("rerankBtn").classList.remove("suggested");
+      $("stackStatus").textContent = "Waiting for scenes…";
       $("stackSummary").textContent = `searching… · ${catalog.size} cached`;
       $("sceneList").innerHTML = `<div class="empty-stack">Searching Earth Search for scenes in this viewport…</div>`;
     }
@@ -484,6 +520,15 @@
       $("crsBadge").textContent = epsgs.length
         ? epsgs.map((c) => `EPSG:${c}`).join(" + ")
         : "Earth Search v1";
+      const stack = mosaic.stack;
+      const canRerank = $("stickyStack").checked && mosaic.scenes.length >= 2 && stack.outranked > 0;
+      $("rerankBtn").disabled = !canRerank;
+      $("rerankBtn").classList.toggle("suggested", canRerank);
+      const status = stack.mode === "sticky"
+        ? `Sticky · ${stack.kept} kept` + (stack.appended ? ` · ${stack.appended} new beneath` : "")
+        : "Ranked";
+      const line = status + (stack.outranked ? ` · ${stack.outranked} better-ranked held below` : "");
+      if ($("stackStatus").textContent !== line) $("stackStatus").textContent = line;
       const skipped = mosaic.excluded.filter((e) => e.reason === "band-scaling").length;
       $("stackSummary").textContent = `${mosaic.scenes.length} active · ${catalog.size} cached` +
         (skipped ? ` · ${skipped} skipped (different raster:bands scaling)` : "") +
@@ -492,7 +537,12 @@
       setStackStale(stale);
 
       // Rebuild the list only when the scene stack itself changed (slider drags often don't).
-      const key = mosaic.scenes.length ? mosaic.scenes.map((sc) => sc.id).join("|") : "empty:" + (emptyText ?? "");
+      const pinned = new Set(stack.pinnedOrders);
+      const appended = new Set(stack.appendedOrders);
+      const markerFor = (order) => stack.mode !== "sticky" ? "" :
+        pinned.has(order) ? "pinned" : appended.has(order) ? "new" : "";
+      const key = JSON.stringify([emptyText, mosaic.scenes.map(sc =>
+        [sc.id, sc.epsg, sc.cloudCover, sc.datetime, sc.gridCode, markerFor(sc.painterOrder)])]);
       if (key === stackKey && list.childElementCount) return;
       stackKey = key;
       if (!mosaic.scenes.length) {
@@ -516,18 +566,30 @@
         const dateStr = sc.datetime ? sc.datetime.slice(0, 10) : "date n/a";
         const gridStr = sc.gridCode ? ` · ${sc.gridCode}` : "";
         const rankLabel = i === 0 ? `TOP · #${sc.painterOrder}` : `P${sc.painterOrder}`;
+        const marker = markerFor(sc.painterOrder);
+        // Preserve the distinguishing suffix of a long STAC ID on narrow screens.
+        const tail = sc.id.length > 24 ? sc.id.slice(-10) : "";
+        const stem = sc.id.slice(0, sc.id.length - tail.length);
         html.push(`<div class="scene-item">
           <div class="scene-top">
-            <span class="scene-id" title="${esc(sc.id)}">${esc(sc.id)}</span>
+            <span class="scene-id" title="${esc(sc.id)}"><span class="id-stem">${esc(stem)}</span><span class="id-end">${esc(tail)}</span></span>
             <span class="badge ${epsgCls}">${epsgLabel}</span>
           </div>
           <div class="scene-meta">
-            <span>${esc(cloudStr + " · " + dateStr + gridStr)}</span>
+            <span class="scene-detail" title="${esc(cloudStr + " · " + dateStr + gridStr)}">${esc(cloudStr + " · " + dateStr + gridStr)}</span>
+            ${marker ? `<span class="stack-marker ${marker}">${marker}</span>` : ""}
             <span class="painter-pill">${rankLabel}</span>
           </div>
         </div>`);
       }
       list.innerHTML = html.join("");
+    }
+
+    function resetProgress() {
+      lastProgress = null;
+      lastDone = null;
+      showStats(null);
+      showTileSavings(null);
     }
 
     // ---- Frame: blank it when nothing matches; the next posted render un-blanks it ----
@@ -538,11 +600,9 @@
         // the next render; resident tiles stay warm. Also drops the client's dedup key.
         client.cancel({ clear: true });
       }
-      lastProgress = null;
-      lastDone = null;
+      resetProgress();
       labels = [];
       overlayFrame.request();
-      showStats(null);
       $("mGets").textContent = "—";
       $("mTime").textContent = "—";
       $("mTiles").textContent = "—";
@@ -574,7 +634,7 @@
       return {
         // `mosaic` is the builder's normalizeMosaic-shaped payload (painter order, bottom first).
         mosaic: mosaic.mosaic,
-        formula: $("exprInput").value.trim() || DEFAULT_EXPR,
+        formula: currentFormula(),
         env: mosaic.formulaEnv,
         bounds: getBounds(),
         width: w,
@@ -596,9 +656,7 @@
       const n = mosaic?.scenes.length ?? 0;
       if (result.status === "submitted" || result.status === "queued") {
         frameCleared = false; // the worker un-blanks on the new render
-        lastProgress = null;
-        lastDone = null;
-        showStats(null);
+        resetProgress();
         clearAlert("formula");
         setStatus(result.status === "queued"
           ? `Queued ${n}-scene mosaic until the worker is ready…`
@@ -675,6 +733,8 @@
       catalog,
       getBounds,
       getFilter: currentFilter,
+      getRankKey: currentFormula,
+      sticky: () => $("stickyStack").checked,
       render: (mosaic, info) => submitMosaic(mosaic, info),
       autoFetch: () => $("autoFetchOnPan").checked,
       queryButton: $("queryBtn"),
@@ -772,6 +832,9 @@
     $("resetBtn").onclick = () => jumpToPreset($("jumpPreset").value);
     $("queryBtn").onclick = () => void controller.refresh({ forceStac: true });
 
+    $("rerankBtn").onclick = () => void controller.rerank();
+    $("stickyStack").onchange = () => void controller.refresh();
+
     $("maxCloud").oninput = () => {
       $("maxCloudVal").textContent = `${$("maxCloud").value}%`;
       scheduleLocalRender();
@@ -821,8 +884,27 @@
       $("vmax").value = Number(style.vmax.toPrecision(4));
       currentStyle(); // record the new stretch as the last valid one
     };
+    // Proof events are snapshots. Count a viewport once even when view, progress
+    // and done all carry the same skip count.
+    let savingsViewport = null, previousSkips = 0, currentSkips = 0;
+    function showTileSavings(proof) {
+      if (proof?.residentCoveredTilesSkipped === undefined) {
+        $("mSkipped").textContent = "—";
+        return;
+      }
+      if (savingsViewport !== client.renderId) {
+        previousSkips += currentSkips;
+        savingsViewport = client.renderId;
+      }
+      currentSkips = proof.residentCoveredTilesSkipped;
+      const hidden = proof.residentHiddenTiles ?? 0;
+      $("mSkipped").textContent = `${currentSkips - hidden} reused · ${hidden} hidden`;
+      $("mSkippedTotal").textContent = `Session · ${(previousSkips + currentSkips).toLocaleString()} skipped`;
+    }
     const showTiles = (p) => {
-      if (p) $("mTiles").textContent = `${p.visible} / ${p.resident} (${fmtBytes(p.gpuBytes)})`;
+      if (!p) return;
+      $("mTiles").textContent = `${p.visible} / ${p.resident} (${fmtBytes(p.gpuBytes)})`;
+      showTileSavings(p);
     };
 
     // Progress arrives at up to ~20 Hz; the HUD shows the latest once per frame.
