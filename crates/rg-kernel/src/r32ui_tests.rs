@@ -160,7 +160,10 @@ fn check_row(expr: &Expr, inputs: &[RowView<'_>]) {
         assert_eq!(got, expected, "VM len={len} {expr:?}");
         if let Some(p) = &plan {
             got[start..end].fill(0x5a);
-            assert!(p.write_row(inputs, 1, &mut got[start..end]));
+            assert_eq!(
+                p.write_row(inputs, 1, &mut got[start..end]),
+                WriteRowOutcome::Written
+            );
             assert_eq!(got, expected, "fused len={len} {expr:?}");
         }
     }
@@ -227,14 +230,17 @@ fn plans_match_register_dataflow_and_decline_unsupported_rows_before_writing() {
     let reordered = Program::new(insns, 4, 5, 2).unwrap();
     let plan = R32uiPlan::compile(&reordered).unwrap();
     let mut pair = [0; 4];
-    assert!(plan.write_row(
-        &[
-            raw(&[3], SampleType::Uint8, None),
-            raw(&[7], SampleType::Uint8, None)
-        ],
-        0,
-        &mut pair
-    ));
+    assert_eq!(
+        plan.write_row(
+            &[
+                raw(&[3], SampleType::Uint8, None),
+                raw(&[7], SampleType::Uint8, None)
+            ],
+            0,
+            &mut pair
+        ),
+        WriteRowOutcome::Written
+    );
     assert_eq!(pair, scalar_word(0.4, true));
 
     let mut out = [0xac; 4];
@@ -245,7 +251,10 @@ fn plans_match_register_dataflow_and_decline_unsupported_rows_before_writing() {
         raw(&[], SampleType::Uint16, None),
         raw(&[0; 8], SampleType::Float64, None),
     ] {
-        assert!(!plan.write_row(&[good, bad], 0, &mut out));
+        assert_eq!(
+            plan.write_row(&[good, bad], 0, &mut out),
+            WriteRowOutcome::FallbackToVm
+        );
         assert_eq!(out, [0xac; 4]);
     }
 }
@@ -547,6 +556,60 @@ fn fallback_clamp_and_div_match_scalar_with_aliased_registers() {
                 count += usize::from(valid);
             }
             assert_eq!(frame.s[d], summary_from_counts(count, len));
+        }
+    }
+}
+
+#[test]
+fn fast_path_is_taken_for_exactly_the_linear_forms() {
+    let (x, y) = (Expr::band_scaled(0, 0.5, -3.), Expr::band_scaled(1, 2., 1.));
+    let k = Expr::constant;
+    let sum = Expr::add(Expr::mul(x.clone(), k(3.)), Expr::mul(k(-2.), y.clone()));
+    let hits = [
+        Expr::band(0),
+        x.clone(),
+        Expr::mul(x.clone(), k(4.)),
+        Expr::add(x.clone(), k(1.)),
+        Expr::add(k(1.), x.clone()),
+        Expr::add(x.clone(), y.clone()),
+        Expr::add(y.clone(), x.clone()),
+        sum.clone(),
+        Expr::add(sum.clone(), k(5.)),
+        Expr::clamp(sum.clone(), 0., 10.),
+        Expr::norm_diff(x.clone(), y.clone()),
+        Expr::norm_diff(y.clone(), x.clone()),
+        Expr::clamp(Expr::norm_diff(x.clone(), y.clone()), -1., 1.),
+        Expr::div(
+            Expr::mul(k(2.5), Expr::sub(y.clone(), x.clone())),
+            Expr::add(Expr::add(x.clone(), Expr::mul(y.clone(), k(6.))), k(1.)),
+        ),
+    ];
+    let misses = [
+        k(1.),
+        Expr::abs(x.clone()),
+        Expr::sqrt(x.clone()),
+        Expr::mul(x.clone(), y.clone()),
+        Expr::sub(x.clone(), y.clone()),
+        Expr::add(sum.clone(), x.clone()),
+        Expr::add(Expr::add(x.clone(), y.clone()), Expr::band(2)),
+        Expr::div(x.clone(), y.clone()),
+        Expr::div(x.clone(), Expr::add(x.clone(), y.clone())),
+        Expr::div(Expr::sub(x.clone(), y.clone()), Expr::mul(x.clone(), y.clone())),
+        Expr::div(
+            Expr::sub(x.clone(), y.clone()),
+            Expr::add(x.clone(), Expr::band(2)),
+        ),
+        Expr::div(Expr::sub(x.clone(), y.clone()), x.clone()),
+        Expr::clamp(Expr::abs(x.clone()), 0., 1.),
+        Expr::clamp(Expr::clamp(x.clone(), 0., 1.), 0., 1.),
+        Expr::is_valid(x.clone()),
+        Expr::coalesce(x.clone(), y.clone()),
+    ];
+    for (hit, exprs) in [(true, &hits[..]), (false, &misses[..])] {
+        for expr in exprs {
+            let program = Program::compile(expr).unwrap();
+            assert_eq!(program.linear_form().is_some(), hit, "{expr:?}");
+            assert_eq!(R32uiPlan::compile(&program).is_some(), hit, "{expr:?}");
         }
     }
 }

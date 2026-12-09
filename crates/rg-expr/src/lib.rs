@@ -479,11 +479,14 @@ impl Dag {
             insns.push(Insn { dst, op });
         }
 
+        // Recognize while SSA ids exist; register reuse discards the DAG.
+        let linear_form = LinearForm::recognize(&self.nodes, root);
         let program = Program {
             insns,
             output_reg: node_reg[&root],
             num_regs: max_reg,
             num_inputs,
+            linear_form,
         };
         debug_assert!(program.validate().is_ok(), "{program:?}");
         Ok(program)
@@ -607,23 +610,141 @@ pub struct Program {
     output_reg: u8,
     num_regs: u8,
     num_inputs: u16,
+    linear_form: Option<LinearForm>,
+}
+
+/// A band load `(input + offset) * scale` used by a [`LinearForm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearBand {
+    pub input: u8,
+    pub scale: F32Bits,
+    pub offset: F32Bits,
+}
+
+/// The terminal form `clamp?( [k * (l - r)] / )? (w0*l + w1*r + bias)` over at most two
+/// bands, where the numerator (if any) is over the same two bands as the sum.
+/// Without `right`, `weights[1]` is `1` and the sum is `w0*l + bias`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearForm {
+    pub left: LinearBand,
+    pub right: Option<LinearBand>,
+    pub weights: [F32Bits; 2],
+    pub bias: F32Bits,
+    pub numerator_scale: Option<F32Bits>,
+    pub bounds: Option<(F32Bits, F32Bits)>,
+}
+
+impl LinearForm {
+    /// Match the form on SSA nodes (`nodes[id.0]`), identifying bands by node id.
+    fn recognize(nodes: &[Node], root: NodeId) -> Option<Self> {
+        let op = |id: NodeId| nodes[id.0 as usize];
+        let constant_operand = |a: NodeId, b: NodeId| match (op(a), op(b)) {
+            (Op::Const(v), _) => Some((b, v)),
+            (_, Op::Const(v)) => Some((a, v)),
+            _ => None,
+        };
+        let weighted = |id: NodeId| match op(id) {
+            Op::Mul(a, b) => constant_operand(a, b),
+            _ => Some((id, F32Bits::new(1.))),
+        };
+        let band = |id: NodeId| match op(id) {
+            Op::Band {
+                input_idx,
+                scale,
+                add_offset,
+            } => Some(LinearBand {
+                input: input_idx,
+                scale,
+                offset: add_offset,
+            }),
+            _ => None,
+        };
+
+        let mut cur = root;
+        let mut bounds = None;
+        if let Op::Clamp { x, lo, hi } = op(cur) {
+            bounds = Some((lo, hi));
+            cur = x;
+        }
+
+        // A ratio has a (possibly scaled) difference numerator and a linear
+        // denominator over the same two bands. This includes EVI.
+        let mut numerator = None;
+        if let Op::Div(a, b) = op(cur) {
+            let (diff, scale) = weighted(a)?;
+            let Op::Sub(l, r) = op(diff) else {
+                return None;
+            };
+            numerator = Some((l, r, scale));
+            cur = b;
+        }
+
+        // Adding -0 is the IEEE identity for both signs of zero.
+        let neg_zero = F32Bits::new(-0.);
+        let (sum, bias) = match op(cur) {
+            Op::Add(a, b) => constant_operand(a, b).unwrap_or((cur, neg_zero)),
+            _ => (cur, neg_zero),
+        };
+        let (left, right, weights) = if let Op::Add(a, b) = op(sum) {
+            let (mut left, mut lw) = weighted(a)?;
+            let (mut right, mut rw) = weighted(b)?;
+            if let Some((l, r, _)) = numerator {
+                if (l, r) == (right, left) {
+                    std::mem::swap(&mut left, &mut right);
+                    std::mem::swap(&mut lw, &mut rw);
+                } else if (l, r) != (left, right) {
+                    return None;
+                }
+            }
+            (band(left)?, Some(band(right)?), [lw, rw])
+        } else {
+            if numerator.is_some() {
+                return None;
+            }
+            let (id, weight) = weighted(sum)?;
+            (band(id)?, None, [weight, F32Bits::new(1.)])
+        };
+        Some(Self {
+            left,
+            right,
+            weights,
+            bias,
+            numerator_scale: numerator.map(|(_, _, k)| k),
+            bounds,
+        })
+    }
 }
 
 impl Program {
     /// Assemble hand-written bytecode, rejecting anything [`Program::validate`] does.
     pub fn new(insns: Vec<Insn>, output_reg: u8, num_regs: u8, num_inputs: u16) -> Result<Self, CompileError> {
-        let program = Self {
+        let mut program = Self {
             insns,
             output_reg,
             num_regs,
             num_inputs,
+            linear_form: None,
         };
         program.validate()?;
+        // Rename registers forward into SSA ids, one per definition, so hand-written
+        // bytecode is recognized exactly like compiled bytecode.
+        let mut def = [NodeId(0); MAX_REGS];
+        let mut nodes = Vec::with_capacity(program.insns.len());
+        for insn in &program.insns {
+            nodes.push(insn.op.map(|r| def[usize::from(r)]));
+            def[usize::from(insn.dst)] = NodeId(nodes.len() as u32 - 1);
+        }
+        program.linear_form = LinearForm::recognize(&nodes, def[usize::from(output_reg)]);
         Ok(program)
     }
 
     pub fn insns(&self) -> &[Insn] {
         &self.insns
+    }
+
+    /// The linear/R32UI fast-path form of this program, recognized at construction.
+    pub fn linear_form(&self) -> Option<&LinearForm> {
+        self.linear_form.as_ref()
     }
 
     pub fn output_reg(&self) -> u8 {

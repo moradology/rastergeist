@@ -3005,7 +3005,9 @@ impl Engine {
             let camera_hist = unit_sketch.is_some();
             debug_assert!(!histogram_only || camera_hist);
             let mut evaluate = |views: &[RowView<'_>], x0: usize, row: &mut [u8]| {
-                if fused.as_ref().is_some_and(|p| p.write_row(views, x0, row)) {
+                if fused.as_ref().is_some_and(|p| {
+                    p.write_row(views, x0, row) == rg_kernel::WriteRowOutcome::Written
+                }) {
                     return;
                 }
                 for (chunk, dst) in row.chunks_mut(LANES * bpp).enumerate() {

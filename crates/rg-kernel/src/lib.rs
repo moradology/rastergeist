@@ -5,7 +5,7 @@
 //! on ARM64, and portable lanes elsewhere.
 
 mod quad;
-pub use quad::R32uiPlan;
+pub use quad::{R32uiPlan, WriteRowOutcome};
 
 mod sketch;
 pub use sketch::DdSketch;

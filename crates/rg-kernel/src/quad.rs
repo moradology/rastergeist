@@ -250,24 +250,34 @@ fn block<T: Copy + Default, const N: usize>(src: &[T], i: usize) -> [T; N] {
     last
 }
 
+/// Result of [`R32uiPlan::write_row`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum WriteRowOutcome {
+    Written,
+    /// Nothing was written: an active input needs the general VM loader.
+    FallbackToVm,
+}
+
 impl R32uiPlan {
-    /// Returns false before writing if an active input needs the general VM loader.
-    pub fn write_row(&self, inputs: &[RowView<'_>], x: usize, out: &mut [u8]) -> bool {
+    /// Returns [`WriteRowOutcome::FallbackToVm`] before writing if an active input
+    /// needs the general VM loader.
+    pub fn write_row(&self, inputs: &[RowView<'_>], x: usize, out: &mut [u8]) -> WriteRowOutcome {
         assert_eq!(out.len() % 4, 0);
         let len = out.len() / 4;
         let left = inputs[self.left.input as usize];
         let right = self.right.map(|band| (inputs[band.input as usize], band));
         if matches!(left, RowView::Invalid) || matches!(right, Some((RowView::Invalid, _))) {
             out.fill(0);
-            return true;
+            return WriteRowOutcome::Written;
         }
         let Some(left) = Source::bind(left, self.left, x, len) else {
-            return false;
+            return WriteRowOutcome::FallbackToVm;
         };
         let right = match right {
             Some((v, b)) => {
                 let Some(r) = Source::bind(v, b, x, len) else {
-                    return false;
+                    return WriteRowOutcome::FallbackToVm;
                 };
                 Some(r)
             }
@@ -329,7 +339,7 @@ impl R32uiPlan {
                 .evaluate(l.v, r.v, and(l.ok, r.ok))
                 .pack_prefix(dst);
         }
-        true
+        WriteRowOutcome::Written
     }
 }
 
