@@ -88,8 +88,6 @@ jobs:
           tool: wasm-opt
       - name: Build optimized WASM & static demo bundle
         run: ./scripts/build-pages.sh
-      - name: Build minimal blosc.wasm (no inner codecs) with gzip size cap
-        run: CODEC_FEATURES=none ./scripts/build-codec-wasm.sh
       - name: Verify SIMD128 opcodes survived wasm-opt
         run: python3 scripts/verify_simd.py dist/wasm/rg_wasm.wasm
       - uses: actions/setup-node@v4
@@ -103,6 +101,8 @@ jobs:
           tests=$(grep -rlE --include='*.mjs' "from ['\"]node:test['\"]" js | sort)
           echo "node --test" $tests
           node --test $tests
+      - name: Build minimal blosc.wasm (no inner codecs) with gzip size cap
+        run: CODEC_FEATURES=none MAX_BLOSC_WASM_GZIP_BYTES=16384 ./scripts/build-codec-wasm.sh
 
   browser:
     name: WebGL2 Browser Suites (SwiftShader)
