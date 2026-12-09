@@ -655,3 +655,37 @@ fn concatenated_frame_content_size_must_fit_remaining_output() {
     assert_eq!(dec.row_bytes(0), &[42]);
     assert!(dec.finish().is_err());
 }
+
+#[test]
+fn unsupported_predictor_errors_report_block_compression() {
+    for codec in [Compression::None, Compression::Lzw, Compression::Zstd] {
+        for (predictor, sample_type) in [
+            (Predictor::HorizontalInt, SampleType::Float64),
+            (Predictor::FloatingPoint, SampleType::Uint8),
+        ] {
+            let spec = BlockSpec {
+                predictor,
+                sample_type,
+                ..spec(codec, 4, 1)
+            };
+            let raw = vec![0; spec.total_decoded_bytes().unwrap()];
+            let input = match codec {
+                Compression::None => raw,
+                _ => encode(codec, &raw),
+            };
+            let mut dec = StreamBlockDecoder::new(spec).unwrap();
+            let result = dec.push_bytes(&input).and_then(|_| dec.finish());
+            assert!(
+                matches!(
+                    result,
+                    Err(FormatError::UnsupportedCodec {
+                        compression,
+                        predictor: p,
+                        sample_type: t,
+                    }) if compression == codec && p == predictor && t == sample_type
+                ),
+                "{codec:?} {predictor:?}: {result:?}"
+            );
+        }
+    }
+}

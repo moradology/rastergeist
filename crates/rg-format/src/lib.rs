@@ -523,6 +523,7 @@ impl BlockOutput {
                             spec.sample_type,
                             spp,
                             spec.byte_order,
+                            spec.compression,
                         )?;
                     }
                 }
@@ -536,6 +537,7 @@ impl BlockOutput {
                             spec.sample_type,
                             spp,
                             spec.byte_order,
+                            spec.compression,
                         )?;
                     }
                 }
@@ -585,11 +587,12 @@ pub fn undo_float_predictor(
     sample_type: SampleType,
     spp: usize,
     byte_order: ByteOrder,
+    compression: Compression,
 ) -> Result<(), FormatError> {
     let bps = sample_type.bytes_per_sample();
     if bps < 2 || row.len() % bps != 0 || scratch.len() < row.len() {
         return Err(FormatError::UnsupportedCodec {
-            compression: Compression::Deflate,
+            compression,
             predictor: Predictor::FloatingPoint,
             sample_type,
         });
@@ -636,6 +639,7 @@ pub fn undo_horizontal_predictor(
     sample_type: SampleType,
     spp: usize,
     byte_order: ByteOrder,
+    compression: Compression,
 ) -> Result<(), FormatError> {
     match sample_type {
         SampleType::Uint8 | SampleType::Int8 => {
@@ -702,7 +706,7 @@ pub fn undo_horizontal_predictor(
         }
         _ => {
             return Err(FormatError::UnsupportedCodec {
-                compression: Compression::Deflate,
+                compression,
                 predictor: Predictor::HorizontalInt,
                 sample_type,
             });

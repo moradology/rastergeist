@@ -203,7 +203,7 @@ impl Dag {
     ///   - `12 = Select(cond: u16, then_v: u16, else_v: u16)`
     ///   - `13 = Coalesce(a: u16, b: u16)`
     ///   - `14 = IsValid(x: u16)`
-    /// The last decoded node is the root output.
+    /// The last decoded node is the root output. Bytes after it are rejected.
     pub fn decode_ir(bytes: &[u8]) -> Result<(Self, NodeId), CompileError> {
         let mut cur = 0usize;
         let read_u8 = |c: &mut usize| -> Result<u8, CompileError> {
@@ -318,6 +318,10 @@ impl Dag {
                 _ => return Err(CompileError::InvalidIr("unknown opcode tag")),
             };
             id_map.push(id);
+        }
+
+        if cur != bytes.len() {
+            return Err(CompileError::InvalidIr("trailing bytes after last node"));
         }
 
         let root = *id_map.last().ok_or(CompileError::EmptyDag)?;
@@ -820,6 +824,20 @@ mod tests {
     fn last_u8_expression_slot_requires_256_bindings() {
         let program = Program::compile(&Expr::band(255)).unwrap();
         assert_eq!(program.num_inputs, 256);
+    }
+
+    #[test]
+    fn decode_ir_rejects_trailing_bytes() {
+        // One node: Const(1.0).
+        let mut ir = vec![1, 0, 1];
+        ir.extend_from_slice(&1.0f32.to_le_bytes());
+        assert!(Dag::decode_ir(&ir).is_ok());
+
+        ir.push(0xff);
+        assert!(matches!(
+            Dag::decode_ir(&ir),
+            Err(CompileError::InvalidIr("trailing bytes after last node"))
+        ));
     }
 
     #[test]
