@@ -5,7 +5,7 @@ use rg_kernel::{DdSketch, Histogram, RgbStretch};
 use rg_plan::{ClipMask, InputBinding, NativeTileSpec};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -49,6 +49,17 @@ pub struct NativeStats {
     /// At the first strip, bytes received for its most recently fed physical dependency.
     pub first_strip_bytes_seen: u64,
     pub first_strip_block_len: u64,
+    /// Display tiles satisfied by exact resident keys or by valid resident
+    /// pixels of higher painter layers (incremental pan).
+    pub resident_tiles_skipped: u64,
+    /// Lower display tiles culled by higher resident pixels, excluding exact-key hits.
+    pub resident_hidden_tiles: u64,
+    /// A culled lower tile is a gutter donor a bilinear restyle would need:
+    /// the host should replan before switching to bilinear sampling.
+    pub filter_donors_omitted: bool,
+    /// Partial rows of the manifest's tiles the host retained from an earlier
+    /// view and this plan does not stream again.
+    pub retained_rows: u64,
 }
 
 /// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.
@@ -199,8 +210,19 @@ impl TileReduction {
     }
 }
 
+/// Resident tiles awaiting host words, in request order, and the strip in progress.
+#[derive(Default)]
+struct Shadows {
+    queue: VecDeque<NativeTileSpec>,
+    row: u32,
+    partial: Option<TileAnalytics>,
+}
+
 pub(super) struct NativeHistogram {
     pub masks: Vec<ClipMask>,
+    /// Complete resident textures whose host-held R32UI words supply their
+    /// clipped reduction (no decode).
+    shadows: Box<Shadows>,
     sums: BTreeMap<GroupKey, TileReduction>,
     /// Group (mosaic painter index) of each manifest tile ID.
     groups: Vec<usize>,
@@ -248,10 +270,84 @@ impl NativeHistogram {
         }
         Self {
             masks,
+            shadows: Box::default(),
             sums,
             groups,
             layers,
         }
+    }
+
+    /// Queue the resident tiles whose reduction the host will supply from its
+    /// texture mirror (tiles with an empty or cached mask need none).
+    pub(super) fn queue_shadows(
+        &mut self,
+        tiles: &[NativeTileSpec],
+        is_resident: impl Fn(&NativeTileSpec) -> bool,
+    ) {
+        self.shadows.queue.extend(tiles.iter().copied().filter(|t| {
+            !matches!(self.masks[t.tile_id as usize], ClipMask::Empty) && is_resident(t)
+        }));
+    }
+
+    /// `[tile, first row, rows, width]` of the next host strip. One copy is
+    /// bounded to 64 KiB (or one row of a very wide tile) and never crosses a
+    /// streaming band, so the reduction groups rows exactly as decoding would.
+    pub(super) fn shadow_request(&self, band: u32) -> Option<[u32; 4]> {
+        let t = self.shadows.queue.front()?;
+        let w = t.valid_rect.width();
+        let y = self.shadows.row;
+        let rows = (band - y % band)
+            .min(t.valid_rect.height() - y)
+            .min((16384 / w.max(1)).max(1));
+        Some([t.tile_id, y, rows, w])
+    }
+
+    /// Reduce one requested host strip. False for anything but the request.
+    pub(super) fn supply_shadow(
+        &mut self,
+        band: u32,
+        bins: Option<(f32, f32, usize)>,
+        id: u32,
+        y: u32,
+        words: &[u32],
+    ) -> bool {
+        let Some([tile, first, rows, width]) = self.shadow_request(band) else {
+            return false;
+        };
+        if id != tile || y != first || words.len() != rows as usize * width as usize {
+            return false;
+        }
+        let t = self.shadows.queue[0];
+        let partial = self.shadows.partial.get_or_insert_with(|| TileAnalytics {
+            histogram: bins.map(|(lo, hi, n)| Histogram::new(lo, hi, n)),
+            ..Default::default()
+        });
+        let mut strip =
+            rg_kernel::HistogramStrip::with_sketch(&mut partial.sketch, partial.histogram.as_mut());
+        for (i, row) in words.chunks_exact(width as usize).enumerate() {
+            match &self.masks[id as usize] {
+                ClipMask::Full => strip.accumulate_r32ui(row),
+                ClipMask::Rows(mask) => {
+                    for span in mask.row(y as usize + i) {
+                        strip.accumulate_r32ui(&row[span.start as usize..span.end as usize]);
+                    }
+                }
+                ClipMask::Empty => unreachable!("empty masks need no host reduction"),
+            }
+        }
+        strip.finish();
+        self.shadows.row += rows;
+        let end = self.shadows.row;
+        let height = t.valid_rect.height();
+        if end.is_multiple_of(band) || end == height {
+            let partial = self.shadows.partial.take().expect("started above");
+            self.add_strip(t, y - y % band, partial, u32::from(end != height));
+        }
+        if end == height {
+            self.shadows.queue.pop_front();
+            self.shadows.row = 0;
+        }
+        true
     }
 
     /// `strips_left` is the tile's count of strips still unexecuted, from

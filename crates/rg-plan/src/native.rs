@@ -6,13 +6,7 @@ use rg_georef::{InputBinding, SourceGrids, resolve_cached_grid};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Unit kind for a scheduled tile; callers drop `Skip` tiles first.
-fn unit_kind(mode: NativeTileMode, tile: NativeTileSpec) -> UnitKind {
-    let output = if mode == NativeTileMode::Display {
-        NativeOutput::Display
-    } else {
-        NativeOutput::HistogramOnly
-    };
+fn unit_kind(output: NativeOutput, tile: NativeTileSpec) -> UnitKind {
     UnitKind::Native { tile, output }
 }
 
@@ -84,18 +78,45 @@ impl<'a> NativeRowPlanner<'a> {
                 "valid_rect differs from physical tile extent",
             ));
         }
-        self.plan.append_tile_rows(
-            self.sources,
-            &level.bindings,
-            tile.tx,
-            tile.ty,
-            rect,
-            (rect.x0, rect.y0),
-            self.band_rows,
-            self.format,
-            self.arena_budget,
-            unit_kind(mode, tile),
-        )
+        let (sources, band_rows, format, arena) =
+            (self.sources, self.band_rows, self.format, self.arena_budget);
+        let plan = &mut self.plan;
+        let mut append = |y0: u32, y1: u32, output: NativeOutput| {
+            plan.append_tile_rows(
+                sources,
+                &level.bindings,
+                tile.tx,
+                tile.ty,
+                Rect::new(rect.x0, y0, rect.x1, y1),
+                (rect.x0, rect.y0),
+                band_rows,
+                format,
+                arena,
+                unit_kind(output, tile),
+            )
+        };
+        match mode {
+            NativeTileMode::Skip => Ok(()),
+            NativeTileMode::Display => append(rect.y0, rect.y1, NativeOutput::Display),
+            NativeTileMode::HistogramOnly => append(rect.y0, rect.y1, NativeOutput::HistogramOnly),
+            NativeTileMode::Resume {
+                rows,
+                histogram_prefix,
+            } => {
+                // The final retained rows may have arrived before the block's
+                // compressed padding was validated: an incomplete tile always
+                // keeps at least its last row, and hence a physical dependency.
+                let height = rect.height();
+                if rows == 0 || height <= 1 {
+                    return append(rect.y0, rect.y1, NativeOutput::Display);
+                }
+                let split = rect.y0 + rows.min(height - 1);
+                if histogram_prefix {
+                    append(rect.y0, split, NativeOutput::HistogramOnly)?;
+                }
+                append(split, rect.y1, NativeOutput::Display)
+            }
+        }
     }
 
     /// Units appended so far.

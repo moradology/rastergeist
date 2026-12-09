@@ -135,4 +135,11 @@ pub enum NativeTileMode {
     Skip,
     Display,
     HistogramOnly,
+    /// The host already holds the first `rows` display rows of this tile
+    /// (a partial texture retained across a camera change): stream the suffix.
+    Resume {
+        rows: u32,
+        /// Viewport analytics still need the prefix rows evaluated.
+        histogram_prefix: bool,
+    },
 }

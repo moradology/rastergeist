@@ -128,6 +128,9 @@ let native = null;
 let nativeMode = false;
 let lastQuery = null;
 let submittedQid = 0; // engine QueryId of the latest accepted render submission
+// During a nearest -> bilinear repair, keep drawing the last seamless nearest frame
+// until the gutter donors Rust omitted under nearest sampling have been uploaded.
+let waitingForFilterDonors = false;
 let rampColors = [];
 // Surface lifecycle. `surface` is exactly one of:
 //   { name: "active" }                    visible, with a usable context: the only drawing state
@@ -383,12 +386,18 @@ function drawFrame(epoch, requested) {
 
 function liveCounters() {
   const s = abi.nativeStats();
+  // Incremental pan (Rust-owned): tiles satisfied by resident textures, the subset hidden
+  // under valid resident pixels of higher scenes, and partial rows retained across views.
+  const resident = abi.residentStats();
   return {
     warpCalls: s[0],
     warpPx: s[1],
     visible: s[3],
     strips: s[5],
-    rows: s[6],
+    rows: s[6] + resident.retainedRows,
+    retainedRows: resident.retainedRows,
+    residentCoveredTilesSkipped: resident.tilesSkipped,
+    residentHiddenTiles: resident.hiddenTiles,
     verts: s[7],
     error: s[9] / 1e6,
     firstBytes: s[10],
@@ -609,7 +618,7 @@ function abortActive() {
   if (abi?.handle) abi.cancelActive();
 }
 
-function updateStyle({ vmin, vmax, resample, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
+function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   {
     if (rgbIrBytes) {
       native.style(vmin, vmax, resample === 1, null, false);
@@ -691,7 +700,8 @@ function exactAt(x, y) {
 // readout. Pure reads: no draw is requested and no query is touched.
 function inspectAt(x, y) {
   const gpu = nativeMode && native && contextOf().name === "active" ? native.lookup(x, y) : null;
-  return { gpu, exact: exactAt(x, y) };
+  // A provisional tile retained from the previous view has no exact engine readout.
+  return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
 }
 
 // Header-only probe: parse each source's TIFF header (no pixel blocks) and report its
@@ -773,7 +783,19 @@ async function probe(msg) {
   }
 }
 
-async function submit(msg) {
+// A nearest-sampled mosaic plan may omit lower tiles that only a bilinear filter would read
+// (gutter donors under resident pixels). After a restyle to bilinear, replan the same view
+// once Rust reports such an omission. Reuses the render id, textures and engine cache.
+function refreshMosaicFilter() {
+  if (lastQuery?.type !== "nativeMosaic3857" || !(native instanceof NativeRenderer) || !native.bilinear ||
+      !abi?.handle || !abi.residentStats().filterRefresh) {
+    return false;
+  }
+  void submit({ ...lastQuery, coldReload: false, forceReplay: false }, true);
+  return true;
+}
+
+async function submit(msg, filterUpgrade = false) {
   lastQuery = msg;
   const context = contextOf();
   if (context.name === "failed") {
@@ -790,7 +812,7 @@ async function submit(msg) {
     if (msg !== lastQuery || epoch !== generation || relay?.suspended) return;
     if (NATIVE_TYPES.includes(msg.type) && capabilities.reason) {
       fallback(msg, capabilities.reason);
-    } else runQuery(msg);
+    } else runQuery(msg, filterUpgrade);
   } catch (err) {
     if (msg !== lastQuery || epoch !== generation) return;
     abortActive();
@@ -1093,7 +1115,7 @@ self.onmessage = async (ev) => {
       try {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
-        updateStyle(lastQuery);
+        updateStyle(waitingForFilterDonors ? { ...lastQuery, resample: 0 } : lastQuery);
         const bins = current.state === "done" && current.sketch ? sketchBins(lastQuery) : null;
         const styleMs = performance.now() - start;
         drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
@@ -1103,7 +1125,9 @@ self.onmessage = async (ev) => {
         throw error;
       }
     }
-    return reply(true, drawn);
+    reply(true, drawn);
+    refreshMosaicFilter();
+    return;
   }
   if (msg.type === "mesh") {
     if (lastQuery) lastQuery.mesh = msg.enabled;
@@ -1211,7 +1235,8 @@ function configureTransport(url, sourceId, fetchId) {
   if (fetchId !== undefined) abi.setFetchTransport(fetchId, kind === "h2");
 }
 
-function runQuery(msg) {
+function runQuery(msg, filterUpgrade = false) {
+  waitingForFilterDonors = filterUpgrade;
   const slowMo = msg.slowMo ?? "off";
   const cold = Boolean(msg.coldReload);
   const shouldReplay = cold || msg.forceReplay || slowMo !== lastSlow;
@@ -1385,17 +1410,23 @@ function runQuery(msg) {
     }
     const effectiveResample = (msg.discrete || effectiveRampKind === 4 || effectiveRampKind === 5 || effectiveRampKind === 6)
       ? 0 : resample;
-    // Viewport analytics and the custom palette are per-query submit options.
+    // Viewport analytics and the custom palette are per-query submit options. A renderer
+    // with its own textures mirrors their R32UI words: Rust asks for them instead of decoding
+    // resident tiles again for analytics, and plans without bilinear gutter donors while the
+    // mosaic samples nearest.
     const histogram = { min: vmin, max: vmax, bins: 32 };
+    const ownsTextures = native instanceof NativeRenderer;
     if (mosaic) {
       qid = abi.submit("nativeMosaic", {
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
-      }, { histogram });
+      }, { histogram, residentAnalytics: ownsTextures, nearestFilter: ownsTextures && !native.bilinear });
+      // The plan keeps the donors bilinear sampling needs. Sample nearest until they arrive.
+      if (filterUpgrade) updateStyle({ ...msg, resample: 0 });
     } else if (nativeMode) {
       qid = abi.submit("nativeCamera", {
         bindings, bounds, width, height, ir: irBytes,
-      }, { histogram });
+      }, { histogram, residentAnalytics: ownsTextures });
     } else if (isMap) {
       qid = abi.submit("viewport", {
         sources: srcIds, bands: msg.inputs ? msg.inputs.map((i) => i.band ?? 0) : null, bounds,
@@ -1491,6 +1522,9 @@ function runQuery(msg) {
         clock.expireLabels();
         requestDraw();
         self.postMessage({ type: "nativeView", qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
+        // A restyle may have arrived before this nearest plan published its footprint.
+        // Only now can the planner tell whether it omitted a bilinear donor.
+        if (mosaic && refreshMosaicFilter()) return false;
         return true;
       }
       if (slice.exhausted) {
@@ -1587,6 +1621,8 @@ function runQuery(msg) {
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
           const start = performance.now();
+          // Renderers that own textures track each tile's row frontier (relays forward strips).
+          const tile = native.visible?.[desc[1]], frontier = tile?.genRows ?? 0;
           const uploaded = native.upload(desc, pixels);
           const work = performance.now() - start;
           slice.charge(work);
@@ -1599,8 +1635,10 @@ function runQuery(msg) {
             if (error !== gl.NO_ERROR) throw Error(`Native strip upload GL error 0x${error.toString(16)}`);
           }
           totals.stripUploads++;
-          totals.rows += desc[6];
-          stripBytes += len;
+          // A resumed tile may replay its last retained row: count only newly written rows.
+          const rows = tile ? tile.genRows - frontier : desc[6];
+          totals.rows += rows;
+          stripBytes += tile ? rows * desc[7] * 4 : len;
         } finally {
           abi.releaseFrag(token);
         }
@@ -1628,11 +1666,26 @@ function runQuery(msg) {
           gateUploads();
           break;
         }
+      } else if (code === 8) {
+        // Rust reduces a committed texture for viewport analytics from the renderer's own
+        // R32UI words instead of decoding its blocks again.
+        slice.measure(() => {
+          const [id, y, rows, w] = rec.request;
+          const tile = native.visible?.[id];
+          if (!tile?.values || tile.w !== w || y + rows > tile.h || tile.readyRows < y + rows) {
+            throw Error("Resident analytics differ from the committed texture");
+          }
+          abi.supplyResidentAnalytics(rec.query, id, y, tile.values.subarray(y * w, (y + rows) * w));
+        });
       } else if (code === 3) {
         run.to("done"); // terminal poll record
         if (nativeMode) {
           // Settled: commit and reserve the pan cache ring once at the actual drawable size.
           native.commit(canvas.width, canvas.height);
+          if (waitingForFilterDonors) {
+            waitingForFilterDonors = false;
+            updateStyle(lastQuery);
+          }
           requestDraw();
         }
         else if (isMap && gl && patches.back) {
@@ -1643,7 +1696,10 @@ function runQuery(msg) {
           presentFrame(true);
         }
         const elapsedMs = performance.now() - t0;
-        const { stats, histogram } = rec;
+        const { histogram } = rec;
+        const resident = abi.residentStats();
+        const stats = { ...rec.stats, residentCoveredTilesSkipped: resident.tilesSkipped,
+          residentHiddenTiles: resident.hiddenTiles };
         const sketch = nativeMode ? readSketch(msg, rec.query) : null;
         run.to("done", { sketch });
         self.postMessage({

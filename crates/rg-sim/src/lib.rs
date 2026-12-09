@@ -162,6 +162,10 @@ impl SimNet {
                     Action::Failed { err, .. } => {
                         return Err(format!("query failed: {err}"));
                     }
+                    // The host supplies resident texture words for analytics.
+                    Action::Yield if engine.resident_analytics_request().is_some() => {
+                        on_output(engine, Action::Yield)?;
+                    }
                     Action::Yield => continue,
                     Action::Idle => break,
                 }

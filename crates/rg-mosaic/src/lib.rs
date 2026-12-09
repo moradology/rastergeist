@@ -11,5 +11,6 @@ mod occlusion;
 pub use frontier::{MosaicFrontier, StripProgress};
 pub use mosaic::{
     MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner, MosaicReady, MosaicResidency,
-    MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder, ScreenMask, Step, StepOutcome,
+    MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder, ResidentPixels, ScreenMask, Step,
+    StepOutcome,
 };

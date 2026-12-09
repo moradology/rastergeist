@@ -133,12 +133,14 @@ function utmForward(lon, lat, zone) {
 const mercator = (lon, lat) => [R * lon * Math.PI / 180, R * Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360))];
 
 // One chunky two-sample uint16 tiled GeoTIFF. Tile bodies are synthesized lazily.
-class VirtualCog {
-  constructor(id, zone, originE, originN, size) {
+export class VirtualCog {
+  constructor(id, zone, originE, originN, size, {
+    height = size, epsg = 32600 + zone, resolution = RES, headerAlignment = 4096,
+  } = {}) {
     this.id = id;
     this.size = size;
     this.across = Math.ceil(size / TILE);
-    const n = this.across * this.across;
+    const n = this.across * Math.ceil(height / TILE);
     const entries = [];
     const extra = [];
     let tail = 8 + 2 + 18 * 12 + 4;
@@ -147,17 +149,17 @@ class VirtualCog {
     const u32s = (v) => new Uint8Array(new Uint32Array(v).buffer);
     const f64s = (v) => new Uint8Array(new Float64Array(v).buffer);
     this.tileBytes = TILE * TILE * 4;
-    const scale = out(f64s([RES, RES, 0]));
+    const scale = out(f64s([resolution, resolution, 0]));
     const tie = out(f64s([0, 0, 0, originE, originN, 0]));
-    const keys = out(u16s([1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 32600 + zone]));
+    const keys = out(u16s([1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, epsg]));
     const offsetsAt = tail; tail += 4 * n;
     const countsAt = tail; tail += 4 * n;
-    this.dataStart = Math.ceil(tail / 4096) * 4096;
+    this.dataStart = Math.ceil(tail / headerAlignment) * headerAlignment;
     const offsets = Array.from({ length: n }, (_, i) => this.dataStart + i * this.tileBytes);
     extra.push([offsetsAt, u32s(offsets)], [countsAt, u32s(new Array(n).fill(this.tileBytes))]);
     const SHORT = 3, LONG = 4, DOUBLE = 12;
     entries.push(
-      [256, LONG, 1, size], [257, LONG, 1, size], [258, SHORT, 2, 16 | (16 << 16)],
+      [256, LONG, 1, size], [257, LONG, 1, height], [258, SHORT, 2, 16 | (16 << 16)],
       [259, SHORT, 1, 1], [262, SHORT, 1, 1], [277, SHORT, 1, 2], [284, SHORT, 1, 1],
       // A single LONG fits in the entry itself (TIFF 6.0 §2: values of at most 4 bytes are inline).
       [322, LONG, 1, TILE], [323, LONG, 1, TILE],

@@ -155,6 +155,7 @@ async function sharedTail(h) {
   range.push(tileBytes / 2);
   await flush();
   const previous = h.done().length, gets = h.requests.length;
+  const uploads = h.renderCounts().upload;
   const views = h.events.filter(e => e.type === "nativeView").length;
   const replacement = h.view(left);
   assert.equal(h.events.filter(e => e.type === "nativeView").length, views + 1,
@@ -170,6 +171,11 @@ async function sharedTail(h) {
   assert.equal(frame.stats.bytesBlocks, tileBytes / 2);
   assert.equal(frame.httpGets, 0);
   assert.equal(frame.proof.rows, 32);
+  // Rust's ledger resumed the superseded view's 16-row prefix (Manifest v3 RESUME): the
+  // replacement streamed only the unfinished suffix of the shared tile.
+  assert.equal(frame.proof.retainedRows, 16);
+  assert.equal(frame.stripBytes, 16 * 32 * 4);
+  assert.equal(h.renderCounts().upload - uploads, 1, "WASM emitted only the unfinished suffix");
   assert.deepEqual(h.active(), [range]);
   return range;
 }

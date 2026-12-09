@@ -54,6 +54,13 @@ pub struct SubmitOptions {
     /// A 1024-byte RGBA8 LUT that `ramp = 6` selects (viewport queries); other lengths are
     /// ignored.
     pub custom_palette: Option<Vec<u8>>,
+    /// The host samples native mosaic textures with nearest filtering, so a lower tile
+    /// hidden by resident pixels need not stay planned as a bilinear gutter donor.
+    pub nearest_filter: bool,
+    /// The host keeps a CPU mirror of its complete R32UI native textures and answers
+    /// [`crate::PollTag::ResidentAnalytics`] with [`Cmd::SupplyResidentAnalytics`], so
+    /// viewport analytics of resident tiles never decode them again.
+    pub resident_analytics: bool,
 }
 
 /// Data answered by a read-only or registry [`Cmd`].
@@ -73,6 +80,12 @@ pub enum Reply {
     Timeline(Option<[f64; 3]>),
     Arena { used: u64, peak: u64 },
     CompletedNativeTiles(Vec<u32>),
+    /// `[resident_tiles_skipped, resident_hidden_tiles, filter_refresh, retained_rows]` of
+    /// the current (or last) native view: display tiles satisfied by exact resident keys or
+    /// hidden under valid resident pixels of higher scenes, the hidden subset, whether a
+    /// bilinear restyle needs a new plan for omitted gutter donors (0/1), and partial rows
+    /// the host retained instead of streaming them again.
+    ResidentStats([u64; 4]),
     SketchSummary(Option<[f64; 10]>),
     SketchRebin(Option<Vec<u32>>),
     RampLut(Option<Box<[u8; 1024]>>),
@@ -298,6 +311,8 @@ pub enum Cmd {
     CompletedNativeTiles {
         cap: u32,
     },
+    /// Incremental-pan counters (see [`Reply::ResidentStats`]).
+    ResidentStats,
     SketchSummary(QueryId),
     /// Early-stop counters of a completed run (see [`Reply::EarlyStop`]).
     EarlyStop(QueryId),
@@ -338,4 +353,13 @@ pub enum Cmd {
     },
     /// Return an emitted fragment/strip buffer to the engine's pool.
     ReleaseFrag(FragToken),
+    /// Answer a [`crate::PollTag::ResidentAnalytics`] request: the `words` of rows
+    /// `y..y + rows` of manifest tile `tile`'s committed R32UI texture. Rejected unless it
+    /// is exactly the outstanding request of `query`.
+    SupplyResidentAnalytics {
+        query: QueryId,
+        tile: u32,
+        y: u32,
+        words: Vec<u32>,
+    },
 }

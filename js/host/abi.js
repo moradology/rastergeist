@@ -5,6 +5,10 @@
 // Data plane (called directly on the exports): rg_alloc / rg_free, rg_engine_new / free,
 // rg_ingest_bytes, rg_release_frag, rg_fragment_ptr / len, rg_view_ptr / len.
 //
+// Resident analytics: a `residentAnalytics` (8) record asks for rows of a committed native
+// texture (`record.request = [tile, firstRow, rows, width]`) when the submit opted in with
+// `residentAnalytics: true`; answer with `abi.supplyResidentAnalytics(query, tile, y, words)`.
+//
 // Fragment ownership: an `emit` (2) or `strip` (7) record hands out one pooled buffer named
 // by `record.token`. Read it with `abi.fragmentPtr(token)` (length: `record.len`) and call `abi.releaseFrag(token)`
 // exactly once (also on upload errors and for records of superseded queries); an unreleased
@@ -12,7 +16,7 @@
 
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
-  failed: -1, gridMismatch: -2,
+  residentAnalytics: 8, failed: -1, gridMismatch: -2,
 };
 
 const OUT_CAP = 1 << 16;
@@ -56,6 +60,14 @@ class Writer {
   }
   str(s) { return this.bytes(enc.encode(s)); }
   words(a) { this.u32(a.length); for (const w of a) this.u32(w); return this; }
+  /** Count-prefixed words copied in bulk (WebAssembly memory is little-endian, as are typed arrays here). */
+  wordArray(a) {
+    this.u32(a.length);
+    this.need(4 * a.length);
+    this.buf.set(new Uint8Array(a.buffer, a.byteOffset, 4 * a.length), this.at);
+    this.at += 4 * a.length;
+    return this;
+  }
   optWords(a) { return a ? this.bool(true).words(a) : this.bool(false); }
   pairs(flat) { this.u32(flat.length / 2); for (const w of flat) this.u32(w); return this; }
   f64s(a) { for (const v of a) this.f64(v); return this; }
@@ -110,7 +122,8 @@ function parseEvents(u8) {
 const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
-  sketchRebin: 25, rampLut: 26, foregroundBytes: 27,
+  sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
+  residentStats: 30,
 };
 
 const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
@@ -149,6 +162,10 @@ export function decodePoll(u8) {
       break;
     case POLL.view:
       rec.len = Number(u64(0));
+      break;
+    case POLL.residentAnalytics:
+      // [tile, first row, rows, width] of a committed texture to reduce for analytics.
+      rec.request = [u32(0), u32(4), u32(8), u32(12)];
       break;
     case POLL.done: {
       const n = u32(68);
@@ -256,11 +273,15 @@ export class Abi {
   // ---- query lifecycle --------------------------------------------------------------
   /**
    * Submit a query; returns its QueryId or throws `AbiError` with the engine's message.
-   * `options` are per query: `{ histogram: { min, max, bins }, palette: Uint8Array(1024) }`.
+   * `options` are per query: `{ histogram: { min, max, bins }, palette: Uint8Array(1024),
+   * nearestFilter, residentAnalytics }`. `nearestFilter`: the renderer samples mosaic textures
+   * nearest, so lower tiles hidden by resident pixels need not stay planned as bilinear gutter
+   * donors. `residentAnalytics`: the renderer keeps its committed R32UI words and answers
+   * `residentAnalytics` poll records, so analytics never decode resident tiles again.
    */
-  submit(kind, args, { histogram = null, palette = null } = {}) {
+  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false } = {}) {
     const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
-      .bytes(palette ?? new Uint8Array(0));
+      .bytes(palette ?? new Uint8Array(0)).u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0));
     SUBMIT[kind](w, args);
     return this.one(w, EV.submitted).view.getUint32(0, true);
   }
@@ -289,6 +310,20 @@ export class Abi {
   arena() {
     const v = this.one(cmd(23), EV.arena).view;
     return { used: Number(v.getBigUint64(0, true)), peak: Number(v.getBigUint64(8, true)) };
+  }
+  /**
+   * Incremental-pan counters of the current (or last) native view: `tilesSkipped` (exact
+   * resident keys plus lower tiles hidden under valid resident pixels), `hiddenTiles` (the
+   * hidden subset), `filterRefresh` (a bilinear restyle needs a replan for omitted gutter
+   * donors) and `retainedRows` (partial rows kept instead of streamed again).
+   */
+  residentStats() {
+    const v = this.one(cmd(41), EV.residentStats).view, n = (i) => Number(v.getBigUint64(8 * i, true));
+    return { tilesSkipped: n(0), hiddenTiles: n(1), filterRefresh: n(2) !== 0, retainedRows: n(3) };
+  }
+  /** Answer a `residentAnalytics` record with rows of the committed texture. Throws if stale. */
+  supplyResidentAnalytics(query, tile, y, words) {
+    this.run(cmd(40).u32(query).u32(tile).u32(y).wordArray(words));
   }
   completedTiles(cap) {
     const { view, len } = this.one(cmd(24).u32(cap), EV.completedTiles);

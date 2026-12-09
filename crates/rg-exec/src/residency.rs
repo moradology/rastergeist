@@ -121,6 +121,9 @@ pub(crate) enum Decision {
     Skip(u32),
     /// A tile finished streaming and joins `have`.
     Commit(TileKey),
+    /// Manifest tile `id` keeps the first `rows` display rows the host
+    /// already holds from an earlier view; streaming resumes after them.
+    Resume(u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +143,11 @@ struct Tile {
     /// Rows generated for the current view (`genRows`); `h` means fully streamed.
     rows: u32,
     complete: bool,
+    /// Display rows of an incomplete texture the host holds: the prefix of
+    /// every strip emitted since its texture was allocated or last restarted.
+    emitted: u32,
+    /// Some emitted strip held a nodata word: the texture is not opaque.
+    holes: bool,
     tick: u64,
 }
 
@@ -408,6 +416,58 @@ impl ResidencyLedger {
             .collect()
     }
 
+    /// Complete tiles of the current scenes without a single nodata texel:
+    /// they hide anything beneath them (`rg_mosaic::ResidentPixels::opaque`).
+    pub fn opaque_mosaic(
+        &mut self,
+        scenes: &BTreeSet<Vec<InputBinding>>,
+    ) -> BTreeMap<Vec<InputBinding>, BTreeSet<TileCoord>> {
+        let live: BTreeMap<GroupId, &Vec<InputBinding>> =
+            scenes.iter().map(|s| (self.group(s), s)).collect();
+        let mut opaque: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for (key, t) in &self.tiles {
+            if t.complete
+                && t.textured
+                && !t.holes
+                && let Some(inputs) = live.get(&key.0)
+            {
+                opaque.entry((*inputs).clone()).or_default().insert(key.1);
+            }
+        }
+        opaque
+    }
+
+    /// A strip of manifest tile `id` ending at row `end` reached the host for
+    /// the installed view of `query`; `holes` if it held a nodata word.
+    pub fn observe_strip(&mut self, query: rg_core::QueryId, id: u32, end: u32, holes: bool) {
+        if self.view_query != Some(query) {
+            return;
+        }
+        if let Some(Some(key)) = self.visible.get(id as usize)
+            && let Some(t) = self.tiles.get_mut(key)
+            && t.textured
+        {
+            t.emitted = t.emitted.max(end.min(t.h));
+            t.holes |= holes;
+        }
+    }
+
+    /// Partial prefixes the installed view resumes, as `(tile id, rows)`.
+    pub fn resumed(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.decisions.iter().filter_map(|d| match *d {
+            Decision::Resume(id, rows) => Some((id, rows)),
+            _ => None,
+        })
+    }
+
+    /// Manifest tile ids of the installed view whose textures are complete.
+    pub fn complete_visible(&self) -> impl Iterator<Item = u32> + '_ {
+        self.visible.iter().enumerate().filter_map(|(id, key)| {
+            let t = self.tiles.get(key.as_ref()?)?;
+            (t.complete && t.textured).then_some(id as u32)
+        })
+    }
+
     /// Resident complete tiles per binding group of the *current* scenes (the
     /// renderer draws only tiles whose scene is in the painter set).
     pub fn have_mosaic(
@@ -507,6 +567,8 @@ impl ResidencyLedger {
                 textured: false,
                 rows: 0,
                 complete: false,
+                emitted: 0,
+                holes: false,
                 tick: 0,
             });
             if t.cells.is_none() {
@@ -518,7 +580,18 @@ impl ResidencyLedger {
             }
             if !t.textured {
                 t.textured = true;
+                t.emitted = 0;
+                t.holes = false;
                 self.decisions.push(Decision::Alloc(e.key));
+            } else if !t.complete {
+                // The host keeps an incomplete texture's rows. Resume after a
+                // prefix of at least one row (a one-row tile simply restarts).
+                if t.emitted > 0 && t.h > 1 {
+                    self.decisions.push(Decision::Resume(e.id, t.emitted));
+                } else {
+                    t.emitted = 0;
+                    t.holes = false;
+                }
             }
             t.rows = 0;
             self.lru.remove(&t.tick);
@@ -565,6 +638,8 @@ impl ResidencyLedger {
             t.textured = false;
             t.complete = false;
             t.rows = 0;
+            t.emitted = 0;
+            t.holes = false;
         }
     }
 
@@ -657,6 +732,44 @@ mod tests {
         // Fixed host bytes (LUT, drawable) ride along.
         l.set_fixed_bytes(1000);
         assert_eq!(l.gpu_bytes(), 514 * 514 * 4 + 81 * 24 + 60 + 1000);
+    }
+
+    #[test]
+    fn a_partial_prefix_resumes_and_only_hole_free_textures_are_opaque() {
+        use rg_core::QueryId;
+        let mut l = ledger();
+        let a = grid_entry(0, 0);
+        let b = grid_entry(1, 1);
+        l.begin_view(Q, u64::MAX, &[a, b]).unwrap();
+        // Strips of another query never move the frontier.
+        l.observe_strip(QueryId(9), 0, 128, false);
+        l.observe_strip(Q, 0, 128, false);
+        l.observe_strip(Q, 1, 512, true);
+        l.advance_rows(1, 512);
+        l.commit();
+        // Tile 0 kept its 128-row prefix; the next view resumes it in place
+        // (manifest id 1 now), and allocates nothing for either tile.
+        let q2 = QueryId(2);
+        l.begin_view(q2, u64::MAX, &[grid_entry(0, 1), grid_entry(1, 0)])
+            .unwrap();
+        assert_eq!(l.decisions(), [Decision::Resume(1, 128)]);
+        assert_eq!(l.resumed().collect::<Vec<_>>(), [(1, 128)]);
+        assert_eq!(l.complete_visible().collect::<Vec<_>>(), [0]);
+        // Tile 1 is complete but held a nodata word: never opaque.
+        let scenes = BTreeSet::from([Vec::new()]);
+        assert!(l.opaque_mosaic(&scenes).is_empty());
+        l.observe_strip(q2, 1, 512, false);
+        l.advance_rows(1, 512);
+        l.commit();
+        assert_eq!(
+            l.opaque_mosaic(&scenes)[&Vec::new()],
+            BTreeSet::from([coord(0)])
+        );
+        // A dropped texture restarts from row 0.
+        l.select_layer(true, &[], &[], None, true);
+        l.begin_view(QueryId(3), u64::MAX, &[grid_entry(0, 0)])
+            .unwrap();
+        assert!(l.resumed().next().is_none());
     }
 
     #[test]

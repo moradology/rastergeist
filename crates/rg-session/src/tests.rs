@@ -312,6 +312,11 @@ fn poll_record_wire_round_trips_every_payload() {
             payload: Payload::NativeView { len: 333 },
         },
         PollRecord {
+            tag: PollTag::ResidentAnalytics,
+            query: 6,
+            payload: Payload::ResidentAnalytics([3, 16, 8, 512]),
+        },
+        PollRecord {
             tag: PollTag::Done,
             query: 7,
             payload: Payload::Done(DoneSummary {
@@ -381,13 +386,14 @@ fn poll_tags_keep_the_legacy_rg_poll_codes() {
         (PollTag::CancelFetch, 5),
         (PollTag::NativeView, 6),
         (PollTag::NativeStrip, 7),
+        (PollTag::ResidentAnalytics, 8),
         (PollTag::Failed, -1),
         (PollTag::GridMismatch, -2),
     ] {
         assert_eq!(tag.code(), code);
         assert_eq!(PollTag::from_code(code), Some(tag));
     }
-    assert_eq!(PollTag::from_code(8), None);
+    assert_eq!(PollTag::from_code(9), None);
 }
 
 // ---- supersession / cancel -------------------------------------------------------------
@@ -780,10 +786,32 @@ fn config_commands_and_palette() {
     s.command(Cmd::SetNativeFixedGpuBytes(4096));
     s.command(Cmd::SetNativeResidencyCap(1 << 20));
     s.command(Cmd::ClearNativeResidency);
+    // No query: a supplied strip is stale; counters read zero.
+    assert!(matches!(
+        s.command(Cmd::SupplyResidentAnalytics {
+            query: QueryId(1),
+            tile: 0,
+            y: 0,
+            words: vec![0],
+        })
+        .as_slice(),
+        [Event::Rejected { .. }]
+    ));
+    assert_eq!(
+        s.command(Cmd::ResidentStats),
+        [Event::Reply(Reply::ResidentStats([0; 4]))]
+    );
     for cmd in [
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
         Cmd::ClearNativeResidency,
+        Cmd::ResidentStats,
+        Cmd::SupplyResidentAnalytics {
+            query: QueryId(4),
+            tile: 2,
+            y: 16,
+            words: vec![1, 2, u32::MAX],
+        },
     ] {
         let bytes = encode_cmd(&cmd);
         assert_eq!(
@@ -832,6 +860,7 @@ fn config_commands_and_palette() {
         SubmitOptions {
             native_histogram: Some((0.0, 1.0, 8)),
             custom_palette: Some(vec![7; 1024]),
+            ..Default::default()
         },
     ));
     assert!(matches!(events.last(), Some(Event::Submitted { .. })));
@@ -841,6 +870,7 @@ fn config_commands_and_palette() {
         SubmitOptions {
             native_histogram: None,
             custom_palette: Some(vec![7; 10]),
+            ..Default::default()
         },
     ));
     assert!(matches!(events.last(), Some(Event::Submitted { .. })));
@@ -1053,6 +1083,8 @@ fn wire_round_trips_submits_and_rejects_malformed_commands() {
         let opts = SubmitOptions {
             native_histogram: Some((0.0, 9.0, 32)),
             custom_palette: Some(vec![9; 1024]),
+            nearest_filter: true,
+            resident_analytics: true,
         };
         let bytes = encode_cmd(&Cmd::SubmitWith(sub.clone(), opts.clone()));
         match decode_cmd(&bytes).unwrap() {

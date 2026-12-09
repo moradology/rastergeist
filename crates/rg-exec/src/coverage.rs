@@ -290,6 +290,45 @@ mod tests {
     }
 
     #[test]
+    fn resumed_prefix_tile_never_cancels_lower_or_publishes_validity() {
+        // Upper tile 4 has a retained host prefix (unobserved in this query)
+        // and streams only its suffix. Even if every suffix pixel is valid the
+        // prefix may hold nodata, so tile 4 must never cancel lower tiles 0/1
+        // and must never publish a completed validity certificate.
+        for exact in [false, true] {
+            let (Some(dag), plan) = make_dag(MeshLevel::Fine, MeshLevel::Fine, exact) else {
+                panic!("expected dag");
+            };
+            let mut f =
+                MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |t| t == 4, 0)
+                    .expect("frontier");
+            let mut table = UnitTable::for_plan(&plan, false, 0);
+            assert!(f.preload(&plan, &table).is_empty());
+            for (i, unit) in plan.units[4..].iter().enumerate() {
+                table.force(4 + i, crate::query::UnitState::Done);
+                let r = unit.output_rect;
+                let data = VALID.repeat(r.area() as usize);
+                let skipped = f.observe(4, r, &data, &plan, &table);
+                assert!(
+                    skipped.is_empty(),
+                    "resumed upper tile must not cancel lower tiles (exact={exact})"
+                );
+            }
+            assert!(
+                f.completed(4, &table).is_none(),
+                "resumed upper tile must not publish a validity certificate (exact={exact})"
+            );
+            let ready = f.ready_set();
+            for lower in [0, 1] {
+                assert!(
+                    ready.contains(&lower),
+                    "lower tile {lower} must be released after the resumed upper (exact={exact})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn partial_shared_edge_at_t_junction_is_not_a_witness() {
         let (frontier, _) = fixture(MeshLevel::Fine, MeshLevel::Fine);
         let mut f = frontier.unwrap();

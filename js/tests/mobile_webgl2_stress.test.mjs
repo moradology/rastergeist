@@ -491,6 +491,75 @@ test("mosaic tiles share the ledger, key residency by scene and resolve the draw
   assert.equal(g.live.size, 0);
 });
 
+test("dropped scene pixels stay drawable under incoming rows across interrupted pans", () => {
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  const encoded = v => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
+  // Each scene's tile is binding group `group` in Rust's ledger.
+  const view = (key, group, commands = []) => {
+    r.setScenes([key]);
+    r.manifest(v3(mosaicManifest([{ scene: 0 }]), [...commands, [4, 0, group, 0, 0]]));
+  };
+  const upload = (row, rows, v) =>
+    r.upload([1, 0, 0, 0, 0, row, rows, 4, 4, 3], new Uint32Array(rows * 4).fill(encoded(v)));
+  const sample = y => r.lookup(1.5, y)?.value;
+  r.layer("mosaic", "b0");
+  view("A", 0);
+  upload(0, 4, 1);
+  r.commit();
+  view("B", 1);
+  assert.deepEqual(r.paintTiles.map(t => t.prefix), ["A", "B"]);
+  const before = g.draws;
+  r.draw([0,0,4,4], 4, 4, false);
+  assert.equal(g.draws - before, 2);
+  assert.equal(sample(3.5), 1);
+  upload(0, 2, 2);
+  assert.deepEqual([sample(.5), sample(3.5)], [2,1]);
+  // B is superseded mid-tile: its rows and A's stay drawable under C's.
+  view("C", 2);
+  assert.deepEqual([sample(.5), sample(3.5)], [2,1]);
+  upload(0, 4, 3);
+  r.commit();
+  assert.deepEqual(r.paintTiles.map(t => t.prefix), ["C"]);
+  assert.equal(sample(3.5), 3);
+  // Only Rust's ledger releases the old scenes' textures, by name.
+  assert.equal(r.tiles.size, 3);
+  view("D", 3, [[2, 0, 0, 0, 0], [2, 1, 0, 0, 0], [2, 2, 0, 0, 0]]);
+  assert.deepEqual([...r.tiles.values()].map(t => t.prefix), ["D"]);
+  assert.equal(r.gpuBytes, g.bytes);
+  assert.equal(r.v3.divergences, 0);
+  r.dispose();
+  assert.equal(g.live.size, 0);
+});
+
+test("clipped mosaic analytics use resident expression words after decoded COG eviction", async t => {
+  const h = await worker(t);
+  // Fit the four TIFF blocks, then shrink the decoded arena below one texel.
+  const mosaic = {
+    type: "nativeMosaic3857", sources: undefined, scenes: [{ url: query.sources[0] }],
+    bounds: [1001, 1937, 1063, 1999], arenaBytes: 1 << 20, bandRows: 4, resample: 0,
+    irBytes: compileFormula("b0 + 1", { b0: 0 }),
+  };
+  const result = () => h.events.findLast(e => e.type === "done");
+  await h.run(mosaic);
+  assert.ok(result().stats.bytesBlocks >= 8192);
+  assert.ok(result().stats.peakArenaBytes <= mosaic.arenaBytes);
+  const inner = { ...mosaic, arenaBytes: 1, bounds: [1008, 1944, 1056, 1992] };
+  await h.run(inner);
+  const warm = result();
+  // Rust asked the renderer for its committed R32UI words: nothing was fetched or decoded.
+  assert.equal(warm.httpGets, 0);
+  assert.equal(warm.stats.totalPlannedBytes, 0);
+  assert.equal(warm.proof.strips, 0);
+  assert.equal(warm.sketch.valid + warm.sketch.invalid, 48 * 48);
+  assert.equal(warm.sketch.invalid, 1);
+  await h.run({ ...inner, arenaBytes: mosaic.arenaBytes, coldReload: true });
+  const cold = result();
+  assert.ok(cold.stats.bytesBlocks >= 8192);
+  assert.deepEqual(warm.sketch, cold.sketch);
+  assert.deepEqual(warm.histogram, cold.histogram);
+});
+
 test("a mosaic survives mid-stream context loss and its resubmission stays resident", async t => {
   const h = await worker(t);
   const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
