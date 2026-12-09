@@ -419,7 +419,7 @@ fn render_supersedes_render() {
         ]
     );
     assert_eq!(s.active(), Some(b));
-    assert_eq!(s.outcome(a), Some(&Outcome::Superseded { by: Some(b) }));
+    assert_eq!(s.outcome(a), Some(Outcome::Superseded { by: Some(b) }));
     assert_eq!(s.outcome(b), None);
 }
 
@@ -476,8 +476,8 @@ fn cancel_is_exactly_once_and_ignores_stale_ids() {
     // Cancelling must not make a later query's own terminal go missing.
     let (b, _) = submit(&mut s, viewport(&[1]));
     assert_eq!(s.command(Cmd::CancelActive).len(), 1);
-    assert_eq!(s.outcome(b), Some(&Outcome::Cancelled));
-    assert_eq!(s.outcome(a), Some(&Outcome::Cancelled));
+    assert_eq!(s.outcome(b), Some(Outcome::Cancelled));
+    assert_eq!(s.outcome(a), Some(Outcome::Cancelled));
 }
 
 #[test]
@@ -561,7 +561,7 @@ fn rejected_submit_reports_its_own_error_and_disturbs_nothing() {
     assert_eq!(s.run(next).unwrap().error(), None);
     assert_eq!(
         s.outcome(live),
-        Some(&Outcome::Superseded { by: Some(next) })
+        Some(Outcome::Superseded { by: Some(next) })
     );
 }
 
@@ -666,7 +666,7 @@ fn render_runs_to_done_with_per_query_results() {
     };
     assert_eq!(summary.histogram.len(), 32);
     assert!(summary.counters[1] > 0, "block bytes ingested");
-    assert_eq!(s.outcome(q), Some(&Outcome::Done));
+    assert_eq!(s.outcome(q), Some(Outcome::Done));
     assert_eq!(s.histogram(q).unwrap(), summary.histogram);
     assert_eq!(s.resolved_ifd(q), Some(summary.resolved_ifd));
     assert_eq!(s.active(), None);
@@ -680,7 +680,7 @@ fn render_runs_to_done_with_per_query_results() {
     assert!(matches!(events.as_slice(), [Event::Submitted { .. }]));
     led.events(&events);
     // New run starts with no stats of its own (nothing to clear) and q's results survive.
-    assert!(s.run(q2).unwrap().stats.is_none());
+    assert!(s.run(q2).unwrap().is_running());
     assert!(s.histogram(q).is_some());
 
     // Inspect reads the warm cache of the finished render.
@@ -709,7 +709,7 @@ fn fetch_failure_fails_once_and_error_stays_with_its_query() {
     let (q, events) = submit(&mut s, viewport(&[1]));
     led.events(&events);
     host.run_to_terminal(&mut s, &mut led, &mut rng, 1000);
-    let Some(Outcome::Failed { error, code }) = s.outcome(q).cloned() else {
+    let Some(Outcome::Failed { error, code }) = s.outcome(q) else {
         panic!("expected failure, got {:?}", s.outcome(q))
     };
     assert_eq!(code, -1);
@@ -748,7 +748,7 @@ fn failure_queued_before_a_superseding_submit_is_not_a_second_terminal() {
         assert_ne!(rec.tag, PollTag::Failed, "stale failure leaked: {rec:?}");
     }
     assert_eq!(led.terminals.get(&a).map(Vec::len), Some(1));
-    assert_eq!(s.outcome(a), Some(&Outcome::Superseded { by: Some(b) }));
+    assert_eq!(s.outcome(a), Some(Outcome::Superseded { by: Some(b) }));
 }
 
 #[test]
@@ -761,7 +761,7 @@ fn probe_completes_for_a_registered_source_and_exposes_bounds() {
     let (p, events) = submit(&mut s, Submit::Probe { sources: vec![3] });
     led.events(&events);
     host.run_to_terminal(&mut s, &mut led, &mut rng, 10_000);
-    assert_eq!(s.outcome(p), Some(&Outcome::Done));
+    assert_eq!(s.outcome(p), Some(Outcome::Done));
     let b = s
         .source_bounds_3857(SourceId(3))
         .expect("bounds after probe");
@@ -798,8 +798,8 @@ fn config_commands_and_palette() {
         [Event::Rejected { .. }]
     ));
     assert_eq!(
-        s.command(Cmd::ResidentStats),
-        [Event::Reply(Reply::ResidentStats([0; 4]))]
+        s.command(Cmd::ResidentStats(QueryId(1))),
+        [Event::Reply(Reply::ResidentStats(None))]
     );
     // No published mosaic manifest: a drop report is refused (nothing is
     // recorded), and no mosaic constrains the drawable.
@@ -811,8 +811,8 @@ fn config_commands_and_palette() {
         [Event::Reply(Reply::DropMosaicTiles(false))]
     );
     assert_eq!(
-        s.command(Cmd::MosaicDrawFlags),
-        [Event::Reply(Reply::MosaicDrawFlags(0))]
+        s.command(Cmd::MosaicDrawFlags(QueryId(1))),
+        [Event::Reply(Reply::MosaicDrawFlags(None))]
     );
     for cmd in [
         Cmd::DropMosaicTiles {
@@ -823,11 +823,11 @@ fn config_commands_and_palette() {
             query: QueryId(3),
             tiles: vec![],
         },
-        Cmd::MosaicDrawFlags,
+        Cmd::MosaicDrawFlags(QueryId(5)),
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
         Cmd::ClearNativeResidency,
-        Cmd::ResidentStats,
+        Cmd::ResidentStats(QueryId(6)),
         Cmd::SupplyResidentAnalytics {
             query: QueryId(4),
             tile: 2,
@@ -899,7 +899,7 @@ fn config_commands_and_palette() {
     assert_eq!(ramp_lut(2).unwrap().len(), 1024);
     assert!(ramp_lut(6).is_none());
     assert_eq!(s.arena_used(), 0);
-    assert_eq!(s.native_stats(), [0; 12]);
+    assert_eq!(s.native_stats(QueryId(1)), None);
     assert_eq!(s.foreground_bytes(FetchId(1), 10), 0);
 }
 
@@ -1264,4 +1264,83 @@ fn early_stop_counters_and_timeline_are_readable_after_done() {
         s.command(Cmd::Timeline(QueryId(999))).as_slice(),
         [Event::Reply(Reply::Timeline(None))]
     ));
+}
+
+// ---- epochs, scoped mailboxes, held poll record ----------------------------------------
+
+#[test]
+fn query_ids_never_collide_across_sessions() {
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        let mut s = session();
+        for _ in 0..3 {
+            let (q, _) = submit(&mut s, viewport(&[1]));
+            assert_ne!(q.0, 0);
+            assert!(ids.insert(q), "{q:?} reused by a later engine");
+        }
+    }
+}
+
+#[test]
+fn latest_mailboxes_are_scoped_to_their_query() {
+    let mut s = session();
+    let (a, _) = submit(&mut s, viewport(&[1]));
+    assert!(s.native_stats(a).is_some());
+    let (p, _) = submit(&mut s, Submit::Probe { sources: vec![1] });
+    // The probe replaced the render: its mailboxes must not answer for `a`.
+    assert_eq!(s.native_stats(a), None);
+    assert!(s.completed_native_tiles(a).is_empty());
+    assert!(s.view(a).is_empty());
+    assert_eq!(
+        s.command(Cmd::ResidentStats(a)),
+        [Event::Reply(Reply::ResidentStats(None))]
+    );
+    assert_eq!(
+        s.command(Cmd::MosaicDrawFlags(a)),
+        [Event::Reply(Reply::MosaicDrawFlags(None))]
+    );
+    assert!(s.native_stats(p).is_some());
+    assert!(matches!(
+        s.command(Cmd::MosaicDrawFlags(p)).as_slice(),
+        [Event::Reply(Reply::MosaicDrawFlags(Some(_)))]
+    ));
+}
+
+#[test]
+fn peek_len_holds_the_record_until_poll_consumes_it() {
+    let mut s = session();
+    let (q, _) = submit(&mut s, viewport(&[1]));
+    let n = s.peek_len(WorkBudget(u64::MAX));
+    assert!(n >= 16);
+    // Peeking again neither advances the engine nor changes the record.
+    assert_eq!(s.peek_len(WorkBudget(u64::MAX)), n);
+    let record = s.poll(WorkBudget(0));
+    assert_eq!(record.encode().len(), n);
+    assert_ne!(record.tag, PollTag::Idle);
+    let _ = q;
+    // Consumed: the next record is a fresh one.
+    let next = s.poll(WorkBudget(0));
+    assert_ne!(next.encode(), record.encode());
+}
+
+#[test]
+fn duplicate_terminal_is_dropped_without_a_fresh_full_budget_poll() {
+    let mut s = session();
+    let (a, _) = submit(&mut s, viewport(&[1]));
+    // Superseding leaves the engine's failure of `a` (unknown source) possibly queued.
+    let (b, _) = submit(&mut s, viewport(&[2]));
+    let mut seen = Vec::new();
+    for _ in 0..64 {
+        let r = s.poll(WorkBudget(0));
+        if let Some(kind) = s.run(QueryId(r.query)).map(|run| run.kind)
+            && let Some(t) = r.terminal(kind)
+        {
+            seen.push(t.query);
+        }
+    }
+    assert!(
+        !seen.contains(&a),
+        "superseded {a:?} reported a second terminal"
+    );
+    let _ = b;
 }

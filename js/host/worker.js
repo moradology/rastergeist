@@ -260,8 +260,10 @@ class MosaicPlan {
     this.filterRefresh = undefined; // the engine's verdict for this plan's manifest, once published
   }
   // Apply the engine's flags for this run's published manifest. Returns whether the floor changed.
-  readFlags() {
-    const flags = abi.mosaicDrawFlags(), needs = Boolean(flags & MOSAIC_NEEDS_DRAW_FLOOR);
+  readFlags(qid) {
+    const flags = abi.mosaicDrawFlags(qid);
+    if (flags === null) return false; // not the latest query: another query's flags are never applied
+    const needs = Boolean(flags & MOSAIC_NEEDS_DRAW_FLOOR);
     this.coarsePreview = Boolean(flags & MOSAIC_COARSE_PREVIEW);
     if (this.needsDrawFloor === needs) return false;
     this.needsDrawFloor = needs;
@@ -668,11 +670,14 @@ function drawFrame(epoch, requested) {
 }
 
 
+const NO_RESIDENT = { tilesSkipped: 0, hiddenTiles: 0, filterRefresh: false, retainedRows: 0 };
+// Counters are scoped to the latest accepted render (`submittedQid`): after a probe or a
+// replacement they read zero rather than another query's numbers.
 function liveCounters() {
-  const s = abi.nativeStats();
+  const s = abi.nativeStats(submittedQid) ?? new Array(12).fill(0);
   // Incremental pan (Rust-owned): tiles satisfied by resident textures, the subset hidden
   // under valid resident pixels of higher scenes, and partial rows retained across views.
-  const resident = abi.residentStats();
+  const resident = abi.residentStats(submittedQid) ?? NO_RESIDENT;
   return {
     warpCalls: s[0],
     warpPx: s[1],
@@ -850,8 +855,8 @@ function ensureWasm() {
       const resp = await fetch(wasmUrl);
       const { instance } = await WebAssembly.instantiateStreaming(resp, {});
       const ex = instance.exports;
-      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== 2) {
-        throw new Error(`WASM ABI mismatch: expected 2, got ${ex.rg_abi_version()}`);
+      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== 3) {
+        throw new Error(`WASM ABI mismatch: expected 3, got ${ex.rg_abi_version()}`);
       }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
@@ -1013,6 +1018,8 @@ async function probe(msg) {
     retire("settle");
     const srcIds = sources.map((url) => resolveSource(url, msg.sourceRevision));
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
+    // The probe replaces the engine's render: no render qid is accurate until the next submit.
+    submittedQid = 0;
     const run = current = new Run("probe", abi.submit("probe", { sources: srcIds }), "planning", { manifests: false });
     let httpGets = 0, bytesMeta = 0;
     run.onEnd = (state) => {
@@ -2026,7 +2033,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       slice.charge(pollMs);
       // A finished overlap DAG with only exact edges releases the floor the published
       // manifest conservatively held while it was being built.
-      if (run.viewed && run.plan?.needsDrawFloor && run.plan.readFlags()) requestDraw();
+      if (run.viewed && run.plan?.needsDrawFloor && run.plan.readFlags(run.qid)) requestDraw();
       if (code === 0) {
         // A zero-budget Idle may hide ready work or completion.
         if (spent) {
@@ -2072,14 +2079,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       } else if (code === 6) {
         // Own the bytes: installation may span turns while readers ingest
         // (which can grow and detach WASM memory).
-        const bytes = abi.view();
+        const bytes = abi.view(rec.query);
         const plan = run.plan;
         if (plan) {
           // The published manifest says whether it relies on padded proofs, and whether
           // sampling nearest omitted bilinear donors (kept on the plan: a later probe or
           // replacement cannot erase it).
-          plan.readFlags();
-          plan.filterRefresh = abi.residentStats().filterRefresh;
+          plan.readFlags(run.qid);
+          plan.filterRefresh = abi.residentStats(run.qid)?.filterRefresh;
           // The replacement takes over from the outgoing tiles here. If installing fails, the
           // pump clears the outgoing tiles too, so they are never drawn without their floor.
           // The outgoing tiles may stay on screen as fallback until the replacement settles;
@@ -2195,7 +2202,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         }
         const elapsedMs = performance.now() - t0;
         const { histogram } = rec;
-        const resident = abi.residentStats();
+        const resident = abi.residentStats(run.qid) ?? NO_RESIDENT;
         if (run.plan) run.plan.filterRefresh = resident.filterRefresh;
         const stats = { ...rec.stats, residentCoveredTilesSkipped: resident.tilesSkipped,
           residentHiddenTiles: resident.hiddenTiles };

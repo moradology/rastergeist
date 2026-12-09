@@ -549,6 +549,12 @@ impl Engine {
             })
     }
 
+    /// Start this engine's `QueryId` sequence at `first` (never 0). Hosts that replace engines
+    /// give each one a disjoint range so a stale message can never name a new query.
+    pub fn set_first_query_id(&mut self, first: u32) {
+        self.next_query_id = first.max(1);
+    }
+
     /// The query being planned or streamed, if any. Attributes events such as
     /// `Action::NativeView`, which carry no `QueryId` of their own.
     pub fn active_query_id(&self) -> Option<QueryId> {

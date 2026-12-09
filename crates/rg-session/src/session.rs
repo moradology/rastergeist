@@ -1,6 +1,7 @@
 //! `Session`: the run table, per-query records, and the command/poll loop.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
 use rg_exec::{
@@ -38,10 +39,42 @@ impl Default for SessionConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Width of the per-engine `QueryId` range: engine `n` of this process numbers its queries
+/// from `n << QUERIES_PER_ENGINE_BITS`, so ids never repeat across engine replacements.
+const QUERIES_PER_ENGINE_BITS: u32 = 20;
+/// Engine epochs handed out so far in this process (WASM instance); epoch 0 is never used so
+/// a `QueryId` is never 0.
+static ENGINE_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// How a run ended. `Done` is the only variant that owns stats, so "failed with stats" and
+/// "running with stats" cannot be represented.
+#[derive(Debug)]
+pub enum RunOutcome {
+    Done(Box<QueryStats>),
+    Failed { error: String, code: i32 },
+    Superseded { by: Option<QueryId> },
+    Cancelled,
+}
+
+impl RunOutcome {
+    /// The wire-level [`Outcome`] of this run.
+    pub fn outcome(&self) -> Outcome {
+        match self {
+            Self::Done(_) => Outcome::Done,
+            Self::Failed { error, code } => Outcome::Failed {
+                error: error.clone(),
+                code: *code,
+            },
+            Self::Superseded { by } => Outcome::Superseded { by: *by },
+            Self::Cancelled => Outcome::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum RunState {
     Running,
-    Finished(Outcome),
+    Finished(RunOutcome),
 }
 
 /// Everything known about one submitted query. Replaces the legacy `last_stats` /
@@ -50,8 +83,6 @@ pub enum RunState {
 pub struct RunRecord {
     pub kind: RunKind,
     pub state: RunState,
-    /// Full completion stats (`Some` only after `Done`).
-    pub stats: Option<QueryStats>,
 }
 
 impl RunRecord {
@@ -62,7 +93,7 @@ impl RunRecord {
     /// Failure text, if the run failed.
     pub fn error(&self) -> Option<&str> {
         match &self.state {
-            RunState::Finished(Outcome::Failed { error, .. }) => Some(error),
+            RunState::Finished(RunOutcome::Failed { error, .. }) => Some(error),
             _ => None,
         }
     }
@@ -89,7 +120,14 @@ pub struct Session {
     /// The one `Running` run, if any. It is always the engine's active query.
     active: Option<QueryId>,
     frags: BTreeMap<u64, Frag>,
-    view: Vec<u8>,
+    /// The latest `NativeView` manifest and the query it belongs to.
+    view: Option<(QueryId, Vec<u8>)>,
+    /// The most recently submitted query (any kind). The engine's live `NativeStats` and
+    /// manifest flags describe exactly this query and reset at its successor's submission.
+    latest: Option<QueryId>,
+    /// A polled record the host's buffer could not hold yet (see [`Session::peek_len`]); the
+    /// next [`Session::poll`] returns it before advancing the engine.
+    held: Option<PollRecord>,
     registry: Registry,
 }
 
@@ -111,17 +149,23 @@ impl Session {
             streaming_band_rows: config.streaming_band_rows.max(1),
             ..Config::default()
         };
+        // Each session (engine instance) numbers its queries in its own range.
+        let epoch = ENGINE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        let first_query = epoch.wrapping_shl(QUERIES_PER_ENGINE_BITS).max(1);
         Self {
             engine: {
                 let mut engine = Engine::new(cfg);
                 // A session is driven by a GPU host: the ledger owns residency.
                 engine.set_ledger_residency(true);
+                engine.set_first_query_id(first_query);
                 engine
             },
             runs: BTreeMap::new(),
             active: None,
             frags: BTreeMap::new(),
-            view: Vec::new(),
+            view: None,
+            latest: None,
+            held: None,
             registry: Registry::default(),
         }
     }
@@ -137,21 +181,22 @@ impl Session {
         self.runs.get(&query)
     }
 
-    pub fn outcome(&self, query: QueryId) -> Option<&Outcome> {
+    pub fn outcome(&self, query: QueryId) -> Option<Outcome> {
         match &self.runs.get(&query)?.state {
-            RunState::Finished(o) => Some(o),
+            RunState::Finished(o) => Some(o.outcome()),
             RunState::Running => None,
         }
     }
 
     /// Mark `query` terminal. Returns the event only for the single `Running` -> `Finished`
     /// transition; any later attempt is a no-op, which is what makes the terminal exactly-once.
-    fn finish(&mut self, query: QueryId, outcome: Outcome) -> Option<Terminal> {
+    fn finish(&mut self, query: QueryId, outcome: RunOutcome) -> Option<Terminal> {
         let run = self.runs.get_mut(&query)?;
         if !run.is_running() {
             return None;
         }
-        run.state = RunState::Finished(outcome.clone());
+        let event_outcome = outcome.outcome();
+        run.state = RunState::Finished(outcome);
         if self.active == Some(query) {
             self.active = None;
         }
@@ -160,7 +205,7 @@ impl Session {
         Some(Terminal {
             query,
             kind,
-            outcome,
+            outcome: event_outcome,
         })
     }
 
@@ -180,7 +225,7 @@ impl Session {
         let mut events = Vec::new();
         // The engine already detached the previous active query when it accepted this one.
         if let Some(old) = self.active
-            && let Some(t) = self.finish(old, Outcome::Superseded { by: Some(query) })
+            && let Some(t) = self.finish(old, RunOutcome::Superseded { by: Some(query) })
         {
             events.push(Event::Terminal(t));
         }
@@ -189,10 +234,10 @@ impl Session {
             RunRecord {
                 kind,
                 state: RunState::Running,
-                stats: None,
             },
         );
         self.active = Some(query);
+        self.latest = Some(query);
         events.push(Event::Submitted { query, kind });
         events
     }
@@ -352,28 +397,34 @@ impl Session {
                     self.source_bounds_3857(source),
                 ))];
             }
-            Cmd::NativeStats => return vec![Event::Reply(Reply::NativeStats(self.native_stats()))],
+            Cmd::NativeStats(q) => {
+                return vec![Event::Reply(Reply::NativeStats(self.native_stats(q)))];
+            }
             Cmd::ArenaStats => {
                 return vec![Event::Reply(Reply::Arena {
                     used: self.arena_used() as u64,
                     peak: self.arena_peak() as u64,
                 })];
             }
-            Cmd::ResidentStats => {
-                let s = self.engine.native_stats();
-                return vec![Event::Reply(Reply::ResidentStats([
-                    s.resident_tiles_skipped,
-                    s.resident_hidden_tiles,
-                    u64::from(s.filter_donors_omitted),
-                    s.retained_rows,
-                ]))];
+            Cmd::ResidentStats(q) => {
+                let stats = self.is_latest(q).then(|| {
+                    let s = self.engine.native_stats();
+                    [
+                        s.resident_tiles_skipped,
+                        s.resident_hidden_tiles,
+                        u64::from(s.filter_donors_omitted),
+                        s.retained_rows,
+                    ]
+                });
+                return vec![Event::Reply(Reply::ResidentStats(stats))];
             }
-            Cmd::MosaicDrawFlags => {
-                let s = self.engine.native_stats();
-                return vec![Event::Reply(Reply::MosaicDrawFlags(
+            Cmd::MosaicDrawFlags(q) => {
+                let flags = self.is_latest(q).then(|| {
+                    let s = self.engine.native_stats();
                     (u32::from(s.mosaic_needs_draw_floor) * crate::cmd::MOSAIC_NEEDS_DRAW_FLOOR)
-                        | (u32::from(s.mosaic_coarse_preview) * crate::cmd::MOSAIC_COARSE_PREVIEW),
-                ))];
+                        | (u32::from(s.mosaic_coarse_preview) * crate::cmd::MOSAIC_COARSE_PREVIEW)
+                });
+                return vec![Event::Reply(Reply::MosaicDrawFlags(flags))];
             }
             Cmd::DropMosaicTiles { query, tiles } => {
                 let accepted = self.engine.drop_mosaic_tiles(query, &tiles);
@@ -392,8 +443,8 @@ impl Session {
                     return rejected("stale resident analytics strip".into());
                 }
             }
-            Cmd::CompletedNativeTiles { cap } => {
-                let mut ids = self.completed_native_tiles();
+            Cmd::CompletedNativeTiles { query, cap } => {
+                let mut ids = self.completed_native_tiles(query);
                 ids.truncate(cap as usize);
                 return vec![Event::Reply(Reply::CompletedNativeTiles(ids))];
             }
@@ -435,7 +486,7 @@ impl Session {
                 self.engine.supersede_active();
                 return self
                     .active
-                    .and_then(|q| self.finish(q, Outcome::Superseded { by: None }))
+                    .and_then(|q| self.finish(q, RunOutcome::Superseded { by: None }))
                     .map(Event::Terminal)
                     .into_iter()
                     .collect();
@@ -496,7 +547,7 @@ impl Session {
 
     fn cancel_run(&mut self, query: Option<QueryId>) -> Vec<Event> {
         query
-            .and_then(|q| self.finish(q, Outcome::Cancelled))
+            .and_then(|q| self.finish(q, RunOutcome::Cancelled))
             .map(Event::Terminal)
             .into_iter()
             .collect()
@@ -508,158 +559,187 @@ impl Session {
         self.engine.active_query_id().map_or(0, |q| q.0)
     }
 
+    /// Return the next record, advancing the engine by up to `budget` work units unless a
+    /// record is already held by [`Session::peek_len`].
+    pub fn poll(&mut self, budget: WorkBudget) -> PollRecord {
+        match self.held.take() {
+            Some(record) => record,
+            None => self.advance(budget),
+        }
+    }
+
+    /// Encoded byte length of the record the next [`Session::poll`] returns. The record is
+    /// produced (advancing the engine with `budget`) at most once and held by the session
+    /// until `poll` consumes it, so a host whose buffer is too small can grow it and retry
+    /// without losing, replaying or skipping a record.
+    pub fn peek_len(&mut self, budget: WorkBudget) -> usize {
+        if self.held.is_none() {
+            self.held = Some(self.advance(budget));
+        }
+        self.held.as_ref().map_or(0, |r| r.encode().len())
+    }
+
     /// Advance the engine by up to `budget` work units.
     ///
     /// `Done` / `Failed` records are the terminal of their run; a `Done`/`Failed` for a run
     /// that is already terminal (for example a failure queued before a superseding submit)
-    /// is dropped here so that no query ever reports two terminals.
-    pub fn poll(&mut self, budget: WorkBudget) -> PollRecord {
-        loop {
-            let action = self.engine.poll(budget);
-            let record = match action {
-                Action::Idle => PollRecord::idle(),
-                // A dispatch-only poll never asks the host for analytics work.
-                Action::Yield if budget.0 > 0 => match self.engine.resident_analytics_request() {
-                    Some(request) => PollRecord {
-                        tag: PollTag::ResidentAnalytics,
-                        query: self.query_hint(),
-                        payload: Payload::ResidentAnalytics(request),
-                    },
-                    None => PollRecord {
-                        tag: PollTag::Yield,
-                        query: self.query_hint(),
-                        payload: Payload::None,
-                    },
+    /// is dropped here so that no query ever reports two terminals. The drop spends this
+    /// poll: a `Yield` is returned instead of polling again with a fresh full budget.
+    fn advance(&mut self, budget: WorkBudget) -> PollRecord {
+        let action = self.engine.poll(budget);
+        match action {
+            Action::Idle => PollRecord::idle(),
+            // A dispatch-only poll never asks the host for analytics work.
+            Action::Yield if budget.0 > 0 => match self.engine.resident_analytics_request() {
+                Some(request) => PollRecord {
+                    tag: PollTag::ResidentAnalytics,
+                    query: self.query_hint(),
+                    payload: Payload::ResidentAnalytics(request),
                 },
-                Action::Yield => PollRecord {
+                None => PollRecord {
                     tag: PollTag::Yield,
                     query: self.query_hint(),
                     payload: Payload::None,
                 },
-                Action::Fetch {
-                    id,
-                    source,
+            },
+            Action::Yield => PollRecord {
+                tag: PollTag::Yield,
+                query: self.query_hint(),
+                payload: Payload::None,
+            },
+            Action::Fetch {
+                id,
+                source,
+                offset,
+                len,
+            } => PollRecord {
+                tag: PollTag::Fetch,
+                query: self.query_hint(),
+                payload: Payload::Fetch {
+                    id: id.0,
+                    source: source.0,
                     offset,
                     len,
-                } => PollRecord {
-                    tag: PollTag::Fetch,
-                    query: self.query_hint(),
-                    payload: Payload::Fetch {
-                        id: id.0,
-                        source: source.0,
-                        offset,
+                },
+            },
+            Action::Cancel { id } => PollRecord {
+                tag: PollTag::CancelFetch,
+                query: self.query_hint(),
+                payload: Payload::CancelFetch { id: id.0 },
+            },
+            Action::NativeView(blob) => {
+                let len = blob.len() as u64;
+                let query = self.query_hint();
+                self.view = Some((QueryId(query), blob));
+                PollRecord {
+                    tag: PollTag::NativeView,
+                    query,
+                    payload: Payload::NativeView { len },
+                }
+            }
+            Action::Emit {
+                query,
+                rect,
+                format,
+                data,
+                token,
+            } => {
+                let len = data.len() as u64;
+                self.frags.insert(token.0, Frag::Pixels(data));
+                PollRecord {
+                    tag: PollTag::Emit,
+                    query: query.0,
+                    payload: Payload::Emit {
+                        rect: [rect.x0, rect.y0, rect.width(), rect.height()],
+                        format: format as u32,
+                        token: token.0,
                         len,
                     },
-                },
-                Action::Cancel { id } => PollRecord {
-                    tag: PollTag::CancelFetch,
-                    query: self.query_hint(),
-                    payload: Payload::CancelFetch { id: id.0 },
-                },
-                Action::NativeView(blob) => {
-                    let len = blob.len() as u64;
-                    self.view = blob;
-                    PollRecord {
-                        tag: PollTag::NativeView,
-                        query: self.query_hint(),
-                        payload: Payload::NativeView { len },
-                    }
                 }
-                Action::Emit {
+            }
+            Action::NativeStrip {
+                query,
+                tile_id,
+                ifd,
+                tx,
+                ty,
+                row_start,
+                row_count,
+                tile_w,
+                tile_h,
+                format,
+                data,
+                token,
+            } => {
+                let len = data.len() as u64;
+                self.frags.insert(token.0, Frag::Strip(data));
+                PollRecord {
+                    tag: PollTag::NativeStrip,
+                    query: query.0,
+                    payload: Payload::NativeStrip {
+                        tile_id,
+                        ifd: u32::from(ifd),
+                        tx,
+                        ty,
+                        row_start,
+                        row_count,
+                        tile_w,
+                        tile_h,
+                        format: format as u32,
+                        token: token.0,
+                        len,
+                    },
+                }
+            }
+            Action::Done { query, stats } => {
+                if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
+                    return self.stale_terminal_yield();
+                }
+                let summary = summarize(&stats);
+                self.finish(query, RunOutcome::Done(Box::new(stats)));
+                PollRecord {
+                    tag: PollTag::Done,
+                    query: query.0,
+                    payload: Payload::Done(summary),
+                }
+            }
+            Action::Failed { query, err } => {
+                if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
+                    return self.stale_terminal_yield();
+                }
+                let code = err.poll_code();
+                let message = err.to_string();
+                self.finish(
                     query,
-                    rect,
-                    format,
-                    data,
-                    token,
-                } => {
-                    let len = data.len() as u64;
-                    self.frags.insert(token.0, Frag::Pixels(data));
-                    PollRecord {
-                        tag: PollTag::Emit,
-                        query: query.0,
-                        payload: Payload::Emit {
-                            rect: [rect.x0, rect.y0, rect.width(), rect.height()],
-                            format: format as u32,
-                            token: token.0,
-                            len,
-                        },
-                    }
+                    RunOutcome::Failed {
+                        error: message.clone(),
+                        code,
+                    },
+                );
+                PollRecord {
+                    tag: if code == -2 {
+                        PollTag::GridMismatch
+                    } else {
+                        PollTag::Failed
+                    },
+                    query: query.0,
+                    payload: Payload::Failed { message },
                 }
-                Action::NativeStrip {
-                    query,
-                    tile_id,
-                    ifd,
-                    tx,
-                    ty,
-                    row_start,
-                    row_count,
-                    tile_w,
-                    tile_h,
-                    format,
-                    data,
-                    token,
-                } => {
-                    let len = data.len() as u64;
-                    self.frags.insert(token.0, Frag::Strip(data));
-                    PollRecord {
-                        tag: PollTag::NativeStrip,
-                        query: query.0,
-                        payload: Payload::NativeStrip {
-                            tile_id,
-                            ifd: u32::from(ifd),
-                            tx,
-                            ty,
-                            row_start,
-                            row_count,
-                            tile_w,
-                            tile_h,
-                            format: format as u32,
-                            token: token.0,
-                            len,
-                        },
-                    }
-                }
-                Action::Done { query, stats } => {
-                    if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
-                        continue;
-                    }
-                    let summary = summarize(&stats);
-                    self.finish(query, Outcome::Done);
-                    if let Some(run) = self.runs.get_mut(&query) {
-                        run.stats = Some(stats);
-                    }
-                    PollRecord {
-                        tag: PollTag::Done,
-                        query: query.0,
-                        payload: Payload::Done(summary),
-                    }
-                }
-                Action::Failed { query, err } => {
-                    if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
-                        continue;
-                    }
-                    let code = err.poll_code();
-                    let message = err.to_string();
-                    self.finish(
-                        query,
-                        Outcome::Failed {
-                            error: message.clone(),
-                            code,
-                        },
-                    );
-                    PollRecord {
-                        tag: if code == -2 {
-                            PollTag::GridMismatch
-                        } else {
-                            PollTag::Failed
-                        },
-                        query: query.0,
-                        payload: Payload::Failed { message },
-                    }
-                }
-            };
-            return record;
+            }
         }
+    }
+
+    /// Record returned in place of a dropped duplicate terminal.
+    fn stale_terminal_yield(&self) -> PollRecord {
+        PollRecord {
+            tag: PollTag::Yield,
+            query: self.query_hint(),
+            payload: Payload::None,
+        }
+    }
+
+    fn is_latest(&self, query: QueryId) -> bool {
+        self.latest == Some(query)
     }
 
     // ---- buffers owned by the session -----------------------------------------------
@@ -669,9 +749,13 @@ impl Session {
         self.frags.get(&token.0).map(Frag::bytes)
     }
 
-    /// The most recent native view manifest (valid until the next `NativeView`).
-    pub fn view(&self) -> &[u8] {
-        &self.view
+    /// The latest native view manifest of `query` (valid until the next `NativeView`); empty
+    /// for any other query.
+    pub fn view(&self, query: QueryId) -> &[u8] {
+        match &self.view {
+            Some((owner, blob)) if *owner == query => blob,
+            _ => &[],
+        }
     }
 
     // ---- read-only queries ----------------------------------------------------------
@@ -697,15 +781,23 @@ impl Session {
         self.engine.source_bounds_3857(source).map(|b| b.to_array())
     }
 
-    /// Query-local tile ids safe to retain when interrupting a partial native generation.
-    pub fn completed_native_tiles(&self) -> Vec<u32> {
+    /// Query-local tile ids safe to retain when interrupting a partial native generation
+    /// (empty unless `query` is the latest submitted query).
+    pub fn completed_native_tiles(&self, query: QueryId) -> Vec<u32> {
+        if !self.is_latest(query) {
+            return Vec::new();
+        }
         self.engine.completed_native_tiles().collect()
     }
 
-    /// The twelve live `NativeStats` counters in declaration order.
-    pub fn native_stats(&self) -> [u64; 12] {
+    /// The twelve live `NativeStats` counters in declaration order (`None` unless `query` is
+    /// the latest submitted query).
+    pub fn native_stats(&self, query: QueryId) -> Option<[u64; 12]> {
+        if !self.is_latest(query) {
+            return None;
+        }
         let s = self.engine.native_stats();
-        [
+        Some([
             s.warp_calls,
             s.warp_px,
             s.proj_points,
@@ -718,13 +810,16 @@ impl Session {
             s.max_err_micro_px,
             s.first_strip_bytes_seen,
             s.first_strip_block_len,
-        ]
+        ])
     }
 
     // ---- per-query results ----------------------------------------------------------
 
     fn stats(&self, query: QueryId) -> Option<&QueryStats> {
-        self.runs.get(&query)?.stats.as_ref()
+        match &self.runs.get(&query)?.state {
+            RunState::Finished(RunOutcome::Done(stats)) => Some(stats),
+            _ => None,
+        }
     }
 
     /// The eight `rg_last_stats` counters of a completed `query`.
