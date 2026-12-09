@@ -72,15 +72,63 @@ let uBackOnlyLoc = null;
 let curBounds = null;   // active camera [minX, minY, maxX, maxY]
 let ctx2d = null;
 
-let activeRunId = 0;
-let currentRun = null;
+// Run lifecycle. Exactly one `Run` is current; its terminal states are entered only on the
+// session's terminal events: Done / Failed from `PollRecord`s, Superseded / Cancelled from the
+// `Event::Terminal` a command returns (`abi.onTerminal`). Nothing else decides a run has ended.
+//   Idle | Planning | Installing { job } | Streaming { gated } | Done { sketch } | Failed
+//   | Superseded | Cancelled, with kind "render" | "probe" and the engine's qid.
+const TERMINAL = new Set(["done", "failed", "superseded", "cancelled"]);
+class Run {
+  constructor(kind = "render", qid = 0, state = "planning") {
+    this.kind = kind;
+    this.qid = qid;
+    this.state = state;
+    this.job = null;       // Installing: incremental manifest installation
+    this.gated = false;    // Streaming: upload backpressure is closed
+    this.sketch = null;    // Done: the query's sketch summary, if any
+    this.view = null;      // qid of the NativeView once seen
+    this.message = "";     // Failed: the engine's message
+    this.steps = { credit: 0, waiters: [] }; // slowMo "step" pacing credits
+    this.turn = null;      // a pending next-turn pump
+    this.onEnd = null;     // called once with the terminal state
+  }
+  get live() { return this.state === "planning" || this.state === "installing" || this.state === "streaming"; }
+  get viewed() { return this.view !== null; }
+  // Move to `state`, merging `data`. A terminal state is final; re-entering the same state
+  // only updates its data (e.g. Done's sketch, read after the terminal poll record).
+  to(state, data) {
+    if (state !== this.state && !this.live) throw Error(`illegal Run transition ${this.state} -> ${state}`);
+    const ending = TERMINAL.has(state) && state !== this.state;
+    this.state = state;
+    if (testHooks) runLog.push({ kind: this.kind, qid: this.qid, state });
+    if (data) Object.assign(this, data);
+    if (ending) {
+      this.gated = false;
+      this.steps.credit = 0;
+      for (const wake of this.steps.waiters.splice(0)) wake();
+      this.onEnd?.(state);
+    }
+    return this;
+  }
+  ungate() { if (this.live && this.gated) this.to("streaming", { gated: false }); }
+  step() {
+    if (!this.live) return;
+    if (this.steps.waiters.length) this.steps.waiters.shift()();
+    else this.steps.credit++;
+  }
+}
+// Test hook (`runLog` message): every transition of every run, oldest first.
+const runLog = [];
+const idleRun = () => new Run("render", 0, "idle");
+let current = idleRun();
+// Attach per-run behavior, keeping getters live.
+const attach = (run, props) => Object.defineProperties(run, Object.getOwnPropertyDescriptors(props));
 const activeControllers = new Map();
 
 let native = null;
 let nativeMode = false;
 let lastQuery = null;
 let submittedQid = 0; // engine QueryId of the latest accepted render submission
-let sketchReady = false;
 let rampColors = [];
 // Surface lifecycle. `surface` is exactly one of:
 //   { name: "active" }                    visible, with a usable context: the only drawing state
@@ -125,8 +173,6 @@ let fullWidth = 1, fullHeight = 1, dpr = 1;
 const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
 let meshOverlay = true;
-let stepWaiters = [];
-let stepCredit = 0;
 let lastSlow = "off";
 let replay = 0;
 let testHooks = false;
@@ -143,8 +189,6 @@ const slice = new FrameSlice({ budgetMs: DEFAULT_SLICE_MS });
 // Network deadlines; a query may override them with `fetchTimeouts`.
 let fetchTimeouts = { headerMs: DEFAULT_HEADER_TIMEOUT_MS, idleMs: DEFAULT_IDLE_TIMEOUT_MS };
 let resizes = 0;
-// Incremental NativeRenderer manifest installation of the current run, if unfinished.
-let manifestJob = null;
 // Set by `cancel({ clear: true })`: frames draw only the background until the next render.
 let frameCleared = false;
 
@@ -250,7 +294,7 @@ function requestDraw() {
       self.postMessage({ type: "renderError", message: error?.message ?? String(error), generation });
     } finally {
       // A frame opportunity always releases upload backpressure (PaceGate).
-      currentRun?.onFrame?.();
+      current.onFrame?.();
     }
   });
 }
@@ -497,27 +541,30 @@ function ensureWasm() {
       memory = ex.memory;
       ingestPtr = iPtr;
       abi = new Abi(ex, eng);
+      abi.onTerminal = ({ query, kind, outcome }) => {
+        if (current.live && current.qid === query && current.kind === kind) current.to(outcome);
+      };
       limits = abi.limits();
     })();
   }
   return wasmPromise;
 }
 
-// Finish an interrupted manifest installation so the renderer's tile set and
-// draw list stay consistent for the next query (rare: a retire mid-install).
-function finishManifestJob() {
-  const job = manifestJob;
-  manifestJob = null;
-  if (!job) return;
-  try {
-    for (const _ of job);
-  } catch {
-    native?.clear();
+// Quiesce the current run's host side before the engine ends or replaces it: finish an
+// interrupted manifest installation so the renderer's tile set and draw list stay consistent
+// for the next query (rare: a retire mid-install), settle streaming tiles, open the pace gate.
+// The run itself ends only on the session's terminal event.
+function settleRun() {
+  const run = current;
+  const job = run.job;
+  run.job = null;
+  if (job) {
+    try {
+      for (const _ of job);
+    } catch {
+      native?.clear();
+    }
   }
-}
-
-function retireRun() {
-  finishManifestJob();
   if (native?.streaming && native.visible.length) {
     for (const id of abi.completedTiles(native.visible.length)) {
       const t = native.visible[id];
@@ -525,19 +572,18 @@ function retireRun() {
     }
     native.streaming = false;
   }
-  const retired = currentRun;
-  retired?.releaseGate?.();
-  currentRun = null;
-  sketchReady = false;
-  activeRunId++;
-  stepCredit=0;
-  for (const wake of stepWaiters.splice(0)) wake();
-  // A retired probe never reaches its own completion: answer its waiter now.
-  retired?.superseded?.();
+  run.releaseGate?.();
+  if (!run.live) current = idleRun();
+}
+
+// Replace the active run, keeping its in-flight GETs for the next submission to adopt.
+function supersedeActive() {
+  settleRun();
+  if (abi?.handle) abi.supersedeActive();
 }
 
 function abortActive() {
-  retireRun();
+  settleRun();
   for (const ctrl of activeControllers.values()) ctrl.abort();
   activeControllers.clear();
   if (abi?.handle) abi.cancelActive();
@@ -639,19 +685,25 @@ async function probe(msg) {
     if (!Array.isArray(sources) || !sources.length || sources.length > limits.maxProbeSources) {
       throw Error(`probe needs 1..${limits.maxProbeSources} source URLs`);
     }
-    retireRun();
-    const runId = activeRunId;
+    settleRun();
     const srcIds = sources.map((url) => resolveSource(url, msg.sourceRevision));
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
-    abi.submit("probe", { sources: srcIds });
-    let httpGets = 0, bytesMeta = 0, done = false;
-    const finish = (post) => {
-      done = true;
-      if (currentRun === run) currentRun = null;
-      post();
+    const run = current = new Run("probe", abi.submit("probe", { sources: srcIds }));
+    let httpGets = 0, bytesMeta = 0;
+    run.onEnd = (state) => {
+      if (state === "done") {
+        // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
+        const bounds = srcIds.map((id) => abi.sourceBounds(id));
+        self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets });
+      } else if (state === "failed" || run.error) {
+        fail(run.error ?? run.message);
+      } else {
+        const message = "Probe superseded by a newer request";
+        self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
+      }
     };
     const pump = () => {
-      if (runId !== activeRunId || done) return;
+      if (!run.live) return;
       try {
         while (true) {
           const rec = abi.poll(1_000_000);
@@ -662,9 +714,7 @@ async function probe(msg) {
             totals.httpGets++;
             void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true);
           } else if (code === 3) {
-            // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
-            const bounds = srcIds.map((id) => abi.sourceBounds(id));
-            finish(() => self.postMessage({ type: "probed", seq: msg.seq, sources, bounds, bytesMeta, httpGets }));
+            run.to("done");
             break;
           } else if (code === 4) {
             setTimeout(pump, 0);
@@ -672,39 +722,31 @@ async function probe(msg) {
           } else if (code === 5) {
             activeControllers.get(rec.fetchId)?.abort();
             activeControllers.delete(rec.fetchId);
-          } else {
-            const message = code < 0 ? rec.message || "Engine returned failure state"
-              : `unexpected probe poll code ${code}`;
-            finish(() => {
-              abortActive();
-              fail(message);
-            });
+          } else if (code < 0) {
+            run.to("failed", { message: rec.message || "Engine returned failure state" });
+            abortActive();
             break;
+          } else {
+            throw Error(`unexpected probe poll code ${code}`);
           }
         }
       } catch (err) {
-        finish(() => {
+        if (run.live) {
+          run.error = err.message; // reported by the Cancelled terminal
           abortActive();
-          fail(err.message);
-        });
+        } else fail(err.message);
       }
     };
-    const run = {
+    attach(run, {
       pump,
-      probeSeq: msg.seq,
-      superseded() {
-        if (done) return;
-        done = true;
-        const message = "Probe superseded by a newer request";
-        self.postMessage({ type: "probeError", seq: msg.seq, superseded: true, message, error: message });
-      },
+      seq: msg.seq,
+      error: null,
       async waitForSlice() {},
       measureNetwork: true,
       onBytes(n) { bytesMeta += n; },
       bytesPerMs: 0,
       maxSlice: INGEST_SLAB_BYTES,
-    };
-    currentRun = run;
+    });
     pump();
   } catch (err) {
     fail(err.message);
@@ -874,23 +916,23 @@ self.onmessage = async (ev) => {
   if (relay && msg.type === "relayAck") {
     if (msg.epoch !== relay.epoch) return;
     relay.inflight = Math.max(0, relay.inflight - (msg.bytes ?? 0));
-    if (relay.inflight <= relay.window) currentRun?.onFrame?.();
+    if (relay.inflight <= relay.window) current.onFrame?.();
     return;
   }
   if (relay && msg.type === "relaySuspend") {
     // The host has no context to replay into (and will send no acks). Stop streaming until
     // `relayResync`. Only a render run has a pace gate; a header probe may finish.
     relay.suspended = true;
-    if (currentRun?.gate) abortActive();
+    if (current.live && current.kind === "render") abortActive();
     return;
   }
   if (relay && msg.type === "relayResync") {
     // The host lost its GPU cache (context loss, replay error). Start a new epoch from
     // an empty mirror so the engine re-emits every visible tile from its warm cache.
-    // Retire the run before clearing: its pump must not upload into the emptied mirror, and
-    // retiring finishes a half-installed manifest. `resubmit: false` also aborts its fetches.
+    // End the run before clearing: its pump must not upload into the emptied mirror, and
+    // settling finishes a half-installed manifest. `resubmit: false` also aborts its fetches.
     if (msg.resubmit === false) abortActive();
-    else retireRun();
+    else supersedeActive();
     relay.suspended = false;
     relay.epoch = msg.epoch;
     relay.ops = [];
@@ -982,13 +1024,13 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "cancelProbe") {
     // A timed-out probe may already have been superseded; never abort anything else.
-    if (currentRun && currentRun.probeSeq === msg.seq) abortActive();
+    if (current.live && current.kind === "probe" && current.seq === msg.seq) abortActive();
     return;
   }
   if (msg.type === "camera") {
     // Reversing while every request is still waiting for headers costs no body
     // progress. Once any response starts, let the replacement match its blocks.
-    if (msg.reverseWheel && currentRun && currentRun.probeSeq === undefined && activeControllers.size &&
+    if (msg.reverseWheel && current.live && current.kind === "render" && activeControllers.size &&
         [...activeControllers.values()].every(ctrl => !ctrl.receivedHeaders)) {
       abortActive();
     }
@@ -1026,7 +1068,7 @@ self.onmessage = async (ev) => {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
         updateStyle(lastQuery);
-        const bins = sketchReady ? sketchBins(lastQuery) : null;
+        const bins = current.state === "done" && current.sketch ? sketchBins(lastQuery) : null;
         const styleMs = performance.now() - start;
         drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
           uploads: totals.stripUploads - stripUploads, gets: totals.httpGets - httpGets };
@@ -1052,8 +1094,11 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === "netStep") {
-    if (stepWaiters.length) stepWaiters.shift()();
-    else stepCredit++;
+    current.step();
+    return;
+  }
+  if (testHooks && msg.type === "runLog") {
+    self.postMessage({ type: "runLog", log: runLog.slice(), current: { kind: current.kind, qid: current.qid, state: current.state } });
     return;
   }
   if (testHooks && msg.type === "testContextLoss" && gl) {
@@ -1148,11 +1193,11 @@ function runQuery(msg) {
   if (replaceEngine) {
     abortActive();
   } else {
-    retireRun();
+    // The submission below supersedes the run (its terminal event); settle the host side now.
+    settleRun();
     // Submit atomically so the engine can match even newly started shared GETs.
     if (abi.handle && abi.arena().used > msg.arenaBytes) abi.supersedeActive();
   }
-  const runId = activeRunId, epoch = generation;
   submittedQid = 0;
   frameCleared = false;
   // Per-query scheduler knobs (all optional): frame-slice budget, pace-gate
@@ -1333,6 +1378,7 @@ function runQuery(msg) {
   }
 
   submittedQid = qid;
+  const run = current = new Run("render", qid);
 
   let firstEmitMs = null;
   let totalBytesIn = 0;
@@ -1340,16 +1386,16 @@ function runQuery(msg) {
   let fragsEmitted = 0;
   const fetchedUrls = new Set();
   let lastProgressPost = 0;
-  let done = false;
 
-  let viewSeen = false, viewQid = 0, stripBytes = 0, pumpQueued = false;
+  let stripBytes = 0;
   // Upload backpressure: closed when a frame's upload budget is spent, opened
   // by the next display frame or, if frames stall, by the watchdog.
   const gate = new PaceGate({
     watchdogMs: msg.paceWatchdogMs ?? DEFAULT_WATCHDOG_MS,
     onWatchdog() {
-      if (runId !== activeRunId) return;
+      if (!run.live) return;
       // A throttled frame clock must not hold this frame's upload budget forever.
+      run.ungate();
       uploadMs = frameUploads = 0;
       if (testHooks) self.postMessage({ type: "paceWatchdog" });
       pump();
@@ -1360,14 +1406,14 @@ function runQuery(msg) {
   }
   function gateUploads() {
     gate.close();
+    run.to("streaming", { gated: true });
     requestDraw();
   }
   // Resume pumping on the next macrotask (deduplicated).
   function queuePump() {
-    if (pumpQueued) return;
-    pumpQueued = true;
-    slice.turn().then(() => {
-      pumpQueued = false;
+    if (run.turn) return;
+    run.turn = slice.turn().then(() => {
+      run.turn = null;
       if (testHooks) self.postMessage({ type: "sliceYield", maxTurnMs: slice.maxTurnMs });
       pump();
     });
@@ -1375,14 +1421,14 @@ function runQuery(msg) {
   const waitForSlice = async () => {
     // Re-check both after every wake: a sibling reader resumed first may have
     // closed the gate or spent the slice again.
-    while (runId === activeRunId) {
-      if (gate.closed) await gate.wait();
+    while (run.live) {
+      if (run.gated) await gate.wait();
       else if (slice.exhausted) await slice.turn();
       else break;
     }
-    if (slowMo === "step" && viewSeen && runId === activeRunId) {
-      if (stepCredit) stepCredit--;
-      else await new Promise((resolve) => stepWaiters.push(resolve));
+    if (slowMo === "step" && run.viewed && run.live) {
+      if (run.steps.credit) run.steps.credit--;
+      else await new Promise((resolve) => run.steps.waiters.push(resolve));
     }
   };
 
@@ -1390,13 +1436,13 @@ function runQuery(msg) {
   // geometry is GL buffer work: charged to the slice and to this frame's
   // upload budget, like strips. Returns true once installed.
   function installManifest() {
-    while (manifestJob) {
+    while (run.job) {
       const start = performance.now();
       let step;
       try {
-        step = manifestJob.next();
+        step = run.job.next();
       } catch (error) {
-        manifestJob = null; // a failed generator is closed; the pump reports the error
+        run.job = null; // a failed generator is closed; the pump reports the error
         throw error;
       } finally {
         const ms = performance.now() - start;
@@ -1404,10 +1450,10 @@ function runQuery(msg) {
         slice.charge(ms);
       }
       if (step.done) {
-        manifestJob = null;
+        if (run.live) run.to("streaming", { job: null }); else run.job = null;
         clock.expireLabels();
         requestDraw();
-        self.postMessage({ type: "nativeView", qid: viewQid, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
+        self.postMessage({ type: "nativeView", qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
         return true;
       }
       if (slice.exhausted) {
@@ -1419,10 +1465,9 @@ function runQuery(msg) {
   }
 
   const pumpOnce = () => {
-    if (gate.closed) return;
-    if (epoch !== generation || runId !== activeRunId || done) return;
+    if (!run.live || run.gated) return;
     // No poll may run (and no strip may upload) until the manifest is installed.
-    if (manifestJob && !installManifest()) {
+    if (run.job && !installManifest()) {
       dispatchOnly();
       return;
     }
@@ -1485,16 +1530,14 @@ function runQuery(msg) {
           });
         }
       } else if (code === 6) {
-        viewSeen = true;
-        viewQid = rec.query;
         // Own the bytes: installation may span turns while readers ingest
         // (which can grow and detach WASM memory).
         const bytes = abi.view();
-        manifestJob = native.manifestSteps(bytes, deficit => {
+        run.to("installing", { view: rec.query, job: native.manifestSteps(bytes, deficit => {
           const before = bufferBytes;
           sizeNative(before - deficit);
           return before - bufferBytes;
-        });
+        }) });
         if (!installManifest()) {
           dispatchOnly();
           break;
@@ -1553,9 +1596,7 @@ function runQuery(msg) {
           break;
         }
       } else if (code === 3) {
-        done = true;
-        currentRun = null;
-        for (const wake of stepWaiters.splice(0)) wake();
+        run.to("done"); // terminal poll record
         if (nativeMode) { native.commit(); requestDraw(); }
         else if (isMap && gl && patches.back) {
           // Swap first, then present with the active curBounds so nothing ever snaps back!
@@ -1567,7 +1608,7 @@ function runQuery(msg) {
         const elapsedMs = performance.now() - t0;
         const { stats, histogram } = rec;
         const sketch = nativeMode ? readSketch(msg, rec.query) : null;
-        sketchReady = !!sketch;
+        run.to("done", { sketch });
         self.postMessage({
           type: "done", sketch, rampColors, qid: rec.query, viewportId: msg.viewportId, proof:liveCounters(),stripBytes,
           elapsedMs,
@@ -1595,7 +1636,7 @@ function runQuery(msg) {
         break;
       }
     }
-    if (dirty && !done) {
+    if (dirty && run.live) {
       presentFrame(!isMap);
     }
   };
@@ -1616,22 +1657,22 @@ function runQuery(msg) {
   }
 
   function failRun(code, rec) {
-    done = true;
     const failedQid = rec.query;
+    run.to("failed", { message: rec.message || "Engine returned failure state" }); // terminal poll record
     abortActive();
     const message = rec.message || "Engine returned failure state";
     if (nativeMode && (code === -2 || message.includes("no common IFD fits the native GPU budget"))) {
       fallback(msg, message, failedQid);
       return;
     }
-    if (viewSeen) { native.clear(); requestDraw(); }
+    if (run.viewed) { native.clear(); requestDraw(); }
     self.postMessage({ type: "error", message, qid: failedQid, viewportId: msg.viewportId });
   }
 
   // While a manifest installs across turns, keep the network busy: zero-budget
   // polls only hand out Fetch/Cancel (and failures), never strips or decoding.
   function dispatchOnly() {
-    while (runId === activeRunId && !done) {
+    while (run.live) {
       const start = performance.now();
       const rec = abi.poll(0);
       const code = rec.code;
@@ -1647,13 +1688,12 @@ function runQuery(msg) {
     try {
       pumpOnce();
     } catch (err) {
-      done = true;
-      abortActive();
+      abortActive(); // the engine's Cancelled terminal ends the run
       if (err instanceof NativeBudgetError) {
         if (!msg.planBudget) return runQuery({ ...msg, planBudget: Math.max(1, byteCap - 1024 - bufferBytes) });
         return fallback(msg, err.message, qid);
       }
-      if (viewSeen) {
+      if (run.viewed) {
         native.clear();
         requestDraw();
       }
@@ -1663,22 +1703,25 @@ function runQuery(msg) {
 
 
   const bytesPerMs = throttleMbps > 0 ? throttleMbps * 125 : 0;
-  currentRun = {
+  attach(run, {
     pump,
     measureNetwork: slowMo === "off" && !(throttleMbps > 0),
     waitForSlice, releaseGate, gate,
     onFrame() {
-      if (gate.open("frame")) pump();
+      if (gate.open("frame")) {
+        run.ungate();
+        pump();
+      }
     },
     onBytes(n) { totalBytesIn += n; },
-    get bytesPerMs() { return viewSeen ? bytesPerMs : 0; },
+    get bytesPerMs() { return run.viewed ? bytesPerMs : 0; },
     get maxSlice() {
-      if (slowMo === "step" && viewSeen) return 1024;
+      if (slowMo === "step" && run.viewed) return 1024;
       if (!this.bytesPerMs) return INGEST_SLAB_BYTES;
       const minSlice = throttleMbps <= 0.25 ? 1024 : 4096;
       return Math.min(INGEST_SLAB_BYTES, Math.max(minSlice, Math.floor(bytesPerMs * 16)));
     },
-  };
+  });
   pump();
 }
 
@@ -1693,11 +1736,11 @@ function runQuery(msg) {
 // deadline aborts the request and fails it through `Cmd::FetchFail` with the cause.
 async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork) {
   const url = abi.sourceUrl(sourceId);
-  const epoch = generation, ctrl = new AbortController();
+  const ctrl = new AbortController();
   const { headerMs, idleMs } = fetchTimeouts;
   let timedOut = null;
   const expire = (error) => { timedOut = error; ctrl.abort(error); };
-  const stale = () => epoch !== generation || (ctrl.signal.aborted && !timedOut);
+  const stale = () => ctrl.signal.aborted && !timedOut;
   // Transport-level cause of this fetch's failure, handed to the engine with it
   // (per fetch, so concurrent failures on different scenes never clobber each other).
   let cause = "";
@@ -1732,7 +1775,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       throw Error("Range response rejected");
     }
 
-    currentRun?.pump(); // Headers can release sibling ranges while the first body streams.
+    current.pump?.(); // Headers can release sibling ranges while the first body streams.
     const reader = resp.body.getReader();
     while (!stale()) {
       // The idle deadline covers only this network wait.
@@ -1745,12 +1788,12 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         if (stale()) return;
         const available = Math.min(INGEST_SLAB_BYTES, value.byteLength - pos);
         const owned = abi.foregroundBytes(fetchId, available);
-        const run = owned ? currentRun : null;
+        const run = owned ? current : null;
         if (run && !run.measureNetwork) measure = false;
         if (run) {
           await run.waitForSlice();
           if (stale()) return;
-          if (currentRun !== run) continue;
+          if (current !== run) continue;
         } else {
           // Background (retained) bytes decode too: keep them inside frame slices.
           while (slice.exhausted) await slice.turn();
@@ -1765,8 +1808,8 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         slice.charge(ingestMs);
         if (ok !== 0) { cause = "range decode failed: " + (abi.ingestError() || "invalid block data"); throw Error(cause); }
         pos += n;
-        run?.onBytes(n);
-        currentRun?.pump();
+        run?.onBytes?.(n);
+        current.pump?.();
         if (stale()) return;
         const bytesPerMs = run?.bytesPerMs;
         if (bytesPerMs && n / bytesPerMs >= 1) {
@@ -1792,7 +1835,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       abi.observeFetch(fetchId, sample.rtt, sample.start, sample.end);
     }
     abi.fetchEnd(fetchId, true);
-    currentRun?.pump();
+    current.pump?.();
   } catch (err) {
     if (stale()) return;
     // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
@@ -1803,7 +1846,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     else cause ||= err?.message ?? String(err);
     ctrl.abort();
     failFetch(fetchId, `${url}: ${cause}`);
-    currentRun?.pump();
+    current.pump?.();
   } finally {
     if (ticket) timings.release(ticket);
     // A replacement engine may already have issued this numeric ID again.

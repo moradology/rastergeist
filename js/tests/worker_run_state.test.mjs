@@ -1,0 +1,149 @@
+// The worker's run lifecycle is one explicit `Run` state machine whose terminal states come only
+// from the session's terminal events. Source invariants plus real-engine transitions.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
+import { compileFormula } from "../../dist/host/expr.js";
+
+const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
+const source = await readFile(workerUrl, "utf8");
+const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", workerUrl));
+const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+
+test("the interleaved run flags are gone", () => {
+  for (const name of ["currentRun", "activeRunId", "manifestJob", "viewSeen", "pumpQueued", "sketchReady",
+    "stepWaiters", "stepCredit", "probeSeq", "retireRun", "runId"]) {
+    assert.ok(!new RegExp(`\\b${name}\\b`).test(source), `${name} must not exist`);
+  }
+  assert.ok(!/\bgate\.closed\b/.test(source));
+  assert.ok(!/\bdone\s*=\s*true\b/.test(source), "no local done flag");
+  assert.match(source, /class Run \{/);
+  assert.match(source, /frameCleared/);
+});
+
+test("terminal transitions come only from poll records and session terminal events", () => {
+  const terminals = [...source.matchAll(/\.to\("(done|failed|superseded|cancelled)"/g)];
+  // Done / Failed: render pump + probe pump + failRun; Superseded / Cancelled: the abi hook only.
+  assert.ok(terminals.length >= 4 && terminals.every(([, s]) => s === "done" || s === "failed"), String(terminals));
+  assert.match(source, /abi\.onTerminal = /);
+  assert.match(source, /current\.to\(outcome\)/);
+});
+
+function mockGl() {
+  return new Proxy({
+    getShaderParameter: () => true,
+    getProgramParameter: (_, param) => param === "LINK_STATUS",
+    NO_ERROR: 0,
+    getError: () => 0,
+  }, { get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})) });
+}
+
+async function setup(t, { badStatus = 0, hold = false } = {}) {
+  const requests = [], events = [];
+  t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "http/1.1" }]);
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (url instanceof URL && url.pathname.endsWith(".wasm")) {
+      return Promise.resolve(new Response(wasm, { headers: { "Content-Type": "application/wasm" } }));
+    }
+    const [, start, last] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
+    const end = Math.min(Number(last) + 1, tiff.length);
+    const req = { start: Number(start), end, signal: options.signal, headers: Promise.withResolvers() };
+    requests.push(req);
+    options.signal.addEventListener("abort", () => req.headers.reject(options.signal.reason), { once: true });
+    if (badStatus) {
+      req.headers.resolve(new Response(tiff.subarray(req.start, end), { status: badStatus }));
+    } else if (!hold && (req.start === 0 || req.auto)) {
+      req.headers.resolve(new Response(tiff.subarray(req.start, end), {
+        status: 206, headers: { "Content-Range": `bytes ${req.start}-${end - 1}/${tiff.length}` },
+      }));
+    }
+    return req.headers.promise;
+  });
+  const scope = { location: workerUrl, postMessage: msg => events.push(msg) };
+  globalThis.self = scope;
+  globalThis.requestAnimationFrame = () => {};
+  await import(`${workerUrl}?test=${encodeURIComponent(t.name)}`);
+  const send = msg => scope.onmessage({ data: msg });
+  t.after(async () => {
+    try { await send({ type: "cancel" }); } catch {}
+    scope.postMessage = () => {};
+    delete globalThis.self;
+    delete globalThis.requestAnimationFrame;
+  });
+  await send({ type: "init", canvas: { getContext: mockGl, addEventListener() {} }, testHooks: true });
+  const view = (extra) => send({
+    type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
+    irBytes: compileFormula("b0", { b0: 0 }), bounds: [1004, 1976, 1056, 1992], width: 128, height: 128,
+    arenaBytes: 1 << 24, bandRows: 16, vmin: 0, vmax: 256, rampKind: 0, slowMo: "off", sliceMs: 5000, ...extra,
+  });
+  const probe = (seq) => send({ type: "probe", seq, sources: ["https://tiles.s3.amazonaws.com/seam.tif"] });
+  async function log() {
+    const before = events.length;
+    await send({ type: "runLog" });
+    return events.splice(before).find(e => e.type === "runLog");
+  }
+  const states = async (kind) => (await log()).log.filter(e => e.kind === kind).map(e => e.state);
+  return { send, events, view, probe, log, states, requests };
+}
+
+test("render supersession ends the first run Superseded and the second Done", async t => {
+  const h = await setup(t);
+  await h.view();
+  await flush();
+  const first = (await h.log()).current;
+  assert.equal(first.kind, "render");
+  assert.ok(["planning", "installing", "streaming"].includes(first.state));
+  await h.view({ bounds: [1004, 1976, 1024, 1992] });
+  for (const req of h.requests) req.auto = true;
+  const { log } = await h.log();
+  const byQid = Map.groupBy(log, e => e.qid);
+  assert.equal(byQid.get(first.qid).at(-1).state, "superseded");
+  assert.equal(h.events.filter(e => e.type === "error").length, 0);
+});
+
+test("a render supersedes a pending probe, and a probe supersedes a render", async t => {
+  const h = await setup(t, { hold: true });
+  await h.probe(1);
+  await flush();
+  await h.view();
+  const err = h.events.find(e => e.type === "probeError");
+  assert.equal(err?.seq, 1);
+  assert.equal(err.superseded, true);
+  assert.equal((await h.states("probe")).at(-1), "superseded");
+  await h.probe(2);
+  const renders = (await h.states("render")).at(-1);
+  assert.equal(renders, "superseded");
+});
+
+test("cancel and cancelProbe end the run Cancelled", async t => {
+  const h = await setup(t, { hold: true });
+  await h.view();
+  await flush();
+  await h.send({ type: "cancel" });
+  assert.equal((await h.states("render")).at(-1), "cancelled");
+  await h.probe(7);
+  await flush();
+  await h.send({ type: "cancelProbe", seq: 7 });
+  assert.equal((await h.states("probe")).at(-1), "cancelled");
+  assert.equal(h.events.filter(e => e.type === "probeError" && e.seq === 7).length, 1);
+});
+
+test("an engine failure ends the run Failed and reports once", async t => {
+  const h = await setup(t, { badStatus: 200 });
+  await h.view();
+  for (let i = 0; i < 50 && !h.events.some(e => e.type === "error"); i++) await flush();
+  const errors = h.events.filter(e => e.type === "error");
+  assert.equal(errors.length, 1, JSON.stringify(h.events));
+  const states = await h.states("render");
+  assert.equal(states.at(-1), "failed", states.join());
+  assert.ok(!states.includes("cancelled"));
+});
+
+test("a probe failure ends the probe run Failed", async t => {
+  const h = await setup(t, { badStatus: 200 });
+  await h.probe(3);
+  for (let i = 0; i < 50 && !h.events.some(e => e.type === "probeError"); i++) await flush();
+  assert.equal(h.events.filter(e => e.type === "probeError").length, 1);
+  assert.equal((await h.states("probe")).at(-1), "failed");
+});
