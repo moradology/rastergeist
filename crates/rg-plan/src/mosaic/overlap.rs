@@ -1,5 +1,5 @@
 //! Conservative footprints in the coordinate system of the packed display mesh.
-use super::{Camera3857, MeshLevel, NativeView, Point, TileMesh};
+use super::{Camera3857, MeshLevel, Point, TileMesh};
 use rg_core::Rect;
 use rg_core::mercator::{WORLD, extend, touches};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,9 +299,9 @@ pub struct OverlapDag {
 }
 
 impl OverlapDag {
-    pub fn build(view: &NativeView, scenes: &[usize], camera: Camera3857) -> Option<Self> {
-        let mut builder = OverlapDagBuilder::new(view, scenes, camera)?;
-        while !builder.advance(view) {}
+    pub fn build(meshes: &[TileMesh], scenes: &[usize], camera: Camera3857) -> Option<Self> {
+        let mut builder = OverlapDagBuilder::new(meshes, scenes, camera)?;
+        while !builder.advance(meshes) {}
         builder.finish()
     }
 
@@ -409,12 +409,12 @@ fn footprint(
 
 /// Expand each target to include any neighbouring samples that use its
 /// texture gutter, then find the higher meshes that can certify each region.
-fn exact_regions(view: &NativeView, tiles: &mut [TileFootprint]) -> Vec<Vec<ExactRegion>> {
+fn exact_regions(meshes: &[TileMesh], tiles: &mut [TileFootprint]) -> Vec<Vec<ExactRegion>> {
     let mut classes = Vec::with_capacity(tiles.len());
     let mut by_mesh = BTreeMap::new();
     let mut matches = BTreeMap::new();
     let mut positions = BTreeMap::new();
-    for (i, (mesh, tile)) in view.tiles.iter().zip(tiles.iter()).enumerate() {
+    for (i, (mesh, tile)) in meshes.iter().zip(tiles.iter()).enumerate() {
         let key = (
             mesh.origin.map(f64::to_bits),
             mesh.vertices
@@ -566,13 +566,13 @@ struct PartialDag {
 impl OverlapDagBuilder {
     /// Start incremental DAG construction, or return `None` if no overlapping
     /// scene pair can exist in this view.
-    pub fn new(view: &NativeView, scenes: &[usize], camera: Camera3857) -> Option<Self> {
+    pub fn new(meshes: &[TileMesh], scenes: &[usize], camera: Camera3857) -> Option<Self> {
         if scenes.first() == scenes.last() {
             return None;
         }
         // A periodic copy requires its own coverage proof. Fall back to the
         // normal scheduler when the renderer can draw another world copy.
-        if view.tiles.iter().any(|m| {
+        if meshes.iter().any(|m| {
             let b = super::mesh_bounds(m);
             ((camera.bounds[0] - b[2]) / WORLD).ceil() != 0.
                 || ((camera.bounds[2] - b[0]) / WORLD).floor() != 0.
@@ -581,7 +581,7 @@ impl OverlapDagBuilder {
         }
         // Disjoint scene envelopes need neither rasterization nor triangle pairs.
         let mut bounds = BTreeMap::new();
-        for (mesh, &scene) in view.tiles.iter().zip(scenes) {
+        for (mesh, &scene) in meshes.iter().zip(scenes) {
             let b = super::mesh_bounds(mesh);
             let envelope = bounds.entry(scene).or_insert(b);
             extend(envelope, [b[0], b[1]]);
@@ -599,34 +599,34 @@ impl OverlapDagBuilder {
             margin: [camera.width, camera.height].map(|v| GRID as f64 / f64::from(v)),
             phase: OverlapPhase::Footprints {
                 outlines: BTreeMap::new(),
-                tiles: Vec::with_capacity(view.tiles.len()),
+                tiles: Vec::with_capacity(meshes.len()),
                 next: 0,
             },
         })
     }
 
     /// Advance one bounded batch of tiles. Returns `true` when finished.
-    pub fn advance(&mut self, view: &NativeView) -> bool {
+    pub fn advance(&mut self, meshes: &[TileMesh]) -> bool {
         let phase = std::mem::replace(&mut self.phase, OverlapPhase::Done(None));
         self.phase = match phase {
             OverlapPhase::Footprints {
                 outlines,
                 tiles,
                 next,
-            } => self.footprints(view, outlines, tiles, next),
+            } => self.footprints(meshes, outlines, tiles, next),
             OverlapPhase::Cells {
                 outlines,
                 tiles,
                 remaining: 0,
                 ..
-            } => regions(view, outlines, tiles),
+            } => regions(meshes, outlines, tiles),
             OverlapPhase::Cells {
                 outlines,
                 tiles,
                 higher_edges,
                 remaining,
-            } => self.cells(view, outlines, tiles, higher_edges, remaining),
-            OverlapPhase::Edges { partial, remaining } => self.edges(view, partial, remaining),
+            } => self.cells(meshes, outlines, tiles, higher_edges, remaining),
+            OverlapPhase::Edges { partial, remaining } => self.edges(meshes, partial, remaining),
             done @ OverlapPhase::Done(_) => done,
         };
         matches!(self.phase, OverlapPhase::Done(_))
@@ -642,16 +642,16 @@ impl OverlapDagBuilder {
 
     fn footprints(
         &self,
-        view: &NativeView,
+        meshes: &[TileMesh],
         mut outlines: Outlines,
         mut tiles: Vec<TileFootprint>,
         next: usize,
     ) -> OverlapPhase {
         const BATCH: usize = 8;
-        let n = view.tiles.len();
+        let n = meshes.len();
         let end = (next + BATCH).min(n);
         for i in next..end {
-            let m = &view.tiles[i];
+            let m = &meshes[i];
             let scene = self.scenes[i];
             let outline = outlines.entry((scene, m.level)).or_default();
             let Some(fp) = footprint(m, self.camera, scene, outline) else {
@@ -677,7 +677,7 @@ impl OverlapDagBuilder {
 
     fn cells(
         &self,
-        view: &NativeView,
+        meshes: &[TileMesh],
         outlines: Outlines,
         mut tiles: Vec<TileFootprint>,
         mut higher_edges: BTreeMap<EdgeKey, usize>,
@@ -686,7 +686,7 @@ impl OverlapDagBuilder {
         const BATCH: usize = 6;
         let start = remaining.saturating_sub(BATCH);
         for idx in (start..remaining).rev() {
-            let mesh = &view.tiles[idx];
+            let mesh = &meshes[idx];
             let tile = &mut tiles[idx];
             let outline = &outlines[&(tile.scene, tile.level)];
             let mut cells = ScreenMask::default();
@@ -726,11 +726,11 @@ impl OverlapDagBuilder {
         }
     }
 
-    fn edges(&self, view: &NativeView, mut partial: PartialDag, remaining: usize) -> OverlapPhase {
+    fn edges(&self, meshes: &[TileMesh], mut partial: PartialDag, remaining: usize) -> OverlapPhase {
         const BATCH: usize = 1;
         let start = remaining.saturating_sub(BATCH);
         for l in (start..remaining).rev() {
-            partial.link(l, &view.tiles[l], self.camera, self.margin);
+            partial.link(l, &meshes[l], self.camera, self.margin);
         }
         if start > 0 {
             return OverlapPhase::Edges {
@@ -743,12 +743,12 @@ impl OverlapDagBuilder {
     }
 }
 
-fn regions(view: &NativeView, outlines: Outlines, mut tiles: Vec<TileFootprint>) -> OverlapPhase {
+fn regions(meshes: &[TileMesh], outlines: Outlines, mut tiles: Vec<TileFootprint>) -> OverlapPhase {
     let interiors = outlines
         .into_iter()
         .map(|(k, o)| (k, o.interior()))
         .collect();
-    let exact = exact_regions(view, &mut tiles);
+    let exact = exact_regions(meshes, &mut tiles);
     let n = tiles.len();
     OverlapPhase::Edges {
         partial: PartialDag {

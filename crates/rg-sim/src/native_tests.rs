@@ -2367,3 +2367,96 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
         assert_eq!(px[3], 255);
     }
 }
+
+/// `MosaicPlanner` slices exactly like its parts: stepping with a one-unit
+/// budget takes the fit steps + mask steps (+ overlap batches), any larger
+/// budget reaches the same result in fewer calls, and the geometry is always
+/// reported on the step that fits it.
+#[test]
+fn mosaic_planner_step_count_and_budget_parity() {
+    use rg_plan::{Camera3857, MosaicFit, MosaicLayout, MosaicMasks, MosaicPlanner, MosaicScene, Step};
+    let mut sources = BTreeMap::new();
+    let mut scenes = Vec::new();
+    for id in 0..3u32 {
+        let bytes = single(32, 16, 1 + id as u16 * 7, Compression::Deflate);
+        let mut cog = parse_cog(&bytes).unwrap();
+        for d in std::sync::Arc::make_mut(&mut cog.ifds).iter_mut() {
+            d.pixel_to_crs.c += f64::from(id) * 24.;
+            d.crs_to_pixel = d.pixel_to_crs.invert().unwrap();
+        }
+        sources.insert(SourceId(id), cog);
+        scenes.push(MosaicScene {
+            inputs: vec![binding(id, 0)],
+            bounds: None,
+        });
+    }
+    let camera = Camera3857 {
+        bounds: [0., 0., 80., 32.],
+        width: 80,
+        height: 32,
+    };
+    let (gpu, have) = (1 << 30, Default::default());
+
+    // Reference: drive the parts by hand.
+    let mut fit = MosaicFit::new(&scenes, camera, gpu, false).unwrap();
+    let mut fit_steps = 0;
+    let layout = loop {
+        fit_steps += 1;
+        if let Step::Done(layout) = fit.advance(&sources, &scenes, &have).unwrap() {
+            break layout;
+        }
+    };
+    let mut job = MosaicMasks::new(&layout, camera, &sources, &scenes).unwrap();
+    let mut mask_steps = 1;
+    while !job.advance(&layout, &sources, &scenes).unwrap() {
+        mask_steps += 1;
+    }
+    let (reference, _) = job.finish();
+    assert_eq!(reference.len(), layout.view.tiles.len());
+
+    let run = |budget: u64, overlap: bool| {
+        let mut planner = MosaicPlanner::new(&scenes, camera, gpu, false, true, overlap).unwrap();
+        let (mut calls, mut fitted_at) = (0, None);
+        loop {
+            calls += 1;
+            let out = planner.step(&sources, &scenes, &have, budget).unwrap();
+            if out.fitted {
+                assert!(fitted_at.replace(calls).is_none());
+            }
+            if let Some(ready) = out.ready {
+                return (calls, fitted_at.unwrap(), ready);
+            }
+        }
+    };
+    // One unit per step: fit steps, then each mask step, ending on the last mask step.
+    let (calls, fitted_at, ready) = run(1, false);
+    assert_eq!((fitted_at, calls), (fit_steps, fit_steps + mask_steps));
+    assert_eq!(ready.masks.as_ref().unwrap().len(), reference.len());
+    let rows = |m: &rg_plan::ClipMask, h: u32| -> Vec<Vec<std::ops::Range<u32>>> {
+        (0..h as usize)
+            .map(|y| match m {
+                rg_plan::ClipMask::Empty => vec![],
+                rg_plan::ClipMask::Full => vec![0..u32::MAX],
+                rg_plan::ClipMask::Rows(r) => r.row(y).to_vec(),
+            })
+            .collect()
+    };
+    for ((a, b), mesh) in ready.masks.as_ref().unwrap().iter().zip(&reference).zip(&layout.view.tiles) {
+        let h = mesh.tile.valid_rect.height();
+        assert_eq!(rows(a, h), rows(b, h));
+    }
+    // An unlimited budget stops only at the published geometry, then finishes.
+    let (calls, fitted_at, big) = run(u64::MAX, false);
+    assert_eq!((calls, fitted_at), (2, 1));
+    assert_eq!(big.layout.scene_ids, ready.layout.scene_ids);
+    assert_eq!(
+        big.layout.view.pack_scenes(&big.layout.scene_ids),
+        MosaicLayout::build(&sources, &scenes, camera, gpu, false, &have)
+            .map(|l| l.view.pack_scenes(&l.scene_ids))
+            .unwrap()
+    );
+    // The overlap stage only adds batches; an unlimited budget still takes two calls.
+    let (tight, _, _) = run(1, true);
+    assert!(tight >= fit_steps + mask_steps);
+    assert_eq!(run(u64::MAX, true).0, 2);
+}

@@ -292,7 +292,7 @@ impl NativeHistogram {
 }
 
 impl NativeStats {
-    pub(super) fn observe_view(&mut self, view: &rg_plan::NativeView) {
+    pub(super) fn observe_view(&mut self, view: &rg_plan::MosaicView) {
         self.tiles_visible = view.tiles.len() as u64;
         self.mesh_verts = view.tiles.iter().map(|t| t.vertices.len() as u64).sum();
         self.mesh_tris = view

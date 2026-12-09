@@ -127,54 +127,56 @@ impl NativeView {
         camera: Camera3857,
         cog: &CogIndex,
     ) -> Result<Vec<ClipMask>, PlanError> {
-        self.clip_masks_range(camera, cog, 0..self.tiles.len())
-    }
-
-    /// Masks of the manifest tiles in `range` only, so a caller can spread
-    /// clipping of a large view over several bounded steps.
-    pub fn clip_masks_range(
-        &mut self,
-        camera: Camera3857,
-        cog: &CogIndex,
-        range: Range<usize>,
-    ) -> Result<Vec<ClipMask>, PlanError> {
-        let pieces = camera.pieces()?;
-        let points = Cell::new(0);
-        let proj = Projection::for_ifd(cog, self.resolved_ifd, &points)?;
-        if self.tiles.is_empty() {
-            return Ok(Vec::new());
-        }
-        let polar = match cog.epsg() {
-            Some(3413 | 3031) => PolarClip::new(camera, &proj),
-            _ => None,
-        };
-        let utm_northing = match cog.epsg() {
-            Some(32601..=32660) => Some(0.0..=9_330_000.0),
-            Some(32701..=32760) => Some(1_100_000.0..=10_000_000.0),
-            _ => None,
-        };
-        let mut scratch = Scratch::default();
-        let masks = self.tiles[range]
-            .iter()
-            .map(|m| {
-                if m.level == MeshLevel::Fine && m.tile.primary_ifd == self.resolved_ifd {
-                    tile_mask(
-                        m,
-                        &proj,
-                        &pieces,
-                        camera,
-                        polar.as_ref(),
-                        utm_northing.as_ref(),
-                        &mut scratch,
-                    )
-                } else {
-                    ClipMask::Empty
-                }
-            })
-            .collect();
-        self.proj_points += points.get();
+        let (masks, points) = clip_masks(&self.tiles, self.resolved_ifd, camera, cog)?;
+        self.proj_points += points;
         Ok(masks)
     }
+}
+
+/// Camera clip masks of `tiles` (one per tile, in order) resolved at
+/// `resolved_ifd`, plus the checked projections performed. Free of any view,
+/// so a caller can spread clipping of a large manifest over bounded slices.
+pub fn clip_masks(
+    tiles: &[TileMesh],
+    resolved_ifd: u16,
+    camera: Camera3857,
+    cog: &CogIndex,
+) -> Result<(Vec<ClipMask>, u64), PlanError> {
+    let pieces = camera.pieces()?;
+    let points = Cell::new(0);
+    let proj = Projection::for_ifd(cog, resolved_ifd, &points)?;
+    if tiles.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let polar = match cog.epsg() {
+        Some(3413 | 3031) => PolarClip::new(camera, &proj),
+        _ => None,
+    };
+    let utm_northing = match cog.epsg() {
+        Some(32601..=32660) => Some(0.0..=9_330_000.0),
+        Some(32701..=32760) => Some(1_100_000.0..=10_000_000.0),
+        _ => None,
+    };
+    let mut scratch = Scratch::default();
+    let masks = tiles
+        .iter()
+        .map(|m| {
+            if m.level == MeshLevel::Fine && m.tile.primary_ifd == resolved_ifd {
+                tile_mask(
+                    m,
+                    &proj,
+                    &pieces,
+                    camera,
+                    polar.as_ref(),
+                    utm_northing.as_ref(),
+                    &mut scratch,
+                )
+            } else {
+                ClipMask::Empty
+            }
+        })
+        .collect();
+    Ok((masks, points.get()))
 }
 
 // Intersect a native scanline with a triangle once. Within that interval

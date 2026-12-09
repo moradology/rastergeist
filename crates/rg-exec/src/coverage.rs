@@ -477,7 +477,7 @@ mod tests {
     use super::*;
     use rg_core::UnitId;
     use rg_plan::{
-        Camera3857, MeshLevel, MeshVertex, NativeOutput, NativeTileSpec, NativeView, PlanKind,
+        Camera3857, MeshLevel, MeshVertex, NativeOutput, NativeTileSpec, PlanKind,
         PlannedUnit, TileMesh, UnitKind,
     };
 
@@ -515,14 +515,7 @@ mod tests {
         if congruent {
             rects[0] = rects[4];
         }
-        let mut view = NativeView {
-            tiles: vec![],
-            mesh_cells: 1,
-            max_err_micro_px: 0,
-            row_streaming: true,
-            resolved_ifd: 0,
-            proj_points: 0,
-        };
+        let mut tiles = vec![];
         let mut plan = Plan {
             window: Rect::new(0, 0, 100, 100),
             units: vec![],
@@ -544,7 +537,7 @@ mod tests {
                 off_lo: [0.; 2],
                 px: px.map(|v| v as f32),
             };
-            view.tiles.push(TileMesh::from_parts(
+            tiles.push(TileMesh::from_parts(
                 tile,
                 if id == 4 { top_level } else { lower_level },
                 [0.; 2],
@@ -576,7 +569,7 @@ mod tests {
             }
         }
         let dag = OverlapDag::build(
-            &view,
+            &tiles,
             &[0, 0, 0, 0, 1],
             Camera3857 {
                 bounds: [0., 0., 100., 100.],

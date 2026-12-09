@@ -21,8 +21,8 @@ mod grid;
 pub use grid::source_point_to_pixel;
 mod mosaic;
 pub use mosaic::{
-    MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicResidency, MosaicScene, OverlapDag,
-    OverlapDagBuilder, ScreenMask,
+    MosaicFit, MosaicLayout, MosaicMasks, MosaicPlan, MosaicPlanner, MosaicReady, MosaicResidency,
+    MosaicScene, MosaicView, OverlapDag, OverlapDagBuilder, ScreenMask, Step, StepOutcome,
 };
 mod warp;
 use grid::{GeoGrid, SourceGrids, source_grids};

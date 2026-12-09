@@ -19,7 +19,7 @@ use rg_kernel::{
     decode_sample_f64, pack_rgb_rgba8,
 };
 use rg_plan::{
-    ClipMask, InputBinding, MinSimReport, NativeTileMode, OverlapDag, Plan, PlanError, PlanKind,
+    ClipMask, InputBinding, MinSimReport, NativeTileMode, Plan, PlanError, PlanKind,
     ReprojTarget, UnitKind,
 };
 use thiserror::Error;
@@ -403,17 +403,8 @@ impl QueryProgram {
 /// one scene fit ([`rg_plan::MosaicFit`]) or a couple of tiles of masks
 /// ([`rg_plan::MosaicMasks`]), returning `Action::Yield` in between, so no
 /// single poll grows with the number of overlapping scenes.
-/// A fitted mosaic layout, optional finished analytics masks, and optional overlap DAG.
-type MosaicReady = (rg_plan::MosaicLayout, Option<Vec<ClipMask>>, Option<OverlapDag>);
-
 enum StagedView {
-    MosaicFit(rg_plan::MosaicFit),
-    MosaicMasks(rg_plan::MosaicMasks),
-    MosaicOverlap {
-        layout: rg_plan::MosaicLayout,
-        masks: Option<Vec<ClipMask>>,
-        builder: rg_plan::OverlapDagBuilder,
-    },
+    Mosaic(rg_plan::MosaicPlanner),
     Camera(rg_plan::NativeView),
 }
 
@@ -1124,7 +1115,7 @@ impl Engine {
             if self.pending_meta_sources.is_empty()
                 && self.query.as_ref().is_some_and(|q| q.failed.is_none())
             {
-                self.prepare_plan();
+                self.prepare_plan(1);
             }
             // A staged (geometry-only) query adopts in-flight ranges once its
             // plan exists, on the poll after its manifest.
@@ -1471,9 +1462,10 @@ impl Engine {
         }
     }
 
-    /// One planning step. Returns its work units (native pixels touched), so a
-    /// poll budget bounds staged planning the way it bounds decoding.
-    fn prepare_plan(&mut self) -> u64 {
+    /// Planning steps worth up to `budget` work units. Returns the units spent
+    /// (native pixels touched), so a poll budget bounds staged planning the way
+    /// it bounds decoding.
+    fn prepare_plan(&mut self, budget: u64) -> u64 {
         let Some(q) = self.query.as_mut() else { return 0 };
         let mut manifest = None;
         let mut step_cost = 0u64;
@@ -1500,117 +1492,52 @@ impl Engine {
                         ..
                     }]) if scale.get() == 1. && add_offset.get() == 0.
                 );
-                // One bounded step per call: one scene fit, then (with analytics)
-                // a couple of tiles of masks, then the schedule. An unfinished
-                // step parks its state in `q.staged` and the poll yields.
-                let ready: Result<Option<MosaicReady>, PlanError> = 'step: {
-                    match q.staged.take() {
-                        Some(StagedView::MosaicOverlap {
-                            layout,
-                            masks,
-                            mut builder,
-                        }) => {
-                            // Charge a full poll slice so every overlap batch yields cleanly.
-                            step_cost = 1_000_000;
-                            if builder.advance(&layout.view) {
-                                let dag = builder.finish();
-                                Ok(Some((layout, masks, dag)))
-                            } else {
-                                q.staged = Some(StagedView::MosaicOverlap {
-                                    layout,
-                                    masks,
-                                    builder,
-                                });
-                                Ok(None)
-                            }
-                        }
-                        Some(StagedView::MosaicMasks(mut job)) => {
-                            let advanced = job.advance(&self.sources, scenes);
-                            step_cost = job.last_step_cost();
-                            match advanced {
-                                Err(e) => Err(e),
-                                Ok(false) => {
-                                    q.staged = Some(StagedView::MosaicMasks(job));
-                                    Ok(None)
-                                }
-                                Ok(true) => {
-                                    let (layout, masks) = job.finish();
-                                    if q.output.format == PixelFormat::R32ui {
-                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
-                                            &layout.view,
-                                            &layout.scene_ids,
-                                            *camera,
-                                        ) {
-                                            q.staged = Some(StagedView::MosaicOverlap {
-                                                layout,
-                                                masks: Some(masks),
-                                                builder,
-                                            });
-                                            break 'step Ok(None);
-                                        }
-                                    }
-                                    Ok(Some((layout, Some(masks), None)))
-                                }
-                            }
-                        }
-                        staged => {
-                            let mut fit = match staged {
-                                Some(StagedView::MosaicFit(fit)) => fit,
-                                _ => match rg_plan::MosaicFit::new(
-                                    scenes,
-                                    *camera,
-                                    self.native_gpu_bytes,
-                                    identity,
-                                ) {
-                                    Ok(fit) => fit,
-                                    Err(e) => break 'step Err(e),
-                                },
-                            };
-                            let advanced = fit.advance(&self.sources, scenes, have);
-                            step_cost = fit.last_step_cost();
-                            match advanced {
-                                Err(e) => Err(e),
-                                Ok(false) => {
-                                    q.staged = Some(StagedView::MosaicFit(fit));
-                                    Ok(None)
-                                }
-                                Ok(true) => {
-                                    let layout = fit.finish();
-                                    self.native_stats.observe_view(&layout.view);
-                                    manifest =
-                                        Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
-                                    if *analytics {
-                                        // Publish the geometry now; masks follow in later polls.
-                                        rg_plan::MosaicMasks::new(layout, *camera, &self.sources, scenes)
-                                            .map(|job| {
-                                                q.staged = Some(StagedView::MosaicMasks(job));
-                                                None
-                                            })
-                                    } else if q.output.format == PixelFormat::R32ui {
-                                        if let Some(builder) = rg_plan::OverlapDagBuilder::new(
-                                            &layout.view,
-                                            &layout.scene_ids,
-                                            *camera,
-                                        ) {
-                                            q.staged = Some(StagedView::MosaicOverlap {
-                                                layout,
-                                                masks: None,
-                                                builder,
-                                            });
-                                            Ok(None)
-                                        } else {
-                                            Ok(Some((layout, None, None)))
-                                        }
-                                    } else {
-                                        Ok(Some((layout, None, None)))
-                                    }
-                                }
-                            }
-                        }
+                // Budgeted steps: one scene fit, then (with analytics) a couple
+                // of tiles of masks, then the overlap DAG. An unfinished step
+                // parks the planner in `q.staged` and the poll yields.
+                let ready: Result<Option<rg_plan::MosaicReady>, PlanError> = 'step: {
+                    let mut planner = match q.staged.take() {
+                        Some(StagedView::Mosaic(planner)) => planner,
+                        _ => match rg_plan::MosaicPlanner::new(
+                            scenes,
+                            *camera,
+                            self.native_gpu_bytes,
+                            identity,
+                            *analytics,
+                            q.output.format == PixelFormat::R32ui,
+                        ) {
+                            Ok(planner) => planner,
+                            Err(e) => break 'step Err(e),
+                        },
+                    };
+                    let outcome = match planner.step(&self.sources, scenes, have, budget) {
+                        Ok(outcome) => outcome,
+                        Err(e) => break 'step Err(e),
+                    };
+                    step_cost = outcome.cost;
+                    if outcome.fitted {
+                        // Publish the geometry now; later steps plan the rest.
+                        let layout = outcome
+                            .ready
+                            .as_ref()
+                            .map(|r| &r.layout)
+                            .or_else(|| planner.layout())
+                            .expect("a fitted mosaic has a layout");
+                        self.native_stats.observe_view(&layout.view);
+                        manifest = Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
                     }
+                    if outcome.ready.is_none() {
+                        q.staged = Some(StagedView::Mosaic(planner));
+                    }
+                    Ok(outcome.ready)
                 };
                 ready.and_then(|ready| {
-                    let Some((layout, masks, dag)) = ready else {
+                    let Some(rg_plan::MosaicReady {
+                        layout,
+                        masks,
+                        overlap: dag,
+                    }) = ready
+                    else {
                         return Ok(None);
                     };
                     let program = q.program.scalar().expect("mosaics are scalar-only");
@@ -2089,7 +2016,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|q| q.plan.is_none() && q.pending_view.is_none())
         {
-            let cost = self.prepare_plan();
+            let cost = self.prepare_plan(remaining);
             if let Some(q) = self.query.as_mut()
                 && let Some(err) = q.failed.take()
             {

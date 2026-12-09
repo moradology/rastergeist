@@ -9,6 +9,7 @@ mod clip;
 mod occlusion;
 mod polar_clip;
 pub use clip::{ClipMask, ClipRows};
+pub(crate) use clip::clip_masks;
 pub(crate) use occlusion::{Occluder, exclude_occluded};
 #[cfg(test)]
 pub(crate) use occlusion::{exclude_occluded_reference, footprint_bounds};
@@ -1035,6 +1036,18 @@ fn level_meshes(
 }
 
 impl NativeView {
+    /// A view with no tiles, resolved to the finest IFD.
+    pub fn empty() -> Self {
+        Self {
+            tiles: vec![],
+            mesh_cells: 0,
+            max_err_micro_px: 0,
+            row_streaming: true,
+            resolved_ifd: 0,
+            proj_points: 0,
+        }
+    }
+
     /// Number the tiles of an assembled manifest in painter order.
     pub(super) fn assign_tile_ids(&mut self) {
         for (id, mesh) in self.tiles.iter_mut().enumerate() {
@@ -1047,83 +1060,96 @@ impl NativeView {
     /// tile-local u16 indices. Record offsets count vertices and indices
     /// respectively. Bounds are relative to the f64 tile origin.
     pub fn pack(&self) -> Vec<u8> {
-        self.pack_records(None)
+        pack_records(
+            &self.tiles,
+            PackHeader {
+                mesh_cells: self.mesh_cells,
+                max_err_micro_px: self.max_err_micro_px,
+                row_streaming: self.row_streaming,
+                resolved_ifd: self.resolved_ifd,
+            },
+            None,
+        )
     }
+}
 
-    /// Mosaic v2 prepends a magic and version to the header above and appends
-    /// a painter scene index to each tile record (84 bytes). The level word has
-    /// the same meaning in both formats.
-    pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
-        assert_eq!(scenes.len(), self.tiles.len());
-        self.pack_records(Some(scenes))
+/// Wire header of a manifest; `resolved_ifd` is 0 for a merged mosaic.
+pub(crate) struct PackHeader {
+    pub mesh_cells: u32,
+    pub max_err_micro_px: u32,
+    pub row_streaming: bool,
+    pub resolved_ifd: u16,
+}
+
+pub(crate) fn pack_records(
+    tiles: &[TileMesh],
+    header: PackHeader,
+    scenes: Option<&[usize]>,
+) -> Vec<u8> {
+    let mut out = vec![];
+    if scenes.is_some() {
+        out.extend(MOSAIC_MAGIC.to_le_bytes());
+        out.extend(2_u32.to_le_bytes());
     }
-
-    fn pack_records(&self, scenes: Option<&[usize]>) -> Vec<u8> {
-        let mut out = vec![];
-        if scenes.is_some() {
-            out.extend(MOSAIC_MAGIC.to_le_bytes());
-            out.extend(2_u32.to_le_bytes());
-        }
-        let mut vert_start = 0;
-        let mut idx_start = 0;
+    let mut vert_start = 0;
+    let mut idx_start = 0;
+    for v in [
+        tiles.len() as u32,
+        header.mesh_cells,
+        header.max_err_micro_px,
+        header.row_streaming as u32,
+        u32::from(header.resolved_ifd),
+        tiles.iter().map(|m| m.vertices.len() as u32).sum(),
+    ] {
+        out.extend(v.to_le_bytes());
+    }
+    for (i, m) in tiles.iter().enumerate() {
+        let t = m.tile;
         for v in [
-            self.tiles.len() as u32,
-            self.mesh_cells,
-            self.max_err_micro_px,
-            self.row_streaming as u32,
-            u32::from(self.resolved_ifd),
-            self.tiles.iter().map(|m| m.vertices.len() as u32).sum(),
+            t.tile_id,
+            u32::from(t.primary_ifd),
+            t.tx,
+            t.ty,
+            t.valid_rect.width(),
+            t.valid_rect.height(),
         ] {
             out.extend(v.to_le_bytes());
         }
-        for (i, m) in self.tiles.iter().enumerate() {
-            let t = m.tile;
-            for v in [
-                t.tile_id,
-                u32::from(t.primary_ifd),
-                t.tx,
-                t.ty,
-                t.valid_rect.width(),
-                t.valid_rect.height(),
-            ] {
-                out.extend(v.to_le_bytes());
-            }
-            for v in m.origin {
-                out.extend(v.to_le_bytes());
-            }
-            for v in [
-                vert_start,
-                m.vertices.len() as u32,
-                idx_start,
-                m.indices.len() as u32,
-            ] {
-                out.extend(v.to_le_bytes());
-            }
-            for v in m.bounds {
-                out.extend(v.to_le_bytes());
-            }
-            out.extend((m.level as u32).to_le_bytes());
-            out.extend(m.topology.to_wire().to_le_bytes());
-            if let Some(ids) = scenes {
-                out.extend((ids[i] as u32).to_le_bytes());
-            }
-            vert_start += m.vertices.len() as u32;
-            idx_start += m.indices.len() as u32;
+        for v in m.origin {
+            out.extend(v.to_le_bytes());
         }
-        for m in &self.tiles {
-            for v in &m.vertices {
-                for word in v.off_hi.into_iter().chain(v.off_lo).chain(v.px) {
-                    out.extend(word.to_le_bytes());
-                }
-            }
+        for v in [
+            vert_start,
+            m.vertices.len() as u32,
+            idx_start,
+            m.indices.len() as u32,
+        ] {
+            out.extend(v.to_le_bytes());
         }
-        for m in &self.tiles {
-            for v in &m.indices {
-                out.extend(v.to_le_bytes());
-            }
+        for v in m.bounds {
+            out.extend(v.to_le_bytes());
         }
-        out
+        out.extend((m.level as u32).to_le_bytes());
+        out.extend(m.topology.to_wire().to_le_bytes());
+        if let Some(ids) = scenes {
+            out.extend((ids[i] as u32).to_le_bytes());
+        }
+        vert_start += m.vertices.len() as u32;
+        idx_start += m.indices.len() as u32;
     }
+    for m in tiles {
+        for v in &m.vertices {
+            for word in v.off_hi.into_iter().chain(v.off_lo).chain(v.px) {
+                out.extend(word.to_le_bytes());
+            }
+        }
+    }
+    for m in tiles {
+        for v in &m.indices {
+            out.extend(v.to_le_bytes());
+        }
+    }
+    out
 }
 
 #[cfg(test)]

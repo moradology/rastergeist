@@ -4,6 +4,7 @@ use rg_core::mercator::{Bounds, EMPTY, WORLD, extend, touches};
 mod overlap;
 pub use overlap::{OverlapDag, OverlapDagBuilder, ScreenMask};
 use std::collections::VecDeque;
+use std::ops::Range;
 
 /// One scene in bottom-to-top painter order. Bounds, when supplied by a catalog,
 /// must enclose the entire scene in EPSG:3857 (unwrapped X at the dateline).
@@ -24,10 +25,49 @@ impl MosaicScene {
 
 pub struct MosaicPlan {
     pub plan: Plan,
-    pub view: NativeView,
+    pub view: MosaicView,
     pub scene_ids: Vec<usize>,
     pub coarse_units: usize,
     pub overlap: Option<OverlapDag>,
+}
+
+/// The merged manifest of every visible scene in painter order. Unlike a
+/// single-scene [`NativeView`] it has no resolved IFD: each scene resolves its
+/// own ([`MosaicLayout::resolved`]), and the wire header carries zero.
+pub struct MosaicView {
+    pub tiles: Vec<TileMesh>,
+    pub mesh_cells: u32,
+    pub max_err_micro_px: u32,
+    pub row_streaming: bool,
+    pub proj_points: u64,
+}
+
+impl MosaicView {
+    fn empty() -> Self {
+        Self {
+            tiles: vec![],
+            mesh_cells: 0,
+            max_err_micro_px: 0,
+            row_streaming: true,
+            proj_points: 0,
+        }
+    }
+
+    /// Mosaic v2 manifest: a magic and version before the single-view header
+    /// and a painter scene index appended to each tile record (84 bytes).
+    pub fn pack_scenes(&self, scenes: &[usize]) -> Vec<u8> {
+        assert_eq!(scenes.len(), self.tiles.len());
+        camera::pack_records(
+            &self.tiles,
+            camera::PackHeader {
+                mesh_cells: self.mesh_cells,
+                max_err_micro_px: self.max_err_micro_px,
+                row_streaming: self.row_streaming,
+                resolved_ifd: 0,
+            },
+            Some(scenes),
+        )
+    }
 }
 
 fn opaque(cog: &CogIndex) -> bool {
@@ -365,16 +405,25 @@ fn build_scene(
 }
 
 enum FitStage {
-    /// Building the initial views top-down; `views` is top-first.
-    Initial,
+    /// Building the initial views top-down; `top_first` is top-first.
+    Initial { top_first: Vec<SceneView> },
     /// Repairing scale ceilings and the GPU budget; `views` is in painter order.
     /// `cascade` holds lower layers still to re-evaluate after an opaque
     /// footprint changed (popped from the back, i.e. top-down).
     Repair {
+        views: Vec<SceneView>,
         last: Vec<usize>,
         cascade: Vec<usize>,
     },
-    Done,
+    /// The layout was handed out by [`MosaicFit::advance`].
+    Finished,
+}
+
+/// Progress of one bounded [`MosaicFit::advance`]. A layout exists only in
+/// `Done`, so a partially fitted mosaic is unrepresentable.
+pub enum Step {
+    Pending,
+    Done(MosaicLayout),
 }
 
 /// Resumable mosaic geometry fit. Each [`MosaicFit::advance`] performs at
@@ -387,7 +436,6 @@ pub struct MosaicFit {
     identity_band: bool,
     /// Visible physical layers in painter order (last occurrence of equal bindings).
     visible_ids: Vec<usize>,
-    views: Vec<SceneView>,
     stage: FitStage,
     /// Scene view builds performed so far (telemetry and tests).
     pub steps: usize,
@@ -417,21 +465,12 @@ impl MosaicFit {
         }
         let mut visible_ids: Vec<_> = last_occurrence.into_values().collect();
         visible_ids.sort_unstable();
-        let stage = if visible_ids.is_empty() {
-            FitStage::Repair {
-                last: Vec::new(),
-                cascade: Vec::new(),
-            }
-        } else {
-            FitStage::Initial
-        };
         Ok(Self {
             camera,
             gpu,
             identity_band,
             visible_ids,
-            views: Vec::new(),
-            stage,
+            stage: FitStage::Initial { top_first: Vec::new() },
             steps: 0,
             last_cost: 0,
         })
@@ -443,19 +482,15 @@ impl MosaicFit {
         self.last_cost
     }
 
-    /// Whether the fit is complete (call [`MosaicFit::finish`]).
-    pub fn is_done(&self) -> bool {
-        matches!(self.stage, FitStage::Done)
-    }
-
-    /// Perform one bounded step: at most one scene view build. Returns true
-    /// once the fit is complete.
+    /// Perform one bounded step: at most one scene view build. Returns the
+    /// finished layout once the fit is complete (immediately for a mosaic with
+    /// no visible scene). Must not be called again after `Done`.
     pub fn advance(
         &mut self,
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
         have: &MosaicResidency,
-    ) -> Result<bool, PlanError> {
+    ) -> Result<Step, PlanError> {
         let (camera, gpu, identity) = (self.camera, self.gpu, self.identity_band);
         let bottom = self.visible_ids.first().copied().unwrap_or(usize::MAX);
         let build = |id: usize, ranks: (usize, usize), upper: &[SceneView]| {
@@ -463,37 +498,45 @@ impl MosaicFit {
         };
         self.last_cost = 1;
         match &mut self.stage {
-            FitStage::Done => Ok(true),
+            FitStage::Finished => panic!("MosaicFit::advance after Done"),
+            FitStage::Initial { .. } if self.visible_ids.is_empty() => {
+                self.stage = FitStage::Finished;
+                Ok(Step::Done(assemble(Vec::new())))
+            }
             // The top layer establishes coverage before lower levels are tested
             // against the GPU cap. Fully hidden tiles need no texture or mesh storage.
-            FitStage::Initial => {
-                let id = self.visible_ids[self.visible_ids.len() - 1 - self.views.len()];
-                let view = build(id, (0, usize::MAX), &self.views)?;
+            FitStage::Initial { top_first } => {
+                let id = self.visible_ids[self.visible_ids.len() - 1 - top_first.len()];
+                let view = build(id, (0, usize::MAX), top_first)?;
                 self.last_cost = tiles_area(&view.view.tiles);
-                self.views.push(view);
+                top_first.push(view);
                 self.steps += 1;
-                if self.views.len() == self.visible_ids.len() {
-                    self.views.reverse();
+                if top_first.len() == self.visible_ids.len() {
+                    let views: Vec<_> = std::mem::take(top_first).into_iter().rev().collect();
                     // Keep established scale ceilings when a change in tessellation shifts
                     // a footprint by a fraction of a pixel. Each repair then tightens a
                     // ceiling or advances a rank, including across missing overview levels.
-                    let last = self.views.iter().map(|s| s.scales.len() - 1).collect();
+                    let last = views.iter().map(|s| s.scales.len() - 1).collect();
                     self.stage = FitStage::Repair {
+                        views,
                         last,
                         cascade: Vec::new(),
                     };
                 }
-                Ok(false)
+                Ok(Step::Pending)
             }
-            FitStage::Repair { last, cascade } => {
-                let views = &mut self.views;
+            FitStage::Repair {
+                views,
+                last,
+                cascade,
+            } => {
                 // A changed opaque footprint can expose or hide tiles at any lower
                 // layer. Re-evaluate them in painter order at the selected ranks.
                 if let Some(j) = cascade.pop() {
                     views[j] = build(views[j].id, (views[j].rank, last[j]), &views[j + 1..])?;
                     self.last_cost = tiles_area(&views[j].view.tiles);
                     self.steps += 1;
-                    return Ok(false);
+                    return Ok(Step::Pending);
                 }
                 let adjacent: Vec<Vec<usize>> = views
                     .iter()
@@ -535,8 +578,9 @@ impl MosaicFit {
                     .filter(|&i| adjacent[i].iter().any(|&j| scale(j) > 2. * scale(i)))
                     .min_by(|&i, &j| scale(i).total_cmp(&scale(j)));
                 if too_coarse.is_none() && behind.is_none() && costs.iter().sum::<u64>() <= gpu {
-                    self.stage = FitStage::Done;
-                    return Ok(true);
+                    let views = std::mem::take(views);
+                    self.stage = FitStage::Finished;
+                    return Ok(Step::Done(assemble(views)));
                 }
                 // Repair initial scale differences first. Under pressure prefer a
                 // single-level change; if both neighbours lack an intermediate IFD,
@@ -569,39 +613,33 @@ impl MosaicFit {
                 if was_opaque || views[i].coverage.is_some() {
                     *cascade = (0..i).collect();
                 }
-                Ok(false)
+                Ok(Step::Pending)
             }
         }
     }
+}
 
-    /// Assemble the fitted views into one painter-ordered layout.
-    pub fn finish(self) -> MosaicLayout {
-        debug_assert!(self.is_done());
-        let mut view = NativeView {
-            tiles: vec![],
-            mesh_cells: 0,
-            max_err_micro_px: 0,
-            row_streaming: true,
-            resolved_ifd: 0,
-            proj_points: 0,
-        };
-        let mut scene_ids = Vec::new();
-        let mut resolved = BTreeMap::new();
-        for SceneView { id, view: v, .. } in self.views {
-            view.proj_points += v.proj_points;
-            view.max_err_micro_px = view.max_err_micro_px.max(v.max_err_micro_px);
-            view.row_streaming &= v.row_streaming;
-            view.mesh_cells = view.mesh_cells.max(v.mesh_cells);
-            resolved.insert(id, v.resolved_ifd);
-            scene_ids.resize(scene_ids.len() + v.tiles.len(), id);
-            view.tiles.extend(v.tiles);
-        }
-        view.assign_tile_ids();
-        MosaicLayout {
-            view,
-            scene_ids,
-            resolved,
-        }
+/// Assemble the fitted views (painter order) into one layout.
+fn assemble(views: Vec<SceneView>) -> MosaicLayout {
+    let mut view = MosaicView::empty();
+    let mut scene_ids = Vec::new();
+    let mut resolved = BTreeMap::new();
+    for SceneView { id, view: v, .. } in views {
+        view.proj_points += v.proj_points;
+        view.max_err_micro_px = view.max_err_micro_px.max(v.max_err_micro_px);
+        view.row_streaming &= v.row_streaming;
+        view.mesh_cells = view.mesh_cells.max(v.mesh_cells);
+        resolved.insert(id, v.resolved_ifd);
+        scene_ids.resize(scene_ids.len() + v.tiles.len(), id);
+        view.tiles.extend(v.tiles);
+    }
+    for (id, mesh) in view.tiles.iter_mut().enumerate() {
+        mesh.tile.tile_id = id as u32;
+    }
+    MosaicLayout {
+        view,
+        scene_ids,
+        resolved,
     }
 }
 
@@ -617,7 +655,7 @@ type ExcludeOccluded = fn(
 
 /// Viewport geometry for every visible scene, in painter order.
 pub struct MosaicLayout {
-    pub view: NativeView,
+    pub view: MosaicView,
     /// Painter index of each manifest tile.
     pub scene_ids: Vec<usize>,
     /// Resolved fine IFD of each visible scene.
@@ -651,32 +689,11 @@ impl MosaicLayout {
         scenes: &[MosaicScene],
         exclude: ExcludeOccluded,
     ) -> Result<Vec<ClipMask>, PlanError> {
-        let layout = std::mem::replace(
-            self,
-            MosaicLayout {
-                view: NativeView {
-                    tiles: vec![],
-                    mesh_cells: 0,
-                    max_err_micro_px: 0,
-                    row_streaming: true,
-                    resolved_ifd: 0,
-                    proj_points: 0,
-                },
-                scene_ids: vec![],
-                resolved: BTreeMap::new(),
-            },
-        );
-        let mut job = MosaicMasks::with(layout, camera, sources, scenes, exclude)?;
-        let done = loop {
-            match job.advance(sources, scenes) {
-                Ok(true) => break Ok(()),
-                Ok(false) => {}
-                Err(e) => break Err(e),
-            }
-        };
-        let (layout, masks) = job.finish();
-        *self = layout;
-        done.map(|()| masks)
+        let mut job = MosaicMasks::with(self, camera, sources, scenes, exclude)?;
+        while !job.advance(self, sources, scenes)? {}
+        let (masks, proj_points) = job.finish();
+        self.view.proj_points += proj_points;
+        Ok(masks)
     }
 
     pub fn build(
@@ -688,8 +705,11 @@ impl MosaicLayout {
         have: &MosaicResidency,
     ) -> Result<Self, PlanError> {
         let mut fit = MosaicFit::new(scenes, camera, gpu, identity_band)?;
-        while !fit.advance(sources, scenes, have)? {}
-        Ok(fit.finish())
+        loop {
+            if let Step::Done(layout) = fit.advance(sources, scenes, have)? {
+                return Ok(layout);
+            }
+        }
     }
 
     /// Admission order: every scene's coarse stage first, then fine tiles,
@@ -747,26 +767,29 @@ impl MosaicLayout {
 /// Tiles whose camera clip and occlusion are computed per [`MosaicMasks::advance`].
 const MASK_TILES_PER_STEP: usize = 2;
 
-/// Resumable analytics mask construction for a published layout. Each step
-/// clips and occlusion-tests at most [`MASK_TILES_PER_STEP`] tiles, so mask
-/// work for many overlapping scenes never monopolises one poll. Results are
-/// identical to [`MosaicLayout::clip_masks`], which is implemented on top of it.
+/// Resumable analytics mask construction for a published layout. The layout
+/// stays with the caller and is lent to every step, so nothing is moved out
+/// of it and nothing needs restoring on error. Each step clips and
+/// occlusion-tests at most [`MASK_TILES_PER_STEP`] tiles, so mask work for
+/// many overlapping scenes never monopolises one poll. Results are identical
+/// to [`MosaicLayout::clip_masks`], which is implemented on top of it.
 pub struct MosaicMasks {
-    layout: MosaicLayout,
     camera: Camera3857,
-    /// Tiles grouped by painter scene, in manifest order.
-    parts: Vec<(usize, Vec<TileMesh>)>,
+    /// Painter scene and manifest tile range of each run of tiles.
+    groups: Vec<(usize, Range<usize>)>,
     occluders: Vec<Option<camera::Occluder>>,
     group: usize,
     tile: usize,
     masks: Vec<ClipMask>,
+    total: usize,
+    proj_points: u64,
     exclude: ExcludeOccluded,
     last_cost: u64,
 }
 
 impl MosaicMasks {
     pub fn new(
-        layout: MosaicLayout,
+        layout: &MosaicLayout,
         camera: Camera3857,
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
@@ -775,46 +798,41 @@ impl MosaicMasks {
     }
 
     fn with(
-        mut layout: MosaicLayout,
+        layout: &MosaicLayout,
         camera: Camera3857,
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
         exclude: ExcludeOccluded,
     ) -> Result<Self, PlanError> {
-        let mut parts: Vec<(usize, Vec<TileMesh>)> = Vec::new();
-        for (mesh, &id) in std::mem::take(&mut layout.view.tiles).into_iter().zip(&layout.scene_ids) {
-            if parts.last().is_none_or(|(last, _)| *last != id) {
-                parts.push((id, Vec::new()));
+        let mut groups: Vec<(usize, Range<usize>)> = Vec::new();
+        for (i, &id) in layout.scene_ids.iter().enumerate() {
+            match groups.last_mut() {
+                Some((last, range)) if *last == id => range.end = i + 1,
+                _ => groups.push((id, i..i + 1)),
             }
-            parts.last_mut().unwrap().1.push(mesh);
         }
-        let occluders = parts
+        let occluders = groups
             .iter()
-            .map(|(id, tiles)| {
-                camera::Occluder::new(&sources[&scenes[*id].inputs[0].source], tiles, camera)
+            .map(|(id, range)| {
+                camera::Occluder::new(
+                    &sources[&scenes[*id].inputs[0].source],
+                    &layout.view.tiles[range.clone()],
+                    camera,
+                )
             })
-            .collect::<Result<Vec<_>, _>>();
-        let masks = Vec::with_capacity(layout.scene_ids.len());
-        let mut job = Self {
-            layout,
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             camera,
-            parts,
-            occluders: Vec::new(),
+            groups,
+            occluders,
             group: 0,
             tile: 0,
-            masks,
+            masks: Vec::with_capacity(layout.scene_ids.len()),
+            total: layout.scene_ids.len(),
+            proj_points: 0,
             exclude,
             last_cost: 0,
-        };
-        match occluders {
-            Ok(o) => job.occluders = o,
-            Err(e) => {
-                // Hand the tiles back before reporting the error.
-                job.restore();
-                return Err(e);
-            }
-        }
-        Ok(job)
+        })
     }
 
     /// Work units (native pixels of the clipped tiles) of the last step.
@@ -824,63 +842,211 @@ impl MosaicMasks {
 
     /// Masks completed so far, in manifest tile order.
     pub fn progress(&self) -> (usize, usize) {
-        (self.masks.len(), self.layout.scene_ids.len())
+        (self.masks.len(), self.total)
     }
 
-    /// Clip at most [`MASK_TILES_PER_STEP`] tiles. Returns true when complete.
+    /// Clip at most [`MASK_TILES_PER_STEP`] tiles of `layout`. Returns true
+    /// when complete.
     pub fn advance(
         &mut self,
+        layout: &MosaicLayout,
         sources: &BTreeMap<SourceId, CogIndex>,
         scenes: &[MosaicScene],
     ) -> Result<bool, PlanError> {
-        while self.group < self.parts.len() && self.tile >= self.parts[self.group].1.len() {
+        while self.group < self.groups.len() && self.tile >= self.groups[self.group].1.len() {
             self.group += 1;
             self.tile = 0;
         }
         self.last_cost = 1;
-        let Some((id, tiles)) = self.parts.get_mut(self.group) else {
+        let Some((id, range)) = self.groups.get(self.group) else {
             return Ok(true);
         };
-        let id = *id;
+        let (id, group_len) = (*id, range.len());
+        let tiles = &layout.view.tiles[range.clone()];
         let cog = &sources[&scenes[id].inputs[0].source];
         let uppers: Vec<_> = self.occluders[self.group + 1..].iter().flatten().collect();
-        let mut view = NativeView {
-            tiles: std::mem::take(tiles),
-            mesh_cells: 0,
-            max_err_micro_px: 0,
-            row_streaming: true,
-            resolved_ifd: self.layout.resolved[&id],
-            proj_points: 0,
-        };
-        let range = self.tile..(self.tile + MASK_TILES_PER_STEP).min(view.tiles.len());
-        let step = view
-            .clip_masks_range(self.camera, cog, range.clone())
-            .and_then(|scene| {
-                scene
-                    .into_iter()
-                    .zip(&view.tiles[range.clone()])
-                    .map(|(mask, mesh)| (self.exclude)(mask, mesh, cog, view.resolved_ifd, self.camera, &uppers))
-                    .collect::<Result<Vec<_>, _>>()
-            });
-        self.layout.view.proj_points += view.proj_points;
-        self.last_cost = tiles_area(&view.tiles[range.clone()]);
-        self.parts[self.group].1 = view.tiles;
-        self.masks.extend(step?);
-        self.tile = range.end;
-        Ok(self.group == self.parts.len() - 1 && self.tile >= self.parts[self.group].1.len())
+        let step = self.tile..(self.tile + MASK_TILES_PER_STEP).min(group_len);
+        let resolved_ifd = layout.resolved[&id];
+        let (scene, points) = camera::clip_masks(&tiles[step.clone()], resolved_ifd, self.camera, cog)?;
+        self.proj_points += points;
+        self.last_cost = tiles_area(&tiles[step.clone()]);
+        for (mask, mesh) in scene.into_iter().zip(&tiles[step.clone()]) {
+            self.masks
+                .push((self.exclude)(mask, mesh, cog, resolved_ifd, self.camera, &uppers)?);
+        }
+        self.tile = step.end;
+        Ok(self.group == self.groups.len() - 1 && self.tile >= group_len)
     }
 
-    fn restore(&mut self) {
-        self.layout.view.tiles = std::mem::take(&mut self.parts)
-            .into_iter()
-            .flat_map(|(_, tiles)| tiles)
-            .collect();
+    /// The masks built so far and the checked projections they cost.
+    pub fn finish(self) -> (Vec<ClipMask>, u64) {
+        (self.masks, self.proj_points)
+    }
+}
+
+/// A fitted mosaic with its optional analytics masks and overlap DAG.
+pub struct MosaicReady {
+    pub layout: MosaicLayout,
+    pub masks: Option<Vec<ClipMask>>,
+    pub overlap: Option<OverlapDag>,
+}
+
+/// Result of one [`MosaicPlanner::step`].
+pub struct StepOutcome {
+    /// Work units spent (native pixels touched, at least one per unit of work).
+    pub cost: u64,
+    /// The geometry was fitted during this step. Its layout is in `ready`, or
+    /// still lent by [`MosaicPlanner::layout`], so the host can publish it.
+    pub fitted: bool,
+    /// Set once planning is complete; the planner is then finished.
+    pub ready: Option<MosaicReady>,
+}
+
+enum PlannerStage {
+    Fit(MosaicFit),
+    Masks {
+        layout: MosaicLayout,
+        job: MosaicMasks,
+    },
+    Overlap {
+        layout: MosaicLayout,
+        masks: Option<Vec<ClipMask>>,
+        builder: OverlapDagBuilder,
+    },
+    Finished,
+}
+
+/// Budgeted Fit -> Masks -> Overlap state machine of a mosaic query. Hosts
+/// own only the caches that consume its result.
+pub struct MosaicPlanner {
+    camera: Camera3857,
+    stage: PlannerStage,
+    /// Build analytics masks after the fit.
+    analytics: bool,
+    /// Build the overlap DAG (R32UI output) after the fit and masks.
+    overlap: bool,
+}
+
+/// Charge of one overlap batch: a full poll slice, so every batch yields cleanly.
+const OVERLAP_STEP_COST: u64 = 1_000_000;
+
+impl MosaicPlanner {
+    pub fn new(
+        scenes: &[MosaicScene],
+        camera: Camera3857,
+        gpu: u64,
+        identity_band: bool,
+        analytics: bool,
+        overlap: bool,
+    ) -> Result<Self, PlanError> {
+        Ok(Self {
+            camera,
+            stage: PlannerStage::Fit(MosaicFit::new(scenes, camera, gpu, identity_band)?),
+            analytics,
+            overlap,
+        })
     }
 
-    /// The layout (tiles restored) and the masks built so far.
-    pub fn finish(mut self) -> (MosaicLayout, Vec<ClipMask>) {
-        self.restore();
-        (self.layout, self.masks)
+    /// The fitted layout while planning continues past the fit.
+    pub fn layout(&self) -> Option<&MosaicLayout> {
+        match &self.stage {
+            PlannerStage::Masks { layout, .. } | PlannerStage::Overlap { layout, .. } => {
+                Some(layout)
+            }
+            _ => None,
+        }
+    }
+
+    /// Perform bounded units of work (one scene fit, a couple of tiles of
+    /// masks or one overlap batch each) until `budget` work units are spent,
+    /// the geometry has been fitted (so the host can publish it before
+    /// anything else) or planning is complete. At least one unit runs. After
+    /// an error or `ready` the planner is finished and must not be stepped.
+    pub fn step(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        have: &MosaicResidency,
+        budget: u64,
+    ) -> Result<StepOutcome, PlanError> {
+        let mut cost = 0u64;
+        loop {
+            let (unit, fitted, ready) = self.unit(sources, scenes, have)?;
+            cost = cost.saturating_add(unit.max(1));
+            if fitted || ready.is_some() || cost >= budget {
+                return Ok(StepOutcome { cost, fitted, ready });
+            }
+        }
+    }
+
+    fn unit(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        scenes: &[MosaicScene],
+        have: &MosaicResidency,
+    ) -> Result<(u64, bool, Option<MosaicReady>), PlanError> {
+        match std::mem::replace(&mut self.stage, PlannerStage::Finished) {
+            PlannerStage::Finished => panic!("MosaicPlanner::step after completion"),
+            PlannerStage::Fit(mut fit) => {
+                let advanced = fit.advance(sources, scenes, have)?;
+                let cost = fit.last_step_cost();
+                match advanced {
+                    Step::Pending => {
+                        self.stage = PlannerStage::Fit(fit);
+                        Ok((cost, false, None))
+                    }
+                    Step::Done(layout) if self.analytics => {
+                        // Geometry is published now; masks follow in later steps.
+                        let job = MosaicMasks::new(&layout, self.camera, sources, scenes)?;
+                        self.stage = PlannerStage::Masks { layout, job };
+                        Ok((cost, true, None))
+                    }
+                    Step::Done(layout) => Ok((cost, true, self.after_masks(layout, None))),
+                }
+            }
+            PlannerStage::Masks { mut layout, mut job } => {
+                let done = job.advance(&layout, sources, scenes)?;
+                let cost = job.last_step_cost();
+                if !done {
+                    self.stage = PlannerStage::Masks { layout, job };
+                    return Ok((cost, false, None));
+                }
+                let (masks, proj_points) = job.finish();
+                // Clipping adds its checked projections to the view's count.
+                layout.view.proj_points += proj_points;
+                Ok((cost, false, self.after_masks(layout, Some(masks))))
+            }
+            PlannerStage::Overlap {
+                layout,
+                masks,
+                mut builder,
+            } => {
+                if builder.advance(&layout.view.tiles) {
+                    let overlap = builder.finish();
+                    Ok((OVERLAP_STEP_COST, false, Some(MosaicReady { layout, masks, overlap })))
+                } else {
+                    self.stage = PlannerStage::Overlap { layout, masks, builder };
+                    Ok((OVERLAP_STEP_COST, false, None))
+                }
+            }
+        }
+    }
+
+    /// The single Masks -> Overlap edge: stage the overlap build when one is
+    /// wanted and possible, else the plan is ready.
+    fn after_masks(
+        &mut self,
+        layout: MosaicLayout,
+        masks: Option<Vec<ClipMask>>,
+    ) -> Option<MosaicReady> {
+        if self.overlap
+            && let Some(builder) =
+                OverlapDagBuilder::new(&layout.view.tiles, &layout.scene_ids, self.camera)
+        {
+            self.stage = PlannerStage::Overlap { layout, masks, builder };
+            return None;
+        }
+        Some(MosaicReady { layout, masks, overlap: None })
     }
 }
 
@@ -914,7 +1080,7 @@ impl MosaicPlan {
                 }
             },
         )?;
-        let overlap = OverlapDag::build(&layout.view, &layout.scene_ids, camera);
+        let overlap = OverlapDag::build(&layout.view.tiles, &layout.scene_ids, camera);
         Ok(Self {
             overlap,
             plan,
@@ -1121,5 +1287,72 @@ mod tests {
         let u = project(32633, 15.02, 78.01);
         let utm = scene(32633, [u[0] - 1_000., u[1] + 900.], 250, 64, [RES, RES]);
         assert!(differential(vec![lower, upper, utm], center, 4_000., 300) > 0);
+    }
+
+    fn flat_camera() -> Camera3857 {
+        Camera3857 {
+            bounds: [0., 0., 1_000., 1_000.],
+            width: 100,
+            height: 100,
+        }
+    }
+
+    #[test]
+    fn empty_mosaic_is_ready_without_a_step_of_repair() {
+        let sources = BTreeMap::new();
+        let mut fit = MosaicFit::new(&[], flat_camera(), 1 << 20, false).unwrap();
+        let Step::Done(layout) = fit.advance(&sources, &[], &Default::default()).unwrap() else {
+            panic!("an empty mosaic needs no fitting");
+        };
+        assert_eq!(fit.steps, 0);
+        assert!(layout.view.tiles.is_empty() && layout.scene_ids.is_empty());
+        assert!(layout.resolved.is_empty());
+
+        // The planner publishes at once and needs one more step for empty masks.
+        let mut planner = MosaicPlanner::new(&[], flat_camera(), 1 << 20, false, true, true).unwrap();
+        let out = planner.step(&sources, &[], &Default::default(), 1).unwrap();
+        assert!(out.fitted && out.ready.is_none());
+        let out = planner.step(&sources, &[], &Default::default(), 1).unwrap();
+        let ready = out.ready.expect("masks of nothing are done in one step");
+        assert!(!out.fitted && ready.overlap.is_none());
+        assert!(ready.masks.is_some_and(|m| m.is_empty()));
+    }
+
+    #[test]
+    fn a_layout_exists_only_once_the_fit_is_complete() {
+        let sources: BTreeMap<_, _> = (0..2)
+            .map(|i| {
+                let corner = [f64::from(i) * 100., 3_000.];
+                (SourceId(i), scene(3857, corner, 64, 32, [RES, RES]))
+            })
+            .collect();
+        let scenes: Vec<_> = sources
+            .keys()
+            .map(|&source| MosaicScene {
+                inputs: (0..2).map(|band| InputBinding::auto(source, band)).collect(),
+                bounds: None,
+            })
+            .collect();
+        let camera = Camera3857 {
+            bounds: [0., 2_000., 2_000., 4_000.],
+            width: 100,
+            height: 100,
+        };
+        let have = Default::default();
+        let mut fit = MosaicFit::new(&scenes, camera, 1 << 32, false).unwrap();
+        // The first build of two scenes cannot complete the fit.
+        assert!(matches!(fit.advance(&sources, &scenes, &have).unwrap(), Step::Pending));
+        assert_eq!(fit.steps, 1);
+        let layout = loop {
+            if let Step::Done(layout) = fit.advance(&sources, &scenes, &have).unwrap() {
+                break layout;
+            }
+        };
+        let built = MosaicLayout::build(&sources, &scenes, camera, 1 << 32, false, &have).unwrap();
+        assert_eq!(layout.scene_ids, built.scene_ids);
+        assert_eq!(
+            layout.view.pack_scenes(&layout.scene_ids),
+            built.view.pack_scenes(&built.scene_ids)
+        );
     }
 }
