@@ -171,12 +171,14 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     );
     assert(!samePixels(next.pixels, before.pixels), "style edit did not change pixels");
   }
-  // A single padded 32x32 R32UI tile plus its mesh fits this cap.
-  const coarse = await run({ gpuBytes: 8192 });
+  // A single padded 32x32 R32UI tile plus its mesh, the LUT and a small drawable fit this cap. Rust's
+  // ledger plans against the real cap and the renderer only executes, so there is no JS-side shrinking
+  // to rescue a cap that cannot hold even one tile (that fails explicitly instead).
+  const coarse = await run({ gpuBytes: 12288 });
   assert(
     coarse.stats.resolvedIfd === 1 && coarse.proof.resident === 1 &&
-      coarse.proof.gpuBytes <= 8192,
-    "GPU budget failed to downgrade and evict fine tiles",
+      coarse.proof.gpuBytes <= 12288,
+    "GPU budget failed to downgrade and evict fine tiles " + JSON.stringify({ ifd: coarse.stats.resolvedIfd, proof: coarse.proof }),
   );
   const subset = await run({ bounds: [1004, 1992, 1008, 1996] });
   assert(subset.proof.rows === 32, "expected one newly allocated fine tile");

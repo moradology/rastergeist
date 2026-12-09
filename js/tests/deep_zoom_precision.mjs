@@ -1,6 +1,6 @@
 // Build WASM, start js/demo/server.mjs, then run:
 // node js/tests/deep_zoom_precision.mjs http://127.0.0.1:8787
-// RG_MANIFEST_V3=1 exercises the Manifest v3 command executor instead of v2.
+// The renderer executes Rust's Manifest v3 command stream (there is no v2 path).
 // Re-georeference the existing gradient in memory. Its compressed tiles stay intact.
 function coarseFixture(fixture, scale, x, y) {
   const bytes = fixture.slice(), tiff = new DataView(bytes.buffer);
@@ -24,15 +24,10 @@ function coarseFixture(fixture, scale, x, y) {
 // from the rescaled fixture. Count every fetch and strip, including metadata.
 function submit(wasm, abi, scratch, fixture, ir, renderer, bounds, w, h) {
   const mem = () => wasm.memory.buffer;
-  const have = renderer.have();
-  // Manifest v2 (default) or, with RG_MANIFEST_V3=1, Rust-decided v3 commands; the renderer
-  // accepts either, so every assertion below holds for both.
-  if (globalThis.RG_MANIFEST_V3) {
-    abi.setManifestVersion(3);
-    abi.setNativeResidencyCap(renderer.byteCap);
-    abi.setNativeFixedGpuBytes(renderer.fixedGpuBytes());
-  }
-  abi.submit("nativeCamera", { bindings: [1, 0], bounds, width: w, height: h, ir, have });
+  // Rust's residency ledger decides every evict/alloc/commit: give it the renderer's real cap and fixed bytes.
+  abi.setNativeResidencyCap(renderer.byteCap);
+  abi.setNativeFixedGpuBytes(renderer.fixedGpuBytes());
+  abi.submit("nativeCamera", { bindings: [1, 0], bounds, width: w, height: h, ir });
   let gets = 0, strips = 0;
   for (;;) {
     const rec = abi.poll(1000000);
@@ -216,7 +211,6 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
   try {
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");
-    await page.evaluate((v3) => { window.RG_MANIFEST_V3 = v3; }, process.env.RG_MANIFEST_V3 === "1");
     await page.addScriptTag({ content: [coarseFixture, submit, verifyDeepZoom].map(f => f.toString()).join("\n") });
     const report = await page.evaluate(async (base) => {
       const { NativeRenderer } = await import(base + "/host/gl_native.js");

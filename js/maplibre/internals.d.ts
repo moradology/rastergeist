@@ -43,8 +43,6 @@ export declare class GLStateGuard {
   prepareDraw(): void;
 }
 
-export declare class MirrorDriftError extends Error {}
-
 /** Normalize MapLibre's render argument to a float64 Mercator-[0,1] → clip matrix. */
 export declare function extractMatrix(arg: Mat4Like | MapLibreV5RenderOptions, worldSize?: number):
   { matrix: Float64Array; projection: "mercator" | "globe"; version: 4 | 5 } | null;

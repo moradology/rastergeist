@@ -566,6 +566,7 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     assert.equal(h.worker.of("relayAck").length, acks);
     // The new epoch streams normally and acks again.
     const fresh = relayMirror(h.init.capabilities, resync.epoch);
+    fresh.resetSequence(); // this stand-in worker restarts its numbering; a live engine keeps counting
     feed(fresh, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
     fresh.flush(h.worker);
     drain(h);
@@ -697,6 +698,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
 
     // The worker answers with a fresh epoch from an empty mirror: every visible tile again.
     const fresh = relayMirror(h.init.capabilities, resync.epoch);
+    fresh.resetSequence(); // this stand-in worker restarts its numbering; a live engine keeps counting
     feed(fresh, tiles);
     fresh.flush(h.worker);
     h.gl.draws.length = 0;
@@ -768,22 +770,30 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     assert.equal(h.layer.getTelemetry().state, "failed");
   });
 
-  test("the manifest fingerprint covers tiles, bytes, gpuBytes and ifd, and names what drifted", (t) => {
-    const warn = t.mock.method(console, "warn", () => {});
-    for (const field of ["tiles", "bytes", "gpuBytes", "ifd"]) {
-      const h = setup(t);
-      const errors = [];
-      h.layer.on("error", (e) => errors.push(e));
-      feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
-      const ops = h.mirror.flush({ emit() {} });
-      ops.find((op) => op.op === "manifest").check[field] += 1;
-      h.worker.emit({ type: "relay", epoch: h.init.epoch, ops, bytes: 0 });
+  test("an out-of-order manifest is reported, resynchronizes, and a persistent failure is fatal", (t) => {
+    const h = setup(t);
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e));
+    feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }));
+    const ops = h.mirror.flush({ emit() {} });
+    h.worker.emit({ type: "relay", epoch: h.init.epoch, ops, bytes: 0 });
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(errors.length, 0);
+    // The same batch again: its manifest's sequence number does not follow the host's.
+    h.worker.emit({ type: "relay", epoch: h.init.epoch, ops, bytes: 0 });
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0].message, /Manifest v3 sequence \d+ does not follow \d+/);
+    assert.ok(h.worker.last("relayResync"), "the failed command resynchronizes");
+    // The worker keeps sending the same bad batch in each new epoch: after three resyncs it is fatal.
+    for (let i = 0; i < 4 && h.layer.getTelemetry().state !== "failed"; i++) {
+      const epoch = h.worker.last("relayResync").epoch;
+      h.worker.emit({ type: "relay", epoch, ops: ops.filter((op) => op.op === "manifest"), bytes: 0 });
       h.layer.render(h.gl, h.cam.matrix);
-      assert.equal(errors.length, 1, field);
-      assert.match(errors[0].message, new RegExp(`^tile cache drift: ${field} worker \\d+ / host \\d+$`));
-      assert.match(warn.mock.calls.at(-1).arguments[0], new RegExp(field));
-      assert.ok(h.worker.last("relayResync"), "drift resynchronizes");
+      h.worker.emit({ type: "relay", epoch, ops: ops.filter((op) => op.op === "manifest"), bytes: 0 });
+      h.layer.render(h.gl, h.cam.matrix);
     }
+    assert.equal(h.layer.getTelemetry().state, "failed");
   });
 
   test("a failing GLSL self-test is reported, not thrown, and leaves no GPU objects behind", (t) => {

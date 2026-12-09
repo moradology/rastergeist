@@ -112,7 +112,12 @@ impl Session {
             ..Config::default()
         };
         Self {
-            engine: Engine::new(cfg),
+            engine: {
+                let mut engine = Engine::new(cfg);
+                // A session is driven by a GPU host: the ledger owns residency.
+                engine.set_ledger_residency(true);
+                engine
+            },
             runs: BTreeMap::new(),
             active: None,
             frags: BTreeMap::new(),
@@ -273,7 +278,7 @@ impl Session {
             Cmd::SetNativeGpuBudget(bytes) => self.engine.set_native_gpu_budget(bytes),
             Cmd::SetNativeFixedGpuBytes(bytes) => self.engine.set_native_fixed_gpu_bytes(bytes),
             Cmd::SetNativeResidencyCap(bytes) => self.engine.set_native_residency_cap(bytes),
-            Cmd::SetManifestVersion(v) => self.engine.set_manifest_version(v),
+            Cmd::ClearNativeResidency => self.engine.clear_native_residency(),
             Cmd::SetTransport {
                 source,
                 origin,

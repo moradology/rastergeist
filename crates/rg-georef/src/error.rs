@@ -36,4 +36,10 @@ pub enum PlanError {
     EmptyWindow,
     #[error("minimum unit footprint ({needed} bytes) exceeds arena budget ({budget} bytes)")]
     BudgetInfeasible { needed: usize, budget: usize },
+    /// The residency ledger cannot fit the view under the host's real GPU budget
+    /// (the message keeps the host's budget-fallback trigger text).
+    #[error(
+        "no common IFD fits the native GPU budget: the view needs {needed} bytes, the GPU cap is {cap}"
+    )]
+    ResidencyOverflow { needed: u64, cap: u64 },
 }

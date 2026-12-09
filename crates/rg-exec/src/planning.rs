@@ -122,9 +122,16 @@ impl Engine {
                             })
                             .collect();
                         let cap = self.residency.cap_or(self.native_gpu_bytes);
-                        let v3 = self.manifest_version >= 3;
-                        let blob = self.residency.plan_view(q.id, cap, &entries, v3, blob);
-                        manifest = Some((0, Some(blob)));
+                        let v3 = self.ledger_residency;
+                        match self.residency.plan_view(q.id, cap, &entries, v3, blob) {
+                            Ok(blob) => manifest = Some((0, Some(blob))),
+                            Err(o) => {
+                                break 'step Err(PlanError::ResidencyOverflow {
+                                    needed: o.needed,
+                                    cap: o.cap,
+                                });
+                            }
+                        }
                     }
                     if outcome.ready.is_none() {
                         stage.staged = Some(StagedView::Mosaic(planner));
@@ -241,7 +248,7 @@ impl Engine {
                         self.native_gpu_bytes,
                         have,
                     )
-                    .map(|view| {
+                    .and_then(|view| {
                         self.native_stats.observe_camera_view(&view);
                         let blob = view.pack();
                         let group = self.residency.group(&q.inputs);
@@ -251,15 +258,21 @@ impl Engine {
                             .map(|m| residency::ViewEntry::from_mesh(group, m))
                             .collect();
                         let cap = self.residency.cap_or(self.native_gpu_bytes);
-                        let v3 = self.manifest_version >= 3;
-                        let blob = self.residency.plan_view(q.id, cap, &entries, v3, blob);
+                        let v3 = self.ledger_residency;
+                        let blob = self
+                            .residency
+                            .plan_view(q.id, cap, &entries, v3, blob)
+                            .map_err(|o| PlanError::ResidencyOverflow {
+                                needed: o.needed,
+                                cap: o.cap,
+                            })?;
                         manifest = Some((view.resolved_ifd, Some(blob)));
-                        if *analytics && q.program.scalar().is_some() {
+                        Ok(if *analytics && q.program.scalar().is_some() {
                             stage.staged = Some(StagedView::Camera(view));
                             None
                         } else {
                             Some(view)
-                        }
+                        })
                     }),
                 };
                 staged.and_then(|view| {

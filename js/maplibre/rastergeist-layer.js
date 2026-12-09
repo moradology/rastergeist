@@ -6,8 +6,8 @@
 //   ───────────────────────────────────          ─────────────────────────
 //   WASM planner + HTTP 206 range streaming      RastergeistLayer.render(gl, …)
 //   push decoders → R32UI / RGBA8 strips    ──▶  FIFO of cache ops, drained under a
-//   NativeRenderer mirror on an inert GL         per-frame byte/ms upload budget into
-//   (budget decisions, residency, lookups)       the same NativeRenderer code on `gl`
+//   Rust residency ledger → Manifest v3          per-frame byte/ms upload budget into
+//   evict/alloc/commit stream, forwarded         the same NativeRenderer code on `gl`
 //                                           ◀──  acks (backpressure), resyncs (epochs)
 //
 // Every GL state the layer touches is snapshotted and restored (GLStateGuard), the
@@ -22,7 +22,7 @@
 import { lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import {
-  CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, MirrorDriftError, RGB_DEFAULT_RANGE,
+  CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, RGB_DEFAULT_RANGE,
   SharedTileRenderer, TELEMETRY_INTERVAL_MS, extractMatrix, filterName, lightVector, normalizeColormap, normalizeHillshade,
   normalizeRange, normalizeSource, planViewport, relativeMatrix, toLngLat, visibleBounds3857,
 } from "./internals.js";
@@ -135,7 +135,7 @@ export class RastergeistLayer {
     this._mapHandlers = [];
     this._lastEmit = -Infinity;
     this._stats = null;
-    this._driftStreak = 0;
+    this._errorStreak = 0;
     this._t = {
       bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
       repaintsRequested: 0, plans: 0, contextLosses: 0, contextRestores: 0, resyncs: 0, errors: 0,
@@ -300,7 +300,7 @@ export class RastergeistLayer {
     }
     this._t.sketch = null;
     // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
-    // byte window and mirror), drop the host cache, then stream the new source.
+    // byte window and residency ledger), drop the host cache, then stream the new source.
     // A lost context has no cache or queue, and a resync would wake the suspended worker.
     if (this._worker && this._state === "ready") this._resync("source changed", false);
     this._plan(true);
@@ -637,15 +637,14 @@ export class RastergeistLayer {
   }
 
   _onRenderError(error) {
-    if (error instanceof MirrorDriftError) console.warn(`RastergeistLayer "${this.id}": ${error.message}`);
     this._t.errors++;
     this._t.lastError = error.message;
     this._emit("error", { message: error.message, error });
-    if (error instanceof MirrorDriftError && ++this._driftStreak > 3) {
+    if (++this._errorStreak > 3) {
       this._fail(new Error(`Tile cache could not be resynchronized: ${error.message}`));
       return;
     }
-    // A failed replay leaves the cache in an unknown state: rebuild from the worker.
+    // A failed command leaves the cache in an unknown state: rebuild from the worker.
     this._queue = [];
     this._queueHead = this._queuedBytes = 0;
     this._resync(error.message);
@@ -654,7 +653,7 @@ export class RastergeistLayer {
   /**
    * Start a new relay epoch: queued and in-flight ops of the old epoch are dropped (the worker
    * resets its in-flight byte window, so no acks are owed) and the worker restarts from an empty
-   * mirror. `resubmit` re-runs its last query; `false` when the caller posts a new one.
+   * residency ledger. `resubmit` re-runs its last query; `false` when the caller posts a new one.
    */
   _resync(reason, resubmit = true) {
     this._epoch++;
@@ -683,7 +682,7 @@ export class RastergeistLayer {
       this._pendingAck += item.wire;
       renderer.apply(item.op);
       if (item.op.op === "strip") this._t.strips++;
-      if (item.op.op === "manifest") this._driftStreak = 0;
+      if (item.op.op === "manifest") this._errorStreak = 0;
       bytes += item.cost;
       ops++;
     }

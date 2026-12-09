@@ -159,18 +159,6 @@ fn compile_rgb(n: usize, irs: &[Vec<u8>; 3]) -> Result<[Program; 3], String> {
     Ok([one(&irs[0])?, one(&irs[1])?, one(&irs[2])?])
 }
 
-fn tile_keys(have: &[[u32; 3]]) -> Result<Vec<TileCoord>, String> {
-    have.iter()
-        .map(|k| {
-            Ok(TileCoord {
-                ifd: u16::try_from(k[0]).map_err(|_| "invalid IFD".to_string())?,
-                tx: k[1],
-                ty: k[2],
-            })
-        })
-        .collect()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn viewport(
     ctx: &Ctx,
@@ -407,10 +395,9 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             width,
             height,
             ir,
-            have,
         } => {
             if pairs.is_empty() || pairs.len() > MAX_BINDINGS as usize || ir.is_empty() {
-                return Err("invalid native bindings, expression or resident list".into());
+                return Err("invalid native bindings or expression".into());
             }
             let program = match Program::compile_ir(&ir) {
                 Ok(p) if p.num_inputs() as usize <= pairs.len() => p,
@@ -425,7 +412,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                     height,
                 },
                 program,
-                have: tile_keys(&have)?,
+                have: Vec::new(),
                 histogram: ctx.native_histogram,
             })
         }
@@ -438,10 +425,9 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             vmin,
             vmax,
             gamma,
-            have,
         } => {
             if pairs.is_empty() || pairs.len() > MAX_BINDINGS as usize {
-                return Err("invalid native RGB bindings or resident list".into());
+                return Err("invalid native RGB bindings".into());
             }
             let programs = compile_rgb(pairs.len(), &ir)?;
             Ok(Prepared::CameraRgb {
@@ -453,7 +439,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 },
                 programs,
                 stretch: RgbStretch::uniform(vmin, vmax, gamma),
-                have: tile_keys(&have)?,
+                have: Vec::new(),
             })
         }
         Submit::NativeMosaic {
@@ -465,7 +451,6 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             width,
             height,
             ir,
-            have,
         } => {
             if !(1..=MAX_SCENES).contains(&n_scenes)
                 || pairs.len()
@@ -509,21 +494,6 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 });
                 rest = tail;
             }
-            let mut resident = MosaicResidency::new();
-            for key in &have {
-                let scene = scenes
-                    .get(key[0] as usize)
-                    .ok_or("invalid resident scene")?;
-                let coord = TileCoord {
-                    ifd: u16::try_from(key[1]).map_err(|_| "invalid resident IFD")?,
-                    tx: key[2],
-                    ty: key[3],
-                };
-                resident
-                    .entry(scene.inputs.clone())
-                    .or_default()
-                    .insert(coord);
-            }
             Ok(Prepared::Mosaic {
                 scenes,
                 camera: Camera3857 {
@@ -532,7 +502,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                     height,
                 },
                 program,
-                resident,
+                resident: MosaicResidency::new(),
                 histogram: ctx.native_histogram,
             })
         }

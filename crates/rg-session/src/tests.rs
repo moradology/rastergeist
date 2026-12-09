@@ -779,11 +779,11 @@ fn config_commands_and_palette() {
     s.command(Cmd::SetNativeGpuBudget(1 << 20));
     s.command(Cmd::SetNativeFixedGpuBytes(4096));
     s.command(Cmd::SetNativeResidencyCap(1 << 20));
-    s.command(Cmd::SetManifestVersion(3));
+    s.command(Cmd::ClearNativeResidency);
     for cmd in [
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
-        Cmd::SetManifestVersion(3),
+        Cmd::ClearNativeResidency,
     ] {
         let bytes = encode_cmd(&cmd);
         assert_eq!(
@@ -889,7 +889,6 @@ fn random_submit(rng: &mut Rng, ids: usize) -> Submit {
             width: 128,
             height: 128,
             ir: BAND0_IR.to_vec(),
-            have: vec![],
         },
         // Always rejected: no run may be created.
         _ => Submit::Ir {
@@ -1048,7 +1047,6 @@ fn wire_round_trips_submits_and_rejects_malformed_commands() {
             width: 4,
             height: 4,
             ir: BAND0_IR.to_vec(),
-            have: vec![[0, 0, 1, 2]],
         },
     ];
     for sub in subs {
@@ -1147,7 +1145,6 @@ fn registry_assigns_stable_ids_and_limits_are_shared() {
         width: 1,
         height: 1,
         ir: BAND0_IR.to_vec(),
-        have: vec![],
     };
     match s.command(Cmd::Submit(too_many)).as_slice() {
         [Event::Rejected { error }] => assert_eq!(error, "invalid mosaic size"),

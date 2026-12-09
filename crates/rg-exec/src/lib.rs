@@ -252,9 +252,11 @@ pub struct Engine {
     histogram_cache: HistogramCache,
     /// Validity of fully streamed mosaic textures, for later coverage proofs.
     validity: ValidityCache,
-    /// Shadow of the host's native tile residency and GPU budget (decisions only).
+    /// The host's native tile residency and GPU budget: every eviction decision.
     residency: ResidencyLedger,
-    manifest_version: u32,
+    /// Hosted by a GPU renderer: native views are emitted as Manifest v3 and
+    /// planned against the ledger's resident set instead of a submitted `have`.
+    ledger_residency: bool,
 
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -297,7 +299,7 @@ impl Engine {
             histogram_cache: HistogramCache::default(),
             validity: ValidityCache::default(),
             residency: ResidencyLedger::default(),
-            manifest_version: 2,
+            ledger_residency: false,
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -337,41 +339,39 @@ impl Engine {
     }
 
     /// GPU bytes the host holds outside tiles (ramp LUT, owned drawable); the
-    /// shadow ledger charges them against the budget as `gl_native.js` does.
+    /// ledger charges them against the budget as `gl_native.js` accounts them.
     pub fn set_native_fixed_gpu_bytes(&mut self, bytes: u64) {
         self.residency.set_fixed_bytes(bytes);
     }
 
-    /// The host renderer's real GPU budget (`byteCap`). Manifest v3 decisions are
-    /// made against it; 0 falls back to the planning budget (shadow mode).
+    /// The host renderer's real GPU budget (`byteCap`). Residency decisions are
+    /// made against it; 0 falls back to the planning budget.
     pub fn set_native_residency_cap(&mut self, bytes: u64) {
         self.residency.set_cap(bytes);
     }
 
-    /// Manifest version for native views: 3 emits explicit `evict`/`alloc`/`commit`
-    /// commands ([`manifest_v3`]); anything else keeps the v2 blob.
-    pub fn set_manifest_version(&mut self, version: u32) {
-        self.manifest_version = version;
+    /// Make the ledger the single source of truth for native residency. Native
+    /// views are emitted as Manifest v3 (`evict`/`alloc`/`commit` commands
+    /// ahead of the geometry), camera/mosaic submits plan against the ledger's
+    /// resident set (a submitted `have` is ignored), and a view that cannot fit
+    /// the cap fails the query. Off, the engine plans against the submitted
+    /// `have` and emits plain geometry (planning-only tests and benches).
+    pub fn set_ledger_residency(&mut self, on: bool) {
+        self.ledger_residency = on;
     }
 
-    /// Camera/mosaic submits whose host `have` disagreed with the shadow
-    /// residency ledger, counted per differing tile. Zero while shadowing is exact.
-    pub fn shadow_residency_mismatches(&self) -> u64 {
-        self.residency.mismatches
+    /// The host dropped every native tile (context loss, hidden page, forced replay).
+    pub fn clear_native_residency(&mut self) {
+        self.residency.clear();
     }
 
-    /// Submits whose `have` was compared (so a zero mismatch count is not vacuous).
-    pub fn shadow_residency_compares(&self) -> u64 {
-        self.residency.compares
-    }
-
-    /// Manifests the shadow ledger could not fit under the GPU budget.
-    pub fn shadow_residency_overflows(&self) -> u64 {
+    /// Manifests the ledger could not fit under the GPU budget.
+    pub fn residency_overflows(&self) -> u64 {
         self.residency.overflows
     }
 
-    /// Bytes the shadow ledger says the host holds (tiles, shared grids, fixed).
-    pub fn shadow_gpu_bytes(&self) -> u64 {
+    /// Bytes the ledger says the host holds (tiles, shared grids, fixed).
+    pub fn residency_gpu_bytes(&self) -> u64 {
         self.residency.gpu_bytes()
     }
 
@@ -908,7 +908,10 @@ impl Engine {
         let q = self.query.as_mut().unwrap();
         q.stats.http_block_fetches += 1;
         q.warmup = match head_start {
-            Some(immediate) => Warmup::HeadStart { first: id, immediate },
+            Some(immediate) => Warmup::HeadStart {
+                first: id,
+                immediate,
+            },
             None => Warmup::Warm,
         };
         let mut fetch = Fetch::blocks(

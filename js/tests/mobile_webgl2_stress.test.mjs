@@ -14,6 +14,7 @@ import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { GpuLedger, NativeRenderer, createTexture } from "../../dist/host/gl_native.js";
 import { gpu } from "./gl_mock.mjs";
+import { v3Wrap } from "./maplibre_harness.mjs";
 import { compileFormula } from "../../dist/host/expr.js";
 
 const base = new URL("../../dist/host/worker.js", import.meta.url);
@@ -39,11 +40,16 @@ function manifest(pan, size, cells) {
   return bytes;
 }
 
+// Rust owns residency; these tests execute a hand-written command stream. `commands` default to
+// one ALLOC per record (group 0), the first manifest of a fresh renderer.
+let sequence = 0;
+const v3 = (blob, commands = [0, 1, 2, 3].map(id => [4, id, 0, 0, 0])) => v3Wrap(++sequence, commands, blob);
+
 test("incremental manifest installation yields per tile and matches the synchronous install", () => {
   const install = (stepwise) => {
     const g = gpu(), gl = g.gl;
     const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-    const bytes = manifest(3, 1024, 8);
+    const bytes = v3(manifest(3, 1024, 8));
     let yields = 0;
     if (stepwise) {
       const job = r.manifestSteps(bytes);
@@ -62,32 +68,31 @@ test("incremental manifest installation yields per tile and matches the synchron
     return state;
   };
   const stepwise = install(true), whole = install(false);
-  // One yield after the budget/eviction prelude, then one between each of the four tiles.
+  // One yield after the command prelude, then one between each of the four tiles.
   assert.equal(stepwise.yields, 4);
   assert.deepEqual({ ...stepwise, yields: 0 }, { ...whole, yields: 0 });
 });
 
-test("32 MiB ceiling includes transient allocations, shared geometry and LUT during pan/zoom", () => {
-  for (const budget of [16 << 20, 24 << 20, cap]) {
-    const g = gpu(), gl = g.gl;
-    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-    assert.equal(r.byteCap, cap);
-    r.byteCap = budget;
-    for (let i = 0; i < 40; i++) {
-      r.manifest(manifest(i % 2 ? i : i+3, i % 3 ? 1024 : 896, [8, 16, 32][i%3]));
-      assert.equal(r.gpuBytes, g.bytes);
-      assert.equal(r.peakGpuBytes, g.peak);
-      assert.ok(g.peak <= budget, String(g.peak));
-      assert.ok(r.visible.filter(Boolean).length >= 3);
-    }
-    const a = r.draw([-10,-10,10,10], 20, 20, true), label = a.labels[0];
-    assert.equal(r.draw([-10,-10,10,10], 20, 20, true), a);
-    assert.equal(a.labels[0], label);
-    assert.throws(() => r.manifest(manifest(100, 2048, 8)), /budget/);
-    assert.ok(g.peak <= cap);
-    r.dispose();
-    assert.equal(g.live.size, 0);
+test("executing Rust's evict/alloc commands keeps exact GL accounting and a bounded allocation peak", () => {
+  const g = gpu(), gl = g.gl;
+  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
+  assert.equal(r.byteCap, cap);
+  for (let i = 0; i < 40; i++) {
+    const pan = i % 2 ? i : i + 3, size = i % 3 ? 1024 : 896, cells = [8, 16, 32][i % 3];
+    // The ledger's answer for a view that replaces the previous one: evict all four, allocate four.
+    const commands = [...[...r.tiles.values()].map(t => [2, 0, t.ifd, t.tx, t.ty]), ...[0, 1, 2, 3].map(id => [4, id, 0, 0, 0])];
+    r.manifest(v3(manifest(pan, size, cells), commands));
+    assert.equal(r.gpuBytes, g.bytes);
+    assert.equal(r.peakGpuBytes, g.peak);
+    assert.ok(g.peak <= cap, String(g.peak));
+    assert.equal(r.tiles.size, 4);
+    assert.equal(r.v3.divergences, 0);
   }
+  const a = r.draw([-10,-10,10,10], 20, 20, true), label = a.labels[0];
+  assert.equal(r.draw([-10,-10,10,10], 20, 20, true), a);
+  assert.equal(a.labels[0], label);
+  r.dispose();
+  assert.equal(g.live.size, 0);
 });
 
 async function worker(t, fault = {}) {
@@ -225,7 +230,7 @@ test("five mid-stream losses retire all objects, stale frames, paced gates and r
   assert.equal(h.g.live.size, 0);
 });
 
-test("hidden drops offscreen tiles and visible underlay, then reuses the remaining complete tile", async t => {
+test("hidden drops every tile, and showing again re-streams them from the engine's warm cache", async t => {
   const h = await worker(t);
   await h.run({});
   const bytes = h.g.bytes;
@@ -237,12 +242,13 @@ test("hidden drops offscreen tiles and visible underlay, then reuses the remaini
   assert.equal(h.events.at(-1).type, "pixelsUnavailable");
   assert.equal(h.g.draws, draws);
   assert.ok(h.g.bytes < bytes);
-  assert.equal([...h.g.live].filter(o => o.kind === "VertexArray").length, 1);
-  assert.equal([...h.g.live].filter(o => o.fmt === "R32UI").length, 1);
+  // The ledger tracks whole-cache drops only: a hidden page releases every tile.
+  assert.equal([...h.g.live].filter(o => o.kind === "VertexArray").length, 0);
+  assert.equal([...h.g.live].filter(o => o.fmt === "R32UI").length, 0);
   assert.equal(h.frames.size, 0);
   await h.send({ type: "visibility", hidden: false });
   await h.until(() => h.count("done") === 2);
-  assert.equal(h.events.filter(e => e.type === "done").at(-1).proof.rows, 4*32);
+  assert.equal(h.events.filter(e => e.type === "done").at(-1).proof.rows, 5*32); // the four fine tiles and the underlay all re-stream
   assert.equal(h.g.bytes, bytes);
 });
 
@@ -313,27 +319,6 @@ test("a changed capability on restore replays once through screen patches", asyn
   h.lose();
   assert.equal(h.g.live.size, 0);
 });
-test("manifest eviction removes just the oldest offscreen tile before dropping underlay", () => {
-  const { gl } = gpu();
-  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-  r.manifest(manifest(0, 32, 8)); // underlay 1/0, fine 0/1..3
-  const tileBytes = r.visible[0].textureBytes + r.visible[0].geometryBytes;
-  r.byteCap = r.gpuBytes + tileBytes;
-  const oldestFine = r.visible[1], keptFine = r.visible[2];
-  r.manifest(manifest(1, 32, 8)); // two new tiles, just one eviction
-  assert.equal(r.tiles.size, 5);
-  assert.ok(!r.tiles.has("1/0/0"));
-  assert.equal(r.tiles.get("0/1/0"), oldestFine);
-  assert.equal(r.visible[1], keptFine);
-  assert.ok(r.visible[0]?.tex);
-  r.byteCap -= 2 * tileBytes;
-  r.manifest(manifest(1, 32, 8));
-  assert.equal(r.visible[0], null);
-  assert.equal(r.visible[1], keptFine);
-  assert.equal(r.tiles.size, 3);
-  r.dispose();
-});
-
 test("native and Screen Patches bound the complete drawable and allocation peak on phone and tablet", async t => {
   const h = await worker(t);
   const dimensions = [[1170, 2532], [2532, 1170], [2048, 2732]];
@@ -467,7 +452,8 @@ test("mosaic tiles share the ledger, key residency by scene and resolve the draw
   r.layer("mosaic", "b0");
   r.setScenes(["A", "B"]);
   // The same TIFF tile in two scenes is two textures; B's coarse underlay draws first.
-  r.manifest(mosaicManifest([{ scene: 0 }, { scene: 1 }, { scene: 1, tx: 9, level: 1 }]));
+  r.manifest(v3(mosaicManifest([{ scene: 0 }, { scene: 1 }, { scene: 1, tx: 9, level: 1 }]),
+    [[4, 0, 0, 0, 0], [4, 1, 1, 0, 0], [4, 2, 1, 0, 0]]));
   assert.deepEqual([...r.tiles.keys()], ["A|0/0/0", "B|0/0/0", "B|0/9/0"]);
   assert.equal(r.gpuBytes, g.bytes);
   const fill = (id, words) => r.upload([1, id, 0, id === 2 ? 9 : 0, 0, 0, 4, 4, 4, 3], Uint32Array.from(words));
@@ -484,25 +470,20 @@ test("mosaic tiles share the ledger, key residency by scene and resolve the draw
   assert.deepEqual(r.drawTiles.map(t => t.key), ["A|0/0/0", "B|0/0/0"]);
   assert.deepEqual([r.lookup(1.5, 0.5).value, r.lookup(1.5, 0.5).scene], [1, 0]);
   assert.equal(r.lookup(9, 9), null);
-  assert.deepEqual(r.have(), [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 9, 0]);
   r.draw([-1, -1, 5, 5], 8, 8, true);
   // Inserting a bottom scene renumbers painters without touching residency.
   r.setScenes(["C", "A", "B"]);
-  assert.deepEqual(r.have(), [1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 9, 0]);
+  assert.deepEqual([...r.tiles.keys()], ["A|0/0/0", "B|0/0/0", "B|0/9/0"]);
   assert.deepEqual(r.lookup(1.5, 0.5).scene, 1);
-  // Dropping A hides it at once; trim releases it and its bytes.
+  // Dropping A hides it at once; Rust's next manifest evicts it (and B's old underlay) by name.
   r.setScenes(["B"]);
   assert.deepEqual(r.drawTiles.map(t => t.key), ["B|0/0/0"]);
-  r.trim([-1, -1, 5, 5]);
+  r.manifest(v3(mosaicManifest([{ scene: 0 }]), [[2, 0, 0, 0, 0], [2, 1, 0, 9, 0]]));
   assert.deepEqual([...r.tiles.keys()], ["B|0/0/0"]);
   assert.equal(r.gpuBytes, g.bytes);
-  // The budget evicts offscreen scene tiles before failing the visible set.
-  r.setScenes(["A", "B"]);
-  r.byteCap = r.gpuBytes;
-  r.manifest(mosaicManifest([{ scene: 0, tx: 1 }]));
-  assert.deepEqual([...r.tiles.keys()], ["A|0/1/0"]);
-  assert.throws(() => r.manifest(mosaicManifest([{ scene: 0 }, { scene: 1 }])), /budget/);
-  assert.throws(() => r.manifest(manifest(0, 32, 8)), /mosaic mode/);
+  assert.equal(r.v3.divergences, 0);
+  // A single-view manifest does not fit a mosaic renderer.
+  assert.throws(() => r.manifest(v3(manifest(0, 32, 8), [])), /mosaic mode/);
   r.setScenes(null);
   assert.equal(r.tiles.size, 0);
   r.dispose();

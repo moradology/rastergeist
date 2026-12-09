@@ -1,12 +1,12 @@
-//! Shadow-mode native residency ledger (work item 3.9, PR-47).
+//! Native residency ledger (work item 3.9).
 //!
-//! Mirrors, in Rust, what `NativeRenderer` in `js/host/gl_native.js` keeps for
-//! the tiles of the last installed manifest: the resident set, each tile's row
-//! frontier and completion, the exact WebGL byte accounting, and the budget
-//! driven eviction decisions of `_installManifest`. It only *decides*. Nothing
-//! here is emitted to the host (Manifest v2 is unchanged); the engine compares
-//! the ledger's complete set with the host's `have` on every camera/mosaic
-//! submit and counts disagreements.
+//! The single source of truth for the tiles the host's `NativeRenderer` holds:
+//! the resident set, each tile's row frontier and completion, the exact WebGL
+//! byte accounting, and every budget-driven eviction decision. It decides; the
+//! host only executes the Manifest v3 `evict`/`alloc`/`commit` commands the
+//! ledger emits, and never reports what it holds. The engine plans each
+//! camera/mosaic submit against [`ResidencyLedger::have_single`] /
+//! [`ResidencyLedger::have_mosaic`].
 //!
 //! # Byte model
 //! Exactly the quantities `gl_native.js` adds to its `GpuLedger`:
@@ -28,6 +28,7 @@
 //! offscreen tiles are evicted oldest-first.
 use rg_core::{SourceId, TileCoord};
 use rg_expr::Program;
+use rg_kernel::RgbStretch;
 use rg_plan::{InputBinding, MeshLevel, TileMesh};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -184,7 +185,9 @@ impl Charge {
 #[derive(Default, Clone)]
 pub(crate) struct ResidencyLedger {
     mode: Option<Mode>,
-    program: Option<Program>,
+    /// Identity of the layer the resident textures were generated for.
+    programs: Vec<Program>,
+    stretch: Option<[u32; 7]>,
     rgba: bool,
     groups: BTreeMap<Vec<InputBinding>, GroupId>,
     tiles: BTreeMap<TileKey, Tile>,
@@ -199,7 +202,7 @@ pub(crate) struct ResidencyLedger {
     view_query: Option<rg_core::QueryId>,
     fixed_bytes: u64,
     decisions: Vec<Decision>,
-    /// Real host budget; `None` shadows with the caller's planning budget.
+    /// Real host budget; `None` plans against the caller's planning budget.
     cap: Option<u64>,
     /// Tiles committed since the last view, emitted ahead of the next view's commands.
     commits: Vec<TileKey>,
@@ -207,8 +210,6 @@ pub(crate) struct ResidencyLedger {
     seq: u32,
     /// State before the latest v3 view, until the host has been handed its manifest.
     undelivered: Option<Box<ResidencyLedger>>,
-    pub compares: u64,
-    pub mismatches: u64,
     pub overflows: u64,
 }
 
@@ -227,9 +228,11 @@ impl ResidencyLedger {
     }
 
     /// Plan a view and, for Manifest v3, wrap `blob` with the ordered commands.
-    /// On [`Overflow`] (or when `v3` is off) `blob` is returned as plain v2 and
-    /// the ledger is unchanged. A v3 view stays *undelivered* (see
-    /// [`Self::rollback`]) until [`Self::delivered`].
+    /// A v3 view that cannot fit under `cap` is an [`Overflow`] (the ledger is
+    /// unchanged; the caller fails the query). Without `v3` (engines driven
+    /// without a host renderer) the ledger still tracks the view, an overflow
+    /// returns `blob` as is, and nothing is emitted. A v3 view stays
+    /// *undelivered* (see [`Self::rollback`]) until [`Self::delivered`].
     pub fn plan_view(
         &mut self,
         query: rg_core::QueryId,
@@ -237,21 +240,26 @@ impl ResidencyLedger {
         entries: &[ViewEntry],
         v3: bool,
         blob: Vec<u8>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, Overflow> {
         let snapshot = v3.then(|| Box::new(self.clone()));
-        if self.begin_view(query, cap, entries).is_err() {
-            return blob;
+        if let Err(overflow) = self.begin_view(query, cap, entries) {
+            return if v3 { Err(overflow) } else { Ok(blob) };
         }
         if !v3 {
             self.commits.clear();
-            return blob;
+            return Ok(blob);
         }
         self.seq += 1;
         let mut commands: Vec<Decision> = self.commits.drain(..).map(Decision::Commit).collect();
         commands.extend_from_slice(&self.decisions);
         let ids: BTreeMap<TileKey, u32> = entries.iter().map(|e| (e.key, e.id)).collect();
         self.undelivered = snapshot;
-        crate::manifest_v3::wrap(self.seq, &commands, |k| ids[k], &blob)
+        Ok(crate::manifest_v3::wrap(
+            self.seq,
+            &commands,
+            |k| ids[k],
+            &blob,
+        ))
     }
 
     /// The host received the latest manifest.
@@ -263,8 +271,6 @@ impl ResidencyLedger {
     /// cancelled): forget its decisions so the ledger keeps matching the host.
     pub fn rollback(&mut self) {
         if let Some(mut before) = self.undelivered.take() {
-            before.compares = self.compares;
-            before.mismatches = self.mismatches;
             before.overflows = self.overflows;
             *self = *before;
         }
@@ -275,14 +281,15 @@ impl ResidencyLedger {
         *self.groups.entry(inputs.to_vec()).or_insert(next)
     }
 
-    /// `layer()` + `setScenes()`: what the renderer does before it reports `have`.
+    /// `layer()` + `setScenes()`: bring the ledger to the submitted layer.
     /// A mode switch or (single view) a changed source set clears everything; a
-    /// changed expression or pixel format only drops textures.
+    /// changed expression, stretch or pixel format only drops textures.
     pub fn select_layer(
         &mut self,
         mosaic: bool,
         inputs: &[InputBinding],
-        program: &Program,
+        programs: &[Program],
+        stretch: Option<&RgbStretch>,
         rgba: bool,
     ) {
         let mode = if mosaic { Mode::Mosaic } else { Mode::Single };
@@ -299,10 +306,18 @@ impl ResidencyLedger {
                 self.groups.clear();
             }
         }
-        let same = self
-            .program
-            .as_ref()
-            .is_some_and(|p| p.same_bytecode(program))
+        let bits = stretch.map(|s| {
+            let [a, b, c] = s.min;
+            let [d, e, f] = s.max;
+            [a, b, c, d, e, f, s.gamma].map(f32::to_bits)
+        });
+        let same = self.programs.len() == programs.len()
+            && self
+                .programs
+                .iter()
+                .zip(programs)
+                .all(|(a, b)| a.same_bytecode(b))
+            && self.stretch == bits
             && self.rgba == rgba;
         if !same {
             self.visible.clear();
@@ -311,7 +326,8 @@ impl ResidencyLedger {
                 self.drop_texture(key);
             }
         }
-        self.program = Some(program.clone());
+        self.programs = programs.to_vec();
+        self.stretch = bits;
         self.rgba = rgba;
     }
 
@@ -365,7 +381,7 @@ impl ResidencyLedger {
         self.tiles.contains_key(key)
     }
 
-    /// Tiles `have()` would report: complete textures, in key order.
+    /// Tiles whose textures are complete, in key order (what planning treats as resident).
     pub fn complete(&self) -> BTreeSet<TileKey> {
         self.tiles
             .iter()
@@ -383,46 +399,30 @@ impl ResidencyLedger {
         self.view_query
     }
 
-    /// Compare a single view's `have` with the ledger. Returns the number of
-    /// disagreeing tiles (symmetric difference).
-    pub fn compare_single(&mut self, group: GroupId, have: &[TileCoord]) -> u64 {
-        let have: BTreeSet<_> = have.iter().map(|&c| (group, c)).collect();
-        let mine: BTreeSet<_> = self
-            .complete()
+    /// Resident complete tiles of one single-view binding group.
+    pub fn have_single(&self, group: GroupId) -> Vec<TileCoord> {
+        self.complete()
             .into_iter()
             .filter(|k| k.0 == group)
-            .collect();
-        self.record(mine.symmetric_difference(&have).count() as u64)
+            .map(|k| k.1)
+            .collect()
     }
 
-    /// Compare a mosaic's `have`, per binding group of the *current* scenes
-    /// (the renderer reports only tiles whose scene is in the painter set).
-    pub fn compare_mosaic(
+    /// Resident complete tiles per binding group of the *current* scenes (the
+    /// renderer draws only tiles whose scene is in the painter set).
+    pub fn have_mosaic(
         &mut self,
         scenes: &BTreeSet<Vec<InputBinding>>,
-        have: &BTreeMap<Vec<InputBinding>, BTreeSet<TileCoord>>,
-    ) -> u64 {
-        let mut theirs = BTreeSet::new();
-        for (inputs, coords) in have {
-            if !scenes.contains(inputs) {
-                continue;
+    ) -> BTreeMap<Vec<InputBinding>, BTreeSet<TileCoord>> {
+        let live: BTreeMap<GroupId, &Vec<InputBinding>> =
+            scenes.iter().map(|s| (self.group(s), s)).collect();
+        let mut have: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for (g, c) in self.complete() {
+            if let Some(inputs) = live.get(&g) {
+                have.entry((*inputs).clone()).or_default().insert(c);
             }
-            let g = self.group(inputs);
-            theirs.extend(coords.iter().map(|&c| (g, c)));
         }
-        let live: BTreeSet<GroupId> = scenes.iter().map(|s| self.group(s)).collect();
-        let mine: BTreeSet<_> = self
-            .complete()
-            .into_iter()
-            .filter(|k| live.contains(&k.0))
-            .collect();
-        self.record(mine.symmetric_difference(&theirs).count() as u64)
-    }
-
-    fn record(&mut self, diff: u64) -> u64 {
-        self.compares += 1;
-        self.mismatches += diff;
-        diff
+        have
     }
 
     /// `_installManifest`: reserve the view's bytes, evict offscreen tiles
@@ -775,7 +775,7 @@ mod tests {
         let (a, other) = ([b(1)], [b(2)]);
         let prog = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
         let mut l = ResidencyLedger::default();
-        l.select_layer(false, &a, &prog, false);
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
         let g = l.group(&a);
         let e = ViewEntry {
             key: (g, coord(0)),
@@ -786,14 +786,14 @@ mod tests {
         l.commit();
         assert_eq!(l.complete().len(), 1);
         // Same layer again: residency survives.
-        l.select_layer(false, &a, &prog, false);
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
         assert_eq!(l.complete().len(), 1);
         // A pixel-format change drops the texture but keeps geometry.
-        l.select_layer(false, &a, &prog, true);
+        l.select_layer(false, &a, std::slice::from_ref(&prog), None, true);
         assert!(l.complete().is_empty());
         assert_eq!(l.gpu_bytes(), 81 * 24 + 6 * 64);
         // Another source set clears the single view entirely.
-        l.select_layer(false, &other, &prog, true);
+        l.select_layer(false, &other, std::slice::from_ref(&prog), None, true);
         assert_eq!((l.tile_count(), l.gpu_bytes()), (0, 0));
         // SourceReplaced drops every tile of groups reading the source.
         let g = l.group(&other);
@@ -813,16 +813,17 @@ mod tests {
     }
 
     #[test]
-    fn comparison_counts_each_disagreeing_tile() {
+    fn have_reports_only_complete_tiles_of_live_groups() {
         let mut l = ledger();
         l.begin_view(Q, u64::MAX, &[grid_entry(0, 0), grid_entry(1, 1)])
             .unwrap();
+        assert!(l.have_single(G).is_empty());
         l.advance_rows(0, 512);
+        l.commit();
+        assert_eq!(l.have_single(G), [coord(0)]);
         l.advance_rows(1, 512);
         l.commit();
-        assert_eq!(l.compare_single(G, &[coord(0), coord(1)]), 0);
-        assert_eq!(l.compare_single(G, &[coord(0), coord(7)]), 2);
-        assert_eq!((l.compares, l.mismatches), (2, 2));
+        assert_eq!(l.have_single(G), [coord(0), coord(1)]);
     }
 
     #[test]
@@ -831,13 +832,15 @@ mod tests {
         let mut l = ledger();
         let cap = 2 * TILE + 6 * 64;
         let blob = vec![7u8; 8];
-        let out = l.plan_view(
-            Q,
-            cap,
-            &[grid_entry(0, 0), grid_entry(1, 1)],
-            true,
-            blob.clone(),
-        );
+        let out = l
+            .plan_view(
+                Q,
+                cap,
+                &[grid_entry(0, 0), grid_entry(1, 1)],
+                true,
+                blob.clone(),
+            )
+            .unwrap();
         let d = decode(&out).unwrap();
         assert_eq!((d.seq, d.geometry), (1, &blob[..]));
         assert_eq!(d.commands, [[OP_ALLOC, 0, 0, 0, 0], [OP_ALLOC, 1, 0, 0, 0]]);
@@ -846,13 +849,15 @@ mod tests {
         l.advance_rows(1, 512);
         l.commit();
         // Next view: tile 0 stays, tile 1 is evicted for tile 2; commits lead (an evicted tile's is dropped).
-        let out = l.plan_view(
-            Q,
-            cap,
-            &[grid_entry(0, 0), grid_entry(1, 2)],
-            true,
-            blob.clone(),
-        );
+        let out = l
+            .plan_view(
+                Q,
+                cap,
+                &[grid_entry(0, 0), grid_entry(1, 2)],
+                true,
+                blob.clone(),
+            )
+            .unwrap();
         let d = decode(&out).unwrap();
         assert_eq!(d.seq, 2);
         assert_eq!(
@@ -867,28 +872,31 @@ mod tests {
         l.rollback();
         assert!(l.contains(&(G, coord(1))) && !l.contains(&(G, coord(2))));
         assert_eq!(l.complete().len(), 2);
-        let out = l.plan_view(
-            Q,
-            cap,
-            &[grid_entry(0, 0), grid_entry(1, 1)],
-            true,
-            blob.clone(),
-        );
+        let out = l
+            .plan_view(
+                Q,
+                cap,
+                &[grid_entry(0, 0), grid_entry(1, 1)],
+                true,
+                blob.clone(),
+            )
+            .unwrap();
         assert_eq!(decode(&out).unwrap().seq, 2);
-        // Overflow and v2 hand the blob back untouched, consuming no sequence number.
+        // An overflow is an error and consumes no sequence number; without v3 it hands the blob back.
         let tiny = TILE;
-        assert_eq!(
+        assert!(
             l.plan_view(
                 Q,
                 tiny,
                 &[grid_entry(0, 5), grid_entry(1, 6)],
                 true,
                 blob.clone()
-            ),
-            blob
+            )
+            .is_err()
         );
         assert_eq!(
-            l.plan_view(Q, cap, &[grid_entry(0, 0)], false, blob.clone()),
+            l.plan_view(Q, cap, &[grid_entry(0, 0)], false, blob.clone())
+                .unwrap(),
             blob
         );
     }

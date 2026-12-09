@@ -2,9 +2,9 @@
 //!
 //! Rust's [`ResidencyLedger`](crate::residency::ResidencyLedger) owns every
 //! budget decision; the host executes them verbatim instead of searching for
-//! tiles to evict. Manifest v2 is unchanged and still produced for hosts that
-//! have not opted in (`Engine::set_manifest_version`) and whenever the ledger
-//! cannot fit the view (the host's v2 path then reports the budget error).
+//! tiles to evict. Engines without a GPU host (`Engine::set_ledger_residency`
+//! off: planning-only tests and benches) emit the bare v2 blob. A view the
+//! ledger cannot fit under the real GPU cap fails the query instead.
 //!
 //! # Layout (little endian, all words `u32`)
 //! ```text
