@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { GOLDEN, SCENARIOS, loadEngine, runOnce } from "./bench_mosaic_first_paint.mjs";
+import { acquireChromeLock } from "./chrome_lock.mjs";
 
 const candidates = ["../../dist/wasm/rg_wasm.wasm", "../../target/wasm32-unknown-unknown/release/rg_wasm.wasm"]
   .map((p) => fileURLToPath(new URL(p, import.meta.url)));
@@ -21,6 +22,9 @@ const POLL_BUDGET_MS = process.env.CI ? 35 : 10;
 const VIEW_POLL_MS = process.env.CI ? { audit4: 35, audit2: 18 } : { audit4: 10, audit2: 5 };
 
 test("every mosaic planning poll fits a frame, up to 32 scenes, and analytics stay exact", { skip: !wasmPath && "release WASM not built" }, async (t) => {
+  // Wall-clock gates: never time polls while a SwiftShader test rasterises on the CPU.
+  const release = await acquireChromeLock();
+  t.after(release);
   const wasm = await loadEngine(wasmPath);
   for (const name of Object.keys(SCENARIOS)) {
     await t.test(name, () => {

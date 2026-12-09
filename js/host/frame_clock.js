@@ -4,6 +4,9 @@
 
 export const LABEL_PERIOD_MS = 100;
 export const IDLE_MS = 500;
+// Pan-cache settle: a snapped pan frame shows the camera up to half a pixel off.
+// This long after the last camera move, one exact frame re-anchors it.
+export const SETTLE_MS = 100;
 
 export class FrameClock {
   #request;
@@ -15,6 +18,8 @@ export class FrameClock {
   #frameId;
   #labelTimer;
   #idleTimer;
+  #settleTimer = 0;
+  #settleDue = false;
   #labelsDue = 0;
   #panDraw = false;
   /** Start of the last completed draw, and end of the last frame callback. */
@@ -93,7 +98,34 @@ export class FrameClock {
     if (fn) this.#idleTimer = this.#setTimer(fn, IDLE_MS);
   }
 
+  /** Arm the settle timer (once); `fn()` returns true if the view still needs settling. */
+  armSettle(fn) {
+    if (this.#settleTimer) return;
+    this.#settleTimer = this.#setTimer(() => {
+      this.#settleTimer = 0;
+      this.#settleDue = !!fn();
+    }, SETTLE_MS);
+  }
+
+  /**
+   * A camera move cancels a pending settle, including one whose timer already
+   * fired but whose frame has not run yet: a resumed drag must not draw exact.
+   */
+  cancelSettle() {
+    this.#clearTimer(this.#settleTimer);
+    this.#settleTimer = 0;
+    this.#settleDue = false;
+  }
+
+  /** True once after the settle timer fired; the next draw is exact. */
+  takeSettle() {
+    const due = this.#settleDue;
+    this.#settleDue = false;
+    return due;
+  }
+
   reset() {
+    this.cancelSettle();
     if (this.#pending) this.#cancel(this.#frameId);
     this.#pending = false;
     this.#clearTimer(this.#labelTimer);

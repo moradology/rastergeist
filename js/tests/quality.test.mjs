@@ -84,3 +84,16 @@ test("the reducer never mutates its input", () => {
   assert.deepEqual(s, initialQuality());
   assert.throws(() => reduceQuality(s, { type: "nope" }), /Unknown quality event/);
 });
+
+test("cheap pan-cache frames never count toward an upgrade; a slow one still resets the streak", () => {
+  let s = { ...times(3, initialQuality(), 40) }; // step down to level 1+
+  const level = s.level;
+  assert.ok(level > 0);
+  for (let i = 0; i < 200; i++) s = gpu(s, 1, { cheap: true });
+  assert.equal(s.level, level, "blits alone never raise quality");
+  s = times(89, s, 1);
+  s = gpu(s, 20, { cheap: true }); // slow cheap frame resets the fast streak
+  assert.equal(s.fastFrames, 0);
+  s = times(90, { ...s, slowFrames: 0 }, 1);
+  assert.equal(s.level, level - 1, "full fast frames still upgrade");
+});
