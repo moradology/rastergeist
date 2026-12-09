@@ -32,9 +32,10 @@
 //! a single view). Commands are emitted as `(CLEAR_LAYER|DROP_TEXTURES)? COMMIT* EVICT* (SKIP|ALLOC|RESUME)*`
 //! (a layer command heads the stream: it is a host event older than every view command).
 //!
-//! The host acknowledges each manifest with `Cmd::ManifestApplied { seq }` once its
-//! commands are applied, or `Cmd::ManifestFailed { seq }` if it could not install it:
-//! the ledger then commits or rolls back exactly that manifest's delta.
+//! The ledger commits each manifest optimistically when `poll()` delivers it,
+//! keeping a rollback snapshot until strips land or a newer view supersedes it.
+//! If the host cannot install a manifest, it sends `Cmd::ManifestFailed { seq }`
+//! to roll back exactly that manifest's delta.
 use crate::residency::Decision;
 
 pub const MAGIC: u32 = 0x5247_4d33;

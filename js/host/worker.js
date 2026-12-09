@@ -351,9 +351,8 @@ function drawFloor() {
 // Rust's residency ledger charges every non-tile byte (LUT, drawable, pan ring, a mosaic's
 // reserved coverage floor) against the cap, so it must hear of each change, not just a submit's.
 // `nativeFloorBytes` is the coverage floor the current mosaic submit reserved at its planned
-// camera (0 for a single view). A manifest handed to this worker is unacknowledged until its
-// commands are applied; a host event in that window would drop it, so the report waits.
-let nativeFloorBytes = 0, nativeConfigured = false, manifestUnacked = false, fixedDirty = false;
+// camera (0 for a single view).
+let nativeFloorBytes = 0, nativeConfigured = false;
 let fixedHold = 0, reportedFixed = null;
 function fixedGpuBytes() {
   const reserve = nativeFloorBytes ? Math.max(nativeFloorBytes, floorBytes()) : 0;
@@ -361,34 +360,21 @@ function fixedGpuBytes() {
 }
 function syncFixedGpuBytes() {
   if (!nativeConfigured || !native || !abi?.handle || fixedHold) return;
-  if (manifestUnacked) {
-    fixedDirty = true;
-    return;
-  }
-  fixedDirty = false;
   const bytes = fixedGpuBytes();
   if (bytes === reportedFixed) return;
   reportedFixed = bytes;
   abi.setNativeFixedGpuBytes(bytes);
 }
-// Acknowledge Manifest v3 `seq` to the engine's ledger once its commands are applied (or it
-// could not be installed): the ledger commits or rolls back exactly that manifest's delta.
-function* acknowledgedInstall(job, seq) {
-  manifestUnacked = true;
+// The engine's ledger commits Manifest v3 optimistically on delivery and keeps a rollback
+// snapshot for `seq`; only an install failure notifies it so it undoes that delta.
+function* installJob(job, seq) {
   let step;
   try {
     step = job.next();
   } catch (error) {
-    manifestUnacked = false;
-    abi.manifestFailed(seq);
-    syncFixedGpuBytes();
+    if (!abi.manifestFailed(seq)) abi.clearNativeResidency();
     throw error;
   }
-  manifestUnacked = false;
-  // False: a host event dropped the manifest the renderer just applied, so the ledger no
-  // longer matches it. The run fails and both sides are cleared.
-  if (!abi.manifestApplied(seq)) throw Error("The engine's residency ledger lost the installed manifest");
-  syncFixedGpuBytes();
   while (!step.done) {
     yield;
     step = job.next();
@@ -2175,9 +2161,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             throw Error("The engine rejected the manifest's dropped coarse tiles");
           }
         });
-        // Manifest v3 header word 1: the sequence number the ledger's ack names.
+        // Manifest v3 header word 1: the sequence number for rollback if installation throws.
         const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
-        run.to("installing", { view: rec.query, job: acknowledgedInstall(native.manifestSteps(bytes, reportDropped), seq) });
+        run.to("installing", { view: rec.query, job: installJob(native.manifestSteps(bytes, reportDropped), seq) });
         if (!installManifest()) {
           dispatchOnly();
           break;

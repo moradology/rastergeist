@@ -268,14 +268,9 @@ export class Abi {
   /** The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself. */
   setNativeMaxTextureSize(size) { this.run(cmd(44).u32(size)); }
   /**
-   * Manifest v3 `seq` was installed: the ledger commits its delta. Returns false when it was no
-   * longer pending (a host event or newer view dropped it): the host then holds tiles the ledger
-   * forgot and must `clearNativeResidency()`.
+   * Manifest v3 `seq` could not be installed: the ledger rolls back exactly its delta.
+   * Returns false when the rollback snapshot was already retired (fall back to `clearNativeResidency()`).
    */
-  manifestApplied(seq) {
-    return this.one(cmd(45).u32(seq), EV.manifestAck).view.getUint32(0, true) !== 0;
-  }
-  /** Manifest v3 `seq` could not be installed: the ledger rolls back exactly its delta. */
   manifestFailed(seq) {
     return this.one(cmd(46).u32(seq), EV.manifestAck).view.getUint32(0, true) !== 0;
   }

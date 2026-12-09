@@ -42,10 +42,7 @@ function submit(wasm, abi, scratch, fixture, ir, renderer, bounds, w, h) {
         break;
       }
       case 6: {
-        const view = abi.view(rec.query);
-        renderer.manifest(view);
-        const seq = new DataView(view.buffer, view.byteOffset, view.byteLength).getUint32(4, true);
-        if (!abi.manifestApplied(seq)) throw Error("manifestApplied rejected seq " + seq);
+        renderer.manifest(abi.view(rec.query));
         break;
       }
       case 7: {

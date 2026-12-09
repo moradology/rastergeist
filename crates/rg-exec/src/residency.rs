@@ -290,14 +290,24 @@ struct ViewState {
     commits: Vec<TileKey>,
 }
 
-/// A v3 manifest handed out but not yet received by the host.
+/// A v3 manifest's rollback snapshot.
 struct PendingView {
     seq: u32,
     base_epoch: u64,
-    /// The view state before the manifest, to restore if it is dropped.
+    /// The view state before the manifest, to restore if it is dropped or fails.
     delta: ViewState,
     /// Host-event evictions the manifest carried; they return to the outbox.
     outbox: Vec<Decision>,
+}
+
+/// Lifecycle of the latest Manifest v3 view emitted by [`ResidencyLedger::plan_view`].
+enum PendingManifest {
+    /// Queued in `Engine::pending_actions`, not yet returned by `poll()`.
+    /// Any host event or cancel rolls it back cleanly.
+    Queued(PendingView),
+    /// Returned by `poll()`: optimistically committed, keeping a rollback
+    /// snapshot in case the host reports [`ResidencyLedger::failed`].
+    Delivered(PendingView),
 }
 
 #[derive(Default)]
@@ -324,9 +334,6 @@ pub(crate) struct ResidencyLedger {
     cap: Option<u64>,
     /// Largest texture dimension the host can allocate (`MAX_TEXTURE_SIZE`); `None` is unbounded.
     max_texture_size: Option<u32>,
-    /// A host with a real cap executes manifests and acknowledges each one
-    /// ([`Self::applied`] / [`Self::failed`]); otherwise polling delivers it.
-    acks: bool,
     /// Tiles committed since the last view, emitted ahead of the next view's commands.
     commits: Vec<TileKey>,
     /// Host-event evictions (`invalidate`, `clear`) awaiting the next manifest.
@@ -334,25 +341,51 @@ pub(crate) struct ResidencyLedger {
     outbox: Vec<Decision>,
     /// Sequence number of the last v3 manifest emitted. Never repeats.
     seq: u32,
-    /// The latest v3 manifest, until the host has been handed it.
-    pending: Option<PendingView>,
-    /// Counts host events; a pending view is always based on the current epoch.
+    /// The latest v3 manifest: queued until `poll()` delivers it, then kept as
+    /// a rollback snapshot for `failed(seq)` until superseded or strips land.
+    pending: Option<PendingManifest>,
+    /// Counts host events; a queued view is always based on the current epoch.
     epoch: u64,
     generation: ResidencyGeneration,
     pub overflows: u64,
 }
 
 impl ResidencyLedger {
-    /// Host events drop an undelivered manifest (its effects are undone first,
-    /// so the event applies to what the host actually holds). True if one was dropped.
-    fn host_event(&mut self) -> bool {
+    fn restore_pending(&mut self, p: PendingView) {
+        self.restore_view(p.delta);
+        let later = std::mem::replace(&mut self.outbox, p.outbox);
+        self.outbox.extend(later);
+    }
+
+    /// Config changes (`set_fixed_bytes`, `set_cap`, `set_max_texture_size`)
+    /// drop an undelivered manifest because it was budgeted under the old
+    /// limits, but leave an already-delivered manifest committed (and keep its
+    /// rollback snapshot, since `ViewState` never holds config fields).
+    fn config_event(&mut self) -> bool {
         self.epoch += 1;
-        let dropped = self.pending.is_some();
-        self.rollback();
-        if dropped {
+        if matches!(self.pending, Some(PendingManifest::Queued(_))) {
+            self.rollback();
             self.generation.0 += 1;
+            true
+        } else {
+            false
         }
-        dropped
+    }
+
+    /// Tile/layer host events (`clear`, `invalidate`, `select_layer`) drop an
+    /// undelivered manifest first so the event applies to what the host holds.
+    /// If the latest manifest was already delivered, the event applies on top
+    /// of it and discards its now-stale rollback snapshot.
+    fn tile_event(&mut self) -> bool {
+        self.epoch += 1;
+        match self.pending.take() {
+            Some(PendingManifest::Queued(p)) => {
+                self.restore_pending(p);
+                self.generation.0 += 1;
+                true
+            }
+            Some(PendingManifest::Delivered(_)) | None => false,
+        }
     }
 
     pub fn generation(&self) -> ResidencyGeneration {
@@ -361,7 +394,7 @@ impl ResidencyLedger {
 
     #[cfg(test)]
     pub fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        matches!(self.pending, Some(PendingManifest::Queued(_)))
     }
 
     /// Returns true if an undelivered manifest was dropped.
@@ -369,7 +402,7 @@ impl ResidencyLedger {
         if self.fixed_bytes == bytes {
             return false;
         }
-        let dropped = self.host_event();
+        let dropped = self.config_event();
         self.fixed_bytes = bytes;
         dropped
     }
@@ -381,9 +414,8 @@ impl ResidencyLedger {
         if self.cap == cap {
             return false;
         }
-        let dropped = self.host_event();
+        let dropped = self.config_event();
         self.cap = cap;
-        self.acks = cap.is_some();
         dropped
     }
 
@@ -395,14 +427,9 @@ impl ResidencyLedger {
         if self.max_texture_size == size {
             return false;
         }
-        let dropped = self.host_event();
+        let dropped = self.config_event();
         self.max_texture_size = size;
         dropped
-    }
-
-    /// Whether the host acknowledges every manifest it is handed.
-    pub fn acks_manifests(&self) -> bool {
-        self.acks
     }
 
     pub fn cap_or(&self, planning: u64) -> u64 {
@@ -447,8 +474,12 @@ impl ResidencyLedger {
         v3: bool,
         blob: Vec<u8>,
     ) -> Result<Vec<u8>, Overflow> {
-        // A manifest the host never received is superseded by this one.
-        self.rollback();
+        // A queued manifest the host never received is superseded by this one;
+        // an already-delivered manifest's rollback snapshot is retired.
+        match self.pending.take() {
+            Some(PendingManifest::Queued(p)) => self.restore_pending(p),
+            Some(PendingManifest::Delivered(_)) | None => {}
+        }
         let before = v3.then(|| self.take_view());
         if let Err(overflow) = self.begin_view(query, cap, entries) {
             return if v3 { Err(overflow) } else { Ok(blob) };
@@ -466,12 +497,12 @@ impl ResidencyLedger {
         commands.extend(carried.iter().filter(|d| !is_layer(d)));
         commands.extend_from_slice(&self.decisions);
         let ids: BTreeMap<TileKey, u32> = entries.iter().map(|e| (e.key, e.id)).collect();
-        self.pending = Some(PendingView {
+        self.pending = Some(PendingManifest::Queued(PendingView {
             seq: self.seq,
             base_epoch: self.epoch,
             delta,
             outbox: carried,
-        });
+        }));
         Ok(crate::manifest_v3::wrap(
             self.seq,
             &commands,
@@ -480,47 +511,50 @@ impl ResidencyLedger {
         ))
     }
 
-    /// The host installed manifest `seq`: its view and commands are committed.
-    /// False if `seq` is not the pending manifest (a host event or a newer
-    /// view already dropped it, so the host holds what the ledger forgot and
-    /// must clear).
-    pub fn applied(&mut self, seq: u32) -> bool {
-        if self.pending.as_ref().is_none_or(|p| p.seq != seq) {
-            return false;
-        }
-        self.delivered();
-        true
-    }
-
     /// The host could not install manifest `seq`: roll back exactly its delta
     /// (view, commands and the evictions it carried). The generation moves,
     /// since planners may have borrowed evidence from the view. False if `seq`
-    /// is not the pending manifest (nothing to undo).
+    /// is not the latest manifest's rollback snapshot (nothing to undo).
     pub fn failed(&mut self, seq: u32) -> bool {
-        if self.pending.as_ref().is_none_or(|p| p.seq != seq) {
+        let matches = match &self.pending {
+            Some(PendingManifest::Queued(p) | PendingManifest::Delivered(p)) => p.seq == seq,
+            None => false,
+        };
+        if !matches {
             return false;
         }
-        self.rollback();
+        let Some(PendingManifest::Queued(p) | PendingManifest::Delivered(p)) = self.pending.take()
+        else {
+            unreachable!()
+        };
+        self.restore_pending(p);
         self.generation.0 += 1;
         true
     }
 
-    /// The host received the latest manifest.
+    /// The host received the latest manifest: commit it optimistically while
+    /// keeping its rollback snapshot for [`Self::failed`].
     pub fn delivered(&mut self) {
-        if let Some(p) = self.pending.take() {
+        if matches!(self.pending, Some(PendingManifest::Queued(_))) {
+            let Some(PendingManifest::Queued(p)) = self.pending.take() else {
+                unreachable!()
+            };
             debug_assert_eq!(p.base_epoch, self.epoch, "host event kept a stale view");
             debug_assert_eq!(p.seq, self.seq);
+            self.pending = Some(PendingManifest::Delivered(p));
         }
     }
 
     /// The latest v3 manifest was dropped before delivery (superseded or
     /// cancelled): undo its view and return the evictions it carried to the
-    /// outbox. Its sequence number is not reused.
+    /// outbox. Its sequence number is not reused. Already-delivered manifests
+    /// are unaffected.
     pub fn rollback(&mut self) {
-        if let Some(p) = self.pending.take() {
-            self.restore_view(p.delta);
-            let later = std::mem::replace(&mut self.outbox, p.outbox);
-            self.outbox.extend(later);
+        if matches!(self.pending, Some(PendingManifest::Queued(_))) {
+            let Some(PendingManifest::Queued(p)) = self.pending.take() else {
+                unreachable!()
+            };
+            self.restore_pending(p);
         }
     }
 
@@ -541,7 +575,7 @@ impl ResidencyLedger {
         rgba: bool,
     ) {
         let mode = if mosaic { Mode::Mosaic } else { Mode::Single };
-        self.host_event();
+        self.tile_event();
         // The host drops its own tiles on the commands the ledger emits, not
         // before: a submit the engine rejects leaves host and ledger untouched.
         if self.mode.is_some_and(|m| m != mode) {
@@ -591,7 +625,7 @@ impl ResidencyLedger {
     /// Applies to what the host holds: an undelivered manifest is dropped
     /// first. Returns true if one was. Bumps the generation.
     pub fn clear(&mut self) -> bool {
-        let dropped = self.host_event();
+        let dropped = self.tile_event();
         self.clear_tiles(true);
         dropped
     }
@@ -623,7 +657,7 @@ impl ResidencyLedger {
     /// The evictions wait in the outbox for the next manifest. Returns true if
     /// an undelivered manifest was dropped.
     pub fn invalidate(&mut self, source: SourceId) -> bool {
-        let dropped = self.host_event();
+        let dropped = self.tile_event();
         let dead: BTreeSet<GroupId> = self
             .groups
             .iter()
@@ -728,6 +762,9 @@ impl ResidencyLedger {
     ) {
         if self.view_query != Some(query) {
             return;
+        }
+        if matches!(self.pending, Some(PendingManifest::Delivered(_))) {
+            self.pending = None;
         }
         if let Some(Some(key)) = self.visible.get(id as usize)
             && let Some(t) = self.tiles.get_mut(key)
@@ -935,6 +972,9 @@ impl ResidencyLedger {
                 t.texture = Texture::Complete { invalid };
                 self.decisions.push(Decision::Commit(*key));
                 self.commits.push(*key);
+                if matches!(self.pending, Some(PendingManifest::Delivered(_))) {
+                    self.pending = None;
+                }
             }
         }
         self.view_query = None;
@@ -1460,14 +1500,12 @@ mod tests {
         assert!(l.opaque_mosaic(&scenes).is_empty());
     }
 
-    /// One ledger layer over source 1 (single view) with tile 0 committed and acknowledged.
-    fn layered(ack: bool) -> (ResidencyLedger, Vec<InputBinding>) {
+    /// One ledger layer over source 1 (single view) with tile 0 committed and delivered.
+    fn layered() -> (ResidencyLedger, Vec<InputBinding>) {
         let a = vec![InputBinding::fixed(SourceId(1), 0, 0)];
         let prog = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
         let mut l = ResidencyLedger::default();
-        if ack {
-            l.set_cap(u64::MAX / 2);
-        }
+        l.set_cap(u64::MAX / 2);
         l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
         let g = l.group(&a);
         let e = ViewEntry {
@@ -1475,7 +1513,7 @@ mod tests {
             ..grid_entry(0, 0)
         };
         l.plan_view(Q, u64::MAX / 2, &[e], true, vec![]).unwrap();
-        assert!(l.applied(1));
+        l.delivered();
         l.advance_rows(0, 512);
         l.commit();
         (l, a)
@@ -1484,7 +1522,7 @@ mod tests {
     #[test]
     fn layer_changes_emit_clear_layer_and_drop_textures_in_the_next_manifest() {
         use crate::manifest_v3::*;
-        let (mut l, a) = layered(true);
+        let (mut l, a) = layered();
         let prog = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
         // Same layer: nothing for the host to do.
         l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
@@ -1501,7 +1539,7 @@ mod tests {
             d.commands,
             [[OP_DROP_TEXTURES, 0, 0, 0, 0], [OP_ALLOC, 0, 0, 0, 0]]
         );
-        assert!(l.applied(2));
+        l.delivered();
         // Different sources clear the layer; the clear subsumes the texture drop.
         let other = vec![InputBinding::fixed(SourceId(2), 0, 0)];
         l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
@@ -1529,7 +1567,7 @@ mod tests {
         // and the host evicts nothing on its own: resubmitting S1 finds the tile
         // resident, emits no ClearLayer and no ALLOC.
         use crate::manifest_v3::*;
-        let (mut l, a) = layered(true);
+        let (mut l, a) = layered();
         let before = (l.gpu_bytes(), l.complete());
         let prog = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
         l.select_layer(false, &a, std::slice::from_ref(&prog), None, false);
@@ -1566,29 +1604,46 @@ mod tests {
     }
 
     #[test]
-    fn manifest_ack_commits_or_rolls_back_exactly_the_pending_delta() {
+    fn optimistic_delivery_keeps_config_updates_and_rolls_back_on_manifest_failed() {
         let mut l = ledger();
         l.set_cap(u64::MAX / 2);
-        assert!(l.acks_manifests());
         l.plan_view(Q, u64::MAX / 2, &[grid_entry(0, 0)], true, vec![])
             .unwrap();
         assert!(l.has_pending());
-        // A stale or unknown sequence number changes nothing.
-        assert!(!l.applied(9) && !l.failed(9) && l.has_pending());
-        assert!(l.applied(1) && !l.has_pending() && l.contains(&(G, coord(0))));
-        // Failure undoes the second view only.
+        // Delivery commits optimistically: no happy-path ack needed, and a config
+        // update (fixed bytes / cap / max_texture_size) does not roll back the view.
+        l.delivered();
+        assert!(!l.has_pending());
+        assert!(!l.set_fixed_bytes(5));
+        assert!(l.contains(&(G, coord(0))));
+        // Unknown sequence number changes nothing.
+        assert!(!l.failed(9));
+        assert!(l.contains(&(G, coord(0))));
+        // Failure undoes the second view only, preserving config updates made after delivery.
         let gen_before = l.generation();
         l.plan_view(Q, u64::MAX / 2, &[grid_entry(0, 1)], true, vec![])
             .unwrap();
+        l.delivered();
+        assert!(!l.set_fixed_bytes(11));
         assert!(l.contains(&(G, coord(1))));
         assert!(l.failed(2));
         assert!(!l.contains(&(G, coord(1))) && l.contains(&(G, coord(0))));
         assert_ne!(l.generation(), gen_before);
-        // Acknowledging a manifest a host event already dropped is refused.
-        l.plan_view(Q, u64::MAX / 2, &[grid_entry(0, 1)], true, vec![])
+        assert_eq!(l.gpu_bytes(), TILE + 6 * 64 + 11);
+        // Once a strip lands on a delivered view, its rollback snapshot is retired.
+        l.plan_view(QueryId(3), u64::MAX / 2, &[grid_entry(0, 2)], true, vec![])
             .unwrap();
-        l.set_fixed_bytes(5);
-        assert!(!l.applied(3));
+        l.delivered();
+        l.observe_strip(QueryId(3), 0, 0, 64, None);
+        assert!(!l.failed(3));
+        assert!(l.contains(&(G, coord(2))));
+        // A tile-mutating host event (`clear`) also retires the rollback snapshot.
+        l.plan_view(QueryId(4), u64::MAX / 2, &[grid_entry(0, 3)], true, vec![])
+            .unwrap();
+        l.delivered();
+        assert!(!l.clear());
+        assert!(!l.failed(4));
+        assert_eq!(l.tile_count(), 0);
     }
 
     #[test]
