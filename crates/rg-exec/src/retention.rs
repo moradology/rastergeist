@@ -1,9 +1,9 @@
 //! Physical range ownership across query generations.
 use super::{
     Action, ActiveQuery, Analytics, BlockKey, Engine, ExecError, FetchId, Histogram, QueryId,
-    QueryPhase, Residency, TileAnalytics,
+    QueryPhase, Residency, TileAnalytics, share_is_live,
 };
-use rg_transport::{Fetch, FetchBody, FetchOwner};
+use rg_transport::FetchOwner;
 use std::collections::BTreeSet;
 
 pub use rg_transport::DrainPolicy;
@@ -84,12 +84,9 @@ impl Engine {
     /// Bind the transport policy to the physical GET when its headers arrive.
     /// A replacement may use a different origin while this GET is still in flight.
     pub fn set_fetch_drain_policy(&mut self, id: FetchId, policy: DrainPolicy) {
-        if let Some(Fetch {
-            body: FetchBody::Blocks { policy: p, .. },
-            ..
-        }) = self.fetches.get_mut(&id)
-        {
-            *p = policy;
+        // A tail's drain eligibility depends on its policy: re-elect.
+        if self.fetches.set_drain_policy(id, policy) {
+            self.limit_detached();
         }
     }
 
@@ -219,13 +216,13 @@ impl Engine {
         match plan.fetches {
             FetchFate::Keep => {}
             FetchFate::Detach => {
-                let mut metadata = Vec::new();
-                for (&id, fetch) in self.fetches.iter_mut() {
-                    match &mut fetch.body {
-                        FetchBody::Blocks { owner, .. } => *owner = FetchOwner::Detached,
-                        FetchBody::Metadata { .. } => metadata.push(id),
-                    }
-                }
+                self.fetches.detach_all();
+                let metadata: Vec<_> = self
+                    .fetches
+                    .iter()
+                    .filter(|(_, f)| f.is_metadata())
+                    .map(|(&id, _)| id)
+                    .collect();
                 for id in metadata {
                     self.discard_fetch(id, true);
                 }
@@ -252,7 +249,7 @@ impl Engine {
         let fed: BTreeSet<BlockKey> = self
             .fetches
             .values()
-            .flat_map(|f| f.shares().iter().filter(|s| !s.done).map(|s| s.block.key))
+            .flat_map(|f| f.pending_shares().map(|s| s.block.key))
             .collect();
         for key in self.blocks.keys().copied().collect::<Vec<_>>() {
             if !fed.contains(&key) {
@@ -273,9 +270,7 @@ impl Engine {
     }
 
     pub(super) fn reset_block_uses(&mut self) {
-        for cb in self.blocks.values_mut() {
-            cb.pins = 0;
-        }
+        // Pins live in the query's liveness ledger and left with the query.
         if !self.cfg.retain_warm {
             for key in self.blocks.keys().copied().collect::<Vec<_>>() {
                 self.drop_if(&key, |r| r == Residency::Warm);
@@ -307,16 +302,10 @@ impl Engine {
     pub(super) fn discard_fetch(&mut self, id: FetchId, cancel: bool) {
         self.network.end(id, false);
         // Removing the fetch also drops its drain election and dispatch gate.
-        if let Some(Fetch {
-            body: FetchBody::Blocks { shares, .. },
-            ..
-        }) = self.fetches.remove(&id)
-        {
-            for share in shares {
+        if let Some(fetch) = self.fetches.remove(&id) {
+            for share in fetch.pending_shares() {
                 // A finished key may already have been evicted and fetched again.
-                if !share.done {
-                    self.forget_block(share.block.key);
-                }
+                self.forget_block(share.block.key);
             }
         }
         if cancel {
@@ -335,7 +324,7 @@ impl Engine {
             let siblings: Vec<_> = self
                 .fetches
                 .iter()
-                .filter(|(_, f)| f.shares().iter().any(|s| s.block.key == key && !s.done))
+                .filter(|(_, f)| f.pending_shares().any(|s| s.block.key == key))
                 .map(|(&id, _)| id)
                 .collect();
             for id in siblings {
@@ -345,34 +334,16 @@ impl Engine {
     }
 
     pub(super) fn reconcile_ranges(&mut self) {
-        let Some(q) = self.query.as_ref() else { return };
-        if let Some(run) = q.phase.run() {
-            let plan = &run.plan;
-            for fetch in self.fetches.values_mut() {
-                let expected_end = fetch.range.end;
-                let FetchBody::Blocks { shares, owner, .. } = &mut fetch.body else {
-                    continue;
-                };
-                if !matches!(owner, FetchOwner::Detached | FetchOwner::Draining) {
-                    continue;
-                }
-                let needed_end = shares
-                    .iter()
-                    .filter(|s| {
-                        !s.done
-                            && plan.blocks.contains_key(&s.block.key)
-                            // A cancelled tile's block has no remaining consumer.
-                            && !run.units.liveness().cancelled(&s.block.key)
-                    })
-                    .map(|s| s.block.offset + u64::from(s.block.len))
-                    .max();
-                if let Some(end) = needed_end {
-                    *owner = if end == expected_end {
-                        FetchOwner::Foreground
-                    } else {
-                        FetchOwner::SharedUntil(end)
-                    };
-                }
+        if let Some(run) = self.query.as_ref().and_then(|q| q.phase.run()) {
+            // Background tails a block of this plan still needs are reclaimed.
+            let claims: Vec<_> = self
+                .fetches
+                .iter()
+                .filter(|(_, f)| f.is_background())
+                .map(|(&id, f)| (id, f.live_end(|key| share_is_live(Some(run), key))))
+                .collect();
+            for (id, end) in claims {
+                self.fetches.reassign(id, end);
             }
         }
         self.limit_detached();
@@ -413,6 +384,7 @@ mod tests {
     use super::*;
     use crate::Config;
     use rg_core::SourceId;
+    use rg_transport::Fetch;
 
     fn detached(received: u64, remaining: u64) -> Fetch {
         let mut f = Fetch::blocks(
@@ -467,10 +439,14 @@ mod tests {
         for (connections, survivor) in [(2, None), (3, Some(FetchId(2)))] {
             let mut engine = Engine::new(Config::default());
             engine.set_transport(SourceId(1), 1, crate::Transport::Http1 { connections });
-            let mut live = detached(1, 1);
-            if let FetchBody::Blocks { owner, .. } = &mut live.body {
-                *owner = FetchOwner::Foreground;
-            }
+            let mut live = Fetch::blocks(
+                SourceId(1),
+                100..102,
+                Vec::new(),
+                FetchOwner::Foreground,
+                DrainPolicy::default(),
+            );
+            live.cursor = 101;
             engine.fetches.insert(FetchId(1), live);
             engine.fetches.insert(FetchId(2), detached(100, 1));
             engine.limit_detached();
@@ -573,7 +549,7 @@ mod tests {
                 bytes_seen: 0,
                 last_ingest: 0,
                 state,
-                pins: 0,
+                generation: 0,
                 last_touch: 0,
             },
         );

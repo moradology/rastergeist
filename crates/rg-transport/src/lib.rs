@@ -13,8 +13,8 @@ mod slots;
 pub use slots::SceneSlots;
 mod fetch;
 pub use fetch::{
-    BlockShare, BlockSlice, DrainPolicy, Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable,
-    Ingest, RangeContract, ResponseMeta, demux,
+    BlockShare, BlockSlice, BlocksBody, DrainPolicy, Fetch, FetchBody, FetchOwner, FetchPhase,
+    FetchTable, Ingest, OwnerChange, RangeContract, ResponseMeta, ShareState, demux,
 };
 
 #[cfg(test)]

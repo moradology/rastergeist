@@ -61,6 +61,9 @@ impl DrainPolicy {
 /// Where a fetch is in its request lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchPhase {
+    /// Created by the engine but not yet handed to the host: `poll()` has not returned
+    /// its `Action::Fetch`. It has no network progress and nothing to cancel.
+    Unissued,
     /// Issued to the host; no response bytes yet.
     Queued,
     /// Issued and gating sibling dispatch: `Some(n)` lets `n` more siblings
@@ -70,15 +73,44 @@ pub enum FetchPhase {
     Streaming,
 }
 
+/// What became of one block's share of a coalesced GET.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareState {
+    /// The GET still owes this share bytes.
+    Pending,
+    /// This GET delivered every byte of the block it was asked for.
+    Delivered,
+    /// The block's decoder stopped (or was replaced); the rest of its bytes are unwanted.
+    Abandoned,
+}
+
 /// One block's share of a coalesced GET.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockShare {
     pub block: CoalescedBlock,
-    /// This GET has delivered every byte of the block it was asked for.
-    pub done: bool,
+    pub state: ShareState,
+    /// Generation of the decoder this share feeds, stamped at dispatch. A share whose
+    /// block now has a different generation is stale and never fed.
+    pub generation: u32,
+}
+
+impl BlockShare {
+    #[inline]
+    pub fn is_pending(&self) -> bool {
+        self.state == ShareState::Pending
+    }
+
+    /// Absolute file offset one past the share's block.
+    #[inline]
+    pub fn end(&self) -> u64 {
+        self.block.offset + u64::from(self.block.len)
+    }
 }
 
 /// Who still wants a fetch's bytes. At most one fetch is `Draining`.
+///
+/// Read through [`Fetch::owner`]; only [`FetchTable`] transitions it, so
+/// `SharedUntil(e)` always satisfies `cursor < e < range.end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchOwner {
     Foreground,
@@ -97,11 +129,38 @@ pub enum FetchBody {
     },
     /// A single HTTP range covering 1 or more coalesced blocks from the same source.
     /// Chunks are demuxed into per-block slices; gap bytes are discarded without buffering.
-    Blocks {
-        shares: Vec<BlockShare>,
-        owner: FetchOwner,
-        policy: DrainPolicy,
-    },
+    Blocks(BlocksBody),
+}
+
+/// The block-carrying half of a fetch. Ownership and shares change only through
+/// [`FetchTable`] transitions.
+#[derive(Debug, Clone)]
+pub struct BlocksBody {
+    shares: Vec<BlockShare>,
+    owner: FetchOwner,
+    policy: DrainPolicy,
+}
+
+impl BlocksBody {
+    pub fn shares(&self) -> &[BlockShare] {
+        &self.shares
+    }
+    pub fn owner(&self) -> FetchOwner {
+        self.owner
+    }
+    pub fn policy(&self) -> DrainPolicy {
+        self.policy
+    }
+}
+
+/// What [`FetchTable::reassign`] did to a fetch's owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerChange {
+    Unchanged,
+    /// Foreground, shared or reclaimed with a new bound.
+    Updated,
+    /// A live fetch lost its last consumer and is now a background tail.
+    Detached,
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +180,7 @@ impl Fetch {
             source,
             cursor: range.start,
             range,
-            phase: FetchPhase::Queued,
+            phase: FetchPhase::Unissued,
             body: FetchBody::Metadata {
                 buf: Vec::with_capacity(cap),
             },
@@ -135,19 +194,49 @@ impl Fetch {
         owner: FetchOwner,
         policy: DrainPolicy,
     ) -> Self {
+        let owner = Self::normalized(owner, range.start, range.end);
         Self {
             source,
             cursor: range.start,
             range,
-            phase: FetchPhase::Queued,
-            body: FetchBody::Blocks {
+            phase: FetchPhase::Unissued,
+            body: FetchBody::Blocks(BlocksBody {
                 shares: blocks
                     .into_iter()
-                    .map(|block| BlockShare { block, done: false })
+                    .map(|block| BlockShare {
+                        block,
+                        state: ShareState::Pending,
+                        generation: 0,
+                    })
                     .collect(),
                 owner,
                 policy,
-            },
+            }),
+        }
+    }
+
+    /// Stamp each share with the generation of the decoder it feeds.
+    pub fn with_generations(mut self, generation: impl Fn(&BlockKey) -> u32) -> Self {
+        if let FetchBody::Blocks(b) = &mut self.body {
+            for s in &mut b.shares {
+                s.generation = generation(&s.block.key);
+            }
+        }
+        self
+    }
+
+    /// Mark the fetch as already handed to the host.
+    pub fn issued(mut self) -> Self {
+        self.phase = FetchPhase::Queued;
+        self
+    }
+
+    /// `SharedUntil(e)` is only representable for `cursor < e < end`.
+    fn normalized(owner: FetchOwner, cursor: u64, end: u64) -> FetchOwner {
+        match owner {
+            FetchOwner::SharedUntil(e) if e <= cursor => FetchOwner::Detached,
+            FetchOwner::SharedUntil(e) if e >= end => FetchOwner::Foreground,
+            other => other,
         }
     }
 
@@ -161,16 +250,29 @@ impl Fetch {
 
     pub fn owner(&self) -> Option<FetchOwner> {
         match &self.body {
-            FetchBody::Blocks { owner, .. } => Some(*owner),
+            FetchBody::Blocks(b) => Some(b.owner),
             FetchBody::Metadata { .. } => None,
         }
     }
 
     pub fn shares(&self) -> &[BlockShare] {
         match &self.body {
-            FetchBody::Blocks { shares, .. } => shares,
+            FetchBody::Blocks(b) => &b.shares,
             FetchBody::Metadata { .. } => &[],
         }
+    }
+
+    /// Shares still owed bytes.
+    pub fn pending_shares(&self) -> impl Iterator<Item = &BlockShare> {
+        self.shares().iter().filter(|s| s.is_pending())
+    }
+
+    /// End of the furthest pending share whose block `is_live` says a consumer wants.
+    pub fn live_end(&self, is_live: impl Fn(&BlockKey) -> bool) -> Option<u64> {
+        self.pending_shares()
+            .filter(|s| is_live(&s.block.key))
+            .map(BlockShare::end)
+            .max()
     }
 
     pub fn remaining_bytes(&self) -> u64 {
@@ -187,7 +289,7 @@ impl Fetch {
 
     /// Bytes still needed to finish a background GET if it may be left to drain.
     pub fn drain_cost(&self) -> Option<u64> {
-        let FetchBody::Blocks { policy, .. } = &self.body else {
+        let FetchBody::Blocks(BlocksBody { policy, .. }) = &self.body else {
             return None;
         };
         if !self.is_background() {
@@ -206,7 +308,7 @@ impl Fetch {
 
     /// Why a successfully ended response is still unusable, if it is.
     pub fn end_error(&self) -> Option<String> {
-        let FetchBody::Blocks { shares, .. } = &self.body else {
+        let FetchBody::Blocks(_) = &self.body else {
             return None;
         };
         if self.cursor < self.range.end {
@@ -216,10 +318,9 @@ impl Fetch {
                 self.range.end.saturating_sub(self.range.start)
             ));
         }
-        shares
-            .iter()
-            .any(|s| !s.done)
-            .then(|| "range ended with unfinished blocks".to_owned())
+        self.pending_shares()
+            .next()
+            .map(|_| "range ended with unfinished blocks".to_owned())
     }
 }
 
@@ -240,18 +341,26 @@ pub struct BlockSlice {
     pub finishes_share: bool,
 }
 
-/// Overlap of a chunk covering `[chunk_start, chunk_start + len)` with every unfinished
-/// share, in share order. Pure.
+/// Whether `share` feeds the decoder `current` reports for its block. A block with no
+/// decoder is not stale: its slices are dropped downstream.
+fn is_current(share: &BlockShare, current: &impl Fn(&BlockKey) -> Option<u32>) -> bool {
+    current(&share.block.key).is_none_or(|g| g == share.generation)
+}
+
+/// Overlap of a chunk covering `[chunk_start, chunk_start + len)` with every pending,
+/// current-generation share, in share order. `current` is each block's live decoder
+/// generation. Pure.
 pub fn demux(
     shares: &[BlockShare],
     chunk_start: u64,
     len: usize,
     range_end: u64,
+    current: impl Fn(&BlockKey) -> Option<u32>,
 ) -> Vec<BlockSlice> {
     let chunk_end = chunk_start.saturating_add(len as u64);
     let mut out = Vec::new();
     for (share, s) in shares.iter().enumerate() {
-        if s.done {
+        if !s.is_pending() || !is_current(s, &current) {
             continue;
         }
         let blk_start = s.block.offset;
@@ -354,18 +463,120 @@ impl FetchTable {
             .map(|(_, id)| id)
     }
 
+    fn blocks_mut(&mut self, id: FetchId) -> Option<(&mut BlocksBody, u64, u64)> {
+        let f = self.fetches.get_mut(&id)?;
+        let (cursor, end) = (f.cursor, f.range.end);
+        match &mut f.body {
+            FetchBody::Blocks(b) => Some((b, cursor, end)),
+            FetchBody::Metadata { .. } => None,
+        }
+    }
+
     /// Make `winner` the only `Draining` fetch; every other former drain reverts to
     /// `Detached`. `None` demotes the drain entirely.
     pub fn elect_drain(&mut self, winner: Option<FetchId>) {
         for (&id, f) in &mut self.fetches {
-            if let FetchBody::Blocks { owner, .. } = &mut f.body {
+            if let FetchBody::Blocks(b) = &mut f.body {
                 if Some(id) == winner {
-                    debug_assert!(matches!(owner, FetchOwner::Detached | FetchOwner::Draining));
-                    *owner = FetchOwner::Draining;
-                } else if *owner == FetchOwner::Draining {
-                    *owner = FetchOwner::Detached;
+                    debug_assert!(matches!(
+                        b.owner,
+                        FetchOwner::Detached | FetchOwner::Draining
+                    ));
+                    b.owner = FetchOwner::Draining;
+                } else if b.owner == FetchOwner::Draining {
+                    b.owner = FetchOwner::Detached;
                 }
             }
+        }
+    }
+
+    /// Every block fetch becomes a `Detached` tail, a draining one included.
+    pub fn detach_all(&mut self) {
+        for f in self.fetches.values_mut() {
+            if let FetchBody::Blocks(b) = &mut f.body {
+                b.owner = FetchOwner::Detached;
+            }
+        }
+    }
+
+    /// The only owner transition driven by a consumer's interest. `live_end` is the
+    /// absolute offset the furthest still-wanted block ends at (`None`: no consumer).
+    ///
+    /// * A live fetch keeps its bytes only up to `live_end`: `Foreground` when that
+    ///   reaches the range end, else `SharedUntil`, never widening an earlier bound.
+    ///   With no consumer, or one already behind the cursor, it detaches.
+    /// * A background fetch is reclaimed by a consumer that still needs bytes past its
+    ///   cursor, otherwise left alone. Reclaiming drops a drain election.
+    ///
+    /// `SharedUntil(e <= cursor)` and `SharedUntil(range.end)` are never produced.
+    pub fn reassign(&mut self, id: FetchId, live_end: Option<u64>) -> OwnerChange {
+        let Some((b, cursor, end)) = self.blocks_mut(id) else {
+            return OwnerChange::Unchanged;
+        };
+        let claim = |e: u64| Fetch::normalized(FetchOwner::SharedUntil(e), cursor, end);
+        let wanted = live_end.filter(|&e| e > cursor);
+        let new = match (b.owner, wanted) {
+            (FetchOwner::Detached | FetchOwner::Draining, None) => return OwnerChange::Unchanged,
+            (FetchOwner::Detached | FetchOwner::Draining, Some(e)) => claim(e),
+            (_, None) => FetchOwner::Detached,
+            (FetchOwner::SharedUntil(old), Some(e)) => claim(e.min(old)),
+            (FetchOwner::Foreground, Some(e)) => claim(e),
+        };
+        if new == b.owner {
+            return OwnerChange::Unchanged;
+        }
+        b.owner = new;
+        if new == FetchOwner::Detached {
+            OwnerChange::Detached
+        } else {
+            OwnerChange::Updated
+        }
+    }
+
+    /// The decoder `(key, generation)` stopped: no fetch owes it bytes any more. Returns
+    /// the fetches whose pending share was abandoned.
+    pub fn abandon(&mut self, key: BlockKey, generation: u32) -> Vec<FetchId> {
+        let mut touched = Vec::new();
+        for (&id, f) in &mut self.fetches {
+            let FetchBody::Blocks(b) = &mut f.body else {
+                continue;
+            };
+            let mut any = false;
+            for s in &mut b.shares {
+                if s.is_pending() && s.block.key == key && s.generation == generation {
+                    s.state = ShareState::Abandoned;
+                    any = true;
+                }
+            }
+            if any {
+                touched.push(id);
+            }
+        }
+        touched
+    }
+
+    /// Replace a fetch's drain policy. Returns whether the fetch is a background tail
+    /// whose drain eligibility may have changed, so the caller must re-elect.
+    pub fn set_drain_policy(&mut self, id: FetchId, policy: DrainPolicy) -> bool {
+        let Some(f) = self.fetches.get_mut(&id) else {
+            return false;
+        };
+        let background = f.is_background();
+        match &mut f.body {
+            FetchBody::Blocks(b) if b.policy != policy => {
+                b.policy = policy;
+                background
+            }
+            _ => false,
+        }
+    }
+
+    /// The fetch's `Unissued` phase ends: `poll()` handed its request to the host.
+    pub fn mark_issued(&mut self, id: FetchId) {
+        if let Some(f) = self.fetches.get_mut(&id)
+            && f.phase == FetchPhase::Unissued
+        {
+            f.phase = FetchPhase::Queued;
         }
     }
 
@@ -387,25 +598,22 @@ impl FetchTable {
     /// A shared prefix has been fully read: the rest is speculative. Returns whether it
     /// was released.
     pub fn release_shared_if_reached(&mut self, id: FetchId) -> bool {
-        if let Some(f) = self.fetches.get_mut(&id) {
-            let cursor = f.cursor;
-            if let FetchBody::Blocks { owner, .. } = &mut f.body
-                && matches!(owner, FetchOwner::SharedUntil(end) if cursor >= *end)
-            {
-                *owner = FetchOwner::Detached;
-                return true;
-            }
+        let Some((b, cursor, _)) = self.blocks_mut(id) else {
+            return false;
+        };
+        if matches!(b.owner, FetchOwner::SharedUntil(end) if cursor >= end) {
+            b.owner = FetchOwner::Detached;
+            return true;
         }
         false
     }
 
-    pub fn mark_share_done(&mut self, id: FetchId, share: usize) {
-        if let Some(Fetch {
-            body: FetchBody::Blocks { shares, .. },
-            ..
-        }) = self.fetches.get_mut(&id)
+    /// The decoder accepted every byte this GET owes `share`. An abandoned share stays so.
+    pub fn mark_share_delivered(&mut self, id: FetchId, share: usize) {
+        if let Some((b, ..)) = self.blocks_mut(id)
+            && b.shares[share].is_pending()
         {
-            shares[share].done = true;
+            b.shares[share].state = ShareState::Delivered;
         }
     }
 
@@ -484,14 +692,16 @@ impl FetchTable {
     }
 
     /// Feed a chunk to a fetch: advance its cursor and compute each block's slice.
-    /// Shares are marked done by the caller via [`Self::mark_share_done`] once the
-    /// decoder has accepted the slice, so a failed decode leaves the block unfinished.
-    /// `is_live` says a query is active to be charged for the bytes.
+    /// Shares are marked delivered by the caller via [`Self::mark_share_delivered`] once
+    /// the decoder has accepted the slice, so a failed decode leaves the block unfinished.
+    /// Shares feeding a replaced decoder (`current` reports another generation) are
+    /// abandoned. `is_live` says a query is active to be charged for the bytes.
     pub fn ingest(
         &mut self,
         id: FetchId,
         chunk: &[u8],
         is_live: bool,
+        current: impl Fn(&BlockKey) -> Option<u32>,
     ) -> Result<Ingest, RangeContract> {
         let Some(f) = self.fetches.get_mut(&id) else {
             return Ok(Ingest::default());
@@ -499,11 +709,8 @@ impl FetchTable {
         f.phase = FetchPhase::Streaming;
         let chunk_start = f.cursor;
         let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
-        match &f.body {
-            FetchBody::Metadata { .. } => {
-                let FetchBody::Metadata { buf } = &mut f.body else {
-                    unreachable!()
-                };
+        match &mut f.body {
+            FetchBody::Metadata { buf } => {
                 buf.extend_from_slice(chunk);
                 f.cursor = chunk_end;
                 Ok(Ingest {
@@ -511,11 +718,16 @@ impl FetchTable {
                     ..Ingest::default()
                 })
             }
-            FetchBody::Blocks { shares, owner, .. } => {
+            FetchBody::Blocks(BlocksBody { shares, owner, .. }) => {
                 if chunk_end > f.range.end {
                     return Err(RangeContract("body exceeds requested range".into()));
                 }
-                let slices = demux(shares, chunk_start, chunk.len(), f.range.end);
+                for s in shares.iter_mut() {
+                    if s.is_pending() && !is_current(s, &current) {
+                        s.state = ShareState::Abandoned;
+                    }
+                }
+                let slices = demux(shares, chunk_start, chunk.len(), f.range.end, &current);
                 let live = is_live && !matches!(owner, FetchOwner::Detached | FetchOwner::Draining);
                 f.cursor = chunk_end;
                 Ok(Ingest {
@@ -578,7 +790,7 @@ mod tests {
     #[test]
     fn demux_discards_gap_and_splits_across_blocks() {
         let f = two_block_fetch(FetchOwner::Foreground);
-        let s = demux(f.shares(), 105, 20, 130);
+        let s = demux(f.shares(), 105, 20, 130, |_| None);
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].offset, s[0].range.clone()), (105, 0..5));
         assert!(s[0].completes_block && s[0].finishes_share);
@@ -589,18 +801,18 @@ mod tests {
     #[test]
     fn demux_chunk_entirely_in_gap_or_empty_yields_nothing() {
         let f = two_block_fetch(FetchOwner::Foreground);
-        assert!(demux(f.shares(), 110, 10, 130).is_empty());
-        assert!(demux(f.shares(), 100, 0, 130).is_empty());
+        assert!(demux(f.shares(), 110, 10, 130, |_| None).is_empty());
+        assert!(demux(f.shares(), 100, 0, 130, |_| None).is_empty());
     }
 
     #[test]
     fn demux_block_ending_exactly_at_chunk_end_completes() {
         let f = two_block_fetch(FetchOwner::Foreground);
-        let s = demux(f.shares(), 100, 10, 130);
+        let s = demux(f.shares(), 100, 10, 130, |_| None);
         assert_eq!(s.len(), 1);
         assert!(s[0].completes_block);
         // One byte short does not complete.
-        let s = demux(f.shares(), 100, 9, 130);
+        let s = demux(f.shares(), 100, 9, 130, |_| None);
         assert!(!s[0].completes_block && !s[0].finishes_share);
     }
 
@@ -614,46 +826,54 @@ mod tests {
             FetchOwner::Foreground,
             DrainPolicy::default(),
         );
-        let s = demux(f.shares(), 100, 6, 106);
+        let s = demux(f.shares(), 100, 6, 106, |_| None);
         assert!(s[0].finishes_share && !s[0].completes_block);
     }
 
     #[test]
     fn demux_skips_done_shares_and_feeds_nested_aliases() {
-        let mut f = Fetch::blocks(
-            S,
-            100..130,
-            vec![blk(0, 100, 30), blk(1, 110, 10), blk(2, 100, 10)],
-            FetchOwner::Foreground,
-            DrainPolicy::default(),
+        let mut t = table_with(
+            1,
+            Fetch::blocks(
+                S,
+                100..130,
+                vec![blk(0, 100, 30), blk(1, 110, 10), blk(2, 100, 10)],
+                FetchOwner::Foreground,
+                DrainPolicy::default(),
+            ),
         );
-        let s = demux(f.shares(), 100, 15, 130);
+        let id = FetchId(1);
+        let f = &t[&id];
+        let s = demux(f.shares(), 100, 15, 130, |_| None);
         assert_eq!(s.iter().map(|x| x.share).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(s[1].range, 10..15);
-        if let FetchBody::Blocks { shares, .. } = &mut f.body {
-            shares[2].done = true;
-        }
-        let s = demux(f.shares(), 100, 15, 130);
+        t.mark_share_delivered(id, 2);
+        let s = demux(t[&id].shares(), 100, 15, 130, |_| None);
         assert_eq!(s.iter().map(|x| x.share).collect::<Vec<_>>(), [0, 1]);
+        // A share feeding a replaced decoder is skipped too.
+        let s = demux(t[&id].shares(), 100, 15, 130, |k| {
+            Some(u32::from(k.block_idx == 0))
+        });
+        assert_eq!(s.iter().map(|x| x.share).collect::<Vec<_>>(), [1]);
     }
 
     #[test]
     fn ingest_advances_cursor_and_defers_share_completion() {
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
         let id = FetchId(1);
-        let out = t.ingest(id, &[0; 10], true).unwrap();
+        let out = t.ingest(id, &[0; 10], true, |_| None).unwrap();
         assert_eq!((out.slices.len(), out.block_bytes), (1, 10));
         assert_eq!(t[&id].cursor, 110);
-        assert!(t[&id].shares().iter().all(|s| !s.done));
-        t.mark_share_done(id, 0);
-        assert!(t[&id].shares()[0].done);
+        assert!(t[&id].shares().iter().all(BlockShare::is_pending));
+        t.mark_share_delivered(id, 0);
+        assert_eq!(t[&id].shares()[0].state, ShareState::Delivered);
         assert_eq!(t[&id].phase, FetchPhase::Streaming);
     }
 
     #[test]
     fn ingest_rejects_overrun_without_advancing() {
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
-        let err = t.ingest(FetchId(1), &[0; 31], true).unwrap_err();
+        let err = t.ingest(FetchId(1), &[0; 31], true, |_| None).unwrap_err();
         assert_eq!(err.0, "body exceeds requested range");
         assert_eq!(t[&FetchId(1)].cursor, 100);
     }
@@ -669,7 +889,9 @@ mod tests {
         ] {
             let mut t = table_with(1, two_block_fetch(owner));
             assert_eq!(
-                t.ingest(FetchId(1), &[0; 5], live).unwrap().block_bytes,
+                t.ingest(FetchId(1), &[0; 5], live, |_| None)
+                    .unwrap()
+                    .block_bytes,
                 want
             );
         }
@@ -678,7 +900,7 @@ mod tests {
     #[test]
     fn ingest_buffers_metadata() {
         let mut t = table_with(1, Fetch::metadata(S, 0..8));
-        let out = t.ingest(FetchId(1), &[1, 2, 3], true).unwrap();
+        let out = t.ingest(FetchId(1), &[1, 2, 3], true, |_| None).unwrap();
         assert_eq!((out.metadata_bytes, out.slices.len()), (3, 0));
         let f = &t[&FetchId(1)];
         assert_eq!((f.cursor, f.remaining_bytes()), (3, 5));
@@ -689,7 +911,7 @@ mod tests {
     fn ingest_unknown_fetch_is_a_noop() {
         let mut t = FetchTable::default();
         assert_eq!(
-            t.ingest(FetchId(9), &[0; 4], true).unwrap(),
+            t.ingest(FetchId(9), &[0; 4], true, |_| None).unwrap(),
             Ingest::default()
         );
     }
@@ -699,10 +921,10 @@ mod tests {
         let mut t = table_with(1, two_block_fetch(FetchOwner::SharedUntil(110)));
         let id = FetchId(1);
         assert_eq!(t.foreground_bytes(id, 25), 10);
-        t.ingest(id, &[0; 9], true).unwrap();
+        t.ingest(id, &[0; 9], true, |_| None).unwrap();
         assert!(!t.release_shared_if_reached(id));
         assert_eq!(t.foreground_bytes(id, 25), 1);
-        t.ingest(id, &[0; 1], true).unwrap();
+        t.ingest(id, &[0; 1], true, |_| None).unwrap();
         assert!(t.release_shared_if_reached(id));
         assert_eq!(t[&id].owner(), Some(FetchOwner::Detached));
         assert_eq!(t.foreground_bytes(id, 25), 0);
@@ -719,7 +941,7 @@ mod tests {
         let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
         let err = begin(&mut t, &meta(200)).unwrap_err();
         assert_eq!(err.0, "expected HTTP 206 Partial Content, got 200");
-        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Queued);
+        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Unissued);
         assert_eq!(begin(&mut t, &meta(206)).unwrap(), Some(S));
         assert_eq!(t[&FetchId(1)].phase, FetchPhase::Streaming);
     }
@@ -783,7 +1005,7 @@ mod tests {
         assert!(!t.dispatch_gated());
         t.spend_head_start();
         assert!(t.dispatch_gated());
-        t.ingest(FetchId(1), &[0; 1], true).unwrap();
+        t.ingest(FetchId(1), &[0; 1], true, |_| None).unwrap();
         assert!(!t.dispatch_gated());
     }
 
@@ -809,13 +1031,13 @@ mod tests {
             t[&id].end_error().unwrap(),
             "truncated 206 body: got 0/30 bytes"
         );
-        t.ingest(id, &[0; 30], true).unwrap();
+        t.ingest(id, &[0; 30], true, |_| None).unwrap();
         assert_eq!(
             t[&id].end_error().unwrap(),
             "range ended with unfinished blocks"
         );
-        t.mark_share_done(id, 0);
-        t.mark_share_done(id, 1);
+        t.mark_share_delivered(id, 0);
+        t.mark_share_delivered(id, 1);
         assert_eq!(t[&id].end_error(), None);
     }
 
@@ -843,10 +1065,14 @@ mod tests {
         assert_eq!(cost(3 * max - 1, max), None);
         assert_eq!(cost(4 * max, max + 1), None);
         // Foreground and metadata fetches never drain.
-        let mut fg = detached(100, 1);
-        if let FetchBody::Blocks { owner, .. } = &mut fg.body {
-            *owner = FetchOwner::Foreground;
-        }
+        let mut fg = Fetch::blocks(
+            S,
+            100..201,
+            Vec::new(),
+            FetchOwner::Foreground,
+            DrainPolicy::default(),
+        );
+        fg.cursor = 200;
         assert_eq!(fg.drain_cost(), None);
         assert_eq!(Fetch::metadata(S, 0..4).drain_cost(), None);
     }
@@ -897,5 +1123,105 @@ mod tests {
             4,
             "Draining counts as background"
         );
+    }
+
+    // --- owner transitions ---
+
+    #[test]
+    fn reassign_normalizes_to_foreground_shared_or_detached() {
+        let id = FetchId(1);
+        let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
+        // Reaches the range end: stays Foreground.
+        assert_eq!(t.reassign(id, Some(130)), OwnerChange::Unchanged);
+        assert_eq!(t[&id].owner(), Some(FetchOwner::Foreground));
+        assert_eq!(t.reassign(id, Some(110)), OwnerChange::Updated);
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(110)));
+        // Never widened.
+        assert_eq!(t.reassign(id, Some(125)), OwnerChange::Unchanged);
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(110)));
+        // A bound at or behind the cursor detaches.
+        t.ingest(id, &[0; 10], true, |_| None).unwrap();
+        assert_eq!(t.reassign(id, Some(110)), OwnerChange::Detached);
+        assert_eq!(t[&id].owner(), Some(FetchOwner::Detached));
+        // A background tail is reclaimed only by a consumer ahead of the cursor.
+        assert_eq!(t.reassign(id, None), OwnerChange::Unchanged);
+        assert_eq!(t.reassign(id, Some(110)), OwnerChange::Unchanged);
+        assert_eq!(t.reassign(id, Some(125)), OwnerChange::Updated);
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(125)));
+        assert_eq!(t.reassign(id, None), OwnerChange::Detached);
+    }
+
+    #[test]
+    fn unrepresentable_shared_bounds_are_normalized_at_construction() {
+        for (until, want) in [
+            (100, FetchOwner::Detached),
+            (130, FetchOwner::Foreground),
+            (110, FetchOwner::SharedUntil(110)),
+        ] {
+            assert_eq!(
+                two_block_fetch(FetchOwner::SharedUntil(until)).owner(),
+                Some(want)
+            );
+        }
+    }
+
+    #[test]
+    fn reclaiming_a_drain_leaves_at_most_one_draining() {
+        let mut t = FetchTable::default();
+        for id in [1, 2] {
+            t.insert(FetchId(id), detached(100, id));
+        }
+        t.elect_drain(Some(FetchId(1)));
+        assert_eq!(t.reassign(FetchId(1), None), OwnerChange::Unchanged);
+        t.detach_all();
+        assert_eq!(t.draining(), None);
+    }
+
+    #[test]
+    fn abandon_retires_only_the_matching_decoder_generation() {
+        let mut t = table_with(
+            1,
+            two_block_fetch(FetchOwner::Foreground).with_generations(|k| k.block_idx + 7),
+        );
+        let id = FetchId(1);
+        assert!(t.abandon(blk(0, 100, 10).key, 3).is_empty());
+        assert_eq!(t.abandon(blk(0, 100, 10).key, 7), [id]);
+        assert_eq!(t[&id].shares()[0].state, ShareState::Abandoned);
+        assert!(t[&id].shares()[1].is_pending());
+        // Abandoned stays abandoned even if the decoder later "accepts" the slice.
+        t.mark_share_delivered(id, 0);
+        assert_eq!(t[&id].shares()[0].state, ShareState::Abandoned);
+    }
+
+    #[test]
+    fn ingest_abandons_stale_generation_shares() {
+        let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
+        let id = FetchId(1);
+        let out = t
+            .ingest(id, &[0; 30], true, |k| Some(u32::from(k.block_idx == 0)))
+            .unwrap();
+        assert_eq!(out.slices.len(), 1);
+        assert_eq!(t[&id].shares()[0].state, ShareState::Abandoned);
+    }
+
+    #[test]
+    fn drain_policy_change_asks_background_fetches_to_reelect() {
+        let mut t = FetchTable::default();
+        t.insert(FetchId(1), detached(100, 1));
+        t.insert(FetchId(2), two_block_fetch(FetchOwner::Foreground));
+        assert!(!t.set_drain_policy(FetchId(1), DrainPolicy::default()));
+        assert!(t.set_drain_policy(FetchId(1), DrainPolicy::MULTIPLEXED));
+        assert!(!t.set_drain_policy(FetchId(2), DrainPolicy::MULTIPLEXED));
+        assert!(!t.set_drain_policy(FetchId(9), DrainPolicy::MULTIPLEXED));
+    }
+
+    #[test]
+    fn issuing_ends_the_unissued_phase_once() {
+        let mut t = table_with(1, two_block_fetch(FetchOwner::Foreground));
+        t.mark_issued(FetchId(1));
+        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Queued);
+        t.mark_streaming(FetchId(1));
+        t.mark_issued(FetchId(1));
+        assert_eq!(t[&FetchId(1)].phase, FetchPhase::Streaming);
     }
 }

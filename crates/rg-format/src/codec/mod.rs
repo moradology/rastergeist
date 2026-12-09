@@ -50,7 +50,10 @@ enum Codec {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
-    Active,
+    Decoding,
+    /// The sink reached a row horizon short of the block height. Further input is
+    /// ignored and no more rows are ever published. Set by `step` after each push.
+    Stopped,
     Failed,
 }
 
@@ -102,11 +105,14 @@ impl StreamBlockDecoder {
             }
             _ => return Err(unsupported()),
         };
-        Ok(Self {
+        let mut decoder = Self {
             sink,
             codec,
-            state: Lifecycle::Active,
-        })
+            state: Lifecycle::Decoding,
+        };
+        // A horizon of zero rows is stopped before any byte arrives.
+        decoder.settle_lifecycle();
+        Ok(decoder)
     }
 
     /// Set the initial row horizon before any bytes are pushed. `None`, or any value
@@ -121,6 +127,7 @@ impl StreamBlockDecoder {
             );
             self.sink
                 .set_stop_row(stop_row.map(|r| r.max(self.sink.watermark())));
+            self.settle_lifecycle();
         }
         self
     }
@@ -134,11 +141,18 @@ impl StreamBlockDecoder {
         if wanted <= self.sink.stop_row() {
             return true;
         }
-        if self.sink.is_stopped() {
+        if self.state == Lifecycle::Stopped {
             return false;
         }
         self.sink.set_stop_row(Some(wanted));
         true
+    }
+
+    /// `Decoding` becomes `Stopped` once the sink sits at a short horizon.
+    fn settle_lifecycle(&mut self) {
+        if self.state == Lifecycle::Decoding && self.sink.is_stopped() {
+            self.state = Lifecycle::Stopped;
+        }
     }
 
     /// Effective row horizon, clamped to `spec.height`.
@@ -151,7 +165,7 @@ impl StreamBlockDecoder {
     /// decoder ignores further input and can never publish more rows.
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        self.sink.is_stopped()
+        self.state == Lifecycle::Stopped
     }
 
     /// Bytes the Zstd frame decoder regenerated, or `None` for other codecs.
@@ -166,7 +180,7 @@ impl StreamBlockDecoder {
     /// Push a slice of compressed (or raw) bytes from the network stream.
     /// Returns the updated monotone row watermark (`0..=stop_row()`).
     pub fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
-        if self.state == Lifecycle::Active && self.sink.is_stopped() {
+        if self.state == Lifecycle::Stopped {
             return Ok(self.sink.watermark());
         }
         self.step(|codec, sink| {
@@ -187,7 +201,7 @@ impl StreamBlockDecoder {
     ///
     /// A decoder stopped at its row horizon finishes without reading the stream's trailer.
     pub fn finish(mut self) -> Result<DecodedBlock, FormatError> {
-        if self.state == Lifecycle::Active && self.sink.is_stopped() {
+        if self.state == Lifecycle::Stopped {
             return self.sink.finish();
         }
         self.step(|codec, sink| {
@@ -214,6 +228,8 @@ impl StreamBlockDecoder {
         let result = run(&mut self.codec, &mut self.sink);
         if result.is_err() {
             self.state = Lifecycle::Failed;
+        } else {
+            self.settle_lifecycle();
         }
         result
     }
