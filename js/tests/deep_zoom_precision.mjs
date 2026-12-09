@@ -41,9 +41,13 @@ function submit(wasm, abi, scratch, fixture, ir, renderer, bounds, w, h) {
         abi.fetchEnd(rec.fetchId, true);
         break;
       }
-      case 6:
-        renderer.manifest(abi.view(rec.query));
+      case 6: {
+        const view = abi.view(rec.query);
+        renderer.manifest(view);
+        const seq = new DataView(view.buffer, view.byteOffset, view.byteLength).getUint32(4, true);
+        if (!abi.manifestApplied(seq)) throw Error("manifestApplied rejected seq " + seq);
         break;
+      }
       case 7: {
         strips++;
         // Native strips are R32UI words (finite f32 bits ^ 0x7f800000, 0 = nodata).
