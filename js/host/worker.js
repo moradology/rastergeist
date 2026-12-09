@@ -11,6 +11,9 @@ import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
 } from "./scheduler.js";
+import { SCALES, TAP_LEVELS, initialQuality, reduceQuality } from "./quality.js";
+import { FrameClock } from "./frame_clock.js";
+import { Patches } from "./patches.js";
 
 const RelayRenderer = relayRendererClass(NativeRenderer);
 
@@ -88,7 +91,7 @@ function getOrAssignSourceId(url, revision) {
   return id;
 }
 
-// Dual-texture WebGL2 compositor state (front = last completed frame, back = streaming frame).
+// Dual-texture WebGL2 compositor (patches.js holds its layers and textures).
 let canvas = null;
 let gl = null;
 let glProg = null;
@@ -97,15 +100,6 @@ let uBackXfLoc = null;
 let uHasFrontLoc = null;
 let uBackOnlyLoc = null;
 
-let frontTex = null;
-let backTex = null;
-let backMaskTex = null;
-let glTexW = 0;
-let glTexH = 0;
-let maskFillBuf = null; // reusable 0xFF buffer for marking arrived patches in backMaskTex
-
-let frontBounds = null; // [minX, minY, maxX, maxY]
-let backBounds = null;  // [minX, minY, maxX, maxY]
 let curBounds = null;   // active camera [minX, minY, maxX, maxY]
 let ctx2d = null;
 
@@ -148,33 +142,26 @@ function contextOf() {
   return surface.name === "hidden" ? surface.under : surface;
 }
 const ledger = new GpuLedger();
+const patches = new Patches(ledger, createTexture);
 let byteCap, bufferBytes = 0;
 let capabilities, deviceProfile;
-// Quality ladder: shading cost (bilinear taps) drops before backing resolution,
-// because every resolution change reallocates the WebGL drawing buffer.
-const tapLevels = [24, 12, 6, 1];
-const scales = [1, 1, 0.7, 0.55];
 // Backing sizes snap to this many CSS pixels; growth needs a 4% margin.
 const SIZE_STEP = 8, GROW_MARGIN = 1.04;
-const intervals = [], queries = [];
-let qualityChanged = false, timerExt, vsync = 1000 / 60;
-let lastFrameStart = -Infinity, lastFrameEnd = -Infinity;
-let level = 0, frameMs = 16, fastFrames = 0, slowFrames = 0;
-let uploadMs = 0, stripMs = 0, frameUploads = 0, idleTimer = 0;
+let governor = initialQuality(); // quality.js; replaced only by govern() and resetFrames()
+const clock = new FrameClock();
+const queries = [];
+let timerExt;
+let uploadMs = 0, stripMs = 0, frameUploads = 0;
 let fullWidth = 1, fullHeight = 1, dpr = 1;
-let frameId, labelTimer;
 const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
 let meshOverlay = true;
-let framePending = false;
-let labelsDue = 0;
 let stepWaiters = [];
 let stepCredit = 0;
 let lastSlow = "off";
 let replay = 0;
 let testHooks = false;
 let lastDrawMs = 0;
-let panDrawPending = false;
 let previewMs = 0;
 let wasmCpuMs = 0;
 // Relay mode: the host owns the WebGL2 context (e.g. a MapLibre custom layer).
@@ -207,7 +194,7 @@ function sizeNative(maxDrawable = Infinity) {
   // fitting the base size, so it still saves work on a budget-limited display.
   const base = fitScale(fullWidth, fullHeight, byteCap / 16);
   const free = Math.min(maxDrawable, byteCap - (ledger.bytes - bufferBytes));
-  const scale = Math.min(base * scales[level], fitScale(fullWidth, fullHeight, free / 8));
+  const scale = Math.min(base * SCALES[governor.level], fitScale(fullWidth, fullHeight, free / 8));
   const width = snap(Math.max(1, Math.floor(fullWidth * scale)), fullWidth);
   const height = snap(Math.max(1, Math.floor(fullHeight * scale)), fullHeight);
   // Hysteresis: streaming tiles move the free budget by a few bytes per strip.
@@ -222,25 +209,15 @@ function sizeNative(maxDrawable = Infinity) {
 
 function quality() {
   const dprScale = canvas.width / fullWidth;
-  return { maxTaps: tapLevels[level], dprScale, effectiveDpr: dpr * dprScale, frameMs };
+  return { maxTaps: TAP_LEVELS[governor.level], dprScale, effectiveDpr: dpr * dprScale, frameMs: governor.frameMs };
 }
-function setLevel(next) {
-  if (next === level) return;
-  level = next;
-  slowFrames = fastFrames = 0;
-  native.maxTaps = tapLevels[level];
-  qualityChanged = true;
+// Apply a quality event; a level step takes effect on the renderer and redraws.
+function govern(event) {
+  const { level } = governor;
+  governor = reduceQuality(governor, event);
+  if (governor.level === level) return;
+  native.maxTaps = TAP_LEVELS[governor.level];
   requestDraw();
-}
-
-function observeFrame(cost, period) {
-  frameMs = cost;
-  slowFrames = cost > (period > 25 ? period * 1.25 : Math.max(16.6, period + 1)) ? slowFrames + 1 : 0;
-  fastFrames = cost < 12 ? fastFrames + 1 : 0;
-  // Hysteresis: a step that shrinks the drawing buffer needs one more slow frame.
-  const needed = level + 1 < scales.length && scales[level + 1] !== scales[level] ? 3 : 2;
-  if (slowFrames >= needed && level < 3) setLevel(level + 1);
-  else if (fastFrames >= 90 && level > 0) setLevel(level - 1);
 }
 
 function discardQueries() {
@@ -254,30 +231,21 @@ function pollGpuTime() {
     const { query, qualityLevel, upload, cpu } = queries.shift();
     const ms = gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6;
     gl.deleteQuery(query);
-    if (qualityLevel === level && ms > 0) observeFrame(Math.max(ms, cpu) + upload, vsync);
+    govern({ type: "gpuSample", level: qualityLevel, ms, upload, cpu });
   }
 }
 function uploadBudgetSpent(paced) {
   if (relay) return relay.inflight > relay.window;
-  const budget = paced ? 0.25 : 4 / (level + 1);
+  const budget = paced ? 0.25 : 4 / (governor.level + 1);
   // Only a probed renderer submits GPU work. Minimal host adapters can
   // synchronously consume a range without providing a display frame clock.
   return capabilities.tested && frameUploads > 0 && uploadMs + stripMs >= budget;
 }
 function resetFrames() {
-  if (framePending) globalThis.cancelAnimationFrame?.(frameId);
-  framePending = false;
-  clearTimeout(labelTimer);
-  clearTimeout(idleTimer);
-  frameUploads = uploadMs = stripMs = labelsDue = 0;
-  fastFrames = slowFrames = level = 0;
-  frameMs = 16;
-  qualityChanged = false;
-  intervals.length = 0;
-  vsync = 1000 / 60;
+  clock.reset();
+  governor = initialQuality();
+  frameUploads = uploadMs = stripMs = 0;
   discardQueries();
-  lastFrameStart = lastFrameEnd = -Infinity;
-  panDrawPending = false;
 }
 
 function resize(width, height) {
@@ -300,19 +268,11 @@ function resize(width, height) {
 
 function requestDraw() {
   if (relay) return; // The host schedules its own frames when relayed ops arrive.
-  if (framePending || surface.name !== "active") return;
-  framePending = true;
-  const epoch = generation, requested = performance.now();
-  frameId = requestAnimationFrame(() => {
-    // A stale-generation callback belongs to a retired frame clock:
-    // resetFrames() already cleared `framePending`, and the new generation may
-    // have requested its own frame since. Touch neither that flag nor the
-    // new run's PaceGate.
-    if (epoch !== generation) return;
+  if (surface.name !== "active") return;
+  const epoch = generation;
+  // A callback from an older generation must also leave the new run's PaceGate alone.
+  clock.schedule(() => epoch !== generation, (requested) => {
     slice.newTurn();
-    // Clear before drawing: an early return or a throwing draw must not leave
-    // the frame clock parked, or every later requestDraw() becomes a no-op.
-    framePending = false;
     try {
       if (surface.name !== "active") return;
       drawFrame(epoch, requested);
@@ -322,7 +282,6 @@ function requestDraw() {
     } finally {
       // A frame opportunity always releases upload backpressure (PaceGate).
       currentRun?.onFrame?.();
-      lastFrameEnd = performance.now();
     }
   });
 }
@@ -343,7 +302,7 @@ function drawFrame(epoch, requested) {
     return;
   }
   if (!nativeMode || !native || !curBounds) {
-    if (gl && (frontBounds || backBounds)) presentFrame(false);
+    if (gl && (patches.front || patches.back)) presentFrame(false);
     return;
   }
   // Mid-install the previous draw list may reference evicted tiles. The
@@ -352,8 +311,8 @@ function drawFrame(epoch, requested) {
   if (native.installing) return;
   pollGpuTime();
   sizeNative();
-  if (qualityChanged) {
-    qualityChanged = false;
+  if (governor.changed) {
+    govern({ type: "reported" });
     self.postMessage({ type: "quality", gpuBudgetBytes: byteCap, ...quality() });
   }
   const start = performance.now();
@@ -365,46 +324,27 @@ function drawFrame(epoch, requested) {
   } finally {
     if (query) {
       gl.endQuery(timerExt.TIME_ELAPSED_EXT);
-      queries.push({ query, qualityLevel: level, upload: uploadWork, cpu: performance.now() - start });
+      queries.push({ query, qualityLevel: governor.level, upload: uploadWork, cpu: performance.now() - start });
     }
   }
   const { flashing } = frame;
   lastDrawMs = performance.now() - start;
-  const work = lastDrawMs + uploadWork, interval = start - lastFrameStart;
-  const backlogged = requested <= lastFrameEnd + vsync && interval < 250;
-  if (level === 0 && backlogged && interval >= 5 && interval <= 35 && work < 0.9 * interval) {
-    if (intervals.length === 9) intervals.shift();
-    intervals.push(interval);
-    vsync = intervals.toSorted((a, b) => a - b)[intervals.length >> 1];
-  }
-  if (!timerExt) {
-    // A queued redraw can reveal asynchronous GPU backpressure. Exclude
-    // the time before the request and require a missed display interval.
-    const wait = Math.min(interval, start - requested);
-    const delayed = backlogged && wait > 1.25 * vsync && (intervals.length >= 3 || wait > 42);
-    observeFrame(Math.max(work, delayed ? wait : 0), vsync);
-  }
-  lastFrameStart = start;
-  if (panDrawPending) {
-    previewMs = lastDrawMs;
-    panDrawPending = false;
-  }
-  if (start >= labelsDue) {
-    labelsDue = start + 100;
+  govern({
+    type: "drawn", start, requested, work: lastDrawMs + uploadWork,
+    previousStart: clock.lastStart, previousEnd: clock.lastEnd, gpuTimed: !!timerExt,
+  });
+  clock.lastStart = start;
+  if (clock.takePan()) previewMs = lastDrawMs;
+  if (clock.takeLabels(start)) {
     self.postMessage({ type: "manifestLabels", labels: frame.labels });
   } else if (!flashing && meshOverlay) {
-    clearTimeout(labelTimer);
-    labelTimer = setTimeout(() => { if (generation === epoch) requestDraw(); }, labelsDue - start + 1);
+    clock.deferLabels(start, () => { if (generation === epoch) requestDraw(); });
   }
   if (flashing) requestDraw();
-  clearTimeout(idleTimer);
-  if (level && !flashing) {
-    // Idle: restore full quality in one step, so the drawing buffer is
-    // reallocated once instead of once per level every 500 ms.
-    idleTimer = setTimeout(() => {
-      if (generation === epoch && nativeMode && native && !framePending) setLevel(0);
-    }, 500);
-  }
+  // Idle: restore full quality (see the "idle" quality event).
+  clock.armIdle(governor.level && !flashing ? () => {
+    if (generation === epoch && nativeMode && native && !clock.pending) govern({ type: "idle" });
+  } : null);
 }
 
 
@@ -509,36 +449,6 @@ function createTex(format, width, height) {
   return createTexture(gl, format, width, height);
 }
 
-function clearTex(tex) {
-  const fb = gl.createFramebuffer();
-  if (!fb) return false;
-  try {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    if (ok) {
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
-    return ok;
-  } finally {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.deleteFramebuffer(fb);
-  }
-}
-
-function releasePatchTextures() {
-  for (const [texture, bpp] of [[frontTex, 4], [backTex, 4], [backMaskTex, 1]]) {
-    if (texture) {
-      gl.deleteTexture(texture);
-      ledger.account(-glTexW * glTexH * bpp);
-    }
-  }
-  frontTex = backTex = backMaskTex = null;
-  frontBounds = backBounds = maskFillBuf = null;
-  glTexW = glTexH = 0;
-}
-
 function ensureTextures(width, height, preserveFront, scalable) {
   if (gl) {
     if (byteCap < 17) throw Error("GPU budget cannot fit one Screen Patches pixel");
@@ -546,7 +456,7 @@ function ensureTextures(width, height, preserveFront, scalable) {
     if (scale < 1 && !scalable) throw Error("Requested raster exceeds the GPU output budget");
     width = Math.max(1, Math.floor(width * scale));
     height = Math.max(1, Math.floor(height * scale));
-    if (glTexW !== width || glTexH !== height) releasePatchTextures();
+    patches.fit(width, height);
   }
   resize(width, height);
   if (!gl) {
@@ -557,40 +467,7 @@ function ensureTextures(width, height, preserveFront, scalable) {
     return;
   }
   gl.viewport(0, 0, width, height);
-  if (glTexW !== width || glTexH !== height || !backTex || !frontTex || !backMaskTex) {
-    glTexW = width;
-    glTexH = height;
-    try {
-      frontTex = createTex(gl.RGBA8, width, height);
-      ledger.account(width * height * 4);
-      backTex = createTex(gl.RGBA8, width, height);
-      ledger.account(width * height * 4);
-      backMaskTex = createTex(gl.R8, width, height);
-      ledger.account(width * height);
-      frontBounds = null;
-      if (!clearTex(frontTex) || !clearTex(backTex) || !clearTex(backMaskTex)) {
-        throw new Error(`WebGL2 texture allocation failed for ${width}x${height}`);
-      }
-    } catch (error) {
-      releasePatchTextures();
-      throw error;
-    }
-  } else {
-    clearTex(backTex);
-    clearTex(backMaskTex);
-    if (!preserveFront) {
-      frontBounds = null;
-    }
-  }
-}
-
-function bindTextures() {
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, backTex);
-  gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, backMaskTex);
-  gl.activeTexture(gl.TEXTURE2);
-  gl.bindTexture(gl.TEXTURE_2D, frontTex);
+  patches.allocate(gl, width, height, preserveFront);
 }
 
 function computeBoundsXf(srcBounds, viewBounds) {
@@ -606,16 +483,17 @@ function presentFrame(backOnly = false) {
   gl.useProgram(glProg);
   gl.bindVertexArray(null);
   gl.viewport(0,0,canvas.width,canvas.height);
-  bindTextures();
+  patches.bind();
   gl.uniform1i(uBackOnlyLoc, backOnly ? 1 : 0);
-  if (!backOnly && backBounds && curBounds) {
-    const [bsx, bsy, box, boy] = computeBoundsXf(backBounds, curBounds);
+  const { front, back } = patches;
+  if (!backOnly && back && curBounds) {
+    const [bsx, bsy, box, boy] = computeBoundsXf(back, curBounds);
     gl.uniform4f(uBackXfLoc, bsx, bsy, box, boy);
   } else {
     gl.uniform4f(uBackXfLoc, 1, 1, 0, 0);
   }
-  if (!backOnly && frontBounds && curBounds) {
-    const [sx, sy, ox, oy] = computeBoundsXf(frontBounds, curBounds);
+  if (!backOnly && front && curBounds) {
+    const [sx, sy, ox, oy] = computeBoundsXf(front, curBounds);
     gl.uniform4f(uFrontXfLoc, sx, sy, ox, oy);
     gl.uniform1i(uHasFrontLoc, 1);
   } else {
@@ -628,38 +506,7 @@ function presentFrame(backOnly = false) {
 function uploadFragment(x, y, w, h, ptr, len) {
   if (len !== w * h * 4) return;
   if (gl) {
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, backTex);
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
-      0,
-      x,
-      y,
-      w,
-      h,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      new Uint8Array(memory.buffer, ptr, len),
-    );
-    // Mark arrived patch in backMaskTex so arriving alpha=0 nodata overrides stale frontTex.
-    const maskLen = w * h;
-    if (!maskFillBuf || maskFillBuf.byteLength < maskLen) {
-      maskFillBuf = new Uint8Array(Math.max(maskLen, 64 * 64));
-      maskFillBuf.fill(255);
-    }
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, backMaskTex);
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
-      0,
-      x,
-      y,
-      w,
-      h,
-      gl.RED,
-      gl.UNSIGNED_BYTE,
-      maskFillBuf.subarray(0, maskLen),
-    );
+    patches.upload(x, y, w, h, new Uint8Array(memory.buffer, ptr, len));
   } else if (ctx2d) {
     const pixels = new Uint8ClampedArray(len);
     pixels.set(new Uint8Array(memory.buffer, ptr, len));
@@ -1156,7 +1003,7 @@ self.onmessage = async (ev) => {
         abortActive();
         native?.dispose();
         native = null;
-        releasePatchTextures();
+        patches.release();
         gl?.useProgram(null);
         if (glProg) gl.deleteProgram(glProg);
         ledger.account(-bufferBytes);
@@ -1185,7 +1032,7 @@ self.onmessage = async (ev) => {
       resetFrames();
       abortActive();
       native?.trim(curBounds);
-      releasePatchTextures();
+      patches.release();
     } else {
       const { under, resumeQuery } = surface;
       transition(under);
@@ -1201,7 +1048,7 @@ self.onmessage = async (ev) => {
       // Blank the display and labels but keep resident tiles: the next
       // render of the same area is still warm (no refetch, no reupload).
       frameCleared = true;
-      labelsDue = 0;
+      clock.expireLabels();
       self.postMessage({ type: "manifestLabels", labels: [] });
       requestDraw();
     }
@@ -1220,7 +1067,7 @@ self.onmessage = async (ev) => {
         [...activeControllers.values()].every(ctrl => !ctrl.receivedHeaders)) {
       abortActive();
     }
-    panDrawPending = nativeMode;
+    clock.markPan(nativeMode);
     curBounds = msg.bounds;
     if (msg.width && msg.height) {
       if (nativeMode) {
@@ -1228,7 +1075,7 @@ self.onmessage = async (ev) => {
         fullHeight = msg.height;
         dpr = Math.max(1, msg.dpr ?? dpr);
       } else if (gl && surface.name === "active") {
-        const scale = fitScale(msg.width, msg.height, (byteCap - glTexW * glTexH * 9) / 8);
+        const scale = fitScale(msg.width, msg.height, (byteCap - patches.bytes) / 8);
         resize(Math.max(1, Math.floor(msg.width * scale)), Math.max(1, Math.floor(msg.height * scale)));
       }
     }
@@ -1452,7 +1299,7 @@ function runQuery(msg) {
   const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
   if (nativeMode) {
     if (!gl) throw Error("Native Mesh requires WebGL2");
-    releasePatchTextures();
+    patches.release();
     if (byteCap < 1032) return fallback(msg, "GPU budget cannot fit the native LUT and tile");
     sizeNative();
     try {
@@ -1463,7 +1310,7 @@ function runQuery(msg) {
       return fallback(msg, error.message);
     }
     native.byteCap = byteCap;
-    native.maxTaps = tapLevels[level];
+    native.maxTaps = TAP_LEVELS[governor.level];
     meshOverlay = msg.mesh ?? true;
     if (capabilities.tier !== "desktop") {
       width = Math.max(1, Math.round(width / dpr));
@@ -1504,12 +1351,9 @@ function runQuery(msg) {
     ensureTextures(width, outH, isMap, isMap || type === "xyzTile");
     width = canvas.width;
     height = canvas.height;
-    if (cold) {
-      frontBounds = null;
-      if (frontTex) clearTex(frontTex);
-    }
-    backBounds = isMap ? bounds : null;
-    curBounds = backBounds;
+    if (cold) patches.dropFront();
+    curBounds = isMap ? bounds : null;
+    patches.stream(curBounds);
     presentFrame(!isMap);
   }
 
@@ -1779,7 +1623,7 @@ function runQuery(msg) {
       }
       if (step.done) {
         manifestJob = null;
-        labelsDue = 0;
+        clock.expireLabels();
         requestDraw();
         self.postMessage({ type: "nativeView", qid: viewQid, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
         return true;
@@ -1934,14 +1778,9 @@ function runQuery(msg) {
         currentRun = null;
         for (const wake of stepWaiters.splice(0)) wake();
         if (nativeMode) { native.commit(); requestDraw(); }
-        else if (isMap && gl && backBounds) {
-          // Swap first, clear mask, then present with active curBounds so nothing ever snaps back!
-          const tmp = frontTex;
-          frontTex = backTex;
-          backTex = tmp;
-          frontBounds = backBounds;
-          backBounds = null;
-          clearTex(backMaskTex);
+        else if (isMap && gl && patches.back) {
+          // Swap first, then present with the active curBounds so nothing ever snaps back!
+          patches.swap();
           presentFrame(false);
         } else {
           presentFrame(true);

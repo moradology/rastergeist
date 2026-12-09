@@ -1,0 +1,83 @@
+// Unit tests for the worker display clock (js/host/frame_clock.js).
+// Run: node --test js/tests/frame_clock.test.mjs
+import assert from "node:assert/strict";
+import test from "node:test";
+import { FrameClock, IDLE_MS } from "../host/frame_clock.js";
+
+function fake() {
+  const frames = new Map(), timers = new Map();
+  let serial = 0;
+  const h = { now: 0, frames, timers };
+  h.clock = new FrameClock({
+    request: (fn) => (frames.set(++serial, fn), serial),
+    cancel: (id) => frames.delete(id),
+    setTimer: (fn, ms) => (timers.set(++serial, { fn, ms }), serial),
+    clearTimer: (id) => timers.delete(id),
+    now: () => h.now,
+  });
+  h.frame = () => {
+    const due = [...frames.values()];
+    frames.clear();
+    for (const fn of due) fn();
+  };
+  return h;
+}
+
+test("one frame is pending at a time, and run sees when it was requested", () => {
+  const h = fake(), runs = [];
+  const run = (requested) => {
+    runs.push([requested, h.clock.pending]);
+    h.now = 20;
+  };
+  h.now = 5;
+  h.clock.schedule(() => false, run);
+  h.clock.schedule(() => false, run);
+  assert.equal(h.frames.size, 1);
+  h.frame();
+  assert.deepEqual(runs, [[5, false]], "the request is cleared before run");
+  assert.equal(h.clock.lastEnd, 20);
+});
+
+test("a stale callback does not run or clear the newer request", () => {
+  const h = fake();
+  let ran = 0;
+  h.clock.schedule(() => true, () => ran++);
+  const [stale] = h.frames.values();
+  h.clock.reset();
+  assert.equal(h.frames.size, 0, "reset cancels the pending frame");
+  h.clock.schedule(() => false, () => ran++);
+  stale();
+  assert.equal(h.clock.pending, true);
+  assert.equal(ran, 0);
+});
+
+test("labels are throttled, deferred until due, and can be expired", () => {
+  const h = fake();
+  assert.equal(h.clock.takeLabels(1000), true);
+  assert.equal(h.clock.takeLabels(1040), false);
+  h.clock.deferLabels(1040, () => {});
+  h.clock.deferLabels(1050, () => {});
+  assert.deepEqual([...h.timers.values()].map((t) => t.ms), [51]);
+  h.clock.expireLabels();
+  assert.equal(h.clock.takeLabels(1060), true);
+});
+
+test("idle and pan state restart and reset", () => {
+  const h = fake();
+  h.clock.armIdle(() => {});
+  h.clock.armIdle(() => {});
+  assert.deepEqual([...h.timers.values()].map((t) => t.ms), [IDLE_MS]);
+  h.clock.armIdle(null);
+  assert.equal(h.timers.size, 0);
+  h.clock.markPan(true);
+  assert.deepEqual([h.clock.takePan(), h.clock.takePan()], [true, false]);
+  h.clock.markPan(true);
+  h.clock.armIdle(() => {});
+  h.clock.takeLabels(0);
+  h.clock.lastStart = h.clock.lastEnd = 7;
+  h.clock.reset();
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.clock.takePan(), false);
+  assert.equal(h.clock.takeLabels(1), true);
+  assert.deepEqual([h.clock.lastStart, h.clock.lastEnd], [-Infinity, -Infinity]);
+});
