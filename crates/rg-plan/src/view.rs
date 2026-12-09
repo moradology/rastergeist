@@ -15,12 +15,15 @@ pub enum MeshLevel {
 }
 
 impl MeshLevel {
-    /// A data-dependent witness must belong to the same rendering stage, so
-    /// coarse fill never waits for fine data across scenes. Only fine tiles
-    /// qualify: the host may drop any coarse tile from a manifest (texture
-    /// size or GPU budget) without telling the engine.
+    /// A data-dependent witness must belong to the same rendering stage:
+    /// coarse fill never waits for fine data across scenes, and coarse data
+    /// never hides a fine tile (settled frames draw no coarse tiles). Coarse
+    /// tiles may witness lower coarse tiles. The host may drop a coarse tile
+    /// from a manifest (texture size or GPU budget), so it reports every tile
+    /// it drops before the engine can let one count as a witness
+    /// (`rg_mosaic_drop_coarse_tiles`).
     pub fn may_cover(self, lower: Self) -> bool {
-        self == lower && self == Self::Fine
+        self == lower
     }
 }
 

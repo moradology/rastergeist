@@ -582,6 +582,15 @@ struct ActiveQuery {
     mosaic_slots: Option<SceneSlots>,
     /// Partial-order mosaic admission with dynamic coverage early-cancellation.
     frontier: Option<MosaicFrontier>,
+    /// Manifest tile IDs the host dropped from its mosaic manifest, as
+    /// reported by [`Engine::drop_mosaic_tiles`] before the frontier was
+    /// built (sorted, deduplicated). Never coverage witnesses. Later reports
+    /// go straight to the frontier.
+    dropped_tiles: Vec<u32>,
+    /// The host called [`Engine::drop_mosaic_tiles`] (possibly with no IDs)
+    /// for this manifest. Until it does, silence cannot be told from "no
+    /// coarse tile dropped", so no coarse tile witnesses another.
+    coarse_drop_ack: bool,
     resample: ResampleMode,
     /// Keep room for one runnable output while admitting physical blocks. Reset when this
     /// group drains. Tokens held by the caller are charged separately in arena_used.
@@ -621,7 +630,13 @@ impl ActiveQuery {
         self.completed_units.len() + self.frontier.as_ref().map_or(0, |f| f.skipped.len())
     }
 
-    /// Executed or cancelled units of the coarse prefix.
+    /// Executed or cancelled units of the coarse prefix, counting those of
+    /// tiles that wait on coverage evidence (`MosaicFrontier::deferred`): a
+    /// coarse tile waiting on an upper coarse tile, or released when that
+    /// witness fails, must not cost the fine stage a round trip. Released, it
+    /// is admitted ahead of every non-resident fine unit; a cached (resident)
+    /// fine unit that is ready may still run ahead of it while physical
+    /// ranges are queued (see the admission loop's resident candidates).
     fn resolved_coarse(&self) -> usize {
         let executed = self
             .completed_units
@@ -629,10 +644,12 @@ impl ActiveQuery {
             .filter(|u| (u.0 as usize) < self.underlay_units)
             .count();
         executed
-            + self
-                .frontier
-                .as_ref()
-                .map_or(0, |f| f.skipped.range(..self.underlay_units).count())
+            + self.frontier.as_ref().map_or(0, |f| {
+                let deferred = f.deferred.range(..self.underlay_units).filter(|&&i| {
+                    !f.skipped.contains(&i) && !self.completed_units.contains(&UnitId(i as u32))
+                });
+                f.skipped.range(..self.underlay_units).count() + deferred.count()
+            })
     }
 
     fn skipped(&self, index: usize) -> bool {
@@ -1275,6 +1292,58 @@ impl Engine {
         true
     }
 
+    /// The host dropped these tiles of the active query's mosaic manifest (a
+    /// coarse tile over its texture size or GPU budget): they are never drawn,
+    /// so never coverage witnesses. Hosts report drops when they receive the
+    /// manifest, before polling again; the manifest is published before its
+    /// overlap DAG, so no witness has counted yet. A report before the DAG is
+    /// built is recorded for the frontier; a later one revokes the tiles'
+    /// evidence at once and releases the tiles waiting on them, so their units
+    /// are admitted (and fetched) on the next poll. Repeated IDs are ignored.
+    /// Any accepted call, even with no IDs, acknowledges the drop protocol:
+    /// only then, if it came before the DAG was built, may coarse tiles
+    /// witness other coarse tiles. Returns `false` (recording nothing) for another query, a query without
+    /// a published mosaic manifest, or an ID outside it.
+    pub fn drop_mosaic_tiles(&mut self, query: QueryId, tiles: &[u32]) -> bool {
+        let Some(q) = self.query.as_mut() else {
+            return false;
+        };
+        let published = matches!(q.target, Target::Mosaic { .. })
+            && (q.plan.is_some()
+                || q.pending_view.is_some()
+                || matches!(
+                    q.staged,
+                    Some(
+                        StagedView::MosaicLayout(_)
+                            | StagedView::MosaicMasks(_)
+                            | StagedView::MosaicOverlap { .. }
+                    )
+                ));
+        if q.id != query
+            || !published
+            || tiles
+                .iter()
+                .any(|&t| u64::from(t) >= self.native_stats.tiles_visible)
+        {
+            return false;
+        }
+        q.coarse_drop_ack = true;
+        let skipped = match (&mut q.frontier, &q.plan) {
+            // The frontier ignores repeated IDs itself.
+            (Some(f), Some(plan)) => f.drop_tiles(tiles, plan),
+            _ => {
+                q.dropped_tiles.extend_from_slice(tiles);
+                q.dropped_tiles.sort_unstable();
+                q.dropped_tiles.dedup();
+                Vec::new()
+            }
+        };
+        if !skipped.is_empty() {
+            self.skip_units(skipped);
+        }
+        true
+    }
+
     /// Next resident R32UI strip needed for viewport analytics, if any.
     pub fn resident_analytics_request(&self) -> Option<[u32; 4]> {
         self.query
@@ -1396,6 +1465,8 @@ impl Engine {
             target,
             mosaic_slots,
             frontier: None,
+            dropped_tiles: Vec::new(),
+            coarse_drop_ack: false,
             largest_admitted_output: 0,
             plan: None,
             reproj_meta: None,
@@ -2206,6 +2277,15 @@ impl Engine {
                                     && s.valid_rect.height() > 1
                                     && q.retained_rows.get(&s.tile_id).is_some_and(|&r| r > 0)
                             },
+                            // The host reports the coarse tiles it drops when
+                            // it receives the manifest, before this poll, even
+                            // when it drops none. A host that never reports
+                            // gets no coarse witnesses (PR #34 behavior).
+                            coverage::Host {
+                                dropped: &q.dropped_tiles,
+                                coarse_preview: layout.coarse_preview,
+                                drops_unreported: !q.coarse_drop_ack,
+                            },
                             coarse_units,
                         );
                         if let Some(f) = &mut q.frontier {
@@ -2790,6 +2870,10 @@ impl Engine {
                 // A cold dependency at the admission frontier must not hide a
                 // later cached tile while physical reads are queued. A frontier
                 // admits only tiles whose coverage predecessors have resolved.
+                // So a ready resident fine unit may run ahead of coarse units
+                // released by the frontier while ranges are queued; every
+                // non-resident fine unit still waits behind them (lowest
+                // ready position first).
                 let runnable =
                     |index: &usize| q.frontier.as_ref().is_none_or(|f| f.ready.contains(index));
                 let candidate = q

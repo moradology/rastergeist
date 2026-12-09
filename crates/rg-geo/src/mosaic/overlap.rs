@@ -495,9 +495,10 @@ fn exact_regions_for(
 ) -> (Vec<ExactRegion>, bool) {
     let mut exact = vec![];
     let lower = &tiles[l];
-    // The host may drop any coarse tile (texture size, GPU budget), so a
-    // coarse tile is never a witness and never cancelled.
-    if Some(lower.scene) == index.top || lower.level != MeshLevel::Fine {
+    // Witnesses share the target's level (`MeshLevel::may_cover`): coarse
+    // tiles certify only coarse tiles. The host reports coarse tiles it drops
+    // from the manifest, and the frontier never counts those as witnesses.
+    if Some(lower.scene) == index.top {
         return (exact, false);
     }
     let (scene, level, spec) = (lower.scene, lower.level, lower.spec);
@@ -835,10 +836,12 @@ impl OverlapDag {
     /// rather than exact witnesses. Such cancellations hold only while the
     /// host draws at least 1/[`MOSAIC_MIN_DRAW_FRACTION`] of the planned camera.
     pub fn needs_draw_floor(&self) -> bool {
-        self.predecessors
-            .iter()
-            .zip(&self.exact)
-            .any(|(&n, exact)| n > 0 && exact.is_empty())
+        (0..self.tiles.len()).any(|t| self.screen_edge(t))
+    }
+
+    /// Whether tile `t` waits on a screen-grid (padded) coverage proof.
+    pub fn screen_edge(&self, t: usize) -> bool {
+        self.predecessors[t] > 0 && self.exact[t].is_empty()
     }
 
     pub fn build(view: &NativeView, scenes: &[usize], camera: Camera3857) -> Option<Self> {
@@ -965,20 +968,39 @@ mod tests {
     }
 
     #[test]
-    fn coarse_tiles_are_never_witnesses_or_cancelled() {
-        let mut tiles = vec![
-            quad_at(0, 0, [20., 20., 40., 40.]),
-            quad_at(0, 0, [10., 10., 50., 50.]),
-        ];
-        for t in &mut tiles {
-            t.level = MeshLevel::Underlay;
+    fn coarse_tiles_certify_only_coarse_tiles() {
+        let (coarse, fine) = (MeshLevel::Underlay, MeshLevel::Fine);
+        let levelled = |lower, upper, upper_rect| {
+            let mut tiles = vec![
+                quad_at(0, 0, [20., 20., 40., 40.]),
+                quad_at(0, 1, upper_rect),
+            ];
+            tiles[0].level = lower;
+            tiles[1].level = upper;
+            view(tiles)
+        };
+        let larger = [10., 10., 50., 50.];
+        // A larger coarse upper covers a coarse lower through the padded
+        // screen grid only: that edge needs the draw floor.
+        let dag = OverlapDag::build(&levelled(coarse, coarse, larger), &[0, 1], CAMERA).unwrap();
+        assert!(dag.screen_edge(0) && dag.successors[1] == [0]);
+        assert!(dag.needs_draw_floor());
+        // A congruent coarse upper is an exact witness, valid at any size.
+        let same = [20., 20., 40., 40.];
+        let dag = OverlapDag::build(&levelled(coarse, coarse, same), &[0, 1], CAMERA).unwrap();
+        assert!(!dag.exact[0].is_empty() && dag.predecessors[0] > 0);
+        assert_eq!(dag.exact[0][0].candidates, [1]);
+        assert!(!dag.needs_draw_floor());
+        // Never across levels: coarse fill never waits on fine data, and
+        // settled frames draw no coarse tile over a fine one.
+        for (lower, upper) in [(coarse, fine), (fine, coarse)] {
+            for rect in [larger, same] {
+                assert!(
+                    OverlapDag::build(&levelled(lower, upper, rect), &[0, 1], CAMERA).is_none()
+                );
+            }
         }
-        assert!(OverlapDag::build(&view(tiles), &[0, 1], CAMERA).is_none());
-        let fine = view(vec![
-            quad_at(0, 0, [20., 20., 40., 40.]),
-            quad_at(0, 0, [10., 10., 50., 50.]),
-        ]);
-        assert!(OverlapDag::build(&fine, &[0, 1], CAMERA).is_some());
+        assert!(OverlapDag::build(&levelled(fine, fine, larger), &[0, 1], CAMERA).is_some());
     }
 
     #[test]

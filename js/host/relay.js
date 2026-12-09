@@ -62,8 +62,9 @@ export function relayRendererClass(NativeRenderer) {
         table ? [table.buffer] : [], table ? table.byteLength : 0);
     }
 
-    *manifestSteps(bytes, fitFramebuffer) {
-      yield* super.manifestSteps(bytes, fitFramebuffer);
+    *manifestSteps(bytes, fitFramebuffer, ...rest) {
+      // `rest` carries the reserve and the dropped-tile reporter (mosaics).
+      yield* super.manifestSteps(bytes, fitFramebuffer, ...rest);
       const blob = copy(bytes);
       this.sink.op({ op: "manifest", bytes: blob, byteCap: this.byteCap, check: this.check() },
         [blob.buffer], blob.byteLength);

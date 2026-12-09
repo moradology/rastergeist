@@ -267,8 +267,9 @@ function previewView(view) {
 // What the renderer may paint at the current drawable: everything (true) at
 // or above the floor; below it only the coarse tiles ("coarse"), a preview,
 // when coarsePreviewable() holds for the displayed manifest; otherwise only
-// background (false). Coarse tiles are never cancelled by overlap proofs, so
-// no proof is at stake.
+// background (false). While the engine certifies the preview, overlap proofs
+// cancel coarse tiles only on exact coarse witnesses, valid at any drawable
+// size, so no proof is at stake.
 function paintMode() {
   if (meetsFloor()) return true;
   return native && coarsePreviewable(displayedPlan, native.viewSerial) ? "coarse" : false;
@@ -2119,6 +2120,20 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   // Advance the incremental manifest installation within the slice. Manifest
   // geometry is GL buffer work: charged to the slice and to this frame's
   // upload budget, like strips. Returns true once installed.
+  // The renderer skipped these coarse tiles of the mosaic manifest it is
+  // installing (MAX_TEXTURE_SIZE or GPU budget). It reports them before its
+  // first yield, so the engine hears of them before it is polled again and
+  // before the manifest's overlap DAG can let an undrawn tile witness
+  // coverage: lower coarse tiles waiting on one are fetched, not cancelled.
+  // An empty report is the acknowledgment that enables coarse witnesses at
+  // all (ptr 0, count 0); an engine without the export never gets one.
+  function reportDroppedTiles(ids) {
+    if (!wasm.rg_mosaic_drop_coarse_tiles) return;
+    const accepted = withWasmArray(Uint32Array, ids,
+      ptr => wasm.rg_mosaic_drop_coarse_tiles?.(handle, qid, ptr, ids.length));
+    if (!accepted) throw Error("The engine rejected the manifest's dropped coarse tiles");
+  }
+
   function installManifest() {
     while (manifestJob) {
       const start = performance.now();
@@ -2272,7 +2287,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           const before = bufferBytes;
           sizeNative(before - deficit);
           return before - bufferBytes;
-        }, reserve);
+        }, reserve, reportDroppedTiles);
         if (!installManifest()) {
           dispatchOnly();
           break;
