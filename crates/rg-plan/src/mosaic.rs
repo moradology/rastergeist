@@ -340,7 +340,10 @@ fn build_scene(
         camera,
         gpu,
         &resident,
-        min_rank..max_rank.saturating_add(1),
+        camera::RankRange {
+            min: min_rank,
+            max_inclusive: max_rank,
+        },
         culling,
     )?;
     let can_cover = id != bottom

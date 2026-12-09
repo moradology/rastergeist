@@ -11,9 +11,14 @@ pub enum ClipMask {
 }
 
 /// Packed row spans. Offsets include a sentinel for the last row.
+///
+/// Build with [`ClipRows::new`], add spans to the current row with
+/// [`push_span`](Self::push_span) / [`push_spans`](Self::push_spans) /
+/// [`push_merged`](Self::push_merged), close it with
+/// [`end_row`](Self::end_row), then call [`finish`](Self::finish).
 pub struct ClipRows {
     offsets: Vec<u32>,
-    pub(super) spans: Vec<Range<u32>>,
+    spans: Vec<Range<u32>>,
 }
 
 impl ClipRows {
@@ -21,7 +26,7 @@ impl ClipRows {
         &self.spans[self.offsets[y] as usize..self.offsets[y + 1] as usize]
     }
 
-    pub(super) fn new(height: usize) -> Self {
+    pub fn new(height: usize) -> Self {
         let mut offsets = Vec::with_capacity(height + 1);
         offsets.push(0);
         Self {
@@ -30,11 +35,32 @@ impl ClipRows {
         }
     }
 
-    pub(super) fn finish_row(&mut self) {
+    /// Append a span to the row under construction.
+    pub fn push_span(&mut self, span: Range<u32>) {
+        self.spans.push(span);
+    }
+
+    /// Append several spans to the row under construction.
+    pub fn push_spans(&mut self, spans: impl IntoIterator<Item = Range<u32>>) {
+        self.spans.extend(spans);
+    }
+
+    /// Append a span, extending the previous span of this row when it ends
+    /// exactly where the new one starts.
+    pub fn push_merged(&mut self, span: Range<u32>) {
+        let begin = *self.offsets.last().unwrap() as usize;
+        match self.spans[begin..].last_mut() {
+            Some(last) if last.end == span.start => last.end = span.end,
+            _ => self.spans.push(span),
+        }
+    }
+
+    /// Close the row under construction.
+    pub fn end_row(&mut self) {
         self.offsets.push(self.spans.len() as u32);
     }
 
-    pub(super) fn finish(self, mesh: &TileMesh) -> ClipMask {
+    pub fn finish(self, mesh: &TileMesh) -> ClipMask {
         if self.spans.is_empty() {
             ClipMask::Empty
         } else if mesh.covers_tile
@@ -342,9 +368,9 @@ fn tile_mask(
         for y in 0..h {
             let py = affine.forward(0., f64::from(rect.y0) + y as f64 + 0.5).1;
             if py.abs() <= CAP && y0 <= py && py <= y1 {
-                rows.spans.extend_from_slice(&runs);
+                rows.push_spans(runs.iter().cloned());
             }
-            rows.finish_row();
+            rows.end_row();
         }
         return rows.finish(mesh);
     }
@@ -385,7 +411,12 @@ fn tile_mask(
             // The same two-word offset the df64 vertex shader reconstructs.
             let v = mesh.vertices[usize::from(i)];
             let [dx, dy] = v.offset();
-            [mesh.origin[0] + dx, mesh.origin[1] + dy, f64::from(v.px[0]), f64::from(v.px[1])]
+            [
+                mesh.origin[0] + dx,
+                mesh.origin[1] + dy,
+                f64::from(v.px[0]),
+                f64::from(v.px[1]),
+            ]
         });
         let mut extent = EMPTY;
         for p in t {
@@ -422,7 +453,6 @@ fn tile_mask(
         }
         union(&mut scratch.outside);
         let mut inner = scratch.inside.iter().peekable();
-        let begin = rows.spans.len();
         for r in &scratch.outside {
             let mut x = r.start;
             while x < r.end {
@@ -444,16 +474,12 @@ fn tile_mask(
                     exact(x)
                 };
                 if accepted {
-                    if rows.spans.len() > begin && rows.spans.last().unwrap().end == x {
-                        rows.spans.last_mut().unwrap().end = end;
-                    } else {
-                        rows.spans.push(x..end);
-                    }
+                    rows.push_merged(x..end);
                 }
                 x = end;
             }
         }
-        rows.finish_row();
+        rows.end_row();
     }
     rows.finish(mesh)
 }
@@ -481,8 +507,7 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     let mid = (x0 + x1) * 0.5;
     let cuts = |y: u32, a: [u32; 4], b: [u32; 4]| {
         let world = |i| {
-            let p = proj
-                .forward_exact([f64::from(r.x0 + i) + 0.5, f64::from(r.y0 + y) + 0.5])?;
+            let p = proj.forward_exact([f64::from(r.x0 + i) + 0.5, f64::from(r.y0 + y) + 0.5])?;
             Some([wrap_near(p[0], mid, WORLD), p[1]])
         };
         let first = world(0)?;
@@ -545,9 +570,9 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
             let span = a[0].max(a[2])..a[1].min(a[3]);
             for _ in lo..hi {
                 if !span.is_empty() {
-                    rows.spans.push(span.start..span.end);
+                    rows.push_span(span.clone());
                 }
-                rows.finish_row();
+                rows.end_row();
             }
         }
         Some(())
@@ -564,4 +589,3 @@ fn monotone_rows(mesh: &TileMesh, proj: &Projection, camera: Camera3857) -> Opti
     fill(last, last + 1, end, end, &cuts, &mut rows)?;
     Some(rows)
 }
-

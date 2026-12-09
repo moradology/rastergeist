@@ -487,8 +487,8 @@ pub(crate) fn exclude_occluded(
         row.clear();
         subtract(keep, &runs[at..end], &mut row);
         at = end;
-        rows.spans.extend(row.iter().cloned());
-        rows.finish_row();
+        rows.push_spans(row.iter().cloned());
+        rows.end_row();
     }
     Ok(rows.finish(mesh))
 }
@@ -534,17 +534,17 @@ pub(crate) fn exclude_occluded_reference(
                 match (visible(x, y), start) {
                     (true, None) => start = Some(x),
                     (false, Some(s)) => {
-                        rows.spans.push(s..x);
+                        rows.push_span(s..x);
                         start = None;
                     }
                     _ => {}
                 }
             }
             if let Some(s) = start {
-                rows.spans.push(s..span.end);
+                rows.push_span(s..span.end);
             }
         }
-        rows.finish_row();
+        rows.end_row();
     }
     Ok(rows.finish(mesh))
 }

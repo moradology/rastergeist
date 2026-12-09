@@ -341,13 +341,25 @@ fn clip_segment(a: Point, b: Point, rect: Bounds) -> Option<[Point; 2]> {
     (lo <= hi).then(|| [mix(a, b, lo), mix(a, b, hi)])
 }
 
-struct Footprint {
+/// Where a camera piece lands on one IFD's native raster.
+enum Footprint {
+    /// The image is provably invisible (e.g. inside the hidden polar cap).
+    Hidden,
+    /// Native pixel bounds of the overlap, with scale sample points.
+    Traced { bounds: Bounds, covered: Vec<Point> },
+    /// A missing chart or unresolved edge: the whole raster is a candidate and
+    /// the forward mesh decides visibility.
+    Unbounded { covered: Vec<Point> },
+}
+
+/// Accumulator for edge densification while building a [`Footprint`].
+struct Trace {
     bounds: Bounds,
     covered: Vec<Point>, // native pixels where the camera and image overlap
     uncertain: bool,
 }
 
-impl Footprint {
+impl Trace {
     fn edge(
         &mut self,
         proj: &impl ViewProjection,
@@ -396,9 +408,27 @@ impl Footprint {
         self.edge(proj, [screen[0], mid], [pixels[0], pm], depth + 1, rect);
         self.edge(proj, [mid, screen[1]], [pm, pixels[1]], depth + 1, rect);
     }
+}
+
+impl Footprint {
+    /// Native pixel rectangle to search for tiles; `rect` is the raster extent.
+    fn tile_bounds(&self, rect: Bounds) -> Bounds {
+        match self {
+            Self::Hidden => EMPTY,
+            Self::Traced { bounds, .. } => *bounds,
+            Self::Unbounded { .. } => rect,
+        }
+    }
+
+    fn covered(&self) -> &[Point] {
+        match self {
+            Self::Hidden => &[],
+            Self::Traced { covered, .. } | Self::Unbounded { covered } => covered,
+        }
+    }
 
     fn new(proj: &impl ViewProjection, view: Bounds) -> Self {
-        let mut f = Self {
+        let mut f = Trace {
             bounds: EMPTY,
             covered: vec![],
             uncertain: false,
@@ -412,7 +442,7 @@ impl Footprint {
                 Some(q) => cap.signum() * q[1] > CAP,
                 None => proj.grid().project_edge(p[0], p[1]) == (px, py),
             }) {
-                return f;
+                return Self::Hidden;
             }
         }
         let mut screen_bounds = EMPTY;
@@ -444,8 +474,10 @@ impl Footprint {
                     }
                 }
             }
-            f.bounds = rect;
-            return f;
+            return Self::Traced {
+                bounds: rect,
+                covered: f.covered,
+            };
         }
         let mut trace = |window| {
             let c = corners(window);
@@ -472,9 +504,13 @@ impl Footprint {
             trace(view);
         }
         if f.uncertain {
-            f.bounds = rect;
+            Self::Unbounded { covered: f.covered }
+        } else {
+            Self::Traced {
+                bounds: f.bounds,
+                covered: f.covered,
+            }
         }
-        f
     }
 }
 
@@ -495,7 +531,7 @@ pub(super) fn target_scale(proj: &impl ViewProjection, view: Bounds) -> f64 {
 fn coverage_scale(proj: &impl ViewProjection, footprints: &[Footprint], resolution: Point) -> f64 {
     let mut ratio = footprints
         .iter()
-        .flat_map(|f| &f.covered)
+        .flat_map(|f| f.covered())
         .filter_map(|&p| scale_at(proj, p, resolution))
         .fold(f64::INFINITY, f64::min);
     if !ratio.is_finite() {
@@ -568,7 +604,7 @@ pub fn plan_native_view_with_residency(
         camera,
         gpu_bytes,
         have,
-        0..usize::MAX,
+        RankRange::ALL,
         None,
     )?;
     view.assign_tile_ids();
@@ -581,17 +617,184 @@ pub(super) trait MeshOcclusion {
     fn needs_gutter(&self, tile: &TileMesh, dx: i32, dy: i32) -> bool;
 }
 
+/// Inclusive range of level ranks a scene may choose from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RankRange {
+    pub min: usize,
+    pub max_inclusive: usize,
+}
+
+impl RankRange {
+    pub const ALL: Self = Self {
+        min: 0,
+        max_inclusive: usize::MAX,
+    };
+}
+
+/// Result of meshing one IFD for the camera.
+enum LevelOutcome {
+    Fits {
+        tiles: Vec<TileMesh>,
+        cells: u32,
+    },
+    /// The level needs more GPU bytes than were offered.
+    OverBudget,
+    /// No tile of this level intersects the camera.
+    Empty,
+}
+
+/// Mesh grid reported for a level with no visible tiles.
+const EMPTY_LEVEL_CELLS: u32 = 8;
+
+impl LevelOutcome {
+    /// `None` when over budget; an empty level is a fit with no tiles.
+    fn fit(self) -> Option<(Vec<TileMesh>, u32)> {
+        match self {
+            Self::Fits { tiles, cells } => Some((tiles, cells)),
+            Self::OverBudget => None,
+            Self::Empty => Some((vec![], EMPTY_LEVEL_CELLS)),
+        }
+    }
+}
+
+struct LevelSearch<'a> {
+    cog: &'a CogIndex,
+    src: &'a CrsModel,
+    cache: &'a SourceGrids<'a>,
+    primary: SourceId,
+    points: &'a Cell<u64>,
+    camera: Camera3857,
+    pieces: &'a [Bounds],
+    footprints: &'a [Footprint],
+    occlusion: Option<&'a dyn MeshOcclusion>,
+}
+
+impl LevelSearch<'_> {
+    fn projection(&self, idx: u16) -> Result<Projection<'_>, PlanError> {
+        let grid = self.cache.require(self.primary, idx)?;
+        Ok(Projection {
+            src: Cow::Borrowed(self.src),
+            ifd: &self.cog.ifds[usize::from(idx)],
+            grid: Cow::Borrowed(grid),
+            points: self.points,
+        })
+    }
+
+    fn build(
+        &self,
+        idx: u16,
+        role: MeshLevel,
+        paired: bool,
+        budget: u64,
+    ) -> Result<LevelOutcome, PlanError> {
+        level_meshes(
+            &self.projection(idx)?,
+            idx,
+            self.camera,
+            self.pieces,
+            // Footprints were traced on IFD 0; other levels retrace.
+            (idx == 0).then_some(self.footprints),
+            role,
+            paired,
+            budget,
+            self.occlusion,
+        )
+    }
+
+    /// Phase 1: the fine level plus an underlay (from the next-coarser level)
+    /// sharing the budget. `None` if either does not fit or the underlay is empty.
+    fn fine_with_underlay(
+        &self,
+        fine_idx: u16,
+        underlay_idx: u16,
+        gpu_bytes: u64,
+    ) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
+        let Some((fine, cells)) = self
+            .build(fine_idx, MeshLevel::Fine, true, gpu_bytes)?
+            .fit()
+        else {
+            return Ok(None);
+        };
+        let remaining = gpu_bytes - fine.iter().map(TileMesh::gpu_bytes).sum::<u64>();
+        let underlay = self.build(underlay_idx, MeshLevel::Underlay, true, remaining)?;
+        let Some((mut tiles, _)) = underlay.fit() else {
+            return Ok(None);
+        };
+        if tiles.is_empty() {
+            return Ok(None);
+        }
+        tiles.extend(fine);
+        Ok(Some((tiles, cells)))
+    }
+
+    /// Phase 2: the fine level alone. `None` if it is over budget.
+    fn fine_only(
+        &self,
+        fine_idx: u16,
+        gpu_bytes: u64,
+    ) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
+        Ok(self
+            .build(fine_idx, MeshLevel::Fine, false, gpu_bytes)?
+            .fit())
+    }
+
+    /// Phase 3: preserve the fine plan and its GPU reservation. If the normal
+    /// underlay would need I/O, a complete resident overview can cover it now.
+    fn substitute_resident_underlay(
+        &self,
+        tiles: &mut Vec<TileMesh>,
+        coarser: &[(f64, u16, &NativeLevel)],
+        resident: &BTreeSet<TileCoord>,
+        gpu_bytes: u64,
+    ) {
+        let underlay_len = tiles.partition_point(|m| m.level == MeshLevel::Underlay);
+        let is_resident = |m: &TileMesh| resident.contains(&m.tile.coord());
+        if resident.is_empty() || tiles[..underlay_len].iter().all(is_resident) {
+            return;
+        }
+        let used = tiles.iter().map(TileMesh::gpu_bytes).sum::<u64>();
+        let underlay_budget = gpu_bytes - used
+            + tiles[..underlay_len]
+                .iter()
+                .map(TileMesh::gpu_bytes)
+                .sum::<u64>();
+        for &(_, id, _) in coarser {
+            let first = TileCoord {
+                ifd: id,
+                tx: 0,
+                ty: 0,
+            };
+            let last = TileCoord {
+                ifd: id,
+                tx: u32::MAX,
+                ty: u32::MAX,
+            };
+            if resident.range(first..=last).next().is_none() {
+                continue;
+            }
+            if let Ok(outcome) = self.build(id, MeshLevel::Underlay, true, underlay_budget)
+                && let Some((cached, _)) = outcome.fit()
+                && !cached.is_empty()
+                && cached.iter().all(is_resident)
+            {
+                tiles.splice(..underlay_len, cached);
+                break;
+            }
+        }
+    }
+}
+
 // Ranks index compatible IFDs from fine to coarse. Return their actual
 // decimation factors so a fixed IFD or missing intermediate overview keeps
-// its physical scale. `ranks.end` is inclusive of `usize::MAX`. Tile IDs are
-// left for the caller, which assembles the manifest.
+// its physical scale. Tile IDs are left for the caller, which assembles the
+// manifest.
 pub(super) fn plan_native_view_from_rank(
     sources: &BTreeMap<SourceId, CogIndex>,
     inputs: &[InputBinding],
     camera: Camera3857,
     gpu_bytes: u64,
     have: &[TileCoord],
-    ranks: std::ops::Range<usize>,
+    ranks: RankRange,
     occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<(NativeView, usize, Vec<f64>), PlanError> {
     let pieces = camera.pieces()?;
@@ -603,18 +806,27 @@ pub(super) fn plan_native_view_from_rank(
     let points = Cell::new(0);
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
-    let projection = |idx: u16| -> Result<Projection<'_>, PlanError> {
-        let grid = cache.require(primary, idx)?;
-        Ok(Projection {
-            src: Cow::Borrowed(&src),
-            ifd: &cog.ifds[usize::from(idx)],
-            grid: Cow::Borrowed(grid),
-            points: &points,
-        })
+    let base = LevelSearch {
+        cog,
+        src: &src,
+        cache,
+        primary,
+        points: &points,
+        camera,
+        pieces: &pieces,
+        footprints: &[],
+        occlusion,
     };
-    let proj = projection(0)?;
-    let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&proj, p)).collect();
-    let ratio = coverage_scale(&proj, &footprints, camera.resolution());
+    let (footprints, ratio) = {
+        let proj = base.projection(0)?;
+        let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&proj, p)).collect();
+        let ratio = coverage_scale(&proj, &footprints, camera.resolution());
+        (footprints, ratio)
+    };
+    let search = LevelSearch {
+        footprints: &footprints,
+        ..base
+    };
     let mut levels = vec![];
     for i in 0..cog.ifds.len() {
         if let Ok(level) = native::resolve_cached_grid(&grids, inputs, i as u16) {
@@ -633,92 +845,28 @@ pub(super) fn plan_native_view_from_rank(
         .rposition(|l| l.0 <= ratio * 1.15)
         .unwrap_or(0);
     let resident: BTreeSet<_> = have.iter().copied().collect();
-    let last = ranks.end.min(levels.len()).max(1) - 1;
-    for i in target.min(last).max(ranks.start)..=last {
+    let last = ranks.max_inclusive.min(levels.len() - 1);
+    for i in target.min(last).max(ranks.min)..=last {
         let (_, idx, level) = &levels[i];
-        let build_level = |idx, role, paired, budget| {
-            level_meshes(
-                &projection(idx)?,
-                idx,
-                camera,
-                &pieces,
-                &footprints,
-                role,
-                paired,
-                budget,
-                occlusion,
-            )
-        };
-        let build_pair = |underlay| -> Result<_, PlanError> {
-            let Some((fine, cells)) = build_level(*idx, MeshLevel::Fine, true, gpu_bytes)? else {
-                return Ok(None);
-            };
-            let remaining = gpu_bytes - fine.iter().map(TileMesh::gpu_bytes).sum::<u64>();
-            let Some((mut tiles, _)) = build_level(underlay, MeshLevel::Underlay, true, remaining)?
-            else {
-                return Ok(None);
-            };
-            if tiles.is_empty() {
-                return Ok(None);
-            }
-            tiles.extend(fine);
-            Ok(Some((tiles, cells)))
-        };
         // Optional geometry must never displace a fine level that fits alone.
-        let pair = match levels.get(i + 1) {
-            Some(&(_, underlay, _)) => build_pair(underlay),
+        let paired = match levels.get(i + 1) {
+            Some(&(_, underlay, _)) => search.fine_with_underlay(*idx, underlay, gpu_bytes),
             None => Ok(None),
         };
-        let (mut tiles, fine_cells) = match pair {
+        let (mut tiles, fine_cells) = match paired {
             Ok(Some(pair)) => pair,
-            Ok(None) | Err(PlanError::GeometryLimit) => {
-                let Some(fine) = build_level(*idx, MeshLevel::Fine, false, gpu_bytes)? else {
-                    continue;
-                };
-                fine
-            }
+            Ok(None) | Err(PlanError::GeometryLimit) => match search.fine_only(*idx, gpu_bytes)? {
+                Some(fine) => fine,
+                None => continue,
+            },
             Err(err) => return Err(err),
         };
-        // Preserve the fine plan and its GPU reservation. If the normal underlay
-        // would need I/O, a complete resident overview can cover it immediately.
-        let underlay_len = tiles.partition_point(|m| m.level == MeshLevel::Underlay);
-        let resident_tile =
-            |m: &TileMesh| resident.contains(&m.tile.coord());
-        if !resident.is_empty() && tiles[..underlay_len].iter().any(|m| !resident_tile(m)) {
-            let used = tiles.iter().map(TileMesh::gpu_bytes).sum::<u64>();
-            let underlay_budget = gpu_bytes - used
-                + tiles[..underlay_len]
-                    .iter()
-                    .map(TileMesh::gpu_bytes)
-                    .sum::<u64>();
-            for (_, id, _) in levels.iter().skip(i + 2) {
-                if resident
-                    .range(
-                        TileCoord {
-                            ifd: *id,
-                            tx: 0,
-                            ty: 0,
-                        }..=TileCoord {
-                            ifd: *id,
-                            tx: u32::MAX,
-                            ty: u32::MAX,
-                        },
-                    )
-                    .next()
-                    .is_none()
-                {
-                    continue;
-                }
-                if let Ok(Some((cached, _))) =
-                    build_level(*id, MeshLevel::Underlay, true, underlay_budget)
-                    && !cached.is_empty()
-                    && cached.iter().all(resident_tile)
-                {
-                    tiles.splice(..underlay_len, cached);
-                    break;
-                }
-            }
-        }
+        let coarser: Vec<_> = levels
+            .iter()
+            .skip(i + 2)
+            .map(|l| (l.0, l.1, &l.2))
+            .collect();
+        search.substitute_resident_underlay(&mut tiles, &coarser, &resident, gpu_bytes);
         let err = tiles.iter().map(|m| m.error).fold(0., f64::max);
         return Ok((
             NativeView {
@@ -741,19 +889,19 @@ fn level_meshes(
     idx: u16,
     camera: Camera3857,
     pieces: &[Bounds],
-    footprints: &[Footprint],
+    traced: Option<&[Footprint]>,
     role: MeshLevel,
     refine_perimeter: bool,
     budget: u64,
     occlusion: Option<&dyn MeshOcclusion>,
-) -> Result<Option<(Vec<TileMesh>, u32)>, PlanError> {
+) -> Result<LevelOutcome, PlanError> {
     let ifd = proj.ifd;
     let mut regions = Vec::with_capacity(pieces.len());
     for (i, &piece) in pieces.iter().enumerate() {
-        let b = if idx == 0 {
-            footprints[i].bounds
-        } else {
-            Footprint::new(proj, piece).bounds
+        let rect = proj.rect();
+        let b = match traced {
+            Some(footprints) => footprints[i].tile_bounds(rect),
+            None => Footprint::new(proj, piece).tile_bounds(rect),
         };
         // Densification resolves edges to half a source pixel. Round outwards.
         let tile_range = |lo: f64, hi: f64, step: u32, n: u32| {
@@ -782,7 +930,7 @@ fn level_meshes(
         .iter()
         .all(|(xs, ys)| xs.is_empty() || ys.is_empty())
     {
-        return Ok(Some((vec![], 8)));
+        return Ok(LevelOutcome::Empty);
     }
     let domain = mesh::Domain::for_ifd(proj);
     for cells in [8, 16, 32] {
@@ -816,7 +964,7 @@ fn level_meshes(
                 }
                 bytes += m.gpu_bytes();
                 if bytes > budget {
-                    return Ok(None);
+                    return Ok(LevelOutcome::OverBudget);
                 }
                 tiles.push(m);
             }
@@ -851,7 +999,7 @@ fn level_meshes(
                 if let Some((m, refinement_error)) = build(x, y)? {
                     bytes += m.gpu_bytes();
                     if bytes > budget {
-                        return Ok(None);
+                        return Ok(LevelOutcome::OverBudget);
                     }
                     err = err.max(refinement_error);
                     tiles.push(m);
@@ -877,7 +1025,10 @@ fn level_meshes(
                 ((wrap_near(center[0], cx, WORLD) - cx) / rx).hypot((center[1] - cy) / ry)
             };
             tiles.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
-            return Ok(Some((tiles, u32::from(cells))));
+            return Ok(LevelOutcome::Fits {
+                tiles,
+                cells: u32::from(cells),
+            });
         }
     }
     Err(PlanError::GeometryLimit)
@@ -1034,7 +1185,7 @@ mod tests {
         let actual = proj.inverse(mix(start, end, 0.5)).unwrap();
         assert!((actual[1] - chord[1]).abs() > 0.5);
 
-        let mut footprint = Footprint {
+        let mut footprint = Trace {
             bounds: EMPTY,
             covered: vec![],
             uncertain: false,

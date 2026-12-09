@@ -91,7 +91,6 @@ impl PolarClip {
                 }
             }
             cuts[..n].sort_unstable();
-            let start = out.spans.len();
             for pair in cuts[..n].windows(2) {
                 let (lo, hi) = (pair[0], pair[1]);
                 if lo == hi {
@@ -131,13 +130,7 @@ impl PolarClip {
                 // roundoff moved a crossing into this interval, refine exactly.
                 let left = classify(lo);
                 let right = if hi == lo + 1 { left } else { classify(hi - 1) };
-                let mut push = |x, end| {
-                    if out.spans.len() > start && out.spans.last().unwrap().end == x {
-                        out.spans.last_mut().unwrap().end = end;
-                    } else {
-                        out.spans.push(x..end);
-                    }
-                };
+                let mut push = |x, end| out.push_merged(x..end);
                 if let Some(inside) = left
                     && left == right
                 {
@@ -152,7 +145,7 @@ impl PolarClip {
                     }
                 }
             }
-            out.finish_row();
+            out.end_row();
         }
     }
 }
