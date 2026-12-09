@@ -1,14 +1,19 @@
 use super::scratch::DecoderScratch;
 use crate::decoding::errors::ExecuteSequencesError;
 
-/// Take the provided decoder and execute the sequences stored within
-pub fn execute_sequences(
+/// Execute the decoder's sequences, producing at most `output_limit` bytes (`usize::MAX`
+/// for the whole block). Literal copies and match repeats stop exactly at the limit.
+/// Returns `true` when the block was cut short: the remaining sequences are never
+/// executed and the frame cannot be continued.
+pub fn execute_sequences_prefix(
     scratch: &mut DecoderScratch,
     max_block_decoded_len: usize,
-) -> Result<(), ExecuteSequencesError> {
+    output_limit: usize,
+) -> Result<bool, ExecuteSequencesError> {
     let mut literals_copy_counter = 0;
     let old_buffer_size = scratch.buffer.len();
     let mut seq_sum = 0;
+    let produced = |scratch: &DecoderScratch| scratch.buffer.len() - old_buffer_size;
 
     for idx in 0..scratch.sequences.len() {
         let seq = scratch.sequences[idx];
@@ -21,6 +26,13 @@ pub fn execute_sequences(
                     have: scratch.literals_buffer.len(),
                 });
             }
+            let room = output_limit - produced(scratch);
+            if seq.ll as usize > room {
+                let cut = literals_copy_counter + room;
+                let literals = &scratch.literals_buffer[literals_copy_counter..cut];
+                scratch.buffer.push(literals);
+                return Ok(true);
+            }
             let literals = &scratch.literals_buffer[literals_copy_counter..high];
             literals_copy_counter += seq.ll as usize;
 
@@ -32,6 +44,11 @@ pub fn execute_sequences(
             return Err(ExecuteSequencesError::ZeroOffset);
         }
         if seq.ml > 0 {
+            let room = output_limit - produced(scratch);
+            if seq.ml as usize > room {
+                scratch.buffer.repeat(actual_offset as usize, room)?;
+                return Ok(true);
+            }
             scratch
                 .buffer
                 .repeat(actual_offset as usize, seq.ml as usize)?;
@@ -49,6 +66,11 @@ pub fn execute_sequences(
     }
     if literals_copy_counter < scratch.literals_buffer.len() {
         let rest_literals = &scratch.literals_buffer[literals_copy_counter..];
+        let room = output_limit - produced(scratch);
+        if rest_literals.len() > room {
+            scratch.buffer.push(&rest_literals[..room]);
+            return Ok(true);
+        }
         scratch.buffer.push(rest_literals);
         seq_sum += rest_literals.len() as u32;
     }
@@ -60,7 +82,7 @@ pub fn execute_sequences(
         seq_sum,
         diff
     );
-    Ok(())
+    Ok(false)
 }
 
 /// Update the most recently used offsets to reflect the provided offset value, and return the

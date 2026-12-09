@@ -532,6 +532,9 @@ function ensureWasm() {
       const resp = await fetch(wasmUrl);
       const { instance } = await WebAssembly.instantiateStreaming(resp, {});
       const ex = instance.exports;
+      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== 2) {
+        throw new Error(`WASM ABI mismatch: expected 2, got ${ex.rg_abi_version()}`);
+      }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
       if (!iPtr || !eng) throw new Error("WASM scratch allocation failed");

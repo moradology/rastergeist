@@ -32,7 +32,11 @@
       "import": "./stac/viewport-controller.js",
       "default": "./stac/viewport-controller.js"
     },
-    "./expr": "./host/expr.js",
+    "./expr": {
+      "types": "./host/expr.d.ts",
+      "import": "./host/expr.js",
+      "default": "./host/expr.js"
+    },
     "./worker": "./host/worker.js",
     "./package.json": "./package.json"
   },
@@ -41,6 +45,7 @@
     "rastergeist.d.ts",
     "host/worker.js",
     "host/expr.js",
+    "host/expr.d.ts",
     "host/gl_native.js",
     "host/scheduler.js",
     "host/fetch_timing.mjs",
@@ -57,8 +62,12 @@
     "stac/mosaic.js",
     "stac/mosaic.d.ts",
     "stac/viewport-controller.js",
-    "stac/viewport-controller.d.ts"
+    "stac/viewport-controller.d.ts",
+    "wasm/"
   ],
+  "scripts": {
+    "prepack": "node -e \"for (const f of ['wasm/rg_wasm.wasm']) if (!require('fs').existsSync(f)) { console.error('missing js/' + f + ': run scripts/build-wasm.sh, then copy into js/wasm/'); process.exit(1); }\""
+  },
   "sideEffects": false,
   "dependencies": {},
   "keywords": [

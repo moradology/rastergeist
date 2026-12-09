@@ -49,23 +49,38 @@ fn hnd<'a>(h: *mut EngineHandle) -> Option<&'a mut EngineHandle> {
     unsafe { h.as_mut() }
 }
 
+/// Control-plane/data-plane WASM ABI version (`rg_command`/`rg_poll` v2).
+pub const ABI_VERSION: u32 = 2;
+
+/// Return the compiled WASM ABI version so JS hosts detect stale `.wasm` bundles early.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_abi_version() -> u32 {
+    ABI_VERSION
+}
+
 /// Allocate `len` bytes in WASM linear memory (`HEAPU8.set(chunk, ptr)`).
+/// Returns null on zero, oversized, or invalid layouts instead of panicking.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_alloc(len: usize) -> *mut u8 {
     if len == 0 {
         return core::ptr::null_mut();
     }
-    let layout = Layout::from_size_align(len, 16).unwrap();
+    let Ok(layout) = Layout::from_size_align(len, 16) else {
+        return core::ptr::null_mut();
+    };
     unsafe { alloc(layout) }
 }
 
 /// Free a buffer previously allocated by `rg_alloc`.
+/// No-op on null, zero, or invalid layouts.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    let layout = Layout::from_size_align(len, 16).unwrap();
+    let Ok(layout) = Layout::from_size_align(len, 16) else {
+        return;
+    };
     unsafe { dealloc(ptr, layout) };
 }
 
@@ -387,6 +402,19 @@ mod tests {
             ERR_BAD_ARGS
         );
         rg_engine_free(h);
+    }
+
+    #[test]
+    fn abi_version_and_alloc_edge_cases() {
+        assert_eq!(rg_abi_version(), ABI_VERSION);
+        assert!(rg_alloc(0).is_null());
+        assert!(rg_alloc(usize::MAX).is_null());
+        rg_free(core::ptr::null_mut(), 0);
+        rg_free(core::ptr::null_mut(), 16);
+        rg_free(core::ptr::dangling_mut::<u8>(), usize::MAX);
+        let p = rg_alloc(64);
+        assert!(!p.is_null());
+        rg_free(p, 64);
     }
 
     #[test]
