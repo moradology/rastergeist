@@ -477,6 +477,13 @@ impl Plan {
         arena_budget: usize,
         native_tile: Option<NativeTileSpec>,
     ) -> Result<(), PlanError> {
+        // Every planner (pixel-aligned, native rows, rg-geo mosaic) funnels through
+        // here, so this is where single-plane COG bindings are enforced.
+        if inputs.iter().any(|b| b.plane != 0) {
+            return Err(PlanError::InvalidNativeTile(
+                "non-zero plane on single-plane COG",
+            ));
+        }
         let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
         let (tw, th) = (primary.tile_width, primary.tile_height);
         let band_h = band_h.max(1);
