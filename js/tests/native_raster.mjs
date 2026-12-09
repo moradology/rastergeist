@@ -26,9 +26,11 @@ export function checkRaster(gl, NativeRenderer) {
   // everything else, and the absence of cracks, is asserted exactly.
   const band = 2 ** -gl.getParameter(gl.SUBPIXEL_BITS);
   const indices = [0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
+  let seq = 0;
   function manifest(records) {
-    const header = 32, stride = 88;
-    const vertexBase = header + records.length * stride;
+    const v3Words = 3 + 5 * records.length;
+    const headBase = v3Words * 4, header = 32, stride = 88;
+    const vertexBase = headBase + header + records.length * stride;
     const nv = records.reduce((n, r) => n + r.vertices.length / 4, 0);
     const ni = records.reduce((n, r) => n + r.indices.length, 0);
     // 24 B df64 vertices: [off_hi.xy, off_lo.xy, px.uv].
@@ -36,11 +38,15 @@ export function checkRaster(gl, NativeRenderer) {
     const bytes = new Uint8Array(indexBase + ni * 2);
     const view = new DataView(bytes.buffer);
     const word = (offset, value) => view.setUint32(offset, value, true);
+    [0x52474d33, ++seq, records.length].forEach((x, i) => word(i * 4, x));
+    records.forEach((_, id) => {
+      [4, id, id, 0, 0].forEach((x, j) => word(12 + (id * 5 + j) * 4, x));
+    });
     [0x52474d32, 3, records.length, 1, 0, 1, 0, nv]
-      .forEach((x, i) => word(i * 4, x));
+      .forEach((x, i) => word(headBase + i * 4, x));
     let vp = 0, ip = 0;
     records.forEach(({ scene, ifd, w, h, vertices, indices, origin = [0, 0], tx = 0 }, id) => {
-      const p = header + id * stride;
+      const p = headBase + header + id * stride;
       [id, ifd, tx, 0, w, h].forEach((x, i) => word(p + i * 4, x));
       origin.forEach((x, i) => view.setFloat64(p + 24 + i * 8, x, true));
       [vp, vertices.length / 4, ip, indices.length]

@@ -35,15 +35,23 @@ export async function verifyAniso(base) {
   const VERTEX_BYTES = 24, VERTEX_FLOATS = VERTEX_BYTES / 4;
   function manifest([a, b, c, d], side, [u, v]) {
     const det = a * d - b * c, cols = size / side, count = cols * cols;
-    const vertexBase = 24 + 80 * count, indexBase = vertexBase + 4 * VERTEX_BYTES * count;
+    const headBase = 4 * (3 + 5 * count);
+    const vertexBase = headBase + 24 + 80 * count, indexBase = vertexBase + 4 * VERTEX_BYTES * count;
     const bytes = new Uint8Array(indexBase + 12 * count), view = new DataView(bytes.buffer);
     const word = (offset, value) => view.setUint32(offset, value, true);
-    word(0, count);
+    word(0, 0x52474d33);
     word(4, 1);
-    word(12, 1);
-    word(20, 4 * count);
+    word(8, count);
     for (let id = 0; id < count; id++) {
-      const p = 24 + id * 80, tx = id % cols, ty = Math.floor(id / cols);
+      word(12 + id * 20, 4);
+      word(12 + id * 20 + 4, id);
+    }
+    word(headBase + 0, count);
+    word(headBase + 4, 1);
+    word(headBase + 12, 1);
+    word(headBase + 20, 4 * count);
+    for (let id = 0; id < count; id++) {
+      const p = headBase + 24 + id * 80, tx = id % cols, ty = Math.floor(id / cols);
       word(p, id);
       word(p + 8, tx);
       word(p + 12, ty);

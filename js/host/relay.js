@@ -8,7 +8,7 @@
 //
 // Ordering is carried by the monotonic v3 sequence number inside each manifest.
 
-import { LUT_BYTES } from "./gl_native.js";
+import { LUT_BYTES, PAN_TELEMETRY_IDLE } from "./gl_native.js";
 
 const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
 const copy = (view) => view.slice();
@@ -75,4 +75,6 @@ export class RelayForwarder {
 
   // Nothing to draw here; the main thread renders. Keep the frame contract.
   draw() { return this.frame; }
+
+  panTelemetry() { return PAN_TELEMETRY_IDLE; }
 }

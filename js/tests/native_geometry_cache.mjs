@@ -54,6 +54,7 @@ test("resident manifests reuse GPU buffers and adaptive zoom replaces both", () 
   const renderer = Object.assign(Object.create(NativeRenderer.prototype), {
     gl, tiles: new Map(), shared: new Map(), bytes: 0, byteCap: 1 << 20,
     lastSeq: 0, groupIndex: new Map(), v3: { manifests: 0, commands: 0, divergences: 0 },
+    coarseDroppedViews: new Set(), viewSerial: 0,
     texture: () => ({}),
     grid(n) {
       assert.ok([8, 16, 32].includes(n), "content key reached shared grid creation");
