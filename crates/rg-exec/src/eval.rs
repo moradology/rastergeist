@@ -366,24 +366,14 @@ impl Engine {
                 let uses = f.uses.get_mut(&key).unwrap();
                 *uses = uses.saturating_sub(1);
             }
-            let mut drop_now = false;
             if let Some(cb) = self.blocks.get_mut(&key) {
                 cb.pins = cb.pins.saturating_sub(1);
                 cb.remaining_uses = cb.remaining_uses.saturating_sub(1);
                 self.tick += 1;
                 cb.last_touch = self.tick;
-                if !self.cfg.retain_warm
-                    && cb.pins == 0
-                    && cb.remaining_uses == 0
-                    && matches!(cb.state, BlockState::Complete { .. })
-                {
-                    drop_now = true;
-                }
             }
-            if drop_now {
-                if let Some(removed) = self.blocks.remove(&key) {
-                    Self::release_arena_bytes(&mut self.arena_used, removed.state.allocated_bytes());
-                }
+            if !self.cfg.retain_warm {
+                self.drop_if(&key, |r| r == Residency::Warm);
             }
         }
 

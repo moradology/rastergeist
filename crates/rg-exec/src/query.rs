@@ -411,6 +411,7 @@ impl Engine {
                         state: BlockState::Decoding {
                             decoder,
                             allocated_bytes: alloc_bytes,
+                            feed: Feed::Single,
                         },
                         pins: 0,
                         remaining_uses: remaining_from_here,

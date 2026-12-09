@@ -2,10 +2,23 @@
 
 use super::*;
 
+/// How bytes reach a decoding block. Only the first visible block can have two
+/// concurrent readers; its suffix is buffered (and charged to the arena through
+/// `BlockState::allocated_bytes`) until the prefix has been decoded.
+pub(crate) enum Feed {
+    Single,
+    Split {
+        middle: u64,
+        end: u64,
+        tail: Vec<u8>,
+    },
+}
+
 pub(crate) enum BlockState {
     Decoding {
         decoder: StreamBlockDecoder,
         allocated_bytes: usize,
+        feed: Feed,
     },
     Complete {
         block: DecodedBlock,
@@ -25,9 +38,20 @@ impl BlockState {
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
         match self {
-            Self::Decoding { allocated_bytes, .. } | Self::Complete { allocated_bytes, .. } => {
+            Self::Decoding {
+                allocated_bytes,
+                feed,
+                ..
+            } => {
                 *allocated_bytes
+                    + match feed {
+                        Feed::Single => 0,
+                        Feed::Split { tail, .. } => tail.capacity(),
+                    }
             }
+            Self::Complete {
+                allocated_bytes, ..
+            } => *allocated_bytes,
         }
     }
 
@@ -59,13 +83,33 @@ impl BlockState {
             Self::Decoding {
                 decoder,
                 allocated_bytes,
-            } => Self::Complete {
-                block: decoder.finish()?,
-                allocated_bytes,
-            },
+                feed,
+            } => {
+                debug_assert!(
+                    matches!(feed, Feed::Single),
+                    "split tail outlived its block"
+                );
+                Self::Complete {
+                    block: decoder.finish()?,
+                    allocated_bytes,
+                }
+            }
             complete => complete,
         })
     }
+}
+
+/// Why a cached block is (or is not) droppable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Residency {
+    /// Still decoding; never droppable.
+    Streaming,
+    /// Complete but depended on by an admitted unit.
+    Pinned,
+    /// Complete and unpinned, with remaining uses in the active plan.
+    Live,
+    /// Complete, unpinned, no remaining uses; first in line for LRU eviction.
+    Warm,
 }
 
 pub(crate) struct CachedBlock {
@@ -78,6 +122,20 @@ pub(crate) struct CachedBlock {
     pub(crate) remaining_uses: u32,
     /// Monotonic tick for warm LRU eviction when `remaining_uses == 0 && pins == 0`.
     pub(crate) last_touch: u64,
+}
+
+impl CachedBlock {
+    pub(crate) fn residency(&self) -> Residency {
+        if matches!(self.state, BlockState::Decoding { .. }) {
+            Residency::Streaming
+        } else if self.pins > 0 {
+            Residency::Pinned
+        } else if self.remaining_uses > 0 {
+            Residency::Live
+        } else {
+            Residency::Warm
+        }
+    }
 }
 
 pub(crate) enum FetchKind {
@@ -131,6 +189,20 @@ impl FetchKind {
     }
 }
 impl Engine {
+    /// Remove `key` and release its arena charge if its residency satisfies `pred`.
+    pub(crate) fn drop_if(
+        &mut self,
+        key: &BlockKey,
+        pred: impl FnOnce(Residency) -> bool,
+    ) -> Option<CachedBlock> {
+        if !pred(self.blocks.get(key)?.residency()) {
+            return None;
+        }
+        let cb = self.blocks.remove(key)?;
+        Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+        Some(cb)
+    }
+
     // Take just the counter so block-map retain closures can release charges in place.
     pub(crate) fn release_arena_bytes(used: &mut usize, bytes: usize) {
         debug_assert!(*used >= bytes);
@@ -145,8 +217,7 @@ impl Engine {
                 .map(|b| b.state.allocated_bytes())
                 .sum::<usize>()
                 + self.unreleased_frags.values().sum::<usize>()
-                + self.pool_bytes
-                + self.split_block_bytes(),
+                + self.pool_bytes,
         );
     }
 
@@ -413,13 +484,9 @@ impl Engine {
         if changed {
             self.limit_detached();
         }
-        let retain_warm = self.cfg.retain_warm;
-        for key in dead {
-            if self.blocks.get(key).is_some_and(|cb| {
-                cb.pins == 0 && !retain_warm && matches!(cb.state, BlockState::Complete { .. })
-            }) {
-                let cb = self.blocks.remove(key).unwrap();
-                Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
+        if !self.cfg.retain_warm {
+            for key in dead {
+                self.drop_if(key, |r| matches!(r, Residency::Live | Residency::Warm));
             }
         }
     }
@@ -446,12 +513,7 @@ impl Engine {
                 let warm = self
                     .blocks
                     .iter()
-                    .filter(|(k, cb)| {
-                        matches!(cb.state, BlockState::Complete { .. })
-                            && cb.pins == 0
-                            && cb.remaining_uses == 0
-                            && !protected.contains(k)
-                    })
+                    .filter(|(k, cb)| cb.residency() == Residency::Warm && !protected.contains(k))
                     .min_by_key(|(key, cb)| (cb.last_touch, **key))
                     .map(|(k, _)| *k);
                 if warm.is_some() {
@@ -460,8 +522,7 @@ impl Engine {
                     self.blocks
                         .iter()
                         .filter(|(k, cb)| {
-                            matches!(cb.state, BlockState::Complete { .. })
-                                && cb.pins == 0
+                            matches!(cb.residency(), Residency::Live | Residency::Warm)
                                 && !protected.contains(k)
                         })
                         .max_by_key(|(k, _)| {
@@ -478,8 +539,7 @@ impl Engine {
             let Some(v) = victim else {
                 return false;
             };
-            if let Some(removed) = self.blocks.remove(&v) {
-                Self::release_arena_bytes(&mut self.arena_used, removed.state.allocated_bytes());
+            if let Some(removed) = self.drop_if(&v, |_| true) {
                 if let BlockState::Complete { block, .. } = removed.state {
                     let mut buf = block.buf;
                     let cap = buf.capacity();

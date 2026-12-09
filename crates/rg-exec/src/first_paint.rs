@@ -1,32 +1,50 @@
 //! First-paint scheduling for multiplexed transports with idle streams.
-use super::{BlockKey, CoalescedRange, Engine, FormatError, Transport};
+use super::{BlockKey, BlockState, CoalescedRange, Engine, Feed, FormatError, Transport};
 use cogzilla_tiff::Compression;
 use std::collections::VecDeque;
 
-/// Only the first visible block can have two concurrent readers. Reserve its suffix
-/// against the arena so even a tail-first HTTP/2 delivery fits.
-pub(super) struct SplitBlock {
-    key: BlockKey,
-    middle: u64,
-    end: u64,
-    buffered_tail: Vec<u8>,
-    /// Arena bytes reserved for `buffered_tail`.
-    charged: usize,
-}
-
 impl Engine {
-    pub(super) fn clear_split_block(&mut self) -> Option<SplitBlock> {
-        let split = self.split_block.take()?;
-        Self::release_arena_bytes(&mut self.arena_used, split.charged);
-        Some(split)
-    }
-
+    /// The key of the block currently fed by two readers, if any.
     pub(super) fn split_block_key(&self) -> Option<BlockKey> {
-        self.split_block.as_ref().map(|s| s.key)
+        self.blocks.iter().find_map(|(k, cb)| match &cb.state {
+            BlockState::Decoding {
+                feed: Feed::Split { .. },
+                ..
+            } => Some(*k),
+            _ => None,
+        })
     }
 
-    pub(super) fn split_block_bytes(&self) -> usize {
-        self.split_block.as_ref().map_or(0, |s| s.charged)
+    pub(super) fn has_split_block(&self) -> bool {
+        self.split_block_key().is_some()
+    }
+
+    pub(super) fn is_split_block(&self, key: BlockKey) -> bool {
+        matches!(
+            self.blocks.get(&key).map(|cb| &cb.state),
+            Some(BlockState::Decoding {
+                feed: Feed::Split { .. },
+                ..
+            })
+        )
+    }
+
+    /// Turn the split block back into a single-reader block, releasing its
+    /// tail reservation. Returns the buffered tail and its `(middle, end)`.
+    pub(super) fn clear_split_block(&mut self) -> Option<(u64, u64, Vec<u8>)> {
+        let key = self.split_block_key()?;
+        self.take_split_tail(key)
+    }
+
+    fn take_split_tail(&mut self, key: BlockKey) -> Option<(u64, u64, Vec<u8>)> {
+        let BlockState::Decoding { feed, .. } = &mut self.blocks.get_mut(&key)?.state else {
+            return None;
+        };
+        let Feed::Split { middle, end, tail } = std::mem::replace(feed, Feed::Single) else {
+            return None;
+        };
+        Self::release_arena_bytes(&mut self.arena_used, tail.capacity());
+        Some((middle, end, tail))
     }
 
     pub(super) fn ingest_block_slice(
@@ -36,22 +54,29 @@ impl Engine {
         data: &[u8],
         finishes_block: bool,
     ) -> Result<bool, FormatError> {
-        let Some(split) = self.split_block.as_mut().filter(|s| s.key == key) else {
+        let split = match self.blocks.get_mut(&key).map(|cb| &mut cb.state) {
+            Some(BlockState::Decoding {
+                feed: Feed::Split { middle, tail, .. },
+                ..
+            }) => Some((*middle, tail)),
+            _ => None,
+        };
+        let Some((middle, tail)) = split else {
             return self.decode_block_chunk(key, data, finishes_block);
         };
-        if start >= split.middle {
-            split.buffered_tail.extend_from_slice(data);
+        if start >= middle {
+            tail.extend_from_slice(data);
             return Ok(false);
         }
-        let prefix_complete = start + data.len() as u64 == split.middle;
+        let prefix_complete = start + data.len() as u64 == middle;
         let mut advanced = self.decode_block_chunk(key, data, false)?;
         if prefix_complete {
-            if let Some(split) = self
-                .clear_split_block()
-                .filter(|s| !s.buffered_tail.is_empty())
+            if let Some((middle, end, tail)) = self
+                .take_split_tail(key)
+                .filter(|(_, _, tail)| !tail.is_empty())
             {
-                let complete = split.middle + split.buffered_tail.len() as u64 == split.end;
-                advanced |= self.decode_block_chunk(key, &split.buffered_tail, complete)?;
+                let complete = middle + tail.len() as u64 == end;
+                advanced |= self.decode_block_chunk(key, &tail, complete)?;
             }
         }
         Ok(advanced)
@@ -104,20 +129,21 @@ impl Engine {
         if spare > 0 {
             if let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available) {
                 let middle = block.offset + prefix;
-                let buffered_tail = Vec::with_capacity((end - middle) as usize);
-                let charged = buffered_tail.capacity();
-                self.arena_used += charged;
-                self.arena_peak = self.arena_peak.max(self.arena_used);
-                if let Some(q) = self.query.as_mut() {
-                    q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
+                let tail = Vec::with_capacity((end - middle) as usize);
+                let charged = tail.capacity();
+                if let Some(BlockState::Decoding { feed, .. }) =
+                    self.blocks.get_mut(&key).map(|cb| &mut cb.state)
+                {
+                    *feed = Feed::Split { middle, end, tail };
+                    self.arena_used += charged;
+                    self.arena_peak = self.arena_peak.max(self.arena_used);
+                    if let Some(q) = self.query.as_mut() {
+                        q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
+                    }
+                } else {
+                    self.planned_ranges.push_front(lead);
+                    return;
                 }
-                self.split_block = Some(SplitBlock {
-                    key,
-                    middle,
-                    end,
-                    buffered_tail,
-                    charged,
-                });
                 lead.end = middle;
                 self.planned_ranges.push_front(CoalescedRange {
                     source: key.source,

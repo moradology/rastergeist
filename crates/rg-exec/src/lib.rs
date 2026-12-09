@@ -25,7 +25,7 @@ use rg_plan::{
 use thiserror::Error;
 
 mod blocks;
-use blocks::{BlockState, CachedBlock, FetchKind};
+use blocks::{BlockState, CachedBlock, Feed, FetchKind, Residency};
 mod cache;
 mod eval;
 mod planning;
@@ -36,7 +36,6 @@ use sources::physical_level_boundaries;
 mod coverage;
 use coverage::{MosaicFrontier, ValidityCache};
 mod first_paint;
-use first_paint::SplitBlock;
 
 mod inspect;
 pub use inspect::{
@@ -220,7 +219,6 @@ pub struct Engine {
     cfg: Config,
     network: rg_transport::Network,
     fixed_coalescing: bool,
-    split_block: Option<SplitBlock>,
     native_gpu_bytes: u64,
     next_query_id: u32,
     next_fetch_id: u64,
@@ -277,7 +275,6 @@ impl Engine {
             cfg,
             network: rg_transport::Network::default(),
             fixed_coalescing: false,
-            split_block: None,
             native_gpu_bytes: rg_plan::DEFAULT_GPU_BYTES,
             next_query_id: 1,
             next_fetch_id: 1,
@@ -1184,7 +1181,7 @@ impl Engine {
         let count = self.planned_ranges.len() + 1;
         let mut head_start = None;
         if !self.fixed_coalescing
-            && self.split_block.is_none()
+            && !self.has_split_block()
             && q.stats.http_block_fetches == 0
             && q.ready_queue.is_empty()
             && q.inputs.len() == 1

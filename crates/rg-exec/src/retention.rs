@@ -1,5 +1,5 @@
 //! Physical range ownership across query generations.
-use super::{Action, BlockKey, BlockState, Engine, FetchId, FetchKind, QueryId};
+use super::{Action, BlockKey, Engine, FetchId, FetchKind, QueryId, Residency};
 
 pub(super) enum RangeUse {
     Foreground,
@@ -124,15 +124,15 @@ impl Engine {
     }
 
     pub(super) fn reset_block_uses(&mut self) {
-        self.blocks.retain(|_, cb| {
+        for cb in self.blocks.values_mut() {
             cb.pins = 0;
             cb.remaining_uses = 0;
-            if !self.cfg.retain_warm && matches!(cb.state, BlockState::Complete { .. }) {
-                Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
-                return false;
+        }
+        if !self.cfg.retain_warm {
+            for key in self.blocks.keys().copied().collect::<Vec<_>>() {
+                self.drop_if(&key, |r| r == Residency::Warm);
             }
-            true
-        });
+        }
     }
 
     fn discard_unissued_fetches(&mut self) {
@@ -187,11 +187,9 @@ impl Engine {
     /// block has a second reader. Cancel it too so a stale GET can never feed a
     /// later decoder for the same key.
     pub(super) fn forget_block(&mut self, key: BlockKey) {
-        if let Some(cb) = self.blocks.remove(&key) {
-            Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
-        }
-        if self.split_block_key() == Some(key) {
-            self.clear_split_block();
+        let was_split = self.is_split_block(key);
+        self.drop_if(&key, |_| true);
+        if was_split {
             let siblings: Vec<_> = self
                 .fetches
                 .iter()
@@ -214,19 +212,14 @@ impl Engine {
         self.meta_parsers.clear();
         self.pending_meta_sources.clear();
         self.pending_meta_ranges.clear();
-        self.clear_split_block();
         self.discard_unissued_fetches();
         for id in self.fetches.keys().copied().collect::<Vec<_>>() {
             self.discard_fetch(id, true);
         }
         // Admission and decode errors can precede creation of a transport request.
-        self.blocks.retain(|_, cb| {
-            if matches!(cb.state, BlockState::Decoding { .. }) {
-                Self::release_arena_bytes(&mut self.arena_used, cb.state.allocated_bytes());
-                return false;
-            }
-            true
-        });
+        for key in self.blocks.keys().copied().collect::<Vec<_>>() {
+            self.drop_if(&key, |r| r == Residency::Streaming);
+        }
     }
 
     pub(super) fn reconcile_ranges(&mut self) {
