@@ -395,10 +395,10 @@ fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
                     let word = |p| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
                     assert_eq!(
                         (word(0), word(4), word(8)),
-                        (0x5247_4d32, 2, 4 * scenes.len())
+                        (0x5247_4d32, 3, 4 * scenes.len())
                     );
                     for i in 0..word(8) {
-                        let p = 32 + 84 * i;
+                        let p = 32 + 88 * i;
                         assert_eq!((word(p), word(p + 72)), (i, 0));
                         tile_scenes.push(word(p + 80));
                     }
@@ -577,7 +577,7 @@ fn cold_mosaic_caches_the_histogram_of_every_scene() {
             match action {
                 Action::NativeView(blob) => {
                     let word = |p| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
-                    tile_scenes = (0..word(8)).map(|i| word(32 + 84 * i + 80)).collect();
+                    tile_scenes = (0..word(8)).map(|i| word(32 + 88 * i + 80)).collect();
                 }
                 Action::NativeStrip {
                     tile_id,

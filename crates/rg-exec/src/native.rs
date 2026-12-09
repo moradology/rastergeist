@@ -60,6 +60,15 @@ pub struct NativeStats {
     /// Partial rows of the manifest's tiles the host retained from an earlier
     /// view and this plan does not stream again.
     pub retained_rows: u64,
+    /// The published mosaic manifest needs the drawable floor
+    /// (`rg_mosaic::MOSAIC_MIN_DRAW_FRACTION`): a tile is omitted, or may be
+    /// cancelled, only by a proof padded in planned camera pixels. While its
+    /// overlap DAG is still being built this is conservatively true; it only
+    /// ever drops to false afterwards, never rises, for the same manifest.
+    pub mosaic_needs_draw_floor: bool,
+    /// Painting only the published mosaic's coarse tiles leaves no hole where
+    /// a coarse tile was omitted on fine evidence (`MosaicLayout::coarse_preview`).
+    pub mosaic_coarse_preview: bool,
 }
 
 /// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.

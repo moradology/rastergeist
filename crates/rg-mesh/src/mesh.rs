@@ -8,6 +8,13 @@ pub(super) use ring::polar_mercator;
 
 // Leave headroom below 0.25 px for f32 UVs and off-probe extrema.
 pub(super) const TARGET_ERROR_PX: f64 = 0.19;
+/// The most rendered position error a shared anchor origin may cost a tile
+/// before it falls back to a tile-local origin: the f32 hi/lo packing error of
+/// its vertices plus the df64 shader error, both measured against the fresh
+/// projection at the packed UVs. A small part of the refinement target.
+const SHARED_ORIGIN_MAX_SHADER_PX: f64 = 1. / 64.;
+/// Regular-grid anchor cells span at least this many tiles per axis.
+const ANCHOR_TILES: f64 = 64.;
 
 /// Three consecutive vec2 attributes in the native little-endian vertex stream.
 #[repr(C)]
@@ -87,6 +94,11 @@ pub struct TileMesh {
     /// Maximum sampled error in framebuffer pixels, including capped perimeter edges.
     pub error: f64,
     pub(super) covers_tile: bool,
+    /// Gutter owner band per texture axis: a fragment may read a gutter texel
+    /// only while its owning texel lies within this many texels of that
+    /// gutter's edge. Zero leaves the axis uncapped. Mosaic manifests carry
+    /// it to the scalar sampler, and the overlap DAG certifies only these bands.
+    pub gutter_band: [u16; 2],
 }
 
 impl TileMesh {
@@ -128,6 +140,7 @@ impl TileMesh {
             indices,
             error: 0.,
             covers_tile: true,
+            gutter_band: [0; 2],
         }
     }
 
@@ -188,6 +201,12 @@ struct MeshDraft {
     /// optional refinement stopped at its depth or u16 vertex limit.
     refinement_error: f64,
     covers_tile: bool,
+    /// Largest visible rendered position error of any emitted triangle
+    /// against the fresh projection at its packed UVs (packing + shader).
+    origin_error: f64,
+    /// Largest per-axis texel reach at the draw floor, or `None` once a
+    /// triangle can become singular under vertex snapping.
+    reach: Option<[f64; 2]>,
 }
 
 struct Builder<'a, 'b> {
@@ -213,16 +232,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         domain: &Domain,
         config: MeshConfig<'a>,
     ) -> Self {
-        let r = tile.valid_rect;
-        let (w, h) = (f64::from(r.width()), f64::from(r.height()));
         let origin = match domain {
-            Domain::Seam(origin) => *origin,
+            Domain::Seam(origin) | Domain::Local(origin) => *origin,
+            Domain::Regular(step) => anchor(local_origin(proj, tile), *step),
             Domain::Ring(ring) => [0., two_cap_origin(ring.cap_y)],
-            Domain::Regular(step) => [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
-                .into_iter()
-                .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
-                .unwrap_or([0., 0.])
-                .map(|v| snap(v, *step)),
         };
         let resolution = config.camera.resolution();
         Self {
@@ -237,8 +250,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 error: 0.,
                 refinement_error: 0.,
                 covers_tile: true,
+                origin_error: 0.,
+                reach: Some([0.; 2]),
             },
-            shared_grid: matches!(domain, Domain::Regular(_)).then_some(config.cells),
+            shared_grid: domain.is_regular().then_some(config.cells),
             vertices: BTreeMap::new(),
             samples: BTreeMap::new(),
             resolution,
@@ -267,7 +282,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     h * f64::from(y) / f64::from(n),
                 ]);
                 // Preseed ordinary grids in row-major order to share a GL index buffer.
-                if matches!(domain, Domain::Regular(_)) && side(p) == 0 {
+                if domain.is_regular() && side(p) == 0 {
                     self.vertex(p, origin_x)?;
                 }
                 grid.push(p);
@@ -305,7 +320,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             error,
             refinement_error,
             covers_tile,
+            reach,
+            ..
         } = self.draft;
+        let r = tile.valid_rect;
+        let gutter_band = crate::cover::owner_band(reach, [r.width(), r.height()]);
         let topology = match self.shared_grid {
             Some(n) => MeshTopology::SharedGrid(n),
             None => MeshTopology::Explicit(GeometryKey::of(origin, &vertices, &indices)),
@@ -320,6 +339,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             indices,
             error,
             covers_tile,
+            gutter_band,
         };
         Some((mesh, refinement_error))
     }
@@ -366,10 +386,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         let i = self.draft.vertices.len() as u16;
         self.vertices.insert(key, i);
         let oy = self.draft.origin[1];
-        // Tiles of a regular IFD have different origins, all on a common dyadic
-        // grid. Wherever a coordinate's f64 ULP is at least that step, its
-        // offset is exact in f64 and in hi + lo, so a shared vertex
-        // reconstructs to the same f64 point in every incident tile.
+        // Tiles of a regular IFD in one anchor cell share their origin. A
+        // vertex on a seam between them has the same pixel-edge coordinate,
+        // projection and world copy in both tiles, so both pack the same
+        // (origin, hi, lo) bits and the invariant vertex shader places it at
+        // the same gl_Position.
         let world = [x + f64::from(k) * WORLD, y];
         let offset = [world[0] - self.draft.origin[0], world[1] - oy];
         let off_hi = offset.map(|d| d as f32);
@@ -405,7 +426,8 @@ impl<'a, 'b> Builder<'a, 'b> {
     // The geometric probes apply to the whole mesh. The additional error from
     // rounding gl_Position is affine inside each triangle. Bound its visible
     // contribution, since distant clipped vertices can be millions of pixels away.
-    fn shader_error(&self, idx: [u16; 3], actual: [Point; 3], bounds: Bounds) -> f64 {
+    // `ideal` holds the world positions the rendered vertices are compared to.
+    fn shader_error(&self, idx: [u16; 3], ideal: [Point; 3], bounds: Bounds) -> f64 {
         let [x0, y0, x1, y1] = self.config.camera.bounds;
         if bounds[1] > y1 || bounds[3] < y0 {
             return 0.;
@@ -431,7 +453,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.draft.origin[0] + shift - center[0],
                 self.draft.origin[1] - center[1],
             ];
-            let ideal = actual.map(|p| {
+            let ideal = ideal.map(|p| {
                 [
                     (p[0] + shift - center[0]) / self.resolution[0],
                     (p[1] - center[1]) / self.resolution[1],
@@ -711,8 +733,29 @@ impl<'a, 'b> Builder<'a, 'b> {
                     .hypot((exact[1] - interp(1)) / self.resolution[1]),
             );
         }
-        error += self.shader_error(idx, actual, bounds);
+        let shader_error = self.shader_error(idx, actual, bounds);
+        error += shader_error;
+        // The origin gate measures the whole rendered error against the fresh
+        // projection at the packed UVs. Measured against the packed vertices
+        // alone it would miss offsets that lost bits in the f32 hi/lo split.
+        let rendered = match oracle.map(|s| s.world) {
+            [Some(p), Some(q), Some(r)] => {
+                let fresh = [p, q, r].map(|w| [wrap_near(w[0], ref_x, WORLD), w[1]]);
+                self.shader_error(idx, fresh, bounds)
+            }
+            _ => shader_error,
+        };
+        self.draft.origin_error = self.draft.origin_error.max(rendered);
         self.draft.error = self.draft.error.max(error);
+        // The owner band the sampler enforces must not truncate the modelled
+        // filter footprint of any triangle, measured on the packed mesh.
+        let planned = [1, 2]
+            .map(|j| std::array::from_fn(|k| (actual[j][k] - actual[0][k]) / self.resolution[k]));
+        self.draft.reach = self
+            .draft
+            .reach
+            .zip(crate::cover::gutter_reach(t.map(|s| s.uv), planned))
+            .map(|(a, b)| [a[0].max(b[0]), a[1].max(b[1])]);
         if !capped {
             self.draft.refinement_error = self.draft.refinement_error.max(error);
         }
@@ -822,13 +865,28 @@ fn triangle_intersects(t: [Point; 3], b: Bounds) -> bool {
 }
 
 pub(super) enum Domain {
-    /// Per-tile origins on a dyadic grid with this step, shared by the IFD.
+    /// A regular grid whose tiles take the nearest point of a world-space
+    /// lattice with this power-of-two step to their projected centers as
+    /// origin (see [`anchor`]). Tiles in one anchor cell (typically the whole
+    /// IFD) share an origin, so their seam vertices pack bit-identically. One
+    /// origin per IFD would also differ between same-grid scenes of different
+    /// extent, whose coincident tiles then lose the bit-identical packing that
+    /// exact witnesses and resident proofs need. A world lattice keeps both:
+    /// only seams on an anchor cell boundary remain barriers. [`build`]
+    /// retries a tile with [`Domain::Local`] when its anchor costs shader
+    /// precision.
     Regular(f64),
+    /// A regular grid tile with its own origin.
+    Local(Point),
     Seam(Point),
     Ring(ring::PolarRing),
 }
 
 impl Domain {
+    fn is_regular(&self) -> bool {
+        matches!(self, Self::Regular(_) | Self::Local(_))
+    }
+
     pub(super) fn for_ifd(proj: &Projection) -> Self {
         let [_, _, w, h] = proj.rect();
         // A common origin makes the packed offsets of shared vertices identical
@@ -858,18 +916,40 @@ impl Domain {
                 previous_copy = Some(copy);
             }
         }
-        // A vertex is offset only from the origins of its incident tiles. Bound
-        // that by eight tile spans of the sampled extent, so 47 fraction bits
-        // fit the 48-bit hi + lo pair. Only origins are rounded to this step.
-        let tile = (f64::from(proj.ifd.tile_width) / w).max(f64::from(proj.ifd.tile_height) / h);
-        let reach = 8. * (span[2] - span[0]).max(span[3] - span[1]) * tile.min(1.);
-        Self::Regular(2f64.powi(reach.max(1.).log2().ceil() as i32 - 47))
+        // Size anchor cells from the world size of one tile, per axis, so
+        // scenes on the same pixel/tile grid choose the same lattice whatever
+        // their extent or aspect ratio.
+        let tile_x = (span[2] - span[0]) * (f64::from(proj.ifd.tile_width) / w).min(1.);
+        let tile_y = (span[3] - span[1]) * (f64::from(proj.ifd.tile_height) / h).min(1.);
+        let tile = tile_x.max(tile_y);
+        Self::Regular(2f64.powi((ANCHOR_TILES * tile).max(1.).log2().ceil() as i32))
     }
 }
 
-/// Round to a multiple of a power-of-two step.
-fn snap(value: f64, step: f64) -> f64 {
-    (value / step).round() * step
+/// Positive zero, so equal origins have equal bits.
+fn canonical(p: Point) -> Point {
+    p.map(|v| v + 0.)
+}
+
+/// The nearest anchor lattice point to a tile center. Exact: `step` is a power
+/// of two. The step depends only on the grid and the point on its world
+/// position, so coincident tiles of same-grid scenes share origins. Packing
+/// keeps a 48-bit significand of each origin-relative offset; the planner's
+/// error probes measure the remainder against fresh projections.
+fn anchor(p: Point, step: f64) -> Point {
+    canonical(p.map(|v| (v / step).round() * step))
+}
+
+/// The projected center of the tile (or its first projectable corner).
+fn local_origin(proj: &Projection, tile: NativeTileSpec) -> Point {
+    let r = tile.valid_rect;
+    let (w, h) = (f64::from(r.width()), f64::from(r.height()));
+    canonical(
+        [[w * 0.5, h * 0.5], [0., 0.], [w, 0.], [0., h], [w, h]]
+            .into_iter()
+            .find_map(|p| proj.forward([p[0] + f64::from(r.x0), p[1] + f64::from(r.y0)]))
+            .unwrap_or([0., 0.]),
+    )
 }
 
 // Keep offsets local while making the nearer cap exactly representable in f32.
@@ -892,22 +972,67 @@ pub(super) fn build(
     domain: &Domain,
     config: MeshConfig,
 ) -> Result<Option<(TileMesh, f64)>, PlanError> {
+    build_gated(proj, tile, domain, config, SHARED_ORIGIN_MAX_SHADER_PX)
+}
+
+/// [`build`] with the shared-origin precision gate at `limit` pixels.
+fn build_gated(
+    proj: &Projection,
+    tile: NativeTileSpec,
+    domain: &Domain,
+    config: MeshConfig,
+    limit: f64,
+) -> Result<Option<(TileMesh, f64)>, PlanError> {
+    let (mesh, rendered_error) = build_at(proj, tile, domain, config)?;
+    // Neither the f32 hi/lo split nor TwoSum can recover bits lost far from a
+    // shared origin: at extreme zoom the rendered position could drift from
+    // the fresh projection. Such a tile keeps a local origin, and its seams
+    // stay barriers. (The anchor's offset bound keeps this a safety net.)
+    if let (Domain::Regular(step), Some((m, _))) = (domain, &mesh)
+        && rendered_error > limit
+    {
+        let local = local_origin(proj, tile);
+        // Not after a chart-discontinuity (Seam) rebuild.
+        if m.origin.map(f64::to_bits) == anchor(local, *step).map(f64::to_bits) {
+            return Ok(build_at(proj, tile, &Domain::Local(local), config)?.0);
+        }
+    }
+    Ok(mesh)
+}
+
+/// Build one tile, also returning its largest visible rendered position error
+/// (packing + df64 shader) against the fresh projection at the packed UVs.
+fn build_at(
+    proj: &Projection,
+    tile: NativeTileSpec,
+    domain: &Domain,
+    config: MeshConfig,
+) -> Result<(Option<(TileMesh, f64)>, f64), PlanError> {
     let mut fallback = None;
     loop {
         let current = fallback.as_ref().unwrap_or(domain);
         let mut b = Builder::new(proj, tile, current, config);
         let origin = b.draft.origin;
+        // Chart discontinuities and cap crossings keep tile-local origins.
+        let local = || match current {
+            Domain::Regular(_) => local_origin(proj, tile),
+            _ => origin,
+        };
         let next = match (b.tessellate(current), current) {
             // A regular grid fits in u16 even at n=32. Its only geometry
             // limit here is a chart discontinuity found by the probes.
-            (Err(PlanError::GeometryLimit), Domain::Regular(_)) => seam_origin(origin),
+            (Err(PlanError::GeometryLimit), Domain::Regular(_) | Domain::Local(_)) => {
+                seam_origin(local())
+            }
             (Err(err), _) => return Err(err),
             (Ok(()), _) => {
                 b.flush_perimeter();
                 if !b.rebase_caps || matches!(current, Domain::Ring(_)) {
-                    return Ok(b.finish());
+                    let rendered = b.draft.origin_error;
+                    return Ok((b.finish(), rendered));
                 }
-                let rebased = [origin[0], two_cap_origin(origin[1])];
+                let [x, y] = local();
+                let rebased = [x, two_cap_origin(y)];
                 // Rebasing is idempotent: retrying the same chart cannot help.
                 if matches!(current, Domain::Seam(_)) && rebased == origin {
                     return Err(PlanError::GeometryLimit);
@@ -1022,6 +1147,317 @@ mod tests {
         assert!(moved > 0);
     }
 
+    /// Run `f` on the 512 px tiles of a fixture IFD re-registered in `src`
+    /// with pixel size `res` (degrees or metres) and north-west corner `corner`.
+    fn with_ifd<R>(src: CrsModel, corner: Point, res: f64, f: impl FnOnce(&Projection) -> R) -> R {
+        with_grid(src, corner, res, None, f)
+    }
+
+    /// [`with_ifd`], optionally resized to `[width, height, tile_width, tile_height]`.
+    fn with_grid<R>(
+        src: CrsModel,
+        corner: Point,
+        res: f64,
+        size: Option<[u32; 4]>,
+        f: impl FnOnce(&Projection) -> R,
+    ) -> R {
+        let mut cog = cogzilla_tiff::parse_cog(include_bytes!(
+            "../../../js/demo/fixtures/svalbard_deflate_3413.tif"
+        ))
+        .unwrap();
+        let ifd = &mut std::sync::Arc::make_mut(&mut cog.ifds)[0];
+        if let Some([w, h, tw, th]) = size {
+            (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height) = (w, h, tw, th);
+            ifd.tiles_across = w.div_ceil(tw);
+            ifd.tiles_down = h.div_ceil(th);
+        }
+        ifd.pixel_to_crs =
+            cogzilla_raster::Affine2D::from_gdal([corner[0], res, 0., corner[1], 0., -res]);
+        ifd.crs_to_pixel = ifd.pixel_to_crs.invert().unwrap();
+        let grids = SourceGrids::new(&cog);
+        let points = Cell::new(0);
+        f(&Projection {
+            src: Cow::Owned(src),
+            ifd: &cog.ifds[0],
+            grid: Cow::Borrowed(grids.get(0).unwrap()),
+            points: &points,
+        })
+    }
+
+    fn spec(proj: &Projection, tx: u32, ty: u32) -> NativeTileSpec {
+        let (tw, th) = (proj.ifd.tile_width, proj.ifd.tile_height);
+        NativeTileSpec {
+            tx,
+            ty,
+            tile_id: 0,
+            primary_ifd: 0,
+            valid_rect: Rect::new(
+                tx * tw,
+                ty * th,
+                ((tx + 1) * tw).min(proj.ifd.width),
+                ((ty + 1) * th).min(proj.ifd.height),
+            ),
+        }
+    }
+
+    fn config(camera: Camera3857, pieces: &[Bounds]) -> MeshConfig<'_> {
+        MeshConfig {
+            cells: 8,
+            role: MeshLevel::Fine,
+            refine_perimeter: false,
+            camera,
+            pieces,
+        }
+    }
+
+    fn mesh_of(
+        proj: &Projection,
+        tile: NativeTileSpec,
+        domain: &Domain,
+        camera: Camera3857,
+        pieces: &[Bounds],
+    ) -> TileMesh {
+        build(proj, tile, domain, config(camera, pieces))
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    // Adjacent tiles of a regular IFD in one anchor cell share its origin, so
+    // a seam vertex packs to the same (origin, hi, lo) bits on both sides even
+    // on a nonlinear chart, and the oppositely wound seam edges cancel exactly.
+    #[test]
+    fn adjacent_regular_tiles_pack_bit_identical_seam_vertices() {
+        with_ifd(CrsModel::Geographic, [9.5, 60.5], 1e-4, |proj| {
+            let domain = Domain::for_ifd(proj);
+            let Domain::Regular(step) = domain else {
+                panic!("expected a regular domain");
+            };
+            // Cells of at least 64 tiles: here the whole IFD shares one anchor.
+            let tile_span = 512. * 1e-4 * WORLD / 360. / 60.5f64.to_radians().cos();
+            assert!(step >= 64. * tile_span && step < 128. * tile_span);
+            let [left, right] = [0, 1].map(|tx| {
+                let tile = spec(proj, tx, 0);
+                let r = tile.valid_rect;
+                let a = proj.forward([f64::from(r.x0), f64::from(r.y0)]).unwrap();
+                let b = proj.forward([f64::from(r.x1), f64::from(r.y1)]).unwrap();
+                let camera = Camera3857 {
+                    bounds: [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[0].max(b[0]),
+                        a[1].max(b[1]),
+                    ],
+                    width: 512,
+                    height: 512,
+                };
+                mesh_of(proj, tile, &domain, camera, &[camera.bounds])
+            });
+            assert_eq!(left.topology, MeshTopology::SharedGrid(8));
+            let shared = anchor(local_origin(proj, left.tile), step);
+            assert_eq!(left.origin.map(f64::to_bits), shared.map(f64::to_bits));
+            assert_eq!(
+                left.origin.map(f64::to_bits),
+                right.origin.map(f64::to_bits)
+            );
+            let width = left.tile.valid_rect.width() as f32;
+            let word = |v: &MeshVertex| [v.off_hi, v.off_lo].map(|w| w.map(f32::to_bits));
+            let seam = |m: &TileMesh, u: f32| -> Vec<_> {
+                m.vertices
+                    .iter()
+                    .filter(|v| v.px[0] == u)
+                    .map(|v| (v.px[1].to_bits(), word(v)))
+                    .collect()
+            };
+            let (a, b) = (seam(&left, width), seam(&right, 0.));
+            assert_eq!(a.len(), 9);
+            assert_eq!(a, b);
+        });
+    }
+
+    // Anchors are a function of world position: the same tile of a scene on
+    // the same (exactly representable) grid but a different extent packs
+    // identically, as exact witnesses and resident proofs require.
+    #[test]
+    fn coincident_tiles_of_shifted_same_grid_scenes_pack_identically() {
+        let res = 2f64.powi(-13);
+        let mesh = |corner: f64, tx: u32| {
+            with_ifd(CrsModel::Geographic, [corner, 60.5], res, |proj| {
+                let domain = Domain::for_ifd(proj);
+                let tile = spec(proj, tx, 0);
+                let a = proj.forward([f64::from(tile.valid_rect.x0), 0.]).unwrap();
+                let camera = Camera3857 {
+                    bounds: [a[0], a[1] - 1000., a[0] + 1000., a[1]],
+                    width: 256,
+                    height: 256,
+                };
+                let m = mesh_of(proj, tile, &domain, camera, &[camera.bounds]);
+                (m.origin.map(f64::to_bits), m.vertices)
+            })
+        };
+        // The second scene starts one 512 px tile further east.
+        assert_eq!(mesh(9.5, 1), mesh(9.5 + 512. * res, 0));
+    }
+
+    // The precision gate: a tile whose shared anchor costs more shader error
+    // than the limit is rebuilt around its own projected center, keeping its
+    // shared index grid. A typical anchor costs nothing measurable.
+    #[test]
+    fn a_shared_anchor_over_the_precision_gate_falls_back_to_the_tile_center() {
+        with_ifd(CrsModel::Epsg3857, [1000.3, 1000.7], 1e-3, |proj| {
+            let tile = spec(proj, 0, 0);
+            let center = local_origin(proj, tile);
+            let [cx, cy] = [center[0] + 0.0123, center[1] - 0.0321];
+            let camera = Camera3857 {
+                bounds: [cx - 5e-5, cy - 5e-5, cx + 5e-5, cy + 5e-5],
+                width: 1000,
+                height: 1000,
+            };
+            let step = 2f64.powi(10);
+            let shared = anchor(center, step);
+            assert_ne!(shared, center);
+            let domain = Domain::Regular(step);
+            let pieces = [camera.bounds];
+            let (_, error) = build_at(proj, tile, &domain, config(camera, &pieces)).unwrap();
+            assert!(
+                error > 0. && error <= SHARED_ORIGIN_MAX_SHADER_PX,
+                "{error}"
+            );
+            let gated = |limit| {
+                build_gated(proj, tile, &domain, config(camera, &pieces), limit)
+                    .unwrap()
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(gated(SHARED_ORIGIN_MAX_SHADER_PX).origin, shared);
+            let fallback = gated(error / 2.);
+            assert_eq!(fallback.origin.map(f64::to_bits), center.map(f64::to_bits));
+            assert_eq!(fallback.topology, MeshTopology::SharedGrid(8));
+            assert!(fallback.error.is_finite());
+        });
+    }
+
+    // O = 0, C = 2^22 + 3/16, P = C + 2^-28. The f32 hi/lo split of P - O
+    // keeps 48 bits, so the packed vertex misses the fresh projection by up to
+    // 2^-27 m. The view is centred on the f32-exact C, so df64 shader rounding
+    // against the packed vertices is negligible and a gate on shader error
+    // alone would keep the shared origin.
+    #[test]
+    fn packing_error_alone_triggers_the_local_origin_fallback() {
+        let c = 2f64.powi(22) + 3. / 16.;
+        // n = 8 grid vertices lie on 64 px multiples: the first is P.
+        let res = 2f64.powi(-34);
+        with_ifd(CrsModel::Epsg3857, [c, 1.], res, |proj| {
+            let tile = spec(proj, 0, 0);
+            // Every pixel edge is exactly representable in f64 here.
+            let p = proj.forward([64., 0.]).unwrap()[0];
+            assert_eq!(p, c + 2f64.powi(-28));
+            let hi = p as f32;
+            assert_ne!(f64::from(hi) + f64::from((p - f64::from(hi)) as f32), p);
+            let step = 2f64.powi(30);
+            let domain = Domain::Regular(step);
+            assert_eq!(anchor(local_origin(proj, tile), step), [0., 0.]);
+            let side = 2f64.powi(-20);
+            let camera = Camera3857 {
+                bounds: [c - side, 1. - side, c + side, 1. + side],
+                width: 1024,
+                height: 1024,
+            };
+            let pieces = [camera.bounds];
+            let mut b = Builder::new(proj, tile, &domain, config(camera, &pieces));
+            let s = b.sample([64., 64.]);
+            let i = b.vertex(s, s.world.unwrap()[0]).unwrap();
+            let px = camera.resolution();
+            let w = b.world_of(i);
+            let packing =
+                ((w[0] - s.world.unwrap()[0]) / px[0]).hypot((w[1] - s.world.unwrap()[1]) / px[1]);
+            assert!(packing > SHARED_ORIGIN_MAX_SHADER_PX, "{packing}");
+
+            // The df64 shader error against the packed mesh stays under the gate ...
+            let shader = {
+                let mut b = Builder::new(proj, tile, &domain, config(camera, &pieces));
+                let corners = [[0., 0.], [64., 0.], [0., 64.]].map(|uv| b.sample(uv));
+                let r = corners[0].world.unwrap()[0];
+                let idx = corners.map(|p| b.vertex(p, r).unwrap());
+                let actual = idx.map(|i| b.world_of(i));
+                let mut bounds = EMPTY;
+                for p in actual {
+                    extend(&mut bounds, p);
+                }
+                b.shader_error(idx, actual, bounds)
+            };
+            assert!(shader <= SHARED_ORIGIN_MAX_SHADER_PX, "{shader}");
+            // ... but the rendered error against the fresh projection does not.
+            let (shared, rendered) =
+                build_at(proj, tile, &domain, config(camera, &pieces)).unwrap();
+            assert_eq!(shared.unwrap().0.origin, [0., 0.]);
+            assert!(rendered > SHARED_ORIGIN_MAX_SHADER_PX, "{rendered}");
+            let m = mesh_of(proj, tile, &domain, camera, &pieces);
+            let center = local_origin(proj, tile);
+            assert_ne!(center, [0., 0.]);
+            assert_eq!(m.origin.map(f64::to_bits), center.map(f64::to_bits));
+            assert_eq!(m.topology, MeshTopology::SharedGrid(8));
+            // The local origin removes the packing error.
+            let (_, local) =
+                build_at(proj, tile, &Domain::Local(center), config(camera, &pieces)).unwrap();
+            assert!(local <= SHARED_ORIGIN_MAX_SHADER_PX, "{local}");
+        });
+    }
+
+    // The anchor step depends only on the world size of one tile, so a
+    // 512x512 and a 2048x512 IFD on the same 1 m/px, 256x256-tile grid share
+    // a lattice and coincident tiles share their origins and packing.
+    #[test]
+    fn anchor_step_ignores_scene_extent_and_aspect() {
+        let corner = [20_000., 30_000.];
+        // The step and the (tile, origin, vertices) of the four top-left tiles.
+        let scene = |w: u32| {
+            with_grid(
+                CrsModel::Epsg3857,
+                corner,
+                1.,
+                Some([w, 512, 256, 256]),
+                |proj| {
+                    let domain = Domain::for_ifd(proj);
+                    let Domain::Regular(step) = domain else {
+                        panic!("expected a regular domain");
+                    };
+                    let meshes: Vec<_> = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                        .into_iter()
+                        .map(|(tx, ty)| {
+                            let tile = spec(proj, tx, ty);
+                            let r = tile.valid_rect;
+                            let camera = Camera3857 {
+                                bounds: [
+                                    corner[0] + f64::from(r.x0),
+                                    corner[1] - f64::from(r.y1),
+                                    corner[0] + f64::from(r.x1),
+                                    corner[1] - f64::from(r.y0),
+                                ],
+                                width: 256,
+                                height: 256,
+                            };
+                            let m = mesh_of(proj, tile, &domain, camera, &[camera.bounds]);
+                            (tx + 2 * ty, m.origin, m.vertices)
+                        })
+                        .collect();
+                    (step, meshes)
+                },
+            )
+        };
+        let (square, a) = scene(512);
+        let (wide, b) = scene(2048);
+        // 64 tiles of 256 m: 16384 m, independent of the 2048 m extent.
+        assert_eq!(square, 16384.);
+        assert_eq!(wide, square);
+        assert_eq!(a[0].1, [16384., 32768.]);
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.map(f64::to_bits), b.1.map(f64::to_bits));
+            assert_eq!(a.2, b.2);
+        }
+    }
+
     #[test]
     fn capped_perimeter_keeps_triangle_and_reports_measured_error() {
         let cog = cogzilla_tiff::parse_cog(include_bytes!(
@@ -1057,7 +1493,12 @@ mod tests {
                 camera,
                 pieces: &[],
             };
-            let mut b = Builder::new(&proj, tile, &Domain::Regular(2f64.powi(-20)), config);
+            let mut b = Builder::new(
+                &proj,
+                tile,
+                &Domain::Local(local_origin(&proj, tile)),
+                config,
+            );
             let corners = [[0., 0.], [512., 0.], [128., 128.]].map(|uv| b.sample(uv));
             let reference_x = corners[0].world.unwrap()[0];
             let indices = corners.map(|p| b.vertex(p, reference_x).unwrap());

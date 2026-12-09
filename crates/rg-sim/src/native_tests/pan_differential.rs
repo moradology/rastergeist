@@ -109,7 +109,7 @@ fn render(
                     let word = |i| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
                     assert_eq!(word(0), 0x5247_4d32);
                     for id in 0..word(8) {
-                        let p = 32 + id as usize * 84;
+                        let p = 32 + id as usize * 88;
                         let key = (
                             order[word(p + 80) as usize],
                             word(p + 4) as u16,

@@ -42,6 +42,8 @@ pub const EV_FOREGROUND_BYTES: u32 = 27;
 pub const EV_EARLY_STOP: u32 = 28;
 pub const EV_TIMELINE: u32 = 29;
 pub const EV_RESIDENT_STATS: u32 = 30;
+pub const EV_DROP_MOSAIC_TILES: u32 = 31;
+pub const EV_MOSAIC_DRAW_FLAGS: u32 = 32;
 
 /// A malformed or unsupported command encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +244,11 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             words: r.words()?,
         },
         41 => Cmd::ResidentStats,
+        42 => Cmd::DropMosaicTiles {
+            query: QueryId(r.u32()?),
+            tiles: r.words()?,
+        },
+        43 => Cmd::MosaicDrawFlags,
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
 }
@@ -579,6 +586,12 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::ResidentStats => {
             w.u32(41);
         }
+        Cmd::DropMosaicTiles { query, tiles } => {
+            w.u32(42).u32(query.0).words(tiles);
+        }
+        Cmd::MosaicDrawFlags => {
+            w.u32(43);
+        }
         Cmd::RegisterSource { .. } | Cmd::IngestBytes { .. } => {
             panic!("command has no wire encoding")
         }
@@ -831,6 +844,8 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
             record(out, EV_ARENA, &body);
         }
         Reply::CompletedNativeTiles(ids) => record(out, EV_COMPLETED_TILES, &u32s(ids)),
+        Reply::DropMosaicTiles(ok) => record(out, EV_DROP_MOSAIC_TILES, &u32s(&[u32::from(*ok)])),
+        Reply::MosaicDrawFlags(bits) => record(out, EV_MOSAIC_DRAW_FLAGS, &u32s(&[*bits])),
         Reply::ResidentStats(s) => record(
             out,
             EV_RESIDENT_STATS,

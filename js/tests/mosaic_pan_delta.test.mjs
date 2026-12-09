@@ -139,6 +139,10 @@ test("a cleaner newcomer entering on the east costs one COG block", async t => {
   assert.ok(events.every(e => e.type !== "nativeView" && e.type !== "done"));
   let releaseDonor;
   pendingDonor = new Promise(resolve => { releaseDonor = resolve; });
+  // The filter refresh replays the submitted view; it must not rewind a
+  // camera the host moved since that submit.
+  const moved = [view[0] + 7, view[1] + 3, view[2] + 7, view[3] + 3];
+  await send({ type: "camera", bounds: moved });
   await style({ rampKind: 0, resample: 1 });
   assert.equal(await drawFilter(), 0, "the seamless nearest frame stays drawable during repair");
   await style({ resample: 0 }); // Reverse before the donor arrives.
@@ -155,6 +159,8 @@ test("a cleaner newcomer entering on the east costs one COG block", async t => {
     { source: "east", start: header + 2 * tileBytes, end: header + 3 * tileBytes },
   ], "only the neighbour of the eastern margin is needed for bilinear taps");
   assert.equal(await drawFilter(), 0, "completion respects the most recent sampling selection");
+  assert.deepEqual(events.findLast(e => e.type === "pixels").bounds, moved,
+    "the filter refresh kept the moved camera");
   ranges.length = 0;
   events.length = 0;
   await style({ resample: 1 });

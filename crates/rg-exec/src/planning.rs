@@ -122,7 +122,7 @@ impl Engine {
                             self.native_gpu_bytes,
                             identity,
                             *analytics,
-                            q.output.format == PixelFormat::R32ui,
+                            q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage,
                         ) {
                             Ok(planner) => planner,
                             Err(e) => break 'step Err(e),
@@ -180,7 +180,19 @@ impl Engine {
                                     .is_some_and(|keys| keys.contains(&m.tile.coord()))
                             })
                             .count();
+                        q.mosaic_published = true;
+                        // Until a possible overlap DAG is built, its
+                        // screen-grid edges must be assumed.
+                        let dag_possible = q.output.format == PixelFormat::R32ui
+                            && self.cfg.dynamic_coverage
+                            && rg_mosaic::OverlapDagBuilder::applies(
+                                &layout.view.tiles,
+                                &layout.scene_ids,
+                                *camera,
+                            );
                         let stats = &mut self.native_stats;
+                        stats.mosaic_needs_draw_floor = layout.needs_draw_floor || dag_possible;
+                        stats.mosaic_coarse_preview = layout.coarse_preview;
                         stats.filter_donors_omitted = layout.filter_donors_omitted;
                         stats.resident_hidden_tiles = layout.resident_skipped as u64;
                         stats.resident_tiles_skipped = (layout.resident_skipped + exact) as u64;
@@ -270,6 +282,7 @@ impl Engine {
                     )?;
                     underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
+                    let mut dynamic_floor = false;
                     if let Some(dag) = dag {
                         let masks = native_hist.as_ref().map(|h| &h.masks);
                         // Lookups refresh recency, from within an `Fn` callback.
@@ -301,9 +314,19 @@ impl Engine {
                                     && s.valid_rect.height() > 1
                                     && retained.get(&s.tile_id).is_some_and(|&r| r > 0)
                             },
+                            // The host reports the coarse tiles it drops when
+                            // it receives the manifest, before its next poll,
+                            // even when it drops none. A host that never
+                            // reports gets no coarse witnesses.
+                            rg_mosaic::Host {
+                                dropped: &q.dropped_tiles,
+                                coarse_preview: layout.coarse_preview,
+                                drops_unreported: !q.coarse_drop_ack,
+                            },
                             coarse_units,
                         );
                         if let Some(f) = &mut frontier {
+                            dynamic_floor = f.needs_draw_floor();
                             // No strip has executed yet: every tile's count is its full size.
                             preloaded = f.preload(
                                 &plan,
@@ -311,6 +334,9 @@ impl Engine {
                             );
                         }
                     }
+                    // The DAG is final: keep the floor only for padded proofs.
+                    self.native_stats.mosaic_needs_draw_floor =
+                        layout.needs_draw_floor || dynamic_floor;
                     manifest.get_or_insert((0, None));
                     Ok(Some(plan))
                 })

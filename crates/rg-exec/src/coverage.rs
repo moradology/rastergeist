@@ -56,7 +56,7 @@ impl ValidityCache {
 mod tests {
     use super::*;
     use rg_core::{BlockKey, UnitId, r32ui};
-    use rg_mosaic::{MosaicFrontier, OverlapDag};
+    use rg_mosaic::{Host, MosaicFrontier, OverlapDag};
     use rg_plan::Plan;
     use crate::query::UnitTable;
     use std::collections::{BTreeMap, BTreeSet};
@@ -254,17 +254,411 @@ mod tests {
     }
 
     #[test]
-    fn underlay_only_certifies_lower_underlays() {
-        let coarse = MeshLevel::Underlay;
-        assert!(fixture(coarse, MeshLevel::Fine).0.is_none());
-        assert!(fixture(MeshLevel::Fine, coarse).0.is_none());
+    fn coarse_tiles_certify_only_coarse_tiles() {
+        // No coarse tile waits on a fine one, and no coarse data hides a fine tile.
+        let (coarse, fine) = (MeshLevel::Underlay, MeshLevel::Fine);
+        for (top, lower, congruent) in [
+            (coarse, fine, false),
+            (fine, coarse, false),
+            (coarse, fine, true),
+            (fine, coarse, true),
+        ] {
+            assert!(make_fixture(top, lower, congruent).0.is_none());
+        }
+        // Coarse over coarse cancels exactly like fine over fine when the host
+        // acknowledged its drops (and dropped nothing).
+        for _ in 0..2 {
+            let (frontier, plan) = fixture(coarse, coarse);
+            let mut f = frontier.unwrap();
+            assert_eq!(f.ready_set(), BTreeSet::from([2, 3, 4, 5]));
+            assert_eq!(finish_top(&mut f, &plan, false), vec![0..1, 1..2]);
+        }
         let (frontier, plan) = fixture(coarse, coarse);
-        assert_eq!(
-            finish_top(&mut frontier.unwrap(), &plan, false),
-            vec![0..1, 1..2]
+        let mut f = frontier.unwrap();
+        assert_eq!(finish_top(&mut f, &plan, true), vec![1..2]);
+        assert!(f.ready_set().contains(&0));
+    }
+
+    #[test]
+    fn a_coarse_screen_grid_cancellation_needs_the_floor_and_spares_a_certified_preview() {
+        let coarse = MeshLevel::Underlay;
+        let frontier = |congruent, coarse_preview| {
+            let (Some(dag), plan) = make_dag(coarse, coarse, congruent) else {
+                panic!("overlapping coarse tiles build a DAG");
+            };
+            let host = Host {
+                coarse_preview,
+                ..Host::default()
+            };
+            MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0)
+        };
+        // Without a certified coarse preview, coarse tiles 1-3 may be
+        // cancelled through the padded screen grid: the host holds the floor.
+        let f = frontier(false, false).unwrap();
+        assert!((1..4).any(|t| f.dag().screen_edge(t) && f.streams(t)));
+        assert!(f.needs_draw_floor());
+        // A certified preview is drawn below that floor, so its coarse tiles
+        // never take the screen path: nothing waits on streamed coverage.
+        assert!(frontier(false, true).is_none());
+        // Exact coarse witnesses hold at any drawable size and keep the
+        // preview: the congruent tile still waits, the others stream.
+        let mut f = frontier(true, true).unwrap();
+        assert!(!f.dag().exact(0).is_empty() && f.remaining()[0] > 0);
+        assert!(!f.needs_draw_floor());
+        assert_eq!(f.ready_set(), BTreeSet::from([1, 2, 3, 4, 5]));
+        let (_, plan) = make_dag(coarse, coarse, true);
+        let mut table = UnitTable::for_plan(&plan, false, 0);
+        let mut skipped = vec![];
+        for (i, u) in plan.units[4..].iter().enumerate() {
+            table.force(4 + i, crate::query::UnitState::Done);
+            skipped.extend(f.observe(4, u.output_rect, &VALID.repeat(64 * 32), &plan, &table));
+        }
+        assert_eq!(skipped, vec![0..1]);
+    }
+
+    /// One tile per painter scene with a 32-texel texture, each streamed as
+    /// one unit in painter order: every tile `[20, 84]²` (bit-identical
+    /// meshes: exact witnesses), or, `nested`, scene k's tile `50 ± (8 + 8k)`
+    /// (each covers the lower ones only through the padded screen grid).
+    fn congruent_stack(level: MeshLevel, scenes: usize) -> (OverlapDag, Plan) {
+        stack(level, scenes, false)
+    }
+
+    fn stack(level: MeshLevel, scenes: usize, nested: bool) -> (OverlapDag, Plan) {
+        let rects: Vec<_> = (0..scenes)
+            .map(|id| {
+                if nested {
+                    let half = 8. + 8. * id as f32;
+                    [50. - half, 50. - half, 50. + half, 50. + half]
+                } else {
+                    [20., 20., 84., 84.]
+                }
+            })
+            .collect();
+        stack_rects(level, &rects)
+    }
+
+    /// Scene k's tile spans `rects[k]` (`[x0, y0, x1, y1]`).
+    fn stack_rects(level: MeshLevel, rects: &[[f32; 4]]) -> (OverlapDag, Plan) {
+        let mut tiles = vec![];
+        let mut plan = Plan {
+            window: Rect::new(0, 0, 100, 100),
+            units: vec![],
+            blocks: BTreeMap::new(),
+            block_to_units: BTreeMap::new(),
+            kind: PlanKind::Native,
+        };
+        let vertex = |p: [f32; 2], px: [f32; 2]| MeshVertex {
+            off_hi: p,
+            off_lo: [0.; 2],
+            px,
+        };
+        for (id, &[x0, y0, x1, y1]) in rects.iter().enumerate() {
+            let tile = NativeTileSpec {
+                tile_id: id as u32,
+                primary_ifd: 1,
+                tx: 0,
+                ty: 0,
+                valid_rect: Rect::new(0, 0, 32, 32),
+            };
+            tiles.push(TileMesh::from_parts(
+                tile,
+                level,
+                [0.; 2],
+                vec![
+                    vertex([x0, y0], [0., 0.]),
+                    vertex([x1, y0], [32., 0.]),
+                    vertex([x1, y1], [32., 32.]),
+                    vertex([x0, y1], [0., 32.]),
+                ],
+                vec![0, 1, 2, 0, 2, 3],
+            ));
+            plan.units.push(PlannedUnit {
+                id: UnitId(id as u32),
+                order_idx: id,
+                output_rect: Rect::new(0, 0, 32, 32),
+                deps: vec![],
+                kind: UnitKind::Native {
+                    tile,
+                    output: NativeOutput::Display,
+                },
+            });
+        }
+        let scenes: Vec<_> = (0..rects.len()).collect();
+        let camera = Camera3857 {
+            bounds: [0., 0., 100., 100.],
+            width: 100,
+            height: 100,
+        };
+        (OverlapDag::build(&tiles, &scenes, camera).unwrap(), plan)
+    }
+
+    fn stack_frontier(scenes: usize, dropped: &[u32]) -> (Option<MosaicFrontier>, Plan) {
+        let (dag, plan) = congruent_stack(MeshLevel::Underlay, scenes);
+        let host = Host {
+            dropped,
+            coarse_preview: true,
+            drops_unreported: false,
+        };
+        let f =
+            MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
+        (f, plan)
+    }
+
+    /// Execute stack unit `t` (one whole tile) and observe it.
+    fn stream(
+        f: &mut MosaicFrontier,
+        table: &mut UnitTable,
+        t: usize,
+        plan: &Plan,
+    ) -> Vec<Range<usize>> {
+        table.force(t, crate::query::UnitState::Done);
+        let mut skipped = f.observe(
+            t,
+            Rect::new(0, 0, 32, 32),
+            &VALID.repeat(32 * 32),
+            plan,
+            table,
         );
-        assert!(make_fixture(coarse, MeshLevel::Fine, true).0.is_none());
-        assert!(make_fixture(MeshLevel::Fine, coarse, true).0.is_none());
+        skipped.sort_by_key(|r| r.start);
+        skipped
+    }
+
+    #[test]
+    fn a_silent_host_gets_no_coarse_witnesses() {
+        // A host that never acknowledged its drops may have skipped the top
+        // tile: no coarse tile waits on, or is cancelled by, another.
+        let (dag, plan) = congruent_stack(MeshLevel::Underlay, 3);
+        let host = Host {
+            coarse_preview: true,
+            drops_unreported: true,
+            ..Host::default()
+        };
+        let f =
+            MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0);
+        assert!(f.is_none(), "nothing waits: the standard scheduler runs");
+        // Acknowledged (even with no drops), the same stack defers.
+        let mut f = stack_frontier(3, &[]).0.unwrap();
+        assert_ne!(f.ready_set(), BTreeSet::from([0, 1, 2]));
+    }
+
+    #[test]
+    fn a_coarse_tile_dropped_before_the_dag_never_witnesses() {
+        // No drop: the top coarse tile cancels both lower coarse tiles.
+        let (f, plan) = stack_frontier(3, &[]);
+        let mut f = f.unwrap();
+        let mut table = UnitTable::for_plan(&plan, false, 0);
+        assert_eq!(f.ready_set(), BTreeSet::from([2]));
+        assert_eq!(stream(&mut f, &mut table, 2, &plan), vec![0..1, 1..2]);
+        // Two scenes, top dropped: the lower tile waits on nothing.
+        assert!(stack_frontier(2, &[1]).0.is_none());
+        // Three scenes, top dropped: the middle tile's only witness is gone,
+        // so it streams at once; the bottom one waits on the middle, which is
+        // drawn, and never on the dropped top tile.
+        let (f, plan) = stack_frontier(3, &[2, 2, 99]);
+        let mut f = f.unwrap();
+        let mut table = UnitTable::for_plan(&plan, false, 0);
+        assert_eq!(f.ready_set(), BTreeSet::from([1, 2]));
+        assert!(stream(&mut f, &mut table, 2, &plan).is_empty());
+        assert!(
+            !f.ready_set().contains(&0),
+            "the dropped tile neither cancels nor releases"
+        );
+        assert_eq!(stream(&mut f, &mut table, 1, &plan), vec![0..1]);
+        // Its validity is still the data's own.
+        assert_eq!(f.completed(2, &table).map(|c| c.2), Some(None));
+    }
+
+    #[test]
+    fn a_coarse_tile_dropped_after_the_dag_releases_its_waiting_tiles() {
+        let (f, plan) = stack_frontier(2, &[]);
+        let mut f = f.unwrap();
+        let mut table = UnitTable::for_plan(&plan, false, 0);
+        assert!(!f.ready_set().contains(&0));
+        assert!(f.drop_tiles(&[1], &plan, &table).is_empty());
+        assert!(f.ready_set().contains(&0), "released for fetching");
+        // Repeated and unknown reports change nothing; the dropped tile's
+        // own data cancels nothing.
+        assert!(f.drop_tiles(&[1, 7], &plan, &table).is_empty());
+        assert!(stream(&mut f, &mut table, 1, &plan).is_empty());
+        assert!(f.cancelled_tiles().is_empty());
+
+        // Screen-grid edges (coarse preview not certified): a host that
+        // reports late, after the top tile's first strip already cancelled
+        // tile 0. That cancellation is final; the valid cells are revoked, so
+        // tile 1 (under the second strip) is released exactly once instead.
+        let (frontier, plan) = make_fixture(MeshLevel::Underlay, MeshLevel::Underlay, false);
+        let mut f = frontier.unwrap();
+        let mut table = UnitTable::for_plan(&plan, false, 0);
+        let strip = |i: usize| (plan.units[4 + i].output_rect, VALID.repeat(64 * 32));
+        let (r, data) = strip(0);
+        table.force(4, crate::query::UnitState::Done);
+        assert_eq!(f.observe(4, r, &data, &plan, &table), vec![0..1]);
+        assert!(!f.ready_set().contains(&1));
+        assert!(f.drop_tiles(&[4], &plan, &table).is_empty());
+        assert!(f.ready_set().contains(&1));
+        assert!(f.remaining().iter().all(|&n| n == 0));
+        let (r, data) = strip(1);
+        table.force(5, crate::query::UnitState::Done);
+        assert!(
+            f.observe(4, r, &data, &plan, &table).is_empty(),
+            "no cancellation by a dropped tile"
+        );
+        assert_eq!(f.cancelled_tiles(), BTreeSet::from([0]));
+        assert!(!f.needs_draw_floor());
+    }
+
+    #[test]
+    fn a_dropped_tile_cancelled_later_resolves_its_lower_tiles_once() {
+        // Screen-grid edges only (preview not certified): every edge counts.
+        let (dag, plan) = stack(MeshLevel::Underlay, 4, true);
+        assert!((0..3).all(|t| dag.screen_edge(t)));
+        let mut f = MosaicFrontier::new_with_resumed(
+            dag,
+            &plan,
+            |_| false,
+            |_| None,
+            |_| false,
+            Host::default(),
+            0,
+        )
+        .unwrap();
+        let mut table = UnitTable::for_plan(&plan, false, 0);
+        assert_eq!(f.remaining(), [3, 2, 1, 0]);
+        // Tile 2 is dropped before it streams: its lower tiles' counts drop
+        // once now, and it still waits on tile 3 as a target. Tile 3 then
+        // cancels tiles 0, 1 and 2; tile 2's cancellation must not resolve
+        // tiles 0 and 1 a second time.
+        assert!(f.drop_tiles(&[2], &plan, &table).is_empty());
+        assert_eq!(f.remaining(), [2, 1, 1, 0]);
+        assert!(!f.ready_set().contains(&2));
+        assert_eq!(stream(&mut f, &mut table, 3, &plan), vec![0..1, 1..2, 2..3]);
+        assert!(f.remaining().iter().all(|&n| n == 0));
+
+        // L (scene 0) is covered by M (1) and X (2) together; T (3) covers
+        // all of M but only part of L. M is dropped, then T cancels it: L
+        // must keep waiting for X rather than be released by a second count.
+        let rects = [
+            [30., 30., 50., 50.],
+            [20., 20., 42., 60.],
+            [38., 20., 70., 60.],
+            [14., 14., 46., 66.],
+        ];
+        for at_creation in [false, true] {
+            let (dag, plan) = stack_rects(MeshLevel::Underlay, &rects);
+            assert_eq!(dag.in_degree(0), 3);
+            let host = Host {
+                dropped: if at_creation { &[1] } else { &[] },
+                ..Host::default()
+            };
+            let mut f = MosaicFrontier::new_with_resumed(
+                dag,
+                &plan,
+                |_| false,
+                |_| None,
+                |_| false,
+                host,
+                0,
+            )
+            .unwrap();
+            let mut table = UnitTable::for_plan(&plan, false, 0);
+            if !at_creation {
+                assert!(f.drop_tiles(&[1], &plan, &table).is_empty());
+            }
+            assert_eq!(f.remaining()[0], 2);
+            assert_eq!(stream(&mut f, &mut table, 3, &plan), vec![1..2]);
+            assert_eq!(f.remaining()[0], 1, "M's cancellation resolved L twice");
+            assert!(!f.ready_set().contains(&0));
+            assert_eq!(stream(&mut f, &mut table, 2, &plan), vec![0..1]);
+        }
+    }
+
+    #[test]
+    fn an_upper_overview_hole_releases_a_waiting_tile_before_fine_data() {
+        let camera = Camera3857 {
+            bounds: [0., 0., 100., 100.],
+            width: 100,
+            height: 100,
+        };
+        // (level, scene, world rect, texture size) in painter order.
+        let tiles = [
+            (MeshLevel::Fine, 0, [28., 28., 38., 38.], 10.),
+            (MeshLevel::Underlay, 1, [20., 20., 84., 84.], 32.),
+            (MeshLevel::Fine, 1, [20., 20., 84., 84.], 64.),
+        ];
+        // Execution order: the coarse stage (the overview) first.
+        let order = [1, 0, 2];
+        let run = |hole: bool| {
+            let mut meshes = vec![];
+            let mut plan = Plan {
+                window: Rect::new(0, 0, 100, 100),
+                units: vec![],
+                blocks: BTreeMap::new(),
+                block_to_units: BTreeMap::new(),
+                kind: PlanKind::Native,
+            };
+            for (id, (level, _, [x, y, r, t], n)) in tiles.into_iter().enumerate() {
+                let tile = NativeTileSpec {
+                    tile_id: id as u32,
+                    primary_ifd: u16::from(level == MeshLevel::Underlay),
+                    tx: 0,
+                    ty: 0,
+                    valid_rect: Rect::new(0, 0, n as u32, n as u32),
+                };
+                let vertex = |p: [f64; 2], px: [f64; 2]| MeshVertex {
+                    off_hi: p.map(|v| v as f32),
+                    off_lo: [0.; 2],
+                    px: px.map(|v| v as f32),
+                };
+                meshes.push(TileMesh::from_parts(
+                    tile,
+                    level,
+                    [0.; 2],
+                    vec![
+                        vertex([x, y], [0., 0.]),
+                        vertex([r, y], [n, 0.]),
+                        vertex([r, t], [n, n]),
+                        vertex([x, t], [0., n]),
+                    ],
+                    vec![0, 1, 2, 0, 2, 3],
+                ));
+            }
+            for (idx, &t) in order.iter().enumerate() {
+                let tile = meshes[t].tile;
+                plan.units.push(PlannedUnit {
+                    id: UnitId(idx as u32),
+                    order_idx: idx,
+                    output_rect: Rect::new(0, 0, tile.valid_rect.width(), tile.valid_rect.height()),
+                    deps: vec![],
+                    kind: UnitKind::Native {
+                        tile,
+                        output: NativeOutput::Display,
+                    },
+                });
+            }
+            let scenes = tiles.map(|t| t.1);
+            let dag = OverlapDag::build(&meshes, &scenes, camera).unwrap();
+            let mut f = MosaicFrontier::new(dag, &plan, |_| false, |_| None, 1).unwrap();
+            assert!(!f.ready_set().contains(&1));
+            let mut data = VALID.repeat(32 * 32);
+            if hole {
+                // Overview texels 3..6 cover world 26..40, around the lower tile.
+                for y in 3..6 {
+                    for x in 3..6 {
+                        data[(y * 32 + x) * 4..][..4].fill(0);
+                    }
+                }
+            }
+            let mut table = UnitTable::for_plan(&plan, false, 0);
+            table.force(0, crate::query::UnitState::Done);
+            assert!(
+                f.observe(1, Rect::new(0, 0, 32, 32), &data, &plan, &table)
+                    .is_empty()
+            );
+            f.ready_set().contains(&1)
+        };
+        assert!(run(true));
+        assert!(!run(false));
     }
 
     #[test]
@@ -299,9 +693,16 @@ mod tests {
             let (Some(dag), plan) = make_dag(MeshLevel::Fine, MeshLevel::Fine, exact) else {
                 panic!("expected dag");
             };
-            let mut f =
-                MosaicFrontier::new_with_resumed(dag, &plan, |_| false, |_| None, |t| t == 4, 0)
-                    .expect("frontier");
+            let mut f = MosaicFrontier::new_with_resumed(
+                dag,
+                &plan,
+                |_| false,
+                |_| None,
+                |t| t == 4,
+                Host::default(),
+                0,
+            )
+            .expect("frontier");
             let mut table = UnitTable::for_plan(&plan, false, 0);
             assert!(f.preload(&plan, &table).is_empty());
             for (i, unit) in plan.units[4..].iter().enumerate() {

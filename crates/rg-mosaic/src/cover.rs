@@ -1,7 +1,6 @@
 //! Primitives shared by the three "upper covers lower" occlusion models
 //! (camera culling, mosaic scene views, overlap DAG): the level rule, mesh
 //! boxes, seam-edge cancellation and the 3x3 tile neighbour walk.
-use rg_mesh::{Camera3857, TileMesh};
 pub(crate) use rg_mesh::cover::{Conservativeness, OcclusionRule, mesh_box, neighbours};
 use std::collections::BTreeMap;
 
@@ -82,7 +81,7 @@ impl<K: Ord + Copy, P: Copy> SeamEdges<K, P> {
     }
 }
 
-/// Screen cells per axis of the overlap grid; also the unit of `gutter_reach`.
+/// Screen cells per axis of the overlap grid.
 pub(crate) const GRID: usize = 128;
 
 type Point = [f64; 2];
@@ -99,58 +98,4 @@ pub(crate) fn jacobian(xy: [Point; 3], uv: [Point; 3]) -> Option<[[f64; 2]; 2]> 
         let (a, b) = (xy[1][k] - xy[0][k], xy[2][k] - xy[0][k]);
         [(a * ev - b * dv) / det, (b * du - a * eu) / det]
     }))
-}
-
-/// Owner texel columns/rows next to each edge whose filter taps can read the
-/// gutter of the neighbouring tile, given one triangle's `jac` (see
-/// [`jacobian`]) and the screen-pixel size in the same units as its `xy`.
-///
-/// gl_native.js keeps every tap inside the screen-pixel box around the
-/// fragment: a texel offset of at most r = (|dFdx| + |dFdy|) / 2 per axis. A
-/// tap at q = v_px + offset - 0.5 below 0 reads the gutter, so owners in
-/// [0, 0.5 + r) can. Double r for a quality governor rendering at down to half
-/// the camera resolution.
-pub(crate) fn triangle_gutter_reach(
-    jac: [[f64; 2]; 2],
-    screen_pixel: [f64; 2],
-    size: [u32; 2],
-) -> [u32; 2] {
-    let det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
-    // d(texel)/d(screen pixel), columns per screen axis.
-    let inv = [
-        [jac[1][1] / det, -jac[0][1] / det],
-        [-jac[1][0] / det, jac[0][0] / det],
-    ];
-    std::array::from_fn(|k| {
-        let r = 0.5 * (inv[k][0].abs() * screen_pixel[0] + inv[k][1].abs() * screen_pixel[1]);
-        let band = (0.5 + 2. * r).ceil();
-        if band.is_finite() {
-            band.min(f64::from(size[k])) as u32
-        } else {
-            size[k]
-        }
-        .max(1)
-    })
-}
-
-/// The single minification-aware gutter reach used by both planning-time
-/// culling and the runtime overlap certificates: the widest per-triangle band
-/// of owner texels (at least one) that can sample a neighbour's gutter.
-pub(crate) fn gutter_reach(mesh: &TileMesh, camera: Camera3857) -> Option<[u32; 2]> {
-    let scale = [0, 1].map(|k| GRID as f64 / (camera.bounds[k + 2] - camera.bounds[k]));
-    let screen_pixel = [camera.width, camera.height].map(|v| GRID as f64 / f64::from(v));
-    let size = [mesh.tile.valid_rect.width(), mesh.tile.valid_rect.height()];
-    let mut reach = [1u32; 2];
-    for tri in mesh.indices.chunks_exact(3) {
-        let vs = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[usize::from(i)]);
-        let xy = vs.map(|v| {
-            let p = mesh.position(v);
-            std::array::from_fn(|k| (p[k] - camera.bounds[k]) * scale[k])
-        });
-        let uv = vs.map(|v| v.px.map(f64::from));
-        let jac = jacobian(xy, uv)?;
-        let r = triangle_gutter_reach(jac, screen_pixel, size);
-        reach = [reach[0].max(r[0]), reach[1].max(r[1])];
-    }
-    Some(reach)
 }

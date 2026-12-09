@@ -47,11 +47,11 @@ function buildScene({ cols = 3, rows = 2, size = 16, cells = 2, pitch = 1, origi
   ];
   const encode = (v) => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
   const tiles = cols * rows, count = mosaic ? 2 * tiles : tiles, nv = (cells + 1) ** 2, ni = 6 * cells * cells;
-  const head = mosaic ? 8 : 0, stride = mosaic ? 84 : 80;
+  const head = mosaic ? 8 : 0, stride = mosaic ? 88 : 80;
   const vertexBase = head + 24 + stride * count, indexBase = vertexBase + 24 * nv * count;
   const bytes = new Uint8Array(indexBase + 2 * ni * count);
   const dv = new DataView(bytes.buffer), word = (p, v) => dv.setUint32(p, v, true);
-  if (mosaic) [0x52474d32, 2].forEach((v, i) => word(4 * i, v));
+  if (mosaic) [0x52474d32, 3].forEach((v, i) => word(4 * i, v));
   [count, cells, 0, 0, 0, nv * count].forEach((v, i) => word(head + 4 * i, v));
   const strips = [];
   for (let id = 0; id < count; id++) {
@@ -685,8 +685,9 @@ test("GpuLedger counts the ring and tiles always win under a 32 MiB mobile cap",
   assert.equal(f.miss, "budget");
   assert.equal(h.r.panCacheBytes, 0);
   // Tiles leave: the next pan gets the ring back.
+  // (Rust's ledger evicts them; the renderer never trims tiles itself.)
+  h.r.clear();
   h.r.manifest(v3(h.s.bytes));
-  h.r.trim(h.at(2, 0));
   h.r.draw(h.at(3, 0), W, H, false);
   assert.equal(h.r.panCacheBytes, W * H * 4);
   assert.ok(h.g.peak <= cap);
@@ -696,7 +697,7 @@ test("GpuLedger counts the ring and tiles always win under a 32 MiB mobile cap",
   h.r.draw(h.at(4, 0), W, H, false);
   h.r.draw(h.at(5, 0), W, H, false);
   assert.equal(h.r.panCacheBytes, W * H * 4);
-  h.r.trim(h.at(5, 0));
+  h.r.releasePan("trim");
   assert.equal(h.r.panCacheBytes, 0);
   assert.equal(h.r.gpuBytes, h.g.bytes);
   h.r.dispose();

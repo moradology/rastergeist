@@ -35,7 +35,7 @@ pub(crate) fn fragments(
     let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
     let f = |i| f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     let (header, stride) = if word(0) == 0x5247_4d32 {
-        (32, 84)
+        (32, 88)
     } else {
         (24, 80)
     };
