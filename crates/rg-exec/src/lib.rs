@@ -32,15 +32,15 @@ mod planning;
 mod query;
 use planning::StepOutcome;
 use query::{
-    ActiveQuery, Admission, Analytics, PlanStage, QueryPhase, QueryProgram, RunState, StagedView,
-    Target, UnitState, Warmup, deps_ready,
+    ActiveQuery, Admission, Analytics, DropProtocol, PlanStage, QueryPhase, QueryProgram, RunState,
+    StagedView, Target, UnitState, Warmup, deps_ready,
 };
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
 pub mod manifest_v3;
 mod residency;
-use residency::ResidencyLedger;
+use residency::{ResidencyGeneration, ResidencyLedger};
 use rg_mosaic::MosaicFrontier;
 mod first_paint;
 
@@ -408,13 +408,15 @@ impl Engine {
     /// GPU bytes the host holds outside tiles (ramp LUT, owned drawable); the
     /// ledger charges them against the budget as `gl_native.js` accounts them.
     pub fn set_native_fixed_gpu_bytes(&mut self, bytes: u64) {
-        self.residency.set_fixed_bytes(bytes);
+        let dropped = self.residency.set_fixed_bytes(bytes);
+        self.residency_event(dropped);
     }
 
     /// The host renderer's real GPU budget (`byteCap`). Residency decisions are
     /// made against it; 0 falls back to the planning budget.
     pub fn set_native_residency_cap(&mut self, bytes: u64) {
-        self.residency.set_cap(bytes);
+        let dropped = self.residency.set_cap(bytes);
+        self.residency_event(dropped);
     }
 
     /// Make the ledger the single source of truth for native residency. Native
@@ -436,7 +438,23 @@ impl Engine {
 
     /// The host dropped every native tile (context loss, hidden page, forced replay).
     pub fn clear_native_residency(&mut self) {
-        self.residency.clear();
+        let dropped = self.residency.clear();
+        self.residency_event(dropped);
+    }
+
+    /// A host event changed the ledger. If it dropped a manifest the host had
+    /// not received, that manifest is never delivered; a query still planning
+    /// restarts its fit (the ledger generation moved), and one whose plan is
+    /// built around the dropped manifest is cancelled.
+    pub(crate) fn residency_event(&mut self, manifest_dropped: bool) {
+        if !manifest_dropped {
+            return;
+        }
+        self.pending_actions
+            .retain(|action| !matches!(action, Action::NativeView(_)));
+        if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
+            self.finish_query(QueryExit::Cancelled);
+        }
     }
 
     /// Manifests the ledger could not fit under the GPU budget.
@@ -553,10 +571,12 @@ impl Engine {
         let Some(q) = self.query.as_mut() else {
             return false;
         };
-        if q.id != query || !q.mosaic_published || tiles.iter().any(|&t| u64::from(t) >= visible) {
+        if q.id != query
+            || q.drops == DropProtocol::Unpublished
+            || tiles.iter().any(|&t| u64::from(t) >= visible)
+        {
             return false;
         }
-        q.coarse_drop_ack = true;
         let skipped = match q.phase.run_mut() {
             // The frontier ignores repeated IDs itself.
             Some(run) => match &mut run.frontier {
@@ -570,9 +590,12 @@ impl Engine {
                 None => Vec::new(),
             },
             None => {
-                q.dropped_tiles.extend_from_slice(tiles);
-                q.dropped_tiles.sort_unstable();
-                q.dropped_tiles.dedup();
+                if let DropProtocol::Published { acked, pending } = &mut q.drops {
+                    *acked = true;
+                    pending.extend_from_slice(tiles);
+                    pending.sort_unstable();
+                    pending.dedup();
+                }
                 Vec::new()
             }
         };
@@ -697,11 +720,10 @@ impl Engine {
     }
 
     fn poll_inner(&mut self, budget: WorkBudget) -> Action {
-        if self.query.as_ref().is_some_and(ActiveQuery::is_failed) {
-            let q = self.exit_query(QueryExit::Failed).unwrap();
-            if let QueryPhase::Failed(err) = q.phase {
-                return Action::Failed { query: q.id, err };
-            }
+        if self.query.as_ref().is_some_and(ActiveQuery::is_failed)
+            && let Some(failed) = self.finish_query(QueryExit::Failed)
+        {
+            return failed;
         }
         if self.query.is_none() {
             // A manifest for a cancelled query is never delivered.
@@ -746,14 +768,7 @@ impl Engine {
                     Ok(SparseParseResult::NeedsRanges(ranges)) => {
                         self.sources.queue_ranges(source, ranges);
                     }
-                    Err(e) => {
-                        let qid = self.query.as_ref().unwrap().id;
-                        self.exit_query(QueryExit::Failed);
-                        return Action::Failed {
-                            query: qid,
-                            err: ExecError::Format(e),
-                        };
-                    }
+                    Err(e) => return self.fail_query(ExecError::Format(e)),
                 }
             }
         }
@@ -790,14 +805,10 @@ impl Engine {
         while self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             match self.prepare_plan(remaining) {
                 StepOutcome::Failed(err) => {
-                    let query = self.query.as_ref().unwrap().id;
                     self.apply_step_failure(err);
-                    let Some(QueryPhase::Failed(err)) =
-                        self.exit_query(QueryExit::Failed).map(|q| q.phase)
-                    else {
-                        unreachable!()
-                    };
-                    return Action::Failed { query, err };
+                    return self
+                        .finish_query(QueryExit::Failed)
+                        .expect("an active query reports its failure");
                 }
                 StepOutcome::Planned { manifest } => {
                     self.reconcile_ranges();
@@ -830,9 +841,7 @@ impl Engine {
         loop {
             // Phase 3: Atomic consumer-side admission + streaming range coalescing.
             if let Err(err) = self.admit_units() {
-                let query = self.query.as_ref().unwrap().id;
-                self.exit_query(QueryExit::Failed);
-                return Action::Failed { query, err };
+                return self.fail_query(err);
             }
             self.isolate_first_paint();
             // Admission or dispatch may preempt the speculative drain. Hand its Cancel
@@ -884,45 +893,9 @@ impl Engine {
             && self.planned_ranges.is_empty()
             && self.fetches.values().all(Fetch::is_background)
         {
-            // The host commits a finished view's tiles as the terminal event arrives.
-            self.settle_residency();
-            let mut q = self.query.take().unwrap();
-            q.stats.peak_arena_bytes = self.arena.query_peak();
-            let histogram = q
-                .output
-                .histogram
-                .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
-            let QueryPhase::Running(run) = q.phase else {
-                unreachable!("completion requires a running query")
-            };
-            match run.analytics {
-                Analytics::Native(native) => {
-                    let mut merged = TileAnalytics {
-                        histogram,
-                        ..Default::default()
-                    };
-                    native.finish(&mut self.histogram_cache, &mut merged);
-                    q.stats.histogram = merged.histogram;
-                    q.stats.sketch = Some(merged.sketch);
-                }
-                Analytics::Window(partials) => {
-                    q.stats.histogram = histogram.map(|mut merged| {
-                        for partial in partials.values() {
-                            merged.merge(partial);
-                        }
-                        merged
-                    });
-                }
-                Analytics::None => q.stats.histogram = histogram,
-            }
-            // After `finish`, which fills the leased layers.
-            self.apply_exit(QueryExit::Completed);
-            q.stats.native = self.native_stats;
-            q.stats.timeline.complete_ms = Self::since(self.clock_ms, q.submitted_ms);
-            return Action::Done {
-                query: q.id,
-                stats: q.stats,
-            };
+            return self
+                .finish_query(QueryExit::Completed)
+                .expect("a running query completes");
         }
 
         Action::Idle

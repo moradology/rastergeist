@@ -306,16 +306,15 @@ impl Engine {
         if let Some(q) = &self.query
             && q.inputs.iter().any(|i| i.source == source)
         {
-            let query = q.id;
-            self.exit_query(crate::retention::QueryExit::Failed);
-            self.pending_actions.push_back(Action::Failed {
-                query,
-                err: ExecError::SourceReplaced(source),
-            });
+            let failed = self.fail_query(ExecError::SourceReplaced(source));
+            self.pending_actions.push_back(failed);
         }
         self.histogram_cache.invalidate(source);
         self.validity.invalidate(source);
-        self.residency.invalidate(source);
+        // Evictions for the replaced tiles ride the next manifest. A manifest
+        // the host has not received is dropped first, not resurrected later.
+        let dropped = self.residency.invalidate(source);
+        self.residency_event(dropped);
         // Retained or draining GETs for the old revision must not feed new decoders.
         let stale: Vec<_> = self
             .fetches

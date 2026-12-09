@@ -1,5 +1,8 @@
 //! Physical range ownership across query generations.
-use super::{Action, ActiveQuery, BlockKey, Engine, FetchId, QueryId, Residency};
+use super::{
+    Action, ActiveQuery, Analytics, BlockKey, Engine, ExecError, FetchId, Histogram, QueryId,
+    QueryPhase, Residency, TileAnalytics,
+};
 use rg_transport::{Fetch, FetchBody, FetchOwner};
 use std::collections::BTreeSet;
 
@@ -112,19 +115,89 @@ impl Engine {
         } else {
             QueryExit::Superseded
         };
-        self.exit_query(reason);
+        self.finish_query(reason);
     }
 
-    /// The only way a query leaves the engine. Takes the active query (if any),
-    /// then applies the [`ExitPlan`] for `reason`. `Cancelled` and `Failed` run
-    /// even when no query is active: they also tear down detached tails.
-    pub(super) fn exit_query(&mut self, reason: QueryExit) -> Option<ActiveQuery> {
-        let q = self.query.take();
-        if q.is_none() && matches!(reason, QueryExit::Superseded | QueryExit::Completed) {
-            return None;
+    /// Fail the active query with `err` and report it.
+    pub(super) fn fail_query(&mut self, err: ExecError) -> Action {
+        if let Some(q) = self.query.as_mut() {
+            q.fail(err);
         }
-        self.apply_exit(reason);
-        q
+        self.finish_query(QueryExit::Failed)
+            .expect("an active query reports its failure")
+    }
+
+    /// The only way a query leaves the engine, whatever the exit. In order:
+    /// 1. a manifest the host never received is dropped and undone (an
+    ///    unfinished query's views are never delivered);
+    /// 2. residency settles for the active view: tiles whose strips all
+    ///    executed commit, so none is stranded as `Resume(id, h)`;
+    /// 3. the query is taken and its stats and analytics collected;
+    /// 4. the [`ExitPlan`] for `exit` applies. `Cancelled` and `Failed` run
+    ///    even when no query is active: they also tear down detached tails.
+    ///
+    /// Returns the terminal action for the host: `Done` for `Completed`,
+    /// `Failed` for a query in the failed phase, otherwise `None`.
+    pub(super) fn finish_query(&mut self, exit: QueryExit) -> Option<Action> {
+        if exit != QueryExit::Completed {
+            self.pending_actions
+                .retain(|action| !matches!(action, Action::NativeView(_)));
+            self.residency.rollback();
+        }
+        self.settle_residency();
+        let Some(mut q) = self.query.take() else {
+            if !matches!(exit, QueryExit::Superseded | QueryExit::Completed) {
+                self.apply_exit(exit);
+            }
+            return None;
+        };
+        let action = match exit {
+            QueryExit::Completed => {
+                q.stats.peak_arena_bytes = self.arena.query_peak();
+                let histogram = q
+                    .output
+                    .histogram
+                    .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
+                let QueryPhase::Running(run) = q.phase else {
+                    unreachable!("completion requires a running query")
+                };
+                match run.analytics {
+                    Analytics::Native(native) => {
+                        let mut merged = TileAnalytics {
+                            histogram,
+                            ..Default::default()
+                        };
+                        native.finish(&mut self.histogram_cache, &mut merged);
+                        q.stats.histogram = merged.histogram;
+                        q.stats.sketch = Some(merged.sketch);
+                    }
+                    Analytics::Window(partials) => {
+                        q.stats.histogram = histogram.map(|mut merged| {
+                            for partial in partials.values() {
+                                merged.merge(partial);
+                            }
+                            merged
+                        });
+                    }
+                    Analytics::None => q.stats.histogram = histogram,
+                }
+                // After `finish`, which fills the leased layers.
+                self.apply_exit(exit);
+                q.stats.native = self.native_stats;
+                q.stats.timeline.complete_ms = Self::since(self.clock_ms, q.submitted_ms);
+                return Some(Action::Done {
+                    query: q.id,
+                    stats: q.stats,
+                });
+            }
+            QueryExit::Failed => match q.phase {
+                QueryPhase::Failed(err) => Some(Action::Failed { query: q.id, err }),
+                _ => None,
+            },
+            QueryExit::Superseded | QueryExit::Cancelled => None,
+        };
+        self.apply_exit(exit);
+        action
     }
 
     /// Apply the cleanup table for a query that is already out of `self.query`.
@@ -190,7 +263,7 @@ impl Engine {
 
     /// Hard cancel, including detached streams still draining after query completion.
     pub fn cancel_active(&mut self) {
-        self.exit_query(QueryExit::Cancelled);
+        self.finish_query(QueryExit::Cancelled);
     }
 
     pub fn cancel(&mut self, qid: QueryId) {
@@ -311,7 +384,10 @@ impl Engine {
         // engine-wide and in the tail's own HTTP/1.1 origin pool.
         let budget = self.budget();
         let pick = (self.draining_enabled && self.cfg.retain_warm && budget.allows_any_drain())
-            .then(|| self.fetches.best_drain_candidate(|id| budget.drain_fits(id)))
+            .then(|| {
+                self.fetches
+                    .best_drain_candidate(|id| budget.drain_fits(id))
+            })
             .flatten();
         self.fetches.elect_drain(pick);
         let cancel: Vec<_> = self
@@ -370,11 +446,20 @@ mod tests {
     #[test]
     fn registered_origin_transport_sets_the_initial_drain_policy() {
         let mut engine = Engine::new(Config::default());
-        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::default());
+        assert_eq!(
+            engine.initial_drain_policy(SourceId(1)),
+            DrainPolicy::default()
+        );
         engine.set_transport(SourceId(1), 7, crate::Transport::Multiplexed);
-        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::MULTIPLEXED);
+        assert_eq!(
+            engine.initial_drain_policy(SourceId(1)),
+            DrainPolicy::MULTIPLEXED
+        );
         engine.set_transport(SourceId(1), 7, crate::Transport::Http1 { connections: 6 });
-        assert_eq!(engine.initial_drain_policy(SourceId(1)), DrainPolicy::default());
+        assert_eq!(
+            engine.initial_drain_policy(SourceId(1)),
+            DrainPolicy::default()
+        );
     }
 
     #[test]
@@ -468,7 +553,11 @@ mod tests {
             nodata: None,
         };
         let feed = if split {
-            crate::Feed::Split { middle: 0, end: 1, tail: Vec::with_capacity(64) }
+            crate::Feed::Split {
+                middle: 0,
+                end: 1,
+                tail: Vec::with_capacity(64),
+            }
         } else {
             crate::Feed::Single
         };
@@ -480,19 +569,33 @@ mod tests {
         engine.arena.charge(state.allocated_bytes());
         engine.blocks.insert(
             key,
-            crate::CachedBlock { bytes_seen: 0, last_ingest: 0, state, pins: 0, last_touch: 0 },
+            crate::CachedBlock {
+                bytes_seen: 0,
+                last_ingest: 0,
+                state,
+                pins: 0,
+                last_touch: 0,
+            },
         );
     }
 
     fn block_key(n: u32) -> BlockKey {
-        BlockKey { source: SourceId(1), ifd: 0, block_idx: n }
+        BlockKey {
+            source: SourceId(1),
+            ifd: 0,
+            block_idx: n,
+        }
     }
 
     fn feeder(key: BlockKey, owner: FetchOwner) -> Fetch {
         let mut f = Fetch::blocks(
             SourceId(1),
             0..10,
-            vec![rg_transport::CoalescedBlock { key, offset: 0, len: 10 }],
+            vec![rg_transport::CoalescedBlock {
+                key,
+                offset: 0,
+                len: 10,
+            }],
             owner,
             DrainPolicy::default(),
         );
@@ -559,15 +662,25 @@ mod tests {
             streaming_block(&mut engine, block_key(2), true);
             // A tail left by an earlier generation.
             streaming_block(&mut engine, block_key(4), false);
-            engine.fetches.insert(FetchId(2), feeder(block_key(4), FetchOwner::Detached));
+            engine
+                .fetches
+                .insert(FetchId(2), feeder(block_key(4), FetchOwner::Detached));
             // The query's own GET is already a tail once it has completed.
             streaming_block(&mut engine, block_key(3), false);
-            let owner = if completed { FetchOwner::Detached } else { FetchOwner::Foreground };
-            engine.fetches.insert(FetchId(1), feeder(block_key(3), owner));
+            let owner = if completed {
+                FetchOwner::Detached
+            } else {
+                FetchOwner::Foreground
+            };
+            engine
+                .fetches
+                .insert(FetchId(1), feeder(block_key(3), owner));
             if !completed {
                 // A GET planned and queued but never handed to the host.
                 streaming_block(&mut engine, block_key(5), false);
-                engine.fetches.insert(FetchId(3), feeder(block_key(5), FetchOwner::Foreground));
+                engine
+                    .fetches
+                    .insert(FetchId(3), feeder(block_key(5), FetchOwner::Foreground));
                 engine.pending_actions.push_back(Action::Fetch {
                     id: FetchId(3),
                     source: SourceId(1),
@@ -580,7 +693,8 @@ mod tests {
                 engine.query = None;
                 engine.apply_exit(e.exit);
             } else {
-                assert!(engine.exit_query(e.exit).is_some(), "{ctx}");
+                assert!(engine.query.is_some(), "{ctx}");
+                engine.finish_query(e.exit);
             }
 
             assert!(engine.query.is_none(), "{ctx}");
@@ -591,15 +705,27 @@ mod tests {
                 "{ctx}: parsing"
             );
             assert_eq!(
-                engine.pending_actions.iter().any(|a| matches!(a, Action::Fetch { .. })),
+                engine
+                    .pending_actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Fetch { .. })),
                 !e.queued_fetch_discarded && !completed,
                 "{ctx}: queued fetch action"
             );
-            assert!(!engine.fetches.contains_key(&FetchId(3)), "{ctx}: queued fetch");
+            assert!(
+                !engine.fetches.contains_key(&FetchId(3)),
+                "{ctx}: queued fetch"
+            );
             assert!(!engine.blocks.contains_key(&block_key(1)), "{ctx}: orphan");
-            assert!(!engine.blocks.contains_key(&block_key(2)), "{ctx}: split orphan");
+            assert!(
+                !engine.blocks.contains_key(&block_key(2)),
+                "{ctx}: split orphan"
+            );
             assert!(!engine.has_split_block(), "{ctx}: split feed");
-            assert!(!engine.blocks.contains_key(&block_key(5)), "{ctx}: unissued block");
+            assert!(
+                !engine.blocks.contains_key(&block_key(5)),
+                "{ctx}: unissued block"
+            );
             if !completed {
                 assert_eq!(
                     engine.fetches.contains_key(&FetchId(1)),

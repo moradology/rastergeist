@@ -309,18 +309,45 @@ pub(crate) struct ActiveQuery {
     pub(crate) retained_rows: BTreeMap<u32, u32>,
     /// The host supplies complete textures' words for viewport analytics.
     pub(crate) resident_words: bool,
-    /// This query's mosaic manifest has been published to the host.
-    pub(crate) mosaic_published: bool,
-    /// Manifest tile IDs the host dropped from its mosaic manifest, as
-    /// reported by [`Engine::drop_mosaic_tiles`] before the frontier was
-    /// built (sorted, deduplicated). Never coverage witnesses. Later reports
-    /// go straight to the frontier.
-    pub(crate) dropped_tiles: Vec<u32>,
-    /// The host called [`Engine::drop_mosaic_tiles`] (possibly with no IDs)
-    /// for this manifest. Until it does, silence cannot be told from "no
-    /// coarse tile dropped", so no coarse tile witnesses another.
-    pub(crate) coarse_drop_ack: bool,
+    /// Where this query's mosaic manifest stands in the coarse-drop protocol.
+    pub(crate) drops: DropProtocol,
+    /// The ledger generation the submitted `have` / opaque evidence came from.
+    pub(crate) residency_gen: ResidencyGeneration,
     pub(crate) phase: QueryPhase,
+}
+
+/// The host reports the coarse tiles it dropped from a mosaic manifest
+/// ([`Engine::drop_mosaic_tiles`]) after receiving it, even when it drops none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DropProtocol {
+    /// No manifest published yet (or planning failed or restarted): reports
+    /// are refused.
+    #[default]
+    Unpublished,
+    /// The manifest is out; the frontier is not built. `pending` are the
+    /// reported IDs (sorted, deduplicated): never coverage witnesses. Until
+    /// `acked`, silence cannot be told from "no coarse tile dropped", so no
+    /// coarse tile witnesses another.
+    Published { acked: bool, pending: Vec<u32> },
+    /// The frontier consumed the reports; later ones go straight to it.
+    Frontier,
+}
+
+impl DropProtocol {
+    pub(crate) fn published() -> Self {
+        Self::Published {
+            acked: false,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Reports taken for the frontier and whether the host acknowledged.
+    pub(crate) fn take_for_frontier(&mut self) -> (Vec<u32>, bool) {
+        match std::mem::replace(self, Self::Frontier) {
+            Self::Published { acked, pending } => (pending, acked),
+            _ => (Vec::new(), false),
+        }
+    }
 }
 
 impl ActiveQuery {
@@ -690,12 +717,11 @@ impl Engine {
         resample: ResampleMode,
         target: Target,
     ) -> QueryId {
-        // A v3 manifest that never reached the host leaves the ledger as it was.
-        self.residency.rollback();
-        self.settle_residency();
+        // The previous query settles (and a manifest that never reached the
+        // host is undone) before the new one reads the ledger.
+        self.detach_query();
         let mut target = target;
         self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
-        self.detach_query();
 
         let id = QueryId(self.next_query_id);
         self.next_query_id += 1;
@@ -762,9 +788,8 @@ impl Engine {
             submitted_ms: self.clock_ms,
             retained_rows: BTreeMap::new(),
             resident_words: self.resident_words,
-            mosaic_published: false,
-            dropped_tiles: Vec::new(),
-            coarse_drop_ack: false,
+            drops: DropProtocol::Unpublished,
+            residency_gen: self.residency.generation(),
             phase,
         });
         if self
@@ -1515,11 +1540,30 @@ impl Engine {
         };
         let rgba = output.format == PixelFormat::Rgba8;
         match target {
-            Target::Camera { have, .. } => {
+            Target::Camera { .. } => {
                 self.residency
                     .select_layer(false, inputs, programs, stretch, rgba);
-                let group = self.residency.group(inputs);
-                *have = self.residency.have_single(group);
+            }
+            Target::Mosaic { .. } => {
+                self.residency
+                    .select_layer(true, inputs, programs, stretch, rgba);
+            }
+            _ => return,
+        }
+        Self::read_ledger_evidence(&mut self.residency, inputs, target);
+    }
+
+    /// Replace the target's `have` (and a mosaic's opaque set) with what the
+    /// ledger holds now.
+    pub(super) fn read_ledger_evidence(
+        residency: &mut ResidencyLedger,
+        inputs: &[InputBinding],
+        target: &mut Target,
+    ) {
+        match target {
+            Target::Camera { have, .. } => {
+                let group = residency.group(inputs);
+                *have = residency.have_single(group);
             }
             Target::Mosaic {
                 scenes,
@@ -1527,15 +1571,38 @@ impl Engine {
                 pixels,
                 ..
             } => {
-                self.residency
-                    .select_layer(true, inputs, programs, stretch, rgba);
                 let live = scenes.iter().map(|s| s.inputs.clone()).collect();
-                *have = self.residency.have_mosaic(&live);
+                *have = residency.have_mosaic(&live);
                 // The ledger saw every strip of these textures: it certifies
                 // the ones without a single nodata texel.
-                pixels.opaque = self.residency.opaque_mosaic(&live);
+                pixels.opaque = residency.opaque_mosaic(&live);
             }
             _ => {}
         }
+    }
+
+    /// A host event (`clear`, a budget change, a dropped manifest) invalidated
+    /// what a planning query borrowed from the ledger: re-read it and restart
+    /// the staged fit, so the next manifest reflects what the host really holds.
+    pub(super) fn restart_stale_plan(&mut self) {
+        let generation = self.residency.generation();
+        let Some(q) = self.query.as_mut() else {
+            return;
+        };
+        if q.residency_gen == generation || !self.ledger_residency {
+            return;
+        }
+        let target = match &mut q.phase {
+            QueryPhase::Discovering(target) => target,
+            QueryPhase::Planning(stage) => {
+                stage.staged = None;
+                &mut stage.target
+            }
+            _ => return,
+        };
+        Self::read_ledger_evidence(&mut self.residency, &q.inputs, target);
+        q.residency_gen = generation;
+        q.retained_rows.clear();
+        q.drops = DropProtocol::Unpublished;
     }
 }

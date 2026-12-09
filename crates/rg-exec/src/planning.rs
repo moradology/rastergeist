@@ -52,6 +52,7 @@ impl Engine {
     /// Record a failed planning step in the query's phase.
     pub(crate) fn apply_step_failure(&mut self, err: PlanError) {
         if let Some(q) = self.query.as_mut() {
+            q.drops = DropProtocol::Unpublished;
             q.fail(err.into());
         }
     }
@@ -64,6 +65,7 @@ impl Engine {
             cost: 0,
             manifest: None,
         };
+        self.restart_stale_plan();
         let Some(q) = self.query.as_mut() else {
             return IDLE;
         };
@@ -180,7 +182,7 @@ impl Engine {
                                     .is_some_and(|keys| keys.contains(&m.tile.coord()))
                             })
                             .count();
-                        q.mosaic_published = true;
+                        q.drops = DropProtocol::published();
                         // Until a possible overlap DAG is built, its
                         // screen-grid edges must be assumed.
                         let dag_possible = q.output.format == PixelFormat::R32ui
@@ -289,6 +291,8 @@ impl Engine {
                         let validity = RefCell::new(&mut self.validity);
                         let tiles = &layout.view.tiles;
                         let ids = &layout.scene_ids;
+                        // The frontier consumes the host's drop reports.
+                        let (dropped, acked) = q.drops.take_for_frontier();
                         let unprimed = rg_mosaic::UnprimedFrontier::new_with_resumed(
                             dag,
                             &plan,
@@ -319,9 +323,9 @@ impl Engine {
                             // even when it drops none. A host that never
                             // reports gets no coarse witnesses.
                             rg_mosaic::Host {
-                                dropped: &q.dropped_tiles,
+                                dropped: &dropped,
                                 coarse_preview: layout.coarse_preview,
-                                drops_unreported: !q.coarse_drop_ack,
+                                drops_unreported: !acked,
                             },
                             coarse_units,
                         );

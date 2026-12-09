@@ -476,13 +476,11 @@ impl Engine {
             self.native_stats.rows += u64::from(out_rect.height());
             // The host uploads every strip it receives: the ledger tracks each
             // texture's row prefix and whether it holds any nodata word.
-            let holes = format == PixelFormat::R32ui
-                && data
-                    .as_chunks::<4>()
-                    .0
-                    .contains(&rg_core::r32ui::NODATA.to_le_bytes());
+            let invalid = (format == PixelFormat::R32ui)
+                .then(|| invalid_bounds(out_rect, &data))
+                .flatten();
             self.residency
-                .observe_strip(qid, tile.tile_id, out_rect.y1, holes);
+                .observe_strip(qid, tile.tile_id, out_rect.y0, out_rect.y1, invalid);
             return Some(Action::NativeStrip {
                 query: qid,
                 tile_id: tile.tile_id,
@@ -506,4 +504,27 @@ impl Engine {
             token,
         })
     }
+}
+
+/// Bounding box, in tile coordinates, of the nodata words of an R32UI strip
+/// covering `r`: the evidence of opacity a strip leaves (the frontier derives
+/// the same box from the same words).
+fn invalid_bounds(r: Rect, data: &[u8]) -> Option<Rect> {
+    let width = r.width() as usize;
+    let mut invalid: Option<Rect> = None;
+    for (dy, row) in data.chunks_exact(width * 4).enumerate() {
+        let mut bad = row
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, p)| **p == rg_core::r32ui::NODATA.to_le_bytes());
+        let Some((first, _)) = bad.next() else {
+            continue;
+        };
+        let last = bad.next_back().map_or(first, |(x, _)| x);
+        let y = r.y0 + dy as u32;
+        let (x0, x1) = (r.x0 + first as u32, r.x0 + last as u32 + 1);
+        let b = invalid.get_or_insert(Rect::new(x0, y, x1, y + 1));
+        *b = Rect::new(b.x0.min(x0), b.y0.min(y), b.x1.max(x1), b.y1.max(y + 1));
+    }
+    invalid
 }
