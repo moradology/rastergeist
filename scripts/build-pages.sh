@@ -8,6 +8,7 @@ rm -rf dist
 mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
 
 cp js/demo/map.html dist/index.html
+cp js/demo/map.html dist/map.html
 cp js/demo/index.html dist/stream.html
 cp js/demo/stac-mosaic.html dist/stac-mosaic.html
 cp js/demo/maplibre.html dist/maplibre.html
@@ -26,7 +27,7 @@ python3 - "$VER" <<'PY'
 import sys
 from pathlib import Path
 v = sys.argv[1]
-for p in [Path("dist/index.html"), Path("dist/stream.html"), Path("dist/stac-mosaic.html")]:
+for p in [Path("dist/index.html"), Path("dist/map.html"), Path("dist/stream.html"), Path("dist/stac-mosaic.html")]:
     s = p.read_text()
     for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./rastergeist.js", "./stac/mosaic.js",
               "./stac/viewport-controller.js"]:

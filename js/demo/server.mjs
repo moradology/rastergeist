@@ -78,7 +78,7 @@ function serveFile(req, res, filePath) {
 
 const server = http.createServer((req, res) => {
   const urlPath = new URL(req.url, `http://localhost:${PORT}`).pathname;
-  if (urlPath === "/" || urlPath === "/index.html") {
+  if (urlPath === "/" || urlPath === "/index.html" || urlPath === "/stream" || urlPath === "/stream.html") {
     return serveFile(req, res, path.join(__dirname, "index.html"));
   }
   if (urlPath === "/map" || urlPath === "/map.html") {
@@ -124,5 +124,8 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`Rastergeist demo server listening at http://127.0.0.1:${PORT}`);
-  console.log(`  MapLibre custom layer demo: http://127.0.0.1:${PORT}/maplibre`);
+  console.log(`  TMS Map:     http://127.0.0.1:${PORT}/map`);
+  console.log(`  STAC Mosaic: http://127.0.0.1:${PORT}/stac-mosaic`);
+  console.log(`  MapLibre:    http://127.0.0.1:${PORT}/maplibre`);
+  console.log(`  Stream:      http://127.0.0.1:${PORT}/stream`);
 });

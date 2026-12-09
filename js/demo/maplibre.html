@@ -41,6 +41,15 @@
     .panel h1 { margin: 0; font-size: 15px; letter-spacing: -0.01em; }
     .panel header p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
     .collapse { display: none; margin-left: auto; width: 32px; height: 32px; padding: 0; border-radius: 8px; font-size: 14px; line-height: 1; flex: none; }
+    .demo-nav { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 16px; border-bottom: 1px solid var(--border); }
+    .demo-nav a {
+      flex: 1 1 auto; text-align: center; text-decoration: none;
+      font-size: 11px; font-weight: 600; padding: 4px 6px; border-radius: 6px;
+      color: var(--muted); background: var(--field); border: 1px solid var(--border);
+      transition: color .15s, border-color .15s, background .15s;
+    }
+    .demo-nav a:hover { color: var(--text); border-color: var(--border-strong); }
+    .demo-nav a[aria-current="page"] { color: var(--accent); background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); }
     .panel .body { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 16px 14px; scrollbar-width: thin; }
     section { padding: 10px 0; border-bottom: 1px solid var(--border); }
     section:last-child { border-bottom: 0; }
@@ -151,6 +160,12 @@
         </div>
         <button class="collapse" id="collapse" aria-label="Collapse controls" aria-expanded="true" title="Collapse controls">▾</button>
       </header>
+      <nav class="demo-nav" aria-label="Demos">
+        <a href="./map.html">TMS Map</a>
+        <a href="./stac-mosaic.html">STAC Mosaic</a>
+        <a href="./maplibre.html" aria-current="page">MapLibre</a>
+        <a href="./stream.html">Stream</a>
+      </nav>
       <div class="body">
         <section>
           <h2>Source</h2>
