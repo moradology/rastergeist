@@ -1,8 +1,81 @@
 //! Physical range ownership across query generations.
-use super::{Action, BlockKey, Engine, FetchId, QueryId, Residency};
+use super::{Action, ActiveQuery, BlockKey, Engine, FetchId, QueryId, Residency};
 use rg_transport::{Fetch, FetchBody, FetchOwner};
+use std::collections::BTreeSet;
 
 pub use rg_transport::DrainPolicy;
+
+/// Why a query left the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueryExit {
+    /// A replacement query is starting; warm tails may outlive it.
+    Superseded,
+    /// Hard cancel by the host.
+    Cancelled,
+    /// Planning, parsing, admission or a source replacement failed.
+    Failed,
+    /// Every output was delivered.
+    Completed,
+}
+
+/// What happens to in-flight block GETs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchFate {
+    /// Leave them (all are already background tails).
+    Keep,
+    /// Hand block GETs to the drain pool; cancel metadata GETs.
+    Detach,
+    /// Cancel everything, including a draining tail.
+    CancelAll,
+}
+
+/// The explicit cleanup table. Histogram leases and block pins are always
+/// released, so they are not columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExitPlan {
+    pub(crate) fetches: FetchFate,
+    /// Drop `SourceTable` parsing entries (their headers will never be polled).
+    pub(crate) drop_parsing: bool,
+    /// Forget planned ranges and queued `Action::Fetch`es never handed to the host.
+    pub(crate) discard_unissued: bool,
+    pub(crate) clear_head_start: bool,
+    /// Drop `Streaming` blocks (and split tails) with no live fetch.
+    pub(crate) sweep_orphans: bool,
+    /// Re-elect or cancel detached tails now. A superseding query reconciles
+    /// them against its own plan instead.
+    pub(crate) reconcile_drain: bool,
+}
+
+impl QueryExit {
+    pub(crate) const fn plan(self) -> ExitPlan {
+        match self {
+            Self::Superseded => ExitPlan {
+                fetches: FetchFate::Detach,
+                drop_parsing: true,
+                discard_unissued: true,
+                clear_head_start: true,
+                sweep_orphans: true,
+                reconcile_drain: false,
+            },
+            Self::Cancelled | Self::Failed => ExitPlan {
+                fetches: FetchFate::CancelAll,
+                drop_parsing: true,
+                discard_unissued: true,
+                clear_head_start: false,
+                sweep_orphans: true,
+                reconcile_drain: false,
+            },
+            Self::Completed => ExitPlan {
+                fetches: FetchFate::Keep,
+                drop_parsing: false,
+                discard_unissued: false,
+                clear_head_start: false,
+                sweep_orphans: true,
+                reconcile_drain: true,
+            },
+        }
+    }
+}
 
 impl Engine {
     /// Bind the transport policy to the physical GET when its headers arrive.
@@ -31,34 +104,93 @@ impl Engine {
         self.limit_detached();
     }
 
+    /// Supersede the active query for a replacement; see [`QueryExit`].
     pub(super) fn detach_query(&mut self) {
-        let Some(q) = self.query.take() else { return };
-        if q.is_failed() {
-            self.teardown_active_query();
-            return;
+        // A query that already failed is not handed to a successor.
+        let reason = if self.query.as_ref().is_some_and(ActiveQuery::is_failed) {
+            QueryExit::Failed
+        } else {
+            QueryExit::Superseded
+        };
+        self.exit_query(reason);
+    }
+
+    /// The only way a query leaves the engine. Takes the active query (if any),
+    /// then applies the [`ExitPlan`] for `reason`. `Cancelled` and `Failed` run
+    /// even when no query is active: they also tear down detached tails.
+    pub(super) fn exit_query(&mut self, reason: QueryExit) -> Option<ActiveQuery> {
+        let q = self.query.take();
+        if q.is_none() && matches!(reason, QueryExit::Superseded | QueryExit::Completed) {
+            return None;
         }
+        self.apply_exit(reason);
+        q
+    }
+
+    /// Apply the cleanup table for a query that is already out of `self.query`.
+    pub(super) fn apply_exit(&mut self, reason: QueryExit) {
+        let plan = reason.plan();
+        // Leases are released after the caller's final `finish` filled the layers.
         self.histogram_cache.release_leases();
         self.reset_block_uses();
-
-        self.discard_unissued_fetches();
-        // The superseded query's stagger gate no longer applies.
-        self.fetches.clear_head_start();
-        let mut metadata = Vec::new();
-        for (&id, fetch) in self.fetches.iter_mut() {
-            match &mut fetch.body {
-                FetchBody::Blocks { owner, .. } => *owner = FetchOwner::Detached,
-                FetchBody::Metadata { .. } => metadata.push(id),
+        if plan.drop_parsing {
+            self.sources.drop_parsing();
+        }
+        if plan.discard_unissued {
+            self.discard_unissued_fetches();
+        }
+        if plan.clear_head_start {
+            // The superseded query's stagger gate no longer applies.
+            self.fetches.clear_head_start();
+        }
+        match plan.fetches {
+            FetchFate::Keep => {}
+            FetchFate::Detach => {
+                let mut metadata = Vec::new();
+                for (&id, fetch) in self.fetches.iter_mut() {
+                    match &mut fetch.body {
+                        FetchBody::Blocks { owner, .. } => *owner = FetchOwner::Detached,
+                        FetchBody::Metadata { .. } => metadata.push(id),
+                    }
+                }
+                for id in metadata {
+                    self.discard_fetch(id, true);
+                }
+            }
+            FetchFate::CancelAll => {
+                for id in self.fetches.keys().copied().collect::<Vec<_>>() {
+                    self.discard_fetch(id, true);
+                }
             }
         }
-        for id in metadata {
-            self.discard_fetch(id, true);
+        if plan.sweep_orphans {
+            self.sweep_orphaned_streams();
         }
-        self.sources.drop_parsing();
+        if plan.reconcile_drain {
+            self.limit_detached();
+        }
+        self.assert_arena_accounting();
+    }
+
+    /// Drop every `Streaming` block (including a `Feed::Split` tail) that no
+    /// remaining fetch will ever feed: admission and decode errors can precede
+    /// creation of a transport request, and a planned range never issued.
+    fn sweep_orphaned_streams(&mut self) {
+        let fed: BTreeSet<BlockKey> = self
+            .fetches
+            .values()
+            .flat_map(|f| f.shares().iter().filter(|s| !s.done).map(|s| s.block.key))
+            .collect();
+        for key in self.blocks.keys().copied().collect::<Vec<_>>() {
+            if !fed.contains(&key) {
+                self.drop_if(&key, |r| r == Residency::Streaming);
+            }
+        }
     }
 
     /// Hard cancel, including detached streams still draining after query completion.
     pub fn cancel_active(&mut self) {
-        self.teardown_active_query();
+        self.exit_query(QueryExit::Cancelled);
     }
 
     pub fn cancel(&mut self, qid: QueryId) {
@@ -136,21 +268,6 @@ impl Engine {
             for id in siblings {
                 self.discard_fetch(id, true);
             }
-        }
-    }
-
-    pub(super) fn teardown_active_query(&mut self) {
-        self.query = None;
-        self.histogram_cache.release_leases();
-        self.reset_block_uses();
-        self.sources.drop_parsing();
-        self.discard_unissued_fetches();
-        for id in self.fetches.keys().copied().collect::<Vec<_>>() {
-            self.discard_fetch(id, true);
-        }
-        // Admission and decode errors can precede creation of a transport request.
-        for key in self.blocks.keys().copied().collect::<Vec<_>>() {
-            self.drop_if(&key, |r| r == Residency::Streaming);
         }
     }
 
@@ -337,5 +454,181 @@ mod tests {
         ));
         engine.cancel_active();
         assert!(engine.fetches.draining().is_none());
+    }
+
+    fn streaming_block(engine: &mut Engine, key: BlockKey, split: bool) {
+        use cogzilla_codec::{Compression, PlanarConfig, Predictor};
+        use cogzilla_raster::SampleType;
+        use rg_format::{BlockSpec, StreamBlockDecoder};
+        let spec = BlockSpec {
+            width: 1,
+            height: 1,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            byte_order: rg_core::ByteOrder::Little,
+            photometric: 1,
+            nodata: None,
+        };
+        let feed = if split {
+            crate::Feed::Split { middle: 0, end: 1, tail: Vec::with_capacity(64) }
+        } else {
+            crate::Feed::Single
+        };
+        let state = crate::BlockState::Decoding {
+            decoder: StreamBlockDecoder::new(spec).unwrap(),
+            allocated_bytes: 1,
+            feed,
+        };
+        engine.arena_used += state.allocated_bytes();
+        engine.blocks.insert(
+            key,
+            crate::CachedBlock { bytes_seen: 0, last_ingest: 0, state, pins: 0, last_touch: 0 },
+        );
+    }
+
+    fn block_key(n: u32) -> BlockKey {
+        BlockKey { source: SourceId(1), ifd: 0, block_idx: n }
+    }
+
+    fn feeder(key: BlockKey, owner: FetchOwner) -> Fetch {
+        let mut f = Fetch::blocks(
+            SourceId(1),
+            0..10,
+            vec![rg_transport::CoalescedBlock { key, offset: 0, len: 10 }],
+            owner,
+            DrainPolicy::default(),
+        );
+        // Some progress, so a detached tail is eligible for the drain election.
+        f.cursor = 4;
+        f
+    }
+
+    /// What each exit must release or preserve.
+    struct Expect {
+        exit: QueryExit,
+        parsing_dropped: bool,
+        queued_fetch_discarded: bool,
+        foreground_fetch_survives: bool,
+        /// Owner of the former `Detached` tail afterwards (`None` = cancelled).
+        tail: Option<FetchOwner>,
+    }
+
+    #[test]
+    fn query_exit_table_releases_and_preserves_per_reason() {
+        let program = rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap();
+        let expectations = [
+            // Foreground GETs become detached tails; the tail stays detached
+            // because the successor reconciles it against its own plan.
+            Expect {
+                exit: QueryExit::Superseded,
+                parsing_dropped: true,
+                queued_fetch_discarded: true,
+                foreground_fetch_survives: true,
+                tail: Some(FetchOwner::Detached),
+            },
+            Expect {
+                exit: QueryExit::Cancelled,
+                parsing_dropped: true,
+                queued_fetch_discarded: true,
+                foreground_fetch_survives: false,
+                tail: None,
+            },
+            Expect {
+                exit: QueryExit::Failed,
+                parsing_dropped: true,
+                queued_fetch_discarded: true,
+                foreground_fetch_survives: false,
+                tail: None,
+            },
+            // Completion keeps tails, and now reconciles the drain election.
+            Expect {
+                exit: QueryExit::Completed,
+                parsing_dropped: false,
+                queued_fetch_discarded: false,
+                foreground_fetch_survives: false, // unchecked: one of two tails is elected
+                tail: Some(FetchOwner::Draining),
+            },
+        ];
+        for e in expectations {
+            let ctx = format!("{:?}", e.exit);
+            let completed = e.exit == QueryExit::Completed;
+            let mut engine = Engine::new(Config::default());
+            engine.submit_probe(&[]);
+            engine.histogram_cache.select(&[], &program, None, 16);
+            engine.sources.want_parse(SourceId(9));
+            // Orphans: no fetch feeds them (one holds a split-feed tail).
+            streaming_block(&mut engine, block_key(1), false);
+            streaming_block(&mut engine, block_key(2), true);
+            // A tail left by an earlier generation.
+            streaming_block(&mut engine, block_key(4), false);
+            engine.fetches.insert(FetchId(2), feeder(block_key(4), FetchOwner::Detached));
+            // The query's own GET is already a tail once it has completed.
+            streaming_block(&mut engine, block_key(3), false);
+            let owner = if completed { FetchOwner::Detached } else { FetchOwner::Foreground };
+            engine.fetches.insert(FetchId(1), feeder(block_key(3), owner));
+            if !completed {
+                // A GET planned and queued but never handed to the host.
+                streaming_block(&mut engine, block_key(5), false);
+                engine.fetches.insert(FetchId(3), feeder(block_key(5), FetchOwner::Foreground));
+                engine.pending_actions.push_back(Action::Fetch {
+                    id: FetchId(3),
+                    source: SourceId(1),
+                    offset: 0,
+                    len: 1,
+                });
+            }
+
+            if completed {
+                engine.query = None;
+                engine.apply_exit(e.exit);
+            } else {
+                assert!(engine.exit_query(e.exit).is_some(), "{ctx}");
+            }
+
+            assert!(engine.query.is_none(), "{ctx}");
+            assert!(engine.histogram_cache.leased.is_empty(), "{ctx}: leases");
+            assert_eq!(
+                engine.sources.parser_mut(SourceId(9)).is_none(),
+                e.parsing_dropped,
+                "{ctx}: parsing"
+            );
+            assert_eq!(
+                engine.pending_actions.iter().any(|a| matches!(a, Action::Fetch { .. })),
+                !e.queued_fetch_discarded && !completed,
+                "{ctx}: queued fetch action"
+            );
+            assert!(!engine.fetches.contains_key(&FetchId(3)), "{ctx}: queued fetch");
+            assert!(!engine.blocks.contains_key(&block_key(1)), "{ctx}: orphan");
+            assert!(!engine.blocks.contains_key(&block_key(2)), "{ctx}: split orphan");
+            assert!(!engine.has_split_block(), "{ctx}: split feed");
+            assert!(!engine.blocks.contains_key(&block_key(5)), "{ctx}: unissued block");
+            if !completed {
+                assert_eq!(
+                    engine.fetches.contains_key(&FetchId(1)),
+                    e.foreground_fetch_survives,
+                    "{ctx}: query GET"
+                );
+            }
+            let tail = engine.fetches.get(&FetchId(2)).and_then(Fetch::owner);
+            if completed {
+                // One of the two detached tails is elected; the other is cancelled.
+                assert!(engine.fetches.draining().is_some(), "{ctx}: drain elected");
+                assert_eq!(engine.fetches.len(), 1, "{ctx}");
+            } else {
+                assert_eq!(tail, e.tail, "{ctx}: tail");
+            }
+            // A block lives exactly as long as the fetch that feeds it.
+            for (id, key) in [(1, 3), (2, 4)] {
+                assert_eq!(
+                    engine.blocks.contains_key(&block_key(key)),
+                    engine.fetches.contains_key(&FetchId(id)),
+                    "{ctx}: block {key} follows fetch {id}"
+                );
+            }
+            engine.assert_arena_accounting();
+        }
     }
 }

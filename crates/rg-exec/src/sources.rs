@@ -307,7 +307,7 @@ impl Engine {
             && q.inputs.iter().any(|i| i.source == source)
         {
             let query = q.id;
-            self.teardown_active_query();
+            self.exit_query(crate::retention::QueryExit::Failed);
             self.pending_actions.push_back(Action::Failed {
                 query,
                 err: ExecError::SourceReplaced(source),

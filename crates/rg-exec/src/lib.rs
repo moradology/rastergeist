@@ -50,6 +50,7 @@ use native::{HistogramCache, NativeHistogram, SceneSlots, TileAnalytics};
 mod retention;
 pub use native::{NativeQuerySpec, NativeRgbQuerySpec, NativeStats, StripData};
 pub use retention::DrainPolicy;
+use retention::QueryExit;
 pub use rg_plan::{Camera3857, MosaicResidency, MosaicScene, NativeTileSpec};
 use rg_transport::{Fetch, FetchBody, FetchOwner, FetchPhase, FetchTable};
 pub use rg_transport::{
@@ -755,8 +756,7 @@ impl Engine {
     /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
         if self.query.as_ref().is_some_and(ActiveQuery::is_failed) {
-            let q = self.query.take().unwrap();
-            self.teardown_active_query();
+            let q = self.exit_query(QueryExit::Failed).unwrap();
             if let QueryPhase::Failed(err) = q.phase {
                 return Action::Failed { query: q.id, err };
             }
@@ -805,7 +805,7 @@ impl Engine {
                     }
                     Err(e) => {
                         let qid = self.query.as_ref().unwrap().id;
-                        self.teardown_active_query();
+                        self.exit_query(QueryExit::Failed);
                         return Action::Failed {
                             query: qid,
                             err: ExecError::Format(e),
@@ -854,11 +854,10 @@ impl Engine {
                     let query = self.query.as_ref().unwrap().id;
                     self.apply_step_failure(err);
                     let Some(QueryPhase::Failed(err)) =
-                        self.query.take().map(|q| q.phase)
+                        self.exit_query(QueryExit::Failed).map(|q| q.phase)
                     else {
                         unreachable!()
                     };
-                    self.teardown_active_query();
                     return Action::Failed { query, err };
                 }
                 StepOutcome::Planned { manifest } => {
@@ -890,7 +889,7 @@ impl Engine {
             // Phase 3: Atomic consumer-side admission + streaming range coalescing.
             if let Err(err) = self.admit_units() {
                 let query = self.query.as_ref().unwrap().id;
-                self.teardown_active_query();
+                self.exit_query(QueryExit::Failed);
                 return Action::Failed { query, err };
             }
             self.isolate_first_paint();
@@ -967,8 +966,7 @@ impl Engine {
                 Analytics::None => q.stats.histogram = histogram,
             }
             // After `finish`, which fills the leased layers.
-            self.histogram_cache.release_leases();
-            self.reset_block_uses();
+            self.apply_exit(QueryExit::Completed);
             q.stats.native = self.native_stats;
             return Action::Done {
                 query: q.id,
