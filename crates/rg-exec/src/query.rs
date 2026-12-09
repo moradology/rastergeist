@@ -74,37 +74,96 @@ pub(crate) enum StagedView {
     Camera(rg_plan::NativeView),
 }
 
-pub(crate) struct ActiveQuery {
-    pub(crate) id: QueryId,
-    pub(crate) inputs: Vec<InputBinding>,
-    pub(crate) program: QueryProgram,
-    pub(crate) output: OutputSpec,
+/// Everything only planning needs: the target (with its residency `have`,
+/// camera and scenes) and the in-progress staged geometry. Dropped when the
+/// query starts running.
+pub(crate) struct PlanStage {
     pub(crate) target: Target,
-    /// Fair HTTP slots across the scenes of a mosaic query.
-    pub(crate) mosaic_slots: Option<SceneSlots>,
-    /// Partial-order mosaic admission with dynamic coverage early-cancellation.
-    pub(crate) frontier: Option<MosaicFrontier>,
-    pub(crate) resample: ResampleMode,
-    /// Keep room for one runnable output while admitting physical blocks. Reset when this
-    /// group drains. Tokens held by the caller are charged separately in arena_used.
-    pub(crate) largest_admitted_output: usize,
-    pub(crate) plan: Option<Plan>,
-    pub(crate) pending_view: Option<Vec<u8>>,
     /// Geometry already published as `NativeView` whose analytics masks and
     /// schedule are built on the following poll (two-phase planning).
     pub(crate) staged: Option<StagedView>,
-    pub(crate) units: UnitTable,
-    pub(crate) prioritize_levels: bool,
-    pub(crate) physical_offsets: BTreeSet<(SourceId, u64)>,
-    /// Exclusive coarse admission limit. Zero opens admission to fine units.
-    pub(crate) underlay_units: usize,
-    pub(crate) native_hist: Option<NativeHistogram>,
-    pub(crate) hist_partials: BTreeMap<UnitId, Histogram>,
-    pub(crate) stats: QueryStats,
-    pub(crate) failed: Option<ExecError>,
 }
 
-impl ActiveQuery {
+/// Histogram accumulation for a running query.
+pub(crate) enum Analytics {
+    /// No histogram requested.
+    None,
+    /// Per-unit partials, merged in unit order at completion.
+    Window(BTreeMap<UnitId, Histogram>),
+    /// Clip-masked per-tile analytics (camera and mosaic queries).
+    Native(NativeHistogram),
+}
+
+impl Analytics {
+    pub(crate) fn native(&self) -> Option<&NativeHistogram> {
+        match self {
+            Self::Native(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn record_partial(&mut self, unit: UnitId, hist: Histogram) {
+        match self {
+            Self::Window(partials) => {
+                partials.insert(unit, hist);
+            }
+            Self::None => *self = Self::Window(BTreeMap::from([(unit, hist)])),
+            Self::Native(_) => unreachable!("native analytics record per tile strips"),
+        }
+    }
+}
+
+/// State that exists only once a plan is installed.
+pub(crate) struct RunState {
+    pub(crate) plan: Plan,
+    pub(crate) units: UnitTable,
+    pub(crate) analytics: Analytics,
+    /// Partial-order mosaic admission with dynamic coverage early-cancellation.
+    pub(crate) frontier: Option<MosaicFrontier>,
+    /// Mosaic scenes, kept to key the validity cache from completed tiles.
+    pub(crate) scenes: Vec<MosaicScene>,
+    /// Exclusive coarse admission limit. Zero opens admission to fine units.
+    pub(crate) underlay_units: usize,
+}
+
+impl RunState {
+    /// Build the unit table. Units start `Eligible` unless a frontier gates
+    /// them; the frontier's initial releases are drained here.
+    pub(crate) fn new(
+        plan: Plan,
+        analytics: Analytics,
+        mut frontier: Option<MosaicFrontier>,
+        scenes: Vec<MosaicScene>,
+        underlay_units: usize,
+        ordered: bool,
+    ) -> Self {
+        debug_assert!(
+            plan.units.iter().enumerate().all(|(i, u)| u.id.0 as usize == i),
+            "unit ids are plan positions"
+        );
+        let mut units = UnitTable::for_plan(&plan, ordered, underlay_units);
+        match &mut frontier {
+            Some(f) => {
+                for pos in f.take_released() {
+                    units.transition(pos, UnitState::Eligible);
+                }
+            }
+            None => {
+                for pos in 0..plan.units.len() {
+                    units.transition(pos, UnitState::Eligible);
+                }
+            }
+        }
+        Self {
+            plan,
+            units,
+            analytics,
+            frontier,
+            scenes,
+            underlay_units,
+        }
+    }
+
     /// Executed plus dynamically cancelled units.
     pub(crate) fn resolved_units(&self) -> usize {
         self.units.resolved
@@ -119,35 +178,80 @@ impl ActiveQuery {
         }
     }
 
-    /// Install the plan and build its unit table. Units start `Eligible`
-    /// unless a frontier gates them; the frontier's initial releases are
-    /// drained here.
-    pub(crate) fn install_plan(&mut self, plan: Plan) {
-        debug_assert!(
-            plan.units.iter().enumerate().all(|(i, u)| u.id.0 as usize == i),
-            "unit ids are plan positions"
-        );
-        let ordered = matches!(self.target, Target::Camera { .. } | Target::Mosaic { .. });
-        let mut units = UnitTable::for_plan(&plan, ordered, self.underlay_units);
-        match &mut self.frontier {
-            Some(f) => {
-                for pos in f.take_released() {
-                    units.transition(pos, UnitState::Eligible);
-                }
-            }
-            None => {
-                for pos in 0..plan.units.len() {
-                    units.transition(pos, UnitState::Eligible);
-                }
-            }
+    pub(crate) fn is_done(&self) -> bool {
+        self.resolved_units() == self.plan.units.len()
+    }
+}
+
+pub(crate) enum QueryPhase {
+    /// Accepted; waiting for source metadata before planning begins.
+    Discovering(Target),
+    Planning(PlanStage),
+    Running(Box<RunState>),
+    /// Terminal: reported by the next poll, then the query is torn down.
+    Failed(ExecError),
+}
+
+impl QueryPhase {
+    pub(crate) fn run(&self) -> Option<&RunState> {
+        match self {
+            Self::Running(run) => Some(run),
+            _ => None,
         }
-        self.units = units;
-        self.plan = Some(plan);
+    }
+
+    pub(crate) fn run_mut(&mut self) -> Option<&mut RunState> {
+        match self {
+            Self::Running(run) => Some(run),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_planning(&self) -> bool {
+        matches!(self, Self::Discovering(_) | Self::Planning(_))
+    }
+}
+
+pub(crate) struct ActiveQuery {
+    pub(crate) id: QueryId,
+    pub(crate) inputs: Vec<InputBinding>,
+    pub(crate) program: QueryProgram,
+    pub(crate) output: OutputSpec,
+    /// Fair HTTP slots across the scenes of a mosaic query.
+    pub(crate) mosaic_slots: Option<SceneSlots>,
+    pub(crate) resample: ResampleMode,
+    /// Keep room for one runnable output while admitting physical blocks. Reset when this
+    /// group drains. Tokens held by the caller are charged separately in arena_used.
+    pub(crate) largest_admitted_output: usize,
+    pub(crate) prioritize_levels: bool,
+    pub(crate) physical_offsets: BTreeSet<(SourceId, u64)>,
+    pub(crate) stats: QueryStats,
+    pub(crate) phase: QueryPhase,
+}
+
+impl ActiveQuery {
+    pub(crate) fn plan(&self) -> Option<&Plan> {
+        self.phase.run().map(|r| &r.plan)
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        matches!(self.phase, QueryPhase::Failed(_))
+    }
+
+    /// Enter the terminal failed phase, dropping any planning or run state.
+    pub(crate) fn fail(&mut self, err: ExecError) {
+        self.phase = QueryPhase::Failed(err);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_plan(&mut self, plan: Plan, frontier: Option<MosaicFrontier>) {
+        let run = RunState::new(plan, Analytics::None, frontier, Vec::new(), 0, true);
+        self.phase = QueryPhase::Running(Box::new(run));
     }
 
     #[cfg(test)]
     pub(crate) fn is_resident(&self, pos: usize) -> bool {
-        self.units.resident.contains(&pos)
+        self.phase.run().unwrap().units.resident.contains(&pos)
     }
 }
 
@@ -508,7 +612,6 @@ impl Engine {
             }),
             _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
         };
-        let failed = invalid.then_some(ExecError::InvalidInputs);
         let mosaic_slots = match &target {
             Target::Mosaic { scenes, camera, .. } => Some(
                 SceneSlots::new(
@@ -520,41 +623,50 @@ impl Engine {
             ),
             _ => None,
         };
+        // A manifest published for a superseded query is never delivered.
+        self.pending_actions
+            .retain(|action| !matches!(action, Action::NativeView(_)));
+        let phase = if invalid {
+            QueryPhase::Failed(ExecError::InvalidInputs)
+        } else {
+            QueryPhase::Discovering(target)
+        };
         self.query = Some(ActiveQuery {
             id,
             inputs,
             program,
             output,
             resample,
-            target,
             mosaic_slots,
-            frontier: None,
             largest_admitted_output: 0,
-            plan: None,
-            pending_view: None,
-            staged: None,
-            units: UnitTable::default(),
             prioritize_levels: false,
             physical_offsets: BTreeSet::new(),
-            underlay_units: 0,
-            native_hist: None,
-            hist_partials: BTreeMap::new(),
             stats,
-            failed,
+            phase,
         });
         if self.fetches.values().any(rg_transport::Fetch::is_background) {
             if !self.sources.any_poll_needed()
-                && self.query.as_ref().is_some_and(|q| q.failed.is_none())
+                && self.query.as_ref().is_some_and(|q| q.phase.is_planning())
             {
-                self.prepare_plan(1);
+                match self.prepare_plan(1) {
+                    StepOutcome::Pending {
+                        manifest: Some(blob),
+                        ..
+                    }
+                    | StepOutcome::Planned {
+                        manifest: Some(blob),
+                        ..
+                    } => self.pending_actions.push_back(Action::NativeView(blob)),
+                    StepOutcome::Failed(err) => self.apply_step_failure(err),
+                    _ => {}
+                }
             }
             // A staged (geometry-only) query adopts in-flight ranges once its
             // plan exists, on the poll after its manifest.
-            if self
-                .query
-                .as_ref()
-                .is_none_or(|q| q.plan.is_some() || q.staged.is_none())
-            {
+            if self.query.as_ref().is_none_or(|q| match &q.phase {
+                QueryPhase::Planning(stage) => stage.staged.is_none(),
+                _ => true,
+            }) {
                 self.reconcile_ranges();
             }
         }
@@ -574,13 +686,15 @@ impl Engine {
 
         // Let fine handshakes overlap the last coarse body only after first paint
         // and after admitting every dependency of the underlay.
-        if self.query.as_ref().is_some_and(|q| {
-            q.underlay_units > 0
-                && q.units.low() == q.underlay_units
-                && q.resolved_units() > 0
+        if self.query.as_ref().and_then(|q| q.phase.run()).is_some_and(|run| {
+            run.underlay_units > 0
+                && run.units.low() == run.underlay_units
+                && run.resolved_units() > 0
         }) && self.can_pipeline_underlay_tail()
         {
-            self.query.as_mut().unwrap().underlay_units = 0;
+            if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
+                run.underlay_units = 0;
+            }
         }
 
         // Admit units atomically while arena has room, collecting newly needed blocks for coalescing.
@@ -588,33 +702,34 @@ impl Engine {
         'admit: loop {
             let (index, order_idx, level, missing, headroom, all_deps) = {
                 let Some(q) = self.query.as_mut() else { break };
-                let Some(plan) = q.plan.as_ref() else { break };
-                let limit = if q.resolved_coarse() < q.underlay_units {
-                    q.underlay_units
+                let Some(run) = q.phase.run_mut() else { break };
+                let plan = &run.plan;
+                let limit = if run.resolved_coarse() < run.underlay_units {
+                    run.underlay_units
                 } else {
                     plan.units.len()
                 };
-                q.units.settle_low(limit);
-                if q.units.low() >= limit {
+                run.units.settle_low(limit);
+                if run.units.low() >= limit {
                     break;
                 }
                 // A cold dependency at the admission frontier must not hide a
                 // later cached tile while physical reads are queued. Only
                 // eligible units are candidates; a frontier gates the rest.
-                let candidate = q
+                let candidate = run
                     .units
                     .first_resident()
                     .filter(|&index| !self.planned_ranges.is_empty() && index < limit);
                 let index = match candidate {
                     Some(index) => index,
-                    None => match q.units.first_eligible(limit) {
+                    None => match run.units.first_eligible(limit) {
                         Some(index) => index,
                         None => break,
                     },
                 };
                 let unit = &plan.units[index];
                 if candidate.is_some() && !deps_ready(&self.blocks, unit) {
-                    q.units.unmark_resident(index);
+                    run.units.unmark_resident(index);
                     continue;
                 }
                 let all_deps = unit.block_keys();
@@ -707,11 +822,11 @@ impl Engine {
             }
 
             let Some(q) = self.query.as_mut() else { break };
-            let Some(plan) = q.plan.as_ref() else { break };
             q.largest_admitted_output = headroom;
-            q.units.transition(index, UnitState::Admitted);
-            if deps_ready(&self.blocks, &plan.units[index]) {
-                q.units.transition(index, UnitState::Ready);
+            let Some(run) = q.phase.run_mut() else { break };
+            run.units.transition(index, UnitState::Admitted);
+            if deps_ready(&self.blocks, &run.plan.units[index]) {
+                run.units.transition(index, UnitState::Ready);
             }
         }
 
@@ -722,7 +837,7 @@ impl Engine {
                 .query
                 .as_ref()
                 .filter(|q| q.prioritize_levels)
-                .and_then(|q| q.plan.as_ref())
+                .and_then(|q| q.plan())
             {
                 let blocks = &plan.blocks;
                 spans.sort_by_key(|s| {
@@ -760,23 +875,24 @@ impl Engine {
         let Some(q) = self.query.as_mut() else {
             return;
         };
-        let Some(plan) = q.plan.as_ref() else {
+        let Some(run) = q.phase.run_mut() else {
             return;
         };
+        let plan = &run.plan;
         let Some(block) = plan.blocks.get(&key) else {
             return;
         };
         for &index in &block.use_positions {
-            let state = q.units.state(index);
+            let state = run.units.state(index);
             if !matches!(state, UnitState::Eligible | UnitState::Admitted)
                 || !deps_ready(&self.blocks, &plan.units[index])
             {
                 continue;
             }
             if state == UnitState::Eligible {
-                q.units.mark_resident(index);
+                run.units.mark_resident(index);
             } else {
-                q.units.transition(index, UnitState::Ready);
+                run.units.transition(index, UnitState::Ready);
             }
         }
     }
@@ -785,11 +901,11 @@ impl Engine {
     /// resident become candidates for out-of-order admission.
     pub(crate) fn release_units(&mut self, released: Vec<usize>) {
         let Some(q) = self.query.as_mut() else { return };
-        let Some(plan) = &q.plan else { return };
+        let Some(run) = q.phase.run_mut() else { return };
         for pos in released {
-            q.units.transition(pos, UnitState::Eligible);
-            if !self.blocks.is_empty() && deps_ready(&self.blocks, &plan.units[pos]) {
-                q.units.mark_resident(pos);
+            run.units.transition(pos, UnitState::Eligible);
+            if !self.blocks.is_empty() && deps_ready(&self.blocks, &run.plan.units[pos]) {
+                run.units.mark_resident(pos);
             }
         }
     }
@@ -798,18 +914,89 @@ impl Engine {
     /// admitted, pinned a block, or reached the ready queue.
     pub(crate) fn skip_units(&mut self, ranges: Vec<std::ops::Range<usize>>) {
         let Some(q) = self.query.as_mut() else { return };
-        let Some(plan) = &q.plan else {
-            return;
-        };
+        let Some(run) = q.phase.run_mut() else { return };
         let mut dead = BTreeSet::new();
         for pos in ranges.into_iter().flatten() {
-            q.units.transition(pos, UnitState::Skipped);
-            for key in plan.units[pos].block_keys() {
-                if q.units.liveness().cancelled(&key) {
+            run.units.transition(pos, UnitState::Skipped);
+            for key in run.plan.units[pos].block_keys() {
+                if run.units.liveness().cancelled(&key) {
                     dead.insert(key);
                 }
             }
         }
         self.release_dead_blocks(&dead);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Config, Engine, WorkBudget};
+
+    #[test]
+    fn a_failed_query_reports_its_error_and_never_touches_run_state() {
+        let mut engine = Engine::new(Config::default());
+        let id = engine.start_query(
+            Vec::new(),
+            QueryProgram::Scalar(
+                rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap(),
+            ),
+            OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Probe,
+        );
+        // A running query with an installed plan, which then fails.
+        let q = engine.query.as_mut().unwrap();
+        q.install_plan(Plan::empty(), None);
+        assert!(q.phase.run().is_some());
+        q.fail(ExecError::FetchFailed(FetchId(1), "boom".into()));
+        assert!(q.phase.run().is_none(), "failing drops the run state");
+        assert!(q.plan().is_none());
+
+        // The first poll reports the error and tears the query down.
+        let Action::Failed { query, err } = engine.poll(WorkBudget(1 << 20)) else {
+            panic!("expected Action::Failed");
+        };
+        assert_eq!(query, id);
+        assert!(matches!(err, ExecError::FetchFailed(FetchId(1), _)));
+        assert!(engine.query.is_none());
+        // Nothing was admitted, ingested or queued on the way.
+        assert_eq!(engine.arena_used(), 0);
+        assert!(engine.blocks.is_empty());
+        assert!(engine.planned_ranges.is_empty());
+        assert!(engine.fetches.is_empty());
+        assert!(engine.pending_actions.is_empty());
+        assert!(matches!(engine.poll(WorkBudget(1 << 20)), Action::Idle));
+    }
+
+    #[test]
+    fn invalid_inputs_fail_the_query_before_planning() {
+        let mut engine = Engine::new(Config::default());
+        // The program reads band 0 but no inputs are bound.
+        let id = engine.start_query(
+            Vec::new(),
+            QueryProgram::Scalar(
+                rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap(),
+            ),
+            OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Window {
+                window: Rect::new(0, 0, 1, 1),
+                reproj: None,
+            },
+        );
+        assert!(engine.query.as_ref().unwrap().is_failed());
+        assert!(matches!(
+            engine.poll(WorkBudget(1)),
+            Action::Failed { query, err: ExecError::InvalidInputs } if query == id
+        ));
     }
 }

@@ -143,7 +143,8 @@ impl Engine {
     pub(crate) fn remaining_uses(&self, key: &BlockKey) -> u32 {
         self.query
             .as_ref()
-            .map_or(0, |q| q.units.liveness().remaining(key))
+            .and_then(|q| q.phase.run())
+            .map_or(0, |run| run.units.liveness().remaining(key))
     }
 
     /// Residency of a cached block under the active query's liveness.
@@ -206,7 +207,7 @@ impl Engine {
                 Ok(advanced) => advanced,
                 Err(err) => {
                     if !background && let Some(q) = self.query.as_mut() {
-                        q.failed = Some(ExecError::FetchFailed(id, err.to_string()));
+                        q.fail(ExecError::FetchFailed(id, err.to_string()));
                     }
                     self.discard_fetch(id, true);
                     return Err(ExecError::Format(err));
@@ -342,7 +343,7 @@ impl Engine {
         let mut changed = false;
         let mut unissued = Vec::new();
         let query = self.query.as_ref();
-        let liveness = query.map(|q| q.units.liveness());
+        let liveness = query.and_then(|q| q.phase.run()).map(|run| run.units.liveness());
         for (&id, fetch) in self.fetches.iter_mut() {
             let cursor = fetch.cursor;
             let FetchBody::Blocks { shares, owner, .. } = &mut fetch.body else {
@@ -418,7 +419,7 @@ impl Engine {
                 continue;
             }
             let victim = {
-                let plan = self.query.as_ref().and_then(|q| q.plan.as_ref());
+                let plan = self.query.as_ref().and_then(|q| q.plan());
                 // Restrict eviction strictly to Complete blocks (never evict a live Decoding stream!).
                 let warm = self
                     .blocks

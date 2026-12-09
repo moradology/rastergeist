@@ -4,11 +4,11 @@ use super::*;
 
 impl Engine {
     pub(crate) fn execute_next_ready_unit(&mut self, remaining: &mut u64) -> Option<Action> {
-        let unit_pos = self.query.as_ref()?.units.front_ready()?;
+        let unit_pos = self.query.as_ref()?.phase.run()?.units.front_ready()?;
         let unit_id = UnitId(unit_pos as u32);
         let out_size = {
             let q = self.query.as_ref()?;
-            let plan = q.plan.as_ref()?;
+            let plan = q.plan()?;
             let unit = &plan.units[unit_id.0 as usize];
             unit.output_bytes(q.output.format)
         };
@@ -18,8 +18,9 @@ impl Engine {
             return None;
         }
         let q = self.query.as_mut()?;
-        q.units.pop_ready();
-        let unit = &q.plan.as_ref()?.units[unit_id.0 as usize];
+        let run = q.phase.run_mut()?;
+        run.units.pop_ready();
+        let unit = &run.plan.units[unit_id.0 as usize];
         let tile = unit.native_tile();
         let histogram_only = unit.histogram_only();
         let mut strip = tile
@@ -40,7 +41,8 @@ impl Engine {
         q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
         let (qid, out_rect, format, deps_keys, unit_hist, unit_sketch) = {
             let q = self.query.as_ref()?;
-            let plan = q.plan.as_ref()?;
+            let run = q.phase.run()?;
+            let (plan, analytics) = (&run.plan, &run.analytics);
             let unit = &plan.units[unit_id.0 as usize];
             let w = unit.output_rect.width() as usize;
             let h = unit.output_rect.height() as usize;
@@ -50,7 +52,7 @@ impl Engine {
             let ramp = (q.output.format == PixelFormat::Rgba8)
                 .then(|| q.output.ramp.unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0)));
             let clip =
-                tile.and_then(|t| q.native_hist.as_ref().map(|h| &h.masks[t.tile_id as usize]));
+                tile.and_then(|t| analytics.native().map(|h| &h.masks[t.tile_id as usize]));
             let mut unit_sketch = clip
                 .filter(|m| !matches!(m, ClipMask::Empty))
                 .map(|_| DdSketch::new());
@@ -364,8 +366,8 @@ impl Engine {
         // cache when `cfg.retain_warm == true` (evicted only under arena pressure by `evict_for`).
         // `Done` consumes this unit's uses in the liveness ledger, so residency
         // below already sees them gone.
-        if let Some(q) = self.query.as_mut() {
-            q.units.transition(unit_pos, UnitState::Done);
+        if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
+            run.units.transition(unit_pos, UnitState::Done);
         }
         for key in deps_keys {
             if let Some(cb) = self.blocks.get_mut(&key) {
@@ -379,12 +381,17 @@ impl Engine {
         }
 
         if let Some(q) = self.query.as_mut() {
-            if q.units.none_live() {
+            let none_live = q.phase.run().is_some_and(|run| run.units.none_live());
+            if none_live {
                 q.largest_admitted_output = 0;
             }
             q.stats.units_emitted += u32::from(!histogram_only);
             q.stats.peak_arena_bytes = q.stats.peak_arena_bytes.max(self.arena_used);
-            if let (Some(native), Some(t), Some(sketch)) = (&mut q.native_hist, tile, unit_sketch) {
+            let strips_left = tile.and_then(|t| q.phase.run().map(|r| r.units.strips_left(t.tile_id)));
+            let analytics = q.phase.run_mut().map(|run| &mut run.analytics);
+            if let (Some(Analytics::Native(native)), Some(t), Some(sketch), Some(strips_left)) =
+                (analytics, tile, unit_sketch, strips_left)
+            {
                 native.add_strip(
                     t,
                     out_rect.y0,
@@ -392,10 +399,10 @@ impl Engine {
                         histogram: unit_hist,
                         sketch,
                     },
-                    q.units.strips_left(t.tile_id),
+                    strips_left,
                 );
-            } else if let Some(h) = unit_hist {
-                q.hist_partials.insert(unit_id, h);
+            } else if let (Some(h), Some(run)) = (unit_hist, q.phase.run_mut()) {
+                run.analytics.record_partial(unit_id, h);
             }
             if !histogram_only && q.stats.first_emit_at_block_bytes.is_none() {
                 q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
@@ -410,11 +417,13 @@ impl Engine {
         self.unreleased_frags.insert(token, out_size);
         if let (Some(tile), Some(data)) = (tile, strip) {
             let q = self.query.as_mut()?;
-            if let (Some(f), Some(plan)) = (&mut q.frontier, &q.plan) {
+            if let Some(run) = q.phase.run_mut()
+                && let (Some(f), plan) = (&mut run.frontier, &run.plan)
+            {
                 let t = tile.tile_id as usize;
-                let skipped = f.observe(t, out_rect, &data, plan, &q.units);
-                if let (Some((scene, spec, invalid)), Target::Mosaic { scenes, .. }, Some(program)) =
-                    (f.completed(t, &q.units), &q.target, q.program.scalar())
+                let skipped = f.observe(t, out_rect, &data, plan, &run.units);
+                if let (Some((scene, spec, invalid)), scenes, Some(program)) =
+                    (f.completed(t, &run.units), &run.scenes, q.program.scalar())
                 {
                     self.validity
                         .insert(&scenes[scene].inputs, program, spec.coord(), invalid);

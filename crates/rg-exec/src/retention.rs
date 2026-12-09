@@ -33,7 +33,7 @@ impl Engine {
 
     pub(super) fn detach_query(&mut self) {
         let Some(q) = self.query.take() else { return };
-        if q.failed.is_some() {
+        if q.is_failed() {
             self.teardown_active_query();
             return;
         }
@@ -156,7 +156,8 @@ impl Engine {
 
     pub(super) fn reconcile_ranges(&mut self) {
         let Some(q) = self.query.as_ref() else { return };
-        if let Some(plan) = &q.plan {
+        if let Some(run) = q.phase.run() {
+            let plan = &run.plan;
             for fetch in self.fetches.values_mut() {
                 let expected_end = fetch.range.end;
                 let FetchBody::Blocks { shares, owner, .. } = &mut fetch.body else {
@@ -171,7 +172,7 @@ impl Engine {
                         !s.done
                             && plan.blocks.contains_key(&s.block.key)
                             // A cancelled tile's block has no remaining consumer.
-                            && !q.units.liveness().cancelled(&s.block.key)
+                            && !run.units.liveness().cancelled(&s.block.key)
                     })
                     .map(|s| s.block.offset + u64::from(s.block.len))
                     .max();

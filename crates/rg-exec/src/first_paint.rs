@@ -93,12 +93,14 @@ impl Engine {
         if spare == 0
             || self.fixed_coalescing
             || q.stats.http_block_fetches != 0
-            || q.units.done() != 0
-            || q.units.has_ready()
         {
             return;
         }
-        let Some(plan) = &q.plan else { return };
+        let Some(run) = q.phase.run() else { return };
+        if run.units.done() != 0 || run.units.has_ready() {
+            return;
+        }
+        let plan = &run.plan;
         let Some(unit) = plan.units.first() else {
             return;
         };

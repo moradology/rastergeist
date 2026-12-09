@@ -30,7 +30,11 @@ mod cache;
 mod eval;
 mod planning;
 mod query;
-use query::{deps_ready, ActiveQuery, QueryProgram, StagedView, Target, UnitState};
+use planning::StepOutcome;
+use query::{
+    deps_ready, ActiveQuery, Analytics, PlanStage, QueryPhase, QueryProgram, RunState, StagedView,
+    Target, UnitState,
+};
 mod sources;
 mod coverage;
 use coverage::{MosaicFrontier, ValidityCache};
@@ -302,7 +306,7 @@ impl Engine {
         let empty = BTreeSet::new();
         if !self.evict_for(0, usize::MAX, &empty) {
             if let Some(q) = self.query.as_mut() {
-                q.failed = Some(
+                q.fail(
                     PlanError::BudgetInfeasible {
                         needed: self.arena_used,
                         budget: arena_bytes,
@@ -592,13 +596,13 @@ impl Engine {
     pub fn completed_native_tiles(&self) -> impl Iterator<Item = u32> + '_ {
         self.query
             .iter()
-            .filter(|q| q.failed.is_none())
-            .flat_map(|q| {
-                q.plan.iter().flat_map(|plan| &plan.units).filter_map(|u| {
+            .filter_map(|q| q.phase.run())
+            .flat_map(|run| {
+                run.plan.units.iter().filter_map(|u| {
                     let t = u.native_tile()?;
                     (!u.histogram_only()
                         && u.output_rect.y1 == t.valid_rect.height()
-                        && q.units.strips_left(t.tile_id) == 0
+                        && run.units.strips_left(t.tile_id) == 0
                         && u.deps.iter().all(|d| {
                             self.blocks
                                 .get(&d.block)
@@ -679,7 +683,7 @@ impl Engine {
             if !fetch.is_background()
                 && let Some(q) = self.query.as_mut()
             {
-                q.failed = Some(err);
+                q.fail(err);
             }
             // Also retires the network sample as unsuccessful.
             self.discard_fetch(id, false);
@@ -726,10 +730,15 @@ impl Engine {
     /// planned ranges only. Returns `Yield` while CPU work (metadata parsing,
     /// planning steps, admission, decoding) is deferred to a budgeted poll.
     fn dispatch_only(&mut self) -> Action {
-        if let Some(blob) = self.query.as_mut().and_then(|q| q.pending_view.take()) {
-            return Action::NativeView(blob);
+        // A manifest already built is delivered first.
+        if let Some(i) = self
+            .pending_actions
+            .iter()
+            .position(|a| matches!(a, Action::NativeView(_)))
+        {
+            return self.pending_actions.remove(i).unwrap();
         }
-        if self.query.as_ref().is_some_and(|q| q.plan.is_some()) {
+        if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
             self.isolate_first_paint();
             if let Some(act) = self.dispatch_range() {
                 self.pending_actions.push_back(act);
@@ -745,12 +754,17 @@ impl Engine {
     /// Planning is incremental: while a query's plan is staged, each poll
     /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
-        if let Some(q) = self.query.as_mut() {
-            if let Some(err) = q.failed.take() {
-                let qid = q.id;
-                self.teardown_active_query();
-                return Action::Failed { query: qid, err };
+        if self.query.as_ref().is_some_and(ActiveQuery::is_failed) {
+            let q = self.query.take().unwrap();
+            self.teardown_active_query();
+            if let QueryPhase::Failed(err) = q.phase {
+                return Action::Failed { query: q.id, err };
             }
+        }
+        if self.query.is_none() {
+            // A manifest for a cancelled query is never delivered.
+            self.pending_actions
+                .retain(|action| !matches!(action, Action::NativeView(_)));
         }
         if let Some(act) = self.pending_actions.pop_front() {
             return act;
@@ -833,33 +847,42 @@ impl Engine {
         // each charged to the budget in native pixels like decoding. A newly
         // published manifest is returned before any further planning.
         let mut remaining = budget.0;
-        while self
-            .query
-            .as_ref()
-            .is_some_and(|q| q.plan.is_none() && q.pending_view.is_none())
-        {
-            let cost = self.prepare_plan(remaining);
-            if let Some(q) = self.query.as_mut()
-                && let Some(err) = q.failed.take()
-            {
-                let query = q.id;
-                self.teardown_active_query();
-                return Action::Failed { query, err };
-            }
-            if self.query.as_ref().is_some_and(|q| q.plan.is_some()) {
-                self.reconcile_ranges();
-                break;
-            }
-            remaining = remaining.saturating_sub(cost.max(1));
-            if remaining == 0 {
-                break;
+        let mut published = None;
+        while self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
+            match self.prepare_plan(remaining) {
+                StepOutcome::Failed(err) => {
+                    let query = self.query.as_ref().unwrap().id;
+                    self.apply_step_failure(err);
+                    let Some(QueryPhase::Failed(err)) =
+                        self.query.take().map(|q| q.phase)
+                    else {
+                        unreachable!()
+                    };
+                    self.teardown_active_query();
+                    return Action::Failed { query, err };
+                }
+                StepOutcome::Planned { manifest } => {
+                    self.reconcile_ranges();
+                    published = manifest;
+                    break;
+                }
+                StepOutcome::Pending {
+                    manifest: Some(blob),
+                    ..
+                } => return Action::NativeView(blob),
+                StepOutcome::Pending { cost, manifest: None } => {
+                    remaining = remaining.saturating_sub(cost.max(1));
+                    if remaining == 0 {
+                        break;
+                    }
+                }
             }
         }
-        if let Some(blob) = self.query.as_mut().and_then(|q| q.pending_view.take()) {
+        if let Some(blob) = published {
             return Action::NativeView(blob);
         }
         // The budget ran out mid-plan; the host polls again for the next step.
-        if self.query.as_ref().is_some_and(|q| q.plan.is_none()) {
+        if self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             return Action::Yield;
         }
 
@@ -895,7 +918,8 @@ impl Engine {
         let has_ready = self
             .query
             .as_ref()
-            .is_some_and(|q| q.units.has_ready());
+            .and_then(|q| q.phase.run())
+            .is_some_and(|run| run.units.has_ready());
         if remaining == 0 && has_ready {
             return Action::Yield;
         }
@@ -904,11 +928,11 @@ impl Engine {
         }
 
         // Phase 4: Completion and deterministic histogram reduction.
-        let is_done = self.query.as_ref().is_some_and(|q| {
-            q.plan
-                .as_ref()
-                .is_some_and(|p| q.resolved_units() == p.units.len())
-        });
+        let is_done = self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .is_some_and(RunState::is_done);
         if is_done
             && self.planned_ranges.is_empty()
             && self.fetches.values().all(Fetch::is_background)
@@ -919,19 +943,28 @@ impl Engine {
                 .output
                 .histogram
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
-            if let Some(native) = q.native_hist {
-                let mut merged = TileAnalytics {
-                    histogram,
-                    ..Default::default()
-                };
-                native.finish(&mut self.histogram_cache, &mut merged);
-                q.stats.histogram = merged.histogram;
-                q.stats.sketch = Some(merged.sketch);
-            } else if let Some(mut merged) = histogram {
-                for partial in q.hist_partials.values() {
-                    merged.merge(partial);
+            let QueryPhase::Running(run) = q.phase else {
+                unreachable!("completion requires a running query")
+            };
+            match run.analytics {
+                Analytics::Native(native) => {
+                    let mut merged = TileAnalytics {
+                        histogram,
+                        ..Default::default()
+                    };
+                    native.finish(&mut self.histogram_cache, &mut merged);
+                    q.stats.histogram = merged.histogram;
+                    q.stats.sketch = Some(merged.sketch);
                 }
-                q.stats.histogram = Some(merged);
+                Analytics::Window(partials) => {
+                    q.stats.histogram = histogram.map(|mut merged| {
+                        for partial in partials.values() {
+                            merged.merge(partial);
+                        }
+                        merged
+                    });
+                }
+                Analytics::None => q.stats.histogram = histogram,
             }
             // After `finish`, which fills the leased layers.
             self.histogram_cache.release_leases();
@@ -1070,7 +1103,7 @@ impl Engine {
         if !self.fixed_coalescing
             && !self.has_split_block()
             && q.stats.http_block_fetches == 0
-            && !q.units.has_ready()
+            && !q.phase.run().is_some_and(|run| run.units.has_ready())
             && q.inputs.len() == 1
             && count <= self.cfg.max_inflight_fetches
         {
@@ -1121,7 +1154,11 @@ impl Engine {
         let cap = self.cfg.coalesce_max_span_bytes;
         // Never bridge bytes of a tile whose coverage is undecided: they may be
         // cancelled. A frontier also bounds the discarded gap bytes per GET.
-        let frontier = self.query.as_ref().and_then(|q| q.frontier.as_ref());
+        let frontier = self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .and_then(|run| run.frontier.as_ref());
         let fenced = |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
         let fixed = |blocks| {
             let gap = self.cfg.coalesce_max_gap_bytes;

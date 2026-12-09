@@ -2,12 +2,51 @@
 
 use super::*;
 
+/// Result of one bounded planning step. A `manifest` is the packed geometry
+/// the host draws from; the caller turns it into `Action::NativeView`.
+pub(crate) enum StepOutcome {
+    /// Planning continues on the next step. `cost` is the budget spent.
+    Pending { cost: u64, manifest: Option<Vec<u8>> },
+    /// The plan is installed and the query is `Running`.
+    Planned { manifest: Option<Vec<u8>> },
+    /// Planning failed; the caller moves the query to `QueryPhase::Failed`
+    /// (see [`Engine::apply_step_failure`]).
+    Failed(PlanError),
+}
+
 impl Engine {
-    /// Planning steps worth up to `budget` work units. Returns the units spent
-    /// (native pixels touched), so a poll budget bounds staged planning the way
-    /// it bounds decoding.
-    pub(crate) fn prepare_plan(&mut self, budget: u64) -> u64 {
-        let Some(q) = self.query.as_mut() else { return 0 };
+    /// Record a failed planning step in the query's phase.
+    pub(crate) fn apply_step_failure(&mut self, err: PlanError) {
+        if let Some(q) = self.query.as_mut() {
+            q.fail(err.into());
+        }
+    }
+
+    /// One planning step worth up to `budget` work units. Reports the units
+    /// spent (native pixels touched), so a poll budget bounds staged planning
+    /// the way it bounds decoding.
+    pub(crate) fn prepare_plan(&mut self, budget: u64) -> StepOutcome {
+        const IDLE: StepOutcome = StepOutcome::Pending {
+            cost: 0,
+            manifest: None,
+        };
+        let Some(q) = self.query.as_mut() else { return IDLE };
+        if matches!(q.phase, QueryPhase::Discovering(_)) {
+            let QueryPhase::Discovering(target) = std::mem::replace(
+                &mut q.phase,
+                QueryPhase::Discovering(Target::Probe),
+            ) else {
+                unreachable!()
+            };
+            q.phase = QueryPhase::Planning(PlanStage {
+                target,
+                staged: None,
+            });
+        }
+        let QueryPhase::Planning(stage) = &mut q.phase else { return IDLE };
+        let mut native_hist: Option<NativeHistogram> = None;
+        let mut frontier: Option<MosaicFrontier> = None;
+        let mut underlay_units = 0usize;
         let mut manifest = None;
         let mut step_cost = 0u64;
         let mut preloaded = Vec::new();
@@ -15,10 +54,10 @@ impl Engine {
             && q.inputs
                 .iter()
                 .any(|i| self.network.origin(i.source).is_some());
-        q.prioritize_levels = matches!(q.target, Target::Camera { .. } | Target::Mosaic { .. })
-            || adaptive && matches!(q.target, Target::Native { .. });
+        q.prioritize_levels = matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. })
+            || adaptive && matches!(stage.target, Target::Native { .. });
         // Phase one stops after publishing geometry (`Ok(None)`).
-        let plan_res: Result<Option<Plan>, PlanError> = match &mut q.target {
+        let plan_res: Result<Option<Plan>, PlanError> = match &mut stage.target {
             Target::Mosaic {
                 analytics,
                 camera,
@@ -37,7 +76,7 @@ impl Engine {
                 // of tiles of masks, then the overlap DAG. An unfinished step
                 // parks the planner in `q.staged` and the poll yields.
                 let ready: Result<Option<rg_plan::MosaicReady>, PlanError> = 'step: {
-                    let mut planner = match q.staged.take() {
+                    let mut planner = match stage.staged.take() {
                         Some(StagedView::Mosaic(planner)) => planner,
                         _ => match rg_plan::MosaicPlanner::new(
                             scenes,
@@ -68,7 +107,7 @@ impl Engine {
                         manifest = Some((0, Some(layout.view.pack_scenes(&layout.scene_ids))));
                     }
                     if outcome.ready.is_none() {
-                        q.staged = Some(StagedView::Mosaic(planner));
+                        stage.staged = Some(StagedView::Mosaic(planner));
                     }
                     Ok(outcome.ready)
                 };
@@ -98,7 +137,7 @@ impl Engine {
                                 layers.insert(id, layer);
                             }
                         }
-                        q.native_hist = Some(NativeHistogram::grouped(
+                        native_hist = Some(NativeHistogram::grouped(
                             masks,
                             &tiles,
                             layout.scene_ids.clone(),
@@ -119,7 +158,7 @@ impl Engine {
                         |id, t| {
                             if !resident(id, t) {
                                 NativeTileMode::Display
-                            } else if q.native_hist.as_ref().is_some_and(|h| {
+                            } else if native_hist.as_ref().is_some_and(|h| {
                                 !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
                             }) {
                                 NativeTileMode::HistogramOnly
@@ -128,15 +167,15 @@ impl Engine {
                             }
                         },
                     )?;
-                    q.underlay_units = coarse_units;
+                    underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
                     if let Some(dag) = dag {
-                        let masks = q.native_hist.as_ref().map(|h| &h.masks);
+                        let masks = native_hist.as_ref().map(|h| &h.masks);
                         // Lookups refresh recency, from within an `Fn` callback.
                         let validity = RefCell::new(&mut self.validity);
                         let tiles = &layout.view.tiles;
                         let ids = &layout.scene_ids;
-                        q.frontier = MosaicFrontier::new(
+                        frontier = MosaicFrontier::new(
                             dag,
                             &plan,
                             // Footprint-precedence analytics still count
@@ -156,7 +195,7 @@ impl Engine {
                             },
                             coarse_units,
                         );
-                        if let Some(f) = &mut q.frontier {
+                        if let Some(f) = &mut frontier {
                             // No strip has executed yet: every tile's count is its full size.
                             preloaded = f.preload(&plan, &crate::query::UnitTable::for_plan(&plan, false, 0));
                         }
@@ -170,7 +209,7 @@ impl Engine {
                 have,
                 analytics,
             } => {
-                let staged = match q.staged.take() {
+                let staged = match stage.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
                     _ => rg_plan::plan_native_view_with_residency(
                         self.sources.indices(),
@@ -191,7 +230,7 @@ impl Engine {
                         self.native_stats.max_err_micro_px = view.max_err_micro_px.into();
                         manifest = Some((view.resolved_ifd, Some(view.pack())));
                         if *analytics && q.program.scalar().is_some() {
-                            q.staged = Some(StagedView::Camera(view));
+                            stage.staged = Some(StagedView::Camera(view));
                             None
                         } else {
                             Some(view)
@@ -214,7 +253,7 @@ impl Engine {
                                 self.cfg.streaming_band_rows,
                             )
                         });
-                        q.native_hist = Some(NativeHistogram::new(
+                        native_hist = Some(NativeHistogram::new(
                             masks,
                             &tiles,
                             &mut self.histogram_cache,
@@ -233,7 +272,7 @@ impl Engine {
                         |t| {
                             if !resident.contains(&t.coord()) {
                                 NativeTileMode::Display
-                            } else if q.native_hist.as_ref().is_some_and(|h| {
+                            } else if native_hist.as_ref().is_some_and(|h| {
                                 !matches!(h.masks[t.tile_id as usize], ClipMask::Empty)
                             }) {
                                 NativeTileMode::HistogramOnly
@@ -242,7 +281,7 @@ impl Engine {
                             }
                         },
                     )?;
-                    q.underlay_units = plan
+                    underlay_units = plan
                         .units
                         .iter()
                         .take_while(|u| {
@@ -287,7 +326,7 @@ impl Engine {
                 );
                 if adaptive {
                     if let (Ok(plan), Some(finest)) = (&plan, tiles.last()) {
-                        q.underlay_units = plan
+                        underlay_units = plan
                             .units
                             .iter()
                             .take_while(|unit| {
@@ -342,16 +381,19 @@ impl Engine {
             Ok(Some(planned)) => planned,
             Ok(None) => {
                 // Phase one: publish the geometry now, plan on the next poll.
-                if let Some((ifd, Some(blob))) = manifest {
-                    q.stats.resolved_ifd = ifd;
-                    q.pending_view = Some(blob);
-                }
-                return step_cost;
+                let manifest = match manifest {
+                    Some((ifd, Some(blob))) => {
+                        q.stats.resolved_ifd = ifd;
+                        Some(blob)
+                    }
+                    _ => None,
+                };
+                return StepOutcome::Pending {
+                    cost: step_cost,
+                    manifest,
+                };
             }
-            Err(e) => {
-                q.failed = Some(e.into());
-                return step_cost;
-            }
+            Err(e) => return StepOutcome::Failed(e),
         };
         self.native_stats.tiles_scheduled = plan
             .units
@@ -383,24 +425,37 @@ impl Engine {
                 q.physical_offsets.insert((key.source, pb.offset));
             }
         }
-        q.install_plan(plan);
+        // Planning-only inputs (`have`, camera) die with the stage; mosaic
+        // scenes survive in the run state to key the validity cache.
+        let ordered = matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. });
+        let QueryPhase::Planning(PlanStage { target, .. }) =
+            std::mem::replace(&mut q.phase, QueryPhase::Discovering(Target::Probe))
+        else {
+            unreachable!()
+        };
+        let scenes = match target {
+            Target::Mosaic { scenes, .. } => scenes,
+            _ => Vec::new(),
+        };
+        let analytics = native_hist.map_or(Analytics::None, Analytics::Native);
+        let mut run = RunState::new(plan, analytics, frontier, scenes, underlay_units, ordered);
         if !self.blocks.is_empty() {
-            for pos in q.units.eligible_positions() {
-                if deps_ready(&self.blocks, &q.plan.as_ref().unwrap().units[pos]) {
-                    q.units.mark_resident(pos);
+            for pos in run.units.eligible_positions() {
+                if deps_ready(&self.blocks, &run.plan.units[pos]) {
+                    run.units.mark_resident(pos);
                 }
             }
         }
+        q.phase = QueryPhase::Running(Box::new(run));
+        let mut published = None;
         if let Some((ifd, blob)) = manifest {
             q.stats.resolved_ifd = ifd;
-            if blob.is_some() {
-                q.pending_view = blob;
-            }
+            published = blob;
         }
         // Resident upper textures can already prove tiles hidden.
         if !preloaded.is_empty() {
             self.skip_units(preloaded);
         }
-        step_cost
+        StepOutcome::Planned { manifest: published }
     }
 }

@@ -902,10 +902,9 @@ mod tests {
         engine.submit_native_mosaic(vec![], camera, program, BTreeMap::new());
         let q = engine.query.as_mut().unwrap();
         let f = frontier.unwrap();
-        q.frontier = Some(f);
-        q.install_plan(plan);
+        q.install_plan(plan, Some(f));
         // The upper unit already executed with every row it needed.
-        q.units.force(4, crate::query::UnitState::Done);
+        q.phase.run_mut().unwrap().units.force(4, crate::query::UnitState::Done);
         let id = FetchId(7);
         engine.fetches.insert(
             id,
@@ -966,8 +965,7 @@ mod tests {
         engine.submit_native_mosaic(vec![], camera, program, BTreeMap::new());
         let q = engine.query.as_mut().unwrap();
         let f = frontier.unwrap();
-        q.frontier = Some(f);
-        q.install_plan(plan);
+        q.install_plan(plan, Some(f));
         engine.skip_units(vec![0..1]);
         engine.blocks.insert(
             key,
@@ -1042,8 +1040,7 @@ mod tests {
         }
         // A finished block can still have a live consumer. Only unfinished
         // blocks determine whether more bytes are needed from this response.
-        q.frontier = Some(f);
-        q.install_plan(plan);
+        q.install_plan(plan, Some(f));
         let coalesced = |start, cursor, end, blocks: &[BlockKey], finished: Vec<bool>| {
             let mut f = Fetch::blocks(
                 keys[0].source,
@@ -1100,7 +1097,7 @@ mod tests {
         engine.ingest_bytes(id, &[0; 10]).unwrap();
         engine.fetch_end(id, Err("transport delivered a late abort".into()));
         let q = engine.query.as_ref().unwrap();
-        assert!(q.failed.is_none());
+        assert!(!q.is_failed());
         assert_eq!(q.stats.bytes_ingested_blocks, 5);
         assert!(engine.pending_actions.is_empty());
     }
@@ -1120,17 +1117,17 @@ mod tests {
             height: 100,
         };
         engine.submit_native_mosaic(vec![], camera, program, BTreeMap::new());
-        engine.query.as_mut().unwrap().install_plan(plan);
+        engine.query.as_mut().unwrap().install_plan(plan, None);
         // The bottom strip lands first, then every other strip but one.
         let order: Vec<_> = strips.clone().rev().collect();
         for &pos in &order[..order.len() - 1] {
-            engine.query.as_mut().unwrap().units.force(pos, UnitState::Done);
+            engine.query.as_mut().unwrap().phase.run_mut().unwrap().units.force(pos, UnitState::Done);
             assert!(!engine.completed_native_tiles().any(|t| t == 4));
         }
         let q = engine.query.as_mut().unwrap();
-        assert_eq!(q.units.strips_left(4), 1);
-        q.units.force(*order.last().unwrap(), UnitState::Done);
-        assert_eq!(q.units.strips_left(4), 0);
+        assert_eq!(q.phase.run().unwrap().units.strips_left(4), 1);
+        q.phase.run_mut().unwrap().units.force(*order.last().unwrap(), UnitState::Done);
+        assert_eq!(q.phase.run().unwrap().units.strips_left(4), 0);
         assert!(engine.completed_native_tiles().any(|t| t == 4));
     }
 }
