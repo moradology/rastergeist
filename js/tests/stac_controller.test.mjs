@@ -321,6 +321,115 @@ describe("filter-keyed coverage and discovery reporting", () => {
   });
 });
 
+describe("discovery key, per-viewport painter stack and cleanup", () => {
+  test("a viewport that drifted during the search is not announced as searched unless covered", async () => {
+    const h = harness();
+    const p = h.controller.refresh();
+    await flush();
+    h.state.view = VIEW_B; // uncovered: moved while the search for A was in flight
+    h.calls[0].respond([ITEM_A]);
+    const result = await p;
+    assert.equal(result.drifted, true);
+    assert.deepEqual(h.infos.at(-1), { phase: "preview", seq: 1, searched: false });
+    assert.equal(h.infos.some((i) => i.searched), false);
+    assert.deepEqual(h.discovery.at(-1), { state: "settled", seq: 1, covered: false });
+    assert.equal(h.controller.searching, false);
+
+    // A live viewport the search did cover is announced as before.
+    const covered = harness();
+    const r = covered.controller.refresh();
+    await flush();
+    covered.state.view = covered.state.view.map((v, i) => v + (i < 2 ? 500 : -500));
+    covered.calls[0].respond([ITEM_A]);
+    assert.equal((await r).drifted, undefined);
+    assert.deepEqual(covered.infos.at(-1), { phase: "final", seq: 1, searched: true });
+  });
+
+  test("a partial search surfaces honestly in render info, discovery and status", async () => {
+    const infos = [];
+    const events = [];
+    const statuses = [];
+    const controller = new StacViewportController({
+      catalog: {
+        isCovered: () => false,
+        ensureCoverage: async () => ({ fetched: true, partial: true }),
+        buildVisibleMosaic: () => ({ scenes: [] }),
+      },
+      getBounds: () => VIEW_A,
+      getFilter: () => ({}),
+      render: (_m, info) => infos.push(info),
+      onDiscovery: (e) => events.push(e),
+      setStatus: (t) => statuses.push(t),
+    });
+    const result = await controller.refresh();
+    assert.equal(result.partial, true);
+    assert.deepEqual(infos.at(-1), { phase: "final", seq: 1, searched: true, partial: true });
+    assert.deepEqual(events.at(-1), { state: "settled", seq: 1, partial: true });
+    assert.match(statuses.at(-1), /partial/i);
+  });
+
+  test("another viewport's build cannot destabilize this viewport's sticky ranking", async () => {
+    const catalog = new LazyStacCatalog({ fetchImpl: () => { throw Error("no network"); } });
+    const view = view3857(-120.3, 38.9, -119.9, 39.2);
+    const elsewhere = view3857(6.0, 46.0, 6.5, 46.4);
+    const slow = makeItem("slow", [-120.6, 38.7, -119.7, 39.4], 40);
+    const mid = makeItem("mid", [-120.6, 38.7, -119.7, 39.4], 20);
+    catalog.addItems([slow, mid], view);
+    catalog.addItems([makeItem("alps", [5.8, 45.9, 6.8, 46.6], 1)], elsewhere);
+    const stacks = [];
+    const controller = new StacViewportController({
+      catalog, getBounds: () => view, getFilter: () => ({ maxCloudCover: 50, maxScenes: 8, requiredAssets: ["red", "nir"] }),
+      render: (m) => stacks.push(m.stack),
+    });
+    await controller.refresh();
+    // An unrelated viewport builds against the shared catalog (e.g. a second map).
+    catalog.buildVisibleMosaic(elsewhere, { assets: ["red", "nir"], filter: { maxCloudCover: 50 }, sticky: true });
+    catalog.addItems([makeItem("clear", [-120.6, 38.7, -119.7, 39.4], 1)], view);
+    await controller.refresh();
+    const last = stacks.at(-1);
+    assert.equal(last.reason, "pan");
+    assert.equal(last.pinned, 2, "the viewport's own pins survived");
+    assert.deepEqual(last.appendedIds, ["clear"]);
+  });
+
+  test("an isolated painter stack never touches the catalog-wide one", () => {
+    const catalog = new LazyStacCatalog({ fetchImpl: () => { throw Error("no network"); } });
+    const view = view3857(-120.3, 38.9, -119.9, 39.2);
+    catalog.addItems([ITEM_A], view);
+    const opts = { assets: ["red", "nir"], filter: { maxCloudCover: 50 }, sticky: true };
+    const isolated = catalog.buildVisibleMosaic(view, { ...opts, painterStack: null });
+    assert.equal(isolated.painterStack.pins.size, 1);
+    // The catalog-wide stack is still untouched: a legacy build starts from scratch.
+    assert.equal(catalog.buildVisibleMosaic(view, opts).stack.reason, "initial");
+  });
+
+  test("a throwing discovery callback never strands fetching, searching or the query button", async () => {
+    const h = harness();
+    const throwing = new StacViewportController({
+      catalog: h.catalog, getBounds: () => h.state.view, getFilter: () => ({ ...h.state.filter }),
+      queryButton: h.queryButton, setStatus: () => {},
+      onDiscovery: (e) => { if (e.state === "searching") throw new Error("callback boom"); },
+      render: () => {},
+    });
+    const result = await throwing.refresh();
+    assert.match(result.error.message, /callback boom/);
+    assert.equal(throwing.fetching, 0);
+    assert.equal(throwing.searching, false);
+    assert.equal(h.queryButton.disabled, false);
+    assert.equal(h.calls.length, 0, "no search was started");
+
+    // A synchronous throw from the catalog cleans up too.
+    const sync = new StacViewportController({
+      catalog: { isCovered: () => false, ensureCoverage: () => { throw new Error("sync boom"); }, buildVisibleMosaic: () => ({ scenes: [] }) },
+      getBounds: () => VIEW_A, getFilter: () => ({}), queryButton: h.queryButton, render: () => {},
+    });
+    assert.match((await sync.refresh()).error.message, /sync boom/);
+    assert.equal(sync.fetching, 0);
+    assert.equal(sync.searching, false);
+    assert.equal(h.queryButton.disabled, false);
+  });
+});
+
 describe("demo helpers", () => {
   test("declutterLabels keeps non-overlapping on-screen labels up to the cap", () => {
     const box = (x, y, id) => ({ x, y, w: 50, h: 16, id });

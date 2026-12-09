@@ -102,7 +102,7 @@ export declare function declutterLabels<B extends LabelBox>(
 export interface ViewportCatalog<M extends BuiltMosaic = BuiltMosaic> {
   rerank?(): void;
   isCovered(bounds: Bounds3857, query?: CoverageQuery): boolean;
-  ensureCoverage(bounds: Bounds3857, opts?: EnsureCoverageOptions): Promise<{ fetched: boolean }>;
+  ensureCoverage(bounds: Bounds3857, opts?: EnsureCoverageOptions): Promise<{ fetched: boolean; partial?: boolean }>;
   buildVisibleMosaic(bounds: Bounds3857, opts?: BuildVisibleMosaicOptions): M;
 }
 
@@ -119,6 +119,8 @@ export interface ViewportRenderInfo {
    * it even when the client deduplicates the render (the search found nothing new).
    */
   searched: boolean;
+  /** Present (true) when a gap-fill follow-up failed, so only the first page of a search was found. */
+  partial?: boolean;
 }
 
 /** Search lifecycle of the latest refresh; superseded refreshes report nothing. */
@@ -134,6 +136,10 @@ export type DiscoveryEvent =
       seq: number;
       /** Present when the search failed, timed out (`TimeoutError`) or was aborted. */
       error?: unknown;
+      /** True when a gap-fill follow-up failed and the viewport is only partly covered. */
+      partial?: boolean;
+      /** False when the viewport or filter changed during the search and the live one is not covered. */
+      covered?: boolean;
     };
 
 export interface StacViewportControllerOptions<M extends BuiltMosaic = BuiltVisibleMosaic> {
@@ -187,6 +193,10 @@ export interface RefreshResult {
   fetched: boolean;
   /** A newer refresh started before this one settled; it rendered nothing after its `await`. */
   superseded?: boolean;
+  /** The viewport or filter changed during the search and the live one is not covered. */
+  drifted?: boolean;
+  /** A gap-fill follow-up failed; the result covers only the first page. */
+  partial?: boolean;
   /** Search failure (also reported through `setStatus` when this refresh was the latest). */
   error?: unknown;
 }
