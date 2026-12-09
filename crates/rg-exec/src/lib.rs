@@ -382,10 +382,10 @@ impl QueryProgram {
 
     fn max_inputs(&self) -> usize {
         match self {
-            Self::Scalar(p) => p.num_inputs as usize,
+            Self::Scalar(p) => p.num_inputs() as usize,
             Self::Rgb { programs, .. } => programs
                 .iter()
-                .map(|p| p.num_inputs as usize)
+                .map(|p| p.num_inputs() as usize)
                 .max()
                 .unwrap_or(0),
         }
@@ -1494,12 +1494,11 @@ impl Engine {
             } => {
                 // Opaque occlusion is exact only when validity is the input's own.
                 let identity = matches!(
-                    q.program.scalar().map(|p| p.insns.as_slice()),
-                    Some([rg_expr::Insn::LoadBand {
-                        scale: 1.,
-                        add_offset: 0.,
+                    q.program.scalar().map(|p| p.insns()),
+                    Some([rg_expr::Insn {
+                        op: rg_expr::Op::Band { scale, add_offset, .. },
                         ..
-                    }])
+                    }]) if scale.get() == 1. && add_offset.get() == 0.
                 );
                 // One bounded step per call: one scene fit, then (with analytics)
                 // a couple of tiles of masks, then the schedule. An unfinished

@@ -376,7 +376,7 @@ pub extern "C" fn rg_submit_ir(
             return 0;
         }
     };
-    let n_in = prog.num_inputs as usize;
+    let n_in = prog.num_inputs() as usize;
     let source_ids: Vec<u32> = if !source_ids_ptr.is_null() {
         if (num_inputs as usize) < n_in {
             h.last_error = format!(
@@ -386,7 +386,7 @@ pub extern "C" fn rg_submit_ir(
         }
         unsafe { core::slice::from_raw_parts(source_ids_ptr, num_inputs as usize).to_vec() }
     } else {
-        (0..num_inputs.max(prog.num_inputs as u32)).collect()
+        (0..num_inputs.max(prog.num_inputs() as u32)).collect()
     };
     let inputs: Vec<InputBinding> = source_ids
         .into_iter()
@@ -504,7 +504,7 @@ pub extern "C" fn rg_submit_native_3857(
         return 0;
     }
     let prog = match Program::compile_ir(unsafe { std::slice::from_raw_parts(ir, ir_len) }) {
-        Ok(p) if p.num_inputs as u32 <= n => p,
+        Ok(p) if p.num_inputs() as u32 <= n => p,
         Ok(_) => {
             h.last_error = "IR reads an unbound input".into();
             return 0;
@@ -637,7 +637,7 @@ pub extern "C" fn rg_submit_native_mosaic_3857(
             Program::compile_ir(unsafe { ffi_bytes(ir, ir_len, 1) }?).map_err(|e| e.to_string())?;
         if counts
             .iter()
-            .any(|&n| !(1..=256).contains(&n) || n < u32::from(program.num_inputs))
+            .any(|&n| !(1..=256).contains(&n) || n < u32::from(program.num_inputs()))
             || counts.iter().sum::<u32>() != n_bindings
         {
             return Err("invalid input count or unbound expression slot in mosaic scene".into());
@@ -727,7 +727,7 @@ fn compile_rgb_programs(
     let compile_one = |ptr: *const u8, len: usize| -> Result<Program, String> {
         let p = Program::compile_ir(unsafe { std::slice::from_raw_parts(ptr, len) })
             .map_err(|e| e.to_string())?;
-        if p.num_inputs as u32 > n {
+        if p.num_inputs() as u32 > n {
             return Err("IR reads an unbound input".into());
         }
         Ok(p)
@@ -1164,7 +1164,7 @@ pub extern "C" fn rg_submit_viewport_3857_with_bands(
             return 0;
         }
     };
-    let n_in = prog.num_inputs as usize;
+    let n_in = prog.num_inputs() as usize;
     if source_ids_ptr.is_null() && n_in > 0 {
         h.last_error = "source_ids_ptr must be non-null when IR reads inputs".to_string();
         return 0;

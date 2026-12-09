@@ -18,48 +18,165 @@ pub enum CompileError {
     EmptyDag,
     #[error("invalid binary IR: {0}")]
     InvalidIr(&'static str),
+    #[error("invalid program: {0}")]
+    InvalidProgram(&'static str),
 }
 
 /// Handle to an immutable SSA node inside a [`Dag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
-/// Canonical, hashable/orderable SSA node (floats keyed by `to_bits()` for deterministic CSE).
+/// An `f32` immediate stored as raw bits, so equality and ordering are exact:
+/// signed zeros and NaN payloads stay distinct, which CSE and bytecode reuse need.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct F32Bits(u32);
+
+impl F32Bits {
+    pub fn new(v: f32) -> Self {
+        Self(v.to_bits())
+    }
+
+    #[inline]
+    pub fn get(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
+impl std::fmt::Debug for F32Bits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// One expression operation, generic over how its operands are named:
+/// [`NodeId`] in the SSA DAG, a register in [`Insn`], a subtree in [`Expr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Node {
+pub enum Op<T> {
+    /// `(input + add_offset) * scale`; the identity transform copies the sample.
     Band {
         input_idx: u8,
-        scale_bits: u32,
-        add_offset_bits: u32,
+        scale: F32Bits,
+        add_offset: F32Bits,
     },
-    Const(u32),
-    Add(NodeId, NodeId),
-    Sub(NodeId, NodeId),
-    Mul(NodeId, NodeId),
-    Div(NodeId, NodeId),
-    Abs(NodeId),
-    Sqrt(NodeId),
-    Log10(NodeId),
+    Const(F32Bits),
+    Add(T, T),
+    Sub(T, T),
+    Mul(T, T),
+    Div(T, T),
+    Abs(T),
+    Sqrt(T),
+    Log10(T),
     Clamp {
-        x: NodeId,
-        lo_bits: u32,
-        hi_bits: u32,
+        x: T,
+        lo: F32Bits,
+        hi: F32Bits,
     },
     /// `lhs > rhs` -> `1.0` else `0.0` (with `va & vb`).
-    CmpGt(NodeId, NodeId),
+    CmpGt(T, T),
     /// `lhs < rhs` -> `1.0` else `0.0` (with `va & vb`).
-    CmpLt(NodeId, NodeId),
+    CmpLt(T, T),
     /// Where `cond != 0.0`, pick `then_v`, else `else_v`. Validity: `v_cond & select(c, v_then, v_else)`.
     Select {
-        cond: NodeId,
-        then_v: NodeId,
-        else_v: NodeId,
+        cond: T,
+        then_v: T,
+        else_v: T,
     },
     /// Pick `a` where valid, else `b`. Validity: `va | vb`.
-    Coalesce(NodeId, NodeId),
+    Coalesce(T, T),
     /// `1.0` where `x` is valid, `0.0` where invalid; result is always valid.
-    IsValid(NodeId),
+    IsValid(T),
 }
+
+impl<T> Op<T> {
+    /// Rename every operand, visiting them left to right.
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Op<U> {
+        match self {
+            Self::Band {
+                input_idx,
+                scale,
+                add_offset,
+            } => Op::Band {
+                input_idx,
+                scale,
+                add_offset,
+            },
+            Self::Const(v) => Op::Const(v),
+            Self::Add(a, b) => Op::Add(f(a), f(b)),
+            Self::Sub(a, b) => Op::Sub(f(a), f(b)),
+            Self::Mul(a, b) => Op::Mul(f(a), f(b)),
+            Self::Div(a, b) => Op::Div(f(a), f(b)),
+            Self::Abs(x) => Op::Abs(f(x)),
+            Self::Sqrt(x) => Op::Sqrt(f(x)),
+            Self::Log10(x) => Op::Log10(f(x)),
+            Self::Clamp { x, lo, hi } => Op::Clamp { x: f(x), lo, hi },
+            Self::CmpGt(a, b) => Op::CmpGt(f(a), f(b)),
+            Self::CmpLt(a, b) => Op::CmpLt(f(a), f(b)),
+            Self::Select {
+                cond,
+                then_v,
+                else_v,
+            } => Op::Select {
+                cond: f(cond),
+                then_v: f(then_v),
+                else_v: f(else_v),
+            },
+            Self::Coalesce(a, b) => Op::Coalesce(f(a), f(b)),
+            Self::IsValid(x) => Op::IsValid(f(x)),
+        }
+    }
+
+    /// The same operation over borrowed operands.
+    pub fn each_ref(&self) -> Op<&T> {
+        match *self {
+            Self::Band {
+                input_idx,
+                scale,
+                add_offset,
+            } => Op::Band {
+                input_idx,
+                scale,
+                add_offset,
+            },
+            Self::Const(v) => Op::Const(v),
+            Self::Add(ref a, ref b) => Op::Add(a, b),
+            Self::Sub(ref a, ref b) => Op::Sub(a, b),
+            Self::Mul(ref a, ref b) => Op::Mul(a, b),
+            Self::Div(ref a, ref b) => Op::Div(a, b),
+            Self::Abs(ref x) => Op::Abs(x),
+            Self::Sqrt(ref x) => Op::Sqrt(x),
+            Self::Log10(ref x) => Op::Log10(x),
+            Self::Clamp { ref x, lo, hi } => Op::Clamp { x, lo, hi },
+            Self::CmpGt(ref a, ref b) => Op::CmpGt(a, b),
+            Self::CmpLt(ref a, ref b) => Op::CmpLt(a, b),
+            Self::Select {
+                ref cond,
+                ref then_v,
+                ref else_v,
+            } => Op::Select {
+                cond,
+                then_v,
+                else_v,
+            },
+            Self::Coalesce(ref a, ref b) => Op::Coalesce(a, b),
+            Self::IsValid(ref x) => Op::IsValid(x),
+        }
+    }
+
+    /// Operands from left to right.
+    pub fn operands(&self) -> impl Iterator<Item = &T> {
+        let mut out = [None; 3];
+        let mut slots = out.iter_mut();
+        self.each_ref().map(|operand| {
+            if let Some(slot) = slots.next() {
+                *slot = Some(operand);
+            }
+        });
+        out.into_iter().flatten()
+    }
+}
+
+/// Canonical SSA node inside a [`Dag`].
+pub type Node = Op<NodeId>;
 
 /// Deterministic SSA DAG builder with automatic Common Subexpression Elimination (CSE)
 /// and constant folding.
@@ -96,18 +213,18 @@ impl Dag {
     pub fn band_scaled(&mut self, input_idx: u8, scale: f32, add_offset: f32) -> NodeId {
         self.push(Node::Band {
             input_idx,
-            scale_bits: scale.to_bits(),
-            add_offset_bits: add_offset.to_bits(),
+            scale: F32Bits::new(scale),
+            add_offset: F32Bits::new(add_offset),
         })
     }
 
     pub fn constant(&mut self, v: f32) -> NodeId {
-        self.push(Node::Const(v.to_bits()))
+        self.push(Node::Const(F32Bits::new(v)))
     }
 
     pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {
         if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
-            return self.constant(f32::from_bits(ab) + f32::from_bits(bb));
+            return self.constant(ab.get() + bb.get());
         }
         // Canonicalize commutative operand order for better CSE.
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
@@ -116,14 +233,14 @@ impl Dag {
 
     pub fn sub(&mut self, a: NodeId, b: NodeId) -> NodeId {
         if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
-            return self.constant(f32::from_bits(ab) - f32::from_bits(bb));
+            return self.constant(ab.get() - bb.get());
         }
         self.push(Node::Sub(a, b))
     }
 
     pub fn mul(&mut self, a: NodeId, b: NodeId) -> NodeId {
         if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
-            return self.constant(f32::from_bits(ab) * f32::from_bits(bb));
+            return self.constant(ab.get() * bb.get());
         }
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
         self.push(Node::Mul(x, y))
@@ -131,9 +248,9 @@ impl Dag {
 
     pub fn div(&mut self, a: NodeId, b: NodeId) -> NodeId {
         if let (Node::Const(ab), Node::Const(bb)) = (self.nodes[a.0 as usize], self.nodes[b.0 as usize]) {
-            let denom = f32::from_bits(bb);
+            let denom = bb.get();
             if denom != 0.0 {
-                return self.constant(f32::from_bits(ab) / denom);
+                return self.constant(ab.get() / denom);
             }
         }
         self.push(Node::Div(a, b))
@@ -154,8 +271,8 @@ impl Dag {
     pub fn clamp(&mut self, x: NodeId, lo: f32, hi: f32) -> NodeId {
         self.push(Node::Clamp {
             x,
-            lo_bits: lo.to_bits(),
-            hi_bits: hi.to_bits(),
+            lo: F32Bits::new(lo),
+            hi: F32Bits::new(hi),
         })
     }
 
@@ -181,6 +298,17 @@ impl Dag {
 
     pub fn is_valid(&mut self, x: NodeId) -> NodeId {
         self.push(Node::IsValid(x))
+    }
+
+    /// Intern `op` through its builder, so folding and canonicalization apply.
+    fn insert(&mut self, op: Node) -> NodeId {
+        match op {
+            Op::Add(a, b) => self.add(a, b),
+            Op::Sub(a, b) => self.sub(a, b),
+            Op::Mul(a, b) => self.mul(a, b),
+            Op::Div(a, b) => self.div(a, b),
+            _ => self.push(op),
+        }
     }
 
     /// Decode a compact binary IR stream produced by the JS/TS fluent builder or formula parser.
@@ -218,12 +346,12 @@ impl Dag {
             *c += 2;
             Ok(u16::from_le_bytes([slice[0], slice[1]]))
         };
-        let read_f32 = |c: &mut usize| -> Result<f32, CompileError> {
+        let read_f32 = |c: &mut usize| -> Result<F32Bits, CompileError> {
             let slice = bytes
                 .get(*c..*c + 4)
                 .ok_or(CompileError::InvalidIr("unexpected EOF reading f32"))?;
             *c += 4;
-            Ok(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+            Ok(F32Bits::new(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])))
         };
 
         let count = read_u16(&mut cur)? as usize;
@@ -233,90 +361,48 @@ impl Dag {
 
         let mut dag = Dag::new();
         let mut id_map: Vec<NodeId> = Vec::with_capacity(count);
-        let resolve = |idx: u16, map: &[NodeId]| -> Result<NodeId, CompileError> {
-            map.get(idx as usize)
-                .copied()
-                .ok_or(CompileError::InvalidIr("node reference out of range"))
-        };
 
         for _ in 0..count {
             let tag = read_u8(&mut cur)?;
-            let id = match tag {
-                0 => {
-                    let inp = read_u8(&mut cur)?;
-                    let scale = read_f32(&mut cur)?;
-                    let offset = read_f32(&mut cur)?;
-                    dag.band_scaled(inp, scale, offset)
-                }
-                1 => {
-                    let v = read_f32(&mut cur)?;
-                    dag.constant(v)
-                }
-                2 => {
-                    let a = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let b = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.add(a, b)
-                }
-                3 => {
-                    let a = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let b = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.sub(a, b)
-                }
-                4 => {
-                    let a = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let b = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.mul(a, b)
-                }
-                5 => {
-                    let a = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let b = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.div(a, b)
-                }
-                6 => {
-                    let x = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.abs(x)
-                }
-                7 => {
-                    let x = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.sqrt(x)
-                }
-                8 => {
-                    let x = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.log10(x)
-                }
-                9 => {
-                    let x = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let lo = read_f32(&mut cur)?;
-                    let hi = read_f32(&mut cur)?;
-                    dag.clamp(x, lo, hi)
-                }
-                10 => {
-                    let a = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let b = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.cmp_gt(a, b)
-                }
-                11 => {
-                    let a = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let b = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.cmp_lt(a, b)
-                }
-                12 => {
-                    let cond = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let tv = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let ev = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.select(cond, tv, ev)
-                }
-                13 => {
-                    let a = resolve(read_u16(&mut cur)?, &id_map)?;
-                    let b = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.coalesce(a, b)
-                }
-                14 => {
-                    let x = resolve(read_u16(&mut cur)?, &id_map)?;
-                    dag.is_valid(x)
-                }
+            let node = |c: &mut usize| -> Result<NodeId, CompileError> {
+                id_map
+                    .get(usize::from(read_u16(c)?))
+                    .copied()
+                    .ok_or(CompileError::InvalidIr("node reference out of range"))
+            };
+            // Struct and tuple fields are read in the order written: the wire order.
+            let c = &mut cur;
+            let op = match tag {
+                0 => Op::Band {
+                    input_idx: read_u8(c)?,
+                    scale: read_f32(c)?,
+                    add_offset: read_f32(c)?,
+                },
+                1 => Op::Const(read_f32(c)?),
+                2 => Op::Add(node(c)?, node(c)?),
+                3 => Op::Sub(node(c)?, node(c)?),
+                4 => Op::Mul(node(c)?, node(c)?),
+                5 => Op::Div(node(c)?, node(c)?),
+                6 => Op::Abs(node(c)?),
+                7 => Op::Sqrt(node(c)?),
+                8 => Op::Log10(node(c)?),
+                9 => Op::Clamp {
+                    x: node(c)?,
+                    lo: read_f32(c)?,
+                    hi: read_f32(c)?,
+                },
+                10 => Op::CmpGt(node(c)?, node(c)?),
+                11 => Op::CmpLt(node(c)?, node(c)?),
+                12 => Op::Select {
+                    cond: node(c)?,
+                    then_v: node(c)?,
+                    else_v: node(c)?,
+                },
+                13 => Op::Coalesce(node(c)?, node(c)?),
+                14 => Op::IsValid(node(c)?),
                 _ => return Err(CompileError::InvalidIr("unknown opcode tag")),
             };
+            let id = dag.insert(op);
             id_map.push(id);
         }
 
@@ -341,9 +427,7 @@ impl Dag {
                 continue;
             }
             reachable[idx] = true;
-            for child in node_children(self.nodes[idx]) {
-                stack.push(child);
-            }
+            stack.extend(self.nodes[idx].operands().copied());
         }
 
         let order: Vec<NodeId> = (0..self.nodes.len())
@@ -354,7 +438,7 @@ impl Dag {
         // 2. Compute last-use position in `order` for every node (liveness intervals).
         let mut last_use: BTreeMap<NodeId, usize> = BTreeMap::new();
         for (pos, &nid) in order.iter().enumerate() {
-            for child in node_children(self.nodes[nid.0 as usize]) {
+            for &child in self.nodes[nid.0 as usize].operands() {
                 last_use.insert(child, pos);
             }
         }
@@ -371,13 +455,12 @@ impl Dag {
             let node = self.nodes[nid.0 as usize];
 
             // Look up operand registers BEFORE freeing dead operands (allows safe in-place reuse).
-            let children = node_children(node);
-            let child_regs: Vec<u8> = children.iter().map(|c| node_reg[c]).collect();
+            let op = node.map(|child| node_reg[&child]);
 
             // Free any child whose last use is THIS instruction!
-            for (c, &r) in children.iter().zip(&child_regs) {
-                if last_use.get(c).copied() == Some(pos) {
-                    reg_in_use[r as usize] = false;
+            for child in node.operands() {
+                if last_use.get(child).copied() == Some(pos) {
+                    reg_in_use[usize::from(node_reg[child])] = false;
                 }
             }
 
@@ -390,188 +473,58 @@ impl Dag {
             max_reg = max_reg.max(dst + 1);
             node_reg.insert(nid, dst);
 
-            let insn = match node {
-                Node::Band {
-                    input_idx,
-                    scale_bits,
-                    add_offset_bits,
-                } => {
-                    num_inputs = num_inputs.max(u16::from(input_idx) + 1);
-                    Insn::LoadBand {
-                        dst,
-                        input_idx,
-                        scale: f32::from_bits(scale_bits),
-                        add_offset: f32::from_bits(add_offset_bits),
-                    }
-                }
-                Node::Const(bits) => Insn::Splat {
-                    dst,
-                    val: f32::from_bits(bits),
-                },
-                Node::Add(_, _) => Insn::Add {
-                    dst,
-                    a: child_regs[0],
-                    b: child_regs[1],
-                },
-                Node::Sub(_, _) => Insn::Sub {
-                    dst,
-                    a: child_regs[0],
-                    b: child_regs[1],
-                },
-                Node::Mul(_, _) => Insn::Mul {
-                    dst,
-                    a: child_regs[0],
-                    b: child_regs[1],
-                },
-                Node::Div(_, _) => Insn::Div {
-                    dst,
-                    a: child_regs[0],
-                    b: child_regs[1],
-                },
-                Node::Abs(_) => Insn::Abs {
-                    dst,
-                    a: child_regs[0],
-                },
-                Node::Sqrt(_) => Insn::Sqrt {
-                    dst,
-                    a: child_regs[0],
-                },
-                Node::Log10(_) => Insn::Log10 {
-                    dst,
-                    a: child_regs[0],
-                },
-                Node::Clamp { lo_bits, hi_bits, .. } => Insn::Clamp {
-                    dst,
-                    a: child_regs[0],
-                    lo: f32::from_bits(lo_bits),
-                    hi: f32::from_bits(hi_bits),
-                },
-                Node::CmpGt(_, _) => Insn::CmpGt {
-                    dst,
-                    a: child_regs[0],
-                    b: child_regs[1],
-                },
-                Node::CmpLt(_, _) => Insn::CmpLt {
-                    dst,
-                    a: child_regs[0],
-                    b: child_regs[1],
-                },
-                Node::Select { .. } => Insn::Select {
-                    dst,
-                    cond: child_regs[0],
-                    then_v: child_regs[1],
-                    else_v: child_regs[2],
-                },
-                Node::Coalesce(_, _) => Insn::Coalesce {
-                    dst,
-                    a: child_regs[0],
-                    b: child_regs[1],
-                },
-                Node::IsValid(_) => Insn::IsValid {
-                    dst,
-                    a: child_regs[0],
-                },
-            };
-            insns.push(insn);
+            if let Op::Band { input_idx, .. } = op {
+                num_inputs = num_inputs.max(u16::from(input_idx) + 1);
+            }
+            insns.push(Insn { dst, op });
         }
 
-        Ok(Program {
+        let program = Program {
             insns,
             output_reg: node_reg[&root],
             num_regs: max_reg,
             num_inputs,
-        })
-    }
-}
-
-fn node_children(node: Node) -> Vec<NodeId> {
-    match node {
-        Node::Band { .. } | Node::Const(_) => Vec::new(),
-        Node::Abs(x) | Node::Sqrt(x) | Node::Log10(x) | Node::Clamp { x, .. } | Node::IsValid(x) => {
-            vec![x]
-        }
-        Node::Add(a, b)
-        | Node::Sub(a, b)
-        | Node::Mul(a, b)
-        | Node::Div(a, b)
-        | Node::CmpGt(a, b)
-        | Node::CmpLt(a, b)
-        | Node::Coalesce(a, b) => vec![a, b],
-        Node::Select {
-            cond,
-            then_v,
-            else_v,
-        } => vec![cond, then_v, else_v],
+        };
+        debug_assert!(program.validate().is_ok(), "{program:?}");
+        Ok(program)
     }
 }
 
 /// Ergonomic Rust expression tree that lowers into [`Dag`] with automatic CSE.
 #[derive(Debug, Clone)]
-pub enum Expr {
-    Band {
-        input_idx: u8,
-        scale: f32,
-        add_offset: f32,
-    },
-    Const(f32),
-    Add(Box<Expr>, Box<Expr>),
-    Sub(Box<Expr>, Box<Expr>),
-    Mul(Box<Expr>, Box<Expr>),
-    Div(Box<Expr>, Box<Expr>),
-    Abs(Box<Expr>),
-    Sqrt(Box<Expr>),
-    Log10(Box<Expr>),
-    Clamp {
-        x: Box<Expr>,
-        lo: f32,
-        hi: f32,
-    },
-    CmpGt(Box<Expr>, Box<Expr>),
-    CmpLt(Box<Expr>, Box<Expr>),
-    Select {
-        cond: Box<Expr>,
-        then_v: Box<Expr>,
-        else_v: Box<Expr>,
-    },
-    Coalesce(Box<Expr>, Box<Expr>),
-    IsValid(Box<Expr>),
-}
+pub struct Expr(pub Op<Box<Expr>>);
 
 impl Expr {
     pub fn band(input_idx: u8) -> Self {
-        Self::Band {
-            input_idx,
-            scale: 1.0,
-            add_offset: 0.0,
-        }
+        Self::band_scaled(input_idx, 1.0, 0.0)
     }
 
     pub fn band_scaled(input_idx: u8, scale: f32, add_offset: f32) -> Self {
-        Self::Band {
+        Self(Op::Band {
             input_idx,
-            scale,
-            add_offset,
-        }
+            scale: F32Bits::new(scale),
+            add_offset: F32Bits::new(add_offset),
+        })
     }
 
     pub fn constant(v: f32) -> Self {
-        Self::Const(v)
+        Self(Op::Const(F32Bits::new(v)))
     }
 
     pub fn add(a: Self, b: Self) -> Self {
-        Self::Add(Box::new(a), Box::new(b))
+        Self(Op::Add(Box::new(a), Box::new(b)))
     }
 
     pub fn sub(a: Self, b: Self) -> Self {
-        Self::Sub(Box::new(a), Box::new(b))
+        Self(Op::Sub(Box::new(a), Box::new(b)))
     }
 
     pub fn mul(a: Self, b: Self) -> Self {
-        Self::Mul(Box::new(a), Box::new(b))
+        Self(Op::Mul(Box::new(a), Box::new(b)))
     }
 
     pub fn div(a: Self, b: Self) -> Self {
-        Self::Div(Box::new(a), Box::new(b))
+        Self(Op::Div(Box::new(a), Box::new(b)))
     }
 
     /// Convenience helper built purely from primitives: `(a - b) / (a + b)`.
@@ -581,225 +534,149 @@ impl Expr {
     }
 
     pub fn abs(x: Self) -> Self {
-        Self::Abs(Box::new(x))
+        Self(Op::Abs(Box::new(x)))
     }
 
     pub fn sqrt(x: Self) -> Self {
-        Self::Sqrt(Box::new(x))
+        Self(Op::Sqrt(Box::new(x)))
     }
 
     pub fn log10(x: Self) -> Self {
-        Self::Log10(Box::new(x))
+        Self(Op::Log10(Box::new(x)))
     }
 
     pub fn clamp(x: Self, lo: f32, hi: f32) -> Self {
-        Self::Clamp {
+        Self(Op::Clamp {
             x: Box::new(x),
-            lo,
-            hi,
-        }
+            lo: F32Bits::new(lo),
+            hi: F32Bits::new(hi),
+        })
+    }
+
+    pub fn cmp_gt(a: Self, b: Self) -> Self {
+        Self(Op::CmpGt(Box::new(a), Box::new(b)))
+    }
+
+    pub fn cmp_lt(a: Self, b: Self) -> Self {
+        Self(Op::CmpLt(Box::new(a), Box::new(b)))
+    }
+
+    pub fn select(cond: Self, then_v: Self, else_v: Self) -> Self {
+        Self(Op::Select {
+            cond: Box::new(cond),
+            then_v: Box::new(then_v),
+            else_v: Box::new(else_v),
+        })
     }
 
     pub fn where_gt(lhs: Self, rhs: Self, then_v: Self, else_v: Self) -> Self {
-        Self::Select {
-            cond: Box::new(Self::CmpGt(Box::new(lhs), Box::new(rhs))),
-            then_v: Box::new(then_v),
-            else_v: Box::new(else_v),
-        }
+        Self::select(Self::cmp_gt(lhs, rhs), then_v, else_v)
     }
 
     pub fn coalesce(a: Self, b: Self) -> Self {
-        Self::Coalesce(Box::new(a), Box::new(b))
+        Self(Op::Coalesce(Box::new(a), Box::new(b)))
+    }
+
+    pub fn is_valid(x: Self) -> Self {
+        Self(Op::IsValid(Box::new(x)))
     }
 
     pub fn lower(&self, dag: &mut Dag) -> NodeId {
-        match self {
-            Self::Band {
-                input_idx,
-                scale,
-                add_offset,
-            } => dag.band_scaled(*input_idx, *scale, *add_offset),
-            Self::Const(v) => dag.constant(*v),
-            Self::Add(a, b) => {
-                let ra = a.lower(dag);
-                let rb = b.lower(dag);
-                dag.add(ra, rb)
-            }
-            Self::Sub(a, b) => {
-                let ra = a.lower(dag);
-                let rb = b.lower(dag);
-                dag.sub(ra, rb)
-            }
-            Self::Mul(a, b) => {
-                let ra = a.lower(dag);
-                let rb = b.lower(dag);
-                dag.mul(ra, rb)
-            }
-            Self::Div(a, b) => {
-                let ra = a.lower(dag);
-                let rb = b.lower(dag);
-                dag.div(ra, rb)
-            }
-            Self::Abs(x) => {
-                let rx = x.lower(dag);
-                dag.abs(rx)
-            }
-            Self::Sqrt(x) => {
-                let rx = x.lower(dag);
-                dag.sqrt(rx)
-            }
-            Self::Log10(x) => {
-                let rx = x.lower(dag);
-                dag.log10(rx)
-            }
-            Self::Clamp { x, lo, hi } => {
-                let rx = x.lower(dag);
-                dag.clamp(rx, *lo, *hi)
-            }
-            Self::CmpGt(a, b) => {
-                let ra = a.lower(dag);
-                let rb = b.lower(dag);
-                dag.cmp_gt(ra, rb)
-            }
-            Self::CmpLt(a, b) => {
-                let ra = a.lower(dag);
-                let rb = b.lower(dag);
-                dag.cmp_lt(ra, rb)
-            }
-            Self::Select {
-                cond,
-                then_v,
-                else_v,
-            } => {
-                let rc = cond.lower(dag);
-                let rt = then_v.lower(dag);
-                let re = else_v.lower(dag);
-                dag.select(rc, rt, re)
-            }
-            Self::Coalesce(a, b) => {
-                let ra = a.lower(dag);
-                let rb = b.lower(dag);
-                dag.coalesce(ra, rb)
-            }
-            Self::IsValid(x) => {
-                let rx = x.lower(dag);
-                dag.is_valid(rx)
-            }
-        }
+        let op = self.0.each_ref().map(|child| child.lower(dag));
+        dag.insert(op)
     }
 }
 
 /// Linear register-machine bytecode instruction executed over 256-lane SIMD chunks.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Insn {
-    LoadBand {
-        dst: u8,
-        input_idx: u8,
-        scale: f32,
-        add_offset: f32,
-    },
-    Splat {
-        dst: u8,
-        val: f32,
-    },
-    Add {
-        dst: u8,
-        a: u8,
-        b: u8,
-    },
-    Sub {
-        dst: u8,
-        a: u8,
-        b: u8,
-    },
-    Mul {
-        dst: u8,
-        a: u8,
-        b: u8,
-    },
-    Div {
-        dst: u8,
-        a: u8,
-        b: u8,
-    },
-    Abs {
-        dst: u8,
-        a: u8,
-    },
-    Sqrt {
-        dst: u8,
-        a: u8,
-    },
-    Log10 {
-        dst: u8,
-        a: u8,
-    },
-    Clamp {
-        dst: u8,
-        a: u8,
-        lo: f32,
-        hi: f32,
-    },
-    CmpGt {
-        dst: u8,
-        a: u8,
-        b: u8,
-    },
-    CmpLt {
-        dst: u8,
-        a: u8,
-        b: u8,
-    },
-    Select {
-        dst: u8,
-        cond: u8,
-        then_v: u8,
-        else_v: u8,
-    },
-    Coalesce {
-        dst: u8,
-        a: u8,
-        b: u8,
-    },
-    IsValid {
-        dst: u8,
-        a: u8,
-    },
+///
+/// Register aliasing: `dst` may be the same register as any operand, and operands
+/// may repeat. [`Dag::compile`] does this to reuse dead registers. An executor must
+/// therefore read everything it needs from an operand (values, mask and summary)
+/// before overwriting it through `dst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Insn {
+    pub dst: u8,
+    pub op: Op<u8>,
 }
 
-/// Compiled expression program ready for `rg-kernel`.
-#[derive(Debug, Clone)]
+/// Compiled expression program ready for `rg-kernel`. Every instance satisfies
+/// [`Program::validate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
-    pub insns: Vec<Insn>,
-    pub output_reg: u8,
-    pub num_regs: u8,
-    pub num_inputs: u16,
+    insns: Vec<Insn>,
+    output_reg: u8,
+    num_regs: u8,
+    num_inputs: u16,
 }
 
 impl Program {
-    /// Compare executable instructions for reuse of previously evaluated results.
-    pub fn same_bytecode(&self, other: &Self) -> bool {
-        // Move immediate values into integer fields to preserve signed zeros
-        // and NaN payloads in the equality comparison.
-        fn key(mut op: Insn) -> (Insn, [u32; 2]) {
-            let take_bits = |v: &mut f32| std::mem::take(v).to_bits();
-            let bits = match &mut op {
-                Insn::LoadBand { scale, add_offset, .. } => [take_bits(scale), take_bits(add_offset)],
-                Insn::Clamp { lo, hi, .. } => [take_bits(lo), take_bits(hi)],
-                Insn::Splat { val, .. } => [take_bits(val), 0],
-                _ => [0; 2],
-            };
-            (op, bits)
+    /// Assemble hand-written bytecode, rejecting anything [`Program::validate`] does.
+    pub fn new(insns: Vec<Insn>, output_reg: u8, num_regs: u8, num_inputs: u16) -> Result<Self, CompileError> {
+        let program = Self {
+            insns,
+            output_reg,
+            num_regs,
+            num_inputs,
+        };
+        program.validate()?;
+        Ok(program)
+    }
+
+    pub fn insns(&self) -> &[Insn] {
+        &self.insns
+    }
+
+    pub fn output_reg(&self) -> u8 {
+        self.output_reg
+    }
+
+    pub fn num_regs(&self) -> u8 {
+        self.num_regs
+    }
+
+    /// Number of input rows an executor must bind.
+    pub fn num_inputs(&self) -> u16 {
+        self.num_inputs
+    }
+
+    /// Check that `num_regs <= MAX_REGS`, every register is below `num_regs`,
+    /// every input index is below `num_inputs`, and every operand and the output
+    /// are written by an earlier instruction.
+    pub fn validate(&self) -> Result<(), CompileError> {
+        use CompileError::InvalidProgram;
+        if usize::from(self.num_regs) > MAX_REGS {
+            return Err(InvalidProgram("too many registers"));
         }
-        self.output_reg == other.output_reg
-            && self.num_inputs == other.num_inputs
-            && self.num_regs == other.num_regs
-            && self.insns.len() == other.insns.len()
-            && self
-                .insns
-                .iter()
-                .zip(&other.insns)
-                .all(|(a, b)| key(*a) == key(*b))
+        let mut defined = [false; MAX_REGS];
+        for insn in &self.insns {
+            for &r in insn.op.operands() {
+                if r >= self.num_regs {
+                    return Err(InvalidProgram("operand register out of range"));
+                }
+                if !defined[usize::from(r)] {
+                    return Err(InvalidProgram("operand register used before definition"));
+                }
+            }
+            if let Op::Band { input_idx, .. } = insn.op
+                && u16::from(input_idx) >= self.num_inputs
+            {
+                return Err(InvalidProgram("input index out of range"));
+            }
+            if insn.dst >= self.num_regs {
+                return Err(InvalidProgram("destination register out of range"));
+            }
+            defined[usize::from(insn.dst)] = true;
+        }
+        if self.output_reg >= self.num_regs || !defined[usize::from(self.output_reg)] {
+            return Err(InvalidProgram("output register is never defined"));
+        }
+        Ok(())
+    }
+
+    /// Compare executable instructions for reuse of previously evaluated results.
+    /// Immediates compare by bits (see [`F32Bits`]).
+    pub fn same_bytecode(&self, other: &Self) -> bool {
+        self == other
     }
 
     /// Lower an `Expr` into an SSA `Dag` (with automatic CSE & constant folding) and compile.
@@ -820,10 +697,79 @@ impl Program {
 mod tests {
     use super::*;
 
+    fn unhex(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex.chars().filter_map(|c| c.to_digit(16)).map(|d| d as u8).collect();
+        digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
+    }
+
+    /// The wire format is shared with `js/host/expr.js`. Do not regenerate these
+    /// bytes to make a failure pass: a mismatch means the format drifted.
+    #[test]
+    fn decode_ir_golden_bytes() {
+        // clamp((b1 - b0) / (b1 + b0), -1, 1), bands scaled by 0.5 with offset -1000.
+        let ndvi = unhex(
+            "0600
+             00 01 0000003f 00007ac4
+             00 00 0000003f 00007ac4
+             03 0000 0100
+             02 0000 0100
+             05 0200 0300
+             09 0400 000080bf 0000803f",
+        );
+        let (dag, root) = Dag::decode_ir(&ndvi).unwrap();
+        let mut want = Dag::new();
+        let nir = want.band_scaled(1, 0.5, -1000.0);
+        let red = want.band_scaled(0, 0.5, -1000.0);
+        let diff = want.sub(nir, red);
+        let sum = want.add(nir, red);
+        let ratio = want.div(diff, sum);
+        let want_root = want.clamp(ratio, -1.0, 1.0);
+        assert_eq!((dag.nodes(), root), (want.nodes(), want_root));
+
+        // Every opcode once, in tag order after the two leaves.
+        let all = unhex(
+            "0f00
+             00 07 00000040 0000c03f
+             01 00004040
+             02 0000 0100
+             03 0200 0000
+             04 0300 0100
+             05 0400 0200
+             06 0500
+             07 0600
+             08 0700
+             09 0800 000000c0 00002041
+             0a 0900 0100
+             0b 0a00 0000
+             0c 0b00 0a00 0900
+             0d 0c00 0100
+             0e 0d00",
+        );
+        let (dag, root) = Dag::decode_ir(&all).unwrap();
+        let mut want = Dag::new();
+        let band = want.band_scaled(7, 2.0, 1.5);
+        let three = want.constant(3.0);
+        let add = want.add(band, three);
+        let sub = want.sub(add, band);
+        let mul = want.mul(sub, three);
+        let div = want.div(mul, add);
+        let abs = want.abs(div);
+        let sqrt = want.sqrt(abs);
+        let log = want.log10(sqrt);
+        let clamp = want.clamp(log, -2.0, 10.0);
+        let gt = want.cmp_gt(clamp, three);
+        let lt = want.cmp_lt(gt, band);
+        let select = want.select(lt, gt, clamp);
+        let coalesce = want.coalesce(select, three);
+        let want_root = want.is_valid(coalesce);
+        assert_eq!((dag.nodes(), root), (want.nodes(), want_root));
+        assert_eq!(dag.nodes().len(), 15);
+    }
+
     #[test]
     fn last_u8_expression_slot_requires_256_bindings() {
         let program = Program::compile(&Expr::band(255)).unwrap();
-        assert_eq!(program.num_inputs, 256);
+        assert_eq!(program.num_inputs(), 256);
     }
 
     #[test]
@@ -842,7 +788,7 @@ mod tests {
 
     #[test]
     fn same_bytecode_compares_float_immediate_bits() {
-        let constant = |v| Program::compile(&Expr::Const(v)).unwrap();
+        let constant = |v| Program::compile(&Expr::constant(v)).unwrap();
         assert!(!constant(-0.0).same_bytecode(&constant(0.0)));
         let nan = f32::from_bits(0x7fc0_0001);
         assert!(constant(nan).same_bytecode(&constant(nan)));
@@ -858,12 +804,109 @@ mod tests {
         let prog = Program::compile(&ndvi).unwrap();
 
         let loads = prog
-            .insns
+            .insns()
             .iter()
-            .filter(|i| matches!(i, Insn::LoadBand { .. }))
+            .filter(|i| matches!(i.op, Op::Band { .. }))
             .count();
-        assert_eq!(loads, 2, "CSE must load each band exactly once: {:?}", prog.insns);
-        assert_eq!(prog.insns.len(), 5, "expected 2 loads + sub + add + div");
-        assert!(prog.num_regs <= 4, "expected tight regalloc, got {}", prog.num_regs);
+        assert_eq!(loads, 2, "CSE must load each band exactly once: {:?}", prog.insns());
+        assert_eq!(prog.insns().len(), 5, "expected 2 loads + sub + add + div");
+        assert!(prog.num_regs() <= 4, "expected tight regalloc, got {}", prog.num_regs());
+    }
+
+    #[test]
+    fn validate_rejects_malformed_programs() {
+        let load = |dst, input_idx| Insn {
+            dst,
+            op: Op::Band {
+                input_idx,
+                scale: F32Bits::new(1.0),
+                add_offset: F32Bits::new(0.0),
+            },
+        };
+        let abs = |dst, a| Insn { dst, op: Op::Abs(a) };
+        let reject = |insns: Vec<Insn>, output, regs, inputs, why: &str| {
+            let got = Program::new(insns, output, regs, inputs);
+            assert!(
+                matches!(got, Err(CompileError::InvalidProgram(m)) if m == why),
+                "want {why:?}, got {got:?}"
+            );
+        };
+
+        // Destination aliasing an operand is legal.
+        assert!(Program::new(vec![load(0, 0), abs(0, 0)], 0, 1, 1).is_ok());
+
+        reject(vec![load(0, 0)], 0, MAX_REGS as u8 + 1, 1, "too many registers");
+        reject(vec![load(1, 0)], 0, 1, 1, "destination register out of range");
+        reject(vec![load(0, 0), abs(0, 1)], 0, 1, 1, "operand register out of range");
+        reject(vec![load(0, 1)], 0, 1, 1, "input index out of range");
+        reject(vec![load(0, 0), abs(0, 1)], 0, 2, 1, "operand register used before definition");
+        reject(vec![abs(0, 0)], 0, 1, 0, "operand register used before definition");
+        reject(vec![load(0, 0)], 1, 2, 1, "output register is never defined");
+        reject(vec![], 0, 0, 0, "output register is never defined");
+        // Every operand position is checked, not only the first.
+        let select = Insn {
+            dst: 0,
+            op: Op::Select {
+                cond: 0,
+                then_v: 0,
+                else_v: 1,
+            },
+        };
+        reject(vec![load(0, 0), select], 0, 2, 1, "operand register used before definition");
+    }
+
+    /// `js/host/expr.js` and `decode_ir` must agree on every opcode number.
+    #[test]
+    fn js_opcode_table_matches_decode_ir() {
+        let js = include_str!("../../../js/host/expr.js");
+        let (_, table) = js.split_once("const TAG = {").expect("TAG table in expr.js");
+        let (table, _) = table.split_once("};").expect("end of TAG table");
+        let tags: Vec<(&str, u8)> = table
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let (name, tag) = entry.split_once(':').expect("NAME: number");
+                (name.trim(), tag.trim().parse().expect("opcode number"))
+            })
+            .collect();
+
+        // Two distinct band leaves, so no binary op can be constant-folded.
+        let leaves = unhex("00 00 0000803f 00000000  00 01 0000803f 00000000");
+        for &(name, tag) in &tags {
+            let (operands, want): (&str, fn(Node) -> bool) = match name {
+                "BAND" => ("02 0000803f 00000000", |n| matches!(n, Op::Band { input_idx: 2, .. })),
+                "CONST" => ("0000803f", |n| matches!(n, Op::Const(_))),
+                "ADD" => ("0000 0100", |n| matches!(n, Op::Add(..))),
+                "SUB" => ("0000 0100", |n| matches!(n, Op::Sub(..))),
+                "MUL" => ("0000 0100", |n| matches!(n, Op::Mul(..))),
+                "DIV" => ("0000 0100", |n| matches!(n, Op::Div(..))),
+                "ABS" => ("0000", |n| matches!(n, Op::Abs(_))),
+                "SQRT" => ("0000", |n| matches!(n, Op::Sqrt(_))),
+                "LOG10" => ("0000", |n| matches!(n, Op::Log10(_))),
+                "CLAMP" => ("0000 00000000 0000803f", |n| matches!(n, Op::Clamp { .. })),
+                "CMP_GT" => ("0000 0100", |n| matches!(n, Op::CmpGt(..))),
+                "CMP_LT" => ("0000 0100", |n| matches!(n, Op::CmpLt(..))),
+                "SELECT" => ("0000 0100 0000", |n| matches!(n, Op::Select { .. })),
+                "COALESCE" => ("0000 0100", |n| matches!(n, Op::Coalesce(..))),
+                "IS_VALID" => ("0000", |n| matches!(n, Op::IsValid(_))),
+                _ => panic!("expr.js has an opcode unknown to this test: {name}"),
+            };
+            let mut ir = vec![3, 0];
+            ir.extend(&leaves);
+            ir.push(tag);
+            ir.extend(unhex(operands));
+            let (dag, root) = Dag::decode_ir(&ir).unwrap_or_else(|e| panic!("{name}={tag}: {e}"));
+            let node = dag.nodes()[root.0 as usize];
+            assert!(want(node), "{name}={tag} decoded as {node:?}");
+        }
+
+        let mut numbers: Vec<u8> = tags.iter().map(|&(_, tag)| tag).collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..15).collect::<Vec<u8>>(), "expr.js opcodes");
+        assert!(matches!(
+            Dag::decode_ir(&[1, 0, 15]),
+            Err(CompileError::InvalidIr("unknown opcode tag"))
+        ));
     }
 }

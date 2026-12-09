@@ -1,37 +1,20 @@
 //! Follow physical register definitions at their use sites. A register can be
 //! overwritten between two consumers, or even by its own consumer.
 use super::{Band, Formula, R32uiPlan};
-use rg_expr::{Insn, Program};
+use rg_expr::{Insn, Op, Program};
 
 #[derive(Clone, Copy)]
 struct Definition<'a> {
-    op: &'a Insn,
+    op: &'a Op<u8>,
     before: &'a [Insn],
 }
 
 impl<'a> Definition<'a> {
     #[inline(never)]
     fn find(code: &'a [Insn], reg: u8) -> Option<Self> {
-        use Insn::*;
-        let pos = code.iter().rposition(|&insn| match insn {
-            LoadBand { dst, .. }
-            | Splat { dst, .. }
-            | Add { dst, .. }
-            | Sub { dst, .. }
-            | Mul { dst, .. }
-            | Div { dst, .. }
-            | Abs { dst, .. }
-            | Sqrt { dst, .. }
-            | Log10 { dst, .. }
-            | Clamp { dst, .. }
-            | CmpGt { dst, .. }
-            | CmpLt { dst, .. }
-            | Select { dst, .. }
-            | Coalesce { dst, .. }
-            | IsValid { dst, .. } => dst == reg,
-        })?;
+        let pos = code.iter().rposition(|insn| insn.dst == reg)?;
         Some(Self {
-            op: &code[pos],
+            op: &code[pos].op,
             before: &code[..pos],
         })
     }
@@ -44,14 +27,14 @@ impl<'a> Definition<'a> {
     fn constant_operand(self, a: u8, b: u8) -> Option<(Self, f32)> {
         let (a, b) = (self.input(a)?, self.input(b)?);
         match (*a.op, *b.op) {
-            (Insn::Splat { val, .. }, _) => Some((b, val)),
-            (_, Insn::Splat { val, .. }) => Some((a, val)),
+            (Op::Const(val), _) => Some((b, val.get())),
+            (_, Op::Const(val)) => Some((a, val.get())),
             _ => None,
         }
     }
 
     fn weighted(self) -> Option<(Self, f32)> {
-        if let Insn::Mul { a, b, .. } = *self.op {
+        if let Op::Mul(a, b) = *self.op {
             self.constant_operand(a, b)
         } else {
             Some((self, 1.))
@@ -59,38 +42,37 @@ impl<'a> Definition<'a> {
     }
 
     fn band(self) -> Option<Band> {
-        let Insn::LoadBand {
+        let Op::Band {
             input_idx,
             scale,
             add_offset,
-            ..
         } = *self.op
         else {
             return None;
         };
         Some(Band {
             input: input_idx,
-            scale,
-            offset: add_offset,
+            scale: scale.get(),
+            offset: add_offset.get(),
         })
     }
 }
 
 impl R32uiPlan {
     pub fn compile(program: &Program) -> Option<Self> {
-        let mut root = Definition::find(&program.insns, program.output_reg)?;
+        let mut root = Definition::find(program.insns(), program.output_reg())?;
         let mut bounds = None;
-        if let Insn::Clamp { a, lo, hi, .. } = *root.op {
-            bounds = Some((lo, hi));
-            root = root.input(a)?;
+        if let Op::Clamp { x, lo, hi } = *root.op {
+            bounds = Some((lo.get(), hi.get()));
+            root = root.input(x)?;
         }
 
         // A ratio has a (possibly scaled) difference numerator and a linear
         // denominator over the same two band definitions. This includes EVI.
         let mut numerator = None;
-        if let Insn::Div { a, b, .. } = *root.op {
+        if let Op::Div(a, b) = *root.op {
             let (diff, scale) = root.input(a)?.weighted()?;
-            let Insn::Sub { a: l, b: r, .. } = *diff.op else {
+            let Op::Sub(l, r) = *diff.op else {
                 return None;
             };
             numerator = Some((
@@ -103,10 +85,10 @@ impl R32uiPlan {
 
         // Adding -0 is the IEEE identity for both signs of zero.
         let (sum, bias) = match *root.op {
-            Insn::Add { a, b, .. } => root.constant_operand(a, b).unwrap_or((root, -0.)),
+            Op::Add(a, b) => root.constant_operand(a, b).unwrap_or((root, -0.)),
             _ => (root, -0.),
         };
-        let (left, right, weights) = if let Insn::Add { a, b, .. } = *sum.op {
+        let (left, right, weights) = if let Op::Add(a, b) = *sum.op {
             let (mut left, mut lw) = sum.input(a)?.weighted()?;
             let (mut right, mut rw) = sum.input(b)?.weighted()?;
             if let Some((l, r, _)) = numerator {

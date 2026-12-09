@@ -31,9 +31,9 @@ fn scalar_word(value: f32, valid: bool) -> [u8; 4] {
 // Interpret the source expression one sample at a time. Option carries VM validity,
 // including Some(NaN). Apply the port's finiteness rule only at the very end.
 fn reference(expr: &Expr, inputs: &[RowView<'_>], x: usize) -> Option<f32> {
-    use Expr::*;
+    use Op::*;
     let eval = |e: &Expr| reference(e, inputs, x);
-    Some(match expr {
+    Some(match &expr.0 {
         Band {
             input_idx,
             scale,
@@ -74,13 +74,14 @@ fn reference(expr: &Expr, inputs: &[RowView<'_>], x: usize) -> Option<f32> {
                 _ => panic!("unsupported fixture layout"),
             };
             // Like the VM loader, an identity band is a pure copy, so -0.0 survives.
-            if *scale == 1. && *add_offset == 0. {
+            let (scale, add_offset) = (scale.get(), add_offset.get());
+            if scale == 1. && add_offset == 0. {
                 raw
             } else {
                 (raw + add_offset) * scale
             }
         }
-        Const(v) => *v,
+        Const(v) => v.get(),
         Add(a, b) => eval(a)? + eval(b)?,
         Sub(a, b) => eval(a)? - eval(b)?,
         Mul(a, b) => eval(a)? * eval(b)?,
@@ -108,10 +109,11 @@ fn reference(expr: &Expr, inputs: &[RowView<'_>], x: usize) -> Option<f32> {
         }
         Clamp { x, lo, hi } => {
             let v = eval(x)?;
-            if v < *lo {
-                *lo
-            } else if v > *hi {
-                *hi
+            let (lo, hi) = (lo.get(), hi.get());
+            if v < lo {
+                lo
+            } else if v > hi {
+                hi
             } else {
                 v
             }
@@ -188,37 +190,41 @@ fn plans_match_register_dataflow_and_decline_unsupported_rows_before_writing() {
     ] {
         assert!(R32uiPlan::compile(&Program::compile(&expr).unwrap()).is_some());
     }
-    let mut program = Program::compile(&ndvi).unwrap();
-    // Destroy a live add operand. An opcode-only matcher would fuse this program.
-    if let Insn::Sub { ref mut dst, a, .. } = program.insns[2] {
-        *dst = a;
-    }
+    let program = Program::compile(&ndvi).unwrap();
+    // Destroy a live add operand: the subtraction overwrites it and the division
+    // follows its result there. An opcode-only matcher would fuse this program.
+    let mut insns = program.insns().to_vec();
+    let Op::Sub(_, b) = insns[2].op else {
+        panic!("expected the difference: {insns:?}");
+    };
+    let Op::Div(_, sum) = insns[4].op else {
+        panic!("expected the ratio: {insns:?}");
+    };
+    insns[2].dst = b;
+    insns[4].op = Op::Div(b, sum);
+    let program = Program::new(insns, program.output_reg(), program.num_regs(), 2).unwrap();
     assert!(R32uiPlan::compile(&program).is_none());
     assert!(R32uiPlan::compile(&Program::compile(&Expr::add(red, nir)).unwrap()).is_some());
 
     // Sum first, then subtraction overwrites a source, the division overwrites
     // its numerator, and an unrelated instruction follows the output.
-    let mut reordered = Program::compile(&ndvi).unwrap();
-    reordered.insns = vec![
-        Insn::LoadBand {
-            dst: 4,
-            input_idx: 1,
-            scale: 1.,
-            add_offset: 0.,
+    let load = |dst, input_idx| Insn {
+        dst,
+        op: Op::Band {
+            input_idx,
+            scale: F32Bits::new(1.),
+            add_offset: F32Bits::new(0.),
         },
-        Insn::LoadBand {
-            dst: 2,
-            input_idx: 0,
-            scale: 1.,
-            add_offset: 0.,
-        },
-        Insn::Add { dst: 1, a: 2, b: 4 },
-        Insn::Sub { dst: 4, a: 4, b: 2 },
-        Insn::Div { dst: 4, a: 4, b: 1 },
-        Insn::Abs { dst: 2, a: 2 },
+    };
+    let insns = vec![
+        load(4, 1),
+        load(2, 0),
+        Insn { dst: 1, op: Op::Add(2, 4) },
+        Insn { dst: 4, op: Op::Sub(4, 2) },
+        Insn { dst: 4, op: Op::Div(4, 1) },
+        Insn { dst: 2, op: Op::Abs(2) },
     ];
-    reordered.output_reg = 4;
-    reordered.num_regs = 5;
+    let reordered = Program::new(insns, 4, 5, 2).unwrap();
     let plan = R32uiPlan::compile(&reordered).unwrap();
     let mut pair = [0; 4];
     assert!(plan.write_row(
@@ -273,9 +279,9 @@ fn f32_rows_match_reference_for_all_tails() {
             Expr::clamp(Expr::band(0), f32::NAN, -0.),
             Expr::clamp(Expr::band(0), 0., f32::NAN),
             Expr::clamp(Expr::band_scaled(0, 1., -0.), -0., 0.),
-            Expr::IsValid(Box::new(Expr::band(0))),
+            Expr::is_valid(Expr::band(0)),
             Expr::coalesce(Expr::log10(Expr::band(0)), Expr::constant(-0.)),
-            Expr::CmpLt(Box::new(Expr::band(0)), Box::new(Expr::constant(3.))),
+            Expr::cmp_lt(Expr::band(0), Expr::constant(3.)),
         ] {
             check_row(&expr, &input);
         }
@@ -355,11 +361,11 @@ fn ndvi_and_multiband_dags_match_reference_for_all_tails() {
     let a = Expr::band(0);
     let b = Expr::band_scaled(1, -1., -0.);
     let ratio = Expr::div(a.clone(), b.clone());
-    let expr = Expr::Select {
-        cond: Box::new(Expr::IsValid(Box::new(ratio.clone()))),
-        then_v: Box::new(Expr::add(Expr::mul(ratio, a.clone()), b.clone())),
-        else_v: Box::new(Expr::coalesce(b, Expr::constant(17.))),
-    };
+    let expr = Expr::select(
+        Expr::is_valid(ratio.clone()),
+        Expr::add(Expr::mul(ratio, a.clone()), b.clone()),
+        Expr::coalesce(b, Expr::constant(17.)),
+    );
     for input0 in [
         raw(&u8s, SampleType::Uint8, Some(255.)),
         raw(&u8s, SampleType::Uint8, Some(0.25)),
@@ -452,7 +458,7 @@ fn fused_sources_and_formulas_match_the_scalar_oracle() {
             let program = Program::compile(&expr).unwrap();
             assert!(R32uiPlan::compile(&program).is_some());
             for left in rows {
-                if program.num_inputs == 1 {
+                if program.num_inputs() == 1 {
                     check_row(&expr, &[left]);
                 } else {
                     for right in rows {

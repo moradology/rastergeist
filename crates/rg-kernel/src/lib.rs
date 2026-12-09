@@ -34,7 +34,7 @@ use rg_core::{ByteOrder, LANES, SampleType, Summary};
 #[cfg(test)]
 use load::summary_from_counts;
 #[cfg(test)]
-use rg_expr::{Insn, Program};
+use rg_expr::{F32Bits, Insn, Op, Program};
 
 #[cfg(test)]
 mod r32ui_tests;

@@ -1,7 +1,7 @@
 use crate::load::load_band_chunk;
 use crate::{RowView, quad};
 use rg_core::{F32Reg, LANES, Mask, Summary};
-use rg_expr::{Insn, MAX_REGS, Program};
+use rg_expr::{Insn, MAX_REGS, Op, Program};
 
 /// Reusable L1-resident VM register frame (~20 KiB total).
 pub struct Frame {
@@ -130,174 +130,180 @@ impl Frame {
         };
     }
 
-    /// Execute `program` for `len` pixels starting at column `x0` in `inputs`.
+    /// Execute `program` for `len` pixels starting at column `x0` in `inputs`,
+    /// which must bind at least `program.num_inputs()` rows.
     /// Returns the output register index.
     pub fn eval_chunk(&mut self, program: &Program, inputs: &[RowView<'_>], x0: usize, len: usize) -> usize {
         debug_assert!(len <= LANES);
-        for &insn in &program.insns {
-            match insn {
-                Insn::LoadBand {
-                    dst,
-                    input_idx,
-                    scale,
-                    add_offset,
-                } => {
-                    let d = dst as usize;
-                    let view = inputs[input_idx as usize];
-                    let summary = load_band_chunk(
-                        view,
-                        x0,
-                        len,
-                        scale,
-                        add_offset,
-                        &mut self.f[d].0,
-                        &mut self.m[d].0,
-                    );
-                    self.s[d] = summary;
+        debug_assert!(inputs.len() >= usize::from(program.num_inputs()));
+        for &insn in program.insns() {
+            self.step(insn, inputs, x0, len);
+        }
+        usize::from(program.output_reg())
+    }
+
+    /// Execute one instruction. Every arm honors the aliasing contract on [`Insn`].
+    #[inline(always)]
+    fn step(&mut self, Insn { dst, op }: Insn, inputs: &[RowView<'_>], x0: usize, len: usize) {
+        match op {
+            Op::Band {
+                input_idx,
+                scale,
+                add_offset,
+            } => {
+                let d = dst as usize;
+                let view = inputs[input_idx as usize];
+                let summary = load_band_chunk(
+                    view,
+                    x0,
+                    len,
+                    scale.get(),
+                    add_offset.get(),
+                    &mut self.f[d].0,
+                    &mut self.m[d].0,
+                );
+                self.s[d] = summary;
+            }
+            Op::Const(val) => {
+                let d = dst as usize;
+                self.f[d].0[..len].fill(val.get());
+                self.set_validity(d, Validity::All);
+            }
+            Op::Add(a, b) => {
+                self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x + y);
+            }
+            Op::Sub(a, b) => {
+                self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x - y);
+            }
+            Op::Mul(a, b) => {
+                self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x * y);
+            }
+            Op::Div(a, b) => {
+                let (d, a, b) = (dst as usize, a as usize, b as usize);
+                quad::frame_div(self, d, a, b, len);
+            }
+            Op::Abs(a) => {
+                let (d, a) = (dst as usize, a as usize);
+                if self.propagate_validity(d, a) {
+                    for i in 0..LANES {
+                        self.f[d].0[i] = self.f[a].0[i].abs();
+                    }
                 }
-                Insn::Splat { dst, val } => {
-                    let d = dst as usize;
-                    self.f[d].0[..len].fill(val);
+            }
+            // NaN is inside both domains and stays a valid NaN.
+            Op::Sqrt(a) => {
+                let ok = |v: f32| v >= 0.0 || v.is_nan();
+                self.unary_domain(dst.into(), a.into(), len, ok, f32::sqrt);
+            }
+            Op::Log10(a) => {
+                let ok = |v: f32| v > 0.0 || v.is_nan();
+                self.unary_domain(dst.into(), a.into(), len, ok, f32::log10);
+            }
+            Op::Clamp { x: a, lo, hi } => {
+                let (d, a) = (dst as usize, a as usize);
+                if self.propagate_validity(d, a) {
+                    quad::frame_clamp(self, d, a, lo.get(), hi.get());
+                }
+            }
+            Op::CmpGt(a, b) => {
+                let gt = |x, y| if x > y { 1.0 } else { 0.0 };
+                self.binary_lanes(dst.into(), a.into(), b.into(), gt);
+            }
+            Op::CmpLt(a, b) => {
+                let lt = |x, y| if x < y { 1.0 } else { 0.0 };
+                self.binary_lanes(dst.into(), a.into(), b.into(), lt);
+            }
+            Op::Select {
+                cond,
+                then_v,
+                else_v,
+            } => {
+                let (d, c, t, e) = (dst as usize, cond as usize, then_v as usize, else_v as usize);
+                let (sc, st, se) = (self.s[c], self.s[t], self.s[e]);
+                if sc == Summary::NoneValid {
+                    self.set_validity(d, Validity::None);
+                    return;
+                }
+                // Capture selector once BEFORE writing f[d] (fixes dst == cond aliasing!).
+                let fc = self.f[c].0;
+                let ft = self.f[t].0;
+                let fe = self.f[e].0;
+                let mut sel = [0u8; LANES];
+                for i in 0..LANES {
+                    let pick_then = fc[i] != 0.0;
+                    self.f[d].0[i] = if pick_then { ft[i] } else { fe[i] };
+                    sel[i] = (pick_then as u8).wrapping_neg();
+                }
+                if sc == Summary::AllValid && st == Summary::AllValid && se == Summary::AllValid {
                     self.set_validity(d, Validity::All);
+                } else {
+                    let mc_buf = self.mask_bytes(c);
+                    let mt_buf = self.mask_bytes(t);
+                    let me_buf = self.mask_bytes(e);
+                    for i in 0..LANES {
+                        let chosen_m = (sel[i] & mt_buf[i]) | (!sel[i] & me_buf[i]);
+                        self.m[d].0[i] = mc_buf[i] & chosen_m;
+                    }
+                    self.s[d] = Summary::from_mask(&self.m[d], len);
                 }
-                Insn::Add { dst, a, b } => {
-                    self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x + y);
-                }
-                Insn::Sub { dst, a, b } => {
-                    self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x - y);
-                }
-                Insn::Mul { dst, a, b } => {
-                    self.binary_lanes(dst.into(), a.into(), b.into(), |x, y| x * y);
-                }
-                Insn::Div { dst, a, b } => {
-                    let (d, a, b) = (dst as usize, a as usize, b as usize);
-                    quad::frame_div(self, d, a, b, len);
-                }
-                Insn::Abs { dst, a } => {
-                    let (d, a) = (dst as usize, a as usize);
-                    if self.propagate_validity(d, a) {
-                        for i in 0..LANES {
-                            self.f[d].0[i] = self.f[a].0[i].abs();
+            }
+            Op::IsValid(a) => {
+                let (d, a) = (dst as usize, a as usize);
+                match self.validity(a) {
+                    Validity::All => self.f[d].0[..len].fill(1.0),
+                    Validity::None => self.f[d].0[..len].fill(0.0),
+                    Validity::Mixed(mask) => {
+                        let mask = *mask;
+                        for i in 0..len {
+                            self.f[d].0[i] = if mask[i] != 0 { 1.0 } else { 0.0 };
                         }
                     }
                 }
-                // NaN is inside both domains and stays a valid NaN.
-                Insn::Sqrt { dst, a } => {
-                    let ok = |v: f32| v >= 0.0 || v.is_nan();
-                    self.unary_domain(dst.into(), a.into(), len, ok, f32::sqrt);
-                }
-                Insn::Log10 { dst, a } => {
-                    let ok = |v: f32| v > 0.0 || v.is_nan();
-                    self.unary_domain(dst.into(), a.into(), len, ok, f32::log10);
-                }
-                Insn::Clamp { dst, a, lo, hi } => {
-                    let (d, a) = (dst as usize, a as usize);
-                    if self.propagate_validity(d, a) {
-                        quad::frame_clamp(self, d, a, lo, hi);
-                    }
-                }
-                Insn::CmpGt { dst, a, b } => {
-                    let gt = |x, y| if x > y { 1.0 } else { 0.0 };
-                    self.binary_lanes(dst.into(), a.into(), b.into(), gt);
-                }
-                Insn::CmpLt { dst, a, b } => {
-                    let lt = |x, y| if x < y { 1.0 } else { 0.0 };
-                    self.binary_lanes(dst.into(), a.into(), b.into(), lt);
-                }
-                Insn::Select {
-                    dst,
-                    cond,
-                    then_v,
-                    else_v,
-                } => {
-                    let (d, c, t, e) = (dst as usize, cond as usize, then_v as usize, else_v as usize);
-                    let (sc, st, se) = (self.s[c], self.s[t], self.s[e]);
-                    if sc == Summary::NoneValid {
-                        self.set_validity(d, Validity::None);
-                        continue;
-                    }
-                    // Capture selector once BEFORE writing f[d] (fixes dst == cond aliasing!).
-                    let fc = self.f[c].0;
-                    let ft = self.f[t].0;
-                    let fe = self.f[e].0;
-                    let mut sel = [0u8; LANES];
-                    for i in 0..LANES {
-                        let pick_then = fc[i] != 0.0;
-                        self.f[d].0[i] = if pick_then { ft[i] } else { fe[i] };
-                        sel[i] = (pick_then as u8).wrapping_neg();
-                    }
-                    if sc == Summary::AllValid && st == Summary::AllValid && se == Summary::AllValid {
+                self.set_validity(d, Validity::All);
+            }
+            Op::Coalesce(a, b) => {
+                let (d, a, b) = (dst as usize, a as usize, b as usize);
+                let (sa, sb) = (self.s[a], self.s[b]);
+                match (sa, sb) {
+                    (Summary::AllValid, _) => {
+                        if d != a {
+                            self.f[d] = self.f[a];
+                        }
                         self.set_validity(d, Validity::All);
-                    } else {
-                        let mc_buf = self.mask_bytes(c);
-                        let mt_buf = self.mask_bytes(t);
-                        let me_buf = self.mask_bytes(e);
+                    }
+                    (Summary::NoneValid, _) => {
+                        if d != b {
+                            self.f[d] = self.f[b];
+                            self.m[d] = self.m[b];
+                        }
+                        self.s[d] = sb;
+                    }
+                    (_, Summary::NoneValid) => {
+                        if d != a {
+                            self.f[d] = self.f[a];
+                            self.m[d] = self.m[a];
+                        }
+                        self.s[d] = sa;
+                    }
+                    _ => {
+                        let fa = self.f[a].0;
+                        let fb = self.f[b].0;
+                        let ma_buf = self.m[a].0;
+                        let mb_buf = self.mask_bytes(b);
                         for i in 0..LANES {
-                            let chosen_m = (sel[i] & mt_buf[i]) | (!sel[i] & me_buf[i]);
-                            self.m[d].0[i] = mc_buf[i] & chosen_m;
+                            if ma_buf[i] != 0 {
+                                self.f[d].0[i] = fa[i];
+                                self.m[d].0[i] = 0xFF;
+                            } else {
+                                self.f[d].0[i] = fb[i];
+                                self.m[d].0[i] = mb_buf[i];
+                            }
                         }
                         self.s[d] = Summary::from_mask(&self.m[d], len);
                     }
                 }
-                Insn::IsValid { dst, a } => {
-                    let (d, a) = (dst as usize, a as usize);
-                    match self.validity(a) {
-                        Validity::All => self.f[d].0[..len].fill(1.0),
-                        Validity::None => self.f[d].0[..len].fill(0.0),
-                        Validity::Mixed(mask) => {
-                            let mask = *mask;
-                            for i in 0..len {
-                                self.f[d].0[i] = if mask[i] != 0 { 1.0 } else { 0.0 };
-                            }
-                        }
-                    }
-                    self.set_validity(d, Validity::All);
-                }
-                Insn::Coalesce { dst, a, b } => {
-                    let (d, a, b) = (dst as usize, a as usize, b as usize);
-                    let (sa, sb) = (self.s[a], self.s[b]);
-                    match (sa, sb) {
-                        (Summary::AllValid, _) => {
-                            if d != a {
-                                self.f[d] = self.f[a];
-                            }
-                            self.set_validity(d, Validity::All);
-                        }
-                        (Summary::NoneValid, _) => {
-                            if d != b {
-                                self.f[d] = self.f[b];
-                                self.m[d] = self.m[b];
-                            }
-                            self.s[d] = sb;
-                        }
-                        (_, Summary::NoneValid) => {
-                            if d != a {
-                                self.f[d] = self.f[a];
-                                self.m[d] = self.m[a];
-                            }
-                            self.s[d] = sa;
-                        }
-                        _ => {
-                            let fa = self.f[a].0;
-                            let fb = self.f[b].0;
-                            let ma_buf = self.m[a].0;
-                            let mb_buf = self.mask_bytes(b);
-                            for i in 0..LANES {
-                                if ma_buf[i] != 0 {
-                                    self.f[d].0[i] = fa[i];
-                                    self.m[d].0[i] = 0xFF;
-                                } else {
-                                    self.f[d].0[i] = fb[i];
-                                    self.m[d].0[i] = mb_buf[i];
-                                }
-                            }
-                            self.s[d] = Summary::from_mask(&self.m[d], len);
-                        }
-                    }
-                }
             }
         }
-        program.output_reg as usize
     }
 }
 
@@ -324,7 +330,17 @@ fn combine_and_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rg_expr::Expr;
+    use rg_expr::{Expr, F32Bits};
+
+    fn insn(dst: u8, op: Op<u8>) -> Insn {
+        Insn { dst, op }
+    }
+
+    /// Load input `input_idx` unscaled.
+    fn load(dst: u8, input_idx: u8) -> Insn {
+        let (scale, add_offset) = (F32Bits::new(1.0), F32Bits::new(0.0));
+        insn(dst, Op::Band { input_idx, scale, add_offset })
+    }
 
     fn seeded_dirty_frame() -> Frame {
         let mut frame = Frame::new();
@@ -342,18 +358,14 @@ mod tests {
     fn select_dst_equals_cond_preserves_valid_zero_and_masks() {
         // Specifically exercises Opus/Astra Bug 1: dst == cond, cond=1, then=0.0 (valid), else=invalid!
         let mut frame = seeded_dirty_frame();
-        let prog = Program {
-            insns: vec![
-                Insn::LoadBand { dst: 0, input_idx: 0, scale: 1.0, add_offset: 0.0 }, // cond
-                Insn::LoadBand { dst: 1, input_idx: 1, scale: 1.0, add_offset: 0.0 }, // then
-                Insn::LoadBand { dst: 2, input_idx: 2, scale: 1.0, add_offset: 0.0 }, // else
-                Insn::Select { dst: 0, cond: 0, then_v: 1, else_v: 2 },               // dst == cond!
-                Insn::IsValid { dst: 3, a: 0 },
-            ],
-            output_reg: 0,
-            num_regs: 4,
-            num_inputs: 3,
-        };
+        let insns = vec![
+            load(0, 0), // cond
+            load(1, 1), // then
+            load(2, 2), // else
+            insn(0, Op::Select { cond: 0, then_v: 1, else_v: 2 }), // dst == cond!
+            insn(3, Op::IsValid(0)),
+        ];
+        let prog = Program::new(insns, 0, 4, 3).unwrap();
 
         for len in [1usize, 13, 255, 256] {
             let cond_v = vec![1.0f32; len];
@@ -395,18 +407,14 @@ mod tests {
         let c_v = [999.0f32; 16];
         let c_m = [0x00u8; 16]; // NoneValid
 
-        let prog = Program {
-            insns: vec![
-                Insn::LoadBand { dst: 0, input_idx: 0, scale: 1.0, add_offset: 0.0 },
-                Insn::LoadBand { dst: 1, input_idx: 1, scale: 1.0, add_offset: 0.0 },
-                Insn::LoadBand { dst: 2, input_idx: 2, scale: 1.0, add_offset: 0.0 },
-                Insn::Add { dst: 0, a: 0, b: 1 },      // dst == AllValid operand!
-                Insn::Coalesce { dst: 0, a: 0, b: 2 }, // Coalesce(Mixed, NoneValid)!
-            ],
-            output_reg: 0,
-            num_regs: 3,
-            num_inputs: 3,
-        };
+        let insns = vec![
+            load(0, 0),
+            load(1, 1),
+            load(2, 2),
+            insn(0, Op::Add(0, 1)),      // dst == AllValid operand!
+            insn(0, Op::Coalesce(0, 2)), // Coalesce(Mixed, NoneValid)!
+        ];
+        let prog = Program::new(insns, 0, 3, 3).unwrap();
         let inputs = [
             RowView::ResampledF32 { values: &a_v, valid: &a_m },
             RowView::ResampledF32 { values: &b_v, valid: &b_m },
@@ -502,12 +510,13 @@ mod tests {
         }
     }
 
+    /// Run one instruction over seeded registers. This bypasses `Program`, which
+    /// rejects operands that no instruction defines.
     fn run(frame: &mut Frame, insn: Insn, inputs: &[RowView<'_>], len: usize) {
-        let program = Program { insns: vec![insn], output_reg: 0, num_regs: 4, num_inputs: 1 };
-        frame.eval_chunk(&program, inputs, 0, len);
+        frame.step(insn, inputs, 0, len);
     }
 
-    type BinaryCase = (&'static str, fn(u8, u8, u8) -> Insn, fn(Lane, Lane) -> Lane, bool);
+    type BinaryCase = (&'static str, fn(u8, u8) -> Op<u8>, fn(Lane, Lane) -> Lane, bool);
 
     #[test]
     fn tail_lanes_never_affect_binary_ops() {
@@ -516,15 +525,15 @@ mod tests {
         }
         // (name, instruction, scalar reference, summary is recomputed exactly)
         let cases: [BinaryCase; 7] = [
-            ("add", |dst, a, b| Insn::Add { dst, a, b }, |a, b| both(a, b, |x, y| x + y), false),
-            ("sub", |dst, a, b| Insn::Sub { dst, a, b }, |a, b| both(a, b, |x, y| x - y), false),
-            ("mul", |dst, a, b| Insn::Mul { dst, a, b }, |a, b| both(a, b, |x, y| x * y), false),
-            ("div", |dst, a, b| Insn::Div { dst, a, b }, |a, b| b.filter(|&y| y != 0.0).and_then(|y| Some(a? / y)), true),
-            ("gt", |dst, a, b| Insn::CmpGt { dst, a, b }, |a, b| both(a, b, |x, y| f32::from(u8::from(x > y))), false),
-            ("lt", |dst, a, b| Insn::CmpLt { dst, a, b }, |a, b| both(a, b, |x, y| f32::from(u8::from(x < y))), false),
-            ("coalesce", |dst, a, b| Insn::Coalesce { dst, a, b }, |a, b| a.or(b), false),
+            ("add", Op::Add, |a, b| both(a, b, |x, y| x + y), false),
+            ("sub", Op::Sub, |a, b| both(a, b, |x, y| x - y), false),
+            ("mul", Op::Mul, |a, b| both(a, b, |x, y| x * y), false),
+            ("div", Op::Div, |a, b| b.filter(|&y| y != 0.0).and_then(|y| Some(a? / y)), true),
+            ("gt", Op::CmpGt, |a, b| both(a, b, |x, y| f32::from(u8::from(x > y))), false),
+            ("lt", Op::CmpLt, |a, b| both(a, b, |x, y| f32::from(u8::from(x < y))), false),
+            ("coalesce", Op::Coalesce, |a, b| a.or(b), false),
         ];
-        for (name, insn, reference, exact) in cases {
+        for (name, op, reference, exact) in cases {
             for len in LENS {
                 for (sa, sb) in STATES.iter().flat_map(|&a| STATES.map(|b| (a, b))) {
                     for garbage in 0..3 {
@@ -536,7 +545,7 @@ mod tests {
                                 vb = va.clone();
                             }
                             let expected: Vec<_> = va.iter().zip(&vb).map(|(&x, &y)| reference(x, y)).collect();
-                            run(&mut frame, insn(dst, 0, b), &[], len);
+                            run(&mut frame, insn(dst, op(0, b)), &[], len);
                             let ctx = format!("{name} len={len} {sa:?}/{sb:?} dst={dst} b={b} garbage={garbage}");
                             assert_lanes(&frame, dst as usize, &expected, exact, &ctx);
                         }
@@ -546,7 +555,7 @@ mod tests {
         }
     }
 
-    type UnaryCase = (&'static str, fn(u8, u8) -> Insn, fn(Lane) -> Lane, bool);
+    type UnaryCase = (&'static str, fn(u8) -> Op<u8>, fn(Lane) -> Lane, bool);
 
     #[test]
     fn tail_lanes_never_affect_unary_ops() {
@@ -554,14 +563,14 @@ mod tests {
             if v < lo { lo } else if v > hi { hi } else { v }
         }
         let cases: [UnaryCase; 6] = [
-            ("abs", |dst, a| Insn::Abs { dst, a }, |a| a.map(f32::abs), false),
-            ("sqrt", |dst, a| Insn::Sqrt { dst, a }, |a| a.filter(|&v| v >= 0.0 || v.is_nan()).map(f32::sqrt), true),
-            ("log10", |dst, a| Insn::Log10 { dst, a }, |a| a.filter(|&v| v > 0.0 || v.is_nan()).map(f32::log10), true),
-            ("clamp", |dst, a| Insn::Clamp { dst, a, lo: -1.0, hi: 2.0 }, |a| a.map(|v| clamp(v, -1.0, 2.0)), false),
-            ("clamp-reversed", |dst, a| Insn::Clamp { dst, a, lo: 2.0, hi: -1.0 }, |a| a.map(|v| clamp(v, 2.0, -1.0)), false),
-            ("is_valid", |dst, a| Insn::IsValid { dst, a }, |a| Some(f32::from(u8::from(a.is_some()))), true),
+            ("abs", Op::Abs, |a| a.map(f32::abs), false),
+            ("sqrt", Op::Sqrt, |a| a.filter(|&v| v >= 0.0 || v.is_nan()).map(f32::sqrt), true),
+            ("log10", Op::Log10, |a| a.filter(|&v| v > 0.0 || v.is_nan()).map(f32::log10), true),
+            ("clamp", |x| Op::Clamp { x, lo: F32Bits::new(-1.0), hi: F32Bits::new(2.0) }, |a| a.map(|v| clamp(v, -1.0, 2.0)), false),
+            ("clamp-reversed", |x| Op::Clamp { x, lo: F32Bits::new(2.0), hi: F32Bits::new(-1.0) }, |a| a.map(|v| clamp(v, 2.0, -1.0)), false),
+            ("is_valid", Op::IsValid, |a| Some(f32::from(u8::from(a.is_some()))), true),
         ];
-        for (name, insn, reference, exact) in cases {
+        for (name, op, reference, exact) in cases {
             for len in LENS {
                 for sa in STATES {
                     for garbage in 0..3 {
@@ -569,7 +578,7 @@ mod tests {
                             let mut frame = seeded_dirty_frame();
                             let va = seed(&mut frame, 0, sa, len, garbage);
                             let expected: Vec<_> = va.into_iter().map(reference).collect();
-                            run(&mut frame, insn(dst, 0), &[], len);
+                            run(&mut frame, insn(dst, op(0)), &[], len);
                             let ctx = format!("{name} len={len} {sa:?} dst={dst} garbage={garbage}");
                             assert_lanes(&frame, dst as usize, &expected, exact, &ctx);
                         }
@@ -590,7 +599,7 @@ mod tests {
                         let expected: Vec<_> = (0..len)
                             .map(|i| c[i].and_then(|v| if v != 0.0 { t[i] } else { e[i] }))
                             .collect();
-                        run(&mut frame, Insn::Select { dst, cond: 0, then_v: 1, else_v: 2 }, &[], len);
+                        run(&mut frame, insn(dst, Op::Select { cond: 0, then_v: 1, else_v: 2 }), &[], len);
                         let ctx = format!("select len={len} {states:?} dst={dst} garbage={garbage}");
                         assert_lanes(&frame, dst as usize, &expected, true, &ctx);
                     }
@@ -603,7 +612,7 @@ mod tests {
     fn tail_lanes_never_affect_loads_and_splats() {
         for len in LENS {
             let mut frame = seeded_dirty_frame();
-            run(&mut frame, Insn::Splat { dst: 0, val: 7.0 }, &[], len);
+            run(&mut frame, insn(0, Op::Const(F32Bits::new(7.0))), &[], len);
             assert_lanes(&frame, 0, &vec![Some(7.0); len], true, "splat");
 
             for state in STATES {
@@ -619,7 +628,7 @@ mod tests {
                 let expected: Vec<_> = (0..len).map(|i| (valid[i] != 0).then_some(values[i])).collect();
                 let mut frame = seeded_dirty_frame();
                 let inputs = [RowView::ResampledF32 { values: &values, valid: &valid }];
-                run(&mut frame, Insn::LoadBand { dst: 0, input_idx: 0, scale: 1.0, add_offset: 0.0 }, &inputs, len);
+                run(&mut frame, load(0, 0), &inputs, len);
                 assert_lanes(&frame, 0, &expected, true, &format!("load len={len} {state:?}"));
             }
         }

@@ -142,7 +142,7 @@ impl Default for HistogramCache {
                 size_of::<Layer<HistogramParams>>()
                     + 96
                     + l.inputs.capacity() * size_of::<InputBinding>()
-                    + l.program.insns.capacity() * size_of::<rg_expr::Insn>()
+                    + l.program.insns().len() * size_of::<rg_expr::Insn>()
             },
         }))
     }
