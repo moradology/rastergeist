@@ -877,3 +877,6 @@ mod inspect_tests;
 
 #[cfg(test)]
 mod session_tests;
+
+#[cfg(test)]
+mod early_stop_tests;

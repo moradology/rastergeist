@@ -486,6 +486,16 @@ impl Engine {
             ordered,
         );
         if !self.blocks.is_empty() {
+            // An in-flight block adopted from an earlier query keeps decoding up to
+            // max(existing, new) rows. One that already stopped short is replaced at
+            // admission.
+            for (key, pb) in &run.plan.blocks {
+                if let Some(BlockState::Decoding { decoder, .. }) =
+                    self.blocks.get_mut(key).map(|cb| &mut cb.state)
+                {
+                    decoder.extend_stop_row(self.cfg.early_stop.then_some(pb.needed_rows));
+                }
+            }
             for pos in run.units.eligible_positions() {
                 if deps_ready(&self.blocks, &run.plan.units[pos]) {
                     run.units.mark_resident(pos);

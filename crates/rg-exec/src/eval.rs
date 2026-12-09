@@ -387,6 +387,7 @@ impl Engine {
         if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
             run.units.transition(unit_pos, UnitState::Done);
         }
+        self.stamp_coarse_coverage();
         for key in deps_keys {
             if let Some(cb) = self.blocks.get_mut(&key) {
                 cb.pins = cb.pins.saturating_sub(1);
@@ -424,6 +425,7 @@ impl Engine {
             }
             if !histogram_only && q.stats.first_emit_at_block_bytes.is_none() {
                 q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
+                q.stats.timeline.first_emit_ms = Self::since(self.clock_ms, q.submitted_ms);
             }
         }
 

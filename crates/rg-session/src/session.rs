@@ -319,6 +319,7 @@ impl Session {
                 self.engine.set_fetch_drain_policy(fetch, policy);
             }
             Cmd::SetDrainingEnabled(on) => self.engine.set_draining_enabled(on),
+            Cmd::SetClockMs(ms) => self.engine.set_clock_ms(ms),
             Cmd::RegisterSource { source, index } => {
                 // A replaced source fails the active query inside the engine; the
                 // `Failed` action is delivered by the next poll.
@@ -357,6 +358,8 @@ impl Session {
                 ids.truncate(cap as usize);
                 return vec![Event::Reply(Reply::CompletedNativeTiles(ids))];
             }
+            Cmd::EarlyStop(q) => return vec![Event::Reply(Reply::EarlyStop(self.early_stop(q)))],
+            Cmd::Timeline(q) => return vec![Event::Reply(Reply::Timeline(self.timeline(q)))],
             Cmd::SketchSummary(q) => {
                 return vec![Event::Reply(Reply::SketchSummary(self.sketch_summary(q)))];
             }
@@ -675,6 +678,33 @@ impl Session {
     /// The eight `rg_last_stats` counters of a completed `query`.
     pub fn counters(&self, query: QueryId) -> Option<[u64; 8]> {
         Some(summarize(self.stats(query)?).counters)
+    }
+
+    /// Early-stop counters of a completed `query`:
+    /// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled,
+    /// partial_refetches]`.
+    pub fn early_stop(&self, query: QueryId) -> Option<[u64; 6]> {
+        let e = self.stats(query)?.early_stop;
+        Some([
+            u64::from(e.early_stop_blocks),
+            e.rows_saved,
+            e.rows_decoded,
+            u64::from(e.fetches_cancelled),
+            e.bytes_cancelled,
+            u64::from(e.partial_refetches),
+        ])
+    }
+
+    /// Host-clock milestones of a completed `query`:
+    /// `[first_emit_ms, coarse_coverage_ms, complete_ms]`, NaN when unset.
+    pub fn timeline(&self, query: QueryId) -> Option<[f64; 3]> {
+        let t = self.stats(query)?.timeline;
+        let ms = |v: Option<f64>| v.unwrap_or(f64::NAN);
+        Some([
+            ms(t.first_emit_ms),
+            ms(t.coarse_coverage_ms),
+            ms(t.complete_ms),
+        ])
     }
 
     /// Resolved IFD chosen by the planner for a completed `query`.

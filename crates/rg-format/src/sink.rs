@@ -18,6 +18,9 @@ pub struct DecodedBlock {
     pub buf: Vec<u8>,
     pub stride: usize,
     pub height: u32,
+    /// Rows actually decoded and predictor-reversed: `height`, or the row horizon of an
+    /// early-stopped block. Bytes past `rows * stride` are zero and must never be read.
+    pub rows: u32,
 }
 
 impl DecodedBlock {
@@ -30,6 +33,7 @@ impl DecodedBlock {
     /// Borrow consecutive rows.
     #[inline]
     pub fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
+        assert!(rows.end <= self.rows, "rows past the decoded horizon");
         &self.buf[rows.start as usize * self.stride..rows.end as usize * self.stride]
     }
 }
@@ -43,6 +47,10 @@ pub(crate) struct RowSink {
     height: u32,
     written: usize,
     watermark: u32,
+    /// Row horizon, `<= height`. Rows at or past it are never published.
+    stop_row: u32,
+    /// `stop_row * stride`: codecs never produce output past this byte.
+    limit: usize,
     predictor: PredictorState,
     spec: BlockSpec,
 }
@@ -76,6 +84,8 @@ impl RowSink {
             height: spec.height,
             written: 0,
             watermark: 0,
+            stop_row: spec.height,
+            limit: total,
             predictor,
             spec,
         })
@@ -98,30 +108,66 @@ impl RowSink {
         self.watermark
     }
 
-    /// The not yet written tail of the block.
+    pub(crate) fn stop_row(&self) -> u32 {
+        self.stop_row
+    }
+
+    /// Set the horizon (`None` = whole block), clamped to the block height.
+    pub(crate) fn set_stop_row(&mut self, stop_row: Option<u32>) {
+        self.stop_row = stop_row.map_or(self.height, |r| r.min(self.height));
+        self.limit = self.stop_row as usize * self.stride;
+    }
+
+    /// True when the horizon is short of the block height.
+    #[inline]
+    pub(crate) fn is_short(&self) -> bool {
+        self.stop_row < self.height
+    }
+
+    /// True once the sink reached a horizon short of the block height.
+    #[inline]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.is_short() && self.watermark >= self.stop_row
+    }
+
+    /// True once a codec has produced every byte a short horizon needs. A whole-block
+    /// horizon must still read its trailer, so this is always false for it.
+    #[inline]
+    pub(crate) fn past_horizon(&self) -> bool {
+        self.is_short() && self.written >= self.limit
+    }
+
+    /// Bytes still wanted before the horizon (whole block when there is no short horizon).
+    #[inline]
+    pub(crate) fn horizon_room(&self) -> usize {
+        self.limit - self.written
+    }
+
+    /// The not yet written tail up to the horizon.
     pub(crate) fn spare(&mut self) -> &mut [u8] {
-        &mut self.buf[self.written..]
+        &mut self.buf[self.written..self.limit]
     }
 
     /// Move past `n` bytes written to `spare()` without publishing rows yet.
     /// For codecs that emit many short runs per push; follow with `commit`.
     #[inline]
     pub(crate) fn advance(&mut self, n: usize) {
-        debug_assert!(n <= self.buf.len() - self.written);
+        debug_assert!(n <= self.limit - self.written);
         self.written += n;
     }
 
     /// Accept `n` bytes written to `spare()`, reverse any rows they complete,
     /// and return the new watermark.
     pub(crate) fn commit(&mut self, n: usize) -> Result<u32, FormatError> {
-        if n > self.buf.len() - self.written {
+        if n > self.limit - self.written {
             return Err(FormatError::BlockTooLarge);
         }
         self.written += n;
         if self.stride == 0 {
             return Ok(self.watermark);
         }
-        let completed = ((self.written / self.stride) as u32).min(self.height);
+        // Never un-predict rows at or past the horizon.
+        let completed = ((self.written / self.stride) as u32).min(self.stop_row);
         if completed > self.watermark {
             let spec = self.spec;
             let spp = spec.samples_per_pixel as usize;
@@ -167,25 +213,34 @@ impl RowSink {
     /// LZ77-style copy within `raw_history`: repeat its last `len` bytes and
     /// append `last`, without publishing. Returns `false`, writing nothing, if
     /// that would overrun the block. Only valid when `raw_history` is `Some`.
+    ///
+    /// Under a short horizon the repeat is cut exactly at the horizon instead.
     #[inline]
     pub(crate) fn repeat_tail(&mut self, len: usize, last: u8) -> bool {
         debug_assert!(self.raw_history().is_some_and(|h| h.len() >= len));
         let start = self.written;
-        if len + 1 > self.buf.len() - start {
+        let room = self.limit - start;
+        if len < room {
+            self.buf.copy_within(start - len..start, start);
+            self.buf[start + len] = last;
+            self.written += len + 1;
+            return true;
+        }
+        if !self.is_short() {
             return false;
         }
-        self.buf.copy_within(start - len..start, start);
-        self.buf[start + len] = last;
-        self.written += len + 1;
+        // Cut at the horizon: `last`, and any tail of the repeat, are never needed.
+        self.buf.copy_within(start - len..start - len + room, start);
+        self.written += room;
         true
     }
 
-    /// Validate that every row of the block was decoded and hand it over.
+    /// Validate that every row up to the horizon was decoded and hand it over.
     pub(crate) fn finish(self) -> Result<DecodedBlock, FormatError> {
-        if self.watermark < self.height {
+        if self.watermark < self.stop_row {
             return Err(FormatError::TruncatedBlock {
                 decoded_rows: self.watermark,
-                expected_rows: self.height,
+                expected_rows: self.stop_row,
             });
         }
         Ok(DecodedBlock {
@@ -193,6 +248,7 @@ impl RowSink {
             buf: self.buf,
             stride: self.stride,
             height: self.height,
+            rows: self.watermark,
         })
     }
 

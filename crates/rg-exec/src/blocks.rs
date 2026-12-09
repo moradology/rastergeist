@@ -81,6 +81,9 @@ pub(crate) enum BlockState {
         allocated_bytes: usize,
         feed: Feed,
     },
+    /// Settled: no more bytes will be decoded. `block.rows < block.height` for a block
+    /// stopped at its row horizon. Rows at or past `block.rows` are undefined and never
+    /// readable, so a later query that needs them re-fetches the block (see `admit_units`).
     Complete {
         block: DecodedBlock,
         allocated_bytes: usize,
@@ -92,7 +95,17 @@ impl BlockState {
     pub(crate) fn watermark(&self) -> u32 {
         match self {
             Self::Decoding { decoder, .. } => decoder.watermark(),
-            Self::Complete { block, .. } => block.height,
+            Self::Complete { block, .. } => block.rows,
+        }
+    }
+
+    /// Whether this block can still provide `rows` rows. A settled block stopped short
+    /// of them, or a decoder that already stopped short, never can.
+    #[inline]
+    pub(crate) fn can_reach(&self, rows: u32) -> bool {
+        match self {
+            Self::Decoding { decoder, .. } => decoder.stop_row() >= rows || !decoder.is_stopped(),
+            Self::Complete { block, .. } => block.rows >= rows,
         }
     }
 
@@ -259,6 +272,9 @@ impl Engine {
                     if !background && let Some(q) = self.query.as_mut() {
                         q.fail(ExecError::FetchFailed(id, err.to_string()));
                     }
+                    // Settle blocks that stopped earlier in this chunk first, so their
+                    // keys never linger to detach a later decoder of the same block.
+                    self.retire_stopped_blocks();
                     self.discard_fetch(id, true);
                     return Err(ExecError::Format(err));
                 }
@@ -274,6 +290,7 @@ impl Engine {
         for key in advanced_keys {
             self.notify_watermark_advanced(key);
         }
+        self.retire_stopped_blocks();
         // Once the last shared block has arrived, the rest of its coalesced GET is
         // speculative. Apply the same drain limits as at a query boundary.
         if self.fetches.release_shared_if_reached(id) {
@@ -289,6 +306,7 @@ impl Engine {
         completes_now: bool,
     ) -> Result<bool, FormatError> {
         let mut wm_advanced = false;
+        let mut stopped = false;
         if let Some(cb) = self.blocks.get_mut(&key) {
             cb.bytes_seen += data.len() as u64;
             self.tick += 1;
@@ -296,17 +314,169 @@ impl Engine {
             let prev_wm = cb.state.watermark();
             if let BlockState::Decoding { decoder, .. } = &mut cb.state {
                 wm_advanced = decoder.push_bytes(data)? > prev_wm;
+                stopped = decoder.is_stopped();
             }
         }
-        // Finishing consumes the decoder, so take the entry out of the map.
-        if completes_now && let Some(mut cb) = self.blocks.remove(&key) {
+        // A decoder at its row horizon will never read another byte: a buffered split
+        // tail is no longer needed.
+        if stopped && self.is_split_block(key) {
+            self.clear_split_block();
+        }
+        // Finishing consumes the decoder, so take the entry out of the map. A stopped
+        // decoder settles now (freeing its codec state) and its ranges drop the rest.
+        if (completes_now || stopped)
+            && let Some(mut cb) = self.blocks.remove(&key)
+        {
             let allocated_bytes = cb.state.allocated_bytes();
             cb.state = cb.state.finish_decoding().inspect_err(|_| {
                 self.arena.release(allocated_bytes);
             })?;
+            if let BlockState::Complete { block, .. } = &cb.state
+                && let Some(q) = self.query.as_mut()
+                && q.plan().is_some_and(|p| p.blocks.contains_key(&key))
+            {
+                let es = &mut q.stats.early_stop;
+                es.rows_decoded += u64::from(block.rows);
+                if block.rows < block.height {
+                    es.early_stop_blocks += 1;
+                    es.rows_saved += u64::from(block.height - block.rows);
+                }
+            }
             self.blocks.insert(key, cb);
+            if stopped {
+                self.stopped_blocks.push(key);
+            }
         }
         Ok(wm_advanced || completes_now)
+    }
+
+    /// Drop the remaining bytes of blocks that reached their row horizon from every range
+    /// carrying them, and cancel each range none of whose blocks still needs a byte. A
+    /// coalesced range with any block still short of its horizon keeps streaming (the
+    /// stopped block's slices are skipped in O(1)).
+    pub(crate) fn retire_stopped_blocks(&mut self) {
+        if self.stopped_blocks.is_empty() {
+            return;
+        }
+        let stopped = std::mem::take(&mut self.stopped_blocks);
+        // An unissued range (e.g. a first-paint suffix) never requests a stopped block.
+        for span in &mut self.planned_ranges {
+            span.blocks.retain(|b| !stopped.contains(&b.key));
+            if let (Some(start), Some(end)) = (
+                span.blocks.iter().map(|b| b.offset).min(),
+                span.blocks
+                    .iter()
+                    .map(|b| b.offset + u64::from(b.len))
+                    .max(),
+            ) {
+                span.start = span.start.max(start);
+                span.end = span.end.min(end);
+            }
+        }
+        self.planned_ranges.retain(|s| !s.blocks.is_empty());
+
+        let run = self.query.as_ref().and_then(|q| q.phase.run());
+        let mut cancel = Vec::new();
+        let mut detached = false;
+        for (&id, fetch) in self.fetches.iter_mut() {
+            let (cursor, end) = (fetch.cursor, fetch.range.end);
+            let FetchBody::Blocks { shares, owner, .. } = &mut fetch.body else {
+                continue;
+            };
+            let mut touched = false;
+            for share in shares.iter_mut() {
+                if !share.done && stopped.contains(&share.block.key) {
+                    share.done = true;
+                    touched = true;
+                }
+            }
+            if !touched || cursor >= end {
+                continue;
+            }
+            let background = matches!(owner, FetchOwner::Detached | FetchOwner::Draining);
+            if shares.iter().all(|s| s.done) {
+                cancel.push((id, end - cursor, background));
+                continue;
+            }
+            // The rest only serves blocks of an earlier query: stop counting it as this
+            // query's work, and let the drain policy decide whether it may finish.
+            if let Some(run) = run
+                && !background
+            {
+                let live_end = shares
+                    .iter()
+                    .filter(|s| {
+                        !s.done
+                            && run.plan.blocks.contains_key(&s.block.key)
+                            && !run.units.liveness().cancelled(&s.block.key)
+                    })
+                    .map(|s| s.block.offset + u64::from(s.block.len))
+                    .max();
+                match live_end {
+                    Some(live) if live > cursor => {
+                        let until = match owner {
+                            FetchOwner::SharedUntil(old) => live.min(*old),
+                            _ => live,
+                        };
+                        if until < end {
+                            *owner = FetchOwner::SharedUntil(until);
+                        }
+                    }
+                    _ => {
+                        *owner = FetchOwner::Detached;
+                        detached = true;
+                    }
+                }
+            }
+        }
+        for (id, tail, background) in cancel {
+            if !background && let Some(q) = self.query.as_mut() {
+                q.stats.early_stop.fetches_cancelled += 1;
+                q.stats.early_stop.bytes_cancelled += tail;
+            }
+            self.discard_fetch(id, true);
+        }
+        if detached {
+            self.limit_detached();
+        }
+    }
+
+    /// Replace a cached block settled short of the active plan's row horizon. No unit of
+    /// the active query holds it. Every range that still carries the key is detached from
+    /// it first, so stale bytes can never feed the fresh decoder, which starts again from
+    /// the block's first byte.
+    pub(crate) fn drop_partial_block(&mut self, key: BlockKey) {
+        self.stopped_blocks.push(key);
+        self.retire_stopped_blocks();
+        debug_assert_eq!(
+            self.blocks.get(&key).map(|cb| cb.pins),
+            Some(0),
+            "a pinned block always reaches its horizon"
+        );
+        if let Some(removed) = self.drop_if(&key, |_| true) {
+            if let BlockState::Complete { block, .. } = removed.state {
+                self.recycle_block_buf(block.buf, 0);
+            }
+            if let Some(q) = self.query.as_mut() {
+                q.stats.early_stop.partial_refetches += 1;
+            }
+        }
+        self.assert_arena_accounting();
+    }
+
+    /// Keep an evicted block's buffer in the reuse pool when the arena has room for it
+    /// beyond `reserve` bytes.
+    fn recycle_block_buf(&mut self, mut buf: Vec<u8>, reserve: usize) {
+        let cap = buf.capacity();
+        if cap > 0
+            && self.block_buf_pool.len() < 4
+            && cap <= self.arena.free().saturating_sub(reserve)
+        {
+            buf.clear();
+            self.pool_bytes += cap;
+            self.arena.charge(cap);
+            self.block_buf_pool.push(buf);
+        }
     }
 
     pub(crate) fn take_block_buf(&mut self, size: usize) -> Vec<u8> {
@@ -507,17 +677,7 @@ impl Engine {
             };
             if let Some(removed) = self.drop_if(&v, |_| true) {
                 if let BlockState::Complete { block, .. } = removed.state {
-                    let mut buf = block.buf;
-                    let cap = buf.capacity();
-                    if cap > 0
-                        && self.block_buf_pool.len() < 4
-                        && cap <= self.arena.free().saturating_sub(needed)
-                    {
-                        buf.clear();
-                        self.pool_bytes += cap;
-                        self.arena.charge(cap);
-                        self.block_buf_pool.push(buf);
-                    }
+                    self.recycle_block_buf(block.buf, needed);
                 }
                 if let Some(q) = self.query.as_mut() {
                     q.stats.blocks_evicted += 1;

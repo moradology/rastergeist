@@ -65,6 +65,12 @@ pub enum Reply {
     Limits(crate::Limits),
     SourceBounds(Option<[f64; 6]>),
     NativeStats([u64; 12]),
+    /// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled,
+    /// partial_refetches]` of a completed run, or `None` before `Done`.
+    EarlyStop(Option<[u64; 6]>),
+    /// `[first_emit_ms, coarse_coverage_ms, complete_ms]` of a completed run; a milestone
+    /// that never happened (or whose clock was never set) is NaN. `None` before `Done`.
+    Timeline(Option<[f64; 3]>),
     Arena { used: u64, peak: u64 },
     CompletedNativeTiles(Vec<u32>),
     SketchSummary(Option<[f64; 10]>),
@@ -246,6 +252,9 @@ pub enum Cmd {
         multiplexed: bool,
     },
     SetDrainingEnabled(bool),
+    /// Host monotonic clock in milliseconds, stamped into each run's timeline. Without it
+    /// timelines are NaN. Non-finite values are ignored.
+    SetClockMs(f64),
     /// Stable id for `(url, revision)`; a new revision of a URL is a new source.
     ResolveSource {
         url: String,
@@ -290,6 +299,10 @@ pub enum Cmd {
         cap: u32,
     },
     SketchSummary(QueryId),
+    /// Early-stop counters of a completed run (see [`Reply::EarlyStop`]).
+    EarlyStop(QueryId),
+    /// Timeline of a completed run (see [`Reply::Timeline`]).
+    Timeline(QueryId),
     SketchRebin {
         query: QueryId,
         vmin: f32,

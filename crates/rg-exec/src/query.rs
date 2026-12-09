@@ -223,6 +223,12 @@ impl RunState {
         self.units.resolved
     }
 
+    /// True once every unit of a non-empty coarse prefix executed or was cancelled.
+    /// Unlike `resolved_coarse`, unaffected by tail pipelining.
+    pub(crate) fn coarse_covered(&self) -> bool {
+        self.units.coarse > 0 && self.units.resolved_coarse == self.units.coarse
+    }
+
     /// Executed or cancelled units of the coarse prefix.
     pub(crate) fn resolved_coarse(&self) -> usize {
         match self.admission {
@@ -281,6 +287,8 @@ pub(crate) struct ActiveQuery {
     pub(crate) stats: QueryStats,
     /// Scheduler cold-start state; the scheduler never reads `stats`.
     pub(crate) warmup: Warmup,
+    /// Host clock at submission, when the host supplies one.
+    pub(crate) submitted_ms: Option<f64>,
     pub(crate) phase: QueryPhase,
 }
 
@@ -715,6 +723,7 @@ impl Engine {
             physical_offsets: BTreeSet::new(),
             stats,
             warmup: Warmup::Cold,
+            submitted_ms: self.clock_ms,
             phase,
         });
         if self
@@ -815,7 +824,16 @@ impl Engine {
                 }
                 let all_deps = unit.block_keys();
                 let mut missing = Vec::new();
-                for key in all_deps.iter().filter(|key| !self.blocks.contains_key(key)) {
+                // A cached block settled short of this plan's horizon (an early stop by an
+                // earlier, shallower query) can never serve the deeper rows: decode it
+                // again from its first byte. Its partial rows are never read here. A
+                // pinned block was admitted by this query at this plan's horizon.
+                let usable = |key: &BlockKey| {
+                    self.blocks.get(key).is_some_and(|cb| {
+                        cb.pins > 0 || cb.state.can_reach(plan.blocks[key].needed_rows)
+                    })
+                };
+                for key in all_deps.iter().filter(|key| !usable(key)) {
                     if block_count >= max_blocks_this_wave {
                         break 'admit;
                     }
@@ -827,6 +845,7 @@ impl Engine {
                             len: pb.compressed_len,
                         },
                         pb.spec,
+                        self.cfg.early_stop.then_some(pb.needed_rows),
                     ));
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
@@ -842,20 +861,31 @@ impl Engine {
                 )
             };
 
-            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec)| {
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _)| {
                 sum.checked_add(spec.total_decoded_bytes()?)
                     .ok_or(FormatError::BlockTooLarge)
             })?;
             let total_needed = needed_block_bytes.saturating_add(headroom);
+            // Stale partial blocks among `missing` are replaced, so their bytes come back.
+            let reclaimed: usize = missing
+                .iter()
+                .filter_map(|(block, ..)| self.blocks.get(&block.key))
+                .map(|cb| cb.state.allocated_bytes())
+                .sum();
+            let net_needed = total_needed.saturating_sub(reclaimed);
 
-            // Protect this unit's already-resident deps so eviction never drops a block we assume is present!
-            if total_needed > self.arena.free() {
-                if !self.evict_for(total_needed, order_idx, &all_deps) {
-                    break;
+            // Protect this unit's already-resident deps so eviction never drops a block we
+            // assume is present. Admission must be feasible before a partial block is dropped.
+            if net_needed > self.arena.free() && !self.evict_for(net_needed, order_idx, &all_deps) {
+                break;
+            }
+            for (block, ..) in &missing {
+                if self.blocks.contains_key(&block.key) {
+                    self.drop_partial_block(block.key);
                 }
             }
 
-            for (block, pb_spec) in missing {
+            for (block, pb_spec, stop_row) in missing {
                 let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
                 let jpeg_tables = self
@@ -864,7 +894,8 @@ impl Engine {
                     .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
                 let decoder =
-                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?;
+                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?
+                        .with_stop_row(stop_row);
                 self.tick += 1;
                 self.blocks.insert(
                     block.key,
@@ -991,6 +1022,17 @@ impl Engine {
         }
     }
 
+    /// Stamp the host clock the first time every coarse underlay unit has resolved.
+    pub(crate) fn stamp_coarse_coverage(&mut self) {
+        let now = self.clock_ms;
+        let Some(q) = self.query.as_mut() else { return };
+        if q.stats.timeline.coarse_coverage_ms.is_none()
+            && q.phase.run().is_some_and(RunState::coarse_covered)
+        {
+            q.stats.timeline.coarse_coverage_ms = Self::since(now, q.submitted_ms);
+        }
+    }
+
     /// Retire units whose tile is now provably hidden. None of them has been
     /// admitted, pinned a block, or reached the ready queue.
     pub(crate) fn skip_units(&mut self, ranges: Vec<std::ops::Range<usize>>) {
@@ -1005,6 +1047,7 @@ impl Engine {
                 }
             }
         }
+        self.stamp_coarse_coverage();
         self.release_dead_blocks(&dead);
     }
 }
