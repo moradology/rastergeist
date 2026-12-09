@@ -31,6 +31,7 @@ rg-plan = { path = "crates/rg-plan" }
 rg-geo = { path = "crates/rg-geo" }
 rg-exec = { path = "crates/rg-exec" }
 rg-wasm = { path = "crates/rg-wasm" }
+rg-codec-blosc = { path = "crates/rg-codec-blosc" }
 
 # Reused pure-Rust leaf crates from cogzilla (WASM-clean, zero-unsafe, MIT)
 cogzilla-raster = "0.15"

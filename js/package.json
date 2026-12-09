@@ -1,7 +1,7 @@
 {
   "name": "rastergeist",
   "version": "0.1.0",
-  "description": "Browser-first streaming COG raster engine (Rust/WASM) with a zero-dependency embeddable ES module client.",
+  "description": "Browser-first streaming raster engine (Rust/WASM): Geo/COG rendering with a zero-dependency ES module client, plus OME-TIFF indexing and lazy Blosc/Zarr codec groundwork.",
   "license": "MIT",
   "type": "module",
   "main": "./rastergeist.js",
@@ -32,8 +32,16 @@
       "import": "./stac/viewport-controller.js",
       "default": "./stac/viewport-controller.js"
     },
-    "./expr": "./host/expr.js",
-    "./codecs": "./host/codecs.js",
+    "./expr": {
+      "types": "./host/expr.d.ts",
+      "import": "./host/expr.js",
+      "default": "./host/expr.js"
+    },
+    "./codecs": {
+      "types": "./host/codecs.d.ts",
+      "import": "./host/codecs.js",
+      "default": "./host/codecs.js"
+    },
     "./worker": "./host/worker.js",
     "./package.json": "./package.json"
   },
@@ -42,7 +50,9 @@
     "rastergeist.d.ts",
     "host/worker.js",
     "host/expr.js",
+    "host/expr.d.ts",
     "host/codecs.js",
+    "host/codecs.d.ts",
     "host/gl_native.js",
     "host/scheduler.js",
     "host/fetch_timing.mjs",
@@ -55,8 +65,12 @@
     "stac/mosaic.js",
     "stac/mosaic.d.ts",
     "stac/viewport-controller.js",
-    "stac/viewport-controller.d.ts"
+    "stac/viewport-controller.d.ts",
+    "wasm/"
   ],
+  "scripts": {
+    "prepack": "node -e \"for (const f of ['wasm/rg_wasm.wasm','wasm/blosc.wasm']) if (!require('fs').existsSync(f)) { console.error('missing js/' + f + ': run scripts/build-wasm.sh and scripts/build-codec-wasm.sh, then copy into js/wasm/'); process.exit(1); }\""
+  },
   "sideEffects": false,
   "dependencies": {},
   "keywords": [
