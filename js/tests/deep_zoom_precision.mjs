@@ -122,6 +122,7 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
     const engine = wasm.rg_engine_new(1 << 24, 8), scratch = wasm.rg_alloc(bytes.length);
     const abi = new Abi(wasm, engine);
     renderer.clear();
+    renderer.resetSequence();
     let resident;
     try {
       for (const z of [16, 18, 20, 22]) {
