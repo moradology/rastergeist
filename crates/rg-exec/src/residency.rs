@@ -26,10 +26,20 @@
 //! Tiles are kept in LRU order. Installing a manifest touches its tiles in
 //! manifest order, the analogue of JS's delete-and-reinsert into its `Map`, so
 //! offscreen tiles are evicted oldest-first.
+//!
+//! # Paged single views
+//! With [`ResidencyLedger::set_paged`] a single view's residency is the page
+//! pool of [`page_residency`](crate::page_residency), emitted as Manifest v4;
+//! the tile-keyed state above then serves mosaics only. Both halves share the
+//! layer identity, the budget inputs, the sequence numbers and the rollback
+//! of an undelivered or failed manifest ([`Pending`]).
+use crate::manifest_v4::{self, PageCmd};
+use crate::page_residency::{LevelGeometry, PageState, PagedLimits, PagedTile, PagedView};
+use crate::pending::{Pending, Snapshot};
 use rg_core::{Rect, SourceId, TileCoord};
 use rg_expr::Program;
 use rg_kernel::RgbStretch;
-use rg_plan::{InputBinding, MeshLevel, TileMesh};
+use rg_plan::{InputBinding, MeshLevel, SceneMesh, TileMesh};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `VERTEX_BYTES` in `gl_native.js`: vec2 offset high, vec2 offset low, vec2 pixel.
@@ -55,6 +65,9 @@ pub(crate) fn scene_geometry_bytes(vertices: u64, indices: u64) -> u64 {
 pub(crate) struct GroupId(u32);
 
 impl GroupId {
+    #[cfg(test)]
+    pub(crate) const ZERO: Self = Self(0);
+
     pub(crate) fn raw(self) -> u32 {
         self.0
     }
@@ -283,7 +296,7 @@ impl Charge {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResidencyGeneration(u64);
 
-/// The part of the ledger a v3 view changes: what an undelivered manifest undoes.
+/// The part of the ledger a view changes: what an undelivered manifest undoes.
 /// Never holds `cap`, `fixed_bytes`, layer identity or `seq`.
 #[derive(Default)]
 struct ViewState {
@@ -294,26 +307,26 @@ struct ViewState {
     view_query: Option<rg_core::QueryId>,
     decisions: Vec<Decision>,
     commits: Vec<TileKey>,
+    /// The page pool, slot allocator, page table and row frontiers (Manifest v4).
+    pages: PageState,
 }
 
-/// A v3 manifest's rollback snapshot.
-struct PendingView {
-    seq: u32,
-    base_epoch: u64,
+/// What a manifest changed: its rollback snapshot ([`Pending`]).
+struct Undo {
     /// The view state before the manifest, to restore if it is dropped or fails.
-    delta: ViewState,
-    /// Host-event evictions the manifest carried; they return to the outbox.
+    view: ViewState,
+    /// Host-event commands the manifest carried; they return to the outboxes.
     outbox: Vec<Decision>,
+    page_outbox: Vec<PageCmd>,
 }
 
-/// Lifecycle of the latest Manifest v3 view emitted by [`ResidencyLedger::plan_view`].
-enum PendingManifest {
-    /// Queued in `Engine::pending_actions`, not yet returned by `poll()`.
-    /// Any host event or cancel rolls it back cleanly.
-    Queued(PendingView),
-    /// Returned by `poll()`: optimistically committed, keeping a rollback
-    /// snapshot in case the host reports [`ResidencyLedger::failed`].
-    Delivered(PendingView),
+/// A paged view the ledger planned ([`ResidencyLedger::plan_paged_view`]).
+pub(crate) struct PagedPlan {
+    /// The Manifest v4 blob.
+    pub manifest: Vec<u8>,
+    /// Tiles to stream besides the view's own, with manifest tile ids after
+    /// theirs: each shares an incomplete page with a visible tile.
+    pub extra: Vec<PagedTile>,
 }
 
 #[derive(Default)]
@@ -343,22 +356,39 @@ pub(crate) struct ResidencyLedger {
     /// Host-event evictions (`invalidate`, `clear`) awaiting the next manifest.
     /// Only `plan_view` drains it; `begin_view` never touches it.
     outbox: Vec<Decision>,
-    /// Sequence number of the last v3 manifest emitted. Never repeats.
+    /// Sequence number of the last manifest emitted (v3 and v4 share it). Never repeats.
     seq: u32,
-    /// The latest v3 manifest: queued until `poll()` delivers it, then kept as
+    /// The latest manifest: queued until `poll()` delivers it, then kept as
     /// a rollback snapshot for `failed(seq)` until superseded or strips land.
-    pending: Option<PendingManifest>,
+    pending: Pending<Undo>,
+    /// Single views use the page pool and Manifest v4 (`Config::paged_native`).
+    paged: bool,
+    /// Forced page size of the pool (0: chosen from the layer and the cap).
+    page_size: u32,
+    /// Layers a `TEXTURE_2D_ARRAY` may have (`MAX_ARRAY_TEXTURE_LAYERS`); `None` is the WebGL2 minimum.
+    max_array_layers: Option<u32>,
+    /// The host's page pool: residency of paged single views.
+    pages: PageState,
+    /// Host-event page evictions (`invalidate`) awaiting the next Manifest v4.
+    page_outbox: Vec<PageCmd>,
     /// Counts host events; a queued view is always based on the current epoch.
     epoch: u64,
     generation: ResidencyGeneration,
     pub overflows: u64,
 }
 
+/// `MAX_ARRAY_TEXTURE_LAYERS` every WebGL2 context guarantees.
+const MIN_ARRAY_LAYERS: u32 = 256;
+/// `MAX_TEXTURE_SIZE` every WebGL2 context guarantees.
+const MIN_TEXTURE_SIZE: u32 = 2048;
+
 impl ResidencyLedger {
-    fn restore_pending(&mut self, p: PendingView) {
-        self.restore_view(p.delta);
-        let later = std::mem::replace(&mut self.outbox, p.outbox);
+    fn restore_pending(&mut self, undo: Undo) {
+        self.restore_view(undo.view);
+        let later = std::mem::replace(&mut self.outbox, undo.outbox);
         self.outbox.extend(later);
+        let later = std::mem::replace(&mut self.page_outbox, undo.page_outbox);
+        self.page_outbox.extend(later);
     }
 
     /// Config changes (`set_fixed_bytes`, `set_cap`, `set_max_texture_size`)
@@ -367,7 +397,7 @@ impl ResidencyLedger {
     /// rollback snapshot, since `ViewState` never holds config fields).
     fn config_event(&mut self) -> bool {
         self.epoch += 1;
-        if matches!(self.pending, Some(PendingManifest::Queued(_))) {
+        if self.pending.is_queued() {
             self.rollback();
             self.generation.0 += 1;
             true
@@ -382,13 +412,13 @@ impl ResidencyLedger {
     /// of it and discards its now-stale rollback snapshot.
     fn tile_event(&mut self) -> bool {
         self.epoch += 1;
-        match self.pending.take() {
-            Some(PendingManifest::Queued(p)) => {
-                self.restore_pending(p);
+        match self.pending.supersede() {
+            Some(undone) => {
+                self.restore_pending(undone.state);
                 self.generation.0 += 1;
                 true
             }
-            Some(PendingManifest::Delivered(_)) | None => false,
+            None => false,
         }
     }
 
@@ -398,7 +428,7 @@ impl ResidencyLedger {
 
     #[cfg(test)]
     pub fn has_pending(&self) -> bool {
-        matches!(self.pending, Some(PendingManifest::Queued(_)))
+        self.pending.is_queued()
     }
 
     /// Returns true if an undelivered manifest was dropped.
@@ -436,8 +466,58 @@ impl ResidencyLedger {
         dropped
     }
 
+    /// The host's device limits: `MAX_TEXTURE_SIZE` and
+    /// `MAX_ARRAY_TEXTURE_LAYERS` (0: unknown). The page pool's geometry
+    /// follows them. Returns true if an undelivered manifest was dropped.
+    pub fn set_gpu_limits(&mut self, max_texture_size: u32, max_array_layers: u32) -> bool {
+        let size = (max_texture_size > 0).then_some(max_texture_size);
+        let layers = (max_array_layers > 0).then_some(max_array_layers);
+        if (self.max_texture_size, self.max_array_layers) == (size, layers) {
+            return false;
+        }
+        let dropped = self.config_event();
+        self.max_texture_size = size;
+        self.max_array_layers = layers;
+        dropped
+    }
+
+    /// Route single views through the page pool and Manifest v4, with pages
+    /// of `page_size` texels (0: chosen by the ledger). A change drops what
+    /// the host holds, like [`Self::clear`]. Returns true if an undelivered
+    /// manifest was dropped.
+    pub fn set_paged(&mut self, on: bool, page_size: u32) -> bool {
+        if (self.paged, self.page_size) == (on, page_size) {
+            return false;
+        }
+        let dropped = self.clear();
+        self.paged = on;
+        self.page_size = page_size;
+        dropped
+    }
+
+    /// Whether the selected layer is a single view on the page pool.
+    pub fn is_paged(&self) -> bool {
+        self.paged && self.mode == Some(Mode::Single)
+    }
+
     pub fn cap_or(&self, planning: u64) -> u64 {
         self.cap.unwrap_or(planning)
+    }
+
+    fn paged_limits(&self, cap: u64) -> PagedLimits {
+        PagedLimits {
+            cap,
+            fixed: self.fixed_bytes,
+            max_texture: self.max_texture_size.unwrap_or(MIN_TEXTURE_SIZE),
+            max_layers: self.max_array_layers.unwrap_or(MIN_ARRAY_LAYERS),
+            page_size: self.page_size,
+        }
+    }
+
+    /// Bytes of pages the pool of `layer` can hold under `cap`: the planning
+    /// budget of a paged view. `None` when the pool holds the whole layer.
+    pub fn paged_capacity(&self, cap: u64, layer: &[LevelGeometry], rgba: bool) -> Option<u64> {
+        self.pages.capacity(self.paged_limits(cap), layer, rgba)
     }
 
     fn take_view(&self) -> ViewState {
@@ -449,6 +529,7 @@ impl ResidencyLedger {
             view_query: self.view_query,
             decisions: self.decisions.clone(),
             commits: self.commits.clone(),
+            pages: self.pages.clone(),
         }
     }
 
@@ -460,6 +541,7 @@ impl ResidencyLedger {
         self.view_query = v.view_query;
         self.decisions = v.decisions;
         self.commits = v.commits;
+        self.pages = v.pages;
     }
 
     /// Plan a view and, for Manifest v3, wrap `blob` with the ordered commands.
@@ -478,9 +560,8 @@ impl ResidencyLedger {
     ) -> Result<Vec<u8>, Overflow> {
         // A queued manifest the host never received is superseded by this one;
         // an already-delivered manifest's rollback snapshot is retired.
-        match self.pending.take() {
-            Some(PendingManifest::Queued(p)) => self.restore_pending(p),
-            Some(PendingManifest::Delivered(_)) | None => {}
+        if let Some(undone) = self.pending.supersede() {
+            self.restore_pending(undone.state);
         }
         let before = v3.then(|| self.take_view());
         if let Err(overflow) = self.begin_view(query, cap, entries) {
@@ -499,12 +580,15 @@ impl ResidencyLedger {
         commands.extend(carried.iter().filter(|d| !is_layer(d)));
         commands.extend_from_slice(&self.decisions);
         let ids: BTreeMap<TileKey, u32> = entries.iter().map(|e| (e.key, e.id)).collect();
-        self.pending = Some(PendingManifest::Queued(PendingView {
+        self.pending.queue(Snapshot {
             seq: self.seq,
             base_epoch: self.epoch,
-            delta,
-            outbox: carried,
-        }));
+            state: Undo {
+                view: delta,
+                outbox: carried,
+                page_outbox: Vec::new(),
+            },
+        });
         Ok(crate::manifest_v3::wrap(
             self.seq,
             &commands,
@@ -513,23 +597,111 @@ impl ResidencyLedger {
         ))
     }
 
+    /// Plan a single view on the page pool and emit it as Manifest v4. Like
+    /// [`Self::plan_view`], the view stays *pending* until delivered, and a
+    /// view the pool cannot hold is an [`Overflow`] that changes nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_paged_view(
+        &mut self,
+        query: rg_core::QueryId,
+        cap: u64,
+        group: GroupId,
+        tiles: &[PagedTile],
+        mesh: Option<&SceneMesh>,
+        layer: &[LevelGeometry],
+        row_streaming: bool,
+    ) -> Result<PagedPlan, Overflow> {
+        if let Some(undone) = self.pending.supersede() {
+            self.restore_pending(undone.state);
+        }
+        let before = self.take_view();
+        let view = PagedView {
+            group,
+            tiles,
+            mesh,
+            layer,
+            rgba: self.rgba,
+        };
+        let (decisions, extra) = match self.pages.begin_view(&view, self.paged_limits(cap)) {
+            Ok(planned) => planned,
+            Err(overflow) => {
+                self.restore_view(before);
+                self.overflows += 1;
+                return Err(overflow);
+            }
+        };
+        self.visible.clear();
+        self.decisions.clear();
+        self.view_query = Some(query);
+        self.seq += 1;
+        let carried = std::mem::take(&mut self.outbox);
+        let carried_pages = std::mem::take(&mut self.page_outbox);
+        // Layer commands head the stream: they are host events older than the
+        // view. A fresh pool holds nothing the carried commands could name.
+        let mut commands: Vec<PageCmd> = carried
+            .iter()
+            .filter_map(|d| match d {
+                Decision::ClearLayer => Some(PageCmd::ClearLayer),
+                Decision::DropTextures => Some(PageCmd::DropPages),
+                _ => None,
+            })
+            .collect();
+        let commits = self.pages.take_commits();
+        if matches!(decisions.first(), Some(PageCmd::Pool(..))) {
+            commands.push(decisions[0]);
+            commands.extend_from_slice(&decisions[1..]);
+        } else {
+            commands.extend(commits.into_iter().map(PageCmd::Commit));
+            commands.extend_from_slice(&carried_pages);
+            commands.extend_from_slice(&decisions);
+        }
+        // EVICTs the outbox carried precede the view's; the stream stays ordered.
+        commands.sort_by_key(PageCmd::rank);
+        self.pending.queue(Snapshot {
+            seq: self.seq,
+            base_epoch: self.epoch,
+            state: Undo {
+                view: before,
+                outbox: carried,
+                page_outbox: carried_pages,
+            },
+        });
+        let mut flags = 0;
+        if self.rgba {
+            flags |= manifest_v4::FLAG_RGBA;
+        }
+        if row_streaming {
+            flags |= manifest_v4::FLAG_ROW_STREAMING;
+        }
+        let scenes: Vec<_> = mesh
+            .map(|mesh| manifest_v4::Scene {
+                index: 0,
+                group,
+                mesh,
+                windows: self.pages.windows(group, mesh),
+            })
+            .into_iter()
+            .collect();
+        Ok(PagedPlan {
+            manifest: manifest_v4::encode(self.seq, flags, &commands, &scenes),
+            extra,
+        })
+    }
+
+    /// The page pool half of the ledger (tests and invariant checks).
+    pub fn pages(&self) -> &PageState {
+        &self.pages
+    }
+
     /// The host could not install manifest `seq`: roll back exactly its delta
     /// (view, commands and the evictions it carried). The generation moves,
     /// since planners may have borrowed evidence from the view. False if `seq`
     /// is not the latest manifest's rollback snapshot (nothing to undo).
     pub fn failed(&mut self, seq: u32) -> bool {
-        let matches = match &self.pending {
-            Some(PendingManifest::Queued(p) | PendingManifest::Delivered(p)) => p.seq == seq,
-            None => false,
-        };
-        if !matches {
+        let Some(undone) = self.pending.take_failed(seq) else {
             return false;
-        }
-        let Some(PendingManifest::Queued(p) | PendingManifest::Delivered(p)) = self.pending.take()
-        else {
-            unreachable!()
         };
-        self.restore_pending(p);
+        self.restore_pending(undone.state);
         self.generation.0 += 1;
         true
     }
@@ -537,13 +709,9 @@ impl ResidencyLedger {
     /// The host received the latest manifest: commit it optimistically while
     /// keeping its rollback snapshot for [`Self::failed`].
     pub fn delivered(&mut self) {
-        if matches!(self.pending, Some(PendingManifest::Queued(_))) {
-            let Some(PendingManifest::Queued(p)) = self.pending.take() else {
-                unreachable!()
-            };
-            debug_assert_eq!(p.base_epoch, self.epoch, "host event kept a stale view");
-            debug_assert_eq!(p.seq, self.seq);
-            self.pending = Some(PendingManifest::Delivered(p));
+        if let Some((seq, base_epoch)) = self.pending.deliver() {
+            debug_assert_eq!(base_epoch, self.epoch, "host event kept a stale view");
+            debug_assert_eq!(seq, self.seq);
         }
     }
 
@@ -552,11 +720,8 @@ impl ResidencyLedger {
     /// outbox. Its sequence number is not reused. Already-delivered manifests
     /// are unaffected.
     pub fn rollback(&mut self) {
-        if matches!(self.pending, Some(PendingManifest::Queued(_))) {
-            let Some(PendingManifest::Queued(p)) = self.pending.take() else {
-                unreachable!()
-            };
-            self.restore_pending(p);
+        if let Some(undone) = self.pending.take_queued() {
+            self.restore_pending(undone.state);
         }
     }
 
@@ -584,9 +749,14 @@ impl ResidencyLedger {
             self.clear_layer();
         }
         self.mode = Some(mode);
+        if !self.is_paged() {
+            // Leaving the paged path: the host deletes its pool with the
+            // CLEAR_LAYER that `clear_layer` queued when it held one.
+            self.pages.clear();
+        }
         if !mosaic {
             let keep = self.groups.contains_key(inputs) && self.groups.len() == 1;
-            if !keep && !self.tiles.is_empty() {
+            if !keep && self.holds_layer() {
                 self.clear_layer();
             }
             if !keep {
@@ -610,10 +780,13 @@ impl ResidencyLedger {
             self.generation.0 += 1;
             self.visible.clear();
             let keys: Vec<_> = self.tiles.keys().copied().collect();
-            let any = !keys.is_empty();
+            let any = !keys.is_empty() || self.pages.has_pages();
             for key in keys {
                 self.drop_texture(key);
             }
+            // The pool's pages hold the old pixels too (DROP_PAGES in Manifest v4).
+            self.pages.drop_pages();
+            self.page_outbox.clear();
             if any && !self.outbox.contains(&Decision::ClearLayer) {
                 self.outbox.push(Decision::DropTextures);
             }
@@ -629,16 +802,28 @@ impl ResidencyLedger {
     pub fn clear(&mut self) -> bool {
         let dropped = self.tile_event();
         self.clear_tiles(true);
+        // The host's pool is gone with everything else: no command names it,
+        // and the next paged view starts with POOL.
+        self.pages.clear();
+        self.page_outbox.clear();
         dropped
     }
 
-    /// Every tile goes and the host is told with one `ClearLayer` command, which
-    /// subsumes the evictions and texture drops still waiting in the outbox.
+    /// Whether the host holds anything of the layer: tiles, or a page pool.
+    fn holds_layer(&self) -> bool {
+        !self.tiles.is_empty() || self.pages.holds_layer()
+    }
+
+    /// Every tile and page goes and the host is told with one `ClearLayer`
+    /// command, which subsumes the evictions and texture drops still waiting
+    /// in the outboxes.
     fn clear_layer(&mut self) {
-        let had = !self.tiles.is_empty();
+        let had = self.holds_layer();
         self.clear_tiles(false);
+        self.pages.clear_layer();
         if had {
             self.outbox.clear();
+            self.page_outbox.clear();
             self.outbox.push(Decision::ClearLayer);
         }
     }
@@ -680,6 +865,12 @@ impl ResidencyLedger {
                 self.outbox.push(Decision::Evict(key));
             }
         }
+        let slots = self.pages.invalidate(&dead);
+        if !slots.is_empty() {
+            self.generation.0 += 1;
+        }
+        self.page_outbox
+            .extend(slots.into_iter().map(PageCmd::Evict));
         self.visible
             .retain(|k| k.is_none_or(|k| !dead.contains(&k.0)));
         if self.visible.iter().all(Option::is_none) {
@@ -698,7 +889,7 @@ impl ResidencyLedger {
         for (key, t) in &self.tiles {
             charge.add(key.0, t.texture_bytes(), t.mesh);
         }
-        charge.total
+        charge.total + self.pages.bytes()
     }
 
     #[cfg(test)]
@@ -731,6 +922,9 @@ impl ResidencyLedger {
 
     /// Resident complete tiles of one single-view binding group.
     pub fn have_single(&self, group: GroupId) -> Vec<TileCoord> {
+        if self.is_paged() {
+            return self.pages.complete_tiles(group);
+        }
         self.complete()
             .into_iter()
             .filter(|k| k.0 == group)
@@ -771,31 +965,43 @@ impl ResidencyLedger {
         if self.view_query != Some(query) {
             return;
         }
-        if matches!(self.pending, Some(PendingManifest::Delivered(_))) {
-            self.pending = None;
-        }
+        self.pending.retire_delivered();
         if let Some(Some(key)) = self.visible.get(id as usize)
             && let Some(t) = self.tiles.get_mut(key)
         {
             let h = t.h;
             t.texture.observe(h, y0, y1, invalid);
         }
+        self.pages.observe_strip(id, y0, y1);
     }
 
     /// Partial prefixes the installed view resumes, as `(tile id, rows)`.
     pub fn resumed(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.decisions.iter().filter_map(|d| match *d {
-            Decision::Resume(id, rows) => Some((id, rows)),
-            _ => None,
-        })
+        self.decisions
+            .iter()
+            .filter_map(|d| match *d {
+                Decision::Resume(id, rows) => Some((id, rows)),
+                _ => None,
+            })
+            .chain(self.pages.resumed())
     }
 
     /// Manifest tile ids of the installed view whose textures are complete.
     pub fn complete_visible(&self) -> impl Iterator<Item = u32> + '_ {
-        self.visible.iter().enumerate().filter_map(|(id, key)| {
-            let t = self.tiles.get(key.as_ref()?)?;
-            t.texture.is_complete().then_some(id as u32)
-        })
+        self.visible
+            .iter()
+            .enumerate()
+            .filter_map(|(id, key)| {
+                let t = self.tiles.get(key.as_ref()?)?;
+                t.texture.is_complete().then_some(id as u32)
+            })
+            .chain(self.pages.complete_visible())
+    }
+
+    /// Tiles of the installed paged view that need no display strip
+    /// ([`PageState::settled_tiles`]).
+    pub fn settled_tiles(&self) -> impl Iterator<Item = TileCoord> + '_ {
+        self.pages.settled_tiles()
     }
 
     /// Resident complete tiles per binding group of the *current* scenes (the
@@ -977,9 +1183,7 @@ impl ResidencyLedger {
                 t.texture = Texture::Complete { invalid };
                 self.decisions.push(Decision::Commit(*key));
                 self.commits.push(*key);
-                if matches!(self.pending, Some(PendingManifest::Delivered(_))) {
-                    self.pending = None;
-                }
+                self.pending.retire_delivered();
             }
         }
         self.view_query = None;

@@ -330,6 +330,13 @@ impl Session {
             Cmd::SetNativeFixedGpuBytes(bytes) => self.engine.set_native_fixed_gpu_bytes(bytes),
             Cmd::SetNativeResidencyCap(bytes) => self.engine.set_native_residency_cap(bytes),
             Cmd::SetNativeMaxTextureSize(size) => self.engine.set_native_max_texture_size(size),
+            Cmd::SetGpuLimits {
+                max_texture_size,
+                max_array_layers,
+            } => self
+                .engine
+                .set_gpu_limits(max_texture_size, max_array_layers),
+            Cmd::SetPagedNative { on, page_size } => self.engine.set_paged_native(on, page_size),
             Cmd::ManifestFailed { seq } => {
                 let ok = self.engine.manifest_failed(seq);
                 return vec![Event::Reply(Reply::ManifestAck(ok))];
@@ -422,6 +429,20 @@ impl Session {
                     ]
                 });
                 return vec![Event::Reply(Reply::ResidentStats(stats))];
+            }
+            Cmd::PagePoolStats => {
+                let s = self.engine.page_pool_stats();
+                return vec![Event::Reply(Reply::PagePoolStats([
+                    self.engine.residency_gpu_bytes(),
+                    s.pool.map_or(0, |p| p.bytes()),
+                    s.table.map_or(0, |t| t.bytes()),
+                    u64::from(s.resident),
+                    u64::from(s.mapped),
+                    u64::from(s.complete),
+                    u64::from(s.truncated),
+                    u64::from(s.streaming),
+                    self.engine.residency_overflows(),
+                ]))];
             }
             Cmd::MosaicDrawFlags(q) => {
                 let flags = self.is_latest(q).then(|| {

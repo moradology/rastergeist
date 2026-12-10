@@ -220,6 +220,17 @@ const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 let meshOverlay = true;
 let lastSlow = "off";
 let testHooks = false;
+// ---- Paged native (Manifest v4) ---------------------------------------------------------
+// The `pagedNative` init option asks for single views on the GPU page pool. It takes effect
+// only where the capability probe verified the pool (`capabilities.pagedNative`); elsewhere
+// the per-tile path keeps running. `true`, or `{ pageSize, maxArrayTextureLayers,
+// maxTextureSize }` to force the page side (a power of two, 8..256) or to lower the device
+// limits the ledger shapes the pool's atlas for (tests and diagnostics).
+let pagedOption = null;
+function setPagedOption(value) {
+  pagedOption = value ? { pageSize: 0, ...(typeof value === "object" ? value : {}) } : null;
+}
+const pagedActive = () => Boolean(pagedOption) && capabilities?.pagedNative === true;
 let lastDrawMs = 0;
 // A camera message that re-sends the current camera asks for a full repaint (other
 // redraws of an unchanged camera re-present the pan cache).
@@ -372,7 +383,9 @@ function* installJob(job, seq) {
   try {
     step = job.next();
   } catch (error) {
-    if (!abi.manifestFailed(seq)) abi.clearNativeResidency();
+    // A Manifest v4 that failed part-way left the renderer empty: empty the ledger with it.
+    // Otherwise the renderer still holds what the ledger's snapshot describes: roll back.
+    if (native.takeResidencyLost?.() || !abi.manifestFailed(seq)) abi.clearNativeResidency();
     throw error;
   }
   while (!step.done) {
@@ -743,6 +756,11 @@ function liveCounters() {
     firstBytes: s[10],
     blockLen: s[11],
     resident: isLocal() ? native.tiles.size : 0,
+    // Manifest v4 executor and page pool counters (null unless this worker's renderer is paged).
+    paged: isLocal() && native.pagedEnabled ? native.pagedStats : null,
+    // The ledger's side of the same pool. Its `gpuBytes` is what Rust believes this context
+    // holds in total: equal to `gpuBytes` below whenever host and ledger agree.
+    pagedLedger: pagedOption ? abi.pagePoolStats() : null,
     gpuBytes: ledger.bytes, peakGpuBytes: ledger.peak, gpuBudgetBytes: byteCap,
     generation, ...quality(),
     lookupBytes: native?.cpuBytes ?? 0,
@@ -752,6 +770,7 @@ function liveCounters() {
     sliceYields: slice.yields, maxTurnMs: slice.maxTurnMs, resizes,
     // The last frame's instanced tile draw calls and the world copies they drew.
     draws: native?.frame.draws ?? 0, instances: native?.frame.instances ?? 0,
+    scenesDrawn: native?.frame.scenesDrawn ?? 0,
     // GPU pan cache: ring-shifted frames, full redraws, saved shading area, ring bytes. Only a
     // renderer this worker owns has one; a relayed host's cache is the host's to report.
     ...(isLocal() ? native.panTelemetry() : PAN_TELEMETRY_IDLE),
@@ -1294,7 +1313,7 @@ function openContext() {
   ledger.account(bufferBytes);
   timerExt = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
   if (!timerExt?.TIME_ELAPSED_EXT) timerExt = null;
-  capabilities = NativeRenderer.capabilities(gl, deviceProfile, ledger);
+  capabilities = NativeRenderer.capabilities(gl, deviceProfile, ledger, { pagedNative: Boolean(pagedOption) });
   byteCap = capabilities.gpuBudgetBytes;
 }
 function reportContext(state, reason) {
@@ -1375,6 +1394,9 @@ function initRelay(msg) {
     gpuBudgetBytes: Number(caps.gpuBudgetBytes) || 64 * 1024 * 1024,
     tier: caps.tier ?? "relay",
     df64Verified: caps.df64Verified ?? false,
+    // The host's probe decides whether its context can hold the page pool.
+    pagedNative: caps.pagedNative === true,
+    maxArrayTextureLayers: Number(caps.maxArrayTextureLayers) || 0,
   };
   byteCap = capabilities.gpuBudgetBytes;
 }
@@ -1385,6 +1407,7 @@ self.onmessage = async (ev) => {
   const msg = ev.data;
   if (msg.type === "init" && msg.relay) {
     testHooks = !!msg.testHooks;
+    setPagedOption(msg.pagedNative);
     try {
       initRelay(msg);
       await ensureWasm();
@@ -1417,6 +1440,13 @@ self.onmessage = async (ev) => {
     else retire("supersede");
     relay.suspended = false;
     relay.epoch = msg.epoch;
+    // A restored context can come back on another adapter: the host re-probes its limits.
+    if (msg.capabilities) {
+      const caps = msg.capabilities;
+      capabilities.maxTextureSize = Number(caps.maxTextureSize) || capabilities.maxTextureSize;
+      capabilities.maxArrayTextureLayers = Number(caps.maxArrayTextureLayers) || 0;
+      capabilities.pagedNative = caps.pagedNative === true;
+    }
     relay.ops = [];
     relay.transfer = [];
     relay.bytes = relay.inflight = 0;
@@ -1435,6 +1465,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "init") {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
+    setPagedOption(msg.pagedNative);
     try {
       deviceProfile = msg.deviceProfile;
       openContext();
@@ -1817,7 +1848,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     try {
       if (!native) {
         setRenderer(relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true }));
+          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true, pagedNative: pagedActive() }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
         dropAllTiles("new renderer", { renderer: false });
       }
@@ -1874,7 +1905,20 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     abi.setNativeResidencyCap(native.byteCap);
     // The ledger skips coarse tiles the GL cannot allocate itself: no phantom textures.
     const maxTexture = Number(capabilities.maxTextureSize);
-    abi.setNativeMaxTextureSize(Number.isFinite(maxTexture) && maxTexture > 0 ? Math.floor(maxTexture) : 0);
+    const textureLimit = Number.isFinite(maxTexture) && maxTexture > 0 ? Math.floor(maxTexture) : 0;
+    const paged = pagedActive();
+    if (paged) {
+      // The pool's atlas is shaped by the device limits (optionally lowered by the host).
+      const lower = (limit, forced) => (forced > 0 ? Math.min(limit || forced, forced) : limit);
+      const layers = Math.floor(Number(capabilities.maxArrayTextureLayers) || 0);
+      abi.setGpuLimits(lower(textureLimit, pagedOption.maxTextureSize), lower(layers, pagedOption.maxArrayTextureLayers));
+    } else {
+      abi.setNativeMaxTextureSize(textureLimit);
+    }
+    // Single views go through the page pool (Manifest v4) when the renderer can execute it.
+    // A change empties the ledger; the renderer is empty too (a new renderer or engine).
+    // Hosts that never asked for it send nothing: the engine's default is the per-tile path.
+    if (pagedOption) abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
     nativeFloorBytes = mosaic ? floor : 0;
     nativeConfigured = true;
     reportedFixed = null; // a replacement engine's ledger starts at zero: always report here
@@ -1935,7 +1979,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     } else if (nativeMode) {
       qid = abi.submit("nativeCamera", {
         bindings, bounds, width, height, ir: irBytes,
-      }, { histogram, residentAnalytics: ownsTextures });
+        // A paged renderer keeps no CPU copy of its texels: the engine reduces what it decodes.
+      }, { histogram, residentAnalytics: ownsTextures && !native.pagedEnabled });
     } else if (isMap) {
       qid = abi.submit("viewport", {
         sources: srcIds, bands: msg.inputs ? msg.inputs.map((i) => i.band ?? 0) : null, bounds,

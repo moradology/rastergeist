@@ -866,6 +866,9 @@ mod native_tests;
 mod residency_tests;
 
 #[cfg(test)]
+mod page_pool_tests;
+
+#[cfg(test)]
 mod camera_tests;
 
 #[cfg(test)]

@@ -323,14 +323,32 @@ export interface RastergeistClientOptions {
   workerFactory?: (url: string | URL) => Worker;
   /** Enables `readPixels()`. Default false. */
   testHooks?: boolean;
+  /**
+   * Opt in to the GPU virtual page pool for single views (Manifest v4): one `TEXTURE_2D_ARRAY`
+   * of fixed-size pages plus a page table, drawn with one instanced call per frame. Takes
+   * effect where the WebGL2 capability probe verifies it (`capabilities.pagedNative`);
+   * elsewhere, and for mosaics, the per-tile path runs. Default false.
+   */
+  pagedNative?: boolean | PagedNativeOptions;
   /** Default `scheduleRender` delay. Default 80 ms. */
   debounceMs?: number;
   /** Deduplicate `requestRender`/`scheduleRender` submissions. Default true. */
   dedupe?: boolean;
 }
 
+/** Overrides of the page pool's shape, for tests and diagnostics. */
+export interface PagedNativeOptions {
+  /** Page side in texels: a power of two from 8 to 256. Default: 256, or 128 for small tiles or budgets. */
+  pageSize?: number;
+  /** Lower `MAX_ARRAY_TEXTURE_LAYERS` as the engine sees it (forces several pages per layer). */
+  maxArrayTextureLayers?: number;
+  /** Lower `MAX_TEXTURE_SIZE` as the engine sees it. */
+  maxTextureSize?: number;
+}
+
 export interface InitOptions {
   testHooks?: boolean;
+  pagedNative?: boolean | PagedNativeOptions;
 }
 
 export interface ProofCounters {
@@ -358,6 +376,21 @@ export interface ProofCounters {
   draws: number;
   /** World copies those draws covered (instances). */
   instances: number;
+  /** Paged scenes the last frame's data pass drew: one draw each, whatever their tiles and levels. */
+  scenesDrawn: number;
+  /**
+   * Manifest v4 executor and page pool counters when the renderer runs with `pagedNative`
+   * (`manifests`, `commands`, `divergences`, `maps`, `warmMaps`, `unmaps`, `evicts`,
+   * `windowMoves`, `ptFlushBytes`, `stripSegments`, `segmentsSkipped`, `pool`, `pageTable`); null otherwise.
+   */
+  paged: Record<string, unknown> | null;
+  /**
+   * The residency ledger's side of the page pool when the client asked for `pagedNative`:
+   * `gpuBytes` (everything Rust believes the context holds; equals `gpuBytes` when host and
+   * ledger agree), `poolBytes`, `pageTableBytes`, `resident`, `mapped`, `complete`,
+   * `truncated`, `streaming`, `overflows`. Null otherwise.
+   */
+  pagedLedger: Record<string, number> | null;
   /** GPU pan cache: frames served by shifting the cached view and shading only the exposed edge strips. */
   panBlits: number;
   /** Frames whose data pass shaded the whole view (cache misses, bypasses, no cache). */
@@ -387,9 +420,18 @@ export interface Capabilities extends GpuProfile {
   tested: boolean;
   reason: string | null;
   maxTextureSize?: number;
+  /** `MAX_ARRAY_TEXTURE_LAYERS`: bounds the layers of the page pool. */
+  maxArrayTextureLayers?: number;
+  max3dTextureSize?: number;
   df64Verified?: boolean;
   floatPrecision?: number;
   intRange?: number;
+  /**
+   * The GPU page pool (Manifest v4) passed its probe on this context; `pagedReason` says why
+   * not. Probed only for a client that asked for `pagedNative`; false otherwise.
+   */
+  pagedNative?: boolean;
+  pagedReason?: string | null;
 }
 export interface ReadyMessage extends GpuProfile {
   type: "ready";

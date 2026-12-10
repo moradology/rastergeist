@@ -1,0 +1,1683 @@
+//! Page residency (Manifest v4): what the host's page pool holds.
+//!
+//! The paged counterpart of the tile-keyed state in
+//! [`residency`](crate::residency). [`PageState`] is the part of the ledger a
+//! paged view changes, so it is also exactly what an undelivered or failed
+//! manifest rolls back: the pool, the slot allocator, the pages with their row
+//! frontiers, the LRU order and the page table.
+//!
+//! # Byte model
+//! ```text
+//! gpu = fixed (host reported: LUT, world-copy origins, drawable, pan ring)
+//!     + pool        layers * (2^a * P)^2 * 4
+//!     + page table  width * height * 4
+//!     + scene mesh  24 * V + (V <= 65535 ? 2 : 4) * I
+//! ```
+//! The pool and the page table are fixed from `POOL` to the next `POOL`, so
+//! the budget question of a view is a count (do the wanted pages fit the free
+//! slots) and nothing can run out of memory between two manifests.
+//!
+//! # Pages and TIFF tiles
+//! I/O stays per TIFF tile; residency, eviction and the page table are per
+//! page. A page holds the rows of every tile that overlaps it (one tile when
+//! the page size divides the tile size, several for tiles smaller than a page).
+//! Its `ready` rows are the contiguous prefix all of those tiles have filled:
+//!
+//! ```text
+//! ready(p) = max r in [0, rows(p)] such that for every tile t overlapping p:
+//!            prefix(t) >= clamp(y_p + r - y_t, 0, h_t)
+//! ```
+//!
+//! Tile prefixes only grow while a view streams, so `ready` is monotone for as
+//! long as a page keeps its slot. The host computes the same function from the
+//! same strips ([`PageState::observe_strip`] is `PagePool.upload` in
+//! `js/host/gl/page_pool.js`), and what a tile still has to stream is derived
+//! back from the pages ([`PageState::tile_rows`]): no per-tile state outlives
+//! a view.
+use crate::manifest_v4::PageCmd;
+use crate::page_pool::{PageKey, PoolGeometry, Slot, SlotAllocator};
+use crate::page_table::{PageBox, PageTable, PageTableGeometry};
+use crate::residency::{GroupId, Overflow, TileKey, scene_geometry_bytes};
+use rg_core::{Rect, TileCoord};
+use rg_plan::SceneMesh;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Default page size: `P = 256`.
+const PAGE_LOG2: u8 = 8;
+/// `P = 128`: forced by tiles smaller than a default page, or by a low cap.
+const SMALL_PAGE_LOG2: u8 = 7;
+/// The `mobile-low` tier: finer residency is worth the extra page-table traffic.
+const LOW_CAP_BYTES: u64 = 32 << 20;
+/// Smallest and largest page a host may force (tests, diagnostics): the
+/// page-table entry holds 9 bits of ready rows.
+const FORCED_PAGE_LOG2: std::ops::RangeInclusive<u8> = 3..=8;
+/// Bytes kept free of the pool for the scene mesh of any view.
+const MESH_RESERVE: u64 = 1 << 20;
+/// A pool that fills the budget leaves 1/16 of it as slack, so a larger
+/// drawable or pan ring does not force a `POOL` re-init.
+const POOL_SLACK_SHIFT: u32 = 4;
+
+/// Raster and TIFF tile size of one level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelGeometry {
+    pub dims: [u32; 2],
+    pub tile: [u32; 2],
+}
+
+impl LevelGeometry {
+    /// Pages per axis.
+    fn pages(&self, page_log2: u8) -> [u32; 2] {
+        self.dims.map(|d| d.div_ceil(1 << page_log2))
+    }
+
+    /// Rows of page row `py` inside the raster.
+    fn page_rows(&self, py: u32, page_log2: u8) -> u16 {
+        let top = u64::from(py) << page_log2;
+        (u64::from(self.dims[1]).saturating_sub(top)).min(1 << page_log2) as u16
+    }
+
+    /// Pixel extent of tile `(tx, ty)`, clipped to the raster.
+    fn tile_rect(&self, tx: u32, ty: u32) -> Rect {
+        let [tw, th] = self.tile.map(|t| t.max(1));
+        let (x, y) = (tx.saturating_mul(tw), ty.saturating_mul(th));
+        Rect::new(
+            x,
+            y,
+            x.saturating_add(tw).min(self.dims[0]),
+            y.saturating_add(th).min(self.dims[1]),
+        )
+    }
+}
+
+/// Inclusive page range `[x0, y0, x1, y1]` a non-empty texel rectangle overlaps.
+fn page_box(rect: Rect, page_log2: u8) -> PageBox {
+    [
+        rect.x0 >> page_log2,
+        rect.y0 >> page_log2,
+        (rect.x1 - 1) >> page_log2,
+        (rect.y1 - 1) >> page_log2,
+    ]
+}
+
+/// One tile of a paged view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PagedTile {
+    /// Manifest tile id: the `id` of the tile's strips.
+    pub id: u32,
+    pub coord: TileCoord,
+    pub rect: Rect,
+    /// A tile of the root (coarse fallback) level.
+    pub root: bool,
+}
+
+/// What a single view asks of the page pool.
+pub(crate) struct PagedView<'a> {
+    pub group: GroupId,
+    /// Visible tiles in priority order within each level.
+    pub tiles: &'a [PagedTile],
+    /// The scene the view draws; `None` when nothing of the layer is visible.
+    pub mesh: Option<&'a SceneMesh>,
+    /// Every level of the layer's primary source: sizes the pool and the page.
+    pub layer: &'a [LevelGeometry],
+    pub rgba: bool,
+}
+
+/// Host limits a paged view is planned under.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PagedLimits {
+    pub cap: u64,
+    pub fixed: u64,
+    /// `MAX_TEXTURE_SIZE`.
+    pub max_texture: u32,
+    /// `MAX_ARRAY_TEXTURE_LAYERS`.
+    pub max_layers: u32,
+    /// Forced page size (0: chosen from the layer and the cap).
+    pub page_size: u32,
+}
+
+impl PagedLimits {
+    fn page_log2(&self, layer: &[LevelGeometry]) -> u8 {
+        if self.page_size.is_power_of_two() {
+            let forced = self.page_size.ilog2() as u8;
+            if FORCED_PAGE_LOG2.contains(&forced) {
+                return forced;
+            }
+        }
+        let small_tiles = layer
+            .iter()
+            .any(|l| l.tile.iter().any(|&t| t < 1 << PAGE_LOG2));
+        if small_tiles || self.cap <= LOW_CAP_BYTES {
+            SMALL_PAGE_LOG2
+        } else {
+            PAGE_LOG2
+        }
+    }
+
+    /// The pool and page table a fresh `POOL` would create for `layer`.
+    fn geometry(
+        &self,
+        layer: &[LevelGeometry],
+        rgba: bool,
+    ) -> (Option<PoolGeometry>, PageTableGeometry) {
+        let page_log2 = self.page_log2(layer);
+        let table = PageTableGeometry::choose(page_log2, self.max_texture);
+        let demand: u64 = layer
+            .iter()
+            .map(|l| {
+                let [x, y] = l.pages(page_log2);
+                u64::from(x) * u64::from(y)
+            })
+            .sum();
+        let free = self
+            .cap
+            .saturating_sub(self.fixed + table.bytes() + MESH_RESERVE);
+        let pool = PoolGeometry::choose(
+            free - (free >> POOL_SLACK_SHIFT),
+            demand,
+            page_log2,
+            self.max_texture,
+            self.max_layers,
+            rgba,
+        );
+        (pool, table)
+    }
+}
+
+/// What the page pool holds (host telemetry and `rg-sim`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PagePoolStats {
+    pub pool: Option<PoolGeometry>,
+    pub table: Option<PageTableGeometry>,
+    /// Resident pages, mapped or parked.
+    pub resident: u32,
+    /// Pages addressable through their level's window.
+    pub mapped: u32,
+    /// Pages whose every row arrived.
+    pub complete: u32,
+    /// Wanted pages the installed view left unmapped (no slot, or outside the window).
+    pub truncated: u32,
+    /// Tiles of the installed view still streaming into a mapped page.
+    pub streaming: u32,
+}
+
+/// One resident page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Page {
+    slot: Slot,
+    /// Monotone row frontier: the contiguous prefix every overlapping tile filled.
+    ready: u16,
+    /// Rows of the page inside the raster; `ready == rows` is complete.
+    rows: u16,
+    /// Addressable through its level's window (false: parked).
+    mapped: bool,
+    /// A root page of the installed view: never evicted while it is.
+    pinned: bool,
+    tick: u64,
+}
+
+impl Page {
+    fn complete(&self) -> bool {
+        self.ready == self.rows
+    }
+}
+
+/// The page-pool half of the ledger: everything a paged view changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageState {
+    pool: Option<PoolGeometry>,
+    slots: SlotAllocator,
+    pages: BTreeMap<PageKey, Page>,
+    /// Page keys by last-touch tick (oldest first).
+    lru: BTreeMap<u64, PageKey>,
+    clock: u64,
+    table: PageTable,
+    /// Geometry of every level a view has shown.
+    levels: BTreeMap<(GroupId, u16), LevelGeometry>,
+    /// Tiles of the installed view by manifest tile id (strip routing).
+    view: Vec<Option<(TileKey, Rect)>>,
+    /// Row prefix of each tile that streamed a strip into the installed view.
+    streaming: BTreeMap<TileKey, u32>,
+    /// Pages completed since the last view, for its `COMMIT`s.
+    commits: Vec<Slot>,
+    /// Vertices and indices of the scene mesh the host holds.
+    mesh: (u32, u32),
+    /// Wanted pages the installed view left unmapped (no slot, or outside the window).
+    truncated: u32,
+}
+
+impl PageState {
+    /// Whether the host holds paged state (a pool) at all.
+    pub fn holds_layer(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    pub fn has_pages(&self) -> bool {
+        !self.pages.is_empty()
+    }
+
+    /// Pool, page table and scene mesh bytes.
+    pub fn bytes(&self) -> u64 {
+        let table = self.table.geometry.map_or(0, |g| g.bytes());
+        self.pool.map_or(0, |p| p.bytes())
+            + table
+            + scene_geometry_bytes(u64::from(self.mesh.0), u64::from(self.mesh.1))
+    }
+
+    fn page_log2(&self) -> u8 {
+        self.pool.map_or(PAGE_LOG2, |p| p.page_log2)
+    }
+
+    /// Every page and window goes; the pool keeps its geometry.
+    fn drop_all_pages(&mut self) {
+        if let Some(pool) = self.pool {
+            self.slots.reset(pool.slots());
+        }
+        self.pages.clear();
+        self.lru.clear();
+        self.table.reset(self.table.geometry);
+        self.view.clear();
+        self.streaming.clear();
+        self.commits.clear();
+        self.truncated = 0;
+    }
+
+    /// `DROP_PAGES`: the pixels changed (expression, stretch, format).
+    pub fn drop_pages(&mut self) {
+        self.drop_all_pages();
+    }
+
+    /// `CLEAR_LAYER`: the layer identity changed. The scene mesh goes too.
+    pub fn clear_layer(&mut self) {
+        self.drop_all_pages();
+        self.levels.clear();
+        self.mesh = (0, 0);
+    }
+
+    /// The host holds no pool any more (it dropped everything, or the layer
+    /// left the paged path): the next paged view starts with `POOL`.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Evict every page of `groups`; the slots released, for `EVICT` commands.
+    pub fn invalidate(&mut self, groups: &BTreeSet<GroupId>) -> Vec<Slot> {
+        let keys: Vec<_> = self
+            .pages
+            .keys()
+            .filter(|k| groups.contains(&k.group))
+            .copied()
+            .collect();
+        let slots = keys.iter().map(|&k| self.evict(k)).collect();
+        for entry in &mut self.view {
+            if entry.is_some_and(|(key, _)| groups.contains(&key.0)) {
+                *entry = None;
+            }
+        }
+        self.streaming.retain(|k, _| !groups.contains(&k.0));
+        slots
+    }
+
+    fn evict(&mut self, key: PageKey) -> Slot {
+        let page = self.pages.remove(&key).expect("evicting a resident page");
+        self.lru.remove(&page.tick);
+        self.slots.release(page.slot);
+        self.commits.retain(|s| *s != page.slot);
+        page.slot
+    }
+
+    fn touch(&mut self, key: PageKey) {
+        self.clock += 1;
+        let page = self.pages.get_mut(&key).expect("touching a resident page");
+        self.lru.remove(&page.tick);
+        page.tick = self.clock;
+        self.lru.insert(page.tick, key);
+    }
+
+    fn ready(&self, group: GroupId, ifd: u16, px: u32, py: u32) -> u32 {
+        let key = PageKey { group, ifd, px, py };
+        self.pages.get(&key).map_or(0, |p| u32::from(p.ready))
+    }
+
+    /// Rows of a tile the pool holds, derived from its pages: the contiguous
+    /// prefix `[0, rows)` covered by the ready rows of every page the tile
+    /// overlaps. Conservative for a tile that shares pages with others.
+    pub fn tile_rows(&self, group: GroupId, ifd: u16, rect: Rect) -> u32 {
+        if rect.is_empty() {
+            return 0;
+        }
+        let log2 = self.page_log2();
+        let [x0, y0, x1, y1] = page_box(rect, log2);
+        let mut rows = 0;
+        for py in y0..=y1 {
+            let top = py << log2;
+            let band_end = ((u64::from(py) + 1) << log2).min(u64::from(rect.y1)) as u32;
+            let have = (x0..=x1)
+                .map(|px| top + self.ready(group, ifd, px, py))
+                .min()
+                .expect("a tile overlaps a page")
+                .min(band_end);
+            if have <= rect.y0 + rows {
+                break;
+            }
+            rows = have - rect.y0;
+            if have < band_end {
+                break;
+            }
+        }
+        rows
+    }
+
+    /// The row prefix of a tile while the installed view streams: what its
+    /// strips reached, or what the pages already held of it.
+    fn prefix(&self, key: TileKey, rect: Rect) -> u32 {
+        match self.streaming.get(&key) {
+            Some(&rows) => rows,
+            None => self.tile_rows(key.0, key.1.ifd, rect),
+        }
+    }
+
+    /// `ready(p)` as the module documentation defines it, from the current
+    /// tile prefixes.
+    fn page_ready(&self, key: PageKey, level: LevelGeometry) -> u16 {
+        let log2 = self.page_log2();
+        let rows = u32::from(level.page_rows(key.py, log2));
+        let top = key.py << log2;
+        let left = key.px << log2;
+        let right = (u64::from(left) + (1 << log2)).min(u64::from(level.dims[0])) as u32;
+        let [tw, th] = level.tile.map(|t| t.max(1));
+        let (tx0, tx1) = (left / tw, (right - 1) / tw);
+        let mut ready = 0;
+        let mut ty = top / th;
+        while ready < rows {
+            let band_end = level.tile_rect(tx0, ty).y1.min(top + rows);
+            let have = (tx0..=tx1)
+                .map(|tx| {
+                    let rect = level.tile_rect(tx, ty);
+                    let coord = TileCoord {
+                        ifd: key.ifd,
+                        tx,
+                        ty,
+                    };
+                    rect.y0 + self.prefix((key.group, coord), rect)
+                })
+                .min()
+                .expect("a page overlaps a tile")
+                .min(band_end);
+            if have <= top + ready {
+                break;
+            }
+            ready = have - top;
+            if have < band_end {
+                break;
+            }
+            ty += 1;
+        }
+        ready as u16
+    }
+
+    /// A strip of rows `[y0, y1)` of manifest tile `id` reached the host:
+    /// advance the row frontier of every mapped page it lands on, exactly as
+    /// the host does. A strip beyond the tile's prefix is ignored (the host
+    /// rejects it as out of sequence).
+    pub fn observe_strip(&mut self, id: u32, y0: u32, y1: u32) {
+        let Some(&Some((key, rect))) = self.view.get(id as usize) else {
+            return;
+        };
+        let Some(&level) = self.levels.get(&(key.0, key.1.ifd)) else {
+            return;
+        };
+        let prefix = self.prefix(key, rect);
+        let y1 = y1.min(rect.height());
+        if y0 > prefix || y1 <= prefix {
+            return;
+        }
+        self.streaming.insert(key, y1);
+        let [x0, top, x1, bottom] = page_box(rect, self.page_log2());
+        for py in top..=bottom {
+            for px in x0..=x1 {
+                let page_key = PageKey {
+                    group: key.0,
+                    ifd: key.1.ifd,
+                    px,
+                    py,
+                };
+                let Some(page) = self.pages.get(&page_key).copied() else {
+                    continue;
+                };
+                if !page.mapped || page.complete() {
+                    continue;
+                }
+                let ready = self.page_ready(page_key, level).max(page.ready);
+                let page = self.pages.get_mut(&page_key).expect("looked up above");
+                page.ready = ready;
+                if page.complete() {
+                    self.commits.push(page.slot);
+                }
+            }
+        }
+    }
+
+    /// Tiles of `group` whose every page is resident and complete.
+    pub fn complete_tiles(&self, group: GroupId) -> Vec<TileCoord> {
+        let log2 = self.page_log2();
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (key, page) in &self.pages {
+            if key.group != group || !page.complete() {
+                continue;
+            }
+            let Some(level) = self.levels.get(&(group, key.ifd)) else {
+                continue;
+            };
+            let [tw, th] = level.tile.map(|t| t.max(1));
+            let (left, top) = (key.px << log2, key.py << log2);
+            let right = (u64::from(left) + (1 << log2)).min(u64::from(level.dims[0])) as u32;
+            let bottom = top + u32::from(page.rows);
+            for ty in top / th..=(bottom - 1) / th {
+                for tx in left / tw..=(right - 1) / tw {
+                    let coord = TileCoord {
+                        ifd: key.ifd,
+                        tx,
+                        ty,
+                    };
+                    if !seen.insert(coord) {
+                        continue;
+                    }
+                    let rect = level.tile_rect(tx, ty);
+                    if self.tile_rows(group, key.ifd, rect) == rect.height() {
+                        out.push(coord);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Partial prefixes the installed view resumes, as `(tile id, rows)`.
+    pub fn resumed(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.view_tiles().filter_map(|(id, key, rect)| {
+            let rows = self.tile_rows(key.0, key.1.ifd, rect);
+            (rows > 0 && rows < rect.height()).then_some((id, rows))
+        })
+    }
+
+    /// Manifest tile ids of the installed view the pool holds completely.
+    pub fn complete_visible(&self) -> impl Iterator<Item = u32> + '_ {
+        self.view_tiles().filter_map(|(id, key, rect)| {
+            (self.tile_rows(key.0, key.1.ifd, rect) == rect.height()).then_some(id)
+        })
+    }
+
+    /// Tiles of the installed view that need no display strip: none of their
+    /// pages is both mapped and incomplete. Besides complete tiles these are
+    /// the tiles whose pages the view left unmapped, whose strips the host
+    /// would only skip.
+    pub fn settled_tiles(&self) -> impl Iterator<Item = TileCoord> + '_ {
+        let log2 = self.page_log2();
+        self.view_tiles().filter_map(move |(_, key, rect)| {
+            let [x0, y0, x1, y1] = page_box(rect, log2);
+            let streams = (y0..=y1).any(|py| {
+                (x0..=x1).any(|px| {
+                    let page = PageKey {
+                        group: key.0,
+                        ifd: key.1.ifd,
+                        px,
+                        py,
+                    };
+                    self.pages
+                        .get(&page)
+                        .is_some_and(|p| p.mapped && !p.complete())
+                })
+            });
+            (!streams).then_some(key.1)
+        })
+    }
+
+    fn view_tiles(&self) -> impl Iterator<Item = (u32, TileKey, Rect)> + '_ {
+        self.view
+            .iter()
+            .enumerate()
+            .filter_map(|(id, t)| t.map(|(key, rect)| (id as u32, key, rect)))
+    }
+
+    /// The planning budget of a layer: bytes of pages its pool can hold, or
+    /// `None` when the pool holds every page of every level (no view of the
+    /// layer can be too large, so the pool does not bound the planner; a pool
+    /// capped by a small layer's demand says nothing about the budget).
+    pub fn capacity(
+        &self,
+        limits: PagedLimits,
+        layer: &[LevelGeometry],
+        rgba: bool,
+    ) -> Option<u64> {
+        let pool = match self.pool {
+            Some(pool) if self.keeps(pool, limits, layer, rgba, 0) => Some(pool),
+            _ => limits.geometry(layer, rgba).0,
+        };
+        let Some(pool) = pool else {
+            return Some(0);
+        };
+        let demand: u64 = layer
+            .iter()
+            .map(|l| {
+                let [x, y] = l.pages(pool.page_log2);
+                u64::from(x) * u64::from(y)
+            })
+            .sum();
+        (u64::from(pool.slots()) < demand)
+            .then(|| u64::from(pool.slots()) * PoolGeometry::page_bytes(pool.page_log2))
+    }
+
+    /// Whether the current pool serves a view of `layer` wanting `wanted`
+    /// pages under `limits`: same page size and format, inside the device
+    /// limits and the cap, and not so much smaller than what the cap now
+    /// allows that a view it cannot hold should rebuild it.
+    fn keeps(
+        &self,
+        pool: PoolGeometry,
+        limits: PagedLimits,
+        layer: &[LevelGeometry],
+        rgba: bool,
+        wanted: usize,
+    ) -> bool {
+        let (ideal, table) = limits.geometry(layer, rgba);
+        let fits = limits.fixed
+            + pool.bytes()
+            + table.bytes()
+            + scene_geometry_bytes(u64::from(self.mesh.0), u64::from(self.mesh.1))
+            <= limits.cap;
+        let regrow = wanted > pool.slots() as usize
+            && ideal.is_some_and(|i| u64::from(i.slots()) * 2 >= u64::from(pool.slots()) * 3);
+        pool.page_log2 == limits.page_log2(layer)
+            && pool.rgba == rgba
+            && self.table.geometry == Some(table)
+            && pool.side() <= limits.max_texture
+            && u32::from(pool.layers) <= limits.max_layers
+            && fits
+            && !regrow
+    }
+
+    /// Plan a view: size the pool, place each level's window, fit the wanted
+    /// pages into the slots (evicting the oldest unwanted pages, then leaving
+    /// the lowest-priority fine pages unmapped) and map them. Returns the
+    /// commands, in wire order, and the tiles to stream besides the view's
+    /// own: every tile sharing an incomplete mapped page with them.
+    ///
+    /// A view whose root pages do not fit, or whose mesh does not fit the cap,
+    /// is an [`Overflow`]; the caller restores the state from before.
+    pub fn begin_view(
+        &mut self,
+        view: &PagedView,
+        limits: PagedLimits,
+    ) -> Result<(Vec<PageCmd>, Vec<PagedTile>), Overflow> {
+        let group = view.group;
+        let mesh = view.mesh.map_or((0, 0), |m| {
+            (m.vertices.len() as u32, m.indices.len() as u32)
+        });
+        let mesh_bytes = scene_geometry_bytes(u64::from(mesh.0), u64::from(mesh.1));
+        let page_log2 = limits.page_log2(view.layer);
+        let levels = view.mesh.map_or(&[][..], |m| &m.levels);
+        let geometry = |ifd: u16| {
+            levels.iter().find(|l| l.ifd == ifd).map(|l| LevelGeometry {
+                dims: l.dims,
+                tile: l.tile,
+            })
+        };
+
+        // Wanted pages: the root level first, then tiles in view priority.
+        let mut wanted: Vec<(PageKey, bool)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for root in [true, false] {
+            for t in view.tiles.iter().filter(|t| t.root == root) {
+                if t.rect.is_empty() || geometry(t.coord.ifd).is_none() {
+                    continue;
+                }
+                let [x0, y0, x1, y1] = page_box(t.rect, page_log2);
+                for py in y0..=y1 {
+                    for px in x0..=x1 {
+                        let key = PageKey {
+                            group,
+                            ifd: t.coord.ifd,
+                            px,
+                            py,
+                        };
+                        if seen.insert(key) {
+                            wanted.push((key, root));
+                        }
+                    }
+                }
+            }
+        }
+
+        // The pool: created with the first page a view wants, and again
+        // whenever the layer, the device limits or the cap no longer admit
+        // the one the host holds.
+        let mut pool_cmd = None;
+        let keeps = match self.pool {
+            Some(pool) => self.keeps(pool, limits, view.layer, view.rgba, wanted.len()),
+            None => wanted.is_empty(),
+        };
+        if !keeps {
+            let (pool, table) = limits.geometry(view.layer, view.rgba);
+            let Some(pool) = pool else {
+                return Err(Overflow {
+                    needed: limits.fixed
+                        + table.bytes()
+                        + MESH_RESERVE
+                        + PoolGeometry::page_bytes(page_log2),
+                    cap: limits.cap,
+                });
+            };
+            self.pool = Some(pool);
+            self.drop_all_pages();
+            self.table.reset(Some(table));
+            pool_cmd = Some(PageCmd::Pool(pool, table));
+        }
+        let needed = limits.fixed
+            + self.pool.map_or(0, |p| p.bytes())
+            + self.table.geometry.map_or(0, |g| g.bytes());
+        if needed + mesh_bytes > limits.cap {
+            return Err(Overflow {
+                needed: needed + mesh_bytes,
+                cap: limits.cap,
+            });
+        }
+        for level in levels {
+            let geometry = geometry(level.ifd).expect("a level of the mesh");
+            self.levels.insert((group, level.ifd), geometry);
+        }
+
+        // Windows: each level's follows its wanted pages. Pages the window
+        // leaves behind are parked; wanted pages it cannot hold are not wanted
+        // at this level (the shader falls back coarser there).
+        let mut boxes: BTreeMap<u16, PageBox> = BTreeMap::new();
+        for (key, _) in &wanted {
+            let b = boxes
+                .entry(key.ifd)
+                .or_insert([key.px, key.py, key.px, key.py]);
+            *b = [
+                b[0].min(key.px),
+                b[1].min(key.py),
+                b[2].max(key.px),
+                b[3].max(key.py),
+            ];
+        }
+        let mut unmaps: Vec<(PageKey, u16)> = Vec::new();
+        let (mut win_frees, mut wins) = (Vec::new(), Vec::new());
+        for (&ifd, &wanted_box) in &boxes {
+            let pages = self.levels[&(group, ifd)].pages(page_log2);
+            let placed = match self.table.place(group, ifd, wanted_box, pages) {
+                Some(placed) => placed,
+                None => {
+                    // Every window is taken: release one of a level this view
+                    // does not show. Its pages stay resident, parked.
+                    let Some(((g, i), win)) = self
+                        .table
+                        .levels()
+                        .find(|((g, i), _)| *g != group || !boxes.contains_key(i))
+                    else {
+                        continue;
+                    };
+                    self.table.free(g, i);
+                    for (key, page) in &mut self.pages {
+                        if (key.group, key.ifd) == (g, i) {
+                            page.mapped = false;
+                        }
+                    }
+                    win_frees.push(PageCmd::WinFree(win));
+                    self.table
+                        .place(group, ifd, wanted_box, pages)
+                        .expect("a window was just released")
+                }
+            };
+            if !placed.changed {
+                continue;
+            }
+            let side = self.table.side();
+            for (key, page) in &mut self.pages {
+                if (key.group, key.ifd) == (group, ifd)
+                    && page.mapped
+                    && !placed.window.contains(side, key.px, key.py)
+                {
+                    page.mapped = false;
+                    unmaps.push((*key, placed.win));
+                }
+            }
+            wins.push(PageCmd::Win {
+                win: placed.win,
+                group,
+                ifd,
+                origin: placed.window.origin,
+            });
+        }
+        let before = wanted.len();
+        wanted.retain(|(key, _)| self.table.addresses(key.group, key.ifd, key.px, key.py));
+        let mut truncated = before - wanted.len();
+
+        // Fit: evict the oldest pages no part of this view wants; then leave
+        // the lowest-priority fine pages unmapped. Root pages must fit.
+        let keep: BTreeSet<PageKey> = wanted.iter().map(|(key, _)| *key).collect();
+        let mut need = keep
+            .iter()
+            .filter(|key| !self.pages.contains_key(key))
+            .count();
+        let mut evicts = Vec::new();
+        let oldest: Vec<PageKey> = self.lru.values().copied().collect();
+        for key in oldest {
+            if need <= self.slots.free() {
+                break;
+            }
+            if keep.contains(&key) {
+                continue;
+            }
+            unmaps.retain(|(k, _)| *k != key);
+            evicts.push(PageCmd::Evict(self.evict(key)));
+        }
+        while need > self.slots.free() {
+            let Some(at) = wanted
+                .iter()
+                .rposition(|(key, root)| !root && !self.pages.contains_key(key))
+            else {
+                return Err(Overflow {
+                    needed: needed
+                        + mesh_bytes
+                        + (need - self.slots.free()) as u64 * PoolGeometry::page_bytes(page_log2),
+                    cap: limits.cap,
+                });
+            };
+            wanted.remove(at);
+            need -= 1;
+            truncated += 1;
+        }
+
+        // Map: a parked page returns to its window with the rows it kept; a
+        // new page takes a free slot.
+        for page in self.pages.values_mut() {
+            page.pinned = false;
+        }
+        let mut maps = Vec::new();
+        for &(key, root) in &wanted {
+            let (win, _) = self
+                .table
+                .window_of(key.group, key.ifd)
+                .expect("placed above");
+            let map = |slot, ready| PageCmd::Map {
+                win,
+                px: key.px,
+                py: key.py,
+                slot,
+                ready,
+            };
+            match self.pages.get_mut(&key) {
+                Some(page) => {
+                    page.pinned = root;
+                    if !page.mapped {
+                        page.mapped = true;
+                        maps.push(map(page.slot, page.ready));
+                    }
+                }
+                None => {
+                    let slot = self.slots.alloc(key).expect("the wanted pages fit");
+                    let rows = self.levels[&(key.group, key.ifd)].page_rows(key.py, page_log2);
+                    self.pages.insert(
+                        key,
+                        Page {
+                            slot,
+                            ready: 0,
+                            rows,
+                            mapped: true,
+                            pinned: root,
+                            tick: 0,
+                        },
+                    );
+                    maps.push(map(slot, 0));
+                }
+            }
+            self.touch(key);
+        }
+
+        // The installed view: its own tiles, then every other tile that
+        // overlaps one of its incomplete mapped pages. Such a page becomes
+        // ready only once all of its tiles have streamed.
+        self.view.clear();
+        self.streaming.clear();
+        let install = |view: &mut Vec<Option<(TileKey, Rect)>>, t: &PagedTile| {
+            let slot = t.id as usize;
+            if view.len() <= slot {
+                view.resize(slot + 1, None);
+            }
+            view[slot] = Some(((group, t.coord), t.rect));
+        };
+        let mut listed: BTreeSet<TileCoord> = BTreeSet::new();
+        let mut next_id = 0;
+        for t in view.tiles {
+            install(&mut self.view, t);
+            listed.insert(t.coord);
+            next_id = next_id.max(t.id + 1);
+        }
+        let mut extra = Vec::new();
+        for &(key, root) in &wanted {
+            if self.pages[&key].complete() {
+                continue;
+            }
+            let level = self.levels[&(key.group, key.ifd)];
+            let [tw, th] = level.tile.map(|t| t.max(1));
+            let (left, top) = (key.px << page_log2, key.py << page_log2);
+            let right = (u64::from(left) + (1 << page_log2)).min(u64::from(level.dims[0])) as u32;
+            let bottom = top + u32::from(self.pages[&key].rows);
+            for ty in top / th..=(bottom - 1) / th {
+                for tx in left / tw..=(right - 1) / tw {
+                    let coord = TileCoord {
+                        ifd: key.ifd,
+                        tx,
+                        ty,
+                    };
+                    if !listed.insert(coord) {
+                        continue;
+                    }
+                    let tile = PagedTile {
+                        id: next_id,
+                        coord,
+                        rect: level.tile_rect(tx, ty),
+                        root,
+                    };
+                    next_id += 1;
+                    install(&mut self.view, &tile);
+                    extra.push(tile);
+                }
+            }
+        }
+        self.mesh = mesh;
+        self.truncated = truncated as u32;
+
+        let mut commands: Vec<PageCmd> = pool_cmd.into_iter().collect();
+        commands.extend(evicts);
+        commands.extend(unmaps.into_iter().map(|(key, win)| PageCmd::Unmap {
+            win,
+            px: key.px,
+            py: key.py,
+        }));
+        commands.extend(win_frees);
+        commands.extend(wins);
+        commands.extend(maps);
+        Ok((commands, extra))
+    }
+
+    /// Pages completed since the last view; their `COMMIT`s go out with the next one.
+    pub fn take_commits(&mut self) -> Vec<Slot> {
+        std::mem::take(&mut self.commits)
+    }
+
+    /// The window of each level of `mesh`, for its scene record.
+    pub fn windows(&self, group: GroupId, mesh: &SceneMesh) -> Vec<Option<u16>> {
+        mesh.levels
+            .iter()
+            .map(|l| self.table.window_of(group, l.ifd).map(|(win, _)| win))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn pool(&self) -> Option<PoolGeometry> {
+        self.pool
+    }
+
+    #[cfg(test)]
+    pub fn truncated(&self) -> u32 {
+        self.truncated
+    }
+
+    pub fn stats(&self) -> PagePoolStats {
+        PagePoolStats {
+            pool: self.pool,
+            table: self.table.geometry,
+            resident: self.pages.len() as u32,
+            mapped: self.pages.values().filter(|p| p.mapped).count() as u32,
+            complete: self.pages.values().filter(|p| p.complete()).count() as u32,
+            truncated: self.truncated,
+            streaming: (self.view_tiles().count() - self.settled_tiles().count()) as u32,
+        }
+    }
+
+    /// The page-table entry of every mapped page, by `(window, px, py)`: what
+    /// the host's page-table mirror must hold, entry for entry.
+    pub fn projection(&self) -> BTreeMap<(u16, u32, u32), u32> {
+        self.pages
+            .iter()
+            .filter(|(_, page)| page.mapped)
+            .map(|(key, page)| {
+                let (win, _) = self
+                    .table
+                    .window_of(key.group, key.ifd)
+                    .expect("a mapped page has a window");
+                (
+                    (win, key.px, key.py),
+                    crate::page_table::entry(page.slot, page.ready),
+                )
+            })
+            .collect()
+    }
+
+    /// Structural invariants (tests and debug builds): slots are unique and
+    /// `free + owned` is the whole pool, the LRU lists exactly the resident
+    /// pages, mapped pages lie inside their windows, and no frontier exceeds
+    /// its page.
+    pub fn check(&self) -> Result<(), String> {
+        let slots = self.pool.map_or(0, |p| p.slots() as usize);
+        let mut owned = BTreeSet::new();
+        for (key, page) in &self.pages {
+            if !owned.insert(page.slot) {
+                return Err(format!("slot {:?} holds two pages", page.slot));
+            }
+            if self.slots.owner(page.slot) != Some(*key) {
+                return Err(format!("{key:?} does not own {:?}", page.slot));
+            }
+            if self.lru.get(&page.tick) != Some(key) {
+                return Err(format!("{key:?} is missing from the LRU"));
+            }
+            if page.ready > page.rows || u32::from(page.rows) > 1 << self.page_log2() {
+                return Err(format!("{key:?} frontier {} of {}", page.ready, page.rows));
+            }
+            if page.mapped && !self.table.addresses(key.group, key.ifd, key.px, key.py) {
+                return Err(format!("{key:?} is mapped outside its window"));
+            }
+            if page.pinned && !page.mapped {
+                return Err(format!("{key:?} is pinned but parked"));
+            }
+        }
+        if self.lru.len() != self.pages.len() {
+            return Err("the LRU lists a page that is not resident".into());
+        }
+        if owned.len() + self.slots.free() != slots {
+            return Err(format!(
+                "{} owned + {} free slots of {slots}",
+                owned.len(),
+                self.slots.free()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest_v4::PageCmd::{Evict, Map, Pool, Unmap, Win};
+    use rg_plan::{MeshVertex, SceneLevel};
+
+    const G: GroupId = GroupId::ZERO;
+    const MIB: u64 = 1 << 20;
+
+    fn level(ifd: u16, dims: [u32; 2], tile: u32) -> SceneLevel {
+        SceneLevel {
+            ifd,
+            dims,
+            tile: [tile, tile],
+            anchor: [0, 0],
+            phase: [0., 0.],
+            scale: [1., 1.],
+            octave: 0.,
+        }
+    }
+
+    fn mesh(levels: &[SceneLevel]) -> SceneMesh {
+        let vertex = |x: f32, y: f32| MeshVertex {
+            off_hi: [x, -y],
+            off_lo: [0., 0.],
+            px: [x, y],
+        };
+        SceneMesh::from_parts(
+            [0., 0.],
+            Rect::new(0, 0, 64, 64),
+            levels.to_vec(),
+            vec![
+                vertex(0., 0.),
+                vertex(64., 0.),
+                vertex(64., 64.),
+                vertex(0., 64.),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    }
+    /// Bytes of that two-triangle mesh.
+    const MESH: u64 = 4 * 24 + 6 * 2;
+
+    fn layer(levels: &[SceneLevel]) -> Vec<LevelGeometry> {
+        levels
+            .iter()
+            .map(|l| LevelGeometry {
+                dims: l.dims,
+                tile: l.tile,
+            })
+            .collect()
+    }
+
+    /// Tiles `[x0, x1) x [y0, y1)` of `level`, numbered from `first`.
+    fn tiles(
+        level: &SceneLevel,
+        [x0, y0, x1, y1]: [u32; 4],
+        root: bool,
+        first: u32,
+    ) -> Vec<PagedTile> {
+        let geometry = LevelGeometry {
+            dims: level.dims,
+            tile: level.tile,
+        };
+        let mut out = Vec::new();
+        for ty in y0..y1 {
+            for tx in x0..x1 {
+                out.push(PagedTile {
+                    id: first + out.len() as u32,
+                    coord: TileCoord {
+                        ifd: level.ifd,
+                        tx,
+                        ty,
+                    },
+                    rect: geometry.tile_rect(tx, ty),
+                    root,
+                });
+            }
+        }
+        out
+    }
+
+    fn limits(cap: u64, page_size: u32) -> PagedLimits {
+        PagedLimits {
+            cap,
+            fixed: 0,
+            max_texture: 4096,
+            max_layers: 2048,
+            page_size,
+        }
+    }
+
+    /// The smallest cap whose pool holds exactly `slots` pages of `layer`.
+    fn cap_for(slots: u32, layer: &[LevelGeometry], page_size: u32) -> u64 {
+        (0..)
+            .map(|kib| kib * 1024)
+            .find(|&cap| {
+                limits(cap, page_size)
+                    .geometry(layer, false)
+                    .0
+                    .is_some_and(|p| p.slots() == slots)
+            })
+            .unwrap()
+    }
+
+    struct Fixture {
+        state: PageState,
+        mesh: SceneMesh,
+        layer: Vec<LevelGeometry>,
+        limits: PagedLimits,
+    }
+
+    impl Fixture {
+        fn new(levels: Vec<SceneLevel>, limits: PagedLimits) -> Self {
+            Self {
+                state: PageState::default(),
+                mesh: mesh(&levels),
+                layer: layer(&levels),
+                limits,
+            }
+        }
+
+        fn view(
+            &mut self,
+            tiles: &[PagedTile],
+        ) -> Result<(Vec<PageCmd>, Vec<PagedTile>), Overflow> {
+            let before = self.state.clone();
+            let view = PagedView {
+                group: G,
+                tiles,
+                mesh: Some(&self.mesh),
+                layer: &self.layer,
+                rgba: false,
+            };
+            let planned = self.state.begin_view(&view, self.limits);
+            match &planned {
+                Ok((commands, _)) => {
+                    assert!(
+                        commands.windows(2).all(|c| c[0].rank() <= c[1].rank()),
+                        "commands out of wire order: {commands:?}"
+                    );
+                    self.state.check().unwrap();
+                }
+                // The ledger restores the snapshot it took.
+                Err(_) => self.state = before,
+            }
+            planned
+        }
+
+        /// Stream every row of every tile of the installed view, in 16-row strips.
+        fn stream(&mut self) {
+            let view: Vec<_> = self.state.view_tiles().collect();
+            for (id, _, rect) in view {
+                for y in (0..rect.height()).step_by(16) {
+                    self.state.observe_strip(id, y, (y + 16).min(rect.height()));
+                }
+            }
+            self.state.check().unwrap();
+        }
+    }
+
+    fn maps(commands: &[PageCmd]) -> Vec<(u32, u32, u16, u16)> {
+        commands
+            .iter()
+            .filter_map(|c| match *c {
+                Map {
+                    px,
+                    py,
+                    slot,
+                    ready,
+                    ..
+                } => Some((px, py, slot.0, ready)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_first_view_creates_the_pool_places_windows_and_maps_root_pages_first() {
+        let levels = vec![level(0, [1024, 1024], 256), level(1, [512, 512], 256)];
+        let mut f = Fixture::new(levels.clone(), limits(64 * MIB, 0));
+        let mut view = tiles(&levels[1], [0, 0, 2, 2], true, 0);
+        view.extend(tiles(&levels[0], [1, 1, 3, 3], false, 4));
+        let (commands, extra) = f.view(&view).unwrap();
+        assert!(extra.is_empty(), "256 tiles own their 256 pages");
+        // The pool holds the layer's 16 + 4 pages: a plain array, far inside the cap.
+        let pool = f.state.pool().unwrap();
+        assert_eq!((pool.page(), pool.atlas_log2, pool.layers), (256, 0, 20));
+        let table = PageTableGeometry::choose(8, 4096);
+        assert_eq!(commands[0], Pool(pool, table));
+        let origin = [0, 0];
+        assert_eq!(
+            commands[1..3],
+            [
+                Win {
+                    win: 0,
+                    group: G,
+                    ifd: 0,
+                    origin
+                },
+                Win {
+                    win: 1,
+                    group: G,
+                    ifd: 1,
+                    origin
+                }
+            ]
+        );
+        // Root pages take the first slots; fine pages follow in view order.
+        assert_eq!(
+            maps(&commands),
+            [
+                (0, 0, 0, 0),
+                (1, 0, 1, 0),
+                (0, 1, 2, 0),
+                (1, 1, 3, 0),
+                (1, 1, 4, 0),
+                (2, 1, 5, 0),
+                (1, 2, 6, 0),
+                (2, 2, 7, 0)
+            ]
+        );
+        assert_eq!(commands.len(), 3 + 8);
+        assert_eq!(
+            f.state.bytes(),
+            20 * 256 * 256 * 4 + table.bytes() + MESH,
+            "pool + page table + scene mesh"
+        );
+        assert_eq!((f.state.truncated(), f.state.projection().len()), (0, 8));
+        // The same view again changes nothing on the host.
+        let (again, _) = f.view(&view).unwrap();
+        assert_eq!(again, []);
+    }
+
+    #[test]
+    fn strips_advance_a_monotone_frontier_and_tiles_resume_from_their_pages() {
+        let levels = vec![level(0, [600, 300], 512)];
+        let mut f = Fixture::new(levels.clone(), limits(64 * MIB, 0));
+        // One 512 x 300 tile over pages (0,0) (1,0) (0,1) (1,1); the bottom row is 44 rows tall.
+        let view = tiles(&levels[0], [0, 0, 1, 1], false, 0);
+        f.view(&view).unwrap();
+        let ready = |f: &Fixture| -> Vec<u32> {
+            [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .map(|(px, py)| f.state.ready(G, 0, px, py))
+                .to_vec()
+        };
+        let rect = view[0].rect;
+        f.state.observe_strip(0, 0, 16);
+        assert_eq!(ready(&f), [16, 16, 0, 0]);
+        // A strip beyond the prefix is out of sequence; a replayed one changes nothing.
+        f.state.observe_strip(0, 32, 48);
+        f.state.observe_strip(0, 0, 16);
+        assert_eq!(ready(&f), [16, 16, 0, 0]);
+        assert_eq!(f.state.tile_rows(G, 0, rect), 16);
+        assert_eq!(f.state.resumed().collect::<Vec<_>>(), [(0, 16)]);
+        f.state.observe_strip(0, 16, 270);
+        assert_eq!(ready(&f), [256, 256, 14, 14]);
+        assert_eq!(f.state.take_commits().len(), 2, "the top pages completed");
+        assert!(f.state.complete_tiles(G).is_empty());
+        // A new view of the same tile keeps the rows: nothing to map, 270 rows to resume from.
+        let (commands, _) = f.view(&view).unwrap();
+        assert_eq!(commands, []);
+        assert_eq!(f.state.resumed().collect::<Vec<_>>(), [(0, 270)]);
+        assert_eq!(f.state.settled_tiles().count(), 0);
+        f.state.observe_strip(0, 269, 300);
+        assert_eq!(ready(&f), [256, 256, 44, 44]);
+        assert_eq!(f.state.complete_visible().collect::<Vec<_>>(), [0]);
+        assert_eq!(f.state.complete_tiles(G), [view[0].coord]);
+        assert_eq!(f.state.settled_tiles().collect::<Vec<_>>(), [view[0].coord]);
+        f.state.check().unwrap();
+    }
+
+    #[test]
+    fn a_page_shared_by_small_tiles_is_ready_only_where_all_of_them_arrived() {
+        // 96 x 96 raster of 32-texel tiles on 64-texel pages: page (0,0) holds four tiles.
+        let levels = vec![level(0, [96, 96], 32)];
+        let mut f = Fixture::new(levels.clone(), limits(64 * MIB, 64));
+        let view = tiles(&levels[0], [0, 0, 1, 1], false, 0);
+        let (commands, extra) = f.view(&view).unwrap();
+        assert_eq!(maps(&commands), [(0, 0, 0, 0)]);
+        // The three other tiles of the page stream too, numbered after the view's.
+        let coords: Vec<_> = extra
+            .iter()
+            .map(|t| (t.id, t.coord.tx, t.coord.ty))
+            .collect();
+        assert_eq!(coords, [(1, 1, 0), (2, 0, 1), (3, 1, 1)]);
+        let ready = |f: &Fixture| f.state.ready(G, 0, 0, 0);
+        f.state.observe_strip(0, 0, 32);
+        assert_eq!(ready(&f), 0, "the right half of the rows has not arrived");
+        f.state.observe_strip(1, 0, 16);
+        assert_eq!(ready(&f), 16);
+        // The lower tiles arrive before the upper right one finishes.
+        f.state.observe_strip(2, 0, 32);
+        f.state.observe_strip(3, 0, 8);
+        assert_eq!(ready(&f), 16);
+        f.state.observe_strip(1, 16, 32);
+        assert_eq!(ready(&f), 40, "rows 32..40 were waiting for the row above");
+        // What a tile resumes from is what its pages prove of it: the lower left
+        // tile arrived whole, but the page vouches for its first 8 rows only.
+        assert_eq!(f.state.resumed().collect::<Vec<_>>(), [(2, 8), (3, 8)]);
+        assert_eq!(f.state.complete_visible().collect::<Vec<_>>(), [0, 1]);
+        f.state.observe_strip(3, 8, 32);
+        assert_eq!(ready(&f), 64);
+        assert_eq!(f.state.complete_tiles(G).len(), 4);
+        assert_eq!(f.state.take_commits(), [Slot(0)]);
+        // The next view of the neighbouring page streams only that page's other tiles.
+        let view = tiles(&levels[0], [2, 0, 3, 1], false, 0);
+        let (commands, extra) = f.view(&view).unwrap();
+        assert_eq!(maps(&commands), [(1, 0, 1, 0)]);
+        let coords: Vec<_> = extra.iter().map(|t| (t.coord.tx, t.coord.ty)).collect();
+        assert_eq!(coords, [(2, 1)]);
+    }
+
+    #[test]
+    fn a_moving_window_parks_pages_and_maps_them_back_warm() {
+        let levels = vec![level(0, [25600, 25600], 256)];
+        let mut f = Fixture::new(levels.clone(), limits(64 * MIB, 0));
+        let home = tiles(&levels[0], [10, 10, 12, 12], false, 0);
+        let (commands, _) = f.view(&home).unwrap();
+        assert!(matches!(commands[1], Win { origin: [0, 0], .. }));
+        f.stream();
+        let slots: Vec<_> = maps(&commands).iter().map(|m| m.2).collect();
+        // A far view moves the window: the four pages leave it but stay resident.
+        let away = tiles(&levels[0], [60, 60, 61, 61], false, 0);
+        let (commands, _) = f.view(&away).unwrap();
+        let unmapped = commands
+            .iter()
+            .filter(|c| matches!(c, Unmap { win: 0, .. }))
+            .count();
+        assert_eq!(unmapped, 4);
+        assert!(matches!(
+            commands[4],
+            Win {
+                origin: [45, 45],
+                ..
+            }
+        ));
+        assert_eq!(f.state.projection().len(), 1);
+        assert_eq!(
+            f.state.complete_tiles(G).len(),
+            4,
+            "parked pages still hold their tiles"
+        );
+        // Back home: the window returns and the parked pages map into their old slots, complete.
+        let (commands, _) = f.view(&home).unwrap();
+        assert_eq!(
+            maps(&commands),
+            [
+                (10, 10, slots[0], 256),
+                (11, 10, slots[1], 256),
+                (10, 11, slots[2], 256),
+                (11, 11, slots[3], 256)
+            ]
+        );
+        assert_eq!(f.state.settled_tiles().count(), 4, "nothing to stream");
+    }
+
+    #[test]
+    fn a_full_pool_evicts_the_oldest_unwanted_pages_then_leaves_fine_pages_unmapped() {
+        let levels = vec![level(0, [4096, 4096], 256), level(1, [512, 512], 256)];
+        let cap = cap_for(6, &layer(&levels), 256);
+        let mut f = Fixture::new(levels.clone(), limits(cap, 256));
+        let root = tiles(&levels[1], [0, 0, 2, 1], true, 0);
+        let fine = |x: u32, n: u32| tiles(&levels[0], [x, 0, x + n, 1], false, 2);
+        let with = |fine: Vec<PagedTile>| [root.clone(), fine].concat();
+        f.view(&with(fine(0, 3))).unwrap();
+        assert_eq!(f.state.pool().unwrap().slots(), 6);
+        f.stream();
+        assert!(f.state.bytes() <= cap);
+        // Three more fine pages: one free slot, so the two oldest fine pages go.
+        let (commands, _) = f.view(&with(fine(4, 3))).unwrap();
+        let evicted: Vec<_> = commands
+            .iter()
+            .filter_map(|c| match c {
+                Evict(slot) => Some(slot.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(evicted, [2, 3], "oldest first; the root pages are wanted");
+        assert_eq!(f.state.truncated(), 0);
+        // Six fine pages cannot fit beside the root: the last two stay unmapped.
+        let (commands, _) = f.view(&with(fine(8, 6))).unwrap();
+        assert_eq!(f.state.truncated(), 2);
+        let mapped: Vec<_> = maps(&commands).iter().map(|m| m.0).collect();
+        assert_eq!(mapped, [8, 9, 10, 11]);
+        // Their tiles have nothing to stream into.
+        let settled: Vec<_> = f.state.settled_tiles().map(|t| (t.ifd, t.tx)).collect();
+        assert_eq!(settled, [(1, 0), (1, 1), (0, 12), (0, 13)]);
+        // A root level that does not fit fails the view and changes nothing.
+        let before = f.state.clone();
+        let wide = tiles(&level(1, [4096, 4096], 256), [0, 0, 7, 1], true, 0);
+        let levels = vec![level(0, [4096, 4096], 256), level(1, [4096, 4096], 256)];
+        f.mesh = mesh(&levels);
+        assert!(f.view(&wide).is_err());
+        assert_eq!(f.state, before);
+    }
+
+    #[test]
+    fn the_pool_follows_the_cap_the_format_and_the_device_limits() {
+        let levels = vec![level(0, [8192, 8192], 256)];
+        let view = tiles(&levels[0], [0, 0, 2, 2], false, 0);
+        let mut f = Fixture::new(levels.clone(), limits(64 * MIB, 256));
+        f.view(&view).unwrap();
+        let first = f.state.pool().unwrap();
+        assert!(f.state.bytes() <= 64 * MIB && first.bytes() > 48 * MIB);
+        // A lower cap that cannot hold the pool rebuilds it: every page maps again.
+        f.limits.cap = 16 * MIB;
+        let (commands, _) = f.view(&view).unwrap();
+        assert!(matches!(commands[0], Pool(..)));
+        assert_eq!(maps(&commands).len(), 4);
+        assert!(f.state.bytes() <= 16 * MIB);
+        // More fixed bytes inside the pool's slack keep it.
+        f.limits.fixed = 256 * 1024;
+        assert_eq!(f.view(&view).unwrap().0, []);
+        // A device with four layers packs the same pages into atlases.
+        f.limits.max_layers = 4;
+        let (commands, _) = f.view(&view).unwrap();
+        let Pool(pool, _) = commands[0] else {
+            panic!("expected POOL, got {commands:?}")
+        };
+        assert!(pool.atlas_log2 > 0 && pool.layers <= 4);
+        // A raised cap regrows the pool only for a view the pool cannot hold.
+        f.limits.cap = 64 * MIB;
+        assert_eq!(f.view(&view).unwrap().0, []);
+        let slots = f.state.pool().unwrap().slots();
+        let big = tiles(&levels[0], [0, 0, 32, slots / 32 + 1], false, 0);
+        let (commands, _) = f.view(&big).unwrap();
+        assert!(matches!(commands[0], Pool(..)));
+        assert!(f.state.pool().unwrap().slots() >= big.len() as u32);
+        // A low cap, or tiles smaller than a page, choose 128-texel pages.
+        assert_eq!(limits(32 * MIB, 0).page_log2(&layer(&levels)), 7);
+        assert_eq!(
+            limits(64 * MIB, 0).page_log2(&layer(&[level(0, [64, 64], 32)])),
+            7
+        );
+        assert_eq!(limits(64 * MIB, 16).page_log2(&layer(&levels)), 4);
+        assert_eq!(
+            limits(64 * MIB, 48).page_log2(&layer(&levels)),
+            8,
+            "not a power of two"
+        );
+    }
+
+    #[test]
+    fn an_invisible_layer_needs_no_pool() {
+        let levels = vec![level(0, [1024, 1024], 256)];
+        let mut state = PageState::default();
+        let view = PagedView {
+            group: G,
+            tiles: &[],
+            mesh: None,
+            layer: &layer(&levels),
+            rgba: false,
+        };
+        let (commands, extra) = state.begin_view(&view, limits(64 * MIB, 0)).unwrap();
+        assert!(commands.is_empty() && extra.is_empty());
+        assert_eq!((state.bytes(), state.holds_layer()), (0, false));
+        // Not even one page fits a cap below the page table and the mesh reserve.
+        let mesh = mesh(&levels);
+        let wanted = tiles(&levels[0], [0, 0, 1, 1], false, 0);
+        let view = PagedView {
+            tiles: &wanted,
+            mesh: Some(&mesh),
+            ..view
+        };
+        assert!(state.begin_view(&view, limits(MIB, 0)).is_err());
+    }
+
+    // ---- The ledger: sequence numbers, layer commands and rollback ----
+
+    use crate::manifest_v4::{
+        OP_COMMIT, OP_DROP_PAGES, OP_EVICT, OP_MAP, OP_POOL, OP_UNMAP, OP_WIN, decode,
+    };
+    use crate::residency::ResidencyLedger;
+    use rg_core::QueryId;
+    use rg_expr::{Expr, Program};
+
+    struct Ledger {
+        ledger: ResidencyLedger,
+        levels: Vec<SceneLevel>,
+        mesh: SceneMesh,
+        layer: Vec<LevelGeometry>,
+        cap: u64,
+        query: u32,
+    }
+
+    impl Ledger {
+        fn new(levels: Vec<SceneLevel>, cap: u64) -> Self {
+            let mut ledger = ResidencyLedger::default();
+            ledger.set_paged(true, 256);
+            ledger.select_layer(false, &[], &[], None, false);
+            Self {
+                ledger,
+                mesh: mesh(&levels),
+                layer: layer(&levels),
+                levels,
+                cap,
+                query: 0,
+            }
+        }
+
+        /// Plan a view of `tiles`; the ops of its manifest, in order.
+        fn plan(&mut self, tiles: &[PagedTile]) -> Vec<u32> {
+            self.query += 1;
+            let group = self.ledger.group(&[]);
+            let plan = self
+                .ledger
+                .plan_paged_view(
+                    QueryId(self.query),
+                    self.cap,
+                    group,
+                    tiles,
+                    Some(&self.mesh),
+                    &self.layer,
+                    true,
+                )
+                .expect("the view fits");
+            let manifest = decode(&plan.manifest).expect("a Manifest v4");
+            self.ledger.pages().check().unwrap();
+            manifest.commands.iter().map(|c| c[0]).collect()
+        }
+
+        fn stream(&mut self) {
+            let view: Vec<_> = self.ledger.pages().view_tiles().collect();
+            for (id, _, rect) in view {
+                self.ledger
+                    .observe_strip(QueryId(self.query), id, 0, rect.height(), None);
+            }
+        }
+
+        fn fine(&self, x: u32, n: u32) -> Vec<PagedTile> {
+            tiles(&self.levels[0], [x, 0, x + n, 1], false, 0)
+        }
+    }
+
+    #[test]
+    fn an_undelivered_or_failed_manifest_restores_the_pool_bit_for_bit() {
+        let levels = vec![level(0, [25600, 512], 256)];
+        let cap = cap_for(4, &layer(&levels), 256);
+        let mut l = Ledger::new(levels, cap);
+        assert_eq!(
+            l.plan(&l.fine(0, 3)),
+            [OP_POOL, OP_WIN, OP_MAP, OP_MAP, OP_MAP]
+        );
+        l.ledger.delivered();
+        l.stream();
+        l.ledger.commit();
+        let (before, bytes) = (l.ledger.pages().clone(), l.ledger.gpu_bytes());
+        // The next view evicts two pages, commits the one it keeps (parked: it left the
+        // moved window) and maps three.
+        let far = l.fine(60, 3);
+        let ops = l.plan(&far);
+        let count = |ops: &[u32], op| ops.iter().filter(|o| **o == op).count();
+        assert_eq!(
+            [OP_COMMIT, OP_EVICT, OP_UNMAP, OP_WIN, OP_MAP].map(|op| count(&ops, op)),
+            [1, 2, 1, 1, 3]
+        );
+        assert_ne!(*l.ledger.pages(), before);
+        // Superseded before the host received it: exactly the old pool, slot for slot.
+        assert!(l.ledger.has_pending());
+        l.ledger.rollback();
+        assert_eq!((l.ledger.pages(), l.ledger.gpu_bytes()), (&before, bytes));
+        // Planned again, the same decisions come out: freed slots returned to their owners.
+        assert_eq!(l.plan(&far), ops);
+        let seq = decode(&{
+            let group = l.ledger.group(&[]);
+            l.query += 1;
+            l.ledger.rollback();
+            l.ledger
+                .plan_paged_view(
+                    QueryId(l.query),
+                    cap,
+                    group,
+                    &far,
+                    Some(&l.mesh),
+                    &l.layer,
+                    true,
+                )
+                .unwrap()
+                .manifest
+        })
+        .unwrap()
+        .seq;
+        assert_eq!(seq, 4, "sequence numbers are never reused");
+        // Delivered, then the host reports the install failed: the same exact restore.
+        l.ledger.delivered();
+        let generation = l.ledger.generation();
+        assert!(!l.ledger.failed(seq - 1) && l.ledger.failed(seq));
+        assert_eq!((l.ledger.pages(), l.ledger.gpu_bytes()), (&before, bytes));
+        assert_ne!(l.ledger.generation(), generation);
+        assert!(!l.ledger.failed(seq), "nothing left to undo");
+        // Once a strip of the delivered view lands, the host has proved the install.
+        l.plan(&far);
+        l.ledger.delivered();
+        l.stream();
+        assert!(!l.ledger.failed(seq + 1));
+        assert_ne!(*l.ledger.pages(), before);
+        // An overflowing view changes nothing at all.
+        let after = l.ledger.pages().clone();
+        let group = l.ledger.group(&[]);
+        let roots = tiles(&l.levels[0], [0, 0, 5, 1], true, 0);
+        assert!(
+            l.ledger
+                .plan_paged_view(
+                    QueryId(99),
+                    cap,
+                    group,
+                    &roots,
+                    Some(&l.mesh),
+                    &l.layer,
+                    true
+                )
+                .is_err()
+        );
+        assert_eq!((l.ledger.pages(), l.ledger.overflows), (&after, 1));
+    }
+
+    #[test]
+    fn layer_changes_and_host_events_reach_the_host_as_layer_commands_and_a_new_pool() {
+        let levels = vec![level(0, [2048, 512], 256)];
+        let mut l = Ledger::new(levels, 64 * MIB);
+        let view = l.fine(0, 2);
+        assert_eq!(l.plan(&view), [OP_POOL, OP_WIN, OP_MAP, OP_MAP]);
+        l.ledger.delivered();
+        l.stream();
+        let pooled = l.ledger.gpu_bytes();
+        assert_eq!(pooled, l.ledger.pages().bytes());
+        // A new expression drops the pages, not the pool: DROP_PAGES heads the stream.
+        let program = Program::compile(&Expr::band(0)).unwrap();
+        l.ledger
+            .select_layer(false, &[], std::slice::from_ref(&program), None, false);
+        let group = l.ledger.group(&[]);
+        assert!(l.ledger.have_single(group).is_empty());
+        assert_eq!(l.ledger.gpu_bytes(), pooled);
+        assert_eq!(l.plan(&view), [OP_DROP_PAGES, OP_WIN, OP_MAP, OP_MAP]);
+        l.ledger.delivered();
+        l.stream();
+        assert_eq!(l.ledger.have_single(group).len(), 2);
+        // A pixel format change needs a pool of the other format.
+        l.ledger
+            .select_layer(false, &[], std::slice::from_ref(&program), None, true);
+        assert_eq!(
+            l.plan(&view),
+            [OP_DROP_PAGES, OP_POOL, OP_WIN, OP_MAP, OP_MAP]
+        );
+        l.ledger.delivered();
+        // The host dropped everything (context loss): no command names the old pool.
+        l.ledger.clear();
+        assert_eq!(l.ledger.gpu_bytes(), 0);
+        assert_eq!(l.plan(&view), [OP_POOL, OP_WIN, OP_MAP, OP_MAP]);
+        l.ledger.delivered();
+        l.stream();
+        // Leaving the paged path for a mosaic: the pool goes with a v3 CLEAR_LAYER.
+        l.ledger
+            .select_layer(true, &[], std::slice::from_ref(&program), None, true);
+        assert_eq!(l.ledger.gpu_bytes(), 0);
+        let v3 = l
+            .ledger
+            .plan_view(QueryId(50), 64 * MIB, &[], true, Vec::new())
+            .unwrap();
+        let v3 = crate::manifest_v3::decode(&v3).unwrap();
+        assert_eq!(
+            v3.commands,
+            [[crate::manifest_v3::OP_CLEAR_LAYER, 0, 0, 0, 0]]
+        );
+        l.ledger.delivered();
+        // Back to a single view: a fresh pool.
+        l.ledger
+            .select_layer(false, &[], std::slice::from_ref(&program), None, true);
+        assert_eq!(l.plan(&view), [OP_POOL, OP_WIN, OP_MAP, OP_MAP]);
+        // A source replacement evicts the group's pages by slot.
+        l.ledger.delivered();
+        l.stream();
+        l.ledger.invalidate(rg_core::SourceId(7));
+        assert_eq!(
+            l.ledger.pages().stats().resident,
+            2,
+            "another source's pages stay"
+        );
+        assert_eq!(l.plan(&[]), [OP_COMMIT, OP_COMMIT]);
+    }
+}

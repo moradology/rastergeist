@@ -1,0 +1,491 @@
+// GPU virtual page pool of the native renderer (js/host/gl_native.js), the host half of
+// Manifest v4: one immutable TEXTURE_2D_ARRAY of fixed-size pages and one R32UI page-table
+// texture that maps (level, page x, page y) to (slot, ready rows).
+//
+// Pure execution. Rust's residency ledger owns the pool: it sizes it, hands out every slot,
+// places every window and names every page that leaves. This module allocates what POOL says,
+// writes the page table entries the commands name, routes strips into the slots their pages
+// are mapped to, and counts the rows that arrived. It never chooses a slot, a page to drop or
+// a pool size, and it reports nothing back.
+//
+//   page  (px, py): texels [px·P, (px+1)·P) × [py·P, (py+1)·P) of one level (IFD lattice)
+//   slot  s:        layer s >> 2a, atlas cell s & (4^a − 1), cell origin ((c & (2^a−1))·P, (c >> a)·P)
+//   entry:          slot | ready << 15 | VALID << 24, at ((px mod W), (py mod W)) of its window
+//
+// Every sample is a manual texelFetch (NEAREST; integer textures cannot filter), so atlas
+// cells need no padding and pages need no gutters.
+import { GpuAllocationError, createTexture } from "./programs.js";
+import { V4_COMMIT, V4_EVICT, V4_MAP, V4_UNMAP, V4_WIN, V4_WIN_FREE } from "./manifest_codec.js";
+
+/** Page-table entry: slot in bits 0..14, ready rows in bits 15..23, VALID in bit 24. */
+export const PT_READY_SHIFT = 15, PT_VALID = 1 << 24;
+/** Texture units of the paged passes (gl.TEXTURE0..2): the pool, the colour ramp and the page table. */
+export const POOL_UNIT = 0, LUT_UNIT = 1, PAGE_TABLE_UNIT = 2;
+
+/** Decode a POOL command's words into the pool and page-table geometry. */
+export function poolGeometry([, a, layers, c, rows]) {
+  return { pageLog2: a & 0xff, atlasLog2: (a >>> 8) & 0xff, rgba: Boolean((a >>> 16) & 1), layers,
+    sideLog2: c & 0xffff, colsLog2: c >>> 16, rows };
+}
+/** `texStorage3D` bytes of the pool: R32UI and RGBA8 are both four bytes per texel. */
+export function poolBytes(g) {
+  const side = 1 << (g.pageLog2 + g.atlasLog2);
+  return g.layers * side * side * 4;
+}
+/** Size in texels of the page table: `rows` rows of 2^colsLog2 windows of 2^sideLog2 pages. */
+export function pageTableSize(g) {
+  return [1 << (g.sideLog2 + g.colsLog2), g.rows << g.sideLog2];
+}
+export function pageTableBytes(g) {
+  const [w, h] = pageTableSize(g);
+  return w * h * 4;
+}
+/** Layer and texel origin of slot `slot`: the CPU twin of the shader's poolTexel(). */
+export function slotOrigin(g, slot) {
+  const bits = 2 * g.atlasLog2, cell = slot & ((1 << bits) - 1);
+  return [(cell & ((1 << g.atlasLog2) - 1)) << g.pageLog2, (cell >> g.atlasLog2) << g.pageLog2, slot >> bits];
+}
+
+const pageKey = (group, ifd, px, py) => group + "/" + ifd + "/" + px + "/" + py;
+
+export class PagePool {
+  /** `account(delta)` hears every GPU byte the pool and the page table hold. */
+  constructor(gl, account) {
+    this.gl = gl;
+    this.account = account;
+    this.geometry = null;
+    this.tex = this.table = this.readFbo = null;
+    // CPU mirror of the page table, flushed to the texture once per frame.
+    this.mirror = null;
+    this.tableWidth = 0;
+    // Per slot: the page it holds ({ group, ifd, px, py, ready, rows, win }; win < 0 while
+    // parked) or null. `pages` finds the slot of a page key.
+    this.slots = [];
+    this.pages = new Map();
+    // Per window: { group, ifd, ox, oy } or null, and the rows of its block that changed.
+    this.windows = [];
+    this.dirty = [];
+    this.scratch = null;
+    // Levels of the installed scene by IFD ({ dims, tile }) and its binding group: they
+    // locate a strip's tile and bound a page's rows.
+    this.group = 0;
+    this.levels = new Map();
+    // Row prefix of each tile that streamed into the installed view.
+    this.prefix = new Map();
+    // Bumped whenever a fragment could sample something else: the pan cache's signature.
+    this.version = 0;
+    this.stats = { pools: 0, maps: 0, warmMaps: 0, unmaps: 0, evicts: 0, windowMoves: 0, divergences: 0,
+      ptFlushes: 0, ptFlushBytes: 0, stripSegments: 0, segmentsSkipped: 0 };
+  }
+
+  get bytes() { return this.geometry ? poolBytes(this.geometry) + pageTableBytes(this.geometry) : 0; }
+  get pageSize() { return this.geometry ? 1 << this.geometry.pageLog2 : 0; }
+  get slotCount() { return this.slots.length; }
+  /** Resident pages, and how many of them are parked (resident but not addressable). */
+  get used() { return this.pages.size; }
+  get parked() {
+    let n = 0;
+    for (const page of this.slots) if (page && page.win < 0) n++;
+    return n;
+  }
+
+  // POOL: delete the pool and the page table, then create them with `geometry`. Deleting
+  // first keeps the peak at max(old, new). Every slot is free and every window empty.
+  create(geometry) {
+    const gl = this.gl;
+    this.release();
+    const side = 1 << (geometry.pageLog2 + geometry.atlasLog2);
+    const tex = gl.createTexture();
+    if (!tex) throw new GpuAllocationError("Cannot allocate the page pool texture");
+    try {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+      // NEAREST everywhere: LINEAR would make the integer texture incomplete.
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, geometry.rgba ? gl.RGBA8 : gl.R32UI, side, side, geometry.layers);
+      if (gl.OUT_OF_MEMORY !== undefined && gl.getError?.() === gl.OUT_OF_MEMORY) {
+        throw new GpuAllocationError(`GL out of memory allocating a ${side}x${side}x${geometry.layers} page pool`);
+      }
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+      this.tex = tex;
+      this.account(poolBytes(geometry));
+      const [w, h] = pageTableSize(geometry);
+      gl.activeTexture(gl.TEXTURE0);
+      this.table = createTexture(gl, gl.R32UI, w, h);
+      this.account(w * h * 4);
+      this.tableWidth = w;
+      this.mirror = new Uint32Array(w * h);
+      this.scratch = new Uint32Array(1 << (2 * geometry.sideLog2));
+    } catch (error) {
+      if (!this.tex) gl.deleteTexture(tex);
+      // The byte counts are released with the objects.
+      this.geometry = geometry;
+      this.release();
+      throw error;
+    }
+    this.geometry = geometry;
+    const windows = geometry.rows << geometry.colsLog2;
+    this.slots = Array(geometry.layers << (2 * geometry.atlasLog2)).fill(null);
+    this.windows = Array(windows).fill(null);
+    this.dirty = Array(windows).fill(null);
+    this.pages.clear();
+    this.prefix.clear();
+    this.stats.pools++;
+    this.version++;
+  }
+
+  // Delete both textures (a POOL re-init, a cleared layer leaving the paged path, dispose).
+  release() {
+    const gl = this.gl;
+    if (this.tex) {
+      gl.deleteTexture(this.tex);
+      this.account(-poolBytes(this.geometry));
+    }
+    if (this.table) {
+      gl.deleteTexture(this.table);
+      this.account(-pageTableBytes(this.geometry));
+    }
+    if (this.readFbo) gl.deleteFramebuffer(this.readFbo);
+    this.tex = this.table = this.readFbo = this.mirror = this.scratch = this.geometry = null;
+    this.slots = [];
+    this.windows = [];
+    this.dirty = [];
+    this.pages.clear();
+    this.prefix.clear();
+    this.version++;
+  }
+
+  // CLEAR_LAYER / DROP_PAGES: every page leaves its slot and every window is released. The
+  // textures stay; their stale texels are unreachable without a page-table entry.
+  freePages() {
+    if (!this.geometry) return;
+    this.slots.fill(null);
+    this.pages.clear();
+    this.prefix.clear();
+    for (let win = 0; win < this.windows.length; win++) {
+      if (this.windows[win]) this.clearWindow(win);
+      this.windows[win] = null;
+    }
+    this.version++;
+  }
+
+  /** The scene whose strips arrive next: its binding group and levels ({ ifd, dims, tile }). */
+  setScene(group, levels) {
+    this.group = group;
+    this.levels = new Map(levels.map((level) => [level.ifd, level]));
+    this.prefix.clear();
+  }
+
+  windowOf(group, ifd) {
+    for (let win = 0; win < this.windows.length; win++) {
+      const w = this.windows[win];
+      if (w && w.group === group && w.ifd === ifd) return win;
+    }
+    return -1;
+  }
+
+  // ---- Page table mirror -------------------------------------------------------------
+
+  texel(win, px, py) {
+    const g = this.geometry, mask = (1 << g.sideLog2) - 1;
+    const col = win & ((1 << g.colsLog2) - 1), row = win >> g.colsLog2;
+    return ((row << g.sideLog2) + (py & mask)) * this.tableWidth + (col << g.sideLog2) + (px & mask);
+  }
+
+  inside(win, px, py) {
+    const w = this.windows[win], side = 1 << this.geometry.sideLog2;
+    return Boolean(w) && px >= w.ox && px < w.ox + side && py >= w.oy && py < w.oy + side;
+  }
+
+  write(win, px, py, entry) {
+    this.mirror[this.texel(win, px, py)] = entry;
+    const row = py & ((1 << this.geometry.sideLog2) - 1), span = this.dirty[win];
+    if (span) {
+      span[0] = Math.min(span[0], row);
+      span[1] = Math.max(span[1], row);
+    } else {
+      this.dirty[win] = [row, row];
+    }
+    this.version++;
+  }
+
+  clearWindow(win) {
+    const g = this.geometry, side = 1 << g.sideLog2;
+    const first = this.texel(win, 0, 0);
+    for (let row = 0; row < side; row++) this.mirror.fill(0, first + row * this.tableWidth, first + row * this.tableWidth + side);
+    this.dirty[win] = [0, side - 1];
+    this.version++;
+  }
+
+  park(slot) {
+    const page = this.slots[slot];
+    if (page.win < 0) return;
+    this.write(page.win, page.px, page.py, 0);
+    page.win = -1;
+  }
+
+  // ---- Commands ----------------------------------------------------------------------
+
+  // Execute one page command. A command naming a slot, page or window this pool does not
+  // hold that way is a divergence (counted, never fatal), except a warm MAP promising rows
+  // the pool does not hold, which would show unwritten texels: that one throws.
+  execute([op, a, b, c, d]) {
+    const stats = this.stats;
+    if (op === V4_COMMIT) {
+      const page = this.slots[a];
+      if (!page || page.ready !== page.rows) stats.divergences++;
+    } else if (op === V4_EVICT) {
+      const page = this.slots[a];
+      if (!page) { stats.divergences++; return; }
+      this.park(a);
+      this.pages.delete(pageKey(page.group, page.ifd, page.px, page.py));
+      this.slots[a] = null;
+      stats.evicts++;
+    } else if (op === V4_UNMAP) {
+      const w = this.windows[a], slot = w ? this.pages.get(pageKey(w.group, w.ifd, b, c)) : undefined;
+      if (slot === undefined || this.slots[slot].win !== a) { stats.divergences++; return; }
+      this.park(slot);
+      stats.unmaps++;
+    } else if (op === V4_WIN_FREE) {
+      if (!this.windows[a]) { stats.divergences++; return; }
+      for (const page of this.slots) if (page && page.win === a) page.win = -1;
+      this.clearWindow(a);
+      this.windows[a] = null;
+    } else if (op === V4_WIN) {
+      const win = a & 0xffff;
+      if (win >= this.windows.length) throw Error("Manifest v4 names a window outside the page table");
+      if (this.windows[win]) stats.windowMoves++;
+      this.windows[win] = { group: b, ifd: a >>> 16, ox: c | 0, oy: d | 0 };
+      // Rust unmapped every page the window left behind before moving it.
+      for (const page of this.slots) {
+        if (page && page.win === win && !this.inside(win, page.px, page.py)) stats.divergences++;
+      }
+      this.version++;
+    } else if (op === V4_MAP) {
+      this.map(a, b, c, d & 0xffff, d >>> 16);
+    } else {
+      throw Error("Unknown Manifest v4 command " + op);
+    }
+  }
+
+  map(win, px, py, slot, ready) {
+    const w = this.windows[win], stats = this.stats;
+    if (!w || slot >= this.slots.length || !this.inside(win, px, py)) {
+      throw Error("Manifest v4 maps a page outside its window or pool");
+    }
+    const key = pageKey(w.group, w.ifd, px, py), held = this.pages.get(key);
+    let page = this.slots[slot];
+    if (page && held === slot && page.win < 0) {
+      // A warm map: the parked page returns to its window with the rows it kept.
+      if (ready > page.ready) throw Error(`Manifest v4 resumes ${ready} rows of a page holding ${page.ready}`);
+      if (ready !== page.ready) stats.divergences++;
+      stats.warmMaps++;
+    } else if (!page && held === undefined) {
+      if (ready) throw Error(`Manifest v4 resumes ${ready} rows of a page the pool does not hold`);
+      const level = this.levels.get(w.ifd);
+      if (!level) throw Error("Manifest v4 maps a page of a level its scene does not list");
+      const size = this.pageSize;
+      page = { group: w.group, ifd: w.ifd, px, py, ready: 0, rows: Math.min(size, level.dims[1] - py * size), win: -1 };
+      this.slots[slot] = page;
+      this.pages.set(key, slot);
+    } else {
+      // The slot holds another page, or the page lives elsewhere: leave both untouched.
+      stats.divergences++;
+      return;
+    }
+    stats.maps++;
+    page.win = win;
+    this.write(win, px, py, (slot | (page.ready << PT_READY_SHIFT) | PT_VALID) >>> 0);
+  }
+
+  // ---- Strips ------------------------------------------------------------------------
+
+  readyOf(ifd, px, py) {
+    const slot = this.pages.get(pageKey(this.group, ifd, px, py));
+    return slot === undefined ? 0 : this.slots[slot].ready;
+  }
+
+  // Rows [0, n) of the tile at texels [x0, x1) × [y0, y1) that the pool holds: what the
+  // ready rows of every page it overlaps cover. (`PageState::tile_rows` in rg-exec.)
+  tileRows(ifd, x0, y0, x1, y1) {
+    const log2 = this.geometry.pageLog2;
+    let rows = 0;
+    for (let py = y0 >> log2; py <= (y1 - 1) >> log2; py++) {
+      const top = py << log2, bandEnd = Math.min((py + 1) << log2, y1);
+      let have = Infinity;
+      for (let px = x0 >> log2; px <= (x1 - 1) >> log2; px++) have = Math.min(have, top + this.readyOf(ifd, px, py));
+      have = Math.min(have, bandEnd);
+      if (have <= y0 + rows) break;
+      rows = have - y0;
+      if (have < bandEnd) break;
+    }
+    return rows;
+  }
+
+  // The row prefix of tile (tx, ty) while the installed view streams: what its strips
+  // reached, or what the pages already held of it.
+  tilePrefix(level, tx, ty) {
+    const held = this.prefix.get(level.ifd + "/" + tx + "/" + ty);
+    if (held !== undefined) return held;
+    const [tw, th] = level.tile, x0 = tx * tw, y0 = ty * th;
+    return this.tileRows(level.ifd, x0, y0, Math.min(x0 + tw, level.dims[0]), Math.min(y0 + th, level.dims[1]));
+  }
+
+  // The contiguous rows of `page` that every tile overlapping it has filled.
+  // (`PageState::page_ready` in rg-exec; both sides run it on the same strips.)
+  pageReady(level, page) {
+    const log2 = this.geometry.pageLog2, [tw, th] = level.tile;
+    const top = page.py << log2, left = page.px << log2;
+    const right = Math.min(left + (1 << log2), level.dims[0]);
+    let ready = 0;
+    for (let ty = Math.floor(top / th); ready < page.rows; ty++) {
+      const bandEnd = Math.min((ty + 1) * th, level.dims[1], top + page.rows);
+      let have = Infinity;
+      for (let tx = Math.floor(left / tw); tx <= Math.floor((right - 1) / tw); tx++) {
+        have = Math.min(have, ty * th + this.tilePrefix(level, tx, ty));
+      }
+      have = Math.min(have, bandEnd);
+      if (have <= top + ready) break;
+      ready = have - top;
+      if (have < bandEnd) break;
+    }
+    return ready;
+  }
+
+  // Route rows [start, start + count) of tile (tx, ty) of `ifd` (w × h texels, `values`
+  // tightly packed) into the pool: cut the strip at page boundaries, write each segment into
+  // the slot its page is mapped to, and advance the row frontier of every page the tile
+  // overlaps. Segments of unmapped or complete pages are skipped. Returns whether any
+  // texel was written.
+  upload(ifd, tx, ty, start, count, w, h, values) {
+    const gl = this.gl, g = this.geometry, level = this.levels.get(ifd);
+    if (!g || !level) throw Error("Native strip differs from manifest: no such level");
+    const [tw, th] = level.tile, x0 = tx * tw, y0 = ty * th;
+    if (w !== Math.min(tw, level.dims[0] - x0) || h !== Math.min(th, level.dims[1] - y0) || !count || start + count > h) {
+      throw Error("Native strip differs from manifest or row sequence");
+    }
+    const prefix = this.tilePrefix(level, tx, ty), end = start + count;
+    if (start > prefix) throw Error("Native strip differs from manifest or row sequence");
+    // A replayed strip: every row is already counted.
+    if (end <= prefix) return false;
+    this.prefix.set(ifd + "/" + tx + "/" + ty, end);
+    const log2 = g.pageLog2, size = 1 << log2, stats = this.stats;
+    const format = g.rgba ? gl.RGBA : gl.RED_INTEGER, type = g.rgba ? gl.UNSIGNED_BYTE : gl.UNSIGNED_INT;
+    const comps = g.rgba ? 4 : 1;
+    let wrote = false;
+    for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
+      for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
+        const slot = this.pages.get(pageKey(this.group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
+        // The strip's rows that fall in this page, in tile rows and in page texels.
+        const r0 = Math.max(start, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
+        if (r0 < r1) stats.stripSegments++;
+        if (!page || page.win < 0 || page.ready === page.rows) {
+          if (r0 < r1) stats.segmentsSkipped++;
+          continue;
+        }
+        if (r0 < r1) {
+          const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
+          const [cellX, cellY, layer] = slotOrigin(g, slot);
+          if (!wrote) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
+            // The segment's rows are `w` texels apart in the strip. Its first texel is the
+            // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
+            // image height, so no skip state is used at all.
+            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
+            wrote = true;
+          }
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, cellX + c0 - (px << log2), cellY + y0 + r0 - (py << log2), layer,
+            c1 - c0, r1 - r0, 1, format, type, values.subarray(comps * ((r0 - start) * w + c0 - x0)));
+        }
+        const ready = Math.max(page.ready, this.pageReady(level, page));
+        if (ready !== page.ready) {
+          page.ready = ready;
+          this.write(page.win, px, py, (slot | (ready << PT_READY_SHIFT) | PT_VALID) >>> 0);
+        }
+      }
+    }
+    if (wrote) {
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    }
+    return wrote;
+  }
+
+  // ---- Drawing -----------------------------------------------------------------------
+
+  // Upload the page-table rows that changed since the last flush: one texSubImage2D per
+  // dirty window, before the frame's first draw and never in the middle of one.
+  flush() {
+    const gl = this.gl, g = this.geometry;
+    if (!g) return 0;
+    const side = 1 << g.sideLog2;
+    let bytes = 0;
+    for (let win = 0; win < this.dirty.length; win++) {
+      const span = this.dirty[win];
+      if (!span) continue;
+      this.dirty[win] = null;
+      const rows = span[1] - span[0] + 1, first = this.texel(win, 0, span[0]);
+      const block = this.scratch.subarray(0, rows * side);
+      for (let row = 0; row < rows; row++) {
+        block.set(this.mirror.subarray(first + row * this.tableWidth, first + row * this.tableWidth + side), row * side);
+      }
+      if (!bytes) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.table);
+      }
+      const col = win & ((1 << g.colsLog2) - 1), row = win >> g.colsLog2;
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, col << g.sideLog2, (row << g.sideLog2) + span[0], side, rows,
+        gl.RED_INTEGER, gl.UNSIGNED_INT, block);
+      bytes += block.byteLength;
+    }
+    if (bytes) {
+      this.stats.ptFlushes++;
+      this.stats.ptFlushBytes += bytes;
+    }
+    return bytes;
+  }
+
+  /** Flush the page table, then bind the pool and the page table to their units. */
+  bind() {
+    const gl = this.gl;
+    this.flush();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.table);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
+  }
+
+  // Where texel (x, y) of level `ifd` lives: [pool x, pool y, layer], or null when its
+  // page is unmapped or its row has not arrived. The CPU twin of the shader's lookup.
+  locate(ifd, x, y) {
+    const g = this.geometry, level = this.levels.get(ifd);
+    if (!g || !level || x < 0 || y < 0 || x >= level.dims[0] || y >= level.dims[1]) return null;
+    const log2 = g.pageLog2, mask = (1 << log2) - 1;
+    const slot = this.pages.get(pageKey(this.group, ifd, x >> log2, y >> log2));
+    const page = slot === undefined ? null : this.slots[slot];
+    if (!page || page.win < 0 || (y & mask) >= page.ready) return null;
+    const [cellX, cellY, layer] = slotOrigin(g, slot);
+    return [cellX + (x & mask), cellY + (y & mask), layer];
+  }
+
+  // The word of texel (x, y) of level `ifd`, read back from the R32UI pool (value
+  // inspection; the pool keeps no CPU copy), or null when the texel is not resident.
+  read(ifd, x, y) {
+    const gl = this.gl, at = this.locate(ifd, x, y);
+    if (!at || this.geometry.rgba) return null;
+    const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    this.readFbo ??= gl.createFramebuffer();
+    const out = new Uint32Array(4);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
+    gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.tex, 0, at[2]);
+    gl.readPixels(at[0], at[1], 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound);
+    return out[0];
+  }
+
+  dispose() { this.release(); }
+}

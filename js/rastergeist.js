@@ -502,6 +502,10 @@ export class RastergeistClient {
     this._workerUrl = options.workerUrl ?? new URL("./host/worker.js", import.meta.url);
     this._workerFactory = options.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._testHooks = Boolean(options.testHooks);
+    // Opt in to the GPU virtual page pool (Manifest v4) for single views: `true`, or
+    // `{ pageSize, maxArrayTextureLayers, maxTextureSize }` to force the page side or lower
+    // the device limits the engine shapes the pool for. Default false: the per-tile path.
+    this._pagedNative = options.pagedNative ?? false;
     this._debounceMs = options.debounceMs ?? 80;
     this._dedupe = options.dedupe !== false;
     this._worker = null;
@@ -603,7 +607,10 @@ export class RastergeistClient {
     this._worker.onmessage = (ev) => this._onMessage(ev.data);
     this._worker.onerror = (e) => this._onWorkerError(e);
     this._transition("initializing", waiter);
+    if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
     const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
+    // Only a host that opts in says so: the worker's default is the per-tile path.
+    if (this._pagedNative) init.pagedNative = this._pagedNative;
     if (globalThis.document) {
       init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
         mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };

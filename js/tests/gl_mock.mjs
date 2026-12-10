@@ -12,14 +12,22 @@
 // (index range, per-vertex and per-instance attributes) and logs the vertices it
 // indexes (`vertices`) and the df64 origin of every instance (`origins`); see
 // tileDrawFetch in maplibre_harness.mjs.
+//
+// The page pool (Manifest v4): TEXTURE_2D_ARRAY bindings are tracked per unit next to the
+// 2D ones, texStorage3D / texSubImage3D keep the pool's texels (honouring the unpack row
+// length a strip segment uses; skips are refused, as real drivers refuse them for 3D uploads
+// past the image height), `segments` counts those uploads, and the paged
+// addressing probe is answered by an independent page-table and atlas decode. A paged draw
+// logs `pool` and `pageTable` instead of `tile`.
 import assert from "node:assert/strict";
 import { INSTANCE_ATTRIBUTES, VERTEX_ATTRIBUTES, attributeWords, df64Sum, tileDrawFetch } from "./maplibre_harness.mjs";
 
 export function gpu(fault = {}) {
-  const live = new Set(), formats = new Map(), bindings = new Map();
+  const live = new Set(), formats = new Map(), bindings = new Map(), arrays = new Map();
+  const unpack = { UNPACK_ROW_LENGTH: 0, UNPACK_SKIP_PIXELS: 0, UNPACK_SKIP_ROWS: 0 };
   const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, instances: 0, glCalls: 0, calls: {}, clears: 0, errors: 0,
     now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
-    uploadCost: 0, frame: 0, uploadFrames: [], shaded: 0, presents: 0, log: null };
+    uploadCost: 0, frame: 0, uploadFrames: [], shaded: 0, presents: 0, log: null, segments: 0 };
   let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
   let box = [0, 0, 0, 0];
   // Vertex array state (element buffer, attribute pointers, divisors) is per object.
@@ -68,6 +76,7 @@ export function gpu(fault = {}) {
     NO_ERROR: 0, getError: () => state.errors,
     getParameter(key) {
       return ({ disjoint: !!fault.disjoint, MAX_TEXTURE_SIZE: fault.size ?? 4096, CURRENT_PROGRAM: prog, VIEWPORT: viewport,
+        MAX_ARRAY_TEXTURE_LAYERS: fault.layers ?? 2048, MAX_3D_TEXTURE_SIZE: 2048, TEXTURE_BINDING_2D_ARRAY: arrays.get(unit),
         ACTIVE_TEXTURE: unit, TEXTURE_BINDING_2D: bindings.get(unit), VERTEX_ARRAY_BINDING: vao,
         ARRAY_BUFFER_BINDING: formats.get("ARRAY_BUFFER"), TRANSFORM_FEEDBACK_BINDING: tf,
         TRANSFORM_FEEDBACK_BUFFER_BINDING: formats.get("TRANSFORM_FEEDBACK_BUFFER"),
@@ -106,10 +115,45 @@ export function gpu(fault = {}) {
     uniform1i(name, x) { uniforms.set(name, x); if (name === "u_max_taps") state.taps = x; },
     uniform2f(name, x, y) { uniforms.set(name, [x, y]); },
     uniform2i(name, x, y) { uniforms.set(name, [x, y]); },
+    uniform3i(name, x, y, z) { uniforms.set(name, [x, y, z]); },
+    uniform4iv(name, v) { uniforms.set(name, Array.from(v)); },
+    uniform4fv(name, v) { uniforms.set(name, Array.from(v)); },
+    pixelStorei(name, value) { if (name in unpack) unpack[name] = value; },
     scissor(x, y, w, h) { box = [x, y, w, h]; },
     clear() { state.clears++; record("clear"); },
     activeTexture(u) { unit = u; },
-    bindTexture(_, t) { bindings.set(unit, valid(t)); state.log?.push({ op: "bindTexture", unit, tex: t }); },
+    bindTexture(target, t) {
+      (target === "TEXTURE_2D_ARRAY" ? arrays : bindings).set(unit, valid(t));
+      state.log?.push({ op: "bindTexture", unit, tex: t });
+    },
+    // The page pool: `depth` layers, four bytes per texel (R32UI or RGBA8).
+    texStorage3D(target, levels, fmt, w, h, depth) {
+      assert.equal(target, "TEXTURE_2D_ARRAY");
+      const tex = valid(arrays.get(unit));
+      assert.ok(tex && tex.w === undefined, "texStorage3D needs a fresh bound array texture");
+      assert.ok(depth <= (fault.layers ?? 2048) && Math.max(w, h) <= (fault.size ?? 4096), "pool within the device limits");
+      // `state.failPool`: the driver refuses the allocation.
+      if (state.failPool) throw Error("mock GL: out of memory allocating the page pool");
+      state.textures = (state.textures ?? 0) + 1;
+      allocate(tex, w * h * depth * 4);
+      Object.assign(tex, { w, h, depth, fmt });
+      if (w * h * depth <= 1 << 22) tex.image = fmt === "R32UI" ? new Uint32Array(w * h * depth) : new Uint8Array(w * h * depth * 4);
+    },
+    // One strip segment into one pool layer, cut from the strip by the unpack state.
+    texSubImage3D(target, lvl, x, y, z, w, h, depth, fmt, type, src) {
+      assert.equal(target, "TEXTURE_2D_ARRAY");
+      const tex = valid(arrays.get(unit));
+      assert.ok(depth === 1 && x >= 0 && y >= 0 && x + w <= tex.w && y + h <= tex.h && z < tex.depth, "segment inside the pool");
+      const channels = fmt === "RGBA" ? 4 : 1, rowLength = unpack.UNPACK_ROW_LENGTH || w;
+      assert.deepEqual([unpack.UNPACK_SKIP_ROWS, unpack.UNPACK_SKIP_PIXELS], [0, 0], "3D uploads use no unpack skips");
+      state.segments++;
+      state.now += state.uploadCost;
+      for (let row = 0; row < h; row++) {
+        const from = row * rowLength * channels;
+        assert.ok(from + w * channels <= src.length, "segment inside the strip");
+        tex.image?.set(src.subarray(from, from + w * channels), ((z * tex.h + y + row) * tex.w + x) * channels);
+      }
+    },
     texStorage2D(_, levels, fmt, w, h) {
       const tex = bindings.get(unit);
       // Optional per-texture cost, e.g. to spread a manifest install over slices.
@@ -125,6 +169,7 @@ export function gpu(fault = {}) {
     texSubImage2D(_, lvl, x, y, w, h, fmt, type, src) {
       const tex = valid(bindings.get(unit));
       assert.ok(x + w <= tex.w && y + h <= tex.h);
+      assert.deepEqual(Object.values(unpack), [0, 0, 0], "2D uploads with the default unpack state");
       const channels = fmt === "RGBA" ? 4 : 1;
       if (tex.fmt === "R32UI" && x === 1 && y > 0 && y + h < tex.h && w === tex.w - 2) {
         state.uploads++;
@@ -166,6 +211,7 @@ export function gpu(fault = {}) {
     bindVertexArray(o) { vao = valid(o); state.log?.push({ op: "bindVertexArray", vao: o }); },
     bindFramebuffer(_, f) { fb = valid(f); },
     framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
+    framebufferTextureLayer(_, attachment, tex, level, layer) { Object.assign(valid(fb), { attachment: valid(tex), layer }); },
     checkFramebufferStatus: () => fault.incomplete ? "FRAMEBUFFER_INCOMPLETE_ATTACHMENT" : "FRAMEBUFFER_COMPLETE",
     viewport(x, y, w, h) { viewport = [x,y,w,h]; },
     drawArrays(mode) {
@@ -178,16 +224,37 @@ export function gpu(fault = {}) {
       if (mode === "POINTS" || !fb) return;
       // Independently decode the word and look up the uploaded palette entry.
       assert.match(prog.src.join(" "), /uintBitsToFloat\(word \^ 0x7f800000u\)/);
-      const tile = bindings.get("TEXTURE" + uniforms.get("u_tile"));
       const lut = bindings.get("TEXTURE" + uniforms.get("u_lut"));
-      const word = fault.fetch ? 0 : tile.image[0];
+      let word;
+      if (prog.uniforms.includes("u_pool")) {
+        // The paged addressing probe: the texel under q = (1.5, .5) of level 0, through the
+        // page table (slot | ready << 15 | VALID << 24) and the atlas (layer, cell, texel).
+        const pool = arrays.get("TEXTURE" + uniforms.get("u_pool")), table = bindings.get("TEXTURE" + uniforms.get("u_pt"));
+        const [p, a, side] = uniforms.get("u_pool_geometry"), [ax, ay] = uniforms.get("u_level_anchor");
+        const [phiX, phiY, sx, sy] = uniforms.get("u_level_map"), [blockX, blockY, pageX, pageY] = uniforms.get("u_level_window");
+        const tx = ax + Math.floor(phiX + sx * 1.5), ty = ay + Math.floor(phiY + sy * 0.5), mask = (1 << side) - 1;
+        const px = tx >> p, py = ty >> p, inside = px - pageX >= 0 && px - pageX <= mask && py - pageY >= 0 && py - pageY <= mask;
+        const entry = inside ? table.image[(blockY + (py & mask)) * table.w + blockX + (px & mask)] : 0;
+        const slot = entry & 0x7fff, ready = (entry >>> 15) & 0x1ff, cell = slot & ((1 << (2 * a)) - 1);
+        const layer = fault.atlas ? 0 : slot >> (2 * a), lx = tx & ((1 << p) - 1), ly = ty & ((1 << p) - 1);
+        const x = ((cell & ((1 << a) - 1)) << p) + lx, y = ((cell >> a) << p) + ly;
+        word = (entry >>> 24) & 1 && ly < ready ? pool.image[(layer * pool.h + y) * pool.w + x] : 0;
+        if (!word) return fb.attachment.image.fill(0);
+      } else {
+        word = fault.fetch ? 0 : bindings.get("TEXTURE" + uniforms.get("u_tile")).image[0];
+      }
       const val = new Float32Array(Uint32Array.of(word ^ (fault.xor ? 0 : 0x7f800000)).buffer)[0];
       const [lo, mult] = uniforms.get("u_ramp");
       const i = Math.trunc(Math.min(255, Math.max(0, (val-lo)*mult))) * 4;
       fb.attachment.image.set(lut.image.subarray(i, i+4));
     },
     readPixels(x, y, w, h, format, type, dest) {
-      if (fb) { state.reads++; dest.set(fb.attachment.image); }
+      if (!fb) return;
+      state.reads++;
+      // One texel of the pool layer attached for value inspection, or the probe's pixel.
+      const image = fb.attachment.image;
+      if (format === "RGBA_INTEGER") dest.set([image[(fb.layer * fb.attachment.h + y) * fb.attachment.w + x], 0, 0, 1]);
+      else dest.set(image);
     },
     // The df64 probe: one point through the instanced attribute path into transform
     // feedback. Run the shader's TwoSum on what the vertex array actually fetches.
@@ -214,6 +281,21 @@ export function gpu(fault = {}) {
       tileAttributes();
       const { vertices, origins, error } = tileDrawFetch((i) => vao.attributes[i], valid(vao.indices).store, width, offset, count, instances);
       assert.equal(error, undefined);
+      const paged = prog.uniforms.includes("u_pool");
+      if (paged) {
+        // A paged scene: the pool on unit 0 (2D array), the ramp on 1, the page table on 2.
+        const pool = valid(arrays.get("TEXTURE0")), pageTable = valid(bindings.get("TEXTURE2"));
+        assert.ok(pool?.w && pageTable?.w, "a paged draw binds its pool and page table");
+        assert.deepEqual([uniforms.get("u_pool"), uniforms.get("u_pt")], [0, 2], "paged sampler units");
+        assert.ok(uniforms.get("u_levels") >= 1 && uniforms.get("u_pool_geometry"), "paged scene uniforms");
+        const [, , w, h] = region();
+        state.shaded += w * h * instances;
+        record("draw", { pool, pageTable, vao, vertices, origins, levels: uniforms.get("u_levels") });
+        const cost = instances * state.load * w * h / (192*192) * (0.6 + 0.4*state.taps/24);
+        if (state.measureWork) state.now += cost;
+        state.drawCost += cost;
+        return;
+      }
       valid(bindings.get("TEXTURE1"));
       const tex = valid(bindings.get("TEXTURE0"));
       if (!prog.uniforms.includes("u_max_taps")) return;
@@ -240,7 +322,7 @@ export function gpu(fault = {}) {
       if (vao === obj) vao = null;
       if (tf === obj) tf = null;
       if (fb === obj) fb = null;
-      for (const map of [bindings, formats]) {
+      for (const map of [bindings, formats, arrays]) {
         for (const [k, v] of map) if (v === obj) map.delete(k);
       }
       // Deleting a buffer detaches it from the bound vertex array only.

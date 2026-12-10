@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, ProgressMessage, StyledMessage, ViewMessage,
+  Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -154,6 +154,13 @@ export interface RastergeistLayerOptions extends SourceSpec {
   maxPitchExtent?: number;
   /** Re-add the layer after MapLibre v5 removes it on WebGL context loss (default true). */
   restoreOnContextLoss?: boolean;
+  /**
+   * Opt in to the GPU virtual page pool (Manifest v4): the layer's view lives in one
+   * `TEXTURE_2D_ARRAY` of fixed-size pages plus a page table and is drawn with one instanced
+   * call, so layer opacity is applied once per pixel. Needs `selfTest` (the probe verifies
+   * the pool on MapLibre's context); elsewhere the per-tile path runs. Default false.
+   */
+  pagedNative?: boolean | PagedNativeOptions;
   /** Worker module URL (default `../host/worker.js` next to this module). */
   workerUrl?: string | URL;
   /** Worker constructor override (tests, bundlers). */
@@ -167,6 +174,27 @@ export interface WorkerLike {
   terminate(): void;
   onmessage: ((ev: { data: any }) => void) | null;
   onerror: ((ev: any) => void) | null;
+}
+
+/** Counters of the Manifest v4 executor (`RastergeistTelemetry.paged`). */
+export interface PagedTelemetry {
+  manifests: number;
+  commands: number;
+  /** Commands naming a slot, page or window the renderer does not hold that way (0 when in lockstep). */
+  divergences: number;
+  pools: number;
+  maps: number;
+  /** Parked pages mapped back without an upload. */
+  warmMaps: number;
+  unmaps: number;
+  evicts: number;
+  windowMoves: number;
+  ptFlushes: number;
+  ptFlushBytes: number;
+  stripSegments: number;
+  segmentsSkipped: number;
+  pool: { pageSize: number; atlas: number; layers: number; slots: number; used: number; parked: number; rgba: boolean } | null;
+  pageTable: { windows: number; bytes: number } | null;
 }
 
 export interface StateHygieneStatus {
@@ -194,6 +222,10 @@ export interface RastergeistTelemetry {
   /** Tiles drawn this frame (fine level plus any coarser underlay). */
   activeTiles: number;
   residentTiles: number;
+  /** Manifest v4 executor, page pool and page table counters; null unless `pagedNative` is active. */
+  paged: PagedTelemetry | null;
+  /** Paged scenes the last frame's data pass drew (0 or 1 for a single view). */
+  scenesDrawn: number;
   /** Instanced draw calls of the last frame: one per drawn tile and pass, whatever the number of world copies. */
   drawCalls: number;
   /** World copies those draws covered (instances). */
@@ -203,6 +235,8 @@ export interface RastergeistTelemetry {
   queuedUploads: number;
   queuedBytes: number;
   uploadedBytes: number;
+  /** Page-table bytes flushed to the GPU (once per frame, after the frame's uploads). */
+  pageTableBytes: number;
   uploadedOps: number;
   strips: number;
   maxUploadBytesPerFrame: number;

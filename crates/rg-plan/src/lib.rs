@@ -12,8 +12,8 @@ use rg_format::{BlockSpec, tile_block_index};
 
 pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
-    MeshTopology, MeshVertex, NativeView, TileMesh, plan_native_view, plan_native_view_with_budget,
-    plan_native_view_with_residency,
+    MeshTopology, MeshVertex, NativeView, SceneLevel, SceneMesh, TileMesh, plan_native_view,
+    plan_native_view_with_budget, plan_native_view_with_residency, plan_scene_mesh,
 };
 mod native;
 mod warp;

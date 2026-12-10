@@ -236,6 +236,8 @@ export class TileQueries {
   // Mosaic painters discard nodata, so the topmost valid drawn texel wins there; a location
   // every covering painter leaves nodata reports the topmost one. `scene` is its painter index.
   lookup(x, y) {
+    // A paged view resolves the point through its scene mesh and the pool (./paged_view.js).
+    if (this.pagedView) return this._pagedLookup(x, y);
     if (this.isRgba || !(Math.abs(y) < CAP)) return null;
     if (this.sceneKeys) {
       let hidden = null;

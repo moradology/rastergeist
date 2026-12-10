@@ -352,37 +352,106 @@ impl Engine {
                 have,
                 analytics,
             } => {
+                // A paged single view (Manifest v4) plans against the page
+                // pool: its budget is what the pool can hold of this layer.
+                let cap = self.residency.cap_or(self.native_gpu_bytes);
+                let layer = (self.ledger_residency && self.residency.is_paged()).then(|| {
+                    let primary = q.inputs.first().map(|i| i.source);
+                    let cog = primary.and_then(|id| self.sources.indices().get(&id));
+                    cog.map_or_else(Vec::new, |cog| {
+                        cog.ifds
+                            .iter()
+                            .map(|ifd| LevelGeometry {
+                                dims: [ifd.width, ifd.height],
+                                tile: [ifd.tile_width, ifd.tile_height],
+                            })
+                            .collect()
+                    })
+                });
+                let budget = layer.as_ref().map_or(self.native_gpu_bytes, |layer| {
+                    let rgba = q.output.format == PixelFormat::Rgba8;
+                    // The pool bounds the view only when it is smaller than the layer.
+                    self.residency
+                        .paged_capacity(cap, layer, rgba)
+                        .map_or(self.native_gpu_bytes, |pool| {
+                            self.native_gpu_bytes.min(pool)
+                        })
+                });
                 let staged = match stage.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
                     _ => rg_plan::plan_native_view_with_residency(
                         self.sources.indices(),
                         &q.inputs,
                         *camera,
-                        self.native_gpu_bytes,
+                        budget,
                         have,
                     )
                     .and_then(|view| {
                         self.native_stats.observe_camera_view(&view);
-                        let blob = view.pack();
                         let group = self.residency.group(&q.inputs);
-                        let entries: Vec<_> = view
-                            .tiles
-                            .iter()
-                            .map(|m| residency::ViewEntry::from_mesh(group, m))
-                            .collect();
-                        let cap = self.residency.cap_or(self.native_gpu_bytes);
-                        let v3 = self.ledger_residency;
-                        let blob = self
-                            .residency
-                            .plan_view(q.id, cap, &entries, v3, blob)
-                            .map_err(|o| PlanError::ResidencyOverflow {
-                                needed: o.needed,
-                                cap: o.cap,
-                            })?;
+                        let overflow = |o: residency::Overflow| PlanError::ResidencyOverflow {
+                            needed: o.needed,
+                            cap: o.cap,
+                        };
+                        let blob = if let Some(layer) = &layer {
+                            let mesh = rg_plan::plan_scene_mesh(
+                                self.sources.indices(),
+                                &q.inputs,
+                                *camera,
+                                &view,
+                            )?;
+                            let tiles: Vec<_> = view
+                                .tiles
+                                .iter()
+                                .map(|m| PagedTile {
+                                    id: m.tile.tile_id,
+                                    coord: m.tile.coord(),
+                                    rect: m.tile.valid_rect,
+                                    root: m.level == rg_plan::MeshLevel::Underlay,
+                                })
+                                .collect();
+                            let plan = self
+                                .residency
+                                .plan_paged_view(
+                                    q.id,
+                                    cap,
+                                    group,
+                                    &tiles,
+                                    mesh.as_ref(),
+                                    layer,
+                                    view.row_streaming,
+                                )
+                                .map_err(overflow)?;
+                            // One mesh per scene replaces the per-tile meshes.
+                            self.native_stats.observe_scene_mesh(mesh.as_ref());
+                            let extra = plan.extra.iter().map(|t| NativeTileSpec {
+                                tile_id: t.id,
+                                primary_ifd: t.coord.ifd,
+                                tx: t.coord.tx,
+                                ty: t.coord.ty,
+                                valid_rect: t.rect,
+                            });
+                            q.paged = Some(PagedTiles {
+                                extra: extra.collect(),
+                                settled: self.residency.settled_tiles().collect(),
+                            });
+                            plan.manifest
+                        } else {
+                            let entries: Vec<_> = view
+                                .tiles
+                                .iter()
+                                .map(|m| residency::ViewEntry::from_mesh(group, m))
+                                .collect();
+                            let v3 = self.ledger_residency;
+                            self.residency
+                                .plan_view(q.id, cap, &entries, v3, view.pack())
+                                .map_err(overflow)?
+                        };
                         manifest = Some((view.resolved_ifd, Some(blob)));
                         if self.ledger_residency {
                             q.retained_rows = self.residency.resumed().collect();
-                            if q.resident_words {
+                            // The page pool keeps no CPU mirror of its texels.
+                            if q.resident_words && layer.is_none() {
                                 for id in self.residency.complete_visible() {
                                     let t = view.tiles[id as usize].tile;
                                     q.retained_rows.insert(id, t.valid_rect.height());
@@ -401,12 +470,23 @@ impl Engine {
                     let Some(mut view) = view else {
                         return Ok(None);
                     };
-                    let tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                    let resident: BTreeSet<_> = have.iter().copied().collect();
+                    let mut tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
+                    let resident: BTreeSet<_> = match &q.paged {
+                        // A paged view streams what its manifest left incomplete:
+                        // also the tiles that share a page with a visible one,
+                        // and none whose pages stay unmapped.
+                        Some(paged) => {
+                            tiles.extend_from_slice(&paged.extra);
+                            paged.settled.clone()
+                        }
+                        None => have.iter().copied().collect(),
+                    };
                     if let (true, Some(program)) = (*analytics, q.program.scalar()) {
                         // Underlay tiles get empty masks, so coarse units never count.
-                        let masks =
+                        let mut masks =
                             view.clip_masks(*camera, &self.sources.indices()[&q.inputs[0].source])?;
+                        // Neither do tiles outside the view.
+                        masks.resize_with(tiles.len(), || ClipMask::Empty);
                         let layer = masks.iter().any(|m| matches!(m, ClipMask::Full)).then(|| {
                             self.histogram_cache.select(
                                 &q.inputs,

@@ -123,7 +123,7 @@ const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
-  residentStats: 30, dropMosaicTiles: 31, mosaicDrawFlags: 32, manifestAck: 33,
+  residentStats: 30, dropMosaicTiles: 31, mosaicDrawFlags: 32, manifestAck: 33, pagePoolStats: 34,
 };
 
 /** `mosaicDrawFlags()` bits (rg-session `Reply::MosaicDrawFlags`). */
@@ -268,11 +268,34 @@ export class Abi {
   /** The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself. */
   setNativeMaxTextureSize(size) { this.run(cmd(44).u32(size)); }
   /**
+   * The host's device limits, `MAX_TEXTURE_SIZE` and `MAX_ARRAY_TEXTURE_LAYERS` (0: unknown):
+   * the page pool's atlas geometry follows them, and oversized underlays are skipped as above.
+   */
+  setGpuLimits(maxTextureSize, maxArrayLayers) { this.run(cmd(47).u32(maxTextureSize).u32(maxArrayLayers)); }
+  /**
+   * Route single views through the GPU page pool and Manifest v4 (`pageSize` texels per
+   * page side, 0: chosen by the ledger). A change empties the ledger like
+   * `clearNativeResidency()`: the renderer must hold nothing when it is sent.
+   */
+  setPagedNative(on, pageSize = 0) { this.run(cmd(48).bool(on).u32(pageSize)); }
+  /**
    * Manifest v3 `seq` could not be installed: the ledger rolls back exactly its delta.
    * Returns false when the rollback snapshot was already retired (fall back to `clearNativeResidency()`).
    */
   manifestFailed(seq) {
     return this.one(cmd(46).u32(seq), EV.manifestAck).view.getUint32(0, true) !== 0;
+  }
+  /**
+   * The residency ledger's side of the page pool. `gpuBytes` is every byte the ledger believes
+   * the host holds (fixed bytes, per-tile textures and meshes, pool, page table, scene mesh):
+   * telemetry and tests compare it with the renderer's GL ledger. Read-only: nothing the host
+   * reports back enters a residency decision.
+   */
+  pagePoolStats() {
+    const { view: v } = this.one(cmd(49), EV.pagePoolStats);
+    const n = (i) => Number(v.getBigUint64(8 * i, true));
+    return { gpuBytes: n(0), poolBytes: n(1), pageTableBytes: n(2), resident: n(3), mapped: n(4), complete: n(5),
+      truncated: n(6), streaming: n(7), overflows: n(8) };
   }
   /** The renderer dropped every tile (context loss, hidden page, forced replay): empty the ledger. */
   clearNativeResidency() { this.run(cmd(39)); }

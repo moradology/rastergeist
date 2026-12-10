@@ -76,6 +76,17 @@ pub(crate) enum StagedView {
     Camera(rg_plan::NativeView),
 }
 
+/// The tiles of a paged view as its installed manifest left them. The ledger
+/// decides after planning: a view that rebuilt the pool holds none of the
+/// tiles the submit-time `have` listed.
+pub(crate) struct PagedTiles {
+    /// Tiles streamed besides the visible ones (each shares an incomplete
+    /// page with one of them), with manifest tile ids after theirs.
+    pub extra: Vec<rg_plan::NativeTileSpec>,
+    /// Tiles that need no display strip: complete, or with every page left unmapped.
+    pub settled: BTreeSet<TileCoord>,
+}
+
 /// Everything only planning needs: the target (with its residency `have`,
 /// camera and scenes) and the in-progress staged geometry. Dropped when the
 /// query starts running.
@@ -304,6 +315,9 @@ pub(crate) struct ActiveQuery {
     /// prefix to resume, or the full height of a complete texture whose words
     /// the host supplies for viewport analytics.
     pub(crate) retained_rows: BTreeMap<u32, u32>,
+    /// What the page pool asks of a paged view (Manifest v4); `None` for a
+    /// Manifest v3 view.
+    pub(crate) paged: Option<PagedTiles>,
     /// The host supplies complete textures' words for viewport analytics.
     pub(crate) resident_words: bool,
     /// Where this query's mosaic manifest stands in the coarse-drop protocol.
@@ -804,6 +818,7 @@ impl Engine {
             warmup: Warmup::Cold,
             submitted_ms: self.clock_ms,
             retained_rows: BTreeMap::new(),
+            paged: None,
             resident_words: self.resident_words,
             drops: DropProtocol::Unpublished,
             residency_gen: self.residency.generation(),
@@ -1623,6 +1638,7 @@ impl Engine {
         Self::read_ledger_evidence(&mut self.residency, &q.inputs, target);
         q.residency_gen = generation;
         q.retained_rows.clear();
+        q.paged = None;
         q.drops = DropProtocol::Unpublished;
     }
 }

@@ -21,6 +21,7 @@ import {
   FakeMap, FakeWorker, MockWebGL2, buildManifest, clipToScreen, dirtyMapLibreState, drawnCopies, encodeR32ui, maplibreMatrix,
   mercX, mercY, relayMirror, stripDesc,
 } from "./maplibre_harness.mjs";
+import { PagedFixture, V4 } from "./paged_harness.mjs";
 
 // ------------------------------------------------------------------------------------------
 // Fixtures
@@ -1151,7 +1152,7 @@ function nextDone(layer, timeoutMs = 10000) {
 }
 
 /** The real relay worker + WASM engine on seam_3857.tif, bridged to a layer on the strict GL mock. */
-async function realRelay(t, tag, { interrupt = null } = {}) {
+async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {} } = {}) {
   const wasm = await readFile(wasmPath);
   const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -1195,7 +1196,7 @@ async function realRelay(t, tag, { interrupt = null } = {}) {
   const toLngLat = (x, y) => [(x / CAP) * 180, (Math.atan(Math.exp((y / CAP) * Math.PI)) * 360) / Math.PI - 90];
   const [lng, lat] = toLngLat(1032, 1968);
   const layer = new RastergeistLayer({ url: "https://tiles.test/seam.tif", range: [0, 256], colormap: "viridis",
-    workerFactory: () => bridge, verifyState: "always" });
+    workerFactory: () => bridge, verifyState: "always", ...layerOptions });
   const first = gl.nextId;
   t.after(async () => {
     // Abort the engine's fetches and let the worker drain its message before `self` goes away.
@@ -1220,7 +1221,8 @@ async function realRelay(t, tag, { interrupt = null } = {}) {
     do {
       layer.render(gl, cam.matrix);
       await sleep(1);
-    } while ((layer.getTelemetry().queuedUploads || !layer.getTelemetry().activeTiles) && performance.now() < deadline);
+    } while ((layer.getTelemetry().queuedUploads || !(layer.getTelemetry().activeTiles || layer.getTelemetry().scenesDrawn)) &&
+      performance.now() < deadline);
     return layer.getTelemetry();
   }
   return { layer, gl, map, cam, bridge, emitted, raf, first, settle, probeAt: toLngLat(1041.5, 1957.5) };
@@ -1596,3 +1598,355 @@ describe("P2-PR-06 layer hardening", () => {
     assert.notEqual(h.layer.getTelemetry().state, "failed");
   });
 });
+
+// ==========================================================================================
+// 7. Paged native (Manifest v4, issue #68 PR 2): the GPU page pool on MapLibre's context
+// ==========================================================================================
+
+describe("7. Paged native (Manifest v4)", () => {
+  // A 64 x 64 raster in 32-texel tiles over a 32 x 32 overview, in 16-texel pages, centred on the view.
+  const pagedFixture = (h, options = {}) => {
+    const res = resAt(VIEW.zoom);
+    return new PagedFixture({ levels: [
+      { ifd: 0, dims: [64, 64], tile: [32, 32], value: (x, y) => 1 + x + 64 * y },
+      { ifd: 1, dims: [32, 32], tile: [32, 32], value: (x, y) => 5000 + x + 32 * y },
+    ], pageLog2: 4, atlasLog2: 1, origin: [h.cx - 32 * res, h.cy + 32 * res], res, ...options });
+  };
+  function feedPaged(h, f, mirror = h.mirror, { style = true, manifest = f.manifest() } = {}) {
+    mirror.layer("src", "b0", false);
+    if (style) mirror.style(0, 6000, true, LUT, false);
+    mirror.manifest(manifest);
+    for (const l of [1, 0]) for (const [tx, ty] of f.tiles(l)) mirror.upload(...f.strip(l, tx, ty));
+  }
+
+  test("the layer opts in only where the self-test verifies the pool, and says so to the worker", (t) => {
+    const off = setup(t);
+    assert.equal("pagedNative" in off.init, false, "the default init message is unchanged");
+    assert.deepEqual(Object.keys(off.init.capabilities).sort(), ["df64Verified", "gpuBudgetBytes", "maxTextureSize", "tier"]);
+    assert.equal(off.layer.getTelemetry().paged, null);
+
+    const on = setup(t, { layer: { pagedNative: true }, dirty: true });
+    assertSameState(on.gl.state(), on.initial);
+    assert.equal(on.init.pagedNative, true);
+    assert.equal(on.init.capabilities.pagedNative, true);
+    assert.equal(on.init.capabilities.maxArrayTextureLayers, 2048);
+    // Two more programs (the paged scalar and RGBA passes); still one texture and one buffer.
+    assert.deepEqual(on.gl.live(on.firstId), { Buffer: 1, Program: 5, Texture: 1 });
+    assert.equal(on.layer.getTelemetry().stateHygiene.leaks, 0);
+
+    // A context whose probe fails keeps the per-tile path and asks the worker for nothing paged.
+    const weak = setup(t, { layer: { pagedNative: true }, gl: { maxArrayTextureLayers: 64 } });
+    assert.equal(weak.init.capabilities.pagedNative, undefined);
+    assert.deepEqual(weak.gl.live(weak.firstId), { Buffer: 1, Program: 3, Texture: 1 });
+    assert.equal(weak.layer.getTelemetry().paged, null);
+    assert.equal(weak.layer.getTelemetry().state, "idle", "the layer still works");
+  });
+
+  test("render(): a paged view uploads into the pool, flushes the page table once and draws once, restoring all state", (t) => {
+    const h = setup(t, { layer: { pagedNative: true, verifyState: "always" }, dirty: true });
+    const f = pagedFixture(h);
+    feedPaged(h, f);
+    h.mirror.flush(h.worker);
+    const before = h.gl.state(), draws = h.gl.draws.length;
+    drain(h);
+    assertSameState(h.gl.state(), before);
+    assert.deepEqual(h.gl.violations, []);
+    const tel = h.layer.getTelemetry();
+    assert.equal(tel.stateHygiene.leaks, 0);
+    assert.ok(tel.stateHygiene.checks >= 3);
+    assert.deepEqual([tel.residentTiles, tel.activeTiles, tel.drawCalls, tel.scenesDrawn, tel.instances], [0, 0, 1, 1, 1]);
+    assert.equal(tel.paged.divergences, 0);
+    assert.deepEqual(tel.paged.pool, { pageSize: 16, atlas: 2, layers: 5, slots: 20, used: 20, parked: 0, rgba: false });
+    assert.equal(tel.gpuBytes, 1024 + 4096 + f.poolBytes + f.tableBytes + 4 * 24 + 6 * 2, "LUT + origins + pool + page table + mesh");
+    assert.ok(tel.pageTableBytes > 0 && tel.pageTableBytes <= f.tableBytes);
+    // Every frame since the manifest drew the scene exactly once, through the pool and the page table.
+    const frames = h.gl.draws.slice(draws);
+    assert.ok(frames.length >= 1 && frames.every((d) => d.pool && d.pageTable && d.uniforms.u_levels === 2));
+    // A second frame uploads nothing and re-sends no scene uniform.
+    const uploads = h.gl.uploads.length;
+    h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.gl.uploads.length, uploads);
+    assert.equal(h.gl.draws.length, draws + frames.length + 1);
+    // The value under the cursor comes back from the pool.
+    assert.deepEqual(h.layer._lookup(h.cx + 0.5 * resAt(VIEW.zoom), h.cy - 0.5 * resAt(VIEW.zoom)),
+      { value: 1 + 32 + 64 * 32, valid: true, ifd: 0, tx: 1, ty: 1, col: 0, row: 0 });
+    assertSameState(h.gl.state(), before);
+    h.layer.onRemove(h.map, h.gl);
+    assert.deepEqual(h.gl.live(h.firstId), {});
+  });
+
+  test("a POOL-bearing manifest gets a frame's upload budget to itself", (t) => {
+    const h = setup(t, { layer: { pagedNative: true, uploadBudget: { bytes: 4096, ms: 1e9 } } });
+    const f = pagedFixture(h);
+    feedPaged(h, f);
+    h.mirror.flush(h.worker);
+    h.layer.render(h.gl, h.cam.matrix);
+    const tel = h.layer.getTelemetry();
+    // layer + style + manifest: the pool's bytes exhaust the budget before any strip.
+    assert.equal(tel.strips, 0);
+    assert.equal(tel.paged.pools, 1);
+    assert.ok(tel.maxUploadBytesPerFrame >= f.poolBytes + f.tableBytes, "the allocation is charged to the budget");
+    assert.ok(tel.uploadedBytes < 4096, "but only wire bytes count as uploaded and are acknowledged");
+    assert.equal(h.worker.last("relayAck").bytes, tel.uploadedBytes);
+    drain(h);
+    assert.equal(h.layer.getTelemetry().strips, 5);
+    assert.deepEqual(h.gl.violations, []);
+  });
+
+  test("context loss: the restored layer resyncs with its capabilities and the replayed stream starts with POOL", (t) => {
+    const h = setup(t, { layer: { pagedNative: true, verifyState: "always" } });
+    feedPaged(h, pagedFixture(h));
+    h.mirror.flush(h.worker);
+    drain(h);
+    assert.equal(h.layer.getTelemetry().paged.pools, 1);
+    h.gl.loseContext();
+    h.map.fire("webglcontextlost");
+    assert.equal(h.worker.last("relaySuspend").type, "relaySuspend");
+    h.gl.restoreContext();
+    h.map.fire("webglcontextrestored");
+    const resync = h.worker.last("relayResync");
+    assert.deepEqual([resync.capabilities.pagedNative, resync.capabilities.maxArrayTextureLayers], [true, 2048],
+      "the re-probed limits travel with the resync");
+    // The worker's ledger was cleared: its next manifest leads with POOL again.
+    const fresh = relayMirror(h.init.capabilities, resync.epoch), f = pagedFixture(h);
+    const manifest = f.manifest();
+    assert.equal(new DataView(manifest.buffer).getUint32(32, true), V4.POOL);
+    feedPaged(h, f, fresh, { manifest });
+    fresh.flush(h.worker);
+    drain(h);
+    const tel = h.layer.getTelemetry();
+    assert.deepEqual([tel.paged.pools, tel.paged.divergences, tel.drawCalls, tel.stateHygiene.leaks], [1, 0, 1, 0]);
+    assert.equal(tel.paged.pool.used, 20);
+    assert.deepEqual(h.gl.violations, []);
+    h.layer.onRemove(h.map, h.gl);
+    assert.deepEqual(h.gl.live(h.firstId), {});
+  });
+
+  test("a manifest the renderer cannot execute resynchronises: nothing paged survives, the worker restarts empty", (t) => {
+    const h = setup(t, { layer: { pagedNative: true } });
+    const f = pagedFixture(h);
+    feedPaged(h, f);
+    // A MAP outside its window (the stream is corrupt): the install fails after the pool exists.
+    h.mirror.manifest(f.update([[V4.MAP, 0, 99, 99, 3]]));
+    h.mirror.flush(h.worker);
+    const errors = [];
+    h.layer.on("error", (e) => errors.push(e.message));
+    drain(h);
+    assert.match(errors[0], /outside its window/);
+    assert.equal(h.worker.last("relayResync").resubmit, true);
+    const tel = h.layer.getTelemetry();
+    assert.equal(tel.gpuBytes, 1024 + 4096, "the pool, the page table and the mesh are gone");
+    assert.equal(tel.paged.pool, null);
+    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 5, Texture: 1 });
+  });
+
+  test("end to end: the relay worker's engine streams seam_3857.tif as Manifest v4 into the layer's pool",
+    { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
+      const { layer, gl, map, first, bridge, emitted, settle, probeAt } = await realRelay(t, "paged", { layer: { pagedNative: true } });
+      const tel = await settle();
+      assert.equal(bridge.posted[0].pagedNative, true);
+      assert.ok(tel.paged.manifests >= 1 && tel.paged.pools >= 1, JSON.stringify(tel.paged));
+      assert.equal(tel.paged.divergences, 0, "host and ledger never diverged");
+      // 32-texel tiles: the ledger picks 128-texel pages, one per level of the 64 x 64 raster.
+      assert.equal(tel.paged.pool.pageSize, 128);
+      assert.deepEqual([tel.residentTiles, tel.activeTiles, tel.drawCalls, tel.scenesDrawn], [0, 0, 1, 1]);
+      assert.equal(tel.stateHygiene.leaks, 0);
+      assert.deepEqual(gl.violations, []);
+      // The ledger's bytes equal the layer's GL ledger, to the byte.
+      const proof = emitted.findLast((m) => m.type === "done").proof;
+      assert.equal(proof.pagedLedger.gpuBytes, tel.gpuBytes, "Rust's residency ledger and the host's GpuLedger agree");
+      assert.equal(proof.pagedLedger.streaming, 0);
+      // The pool holds the source: sample (x, y) = 1 + x + 2y, nodata at (31, 31).
+      const pool = layer._renderer.pool;
+      for (const [x, y] of [[0, 0], [31, 30], [32, 31], [63, 63], [17, 44]]) {
+        const at = pool.locate(0, x, y);
+        assert.equal(pool.tex.image[(at[2] * pool.tex.h + at[1]) * pool.tex.w + at[0]], encodeR32ui(1 + x + 2 * y), `texel ${x},${y}`);
+      }
+      const hole = pool.locate(0, 31, 31);
+      assert.equal(pool.tex.image[(hole[2] * pool.tex.h + hole[1]) * pool.tex.w + hole[0]], 0, "nodata is the zero word");
+      // The value under the cursor is read back from the pool and equals the engine's readout.
+      const out = await layer.inspect(probeAt);
+      assert.ok(out && out.valid, JSON.stringify(out));
+      assert.equal(out.source, "gpu");
+      assert.equal(out.value, out.exact.value, `drawn texel == engine readout ${JSON.stringify(out)}`);
+      layer.onRemove(map, gl);
+      assert.deepEqual(gl.live(first), {});
+    });
+});
+
+// Runs in the page. A 16 x 16 fine level over an 8 x 8 overview fills a 64 x 64 framebuffer (4 px
+// per fine texel) at z20 over (0, 0), cleared to opaque blue first. Both levels are resident: the
+// issue #60 failure is the overview blending under a translucent fine level.
+async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
+  const { RastergeistLayer } = await import(layerUrl);
+  const { FakeMap, FakeWorker, buildManifest, encodeR32ui, maplibreMatrix, relayMirror, stripDesc } = await import(harnessUrl);
+  const { PagedFixture } = await import(pagedUrl);
+  const W = 64, H = 64, WORLD = 2 * Math.PI * 6378137;
+  const canvas = Object.assign(document.createElement("canvas"), { width: W, height: H });
+  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false,
+    preserveDrawingBuffer: true, depth: true, stencil: true });
+  const texel = 4 * WORLD / (512 * 2 ** 20), T = 16 * texel;
+  const matrix = maplibreMatrix({ lng: 0, lat: 0, zoom: 20, width: W, height: H }).matrix;
+  const gray = Uint8Array.from({ length: 1024 }, (_, i) => (i % 4 === 3 ? 255 : i >> 2));
+  const flat = Uint8Array.from({ length: 1024 }, (_, i) => (i % 4 === 3 ? 255 : 128));
+  const fineValue = (x, y) => (x === 2 && y === 2 ? null : x < 8 ? 100.5 : 200.5), rootValue = () => 40.5;
+  function start({ opacity, hillshade = false, pagedNative, lut = gray, range = [0, 255], discrete = false }) {
+    const map = new FakeMap({ zoom: 20 });
+    let worker;
+    const layer = new RastergeistLayer({ url: "https://oracle.test/a.tif", range, opacity, hillshade, filter: "nearest",
+      uploadBudget: { bytes: Infinity, ms: Infinity }, pagedNative,
+      workerFactory: (u) => (worker = new FakeWorker(u)), verifyState: "always" });
+    layer.onAdd(map, gl);
+    worker.emit({ type: "ready", renderer: "relay" });
+    const init = worker.posted[0], mirror = relayMirror(init.capabilities, init.epoch);
+    mirror.layer("oracle", "b0", false);
+    mirror.style(range[0], range[1], false, lut, discrete);
+    return { map, layer, worker, mirror, init };
+  }
+  function finish({ map, layer, worker, mirror }) {
+    mirror.flush(worker);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0, 0, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    layer.render(gl, matrix);
+    const pixels = new Uint8Array(W * H * 4);
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const tel = layer.getTelemetry();
+    layer.onRemove(map, gl);
+    const at = (x, y) => Array.from(pixels.subarray(4 * ((H - 1 - y) * W + x), 4 * ((H - 1 - y) * W + x) + 4));
+    return { at, pixels, draws: tel.drawCalls, scenes: tel.scenesDrawn, leaks: tel.stateHygiene.leaks, checks: tel.stateHygiene.checks,
+      paged: tel.paged, initPaged: tel.paged !== null, error: gl.getError() };
+  }
+  // The paged layer: `fineRows` rows of the fine level have arrived, over the complete overview.
+  function paged({ opacity, fineRows = 16, hillshade = false, fine = fineValue, lut, range, discrete }) {
+    const s = start({ opacity, hillshade, pagedNative: true, lut, range, discrete });
+    const f = new PagedFixture({ levels: [{ ifd: 0, dims: [16, 16], tile: [16, 16], value: fine },
+      { ifd: 1, dims: [8, 8], tile: [8, 8], value: rootValue }], pageLog2: 3, atlasLog2: 1, origin: [-T / 2, T / 2], res: texel });
+    s.mirror.manifest(f.manifest());
+    s.mirror.upload(...f.strip(1, 0, 0));
+    if (fineRows) s.mirror.upload(...f.strip(0, 0, 0, 0, fineRows));
+    return { ...finish(s), fixture: f };
+  }
+  // Today's per-tile path with the same two levels resident: the underlay tile, then the fine tile.
+  function perTile({ opacity }) {
+    const s = start({ opacity, pagedNative: false });
+    const fine = { id: 0, ifd: 0, tx: 0, ty: 0, w: 16, h: 16, origin: [-T / 2, T / 2], extent: [0, -T, T, 0] };
+    const under = { id: 1, ifd: 1, tx: 0, ty: 0, w: 8, h: 8, origin: [-T / 2, T / 2], extent: [0, -T, T, 0], underlay: true };
+    s.mirror.manifest(buildManifest([fine, under]));
+    const words = (t, value) => Uint32Array.from({ length: t.w * t.h }, (_, i) => {
+      const v = value(i % t.w, Math.floor(i / t.w));
+      return v === null ? 0 : encodeR32ui(v);
+    });
+    s.mirror.upload(stripDesc(under, 0, 8, 3), words(under, rootValue));
+    s.mirror.upload(stripDesc(fine, 0, 16, 3), words(fine, fineValue));
+    return finish(s);
+  }
+  // Every pixel against 0.5 F + 0.5 B, F being what the paged fragment must resolve.
+  function compare(shot, opacity, fineRows) {
+    let bad = 0, worst = 0, overview = 0, first = null;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const want = shot.fixture.resolve([(x + 0.5) / 4, (y + 0.5) / 4], { bilinear: false });
+        const f = want.state === "value" ? Math.trunc(want.value) : null;
+        if (f !== null && want.level === 1) overview++;
+        const expect = f === null ? [0, 0, 255, 255] : [f * opacity, f * opacity, f * opacity + 255 * (1 - opacity), 255];
+        const got = shot.at(x, y), diff = Math.max(...expect.map((v, i) => Math.abs(got[i] - v)));
+        worst = Math.max(worst, diff);
+        if (diff > 1) { bad++; first ??= { x, y, got, expect }; }
+      }
+    }
+    return { bad, worst, overview, first, fineRows };
+  }
+  const out = {};
+  const half = paged({ opacity: 0.5 }), full = paged({ opacity: 1 }), partial = paged({ opacity: 0.5, fineRows: 12 });
+  const rootOnly = paged({ opacity: 0.5, fineRows: 0 }), legacy = perTile({ opacity: 0.5 });
+  out.opacity = { half: compare(half, 0.5, 16), full: compare(full, 1, 16), partial: compare(partial, 0.5, 12),
+    rootOnly: compare(rootOnly, 0.5, 0),
+    half100: half.at(6, 6), half200: half.at(42, 6), nodata: half.at(10, 10), unarrived: partial.at(6, 54), root: rootOnly.at(6, 6),
+    legacy100: legacy.at(6, 6), legacyDraws: legacy.draws,
+    draws: [half.draws, full.draws, partial.draws, rootOnly.draws], scenes: [half.scenes, partial.scenes],
+    leaks: half.leaks + full.leaks + partial.leaks + rootOnly.leaks + legacy.leaks, checks: half.checks + partial.checks,
+    initPaged: half.initPaged, divergences: half.paged.divergences + partial.paged.divergences,
+    error: half.error || full.error || partial.error || rootOnly.error || legacy.error };
+  // Hillshade on the paged bilinear taps: the surface rises 1 m per metre eastward (a west-facing slope).
+  const slope = { fine: (x) => (x + 0.5) * texel, lut: flat, range: [0, 1000] };
+  const shade = (azimuth, discrete = false) => paged({ opacity: 1, ...slope, discrete,
+    hillshade: { enabled: true, azimuth, altitude: 45, strength: 1, exaggeration: 1 } });
+  const west = shade(270), east = shade(90);
+  out.hillshade = { west: west.at(30, 30), east: east.at(30, 30), off: paged({ opacity: 1, ...slope }).at(30, 30),
+    discreteWest: shade(270, true).at(30, 30), leaks: west.leaks + east.leaks, error: west.error || east.error };
+  return out;
+}
+
+test("SwiftShader #60 oracle: a paged layer at opacity 0.5 is exactly 0.5 F + 0.5 B, with no overview double blend",
+  { timeout: 90000 }, async (t) => {
+    const shells = process.platform === "darwin" ? await Array.fromAsync(glob(join(homedir(),
+      "Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"))) : [];
+    const chrome = process.env.CHROME_BIN ?? [...shells.sort().reverse(), "/usr/bin/google-chrome", "/usr/bin/chromium",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync);
+    if (!chrome) return t.skip("Set CHROME_BIN to run the WebGL2 pixel oracle");
+    const release = await acquireChromeLock();
+    const dir = await mkdtemp(join(tmpdir(), "rg-maplibre-paged-"));
+    let browser, closed;
+    t.after(async () => {
+      browser?.kill();
+      await closed;
+      await rm(dir, { recursive: true, force: true, maxRetries: 4 });
+      await release();
+    });
+    const urls = ["../maplibre/rastergeist-layer.js", "./maplibre_harness.mjs", "./paged_harness.mjs"]
+      .map((path) => JSON.stringify(new URL(path, import.meta.url).href));
+    const page = join(dir, "oracle.html");
+    await writeFile(page, `<script type="module">
+      try {
+        const result = await (${pagedOpacityOracle.toString()})(${urls.join(", ")});
+        console.log("RG_MAPLIBRE_PAGED " + JSON.stringify(result));
+      } catch (err) {
+        console.log("RG_MAPLIBRE_PAGED " + JSON.stringify({ error: String(err.stack ?? err) }));
+      }
+    </script>`);
+    const processFlags = process.platform === "darwin" ? ["--no-zygote", "--single-process", "--in-process-gpu"] : [];
+    browser = spawn(chrome, ["--headless", "--no-sandbox", ...processFlags, "--disable-gpu-compositing", "--use-gl=angle",
+      "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--allow-file-access-from-files", "--enable-logging=stderr",
+      "--disable-background-networking", "--disable-dev-shm-usage", "--user-data-dir=" + join(dir, "profile"),
+      new URL(`file://${page}`).href], { stdio: ["ignore", "ignore", "pipe"] });
+    closed = new Promise((resolve) => browser.once("close", resolve));
+    let result;
+    for await (const line of createInterface({ input: browser.stderr })) {
+      const match = line.match(/RG_MAPLIBRE_PAGED (\{.*\})", source:/);
+      if (match) { result = JSON.parse(match[1]); break; }
+    }
+    assert.ok(result, "Chrome exited before reporting the paged pixel oracle");
+    assert.ok(!result.error, result.error);
+    const near = (actual, expected, tol = 1) => expected.every((v, i) => Math.abs(actual[i] - v) <= tol);
+    const o = result.opacity;
+    t.diagnostic("paged opacity " + JSON.stringify(o) + " hillshade " + JSON.stringify(result.hillshade));
+    assert.equal(o.error, 0, "no GL error");
+    assert.equal(o.initPaged, true, "the layer ran the paged path on real WebGL2");
+    assert.equal(o.leaks, 0, "zero GLStateGuard leaks under verifyState: always (array bindings and unit 2 included)");
+    assert.ok(o.checks >= 2);
+    assert.equal(o.divergences, 0);
+    assert.deepEqual(o.draws, [1, 1, 1, 1], "one draw per frame");
+    assert.deepEqual(o.scenes, [1, 1]);
+    // Every pixel is 0.5 F + 0.5 B within one LSB: F is the fine texel wherever it has arrived.
+    for (const [name, c] of Object.entries({ half: o.half, full: o.full, partial: o.partial, rootOnly: o.rootOnly })) {
+      assert.equal(c.bad, 0, `${name}: ${JSON.stringify(c.first)} (worst ${c.worst})`);
+    }
+    assert.equal(o.half.overview, 0, "with the fine level resident, no pixel takes its colour from the overview");
+    assert.equal(o.partial.overview, 4 * 16 * 16, "unarrived fine rows show the overview, blended once");
+    assert.ok(near(o.half100, [50, 50, 178, 255]) && near(o.half200, [100, 100, 228, 255]), `0.5 F + 0.5 B: ${o.half100} ${o.half200}`);
+    assert.deepEqual(o.nodata, [0, 0, 255, 255], "fine nodata is transparent: the overview does not show through it");
+    assert.ok(near(o.unarrived, [20, 20, 148, 255]), `an unarrived row is the overview blended once: ${o.unarrived}`);
+    assert.ok(near(o.root, [20, 20, 148, 255]));
+    // The per-tile path draws the overview and then the fine tile: 0.5 F + 0.25 U + 0.25 B (issue #60).
+    assert.ok(near(o.legacy100, [60, 60, 124, 255], 2), `the per-tile path double blends: ${o.legacy100}`);
+    assert.equal(o.legacyDraws, 2);
+    const h = result.hillshade;
+    assert.equal(h.error, 0);
+    assert.equal(h.leaks, 0);
+    assert.ok(near(h.off, [128, 128, 128, 255]), `hillshade off: ${h.off}`);
+    assert.ok(h.west[0] > 170, `west-lit west-facing slope is brighter than flat: ${h.west}`);
+    assert.ok(h.east[0] < 20, `east light leaves the west-facing slope in shadow: ${h.east}`);
+    assert.ok(near(h.discreteWest, [128, 128, 128, 255]), "categorical rasters are never hillshaded");
+  });

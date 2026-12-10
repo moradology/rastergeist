@@ -41,6 +41,8 @@ export class PanCache {
   // owner band is part of its entry: the sampler's band changes its pixels. Tiles
   // with no ready rows discard every fragment and are left out.
   panSignature(list) {
+    // A paged view has no tiles: its pixels follow the scene and the pool (./paged_view.js).
+    if (this.pagedView) return this.pagedSignature();
     const preview = this.sceneKeys ? (this.pendingView || !this.settled ? "P|" : "S|") : "";
     let signature = preview, group = null, keys = [];
     const flush = () => { if (group !== null) signature += group + ":" + keys.sort().join(",") + ";"; };
@@ -98,7 +100,7 @@ export class PanCache {
     pan.world = view;
     this.drawBounds = view;
 
-    const dataPass = this.isRgba ? this.rgbaData : this.data;
+    const dataPass = this.dataPass();
     let shaded = 0;
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
@@ -255,7 +257,7 @@ export class PanCache {
   // pan frame shifts it instead of allocating. Only into free budget: tiles always win.
   reservePan(width = this.pan?.previous?.[4], height = this.pan?.previous?.[5]) {
     const pan = this.pan;
-    if (!pan?.enabled || pan.failed || pan.tex || !this.drawTiles.length || !(width > 0 && height > 0) ||
+    if (!pan?.enabled || pan.failed || pan.tex || !this.drawsData || !(width > 0 && height > 0) ||
         this.gl.isContextLost?.()) return;
     const target = this.gl.getParameter(this.gl.DRAW_FRAMEBUFFER_BINDING) ?? null;
     if (this.ensurePan(width, height, target)) return;

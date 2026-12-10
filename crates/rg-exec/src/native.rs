@@ -410,6 +410,15 @@ impl NativeStats {
         self.max_err_micro_px = view.max_err_micro_px.into();
     }
 
+    /// A paged view draws one mesh per scene instead of one per tile.
+    pub(super) fn observe_scene_mesh(&mut self, mesh: Option<&rg_plan::SceneMesh>) {
+        self.mesh_verts = mesh.map_or(0, |m| m.vertices.len() as u64);
+        self.mesh_tris = mesh.map_or(0, |m| (m.indices.len() / 3) as u64);
+        if let Some(m) = mesh {
+            self.max_err_micro_px = self.max_err_micro_px.max((m.error * 1e6).ceil() as u64);
+        }
+    }
+
     pub(super) fn observe_view(&mut self, view: &rg_mosaic::MosaicView) {
         self.tiles_visible = view.tiles.len() as u64;
         self.mesh_verts = view.tiles.iter().map(|t| t.vertices.len() as u64).sum();

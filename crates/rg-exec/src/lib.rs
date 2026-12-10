@@ -35,14 +35,23 @@ mod planning;
 mod query;
 use planning::StepOutcome;
 use query::{
-    ActiveQuery, Admission, Analytics, DropProtocol, PlanStage, QueryPhase, QueryProgram, RunState,
-    StagedView, Target, UnitState, Warmup, deps_ready,
+    ActiveQuery, Admission, Analytics, DropProtocol, PagedTiles, PlanStage, QueryPhase,
+    QueryProgram, RunState, StagedView, Target, UnitState, Warmup, deps_ready,
 };
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
 pub mod manifest_v3;
+pub mod manifest_v4;
+mod page_pool;
+mod page_residency;
+mod page_table;
+mod pending;
 mod residency;
+pub use page_pool::{PageKey, PoolGeometry, Slot};
+pub use page_residency::PagePoolStats;
+use page_residency::{LevelGeometry, PagedTile};
+pub use page_table::{ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry};
 use residency::{ResidencyGeneration, ResidencyLedger};
 use rg_mosaic::MosaicFrontier;
 mod first_paint;
@@ -120,6 +129,14 @@ pub struct Config {
     pub early_stop: bool,
     /// Cancel mosaic tiles once streamed upper data provably hides them (default: true).
     pub dynamic_coverage: bool,
+    /// Render single views from the GPU virtual page pool (Manifest v4): a
+    /// fixed `TEXTURE_2D_ARRAY` of pages behind a page table, drawn as one
+    /// instanced mesh per scene. Off (the default), every native view is
+    /// Manifest v3. See [`Engine::set_paged_native`].
+    pub paged_native: bool,
+    /// Page size of the pool in texels: a power of two in `8..=256`, or 0 to
+    /// let the ledger choose (256, or 128 for small tiles or a low cap).
+    pub page_size: u32,
 }
 
 impl Default for Config {
@@ -135,6 +152,8 @@ impl Default for Config {
             drain_policy: DrainPolicy::default(),
             early_stop: true,
             dynamic_coverage: true,
+            paged_native: false,
+            page_size: 0,
         }
     }
 }
@@ -326,6 +345,8 @@ pub struct Engine {
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let arena = Arena::new(cfg.arena_bytes);
+        let mut residency = ResidencyLedger::default();
+        residency.set_paged(cfg.paged_native, cfg.page_size);
         Self {
             cfg,
             network: rg_transport::Network::default(),
@@ -352,7 +373,7 @@ impl Engine {
             native_stats: NativeStats::default(),
             histogram_cache: HistogramCache::default(),
             validity: ValidityCache::default(),
-            residency: ResidencyLedger::default(),
+            residency,
             ledger_residency: false,
             resident_words: false,
             frame: Frame::new(),
@@ -428,6 +449,27 @@ impl Engine {
         self.residency_event(dropped);
     }
 
+    /// The host's device limits (`MAX_TEXTURE_SIZE`, `MAX_ARRAY_TEXTURE_LAYERS`;
+    /// 0: unknown). They shape the page pool of the paged native path, and the
+    /// texture size still bounds Manifest v3 underlays.
+    pub fn set_gpu_limits(&mut self, max_texture_size: u32, max_array_layers: u32) {
+        let dropped = self
+            .residency
+            .set_gpu_limits(max_texture_size, max_array_layers);
+        self.residency_event(dropped);
+    }
+
+    /// Opt single views in to (or out of) the GPU virtual page pool
+    /// (`Config::paged_native`), with pages of `page_size` texels (0: chosen
+    /// by the ledger). A change drops what the ledger believes the host
+    /// holds: the host starts the new path empty.
+    pub fn set_paged_native(&mut self, on: bool, page_size: u32) {
+        self.cfg.paged_native = on;
+        self.cfg.page_size = page_size;
+        let dropped = self.residency.set_paged(on, page_size);
+        self.residency_event(dropped);
+    }
+
     /// The host could not install Manifest v3 `seq`: roll back exactly its delta.
     /// The query planned around it is cancelled. False if `seq` is no longer the
     /// latest manifest's rollback snapshot (nothing to undo).
@@ -473,6 +515,29 @@ impl Engine {
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
             self.finish_query(QueryExit::Cancelled);
         }
+    }
+
+    /// What the page pool of the paged native path holds.
+    pub fn page_pool_stats(&self) -> PagePoolStats {
+        self.residency.pages().stats()
+    }
+
+    /// The page-table entry of every mapped page, by `(window, page x, page y)`:
+    /// what a host's page-table mirror must hold, entry for entry.
+    pub fn page_table_projection(&self) -> BTreeMap<(u16, u32, u32), u32> {
+        self.residency.pages().projection()
+    }
+
+    /// Check the page pool's structural invariants (unique slots, `free + owned`
+    /// is the pool, mapped pages inside their windows, bounded frontiers).
+    pub fn check_page_pool(&self) -> Result<(), String> {
+        self.residency.pages().check()
+    }
+
+    /// The page pool's whole state, for exact rollback comparisons in tests.
+    #[doc(hidden)]
+    pub fn page_pool_fingerprint(&self) -> String {
+        format!("{:?}", self.residency.pages())
     }
 
     /// Manifests the ledger could not fit under the GPU budget.

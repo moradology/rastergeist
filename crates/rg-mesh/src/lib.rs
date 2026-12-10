@@ -19,6 +19,8 @@ mod polar_clip;
 pub use clip::{ClipMask, ClipRows, ClipRowsBuilder, clip_masks};
 mod mesh;
 pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileCoverage, TileMesh};
+mod scene;
+pub use scene::{SceneLevel, SceneMesh, plan_scene_mesh};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera3857 {

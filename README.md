@@ -81,7 +81,7 @@ How it fits together:
   are the worker's backpressure (`relayWindow`, default 8 MiB), so decoding never outruns the GPU. An idle map schedules
   zero repaints.
 - **State hygiene.** Every GL section runs inside `GLStateGuard`. It saves and restores program, VAO, array/element
-  buffers, `PIXEL_UNPACK_BUFFER`, active texture, the 2D texture and sampler bindings of each touched unit, every
+  buffers, `PIXEL_UNPACK_BUFFER`, active texture, the 2D, 2D-array and sampler bindings of each touched unit (0–2), every
   `UNPACK_*` pixel-store value, BLEND/DEPTH/CULL/SCISSOR/STENCIL/RASTERIZER_DISCARD, blend func/equation, depth and
   color masks. For the GLSL self-test (run at add and again after every context restore) it also covers the
   framebuffers, transform feedback, viewport, `PIXEL_PACK_BUFFER` and every `PACK_*` value. Restores are
@@ -92,6 +92,10 @@ How it fits together:
   scenes are sub-millimetre exact (see the tests), world copies (`k·WORLD`) wrap across the antimeridian as
   instances of one draw call per tile (`getTelemetry()` reports `drawCalls` and `instances`), and the Mercator cap
   is clipped per fragment.
+- **Page pool (opt-in).** `pagedNative: true` (client and layer; default off) draws a single view from one
+  `TEXTURE_2D_ARRAY` of fixed-size pages and a page table, with one instanced draw call per frame instead of one per
+  tile. Rust still decides everything (Manifest v4); `getTelemetry().paged` reports the executor's counters. See
+  [docs/page-pool.md](docs/page-pool.md).
 - **Planner bounds** come from unprojecting the screen corners and edges onto the ground (horizon-clamped for steep
   pitch). The center ground resolution picks the overview level, and steep pitch is capped to 2.5× the drawing buffer.
 - **Context loss.** On MapLibre v4 the layer rebuilds programs and LUT in place and resyncs the worker. On v5, which

@@ -89,6 +89,9 @@ export class RastergeistLayer {
     this._maxCopies = o.maxWorldCopies ?? 4;
     this._maxPitchExtent = o.maxPitchExtent ?? 6;
     this._restoreOnContextLoss = o.restoreOnContextLoss ?? true;
+    // Opt in to the GPU virtual page pool (Manifest v4) for this layer's single view. Takes
+    // effect where the WebGL2 self-test verifies the pool; elsewhere the per-tile path runs.
+    this._pagedNative = o.pagedNative ?? false;
     this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
     this._listeners = new Map();
     this._source = null;
@@ -142,7 +145,7 @@ export class RastergeistLayer {
     this._lastEmit = -Infinity;
     this._stats = null;
     this._t = {
-      bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
+      bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, pageTableBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
       repaintsRequested: 0, plans: 0, contextLosses: 0, contextRestores: 0, resyncs: 0, errors: 0,
       lastError: null, lastUploadMs: 0, lastDrawMs: 0, maxUploadBytesPerFrame: 0, done: 0, lastDone: null,
       sketch: null, ifd: null, droppedOps: 0,
@@ -229,14 +232,14 @@ export class RastergeistLayer {
     this._observeCamera(m, width, height);
     const renderer = this._renderer;
     const pending = this._queue.length - this._queueHead;
-    if (!pending && !renderer.drawTiles.length) return; // Nothing to do: touch no GL state at all.
+    if (!pending && !renderer.drawsData) return; // Nothing to do: touch no GL state at all.
     const verify = this._verifyState === true || this._verifyState === "always" ||
       (this._verifyState === "sampled" && (this._guard.checks === 0 || t.drawFrames % 120 === 0));
     let flashing = false;
     this._guard.save();
     try {
       if (pending) this._drainUploads();
-      if (this._renderer && renderer.drawTiles.length) {
+      if (this._renderer && renderer.drawsData) {
         flashing = this._draw(m, width, height);
         this._noteHealthy();
       }
@@ -499,6 +502,9 @@ export class RastergeistLayer {
       httpRequests: t.httpRequests + this._run.gets,
       activeTiles: r ? r.drawTiles.length : 0,
       residentTiles: r ? r.tiles.size : 0,
+      // Manifest v4 executor, page pool and page table counters (null unless `pagedNative` is active).
+      paged: r?.pagedEnabled ? r.pagedStats : null,
+      scenesDrawn: this._stats?.scenesDrawn ?? 0,
       drawCalls: this._stats?.draws ?? 0,
       instances: this._stats?.instances ?? 0,
       culledCopies: this._stats?.culled ?? 0,
@@ -506,6 +512,7 @@ export class RastergeistLayer {
       queuedUploads: this._queue.length - this._queueHead,
       queuedBytes: this._queuedBytes,
       uploadedBytes: t.uploadedBytes,
+      pageTableBytes: t.pageTableBytes,
       uploadedOps: t.uploadedOps,
       strips: t.strips,
       maxUploadBytesPerFrame: t.maxUploadBytesPerFrame,
@@ -556,7 +563,7 @@ export class RastergeistLayer {
     let caps;
     if (this._selfTest) {
       // Runs the native renderer's GLSL decode/LUT readback and df64 TwoSum probes on this context.
-      caps = NativeRenderer.capabilities(gl, {}, new GpuLedger());
+      caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), { pagedNative: Boolean(this._pagedNative) });
     } else {
       // Budget tiering only; no shader probes.
       const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
@@ -571,9 +578,22 @@ export class RastergeistLayer {
     this._guard.run(() => {
       // Texture creation binds on the active unit; keep it on a guarded unit (MapLibre may leave TEXTURE3+ active).
       this._gl.activeTexture(this._gl.TEXTURE0);
-      this._renderer = new SharedTileRenderer(this._gl, this._caps, new GpuLedger());
+      this._renderer = new SharedTileRenderer(this._gl, this._caps, new GpuLedger(), { pagedNative: this._pagedActive() });
       this._renderer.byteCap = this._caps.gpuBudgetBytes;
     }, { verify: true });
+  }
+
+  /** Whether this layer's renderer executes Manifest v4: asked for, and verified by the self-test. */
+  _pagedActive() { return Boolean(this._pagedNative) && this._caps?.pagedNative === true; }
+
+  /** The device limits and probe results the worker's engine plans against. */
+  _relayCapabilities() {
+    const caps = this._caps;
+    const out = { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
+      df64Verified: caps.df64Verified ?? false };
+    // The page pool's limits only travel when the layer asked for it and the probe verified it.
+    if (this._pagedActive()) Object.assign(out, { pagedNative: true, maxArrayTextureLayers: caps.maxArrayTextureLayers ?? 0 });
+    return out;
   }
 
   _disposeGpu() {
@@ -701,8 +721,12 @@ export class RastergeistLayer {
     this._t.resyncs++;
     this._t.lastResync = reason;
     const r = this._renderer, gl = this._gl;
-    if (r && r.tiles.size && gl && !gl.isContextLost?.()) this._guard.run(() => r.clear());
-    this._post({ type: "relayResync", epoch: this._epoch, resubmit });
+    if (r && r.holdsResidency && gl && !gl.isContextLost?.()) this._guard.run(() => r.clear());
+    // The capabilities ride along: a restored context may have come back with other limits,
+    // and the engine sizes the page pool for them before it plans again.
+    const resync = { type: "relayResync", epoch: this._epoch, resubmit };
+    if (this._pagedNative && this._caps) resync.capabilities = this._relayCapabilities();
+    this._post(resync);
   }
 
   // ------------------------------------------------------------------ uploads (bounded per frame)
@@ -712,7 +736,8 @@ export class RastergeistLayer {
     const renderer = this._renderer, gl = this._gl;
     this._guard.prepareUploads();
     gl.activeTexture(gl.TEXTURE0);
-    let bytes = 0, ops = 0, strips = 0;
+    // `bytes` is charged to the budget (a pool allocation included); `wire` is what was uploaded.
+    let bytes = 0, wire = 0, ops = 0, strips = 0;
     while (this._queueHead < this._queue.length) {
       if (ops > 0 && (bytes >= budget.bytes || performance.now() - start >= budget.ms)) break;
       const item = this._queue[this._queueHead];
@@ -723,6 +748,7 @@ export class RastergeistLayer {
       if (item.op.op === "strip") this._t.strips++;
       if (item.op.op === "strip") strips++;
       bytes += item.cost;
+      wire += item.wire;
       ops++;
     }
     if (this._queueHead === this._queue.length) {
@@ -735,7 +761,9 @@ export class RastergeistLayer {
     const rec = this._recovery;
     if (strips && rec && rec.epoch === this._epoch) rec.sawStrip = true;
     const t = this._t;
-    t.uploadedBytes += bytes;
+    // The page table rows the ops changed go up here, once, before the frame's draw.
+    t.pageTableBytes += renderer.flushPages();
+    t.uploadedBytes += wire;
     t.uploadedOps += ops;
     t.maxUploadBytesPerFrame = Math.max(t.maxUploadBytesPerFrame, bytes);
     t.lastUploadMs = performance.now() - start;
@@ -775,7 +803,13 @@ export class RastergeistLayer {
   _lookup(x, y) {
     const r = this._renderer;
     if (!r || this._lost) return null;
-    return r.lookup(x, y);
+    if (!r.pagedView) return r.lookup(x, y);
+    // A paged view keeps no CPU copy of its texels: the value is read back from the pool,
+    // which touches the read framebuffer and needs clean pack state on MapLibre's context.
+    return this._guard.run(() => {
+      this._guard.prepareReadback();
+      return r.lookup(x, y);
+    }, { full: true });
   }
 
   // ------------------------------------------------------------------ camera → planner
@@ -883,12 +917,11 @@ export class RastergeistLayer {
       e?.preventDefault?.();
       this._fail(new Error("Rastergeist worker error: " + (e?.message ?? e)));
     };
-    const caps = this._caps;
-    worker.postMessage({
-      type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
-      capabilities: { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
-        df64Verified: caps.df64Verified ?? false },
-    });
+    const init = { type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
+      capabilities: this._relayCapabilities() };
+    // Only a layer that opts in says so: the worker's default is the per-tile path.
+    if (this._pagedNative) init.pagedNative = this._pagedNative;
+    worker.postMessage(init);
   }
 
   _terminateWorker() {
@@ -959,7 +992,7 @@ export class RastergeistLayer {
         }
         for (const op of m.ops) {
           const cost = SharedTileRenderer.cost(op);
-          this._queue.push({ op, cost, wire: cost });
+          this._queue.push({ op, cost, wire: SharedTileRenderer.wireBytes(op) });
           this._queuedBytes += cost;
         }
         this._requestRepaint();
