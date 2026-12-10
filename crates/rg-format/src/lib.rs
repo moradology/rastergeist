@@ -5,9 +5,14 @@ mod codec;
 mod cog;
 mod predictor;
 mod sink;
+pub mod source;
+pub mod zarr;
+pub use source::{BlockLocation, ObjectId, PlaneSel, SourceIndex};
+#[cfg(feature = "zarr")]
+pub use zarr::ZarrIndex;
 
 pub use codec::{JpegInfo, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables};
-pub use cog::{BlockSpec, SparseCogParser, block_byte_range, tile_block_index};
+pub use cog::{BlockSpec, SampleLayout, SparseCogParser, block_byte_range, tile_block_index};
 pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
 pub use sink::{DecodedBlock, SinkMode};
 
@@ -24,6 +29,8 @@ pub use cogzilla_tiff::{
 
 #[derive(Debug, Error)]
 pub enum FormatError {
+    #[error("Zarr format error: {0}")]
+    Zarr(&'static str),
     #[error("TIFF metadata error: {0}")]
     Tiff(#[from] cogzilla_tiff::TiffError),
     #[error("codec error: {0}")]

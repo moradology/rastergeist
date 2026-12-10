@@ -217,6 +217,8 @@ impl<'a> EntryView<'a> {
             width: self.raw_len,
             height: 1,
             sample_type: rg_core::SampleType::Uint8,
+            layout: crate::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
             samples_per_pixel: 1,
             planar_config: cogzilla_codec::PlanarConfig::Chunky,
             compression: cogzilla_codec::Compression::Zstd,
@@ -240,6 +242,7 @@ impl<'a> EntryView<'a> {
     pub fn sections<'b>(&self, mut raw: &'b [u8]) -> Result<PayloadView<'b>> {
         require(raw.len() == self.raw_len as usize, "raw payload length")?;
         let mut p = PayloadView {
+            zarr_json: None,
             snapshot: None,
             stats: None,
         };
@@ -262,6 +265,18 @@ impl<'a> EntryView<'a> {
                     )?;
                     p.stats = Some(data);
                 }
+                3 => {
+                    require(p.zarr_json.is_none() && data.len() >= 2, "invalid ZarrJson")?;
+                    let n = usize::from(u16le(data, 0));
+                    let key = std::str::from_utf8(slice(data, 2, n as u64)?)
+                        .map_err(|_| WireError("ZarrJson key UTF-8"))?;
+                    let json = &data[2 + n..];
+                    require(
+                        !key.is_empty() && json.len() as u64 == self.object_size,
+                        "ZarrJson extent",
+                    )?;
+                    p.zarr_json = Some((key, json));
+                }
                 _ => {}
             }
             let skip = 8 + align8(len)?;
@@ -270,7 +285,8 @@ impl<'a> EntryView<'a> {
                 .ok_or(WireError("section padding"))?;
         }
         require(
-            (self.format != 1 || p.snapshot.is_some())
+            (!matches!(self.format, 1 | 3) || p.snapshot.is_some())
+                && (self.format != 2 || p.zarr_json.is_some())
                 && (self.flags & 1 != 0) == p.stats.is_some(),
             "required section missing",
         )?;
@@ -278,6 +294,7 @@ impl<'a> EntryView<'a> {
     }
 }
 pub struct PayloadView<'a> {
+    pub zarr_json: Option<(&'a str, &'a [u8])>,
     pub snapshot: Option<SnapshotView<'a>>,
     pub stats: Option<&'a [u8]>,
 }
@@ -325,6 +342,8 @@ impl<'a> SnapshotView<'a> {
 
 #[derive(Debug, Clone)]
 pub struct PackEntry {
+    pub format: u8,
+    pub zarr_json: Option<(String, Vec<u8>)>,
     pub bbox: [f32; 4],
     pub time: [i64; 2],
     pub object_size: u64,
@@ -338,8 +357,21 @@ pub struct PackEntry {
     pub stats: Option<Vec<u8>>,
 }
 impl PackEntry {
+    pub fn zarr_metadata(url: String, key: String, json: Vec<u8>) -> Self {
+        let mut entry = Self::tiff(url, json.len() as u64, Vec::new());
+        entry.format = 2;
+        entry.zarr_json = Some((key, json));
+        entry
+    }
+    pub fn shard_index(url: String, size: u64, offset: u64, bytes: Vec<u8>) -> Self {
+        let mut entry = Self::tiff(url, size, vec![(offset, bytes)]);
+        entry.format = 3;
+        entry
+    }
     pub fn tiff(url: String, object_size: u64, chunks: Vec<(u64, Vec<u8>)>) -> Self {
         Self {
+            format: 1,
+            zarr_json: None,
             bbox: [-180., -90., 180., 90.],
             time: [i64::MIN, i64::MAX],
             object_size,
@@ -397,6 +429,23 @@ fn section(raw: &mut Vec<u8>, tag: u8, data: &[u8]) -> Result<()> {
     Ok(())
 }
 fn payload(e: &PackEntry) -> Result<Vec<u8>> {
+    if e.format == 2 {
+        let (key, json) = e.zarr_json.as_ref().ok_or(WireError("missing ZarrJson"))?;
+        let mut body = u16::try_from(key.len())
+            .map_err(|_| WireError("ZarrJson key length"))?
+            .to_le_bytes()
+            .to_vec();
+        require(
+            !key.is_empty() && json.len() as u64 <= PAGE_CAP && json.len() as u64 == e.object_size,
+            "ZarrJson extent",
+        )?;
+        body.extend(key.as_bytes());
+        body.extend(json);
+        let mut raw = Vec::new();
+        section(&mut raw, 3, &body)?;
+        return Ok(raw);
+    }
+    require(matches!(e.format, 1 | 3), "unknown pack entry format")?;
     require(e.chunks.len() <= CHUNK_CAP, "snapshot chunk count")?;
     let mut ordered = e.chunks.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|(off, _)| *off);
@@ -489,7 +538,7 @@ fn write_entry(page: &mut Vec<u8>, i: usize, e: &PackEntry, zstd: bool) -> Resul
     };
     put(&mut r, 56, (page.len() as u32).to_le_bytes());
     put(&mut r, 60, (stored.len() as u32).to_le_bytes());
-    r[70] = 1;
+    r[70] = e.format;
     r[71] = zstd as u8;
     r[72] = e.validator_kind;
     r[73] = e.stats.is_some() as u8;

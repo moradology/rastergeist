@@ -120,6 +120,7 @@ impl Engine {
         let whole_block = !self.cfg.early_stop || plan.blocks[&key].needed_rows >= spec.height;
         let available = self.arena.free().saturating_sub(q.largest_admitted_output);
         if spare > 0
+            && spec.zarr_codec.is_none()
             && whole_block
             && let Some(prefix) = first_band_split(spec, block.len, dep.row_end, available)
         {
@@ -137,6 +138,7 @@ impl Engine {
             }
             lead.end = middle;
             self.planned_ranges.push_front(CoalescedRange {
+                object: block.object,
                 source: key.source,
                 start: middle,
                 end,
@@ -181,6 +183,7 @@ fn isolate_tile(
         ranges.insert(
             range_idx,
             CoalescedRange {
+                object: block.object,
                 source: key.source,
                 start: b.offset,
                 end: span.end,
@@ -193,6 +196,7 @@ fn isolate_tile(
         ranges.insert(range_idx, span);
     }
     let lead = CoalescedRange {
+        object: block.object,
         source: key.source,
         start: block.offset,
         end,

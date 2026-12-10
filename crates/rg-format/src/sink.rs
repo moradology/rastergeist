@@ -39,7 +39,18 @@ impl DecodedBlock {
         self.rows_bytes(row..row + 1)
     }
 
-    /// Borrow consecutive rows.
+    /// Rows from one plane. Interleaved blocks retain their pixel stride.
+    pub fn plane_rows_bytes(&self, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
+        assert!(rows.end <= self.rows);
+        match self.spec.layout {
+            crate::SampleLayout::PlaneSequential { .. } => {
+                &self.buf[self.spec.plane_range(plane, rows)]
+            }
+            crate::SampleLayout::Interleaved { .. } => self.rows_bytes(rows),
+        }
+    }
+
+    /// Borrow consecutive storage rows. Use plane_rows_bytes for plane-major data.
     #[inline]
     pub fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
         assert!(rows.end <= self.rows, "rows past the decoded horizon");
@@ -62,8 +73,10 @@ pub(crate) struct RowSink {
     watermark: u32,
     /// Row horizon, `<= height`. Rows at or past it are never published.
     stop_row: u32,
-    /// `stop_row * stride`: codecs never produce output past this byte.
+    /// `stop_row * stride + trailer`: codecs never produce output past this byte.
     limit: usize,
+    /// Trailing checksum bytes carried inside a compressed Zarr stream (0 or 4).
+    trailer: usize,
     predictor: PredictorState,
     spec: BlockSpec,
 }
@@ -74,7 +87,18 @@ impl RowSink {
         mut buf: Vec<u8>,
         mode: SinkMode,
     ) -> Result<Self, FormatError> {
-        let total = spec.total_decoded_bytes()?;
+        let trailer = if spec
+            .zarr_codec
+            .is_some_and(|c| c.crc32c == crate::zarr::Crc32c::Inner)
+        {
+            4
+        } else {
+            0
+        };
+        let total = spec
+            .total_decoded_bytes()?
+            .checked_add(trailer)
+            .ok_or(FormatError::BlockTooLarge)?;
         let stride = spec.row_stride_bytes()?;
         let retained = match mode {
             SinkMode::Full => total,
@@ -114,9 +138,31 @@ impl RowSink {
             watermark: 0,
             stop_row: spec.height,
             limit: total,
+            trailer,
             predictor,
             spec,
         })
+    }
+
+    pub(crate) fn plane_rows(&self, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
+        match self.spec.layout {
+            crate::SampleLayout::PlaneSequential { .. } => {
+                &self.buf[..self.written][self.spec.plane_range(plane, rows)]
+            }
+            crate::SampleLayout::Interleaved { .. } => self.rows(rows),
+        }
+    }
+
+    pub(crate) fn complete_spatial_rows(&self) -> u32 {
+        if let crate::SampleLayout::PlaneSequential { planes } = self.spec.layout {
+            let stride = self.spec.width as usize * self.spec.bytes_per_sample();
+            if stride == 0 || planes == 0 {
+                return 0;
+            }
+            let first = (usize::from(planes) - 1) * self.height as usize;
+            return (self.written / stride).saturating_sub(first) as u32;
+        }
+        self.watermark
     }
 
     pub(crate) fn into_buffer(self) -> Vec<u8> {
@@ -127,9 +173,19 @@ impl RowSink {
         self.spec
     }
 
-    /// Size of the whole decoded block in bytes.
+    /// Size of the whole decoded block in bytes (including any inner checksum trailer).
     pub(crate) fn capacity(&self) -> usize {
-        self.height as usize * self.stride
+        self.height as usize * self.stride + self.trailer
+    }
+
+    /// Remove the verified inner CRC32C trailer from the end of `buf`.
+    pub(crate) fn strip_trailer(&mut self) {
+        let payload = self.height as usize * self.stride;
+        debug_assert_eq!(self.written, payload + self.trailer);
+        self.written = payload;
+        self.trailer = 0;
+        self.limit = payload;
+        self.buf.truncate(payload);
     }
 
     pub(crate) fn written(&self) -> usize {

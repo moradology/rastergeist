@@ -147,3 +147,64 @@ export class HeaderPackClient {
     return selected.length;
   }
 }
+
+// An embedded value is either a self-contained RGPK, or uncompressed PR1 payload
+// sections accompanied by the original asset's size and validator. The partition's
+// ETag describes the catalog, so it must never be used to validate an asset.
+export function embeddedHeaderPack(item, assetKey, value) {
+  const asset = item.assets?.[assetKey];
+  if (typeof asset?.href !== "string" || !asset.href || !value) return undefined;
+  let raw = value.payload ?? value;
+  if (raw instanceof ArrayBuffer) raw = new Uint8Array(raw);
+  if (!(raw instanceof Uint8Array) || raw.byteLength < 8 || raw.byteLength > MAX_PAGE) return undefined;
+  if (view(raw).getUint32(0, true) === 0x4b504752) return raw;
+
+  const size = value.size ?? asset["file:size"];
+  if (!Number.isSafeInteger(size) || size < 1) return undefined;
+  const validator = value.validator ?? asset["file:etag"] ?? "";
+  if (typeof validator !== "string") return undefined;
+  const modified = value.lastModified ?? asset["file:last_modified"];
+  const seconds = Math.floor(Date.parse(modified) / 1000);
+  const encoder = new TextEncoder();
+  const strings = [urlKey(asset.href), validator, item.id, assetKey].map(s => encoder.encode(s));
+  if (strings.some(s => s.length > 65535)) return undefined;
+  const payloadOffset = 8 * Math.ceil((80 + strings.reduce((n, s) => n + s.length, 0)) / 8);
+  const pageLength = payloadOffset + raw.length;
+  if (pageLength > MAX_PAGE) return undefined;
+  const pack = new Uint8Array(192 + pageLength), v = view(pack);
+  pack.set([82, 71, 80, 75]);
+  v.setUint16(4, 1, true); v.setUint32(8, 128, true); v.setUint32(12, 1, true);
+  v.setBigUint64(16, 1n, true); v.setBigUint64(24, 128n, true); v.setBigUint64(32, 64n, true);
+  v.setUint32(64, 4326, true);
+  for (const pos of [128, 192]) {
+    [-180, -90, 180, 90].forEach((n, i) => v.setFloat32(pos + 4*i, n, true));
+    v.setBigInt64(pos + 16, -(1n << 63n), true);
+    v.setBigInt64(pos + 24, (1n << 63n) - 1n, true);
+  }
+  v.setBigUint64(160, 192n, true); v.setBigUint64(168, BigInt(pageLength), true);
+  v.setUint32(176, 1, true);
+  const e = 192;
+  v.setBigUint64(e + 32, BigInt(size), true);
+  if (Number.isSafeInteger(seconds)) v.setBigInt64(e + 40, BigInt(seconds), true);
+  v.setUint32(e + 48, 80, true);
+  let nextString = e + 80;
+  [52, 54, 68, 74].forEach((offset, i) => {
+    v.setUint16(e + offset, strings[i].length, true);
+    pack.set(strings[i], nextString); nextString += strings[i].length;
+  });
+  v.setUint32(e + 56, payloadOffset, true); v.setUint32(e + 60, raw.length, true);
+  v.setUint32(e + 64, raw.length, true); pack[e + 70] = 1;
+  pack[e + 72] = validator ? (validator.startsWith("W/") ? 2 : 1) : 0;
+  const payloadView = view(raw);
+  for (let i = 0; i < raw.length;) {
+    if (i + 8 > raw.length) return undefined;
+    if (raw[i] === 2) pack[e + 73] = 1;
+    i += 8 + 8 * Math.ceil(payloadView.getUint32(i + 4, true) / 8);
+    if (i > raw.length) return undefined;
+  }
+  v.setUint32(e + 76, crc32c(raw), true); pack.set(raw, e + payloadOffset);
+  const checksum = crc32c(pack.subarray(e));
+  v.setUint32(180, checksum, true); v.setUint32(48, checksum, true);
+  v.setUint32(124, crc32c(pack.subarray(0,124)), true);
+  return pack;
+}

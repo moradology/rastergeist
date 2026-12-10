@@ -110,12 +110,39 @@ fn from_tiff_byte_order(order: TiffByteOrder) -> ByteOrder {
     }
 }
 
-/// Descriptor for decoding a single TIFF tile or strip.
+/// Sample order in the decoded buffer. Zarr bytes retain their native C axis order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleLayout {
+    Interleaved { spp: u16 },
+    PlaneSequential { planes: u16 },
+}
+
+impl SampleLayout {
+    /// Linear C-order sample index, before multiplying by bytes per sample.
+    pub fn plane_offset(self, plane: u16, pixel: usize, pixels: usize) -> Option<usize> {
+        if pixel >= pixels {
+            return None;
+        }
+        match self {
+            Self::Interleaved { spp } if plane < spp => {
+                pixel.checked_mul(spp.into())?.checked_add(plane.into())
+            }
+            Self::PlaneSequential { planes } if plane < planes => {
+                usize::from(plane).checked_mul(pixels)?.checked_add(pixel)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Descriptor for a TIFF tile, strip, or Zarr inner chunk.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockSpec {
     pub width: u32,
     pub height: u32,
     pub sample_type: SampleType,
+    pub layout: SampleLayout,
+    pub zarr_codec: Option<crate::zarr::ChunkCodec>,
     pub samples_per_pixel: u16,
     pub planar_config: PlanarConfig,
     pub compression: Compression,
@@ -135,6 +162,10 @@ impl BlockSpec {
             width: ifd.tile_width,
             height: ifd.block_height(block_idx),
             sample_type: ifd.sample_type,
+            layout: SampleLayout::Interleaved {
+                spp: samples_per_block,
+            },
+            zarr_codec: None,
             samples_per_pixel: samples_per_block,
             planar_config: ifd.planar_config,
             compression: ifd.compression,
@@ -150,7 +181,22 @@ impl BlockSpec {
         self.sample_type.bytes_per_sample()
     }
 
-    /// Size of a decoded row, checked against the target address width.
+    /// Byte range for the selected rows of a contiguous plane in an admitted block.
+    pub(crate) fn plane_range(
+        &self,
+        plane: u16,
+        rows: std::ops::Range<u32>,
+    ) -> std::ops::Range<usize> {
+        let SampleLayout::PlaneSequential { planes } = self.layout else {
+            unreachable!()
+        };
+        assert!(plane < planes && rows.start <= rows.end && rows.end <= self.height);
+        let stride = self.width as usize * self.bytes_per_sample();
+        let first = usize::from(plane) * self.height as usize;
+        (first + rows.start as usize) * stride..(first + rows.end as usize) * stride
+    }
+
+    /// Size of one row across all samples, checked against the target address width.
     #[inline]
     pub fn row_stride_bytes(&self) -> Result<usize, FormatError> {
         (self.width as usize)

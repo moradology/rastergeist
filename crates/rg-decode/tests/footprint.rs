@@ -55,6 +55,8 @@ fn measure(codec: Compression, input: &[u8], width: u32, height: u32, window_row
             width,
             height,
             sample_type: SampleType::Uint8,
+            layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
             compression: codec,

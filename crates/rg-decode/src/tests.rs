@@ -21,6 +21,8 @@ fn block(idx: u32, offset: u64, len: u32) -> BlockDescriptor {
             width: 4,
             height: 8,
             sample_type: SampleType::Uint8,
+            layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::None,

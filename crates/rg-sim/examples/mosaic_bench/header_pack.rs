@@ -163,6 +163,7 @@ fn run(stack: &Stack, rtt: f64, mode: Mode) -> Observation {
                 source,
                 offset,
                 len,
+                ..
             } => {
                 if heights.is_empty() {
                     metadata_requests += 1;

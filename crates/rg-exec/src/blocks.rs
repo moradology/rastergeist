@@ -181,11 +181,13 @@ impl BlockState {
     }
 
     #[inline]
-    pub(crate) fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
+    pub(crate) fn plane_rows_bytes(&self, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
         match self {
-            Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
-            Self::Remote { dest, .. } | Self::External { dest, .. } => dest.rows_bytes(rows),
-            Self::Settled { block, .. } => block.rows_bytes(rows),
+            Self::Decoding { decoder, .. } => decoder.plane_rows_bytes(plane, rows),
+            Self::Remote { dest, .. } | Self::External { dest, .. } => {
+                dest.plane_rows_bytes(plane, rows)
+            }
+            Self::Settled { block, .. } => block.plane_rows_bytes(plane, rows),
         }
     }
 
@@ -763,9 +765,25 @@ pub(crate) trait BlockRows {
     /// Rows decoded so far, or `None` when the block is not cached.
     fn watermark(&self, key: &BlockKey) -> Option<u32>;
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec;
-    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8];
-    fn row_bytes(&self, key: &BlockKey, row: u32) -> &[u8] {
-        self.rows_bytes(key, row..row + 1)
+    fn plane_rows_bytes(&self, key: &BlockKey, plane: u16, rows: std::ops::Range<u32>) -> &[u8];
+    fn plane_rows(
+        &self,
+        key: &BlockKey,
+        rows: std::ops::Range<u32>,
+        plane: u16,
+        spec: rg_format::BlockSpec,
+    ) -> rg_kernel::load::BandSamples<'_> {
+        use rg_format::SampleLayout;
+        use rg_kernel::load::BandSamples;
+        let (stride, offset) = match spec.layout {
+            SampleLayout::Interleaved { spp } => (spp, plane),
+            SampleLayout::PlaneSequential { .. } => (1, 0),
+        };
+        BandSamples {
+            bytes: self.plane_rows_bytes(key, plane, rows),
+            stride,
+            plane: offset,
+        }
     }
 }
 
@@ -776,8 +794,8 @@ impl BlockRows for BlockStore {
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
         self[key].state.spec()
     }
-    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8] {
-        self[key].state.rows_bytes(rows)
+    fn plane_rows_bytes(&self, key: &BlockKey, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
+        self[key].state.plane_rows_bytes(plane, rows)
     }
 }
 
@@ -788,8 +806,8 @@ impl BlockRows for Engine {
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
         self.blocks.spec(key)
     }
-    fn rows_bytes(&self, key: &BlockKey, rows: std::ops::Range<u32>) -> &[u8] {
-        self.blocks.rows_bytes(key, rows)
+    fn plane_rows_bytes(&self, key: &BlockKey, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
+        self.blocks.plane_rows_bytes(key, plane, rows)
     }
 }
 

@@ -753,6 +753,8 @@ mod tests {
         use cogzilla_codec::{Compression, PlanarConfig, Predictor};
         use rg_core::ByteOrder;
         rg_plan::PlannedBlock {
+            object: rg_core::ObjectId::ROOT,
+            fill: None,
             key,
             offset: u64::from(key.block_idx) * 10,
             compressed_len: 10,
@@ -760,6 +762,8 @@ mod tests {
                 width: 1,
                 height: 1,
                 sample_type: cogzilla_raster::SampleType::Uint8,
+                layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+                zarr_codec: None,
                 samples_per_pixel: 1,
                 planar_config: PlanarConfig::Chunky,
                 compression: Compression::None,
@@ -822,6 +826,7 @@ mod tests {
                 key.source,
                 0..10,
                 vec![CoalescedBlock {
+                    object: rg_core::ObjectId::ROOT,
                     key,
                     offset: 0,
                     len: 10,
@@ -961,6 +966,7 @@ mod tests {
                 blocks
                     .iter()
                     .map(|&key| CoalescedBlock {
+                        object: rg_core::ObjectId::ROOT,
                         key,
                         offset: u64::from(key.block_idx) * 10,
                         len: 10,
@@ -984,6 +990,7 @@ mod tests {
             .fetches
             .insert(queued, coalesced(30, 30, 40, &keys[3..]));
         engine.pending_actions.push_back(Action::Fetch {
+            object: rg_core::ObjectId::ROOT,
             id: queued,
             source: keys[3].source,
             offset: 30,

@@ -8,7 +8,8 @@ use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{CogIndex, TileLocation};
 use rg_core::{BlockKey, PixelFormat, Rect, SourceId, UnitId};
-use rg_format::{BlockSpec, tile_block_index};
+use rg_format::BlockSpec;
+use rg_format::source::geometry_tile_block_index;
 
 pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
@@ -196,6 +197,9 @@ impl PlannedUnit {
 /// Metadata and exact liveness schedule for one physical source block.
 #[derive(Debug, Clone)]
 pub struct PlannedBlock {
+    pub object: rg_core::ObjectId,
+    /// A missing chunk is materialized locally from its typed fill sample.
+    pub fill: Option<f64>,
     pub key: BlockKey,
     pub offset: u64,
     pub compressed_len: u32,
@@ -548,6 +552,8 @@ impl PlanBuilder {
             touched.entry(key).or_insert(prior);
         }
         let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
+            object: rg_core::ObjectId::ROOT,
+            fill: None,
             key,
             offset,
             compressed_len,
@@ -655,7 +661,8 @@ impl PlanBuilder {
                         binding.band,
                     ));
                 }
-                let Some((block_idx, loc)) = tile_block_index(ifd, tx, ty, binding.band) else {
+                let Some((block_idx, loc)) = geometry_tile_block_index(ifd, tx, ty, binding.band)
+                else {
                     continue;
                 };
                 let TileLocation::Data { offset, len } = loc else {
@@ -917,7 +924,7 @@ impl Plan {
                         for ty in ty0..ty1 {
                             for tx in tx0..tx1 {
                                 let Some((block_idx, loc)) =
-                                    tile_block_index(ifd, tx, ty, binding.band)
+                                    geometry_tile_block_index(ifd, tx, ty, binding.band)
                                 else {
                                     continue;
                                 };

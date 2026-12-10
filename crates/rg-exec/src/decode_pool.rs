@@ -457,6 +457,9 @@ impl Engine {
                 return None;
             }
             let spec = decoder.spec();
+            if spec.zarr_codec.is_some() {
+                return None;
+            }
             let stride = spec.row_stride_bytes().ok()?;
             if stride == 0 || stride > self.decode_pool.slab_bytes {
                 return None;
@@ -562,6 +565,8 @@ mod tests {
             width: 4,
             height: 8,
             sample_type: SampleType::Uint8,
+            layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::None,

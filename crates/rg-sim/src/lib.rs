@@ -141,6 +141,7 @@ impl SimNet {
                         source,
                         offset,
                         len,
+                        ..
                     } => {
                         let file_len = self.files[&source].len() as u64;
                         let end = (offset + len).min(file_len);
@@ -978,3 +979,9 @@ mod pack_tests;
 
 #[cfg(test)]
 mod sentinel2_tests;
+
+#[cfg(test)]
+mod zarr_tests;
+
+#[cfg(test)]
+mod zarr_pack_tests;

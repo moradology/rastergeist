@@ -318,6 +318,7 @@ impl QueryPhase {
 }
 
 pub(crate) struct ActiveQuery {
+    pub(crate) shard_pages: zarr::ShardPages,
     pub(crate) id: QueryId,
     pub(crate) inputs: Vec<InputBinding>,
     pub(crate) program: QueryProgram,
@@ -788,7 +789,7 @@ impl Engine {
         self.detach_query();
         let retry_target = inputs
             .iter()
-            .any(|input| self.sources.packed(input.source))
+            .any(|input| self.sources.packed(input.source) || self.zarr.contains(input.source))
             .then(|| target.clone());
         let mut target = target;
         self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
@@ -806,7 +807,7 @@ impl Engine {
         };
         if needs_sources {
             for inp in &inputs {
-                if !self.sources.is_ready(inp.source) {
+                if !self.sources.is_ready(inp.source) && !self.zarr.contains(inp.source) {
                     self.sources.want_parse(inp.source);
                 }
             }
@@ -845,6 +846,7 @@ impl Engine {
             QueryPhase::Discovering(target)
         };
         self.query = Some(ActiveQuery {
+            shard_pages: BTreeMap::new(),
             id,
             inputs,
             program,
@@ -877,6 +879,10 @@ impl Engine {
                     .iter()
                     .any(|i| self.sources.needs_identity(i.source))
             }) && !self.sources.any_poll_needed()
+                && self
+                    .query
+                    .as_ref()
+                    .is_some_and(|q| q.inputs.iter().all(|i| !self.zarr.discovering(i.source)))
                 && self.query.as_ref().is_some_and(|q| q.phase.is_planning())
             {
                 match self.prepare_plan(1) {
@@ -1037,12 +1043,15 @@ impl Engine {
                     let pb = &plan.blocks[key];
                     missing.push((
                         CoalescedBlock {
+                            object: pb.object,
                             key: *key,
                             offset: pb.offset,
                             len: pb.compressed_len,
                         },
                         pb.spec,
-                        self.cfg.early_stop.then_some(pb.needed_rows),
+                        (self.cfg.early_stop && pb.spec.zarr_codec.is_none())
+                            .then_some(pb.needed_rows),
+                        pb.fill,
                     ));
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
@@ -1058,7 +1067,7 @@ impl Engine {
                 )
             };
 
-            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _)| {
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _, _)| {
                 sum.checked_add(spec.total_decoded_bytes()?)
                     .ok_or(FormatError::BlockTooLarge)
             })?;
@@ -1082,9 +1091,30 @@ impl Engine {
                 }
             }
 
-            for (block, pb_spec, stop_row) in missing {
+            for (block, pb_spec, stop_row, fill) in missing {
                 let alloc_bytes = pb_spec.total_decoded_bytes()?;
                 let buf = self.take_block_buf(alloc_bytes);
+                if let Some(sample) = fill {
+                    let dest = zarr::filled_block(pb_spec, buf, sample)?;
+                    self.tick += 1;
+                    self.decoder_generation += 1;
+                    self.blocks.insert(
+                        block.key,
+                        CachedBlock {
+                            bytes_seen: 0,
+                            last_ingest: 0,
+                            last_touch: self.tick,
+                            generation: self.decoder_generation,
+                            state: BlockState::Settled {
+                                block: dest,
+                                extent: BlockExtent::Full,
+                                allocated_bytes: alloc_bytes,
+                            },
+                        },
+                    );
+                    self.arena.charge(alloc_bytes);
+                    continue;
+                }
                 let jpeg_tables = self
                     .sources
                     .index(block.key.source)

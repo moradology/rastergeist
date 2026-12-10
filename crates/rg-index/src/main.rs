@@ -10,11 +10,13 @@ use std::{
     path::Path,
 };
 mod expression;
+mod geoparquet;
 mod source;
+mod zarr;
 use source::Source;
 
 type Result<T> = std::result::Result<T, Error>;
-const USAGE: &str = "rg-index pack --out FILE [--page-entries 256] [--zstd] INPUT...\nrg-index stats --out FILE [--sketch-bits 5] [--expr name=EXPR --bind red,nir] INPUT\nrg-index verify FILE";
+const USAGE: &str = "rg-index pack --out FILE [--page-entries 256] [--zstd] INPUT...\nrg-index pack --out FILE [--base-url PUBLIC_STORE_URL] STORE.zarr\nrg-index stats --out FILE [--sketch-bits 5] [--expr name=EXPR --bind red,nir] INPUT\nrg-index geoparquet manifest --out FILE INPUT.parquet...\nrg-index verify FILE";
 fn main() {
     if let Err(e) = run() {
         eprintln!("rg-index: {e}");
@@ -43,6 +45,9 @@ fn run() -> Result<()> {
         println!("verified {} bytes", bytes.len());
         return Ok(());
     }
+    if cmd == "geoparquet" && args.next().as_deref() != Some("manifest") {
+        return Err(USAGE.into());
+    }
     let mut expressions = Vec::new();
     let mut bind = None;
     let mut out = None;
@@ -50,8 +55,15 @@ fn run() -> Result<()> {
     let mut page_entries = 256;
     let mut bits = 5;
     let mut zstd = false;
+    let mut base_url = None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--base-url" if cmd == "pack" => {
+                base_url = Some(
+                    args.next()
+                        .ok_or("--base-url requires the public Zarr store URL")?,
+                )
+            }
             "--out" => out = Some(args.next().ok_or("--out requires path")?),
             "--page-entries" if cmd == "pack" => {
                 page_entries = args
@@ -76,8 +88,18 @@ fn run() -> Result<()> {
             _ => inputs.push(a),
         }
     }
+    if base_url.is_some()
+        && !(inputs.len() == 1
+            && (Path::new(&inputs[0]).is_dir()
+                || Path::new(&inputs[0])
+                    .file_name()
+                    .is_some_and(|n| n == "zarr.json")))
+    {
+        return Err("--base-url requires a single local Zarr store".into());
+    }
     let out = out.ok_or(USAGE)?;
     let bytes = match cmd.as_str() {
+        "geoparquet" if !inputs.is_empty() => geoparquet::manifest(&inputs, Path::new(&out))?,
         "pack" if !inputs.is_empty() => {
             let mut entries = Vec::new();
             for input in inputs {
@@ -89,6 +111,17 @@ fn run() -> Result<()> {
                             add_item(&mut entries, &serde_json::from_str(&line)?, base)?;
                         }
                     }
+                } else if Path::new(&input).is_dir() {
+                    entries.extend(zarr::pack(Path::new(&input), base_url.as_deref())?);
+                } else if Path::new(&input)
+                    .file_name()
+                    .is_some_and(|n| n == "zarr.json")
+                {
+                    let root = Path::new(&input)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    entries.extend(zarr::pack(root, base_url.as_deref())?);
                 } else {
                     entries.push(entry(&input)?);
                 }

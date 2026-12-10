@@ -44,6 +44,11 @@
       "types": "./stac/header-pack.d.ts",
       "import": "./stac/header-pack.js",
       "default": "./stac/header-pack.js"
+    },
+    "./stac/geoparquet": {
+      "types": "./stac/geoparquet.d.ts",
+      "import": "./stac/geoparquet.js",
+      "default": "./stac/geoparquet.js"
     }
   },
   "files": [
@@ -80,6 +85,8 @@
     "maplibre/rastergeist-layer.d.ts",
     "maplibre/internals.js",
     "maplibre/internals.d.ts",
+    "stac/geoparquet.js",
+    "stac/geoparquet.d.ts",
     "stac/header-pack.js",
     "stac/header-pack.d.ts",
     "stac/mosaic.js",

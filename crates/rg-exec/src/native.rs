@@ -34,6 +34,7 @@ pub struct NativeRgbQuerySpec {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeStats {
+    pub missing_shards: u64,
     pub units_pruned: u64,
     pub bytes_pruned: u64,
     /// Expression output lanes evaluated by the VM or fused scalar writer.

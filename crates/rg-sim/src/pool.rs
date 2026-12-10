@@ -414,6 +414,7 @@ impl SimPool {
                         source,
                         offset,
                         len,
+                        ..
                     } => {
                         self.stats.local_fetches += 1;
                         self.net

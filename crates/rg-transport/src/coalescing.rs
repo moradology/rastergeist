@@ -74,6 +74,7 @@ pub fn optimize_block_ranges(
         .filter_map(|(i, pair)| {
             let (a, b) = (&pair[0], &pair[1]);
             (a.source == b.source
+                && a.object == b.object
                 && (a.end >= b.start || !crosses_priority(a.source, a.end, b.start)))
             .then(|| (b.start.saturating_sub(a.end), i))
         })

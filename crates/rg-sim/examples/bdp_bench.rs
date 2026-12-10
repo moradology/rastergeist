@@ -119,7 +119,7 @@ impl TimedSimNet {
         loop {
             loop {
                 match engine.poll(WorkBudget::UNLIMITED) {
-                    Action::Fetch { id, source, offset, len } => {
+                    Action::Fetch { id, source, offset, len, .. } => {
                         fetch_timing.insert(id, (self.now_ms, None));
                         let file_len = self.files[&source].len() as u64;
                         let end = (offset + len).min(file_len);

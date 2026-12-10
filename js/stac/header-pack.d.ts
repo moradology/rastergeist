@@ -11,3 +11,13 @@ export declare class HeaderPackClient {
   constructor(url: string, options?: {fetchImpl?: typeof fetch; install?: PackInstaller; trust?: PackTrust});
   read(bbox: readonly [number,number,number,number], options?: {datetime?: string; signal?: AbortSignal; install?: PackInstaller}): Promise<number>;
 }
+export interface EmbeddedHeader {
+  payload: Uint8Array | ArrayBuffer;
+  size: number;
+  validator?: string;
+  lastModified?: string;
+}
+export declare function embeddedHeaderPack(
+  item: { id: string; assets: Record<string, {href: string; [key: string]: unknown}> },
+  assetKey: string, value: EmbeddedHeader | Uint8Array | ArrayBuffer,
+): Uint8Array | undefined;

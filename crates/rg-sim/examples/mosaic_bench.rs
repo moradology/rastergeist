@@ -618,6 +618,7 @@ fn run(
                     source,
                     offset,
                     len,
+                    ..
                 } => {
                     if mosaic && !tiles.is_empty() {
                         let sid = fixtures.iter().position(|f| f.source_id == source).unwrap();
@@ -737,7 +738,9 @@ fn run(
                 Action::Idle => assert!(link.step_one(engine).unwrap(), "deadlock"),
                 Action::ProvisionalStretch { .. } | Action::Yield => continue,
                 Action::Failed { err, .. } => panic!("mosaic bench: {err}"),
-                Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => unreachable!(),
+                Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+                    unreachable!()
+                }
             }
             if coarse_at.is_none() {
                 for &sid in &metrics.scenes {
@@ -979,6 +982,7 @@ mod tests {
                     source,
                     offset,
                     len,
+                    ..
                 } => {
                     assert!(live.insert(id, (source, offset, len)).is_none());
                     assert!(live.len() <= CAP);
@@ -1126,9 +1130,8 @@ mod tests {
                 continue;
             }
             for tri in mesh.indices.chunks_exact(3) {
-                let v = [tri[0], tri[1], tri[2]].map(|idx| {
-                    mesh.position(mesh.vertices[usize::from(idx)])
-                });
+                let v = [tri[0], tri[1], tri[2]]
+                    .map(|idx| mesh.position(mesh.vertices[usize::from(idx)]));
                 let range = |d: usize| {
                     let lo = v.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min);
                     let hi = v.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max);

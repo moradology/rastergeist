@@ -1,0 +1,844 @@
+//! Resolve the visible part of a Zarr chunk directory before data admission.
+//! The geometry plan uses the same tile footprints as TIFF. No shard offset
+//! escapes this module until its index and object extent have been checked.
+use super::*;
+use rg_core::ObjectId;
+use rg_format::{BlockLocation, BlockSpec, ZarrIndex};
+use std::ops::Range;
+
+const JSON_LIMIT: u64 = 4 * 1024 * 1024;
+
+pub(super) type ShardPages = BTreeMap<(SourceId, ObjectId), Vec<BlockKey>>;
+
+#[derive(Default)]
+struct Discovery {
+    group: Vec<u8>,
+    paths: Vec<String>,
+    levels: BTreeMap<String, Vec<u8>>,
+}
+
+impl Discovery {
+    fn next(&self) -> Option<ObjectId> {
+        if self.group.is_empty() {
+            return Some(ObjectId::ROOT);
+        }
+        self.paths
+            .iter()
+            .position(|p| !self.levels.contains_key(p))
+            .map(|i| ObjectId(i as u32 + 1))
+    }
+    fn key(&self, object: ObjectId) -> Option<String> {
+        if object == ObjectId::ROOT {
+            Some("zarr.json".into())
+        } else {
+            Some(format!(
+                "{}/zarr.json",
+                self.paths.get(object.0 as usize - 1)?
+            ))
+        }
+    }
+}
+
+struct PackedObject {
+    bytes: Vec<u8>,
+    offset: u64,
+    size: u64,
+    validator: Option<String>,
+    trust: PackTrust,
+}
+
+#[derive(Default)]
+struct ObjectMeta {
+    size: Option<u64>,
+    validator: Option<String>,
+    require_validator: bool,
+    packed: bool,
+    pending_prefix: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(super) struct ZarrSources {
+    loading: BTreeMap<SourceId, Discovery>,
+    bases: BTreeMap<SourceId, String>,
+    documents: BTreeMap<(SourceId, String), PackedObject>,
+    snapshots: BTreeMap<String, PackedObject>,
+    pub(super) ready: BTreeMap<SourceId, ZarrIndex>,
+    objects: BTreeMap<(SourceId, ObjectId), ObjectMeta>,
+}
+
+impl ZarrSources {
+    pub(super) fn contains(&self, source: SourceId) -> bool {
+        self.loading.contains_key(&source) || self.ready.contains_key(&source)
+    }
+    pub(super) fn discovering(&self, source: SourceId) -> bool {
+        self.loading.contains_key(&source)
+    }
+    pub(super) fn remove(&mut self, source: SourceId) {
+        self.bases.remove(&source);
+        self.documents.retain(|(s, _), _| *s != source);
+        self.loading.remove(&source);
+        self.ready.remove(&source);
+        self.objects.retain(|(s, _), _| *s != source);
+    }
+    pub(super) fn bind_geometry(
+        &self,
+        plan: &mut Plan,
+        pages: &mut ShardPages,
+        format: PixelFormat,
+        budget: usize,
+    ) -> Result<(), PlanError> {
+        if self.ready.is_empty()
+            || !plan
+                .blocks
+                .keys()
+                .any(|k| self.ready.contains_key(&k.source))
+        {
+            return Ok(());
+        }
+        let geometry_blocks = std::mem::take(&mut plan.blocks);
+        plan.block_to_units.clear();
+        for unit in &mut plan.units {
+            for dep in &mut unit.deps {
+                let k = dep.block;
+                if let Some(index) = self.ready.get(&k.source) {
+                    let level = &index.geometry().ifds[k.ifd as usize];
+                    let band = match level.planar_config {
+                        cogzilla_tiff::PlanarConfig::Planar => {
+                            (k.block_idx / (level.tiles_across * level.tiles_down)) as u16
+                        }
+                        cogzilla_tiff::PlanarConfig::Chunky => dep.band_offset,
+                    };
+                    dep.band_offset = index
+                        .plane_for(k.ifd, band)
+                        .ok_or(PlanError::InvalidBand(k.source, k.ifd, band))?;
+                    dep.block.block_idx = index
+                        .physical_block(k.ifd, k.block_idx)
+                        .ok_or(PlanError::InvalidNativeTile("invalid Zarr chunk"))?;
+                }
+                let pb = plan.blocks.entry(dep.block).or_insert_with(|| {
+                    let block = &geometry_blocks[&k];
+                    rg_plan::PlannedBlock {
+                        key: dep.block,
+                        object: block.object,
+                        offset: block.offset,
+                        compressed_len: block.compressed_len,
+                        spec: block.spec,
+                        needed_rows: block.needed_rows,
+                        fill: block.fill,
+                        total_uses: 0,
+                        use_positions: Vec::new(),
+                    }
+                });
+                if pb.use_positions.last() != Some(&unit.order_idx) {
+                    pb.use_positions.push(unit.order_idx);
+                    pb.total_uses += 1;
+                    plan.block_to_units
+                        .entry(dep.block)
+                        .or_default()
+                        .push(unit.id);
+                }
+            }
+        }
+        for (key, pb) in &mut plan.blocks {
+            let Some(index) = self.ready.get(&key.source) else {
+                continue;
+            };
+            let physical = key.block_idx;
+            pb.spec = index
+                .block_spec(key.ifd, physical, None)
+                .ok_or(PlanError::InvalidNativeTile("invalid Zarr chunk spec"))?;
+            // All Zarr codecs publish complete chunks. This is especially important
+            // for checksummed chunks and for planes which appear late in file order.
+            pb.needed_rows = pb.spec.height;
+            let loc = index
+                .block_by_index(key.ifd, physical)
+                .ok_or(PlanError::InvalidNativeTile("invalid Zarr location"))?;
+            if let BlockLocation::Unresolved { object, .. } = loc {
+                pb.object = object;
+                pb.compressed_len = 0;
+                pages.entry((key.source, object)).or_default().push(*key);
+            } else {
+                bind_location(pb, loc)?;
+            }
+        }
+        // A physical chunk can hold several logical bands. Recheck the true
+        // admission footprint after replacing the geometry-only descriptors.
+        for unit in &plan.units {
+            let needed = unit
+                .block_keys()
+                .iter()
+                .try_fold(unit.output_bytes(format), |n, k| {
+                    plan.blocks[k]
+                        .spec
+                        .total_decoded_bytes()
+                        .ok()
+                        .and_then(|size| n.checked_add(size))
+                });
+            if needed.is_none_or(|size| size > budget) {
+                return Err(PlanError::BudgetInfeasible {
+                    needed: needed.unwrap_or(usize::MAX),
+                    budget,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bind_location(pb: &mut rg_plan::PlannedBlock, loc: BlockLocation) -> Result<(), PlanError> {
+    match loc {
+        BlockLocation::Data {
+            object,
+            offset,
+            len,
+        } => {
+            pb.object = object;
+            pb.offset = offset;
+            pb.compressed_len = len;
+        }
+        BlockLocation::Fill { value } => {
+            pb.fill = Some(value.ok_or(PlanError::InvalidNativeTile(
+                "Zarr chunk lacks its fill sample",
+            ))?);
+            pb.offset = 0;
+            pb.compressed_len = 0;
+        }
+        BlockLocation::Unresolved { .. } => {
+            return Err(PlanError::InvalidNativeTile(
+                "Zarr index did not resolve chunk",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn filled_block(
+    spec: BlockSpec,
+    mut buf: Vec<u8>,
+    value: f64,
+) -> Result<DecodedBlock, FormatError> {
+    use rg_core::{ByteOrder, SampleType};
+    let bits = match spec.sample_type {
+        SampleType::Uint8 => u64::from(value as u8),
+        SampleType::Int8 => u64::from(value as i8 as u8),
+        SampleType::Uint16 => u64::from(value as u16),
+        SampleType::Int16 => u64::from(value as i16 as u16),
+        SampleType::Uint32 => u64::from(value as u32),
+        SampleType::Int32 => u64::from(value as i32 as u32),
+        SampleType::Float32 => u64::from((value as f32).to_bits()),
+        SampleType::Float64 => value.to_bits(),
+        _ => return Err(FormatError::FailedBlock),
+    };
+    let n = spec.bytes_per_sample();
+    let mut sample = bits.to_le_bytes();
+    if spec.byte_order == ByteOrder::Big {
+        sample[..n].reverse();
+    }
+    buf.resize(spec.total_decoded_bytes()?, 0);
+    for dest in buf.chunks_exact_mut(n) {
+        dest.copy_from_slice(&sample[..n]);
+    }
+    Ok(DecodedBlock {
+        spec,
+        buf,
+        stride: spec.row_stride_bytes()?,
+        height: spec.height,
+        rows: spec.height,
+    })
+}
+
+impl Engine {
+    /// Declare a live array or multiscales group before submitting its first query.
+    pub fn declare_zarr(&mut self, source: SourceId) {
+        if !self.sources.is_ready(source) {
+            self.zarr.loading.entry(source).or_default();
+        }
+    }
+    /// Associate stable catalog URLs with range snapshots even when the host
+    /// resolves a signed href or installs metadata and indices on different pages.
+    pub fn declare_zarr_url(&mut self, source: SourceId, base: &str) {
+        self.declare_zarr(source);
+        self.zarr.bases.insert(
+            source,
+            base.split(['?', '#'])
+                .next()
+                .unwrap_or(base)
+                .trim_end_matches('/')
+                .to_owned(),
+        );
+    }
+
+    pub fn offer_zarr_document(
+        &mut self,
+        source: SourceId,
+        key: &str,
+        bytes: Vec<u8>,
+        validator: Option<String>,
+        trust: PackTrust,
+    ) -> bool {
+        if bytes.len() as u64 > JSON_LIMIT
+            || self.sources.is_ready(source)
+            || trust == PackTrust::Verified && validator.is_none()
+        {
+            return false;
+        }
+        self.zarr.documents.insert(
+            (source, key.to_owned()),
+            PackedObject {
+                size: bytes.len() as u64,
+                bytes,
+                offset: 0,
+                validator,
+                trust,
+            },
+        );
+        true
+    }
+    pub fn offer_zarr_shard_snapshot(
+        &mut self,
+        url: &str,
+        size: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+        validator: Option<String>,
+        trust: PackTrust,
+    ) -> bool {
+        if trust == PackTrust::Verified && validator.is_none() {
+            return false;
+        }
+        let url = url.split(['?', '#']).next().unwrap_or(url);
+        self.zarr.snapshots.insert(
+            url.to_owned(),
+            PackedObject {
+                size,
+                offset,
+                bytes,
+                validator,
+                trust,
+            },
+        );
+        true
+    }
+    pub fn register_index(&mut self, source: SourceId, index: rg_format::SourceIndex) {
+        match index {
+            rg_format::SourceIndex::Tiff(index) => self.register_source_index(source, index),
+            rg_format::SourceIndex::Zarr(index) => self.register_zarr_source(source, index),
+        }
+    }
+
+    pub fn register_zarr_source(&mut self, source: SourceId, index: ZarrIndex) {
+        self.zarr.loading.remove(&source);
+        if self.zarr.ready.remove(&source).is_some() {
+            self.zarr.objects.retain(|(id, _), _| *id != source);
+        }
+        self.zarr.documents.retain(|(id, _), _| *id != source);
+        if self.sources.install(source, index.geometry().clone()) {
+            self.source_replaced(source);
+        }
+        self.zarr.ready.insert(source, index);
+    }
+    pub fn object_key(&self, source: SourceId, object: ObjectId) -> Option<String> {
+        if let Some(state) = self.zarr.loading.get(&source) {
+            return state.key(object);
+        }
+        self.zarr.ready.get(&source)?.object_key(object)
+    }
+    pub fn set_object_size(&mut self, source: SourceId, object: ObjectId, size: u64) {
+        self.zarr.objects.entry((source, object)).or_default().size = Some(size);
+    }
+
+    /// Replays a bounded range snapshot against the index location declared by
+    /// the array. Both ends must match, even for a checksum-free index.
+    fn install_zarr_shard_snapshot(
+        &mut self,
+        source: SourceId,
+        key: &str,
+        size: u64,
+        offset: u64,
+        bytes: &[u8],
+        validator: Option<String>,
+        trust: PackTrust,
+    ) -> bool {
+        if trust == PackTrust::Verified && validator.is_none() {
+            return false;
+        }
+        let Some(index) = self.zarr.ready.get_mut(&source) else {
+            return false;
+        };
+        let Some(object) = index.object_for_key(key) else {
+            return false;
+        };
+        let Ok(expected) = index.index_range(object, size) else {
+            return false;
+        };
+        if offset != expected.start
+            || bytes.len() as u64 != expected.end - expected.start
+            || index.install_shard(object, size, bytes).is_err()
+        {
+            return false;
+        }
+        self.zarr.objects.insert(
+            (source, object),
+            ObjectMeta {
+                size: Some(size),
+                validator,
+                packed: true,
+                pending_prefix: None,
+                require_validator: trust == PackTrust::Verified,
+            },
+        );
+        true
+    }
+
+    fn issue_zarr_metadata(
+        &mut self,
+        source: SourceId,
+        object: ObjectId,
+        range: Range<u64>,
+    ) -> Action {
+        self.preempt_drain_for(source);
+        let id = self.alloc_fetch_id();
+        let fetch = Fetch::object_metadata(source, object, range.clone());
+        self.fetches.insert(id, fetch);
+        self.pending_actions.push_back(Action::Fetch {
+            id,
+            source,
+            object,
+            offset: range.start,
+            len: range.end - range.start,
+        });
+        self.pending_actions
+            .pop_front()
+            .expect("queued metadata request")
+    }
+
+    pub(super) fn poll_zarr_metadata(&mut self) -> Option<Action> {
+        let q = self.query.as_ref()?;
+        if self.zarr.loading.is_empty() {
+            return None;
+        }
+        let mut awaiting = false;
+        for input in &q.inputs {
+            let source = input.source;
+            let Some(state) = self.zarr.loading.get(&source) else {
+                continue;
+            };
+            awaiting = true;
+            if self.fetches.values().any(|f| f.source == source)
+                || !self.budget().can_dispatch(self.network.origin(source))
+            {
+                continue;
+            }
+            if let Some(object) = state.next() {
+                let key = (source, state.key(object)?);
+                if let Some(snapshot) = self.zarr.documents.get(&key) {
+                    if snapshot.trust == PackTrust::Verified {
+                        return Some(self.issue_zarr_metadata(source, object, 0..0));
+                    }
+                    let doc = self.zarr.documents.remove(&key)?;
+                    // A cache entry can be corrupt even when its outer RGPK CRC matches.
+                    self.replay_document(source, object, doc);
+                    return Some(Action::Yield);
+                }
+                return Some(self.issue_zarr_metadata(source, object, 0..JSON_LIMIT));
+            }
+        }
+        awaiting.then_some(Action::Idle)
+    }
+
+    pub(super) fn poll_zarr_pages(&mut self) -> Option<Action> {
+        if self.query.as_ref()?.shard_pages.is_empty() {
+            return None;
+        }
+        let budget = self.budget();
+        let pending = self
+            .query
+            .as_ref()?
+            .shard_pages
+            .keys()
+            .copied()
+            .find(|&(source, object)| {
+                !self
+                    .fetches
+                    .values()
+                    .any(|f| f.source == source && f.object == object)
+                    && budget.can_dispatch(self.network.origin(source))
+            });
+        if let Some((source, object)) = pending {
+            let index = &self.zarr.ready[&source];
+            if let Some(base) = self.zarr.bases.get(&source)
+                && let Some(key) = index.object_key(object)
+                && let Some(snap) = self.zarr.snapshots.remove(&format!("{base}/{key}"))
+                && self.install_zarr_shard_snapshot(
+                    source,
+                    &key,
+                    snap.size,
+                    snap.offset,
+                    &snap.bytes,
+                    snap.validator,
+                    snap.trust,
+                )
+            {
+                // A verified all-fill plan may perform no data reads at all.
+                // Verify its shard identity before allowing those samples to paint.
+                let must_confirm = snap.trust == PackTrust::Verified
+                    && self.query.as_ref()?.shard_pages[&(source, object)]
+                        .iter()
+                        .any(|k| {
+                            matches!(
+                                self.zarr.ready[&source].block_by_index(k.ifd, k.block_idx),
+                                Some(BlockLocation::Fill { .. })
+                            )
+                        });
+                if must_confirm {
+                    return Some(self.issue_zarr_metadata(source, object, 0..0));
+                }
+                if let Err(e) = self.resolve_page(source, object) {
+                    return Some(self.fail_query(e));
+                }
+                return Some(Action::Yield);
+            }
+            let waiting_size = self
+                .zarr
+                .objects
+                .get(&(source, object))
+                .is_some_and(|m| m.pending_prefix.is_some());
+            let size = self
+                .zarr
+                .objects
+                .get(&(source, object))
+                .and_then(|m| m.size);
+            let range = match size {
+                None if waiting_size => 0..0,
+                None => 0..u64::from(self.zarr.ready[&source].index_prefix(object).unwrap_or(0)), // HEAD for an unknown end index.
+                Some(size) => match self.zarr.ready[&source].index_range(object, size) {
+                    Ok(r) if r.is_empty() => {
+                        if let Err(e) = self.install_visible_index(source, object, size, &[]) {
+                            return Some(self.fail_query(e));
+                        }
+                        return Some(Action::Yield);
+                    }
+                    Ok(r) => r,
+                    Err(e) => return Some(self.fail_query(e.into())),
+                },
+            };
+            return Some(self.issue_zarr_metadata(source, object, range));
+        }
+        (!self.query.as_ref()?.shard_pages.is_empty()).then_some(Action::Idle)
+    }
+
+    fn resolve_page(&mut self, source: SourceId, object: ObjectId) -> Result<(), ExecError> {
+        let Some(q) = &mut self.query else {
+            return Ok(());
+        };
+        let Some(keys) = q.shard_pages.remove(&(source, object)) else {
+            return Ok(());
+        };
+        let Some(run) = q.phase.run_mut() else {
+            return Ok(());
+        };
+        let index = &self.zarr.ready[&source];
+        for key in keys {
+            let loc = index
+                .block_by_index(key.ifd, key.block_idx)
+                .ok_or(FormatError::FailedBlock)?;
+            let pb = run
+                .plan
+                .blocks
+                .get_mut(&key)
+                .ok_or(FormatError::FailedBlock)?;
+            bind_location(pb, loc)?;
+            q.stats.total_planned_block_bytes += u64::from(pb.compressed_len);
+            if let Some(sim) = &mut q.stats.min_sim {
+                sim.total_compressed_bytes += u64::from(pb.compressed_len);
+            }
+        }
+        Ok(())
+    }
+    fn install_visible_index(
+        &mut self,
+        source: SourceId,
+        object: ObjectId,
+        size: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        self.zarr
+            .ready
+            .get_mut(&source)
+            .ok_or(FormatError::FailedBlock)?
+            .install_shard(object, size, bytes)?;
+        self.resolve_page(source, object)
+    }
+    pub(super) fn zarr_response_begin(
+        &mut self,
+        id: FetchId,
+        source: SourceId,
+        meta: &ResponseMeta,
+    ) -> Result<(), ExecError> {
+        let f = &self.fetches[&id];
+        let object = f.object;
+        let loading = self.zarr.loading.contains_key(&source);
+        let head = f.range.is_empty() && f.is_metadata();
+        if head && loading {
+            let key = (
+                source,
+                self.zarr.loading[&source]
+                    .key(object)
+                    .ok_or(FormatError::FailedBlock)?,
+            );
+            let matches = self.zarr.documents.get(&key).is_some_and(|doc| {
+                meta.status == 200
+                    && meta.content_length.or(meta.complete_length) == Some(doc.size)
+                    && doc.validator.is_some()
+                    && doc.validator == meta.validator
+            });
+            if !matches {
+                self.zarr.documents.remove(&key);
+            }
+            self.fetches.mark_streaming(id);
+            return Ok(());
+        }
+        if !loading && meta.status == 404 {
+            let was_data = !f.is_metadata();
+            self.zarr
+                .ready
+                .get_mut(&source)
+                .ok_or(FormatError::FailedBlock)?
+                .mark_missing(object)?;
+            if was_data {
+                // A replayed index (or a shard removed after its index GET)
+                // can be the first place the runtime learns this object is absent.
+                self.restart_zarr_query(source)?;
+            } else {
+                self.fetches.remove(&id);
+                self.resolve_page(source, object)?;
+            }
+            self.native_stats.missing_shards += 1;
+            if let Some(q) = &mut self.query {
+                q.stats.missing_shards += 1;
+            }
+            return Ok(());
+        }
+        let size = if head {
+            if meta.status != 200 {
+                return Err(ExecError::RangeContract(
+                    id,
+                    format!("expected HTTP 200 for shard HEAD, got {}", meta.status),
+                ));
+            }
+            Some(
+                meta.content_length
+                    .or(meta.complete_length)
+                    .ok_or_else(|| {
+                        ExecError::RangeContract(id, "shard HEAD did not expose its size".into())
+                    })?,
+            )
+        } else {
+            meta.complete_length
+        };
+        if !loading {
+            let obj = self.zarr.objects.entry((source, object)).or_default();
+            if obj.packed && meta.status == 416
+                || obj.size.zip(size).is_some_and(|(a, b)| a != b)
+                || obj
+                    .validator
+                    .as_ref()
+                    .zip(meta.validator.as_ref())
+                    .is_some_and(|(a, b)| a != b)
+                || obj.require_validator && meta.validator.is_none()
+            {
+                if obj.packed {
+                    self.zarr
+                        .ready
+                        .get_mut(&source)
+                        .ok_or(FormatError::FailedBlock)?
+                        .forget_shard(object);
+                    self.zarr.objects.remove(&(source, object));
+                    self.restart_zarr_query(source)?;
+                    return Ok(());
+                }
+                return Err(ExecError::RangeContract(
+                    id,
+                    "Zarr shard validator or size changed".into(),
+                ));
+            }
+            if obj.size.is_none() {
+                obj.size = size;
+            }
+            if obj.validator.is_none() {
+                obj.validator.clone_from(&meta.validator);
+            }
+        } else if size.is_some_and(|s| s > JSON_LIMIT) {
+            return Err(ExecError::Format(FormatError::BlockTooLarge));
+        }
+        if head {
+            self.fetches.mark_streaming(id);
+        } else {
+            self.fetches
+                .response_begin(id, meta, |_, _| Ok(()))
+                .map_err(|e| ExecError::RangeContract(id, e.0))?;
+        }
+        self.network.begin(id, source);
+        Ok(())
+    }
+    fn restart_zarr_query(&mut self, source: SourceId) -> Result<(), ExecError> {
+        let Some(q) = self.query.as_mut() else {
+            self.invalidate_source_state(source);
+            return Ok(());
+        };
+        if !q.inputs.iter().any(|i| i.source == source) {
+            self.invalidate_source_state(source);
+            return Ok(());
+        }
+        let prior_missing = q.stats.missing_shards;
+        let target = q.retry_target.take().ok_or(ExecError::DecodeProtocol(
+            "shard changed during live replay",
+        ))?;
+        let (id, inputs, program, output, resample) = (
+            q.id,
+            q.inputs.clone(),
+            q.program.clone(),
+            q.output.clone(),
+            q.resample,
+        );
+        self.invalidate_source_state(source);
+        self.start_query_with_id(id, inputs, program, output, resample, target);
+        self.native_stats.missing_shards = prior_missing;
+        if let Some(q) = &mut self.query {
+            q.stats.missing_shards = prior_missing;
+        }
+        Ok(())
+    }
+
+    fn replay_document(&mut self, source: SourceId, object: ObjectId, doc: PackedObject) {
+        if self
+            .finish_zarr_metadata(source, object, 0..doc.size, doc.bytes)
+            .is_err()
+        {
+            self.zarr.loading.insert(source, Discovery::default());
+            self.zarr.documents.retain(|(id, _), _| *id != source);
+        }
+    }
+    pub(super) fn finish_zarr_metadata(
+        &mut self,
+        source: SourceId,
+        object: ObjectId,
+        range: Range<u64>,
+        buf: Vec<u8>,
+    ) -> Result<(), ExecError> {
+        if let Some(state) = self.zarr.loading.get_mut(&source) {
+            let buf = if range.is_empty() {
+                let key = (source, state.key(object).ok_or(FormatError::FailedBlock)?);
+                let Some(doc) = self.zarr.documents.remove(&key) else {
+                    return Ok(());
+                };
+                // A stale or malformed packed document is retried through a live range.
+                self.replay_document(source, object, doc);
+                return Ok(());
+            } else {
+                buf
+            };
+            if object == ObjectId::ROOT {
+                match ZarrIndex::parse(&buf) {
+                    Ok(index) => {
+                        self.register_zarr_source(source, index);
+                        return Ok(());
+                    }
+                    Err(array_error) => {
+                        let Ok(paths) = ZarrIndex::dataset_paths(&buf) else {
+                            return Err(array_error.into());
+                        };
+                        if paths.is_empty() {
+                            return Err(array_error.into());
+                        }
+                        state.group = buf;
+                        state.paths = paths;
+                    }
+                }
+            } else {
+                let key = state
+                    .paths
+                    .get(object.0 as usize - 1)
+                    .ok_or(FormatError::FailedBlock)?
+                    .clone();
+                state.levels.insert(key, buf);
+                if state.next().is_none() {
+                    match ZarrIndex::multiscale(&state.group, &state.levels) {
+                        Ok(index) => self.register_zarr_source(source, index),
+                        Err(e) => {
+                            *state = Discovery::default();
+                            return Err(e.into());
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let meta = self.zarr.objects.entry((source, object)).or_default();
+        let Some(size) = meta.size else {
+            if range.is_empty() {
+                return Err(ExecError::DecodeProtocol("Zarr shard size unavailable"));
+            }
+            // Content-Range is not always exposed to cross-origin clients. Keep the
+            // prefix and confirm its extent with a simple HEAD before parsing offsets.
+            meta.pending_prefix = Some(buf);
+            return Ok(());
+        };
+        if range.is_empty() {
+            if let Some(prefix) = meta.pending_prefix.take() {
+                return self.install_visible_index(source, object, size, &prefix);
+            }
+            if meta.packed {
+                self.resolve_page(source, object)?;
+            }
+            return Ok(());
+        }
+        self.install_visible_index(source, object, size, &buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_band_chunks_share_one_decoder_and_count_once_per_unit() {
+        let index = ZarrIndex::parse(br#"{
+            "zarr_format":3, "node_type":"array", "data_type":"uint16",
+            "shape":[4,2,3], "dimension_names":["band","y","x"], "fill_value":0,
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2,3]}},
+            "chunk_key_encoding":{"name":"v2"}, "codecs":[{"name":"bytes","configuration":{"endian":"little"}}]
+        }"#).unwrap();
+        let source = SourceId(1);
+        let inputs = [2, 3].map(|band| rg_georef::ResolvedBinding {
+            source,
+            ifd: 0,
+            band,
+        });
+        let mut plan = Plan::build(
+            &BTreeMap::from([(source, index.geometry().clone())]),
+            &inputs,
+            Rect::new(0, 0, 3, 2),
+            1,
+            256,
+        )
+        .unwrap();
+        let mut metadata = ZarrSources::default();
+        metadata.ready.insert(source, index);
+        let mut pages = ShardPages::new();
+        metadata
+            .bind_geometry(&mut plan, &mut pages, PixelFormat::Rgba8, 256)
+            .unwrap();
+        assert_eq!(plan.blocks.len(), 1);
+        let block = plan.blocks.values().next().unwrap();
+        assert_eq!(block.key.block_idx, 1);
+        assert_eq!(block.spec.total_decoded_bytes().unwrap(), 24);
+        assert_eq!(block.use_positions, [0, 1]);
+        assert_eq!(block.total_uses, 2);
+        for unit in &plan.units {
+            assert_eq!(unit.deps.len(), 2);
+            assert_eq!(unit.deps[0].block, unit.deps[1].block);
+            assert_eq!((unit.deps[0].band_offset, unit.deps[1].band_offset), (0, 1));
+        }
+    }
+}

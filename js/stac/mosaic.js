@@ -546,7 +546,7 @@ function dedupeWithinGridCells(bestFirst, sortBy, metaOf) {
  * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
  * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
  */
-function parseDatetimeInterval(value) {
+export function parseDatetimeInterval(value) {
     const parts = value.trim().split("/");
     if (parts.length > 2)
         return null;
@@ -562,6 +562,18 @@ function parseDatetimeInterval(value) {
     if (Number.isNaN(start) || Number.isNaN(end) || start > end)
         return null;
     return [start, end];
+}
+/** Shared bbox, acquisition-interval and cloud semantics for cached and static catalog rows. */
+function matchesCoverage(meta, views, cap, interval) {
+    return (!views || meta.boundsParts3857.some((b) => views.some((v) => bboxesIntersect(b, v))))
+        && (cap === undefined || (meta.cloud !== null && meta.cloud <= cap))
+        && (!interval || (meta.timeStart !== null && meta.timeEnd !== null
+            && meta.timeEnd >= interval[0] && meta.timeStart <= interval[1]));
+}
+export function stacRowMatcher(bbox, datetime, cloudCap) {
+    const views = bbox ? bboxPartsTo3857(bbox) : undefined;
+    const interval = datetime ? parseDatetimeInterval(datetime) : null;
+    return (item) => matchesCoverage(computeItemMeta(item), views, cloudCap, interval);
 }
 /** A lookup that memoizes `computeItemMeta` for the lifetime of one call. */
 function perCallMeta() {
@@ -1166,6 +1178,7 @@ const MAX_ASSESSED = 16;
 export class LazyStacCatalog {
     backend;
     pack;
+    embeddedHeaders;
     collections;
     limit;
     baseQuery;
@@ -1209,6 +1222,7 @@ export class LazyStacCatalog {
     get evictedItems() { return this.evictionCount; }
     constructor(opts = {}) {
         this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
+        this.embeddedHeaders = opts.installHeaderPack ? { installHeaderPack: opts.installHeaderPack, packTrust: opts.packTrust } : {};
         const packUrl = discoverHeaderPack(opts.headerPack, opts.collection);
         if (packUrl && opts.installHeaderPack)
             this.pack = new HeaderPackClient(packUrl, {
@@ -1631,16 +1645,8 @@ export class LazyStacCatalog {
         const interval = query.datetime !== undefined ? parseDatetimeInterval(query.datetime) : null;
         const hits = [];
         for (const entry of this.itemsById.values()) {
-            const parts = entry.meta.boundsParts3857;
-            if (!parts.length || !parts.some((b) => views.some((v) => bboxesIntersect(b, v))))
+            if (!matchesCoverage(entry.meta, views, cap, interval))
                 continue;
-            const meta = entry.meta;
-            if (cap !== undefined && (meta.cloud === null || meta.cloud > cap))
-                continue;
-            if (interval &&
-                (meta.timeStart === null || meta.timeEnd === null || meta.timeEnd < interval[0] || meta.timeStart > interval[1])) {
-                continue;
-            }
             hits.push(entry);
         }
         // LRU touch after the scan: re-inserting during iteration would revisit entries.
@@ -1845,7 +1851,7 @@ export class LazyStacCatalog {
             signal.addEventListener("abort", onAbort, { once: true });
         });
         try {
-            const collection = await Promise.race([this.backend.search(req, { signal }), aborted]);
+            const collection = await Promise.race([this.backend.search(req, { ...this.embeddedHeaders, signal }), aborted]);
             if (signal.aborted)
                 throw signal.reason;
             this.requestsMade++;

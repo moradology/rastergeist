@@ -211,9 +211,6 @@ impl Session {
                 for entry in page.entries() {
                     let mut install = || {
                         let entry = entry.ok()?;
-                        if entry.format != 1 {
-                            return None;
-                        }
                         // Packed timestamps are seconds. Live response validators and RGBS
                         // both use the canonical HTTP Last-Modified header.
                         let modified = (1..253_402_300_800)
@@ -239,6 +236,40 @@ impl Session {
                         }
                         let payload = entry.payload().ok()?;
                         let sections = entry.sections(&payload).ok()?;
+                        match entry.format {
+                            2 => {
+                                let (key, json) = sections.zarr_json?;
+                                let url = entry.url.split(['?', '#']).next()?;
+                                let base = url.strip_suffix(key)?.strip_suffix('/')?;
+                                let id = self.registry.pack_source(base);
+                                self.engine.declare_zarr_url(id, base);
+                                return self
+                                    .engine
+                                    .offer_zarr_document(id, key, json.to_vec(), validator, trust)
+                                    .then_some(InstallStatus::Installed);
+                            }
+                            3 => {
+                                let snapshot = sections.snapshot?;
+                                let mut ranges = snapshot.chunks();
+                                let (off, bytes) = ranges.next()?;
+                                if ranges.next().is_some() {
+                                    return None;
+                                }
+                                return self
+                                    .engine
+                                    .offer_zarr_shard_snapshot(
+                                        entry.url,
+                                        entry.object_size,
+                                        off,
+                                        bytes.to_vec(),
+                                        validator,
+                                        trust,
+                                    )
+                                    .then_some(InstallStatus::Installed);
+                            }
+                            1 => {}
+                            _ => return None,
+                        }
                         let snapshot = sections.snapshot?;
                         let id = self.registry.pack_source(entry.url);
                         let status = self.engine.install_pack_snapshot(
@@ -591,7 +622,20 @@ impl Session {
             }
 
             Cmd::ResolveSource { url, revision } => {
-                let id = self.registry.source(&url, &revision);
+                let path = url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&url)
+                    .trim_end_matches('/');
+                let is_zarr = path.ends_with(".zarr") || path.ends_with("/zarr.json");
+                let id = if is_zarr {
+                    let base = crate::registry::zarr_base(&url);
+                    let id = self.registry.source(&base, &revision);
+                    self.engine.declare_zarr_url(id, &base);
+                    id
+                } else {
+                    self.registry.source(&url, &revision)
+                };
                 return vec![Event::Reply(Reply::Source(id))];
             }
             Cmd::ResolveOrigin(origin) => {
@@ -1050,18 +1094,25 @@ impl Session {
             Action::Fetch {
                 id,
                 source,
+                object,
                 offset,
                 len,
-            } => PollRecord {
-                tag: PollTag::Fetch,
-                query: self.query_hint(),
-                payload: Payload::Fetch {
-                    id: id.0,
-                    source: source.0,
-                    offset,
-                    len,
-                },
-            },
+            } => {
+                let source = match self.engine.object_key(source, object) {
+                    Some(key) => self.registry.object(source, &key).unwrap_or(source),
+                    None => source,
+                };
+                PollRecord {
+                    tag: PollTag::Fetch,
+                    query: self.query_hint(),
+                    payload: Payload::Fetch {
+                        id: id.0,
+                        source: source.0,
+                        offset,
+                        len,
+                    },
+                }
+            }
             Action::Cancel { id } => PollRecord {
                 tag: PollTag::CancelFetch,
                 query: self.query_hint(),
@@ -1290,9 +1341,9 @@ impl Session {
         self.engine.completed_native_tiles().collect()
     }
 
-    /// The twelve live `NativeStats` counters in declaration order (`None` unless `query` is
+    /// The live `NativeStats` counters in declaration order (`None` unless `query` is
     /// the latest submitted query).
-    pub fn native_stats(&self, query: QueryId) -> Option<[u64; 12]> {
+    pub fn native_stats(&self, query: QueryId) -> Option<[u64; 13]> {
         if !self.is_latest(query) {
             return None;
         }
@@ -1310,6 +1361,7 @@ impl Session {
             s.max_err_micro_px,
             s.first_strip_bytes_seen,
             s.first_strip_block_len,
+            s.missing_shards,
         ])
     }
 
