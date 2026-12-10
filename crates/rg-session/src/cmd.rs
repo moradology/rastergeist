@@ -417,6 +417,10 @@ pub enum Cmd {
     DecoderLost {
         worker: u8,
     },
+    ResponseHeaders {
+        fetch: FetchId,
+        meta: rg_exec::ResponseMeta,
+    },
     RemoteResponse {
         fetch: FetchId,
         meta: rg_exec::ResponseMeta,

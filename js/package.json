@@ -37,6 +37,7 @@
       "import": "./host/expr.js",
       "default": "./host/expr.js"
     },
+    "./decode-worker": "./host/decode_worker.js",
     "./worker": "./host/worker.js",
     "./package.json": "./package.json"
   },
@@ -46,6 +47,9 @@
     "geo/mercator.js",
     "geo/mercator.d.ts",
     "host/worker.js",
+    "host/decode_pool.js",
+    "host/decode_worker.js",
+    "host/jpeg_native.js",
     "host/expr.js",
     "host/expr.d.ts",
     "host/gl_native.js",

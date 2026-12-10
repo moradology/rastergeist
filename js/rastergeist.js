@@ -31,6 +31,7 @@
 //   It never rejects: a superseding `render()` resolves it with that render's result;
 //   `cancelPendingRender()`/`cancel()`/`probe()`/`dispose()` resolve it as "cancelled".
 
+import { DecodeWorkerBridge } from "./host/decode_pool.js";
 import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
 import { wheelSubmitDelay } from "./host/wheel.js";
 import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/mercator.js";
@@ -500,6 +501,7 @@ const CLIENT_TRANSITIONS = {
 export class RastergeistClient {
   constructor(options = {}) {
     this._workerUrl = options.workerUrl ?? new URL("./host/worker.js", import.meta.url);
+    this._decodeBridge = new DecodeWorkerBridge(options);
     this._workerFactory = options.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._testHooks = Boolean(options.testHooks);
     // Single views default to the GPU page pool (Manifest v4) on verified devices.
@@ -610,12 +612,13 @@ export class RastergeistClient {
     this._transition("initializing", waiter);
     if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
     const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
+    Object.assign(init,this._decodeBridge.options);
     init.pagedNative = this._pagedNative;
     if (opts.gpuExpr !== undefined) this._gpuExpr = opts.gpuExpr;
     if (!this._gpuExpr) init.gpuExpr = false;
     if (globalThis.document) {
       init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
-        mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };
+        hardwareConcurrency: navigator.hardwareConcurrency, mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };
       this._visibility = () => this._post({ type: "visibility", hidden: document.hidden });
       document.addEventListener("visibilitychange", this._visibility);
     }
@@ -658,6 +661,7 @@ export class RastergeistClient {
 
   _onMessage(m) {
     if (this.disposed || !m || typeof m !== "object") return;
+    if (this._decodeBridge.handle(m,this._worker)) return;
     if (m.type === "ready") {
       this._renderer = m.renderer ?? null;
       if (this._state === "initializing") this._transition("ready");
@@ -798,6 +802,7 @@ export class RastergeistClient {
     if (!this._worker) return;
     this._worker.onmessage = null;
     this._worker.onerror = null;
+    this._decodeBridge.close();
     this._worker.terminate();
     this._worker = null;
   }

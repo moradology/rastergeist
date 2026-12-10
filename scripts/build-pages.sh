@@ -13,7 +13,7 @@ cp js/demo/index.html dist/stream.html
 cp js/demo/stac-mosaic.html dist/stac-mosaic.html
 cp js/demo/maplibre.html dist/maplibre.html
 cp js/maplibre/rastergeist-layer.js js/maplibre/rastergeist-layer.d.ts js/maplibre/internals.js js/maplibre/internals.d.ts dist/maplibre/
-cp js/host/worker.js dist/host/worker.js
+cp js/host/{worker,decode_worker,decode_pool,jpeg_native}.js dist/host/
 cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
 cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
@@ -35,7 +35,7 @@ for p in [Path("dist/index.html"), Path("dist/map.html"), Path("dist/stream.html
     p.write_text(s)
 r = Path("dist/rastergeist.js")
 rs = r.read_text()
-for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./geo/mercator.js"]:
+for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./host/decode_pool.js", "./geo/mercator.js"]:
     assert f'"{a}"' in rs, a
     rs = rs.replace(f'"{a}"', f'"{a}?v={v}"')
 r.write_text(rs)
@@ -48,7 +48,7 @@ assert "cancel({ clear: true })" in sm and "style.visibility" not in sm, "stac-m
 w = Path("dist/host/worker.js")
 ws = w.read_text()
 for module in ["gl_native.js", "fetch_timing.mjs", "scheduler.js", "relay.js",
-               "quality.js", "frame_clock.js", "patches.js", "abi.js"]:
+               "quality.js", "frame_clock.js", "patches.js", "abi.js", "decode_pool.js", "decode_worker.js", "jpeg_native.js"]:
     assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
@@ -59,6 +59,8 @@ for path, modules in [
     (Path("dist/host/gl_native.js"), ["../geo/mercator.js", "./gl/programs.js", "./gl/manifest_codec.js",
                                       "./gl/coverage.js", "./gl/pan_cache.js", "./gl/scene_geometry.js",
                                       "./gl/paged_view.js", "./gl/page_pool.js"]),
+    (Path("dist/host/decode_pool.js"), ["./decode_worker.js"]),
+    (Path("dist/host/decode_worker.js"), ["./jpeg_native.js","./scheduler.js","./fetch_timing.mjs"]),
     (Path("dist/host/relay.js"), ["./gl_native.js", "./gl/manifest_codec.js"]),
     (Path("dist/host/gl/scene_geometry.js"), ["./programs.js", "./manifest_codec.js"]),
     (Path("dist/host/gl/raw_pass.js"), ["./programs.js", "./expr_glsl.js", "./shader_cache.js"]),
@@ -68,7 +70,7 @@ for path, modules in [
                                           "./page_pool.js", "./scene_geometry.js", "./coverage.js", "./raw_pass.js"]),
     (Path("dist/host/gl/pan_cache.js"), ["../../geo/mercator.js", "./programs.js"]),
     (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js", "../host/gl_native.js", "../rastergeist.js"]),
-    (Path("dist/maplibre/rastergeist-layer.js"), ["../host/abi.js", "../host/gl_native.js", "../rastergeist.js", "./internals.js"]),
+    (Path("dist/maplibre/rastergeist-layer.js"), ["../host/decode_pool.js", "../host/abi.js", "../host/gl_native.js", "../rastergeist.js", "./internals.js"]),
     (Path("dist/stac/mosaic.js"), ["../geo/mercator.js"]),
 ]:
     text = path.read_text()

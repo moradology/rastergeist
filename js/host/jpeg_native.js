@@ -1,0 +1,147 @@
+// Both planner and decoder use exactly the same pixel layout and lifetimes.
+export class FallbackError extends Error {}
+let frames = 0,
+  decoders = 0;
+export function openJpegResources() {
+  return { frames, decoders };
+}
+
+export class JpegFallback {
+  constructor() {
+    this.failed = new Set();
+  }
+  async decode(key, bytes, spec, opts) {
+    const id = key[0] + "/" + key[1];
+    if (this.failed.has(id)) throw new FallbackError("native JPEG disabled for this IFD");
+    try {
+      return await decodeJpegNative(bytes, spec, opts);
+    } catch (error) {
+      this.failed.add(id);
+      throw error;
+    }
+  }
+}
+
+function unpack(bytes, bgra, bands) {
+  const pixels = new Uint8Array((bytes.length / 4) * bands);
+  for (let i = 0, j = 0; i < bytes.length; i += 4) {
+    pixels[j++] = bytes[i + (bgra ? 2 : 0)];
+    if (bands === 3) {
+      pixels[j++] = bytes[i + 1];
+      pixels[j++] = bytes[i + (bgra ? 0 : 2)];
+    }
+  }
+  return pixels;
+}
+
+async function copyFrame(frame, { width, height, spp, photometric }, wasm) {
+  const format = frame.format;
+  const { codedWidth, codedHeight } = frame;
+  if (codedWidth < width || codedHeight < height)
+    throw new Error("JPEG frame dimensions smaller than TIFF");
+  const rect = { x: 0, y: 0, width, height };
+  if (["RGBA", "RGBX", "BGRA", "BGRX"].includes(format)) {
+    const bytes = new Uint8Array(width * height * 4);
+    await frame.copyTo(bytes, { rect, layout: [{ offset: 0, stride: width * 4 }] });
+    return unpack(bytes, format[0] === "B", spp);
+  }
+  if (!["I420", "I422", "I444"].includes(format) || frame.colorSpace?.fullRange === false)
+    throw new Error("unsupported native JPEG frame format");
+  if (photometric === 2)
+    throw new FallbackError("RGB TIFF yielded planar YUV frame");
+  const codedCw = format === "I444" ? codedWidth : Math.ceil(codedWidth / 2);
+  const codedCh = format === "I420" ? Math.ceil(codedHeight / 2) : codedHeight;
+  const codedN = codedWidth * codedHeight;
+  const codedC = codedCw * codedCh;
+  const reqLayout = [
+    { offset: 0, stride: codedWidth },
+    { offset: codedN, stride: codedCw },
+    { offset: codedN + codedC, stride: codedCw },
+  ];
+  const rawSize =
+    typeof frame.allocationSize === "function"
+      ? Math.max(codedN + 2 * codedC, frame.allocationSize())
+      : codedN + 2 * codedC;
+  const raw = new Uint8Array(rawSize);
+  const actualLayout = (await frame.copyTo(raw, { layout: reqLayout })) ?? reqLayout;
+  const n = width * height;
+  const cw = format === "I444" ? width : Math.ceil(width / 2);
+  const ch = format === "I420" ? Math.ceil(height / 2) : height;
+  const c = cw * ch;
+  const planes = new Uint8Array(n + 2 * c);
+  const copyPlane = (idx, dstOff, pw, ph) => {
+    const { offset, stride } = actualLayout[idx];
+    for (let y = 0; y < ph; y++)
+      planes.set(raw.subarray(offset + y * stride, offset + y * stride + pw), dstOff + y * pw);
+  };
+  copyPlane(0, 0, width, height);
+  if (spp === 1) return planes.subarray(0, n);
+  copyPlane(1, n, cw, ch);
+  copyPlane(2, n + c, cw, ch);
+  const size = planes.length + 3 * n;
+  const ptr = wasm.rg_alloc(size);
+  if (!ptr) throw new Error("JPEG plane allocation failed");
+  try {
+    new Uint8Array(wasm.memory.buffer, ptr, planes.length).set(planes);
+    const dst = ptr + planes.length;
+    if (wasm.rg_dec_ycbcr_to_rgb(ptr, Number(format.slice(1)), width, height, dst) < 0)
+      throw new Error("JPEG plane conversion failed");
+    return new Uint8Array(wasm.memory.buffer, dst, n * 3).slice();
+  } finally {
+    wasm.rg_free(ptr, size);
+  }
+}
+
+export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm } = {}) {
+  const { width, height, spp } = spec;
+  if (spec.nativeEligible === false || !(width > 0 && height > 0 && (spp === 1 || spp === 3)))
+    throw new FallbackError("unsupported JPEG block layout");
+  let reason;
+  if (typeof env.ImageDecoder === "function") {
+    let decoder, image;
+    try {
+      if (env.ImageDecoder.isTypeSupported && !(await env.ImageDecoder.isTypeSupported("image/jpeg")))
+        throw new Error("JPEG unsupported by ImageDecoder");
+      decoder = new env.ImageDecoder({ data: spliced, type: "image/jpeg", colorSpaceConversion: "none" });
+      decoders++;
+      ({ image } = await decoder.decode({ frameIndex: 0, completeFramesOnly: true }));
+      frames++;
+      return await copyFrame(image, spec, wasm);
+    } catch (e) {
+      if (e instanceof FallbackError) throw e;
+      reason = e;
+    } finally {
+      try {
+        if (image) {
+          image.close();
+          frames--;
+        }
+      } finally {
+        if (decoder) {
+          decoder.close();
+          decoders--;
+        }
+      }
+    }
+  }
+  if (typeof env.createImageBitmap === "function" && typeof env.OffscreenCanvas === "function") {
+    let bitmap;
+    try {
+      bitmap = await env.createImageBitmap(new Blob([spliced], { type: "image/jpeg" }), {
+        colorSpaceConversion: "none",
+        premultiplyAlpha: "none",
+        imageOrientation: "from-image",
+      });
+      if (bitmap.width < width || bitmap.height < height)
+        throw new Error("JPEG bitmap dimensions smaller than TIFF");
+      const ctx = new env.OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(bitmap, 0, 0, width, height, 0, 0, width, height);
+      return unpack(ctx.getImageData(0, 0, width, height).data, false, spp);
+    } catch (e) {
+      reason = e;
+    } finally {
+      bitmap?.close();
+    }
+  }
+  throw new FallbackError(reason?.message ?? "no native JPEG decoder");
+}

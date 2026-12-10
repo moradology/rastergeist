@@ -4,7 +4,7 @@
 // on pan/zoom, instant 60fps camera transforms while new patches stream in!).
 
 import { NativeRenderer } from "./gl_native.js";
-import { networkSample, timingTracker } from "./fetch_timing.mjs";
+import { networkSample, timingTracker, responseHeaders } from "./fetch_timing.mjs";
 import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
 import {
@@ -14,7 +14,9 @@ import {
 import { SCALES, TAP_LEVELS, initialQuality, reduceQuality } from "./quality.js";
 import { FrameClock } from "./frame_clock.js";
 import { Patches } from "./patches.js";
-import { Abi, AbiError } from "./abi.js";
+import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
+import { JpegFallback } from "./jpeg_native.js";
+import { Abi, AbiError, ABI_VERSION, POLL } from "./abi.js";
 
 
 const timings = timingTracker(performance);
@@ -124,6 +126,7 @@ class Run {
     if (testHooks) runLog.push({ kind: this.kind, qid: this.qid, state });
     if (data) Object.assign(this, data);
     if (ending) {
+      decodePool?.armIdle();
       this.gate?.open("retire");
       this.steps.credit = 0;
       for (const wake of this.steps.waiters.splice(0)) wake();
@@ -578,6 +581,7 @@ function liveCounters() {
   // under valid resident pixels of higher scenes, and partial rows retained across views.
   const resident = abi.residentStats(submittedQid) ?? NO_RESIDENT;
   return {
+    decodePool: decodePool?.counters(wasm.rg_planner_budget(abi.handle), abi.arena().peak),
     warpCalls: s[0],
     warpPx: s[1],
     visible: s[3],
@@ -755,6 +759,106 @@ function uploadFragment(x, y, w, h, ptr, len) {
   }
 }
 
+let decodeOptions = {}, decodePool, stagePtr = 0, stageCap = 0;
+let localJpeg = new JpegFallback();
+const portRequests = new Map(), handedPorts = new Map();
+let portSequence = 0;
+function requestDecodePort(url) {
+  const token = ++portSequence;
+  return new Promise((resolve,reject) => {
+    portRequests.set(token,{resolve,reject});
+    self.postMessage({type:"requestDecodePort",token,url:String(url)});
+  });
+}
+function stageRows(m, bytes) {
+  if (stageCap < bytes.length) {
+    const cap = Math.max(128 << 10, bytes.length);
+    const ptr = wasm.rg_alloc(cap);
+    if (!ptr) throw new Error("decode strip staging allocation failed");
+    wasm.rg_free(stagePtr, stageCap);
+    stagePtr = ptr; stageCap = cap;
+  }
+  new Uint8Array(memory.buffer, stagePtr, bytes.length).set(bytes);
+  return abi.ingestRows(m, stagePtr, bytes.length);
+}
+
+async function drainStrips(m, bytes, fresh) {
+  while (slice.exhausted) await slice.turn();
+  if (!fresh()) return false;
+  const start = performance.now();
+  const accepted = slice.measure(() => stageRows(m, bytes));
+  decodePool.charge(performance.now()-start, () => wasm.rg_decode_backlog(abi.handle));
+  return accepted;
+}
+
+function configureDecoders() {
+  const o = decodeOptions;
+  const hw = decodeWorkerCap(o.deviceProfile ?? globalThis.navigator ?? {});
+  const cap = Number.isInteger(o.decodeWorkers) ? Math.max(0, o.decodeWorkers) : hw;
+  const jpeg = o.decoders?.jpeg ?? (o.decodeWorkers === 0 ? "wasm" : "auto");
+  const native = jpeg === "native" || (jpeg === "auto" &&
+    (typeof globalThis.ImageDecoder === "function" || typeof globalThis.createImageBitmap === "function"));
+  wasm.rg_set_external_jpeg(abi.handle, native ? 1 : 0);
+  localJpeg = new JpegFallback();
+  decodePool = new DecodePool({ module:compiledModule, cap, epoch:wasm.rg_decode_epoch(abi.handle),
+    url:o.decodeWorkerUrl ?? new URL("./decode_worker.js", import.meta.url),
+    spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort : undefined,
+    caps:o.decoders, busy:() => current.live,
+    activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
+    lost:worker => { abi.decoderLost(worker); current.pump?.(); },
+    consume:async (m, route, fresh) => {
+      const id = m.fetchId;
+      if (m.type === "headers" || (m.type === "end" && m.proto)) {
+        observeProto(route.url, {nextHopProtocol:m.proto});
+        configureTransport(route.url,route.source,id);
+      }
+      if (m.cursor !== undefined && m.cursor > route.cursor) {
+        const owned = abi.foregroundBytes(id, m.cursor - route.cursor);
+        abi.remoteProgress(id, m.cursor);
+        route.cursor = m.cursor;
+        current.onBytes?.(owned);
+      }
+      switch (m.type) {
+        case "headers":
+          try { abi.remoteResponse(m); } catch (e) { abi.fetchFail(id,e.message); }
+          break;
+        case "strip":
+          await drainStrips(m, new Uint8Array(m.slab,0,m.byteLen), fresh);
+          break;
+        case "block": abi.remoteBlock(m); break;
+        case "cancelled": abi.remoteCancelled(m); break;
+        case "jpegFallback": abi.externalFailed(m); break;
+        case "end":
+          if (m.sample?.rtt > 0 && m.sample.end > m.sample.start)
+            abi.observeFetch(id,m.sample.rtt,m.sample.start,m.sample.end);
+          if (m.ok) abi.fetchEnd(id,true);
+          else {
+            abi.fetchFail(id,m.cause);
+            abi.remoteCancelled({...m, freed:0});
+          }
+          break;
+      }
+      current.pump?.();
+    }
+  });
+}
+
+async function externalDecode(rec) {
+  const owner = abi.handle, {spec} = rec;
+  const fresh = () => abi.handle === owner && wasm.rg_decode_epoch(owner) === rec.epoch;
+  try {
+    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm});
+    const stride = spec.width * spec.spp, rows = Math.max(1, Math.floor((128 << 10) / stride));
+    for (let rowStart = 0; rowStart < spec.height; rowStart += rows) {
+      if (!await drainStrips({...rec, worker:255, rowStart},
+        pixels.subarray(rowStart * stride, (rowStart + rows) * stride), fresh)) return;
+    }
+    if (fresh()) abi.remoteBlock({...rec, worker:255, end:0, rows:spec.height});
+  } catch {
+    if (fresh()) abi.externalFailed(rec);
+  } finally { current.pump?.(); }
+}
+
 let wasmPromise = null, compiledModule = null;
 function ensureWasm() {
   if (!wasmPromise) {
@@ -764,8 +868,9 @@ function ensureWasm() {
       const { instance, module } = await WebAssembly.instantiateStreaming(resp, {});
       compiledModule = module;
       const ex = instance.exports;
-      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== 3) {
-        throw new Error(`WASM ABI mismatch: expected 3, got ${ex.rg_abi_version()}`);
+      if (!(ex.memory.buffer instanceof ArrayBuffer)) throw new Error("planner requires ordinary linear memory");
+      if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== ABI_VERSION) {
+        throw new Error(`WASM ABI mismatch: expected ${ABI_VERSION}, got ${ex.rg_abi_version()}`);
       }
       const iPtr = ex.rg_alloc(INGEST_SLAB_BYTES);
       const eng = ex.rg_engine_new(16 * 1024 * 1024, 16);
@@ -778,6 +883,7 @@ function ensureWasm() {
         if (current.live && current.qid === query && current.kind === kind) current.to(outcome);
       };
       limits = abi.limits();
+      configureDecoders();
     })();
   }
   return wasmPromise;
@@ -816,7 +922,7 @@ function retire(kind) {
     activeControllers.clear();
   }
   if (abi?.handle) {
-    if (kind === "abort") abi.cancelActive();
+    if (kind === "abort") { abi.cancelActive(); decodePool?.reset(wasm.rg_decode_epoch(abi.handle)); }
     else if (kind === "supersede") abi.supersedeActive();
   }
 }
@@ -967,7 +1073,14 @@ async function probe(msg) {
           } else if (code === 4) {
             setTimeout(pump, 0);
             break;
+          } else if (code === POLL.extendDecode) {
+            decodePool.extend(rec);
+          } else if (code === POLL.externalDecode) {
+            void externalDecode(rec);
+          } else if (code === POLL.decodeFetch) {
+            decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),measure:true,...fetchTimeouts});
           } else if (code === 5) {
+            decodePool.cancel(rec.fetchId);
             activeControllers.get(rec.fetchId)?.abort();
             activeControllers.delete(rec.fetchId);
           } else if (code < 0) {
@@ -1219,6 +1332,25 @@ self.onmessage = async (ev) => {
   // Every message handler starts a fresh event-loop turn.
   slice.newTurn();
   const msg = ev.data;
+  if (msg.type === "decodePortLost") {
+    handedPorts.get(msg.token)?.onerror?.();
+    return;
+  }
+  if (msg.type === "decodePorts") {
+    const task = portRequests.get(msg.token);
+    portRequests.delete(msg.token);
+    const port = msg.ports?.[0];
+    if (port && task) {
+      handedPorts.set(msg.token,port);
+      port.terminate = () => {
+        handedPorts.delete(msg.token);
+        self.postMessage({type:"releaseDecodePort",token:msg.token});
+      };
+      task.resolve(port);
+    } else { port?.close(); task?.reject(new Error("decoder worker unavailable")); }
+    return;
+  }
+  if (msg.type === "init") decodeOptions = msg;
   if (msg.type === "init" && msg.relay) {
     testHooks = !!msg.testHooks;
     setPagedOption(msg.pagedNative);
@@ -1330,6 +1462,7 @@ self.onmessage = async (ev) => {
       if (under.name !== "active") return;
       resetFrames();
       retire("abort");
+      decodePool?.shrink();
       // The ledger tracks only whole-cache drops, so a hidden page releases every tile.
       dropAllTiles("hidden");
       patches.release();
@@ -1517,12 +1650,6 @@ function failFetch(fetchId, reason) {
   else abi.fetchEnd(fetchId, false);
 }
 
-function parseContentRangeStart(header) {
-  if (!header) return null;
-  const m = /^bytes\s+(\d+)-/.exec(header);
-  return m ? BigInt(m[1]) : null;
-}
-
 // Revisions and distinct source URLs can share a browser connection pool.
 const originProto = new Map();
 function originOf(url) {
@@ -1629,8 +1756,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // Deliberately start the network demonstration cold, including displayed rows.
     const replacement = wasm.rg_engine_new(arenaBytes, bandRows);
     if (!replacement) throw Error("Failed to recreate the streaming engine");
+    decodePool.shrink();
     wasm.rg_engine_free(abi.handle);
     abi.handle = replacement;
+    configureDecoders();
     // The replacement engine's residency ledger and Manifest v4 sequence start empty.
     dropAllTiles("engine replaced");
     native?.resetSequence();
@@ -1948,8 +2077,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           queuePump();
         }
         break;
-      } else if (code === 1) {
+      } else if (code === 1 || code === POLL.decodeFetch) {
         issueFetch(rec);
+      } else if (code === POLL.externalDecode) {
+        void externalDecode(rec);
+      } else if (code === POLL.extendDecode) {
+        decodePool.extend(rec);
       } else if (code === 8) {
         const [tile, first, rows, width] = rec.request;
         const [group, ifd, x, y] = rec.address;
@@ -2118,10 +2251,14 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     httpGets++;
     totals.httpGets++;
     fetchedUrls.add(abi.sourceUrl(rec.source));
-    void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold, slowMo === "off" && !(throttleMbps > 0));
+    const measure = slowMo === "off" && !(throttleMbps > 0);
+    if (rec.code === POLL.decodeFetch) {
+      decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),noStore:cold,measure,...fetchTimeouts});
+    } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold, measure);
   }
 
   function cancelFetch(rec) {
+    decodePool.cancel(rec.fetchId);
     const ctrl = activeControllers.get(rec.fetchId);
     if (ctrl) {
       ctrl.abort();
@@ -2161,7 +2298,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       const rec = abi.poll(0);
       const code = rec.code;
       slice.charge(performance.now() - start);
-      if (code === 1) issueFetch(rec);
+      if (code === 1 || code === POLL.decodeFetch) issueFetch(rec);
+      else if (code === POLL.extendDecode) decodePool.extend(rec);
+      else if (code === POLL.externalDecode) void externalDecode(rec);
       else if (code === 5) cancelFetch(rec);
       else if (code < 0) failRun(code, rec);
       else break;
@@ -2254,9 +2393,8 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     ctrl.receivedHeaders = true;
     observeProto(url, latestEntry(href.href));
     configureTransport(url, sourceId, fetchId);
-    const crStart = parseContentRangeStart(resp.headers.get("Content-Range"));
     try {
-      abi.responseBegin(fetchId, resp.status, crStart);
+      abi.responseHeaders(responseHeaders(resp,fetchId));
     } catch (err) {
       if (!(err instanceof AbiError)) throw err;
       cause = resp.status === 200
@@ -2303,6 +2441,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         const ingestMs = performance.now() - ingestStart;
         wasmCpuMs += ingestMs;
         slice.charge(ingestMs);
+        if (run && measure) decodePool.charge(ingestMs, () => wasm.rg_decode_backlog(abi.handle));
         if (ok !== 0) { cause = "range decode failed: " + (abi.ingestError() || "invalid block data"); throw Error(cause); }
         pos += n;
         run?.onBytes?.(n);

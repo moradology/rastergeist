@@ -131,6 +131,12 @@ pub enum DecodeAttachment {
     },
 }
 
+impl DecodeAttachment {
+    pub fn native_jpeg_supported(&self) -> bool {
+        matches!(self, Self::Jpeg {bytes, spec, ..} if rg_format::jpeg_fits_worker(bytes,*spec))
+    }
+}
+
 /// The pure-Rust driver of an [`Engine`].
 pub struct Session {
     engine: Engine,
@@ -353,6 +359,54 @@ impl Session {
     }
 
     // ---- commands --------------------------------------------------------------------
+
+    pub fn ingest_bytes(&mut self, fetch: FetchId, bytes: &[u8]) -> Result<(), rg_exec::ExecError> {
+        self.engine.ingest_bytes(fetch, bytes)
+    }
+
+    pub fn ingest_rows(
+        &mut self,
+        worker: u8,
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        row_start: u32,
+        bytes: &[u8],
+    ) -> Result<bool, rg_exec::ExecError> {
+        self.engine
+            .ingest_rows(worker, epoch, key, generation, row_start, bytes)
+    }
+
+    pub fn with_decoder_host_scratch(mut self, bytes: usize) -> Self {
+        self.engine.set_decoder_host_scratch(bytes);
+        self
+    }
+    pub fn planner_budget(&self) -> usize {
+        self.engine.planner_budget()
+    }
+    pub fn decode_epoch(&self) -> u32 {
+        self.engine.epoch()
+    }
+    pub fn decode_backlog(&self) -> bool {
+        self.engine.decode_backlog()
+    }
+    pub fn activate_decoder(
+        &mut self,
+        worker: u8,
+        budget: usize,
+        slab: u32,
+        slabs: u16,
+        rows: u16,
+    ) -> bool {
+        self.engine
+            .activate_decoder(worker, budget, slab, slabs, rows)
+    }
+
+    pub fn decode_attachment(&self) -> Option<&DecodeAttachment> {
+        self.decode_attachment
+            .as_ref()
+            .filter(|_| self.held.is_none())
+    }
 
     /// Enable external JPEG jobs for a Rust host that can consume decode attachments.
     pub fn set_external_jpeg(&mut self, enabled: bool) {
@@ -636,6 +690,11 @@ impl Session {
                 if self.held.as_ref().is_some_and(|r| matches!(r.payload, Payload::DecodeFetch { worker: w, .. } | Payload::ExtendDecode {worker: w, ..} if w == worker)) {
                     self.held = None;
                     self.decode_attachment = None;
+                }
+            }
+            Cmd::ResponseHeaders { fetch, meta } => {
+                if let Err(e) = self.engine.response_begin(fetch, &meta) {
+                    return rejected(e.to_string());
                 }
             }
             Cmd::RemoteResponse { fetch, meta } => {
@@ -1277,6 +1336,11 @@ fn summarize(s: &QueryStats) -> DoneSummary {
             u64::from(s.blocks_fetched),
             u64::from(s.http_block_fetches),
             s.peak_arena_bytes as u64,
+        ],
+        decode_paths: [
+            s.decode_paths.native_jpeg,
+            s.decode_paths.zune_jpeg,
+            s.decode_paths.native_fallbacks,
         ],
         resolved_ifd: u32::from(s.resolved_ifd),
         histogram: s

@@ -1,0 +1,334 @@
+import { CreditPool, deadline, macrotask } from "./scheduler.js";
+import { timingTracker, networkSample, responseHeaders } from "./fetch_timing.mjs";
+import { JpegFallback, openJpegResources } from "./jpeg_native.js";
+
+const CHUNK = 65536;
+const text = new TextEncoder();
+
+// copyTo exists on engines which reject requesting a packed RGB output.
+async function decoderCaps(env) {
+  let frame,
+    copyToRGBA = false;
+  if (typeof env.VideoFrame === "function") {
+    try {
+      frame = new env.VideoFrame(new Uint8Array([128, 128, 128, 128, 128, 128]), {
+        format: "I420",
+        codedWidth: 2,
+        codedHeight: 2,
+        timestamp: 0,
+      });
+      await frame.copyTo(new Uint8Array(16), { format: "RGBA" });
+      copyToRGBA = true;
+    } catch {
+      /* The native plane layout remains available. */
+    } finally {
+      frame?.close();
+    }
+  }
+  return {
+    imageDecoder: typeof env.ImageDecoder === "function",
+    decompressionStream: typeof env.DecompressionStream === "function",
+    copyToRGBA,
+  };
+}
+
+/** Bind a dedicated worker or a handed-off MessagePort to a private WASM instance. */
+export function serveDecoder(port, env = globalThis) {
+  let x,
+    dec,
+    scratch,
+    hdr,
+    epoch,
+    worker,
+    credits,
+    slabBytes,
+    draining,
+    closed = false;
+  let fixedBytes = 0,
+    peakUsed = 0;
+  let plannerOrigin = 0,
+    lastYield = performance.now(),
+    overruns = 0;
+  const requests = new Map(),
+    jpeg = new JpegFallback(),
+    timings = timingTracker(performance);
+  const post = (m, transfer = []) => port.postMessage({ worker, epoch, ...m }, transfer);
+  const heap = (ptr, n) => new Uint8Array(x.memory.buffer, ptr, n);
+  function withBytes(bytes, fn) {
+    const p = bytes.length > CHUNK ? x.rg_alloc(bytes.length) : scratch;
+    if (!p) throw new Error("decoder allocation failed");
+    try {
+      heap(p, bytes.length).set(bytes);
+      return fn(p, bytes.length);
+    } finally {
+      if (p !== scratch) x.rg_free(p, bytes.length);
+    }
+  }
+  function keyPtr(key) {
+    new Uint32Array(x.memory.buffer, hdr + 64, 3).set(key);
+    return hdr + 64;
+  }
+  async function yieldIfSpent() {
+    if (performance.now() - lastYield >= 4) {
+      await new Promise(macrotask);
+      lastYield = performance.now();
+    }
+  }
+  async function exportEvents() {
+    while (!closed) {
+      await yieldIfSpent();
+      if (closed) return;
+      const kind = x.rg_dec_next(dec, credits.size ? slabBytes : 0, hdr);
+      if (kind < 0) throw new Error("invalid decoder event");
+      if (!kind) {
+        if (!credits.size && requests.size) {
+          await credits.wait();
+          continue;
+        }
+        return;
+      }
+      const h = new DataView(x.memory.buffer, hdr, 64);
+      const u = (i) => h.getUint32(4 * i, true);
+      const fetchId = h.getBigUint64(0, true),
+        key = [u(2), u(3), u(4)],
+        gen = u(5);
+      const msg = { fetchId, key, gen };
+      const r = requests.get(fetchId);
+      if (!r) throw new Error("orphan decoder event");
+      if (kind === 4) {
+        r.cursor = h.getBigUint64(56, true);
+        if (r.cursor - r.reported >= 262144n || r.cursor === r.end) {
+          post({ type: "progress", fetchId, cursor: r.cursor });
+          r.reported = r.cursor;
+        }
+      } else if (kind === 3) {
+        post({ type: "block", ...msg, end: u(8), rows: u(7), cursor: r.cursor });
+      } else if (kind === 1) {
+        const slab = credits.take(),
+          byteLen = x.rg_dec_rows_len(dec);
+        const rowStart = u(6),
+          rows = u(7);
+        new Uint8Array(slab, 0, byteLen).set(heap(x.rg_dec_rows_ptr(dec), byteLen));
+        x.rg_dec_ack(dec);
+        post({ type: "strip", ...msg, rowStart, rows, byteLen, cursor: r.cursor, slab }, [slab]);
+      } else {
+        const spec = { width: u(9), height: u(10), spp: u(11), photometric: u(12) };
+        const bytes = heap(x.rg_dec_rows_ptr(dec), x.rg_dec_rows_len(dec)).slice();
+        x.rg_dec_ack(dec);
+        let pixels;
+        try {
+          pixels = await jpeg.decode(key, bytes, spec, { env, wasm: x });
+        } catch {
+          if (requests.get(fetchId) === r) {
+            post({ type: "jpegFallback", ...msg });
+            x.rg_dec_fallback_zune(dec, keyPtr(key), gen);
+          }
+          continue;
+        }
+        const stride = spec.width * spec.spp;
+        for (let rowStart = 0; rowStart < spec.height && requests.get(fetchId) === r;) {
+          await yieldIfSpent();
+          if (requests.get(fetchId) !== r) break;
+          if (stride > slabBytes) {
+            const slab = new ArrayBuffer(stride);
+            new Uint8Array(slab).set(pixels.subarray(rowStart * stride, rowStart * stride + stride));
+            post(
+              { type: "strip", ...msg, rowStart, rows: 1, byteLen: stride, cursor: r.cursor, slab, jumbo: true },
+              [slab]
+            );
+            rowStart += 1;
+            continue;
+          }
+          while (!credits.size && requests.get(fetchId) === r) await credits.wait();
+          if (requests.get(fetchId) !== r) break;
+          const slab = credits.take();
+          const rows = Math.min(Math.floor(slab.byteLength / stride), spec.height - rowStart);
+          const byteLen = rows * stride;
+          new Uint8Array(slab, 0, byteLen).set(
+            pixels.subarray(rowStart * stride, rowStart * stride + byteLen)
+          );
+          post({ type: "strip", ...msg, rowStart, rows, byteLen, cursor: r.cursor, slab }, [slab]);
+          rowStart += rows;
+        }
+        if (requests.get(fetchId) === r) x.rg_dec_external_done(dec, keyPtr(key), gen);
+      }
+    }
+  }
+  function drain() {
+    return (draining ??= exportEvents().finally(() => {
+      draining = null;
+    }));
+  }
+  async function fetchRange(m) {
+    const b = new DataView(m.desc),
+      start = b.getBigUint64(24, true),
+      end = b.getBigUint64(32, true);
+    const fetchId = withBytes(new Uint8Array(m.desc), (p, n) => x.rg_dec_begin(dec, p, n));
+    peakUsed = Math.max(peakUsed, fixedBytes + x.rg_dec_used(dec));
+    if (fetchId !== m.fetchId || fetchId < 0n) throw new Error("invalid fetch descriptor");
+    const ctrl = new AbortController(),
+      r = { ctrl, epoch, cursor: start, reported: start, end };
+    requests.set(fetchId, r);
+    const href = new URL(m.url, env.location?.href);
+    const started = performance.now();
+    let ticket, headersAt, cause;
+    const expire = (e) => ctrl.abort(e);
+    try {
+      const pending = env.fetch(href, {
+        headers: { Range: `bytes=${start}-${end - 1n}` },
+        cache: m.noStore ? "no-store" : "default",
+        signal: ctrl.signal,
+      });
+      ticket = timings.track(href.href, started, performance.now());
+      const response = await deadline(pending, m.headerMs, "headers", href.href, expire);
+      if (requests.get(fetchId) !== r) return;
+      headersAt = performance.now();
+      const headers = responseHeaders(response, fetchId);
+      const { crStart, crEnd, len, validator } = headers;
+      const proto = performance.getEntriesByName?.(href.href, "resource")?.at(-1)?.nextHopProtocol;
+      post({ type: "headers", ...headers, proto, t: headersAt + performance.timeOrigin - plannerOrigin });
+      if (
+        withBytes(text.encode(validator ?? ""), (p, n) =>
+          x.rg_dec_response(dec, fetchId, response.status, crStart ?? -1n, crEnd ?? -1n, len ?? -1n, p, n)
+        ) < 0
+      )
+        throw new Error("range response rejected (" + response.status + ")");
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await deadline(reader.read(), m.idleMs, "body", href.href, expire);
+        if (requests.get(fetchId) !== r) return;
+        if (done) break;
+        let lastFlush = performance.now();
+        for (let offset = 0; offset < value.length;) {
+          await yieldIfSpent();
+          if (requests.get(fetchId) !== r) return;
+          const part = value.subarray(offset, offset + Math.min(CHUNK, slabBytes));
+          const rc = withBytes(part, (p, n) => x.rg_dec_ingest(dec, fetchId, p, n));
+          if (rc < 0) throw new Error("range ingest rejected");
+          if (rc === 0) offset += part.length;
+          else overruns++;
+          // An accepted chunk may have a staged compressed suffix. The
+          // actor refuses the next input without consuming a byte until
+          // credits advance the window. Retry at precisely the same offset.
+          if (rc === 1 || !credits.size || offset === value.length || performance.now() - lastFlush >= 2) {
+            await drain();
+            lastFlush = performance.now();
+          }
+          if (requests.get(fetchId) !== r) return;
+        }
+      }
+      if (x.rg_dec_end(dec, fetchId, 1) < 0) throw new Error("truncated range response");
+      await drain();
+    } catch (e) {
+      if (requests.get(fetchId) !== r) return;
+      cause = (ctrl.signal.reason ?? e)?.message ?? String(e);
+      if (e instanceof TypeError) cause = "network or CORS error: " + cause;
+      ctrl.abort();
+      x.rg_dec_cancel(dec, fetchId);
+    } finally {
+      if (requests.get(fetchId) === r) {
+        const entry = ticket && timings.entry(ticket);
+        const sample =
+          m.measure &&
+          networkSample(
+            entry,
+            href.origin === env.location?.origin,
+            started,
+            headersAt,
+            performance.now(),
+            m.noStore
+          );
+        if (sample) {
+          sample.start = Math.round(sample.start + performance.timeOrigin - plannerOrigin);
+          sample.end = Math.round(sample.end + performance.timeOrigin - plannerOrigin);
+        }
+        requests.delete(fetchId);
+        post({
+          type: "end",
+          fetchId,
+          ok: !cause,
+          cause,
+          sample,
+          proto: entry?.nextHopProtocol,
+          used: fixedBytes + x.rg_dec_used(dec),
+          peakUsed,
+          reserved: x.rg_dec_reserved(dec),
+          memBytes: x.memory.buffer.byteLength,
+          overruns,
+          ...openJpegResources(),
+        });
+      }
+      if (ticket) timings.release(ticket);
+    }
+  }
+  function cancel(id, oldEpoch) {
+    requests.get(id)?.ctrl.abort();
+    requests.delete(id);
+    const freed = x.rg_dec_cancel(dec, id);
+    post({ type: "cancelled", epoch: oldEpoch, fetchId: id, freed });
+  }
+  async function receive(m) {
+    if (m.type === "hello") {
+      x = (await WebAssembly.instantiate(m.module, {})).exports;
+      if (!(x.memory.buffer instanceof ArrayBuffer))
+        throw new Error("decoder requires ordinary linear memory");
+      if (x.rg_abi_version() !== 4) throw new Error("decoder ABI mismatch");
+      worker = m.worker;
+      epoch = m.epoch;
+      plannerOrigin = m.timeOrigin;
+      slabBytes = m.slabBytes;
+      credits = new CreditPool(m.slabs);
+      fixedBytes = CHUNK + 80 + slabBytes * m.slabs.length;
+      dec = x.rg_dec_new(m.budget - slabBytes * m.slabs.length, m.windowRows);
+      scratch = x.rg_alloc(CHUNK);
+      hdr = x.rg_alloc(80);
+      if (!dec || !scratch || !hdr) throw new Error("decoder allocation failed");
+      x.rg_dec_reset(dec, epoch);
+      post({ type: "ready", caps: await decoderCaps(env), memBytes: x.memory.buffer.byteLength });
+    } else if (m.type === "credit") {
+      for (const slab of m.slabs) credits.put(slab);
+    } else if (m.type === "reset" || m.type === "bye") {
+      if (m.epoch < epoch) return;
+      for (const id of requests.keys()) cancel(id, epoch);
+      epoch = m.epoch;
+      credits.wake();
+      x.rg_dec_reset(dec, epoch);
+      if (m.type === "bye") {
+        closed = true;
+        x.rg_free(hdr, 80);
+        x.rg_free(scratch, CHUNK);
+        x.rg_dec_free(dec);
+        port.close?.();
+      }
+    } else if (m.epoch === epoch) {
+      if (m.type === "fetch") await fetchRange(m);
+      if (
+        m.type === "tables" &&
+        withBytes(new Uint8Array(m.bytes), (p, n) => x.rg_dec_tables(dec, m.source, m.ifd, p, n)) < 0
+      )
+        throw new Error("decoder rejected JPEG tables");
+      if (m.type === "cancel") cancel(m.fetchId, epoch);
+      if (m.type === "extend") {
+        x.rg_dec_extend(dec, keyPtr(m.key), m.gen, m.stopRow);
+        await drain();
+      }
+    }
+  }
+  let initialized;
+  port.onmessage = ({ data }) => {
+    if (data.type === "hello") initialized = receive(data);
+    (data.type === "hello" ? initialized : Promise.resolve(initialized).then(() => receive(data))).catch(
+      (e) => post({ type: "lost", cause: e.message })
+    );
+  };
+  port.start?.();
+}
+if (typeof self !== "undefined" && typeof document === "undefined") {
+  self.onmessage = ({ data }) => {
+    if (data.type === "decodePort") serveDecoder(data.port);
+    else {
+      serveDecoder(self);
+      self.onmessage({ data });
+    }
+  };
+}

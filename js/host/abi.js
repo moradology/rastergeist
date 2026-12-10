@@ -14,8 +14,10 @@
 // exactly once (also on upload errors and for records of superseded queries); an unreleased
 // fragment stays pinned in the engine until the engine is freed.
 
+export const ABI_VERSION = 4;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
+  decodeFetch: 16, externalDecode: 17, extendDecode: 18,
   residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
@@ -146,6 +148,15 @@ export function decodePoll(u8) {
   const u32 = (o) => dv.getUint32(16 + o, true);
   const u64 = (o) => dv.getBigUint64(16 + o, true);
   switch (code) {
+    case POLL.decodeFetch:
+      Object.assign(rec, { worker: u32(0), epoch: u32(4), fetchId: u64(8), len: Number(u64(16)) });
+      break;
+    case POLL.externalDecode:
+      Object.assign(rec, { epoch: u32(0), key: [u32(4), u32(8), u32(12)], gen: u32(16), len: Number(u64(24)) });
+      break;
+    case POLL.extendDecode:
+      Object.assign(rec, { worker: u32(0), epoch: u32(4), key: [u32(8), u32(12), u32(16)], gen: u32(20), stopRow: u32(24) });
+      break;
     case POLL.fetch:
       Object.assign(rec, { fetchId: u64(0), offset: u64(8), len: u64(16), source: u32(24) });
       break;
@@ -185,6 +196,7 @@ export function decodePoll(u8) {
         blocksFetched: Number(u64(40)), httpBlockFetches: Number(u64(48)),
         peakArenaBytes: Number(u64(56)), resolvedIfd: u32(64),
       };
+      rec.stats.decodePaths = { nativeJpeg:u32(72+n*4), zuneJpeg:u32(76+n*4), nativeFallbacks:u32(80+n*4) };
       rec.histogram = Array.from({ length: n }, (_, i) => u32(72 + 4 * i));
       break;
     }
@@ -266,6 +278,38 @@ export class Abi {
   }
 
   // ---- configuration ----------------------------------------------------------------
+  setDecodePool(workers, budget, slabBytes, slabs, windowRows) {
+    this.run(cmd(51).u32(workers).u64(budget).u32(slabBytes).u32(slabs).u32(windowRows));
+  }
+  decoderLost(worker) { this.run(cmd(52).u32(worker)); }
+  remoteResponse(headers) { this.responseHeaders(headers, 53); }
+  responseHeaders({fetchId, status, crStart, crEnd, len, validator}, opcode = 58) {
+    const w = cmd(opcode).u64(fetchId).u32(status);
+    for (const n of [crStart, crEnd, len]) { w.bool(n != null); if (n != null) w.u64(n); }
+    w.bool(validator != null);
+    if (validator != null) w.str(validator);
+    this.run(w);
+  }
+  remoteProgress(id, cursor) { this.run(cmd(54).u64(id).u64(cursor)); }
+  remoteBlock({worker, epoch, key, gen, end, rows}) {
+    const w = cmd(55).u32(worker).u32(epoch).u32s(key).u32(gen).u32(end);
+    if (end < 2) w.u32(rows);
+    this.run(w);
+  }
+  remoteCancelled({worker, epoch, fetchId, freed}) {
+    this.run(cmd(56).u32(worker).u32(epoch).u64(fetchId).u64(freed));
+  }
+  externalFailed({key, gen}) { this.run(cmd(57).u32s(key).u32(gen)); }
+  ingestRows({worker, epoch, key, gen, rowStart}, ptr, len) {
+    new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
+    const rc = this.x.rg_ingest_rows(this.handle, worker, epoch, this.inPtr, gen, rowStart, ptr, len);
+    if (rc < 0) throw new AbiError("invalid decoded strip", rc);
+    return rc === 0;
+  }
+  actionBlob() {
+    const len = this.x.rg_action_blob_len(this.handle);
+    return new Uint8Array(this.memory.buffer, this.x.rg_action_blob_ptr(this.handle), len).slice();
+  }
   setBudget(arenaBytes, bandRows) { this.run(cmd(1).u64(arenaBytes).u32(bandRows)); }
   setNativeGpuBudget(bytes) { this.run(cmd(2).u64(bytes)); }
   /** GPU bytes the renderer holds outside tiles (LUT, drawable, ...): exact input to Rust's residency ledger. */
@@ -433,7 +477,23 @@ export class Abi {
       n = this.x.rg_poll(this.handle, 0n, BigInt(work), this.outPtr, this.outCap);
     }
     if (n < 0) throw new AbiError(`rg_poll failed (${n})`, n);
-    return decodePoll(new Uint8Array(this.memory.buffer, this.outPtr, n).slice());
+    const rec = decodePoll(new Uint8Array(this.memory.buffer, this.outPtr, n));
+    if (rec.code === POLL.decodeFetch || rec.code === POLL.externalDecode) {
+      rec.blob = this.actionBlob();
+      if (rec.code === POLL.decodeFetch) {
+        rec.source = new DataView(rec.blob.buffer).getUint32(20, true);
+        rec.tables = [];
+      }
+      for (let i = 0;; i++) {
+        const info = this.x.rg_action_info(this.handle, i, this.inPtr);
+        if (!info) break;
+        if (info < 0) throw new AbiError("invalid decode attachment", info);
+        const [a,b,c,d] = new Uint32Array(this.memory.buffer, this.inPtr, 4);
+        if (rec.code === POLL.externalDecode) rec.spec = {width:a, height:b, spp:c, photometric:d, nativeEligible:info===1};
+        else rec.tables.push({ source:a, ifd:b, bytes:new Uint8Array(this.memory.buffer,c,d).slice().buffer });
+      }
+    }
+    return rec;
   }
 
   /** Reallocate the output scratch to hold at least `need` bytes. */

@@ -257,7 +257,7 @@ impl DecodePool {
             self.finish(id);
         }
     }
-    pub(super) fn lost(&mut self, worker: u8) -> Vec<FetchId> {
+    pub(super) fn lost(&mut self, worker: u8) -> (Vec<FetchId>, usize) {
         let ids: Vec<_> = self
             .leases
             .iter()
@@ -266,16 +266,41 @@ impl DecodePool {
         for id in &ids {
             self.finish(*id);
         }
-        if let Some(w) = self.workers.get_mut(worker as usize) {
+        let released = if let Some(w) = self.workers.get_mut(worker as usize) {
             w.alive = false;
             w.fixed = 0;
             w.tables.clear();
-        }
-        ids
+            std::mem::take(&mut w.budget)
+        } else {
+            0
+        };
+        (ids, released)
     }
 }
 
 impl Engine {
+    pub fn set_decoder_host_scratch(&mut self, bytes: usize) {
+        self.decoder_host_scratch = bytes;
+    }
+
+    fn new_pool(
+        &self,
+        n: u8,
+        budget: usize,
+        slab: u32,
+        slabs: u16,
+        rows: u16,
+    ) -> Option<DecodePool> {
+        let mut pool = DecodePool::new(n, budget, slab, slabs, rows)?;
+        for w in &mut pool.workers {
+            w.fixed = w.fixed.checked_add(self.decoder_host_scratch)?;
+            if w.fixed > budget {
+                return None;
+            }
+        }
+        Some(pool)
+    }
+
     pub fn decode_pool(&self) -> &DecodePool {
         &self.decode_pool
     }
@@ -284,6 +309,91 @@ impl Engine {
     }
     pub fn epoch(&self) -> u32 {
         self.epoch
+    }
+
+    /// Add a ready browser lane without replacing any live lease. A plan
+    /// built before the partition changed must still fit every unit.
+    pub fn activate_decoder(
+        &mut self,
+        worker: u8,
+        budget: usize,
+        slab: u32,
+        slabs: u16,
+        rows: u16,
+    ) -> bool {
+        let i = usize::from(worker);
+        let pool = &self.decode_pool;
+        if i > pool.workers.len()
+            || pool.workers.get(i).is_some_and(|w| w.alive)
+            || (!pool.workers.is_empty()
+                && (slab as usize != pool.slab_bytes || rows != pool.window_rows))
+        {
+            return false;
+        }
+        let Some(mut new) = self.new_pool(1, budget, slab, slabs, rows) else {
+            return false;
+        };
+        let previous = pool.workers.get(i).map_or(0, WorkerLedger::budget);
+        let Some(limit) = self
+            .cfg
+            .arena_bytes
+            .checked_sub(pool.capacity() - previous)
+            .and_then(|n| n.checked_sub(budget))
+        else {
+            return false;
+        };
+        if self
+            .arena
+            .used()
+            .saturating_add(self.query.as_ref().map_or(0, |q| q.largest_admitted_output))
+            > limit
+        {
+            return false;
+        }
+        if let Some(q) = &self.query {
+            let Some(run) = q.phase.run() else {
+                return false;
+            };
+            let output = run
+                .plan
+                .units
+                .iter()
+                .map(|u| u.output_bytes(q.output.format))
+                .max()
+                .unwrap_or(0);
+            if q.stats
+                .min_sim
+                .is_none_or(|m| m.peak_decoded_bytes.saturating_add(output) > limit)
+            {
+                return false;
+            }
+        }
+        self.arena.set_budget(limit);
+        self.next_fetch_id = self.next_fetch_id.max(u64::from(self.epoch) << 32);
+        self.decode_pool.slab_bytes = slab as usize;
+        self.decode_pool.window_rows = rows;
+        let lane = new.workers.pop().unwrap();
+        if i == self.decode_pool.workers.len() {
+            self.decode_pool.workers.push(lane);
+        } else {
+            self.decode_pool.workers[i] = lane;
+        }
+        true
+    }
+
+    pub fn decode_backlog(&self) -> bool {
+        self.query.as_ref().is_some_and(|q| {
+            q.stats
+                .total_planned_block_bytes
+                .saturating_sub(q.stats.issued_block_bytes)
+                >= 1 << 20
+        }) || self.planned_ranges.len() >= 4
+            || self
+                .planned_ranges
+                .iter()
+                .map(|s| s.end - s.start)
+                .sum::<u64>()
+                >= 1 << 20
     }
 
     pub fn set_decode_pool(
@@ -297,7 +407,8 @@ impl Engine {
         if !self.decode_pool.leases.is_empty() || self.query.is_some() {
             return Err(ExecError::DecodeProtocol("pool reconfiguration while busy"));
         }
-        let pool = DecodePool::new(workers, per_worker_bytes, slab_bytes, slabs, window_rows)
+        let pool = self
+            .new_pool(workers, per_worker_bytes, slab_bytes, slabs, window_rows)
             .ok_or(ExecError::DecodeProtocol(
                 "invalid worker budget or slab configuration",
             ))?;
@@ -419,6 +530,7 @@ impl Engine {
             cb.state = BlockState::Remote {
                 worker,
                 fetch: id,
+                native_jpeg: b.jpeg_path == rg_decode::JpegPath::Native,
                 dest,
                 stop_row,
             };
@@ -501,7 +613,7 @@ mod tests {
         pool.acknowledge(0, 7, a.fetch);
         pool.acknowledge(0, 7, a.fetch);
         assert_eq!(pool.assign(&c, &tables).unwrap().ok().unwrap().0, 0);
-        assert_eq!(pool.lost(0), [c.fetch]);
+        assert_eq!(pool.lost(0), (vec![c.fetch], fixed + size));
         assert_eq!(pool.workers()[0].used(), 0);
         pool.finish(b.fetch);
         assert!(!pool.outstanding());

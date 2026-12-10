@@ -20,6 +20,7 @@
 // (`render(gl, { defaultProjectionData: { mainMatrix } })`) are both supported.
 
 import { Abi } from "../host/abi.js";
+import { DecodeWorkerBridge } from "../host/decode_pool.js";
 import { lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import {
@@ -104,6 +105,7 @@ export class RastergeistLayer {
     this.type = "custom";
     this.renderingMode = "2d";
     const o = options;
+    this._decodeBridge = new DecodeWorkerBridge(o);
     this._workerUrl = o.workerUrl ?? new URL("../host/worker.js", import.meta.url);
     this._workerFactory = o.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._uploadBudget = { ...DEFAULT_UPLOAD_BUDGET, ...(o.uploadBudget ?? {}) };
@@ -998,12 +1000,18 @@ export class RastergeistLayer {
     };
     const init = { type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
       capabilities: this._relayCapabilities() };
+    Object.assign(init,this._decodeBridge.options);
+    if (globalThis.document) init.deviceProfile = {
+      hardwareConcurrency: navigator.hardwareConcurrency, deviceMemory: navigator.deviceMemory,
+      mobile: navigator.userAgentData?.mobile, coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
+    };
     init.gpuExpr = this._gpuExpr;
     init.pagedNative = this._pagedNative;
     worker.postMessage(init);
   }
 
   _terminateWorker() {
+    this._decodeBridge.close();
     if (this._worker) {
       this._worker.onmessage = null;
       this._worker.onerror = null;
@@ -1057,6 +1065,7 @@ export class RastergeistLayer {
   _onWorkerMessage(m) {
     if (!m || typeof m !== "object" || !this.map) return;
     const t = this._t;
+    if (this._decodeBridge.handle(m,this._worker)) return;
     switch (m.type) {
       case "ready":
         this._cursorModule = m.cursorModule;
