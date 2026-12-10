@@ -201,8 +201,8 @@ test("typed native strips and scalar/RGB cursor evaluation through WASM", async 
           const {bindings, segments, stretch} = plan.gpuLayer;
           assert.equal(bindings[0].source, source);
           assert.equal(bindings[0].windows.length, plan.scenes[0].levels.length);
-          assert.equal(segments.length, rgb ? 3 : 1);
-          assert.equal(segments[0].outputs.length, 1);
+          assert.equal(segments.length, 1);
+          assert.equal(segments[0].outputs.length, rgb ? 3 : 1);
           assert.equal(segments[0].words.length % 4, 0);
           if (rgb) assert.deepEqual(stretch, {min:[0,0,0], max:[255,255,255], gamma:1});
           else {

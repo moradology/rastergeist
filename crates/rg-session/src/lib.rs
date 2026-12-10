@@ -47,6 +47,7 @@ pub use limits::{
 };
 pub use record::{DoneSummary, Payload, PollRecord, PollTag, WireError};
 pub use registry::Registry;
+pub use rg_exec::CursorExpression;
 pub use session::{RunOutcome, RunRecord, RunState, Session, SessionConfig, ramp_lut};
 pub use wire::{WireCmdError, decode_cmd, encode_cmd, encode_events};
 

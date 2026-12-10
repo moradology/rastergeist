@@ -40,6 +40,7 @@ pub const ERR_BAD_ARGS: i32 = -4;
 /// Opaque handle to a Rastergeist `Session` inside WASM linear memory.
 pub struct EngineHandle {
     session: Session,
+    cursor: Option<(u32, rg_session::CursorExpression)>,
     /// Why the latest `rg_ingest_bytes` was rejected (cleared by the next accepted chunk).
     ingest_error: String,
 }
@@ -93,6 +94,7 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
             ..SessionConfig::default()
         }),
         ingest_error: String::new(),
+        cursor: None,
     }))
 }
 
@@ -251,6 +253,24 @@ pub extern "C" fn rg_ingest_error(handle: *const EngineHandle, out: *mut u8, cap
     n as i32
 }
 
+/// Install one relayed Manifest v4 expression in a cursor-only handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_cursor_layer(
+    handle: *mut EngineHandle,
+    query: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let (Some(h), Ok(bytes)) = (hnd(handle), unsafe { ffi_bytes(ptr, len) }) else {
+        return ERR_BAD_ARGS;
+    };
+    let Some(layer) = rg_session::CursorExpression::decode(bytes) else {
+        return ERR_REJECTED;
+    };
+    h.cursor = Some((query, layer));
+    0
+}
+
 /// Evaluate raw sample words for the installed layer. Writes one packed R32UI
 /// word per output and returns the channel count. Buffers may be unaligned.
 #[unsafe(no_mangle)]
@@ -275,7 +295,11 @@ pub extern "C" fn rg_eval_lane(
         .chunks_exact(4)
         .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
         .collect();
-    let Some(values) = h.session.eval_lane(QueryId(query), &words) else {
+    let evaluated = match &h.cursor {
+        Some((id, layer)) => (*id == query).then(|| layer.lane(&words)).flatten(),
+        None => h.session.eval_lane(QueryId(query), &words),
+    };
+    let Some(values) = evaluated else {
         return ERR_REJECTED;
     };
     if cap < values.len() * 4 {

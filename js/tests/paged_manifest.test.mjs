@@ -529,7 +529,7 @@ describe("MapLibre renderer", () => {
 
   test("the guard tracks TEXTURE_2D_ARRAY bindings and unit 2", () => {
     const gl = new MockWebGL2(), guard = new GLStateGuard(gl);
-    assert.deepEqual(guard.units, [0, 1, 2]);
+    assert.deepEqual(guard.units, Array.from({length:15}, (_,i)=>i));
     const foreign = gl.createTexture(), table = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, foreign);

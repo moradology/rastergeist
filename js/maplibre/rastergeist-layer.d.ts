@@ -89,7 +89,7 @@ export interface UploadBudget {
 }
 
 export interface SourceSpec {
-  /** Scalar mosaic scenes in bottom-to-top painter order. */
+  /** Scalar or RGB mosaic scenes in bottom-to-top painter order. */
   scenes?: MosaicScene[];
   mosaic?: MosaicScene[];
   /** One COG URL, a comma-separated list, or an array of band URLs (bound as b0, b1, …). */
@@ -164,6 +164,8 @@ export interface RastergeistLayerOptions extends SourceSpec {
    * array sampling on MapLibre's context). Default true.
    */
   pagedNative?: boolean | PagedNativeOptions;
+  /** Evaluate eligible expressions over native band textures. Default true. */
+  gpuExpr?: boolean;
   /** Worker module URL (default `../host/worker.js` next to this module). */
   workerUrl?: string | URL;
   /** Worker constructor override (tests, bundlers). */

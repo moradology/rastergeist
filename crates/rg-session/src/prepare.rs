@@ -51,7 +51,7 @@ pub(crate) enum Prepared {
     Mosaic {
         scenes: Vec<MosaicScene>,
         camera: Camera3857,
-        program: Program,
+        program: rg_exec::QueryProgram,
         resident: MosaicResidency,
         histogram: Histogram,
     },
@@ -442,16 +442,57 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 have: Vec::new(),
             })
         }
-        Submit::NativeMosaic {
-            bindings: pairs,
-            counts,
-            n_scenes,
-            envelopes,
-            bounds,
-            width,
-            height,
-            ir,
-        } => {
+        mosaic @ (Submit::NativeMosaic { .. } | Submit::NativeMosaicRgb { .. }) => {
+            let (pairs, counts, n_scenes, envelopes, bounds, width, height, program) = match mosaic
+            {
+                Submit::NativeMosaic {
+                    bindings,
+                    counts,
+                    n_scenes,
+                    envelopes,
+                    bounds,
+                    width,
+                    height,
+                    ir,
+                } => (
+                    bindings,
+                    counts,
+                    n_scenes,
+                    envelopes,
+                    bounds,
+                    width,
+                    height,
+                    rg_exec::QueryProgram::Scalar(
+                        Program::compile_ir(&ir).map_err(|e| e.to_string())?,
+                    ),
+                ),
+                Submit::NativeMosaicRgb {
+                    bindings,
+                    counts,
+                    n_scenes,
+                    envelopes,
+                    bounds,
+                    width,
+                    height,
+                    ir,
+                    vmin,
+                    vmax,
+                    gamma,
+                } => (
+                    bindings,
+                    counts,
+                    n_scenes,
+                    envelopes,
+                    bounds,
+                    width,
+                    height,
+                    rg_exec::QueryProgram::Rgb {
+                        programs: compile_rgb(MAX_INPUTS_PER_SCENE as usize, &ir)?,
+                        stretch: RgbStretch::uniform(vmin, vmax, gamma),
+                    },
+                ),
+                _ => unreachable!(),
+            };
             if !(1..=MAX_SCENES).contains(&n_scenes)
                 || pairs.len()
                     > (n_scenes as usize * MAX_INPUTS_PER_SCENE as usize)
@@ -464,10 +505,16 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 Some(c) if c.len() == n_scenes as usize => c,
                 Some(_) => return Err("invalid mosaic size".into()),
             };
-            let program = Program::compile_ir(&ir).map_err(|e| e.to_string())?;
-            if counts.iter().any(|&n| {
-                !(1..=MAX_INPUTS_PER_SCENE).contains(&n) || n < u32::from(program.num_inputs())
-            }) || counts.iter().map(|&n| u64::from(n)).sum::<u64>() != pairs.len() as u64
+            let required = program
+                .programs()
+                .iter()
+                .map(|p| u32::from(p.num_inputs()))
+                .max()
+                .unwrap_or(0);
+            if counts
+                .iter()
+                .any(|&n| !(1..=MAX_INPUTS_PER_SCENE).contains(&n) || n < required)
+                || counts.iter().map(|&n| u64::from(n)).sum::<u64>() != pairs.len() as u64
             {
                 return Err(
                     "invalid input count or unbound expression slot in mosaic scene".into(),

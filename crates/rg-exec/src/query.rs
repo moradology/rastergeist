@@ -33,12 +33,18 @@ pub(crate) enum Target {
 }
 
 #[derive(Clone)]
-pub(crate) enum QueryProgram {
+pub enum QueryProgram {
     Scalar(Program),
     Rgb {
         programs: [Program; 3],
         stretch: RgbStretch,
     },
+}
+
+impl From<Program> for QueryProgram {
+    fn from(program: Program) -> Self {
+        Self::Scalar(program)
+    }
 }
 
 impl QueryProgram {
@@ -1472,12 +1478,15 @@ impl Engine {
         &mut self,
         scenes: Vec<MosaicScene>,
         camera: impl Into<rg_plan::PageCamera>,
-        program: Program,
+        program: impl Into<QueryProgram>,
         have: MosaicResidency,
         pixels: rg_mosaic::ResidentPixels,
         analytics: bool,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
+        let program = program.into();
+        let rgba = program.scalar().is_none();
+        let analytics = analytics && !rgba;
         let display = camera.into();
         let camera = display.camera;
         let mut inputs: Vec<InputBinding> = Vec::new();
@@ -1492,9 +1501,13 @@ impl Engine {
         }
         self.start_query(
             inputs,
-            QueryProgram::Scalar(program),
+            program,
             OutputSpec {
-                format: PixelFormat::R32ui,
+                format: if rgba {
+                    PixelFormat::Rgba8
+                } else {
+                    PixelFormat::R32ui
+                },
                 ramp: None,
                 histogram: histogram.filter(|_| analytics),
             },

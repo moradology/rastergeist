@@ -1,3 +1,4 @@
+import { EXPR_BLOCK_BYTES } from "./expr_glsl.js";
 // GLSL programs and GL resource helpers of the native renderer (js/host/gl_native.js):
 // shader sources, program linking, the WebGL2 capability probe and texture/buffer
 // allocation. Hosts that draw native tiles in another WebGL2 context (the MapLibre
@@ -180,7 +181,7 @@ int wantedLevel(vec2 dx, vec2 dy, bool filtered, out float blend) {
 
 // Both pool formats integrate the same parallelogram. Specialize the accumulator so a
 // scalar pass carries one weighted value and an RGBA pass carries three.
-function pagedFilter(rgba) {
+export function pagedFilter(rgba) {
   const valueType = rgba ? "vec3" : "float", sumType = rgba ? "vec4" : "vec2";
   const channels = rgba ? "rgb" : "x", weight = rgba ? "a" : "y";
   return `// The filtered value of level l under q, whose screen derivatives are dx, dy (reference
@@ -527,6 +528,10 @@ export function linkProgram(gl, vs, fs, feedback = false) {
 
 export function program(gl, fragment, vertexSource = vertex, feedback = false) {
   const p = linkProgram(gl, vertexSource, fragment, feedback);
+  return programUniforms(gl, p);
+}
+
+export function programUniforms(gl, p) {
   const pass = { p };
   for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
     const name = gl.getActiveUniform(p, i).name;
@@ -534,6 +539,75 @@ export function program(gl, fragment, vertexSource = vertex, feedback = false) {
     pass[name] = pass[name.replace(/\[0\]$/, "")] = gl.getUniformLocation(p, name);
   }
   return pass;
+}
+
+export function expressionBinding(gl) {
+  return Math.min(gl.getParameter(gl.MAX_UNIFORM_BUFFER_BINDINGS) - 2, 22);
+}
+
+// Run with probe's known 1x1 RGBA attachment and viewport. Verify all sampler
+// classes and dynamic std140 access before negotiating the raw wire protocol.
+function verifyRawInputs(gl) {
+  if (!gl.getIndexedParameter || gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE) < EXPR_BLOCK_BYTES ||
+      gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < 15) return false;
+  const buf = gl.getParameter(gl.UNIFORM_BUFFER_BINDING), point = expressionBinding(gl);
+  const indexed = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, point);
+  const offset = gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, point);
+  const size = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, point);
+  const alignment = gl.getParameter(gl.UNPACK_ALIGNMENT);
+  const arrays = [], textures = [];
+  let ubo, pass;
+  const specs = [["R8UI","UNSIGNED_BYTE",Uint8Array,1], ["R16UI","UNSIGNED_SHORT",Uint16Array,2],
+    ["R16I","SHORT",Int16Array,-3], ["R32F","FLOAT",Float32Array,4], ["R32UI","UNSIGNED_INT",Uint32Array,5]];
+  try {
+    pass = program(gl, `#version 300 es
+precision highp float; precision highp int;
+layout(std140) uniform Probe { uvec4 v[2]; };
+uniform int i;
+${specs.map(([f],j)=>`uniform highp ${f==="R16I"?"i":f==="R32F"?"":"u"}sampler2DArray s${j};`).join("\n")}
+out vec4 color;
+void main(){ int sum=int(v[i].x)+${specs.map((_,j)=>`int(texelFetch(s${j},ivec3(0),0).r)`).join("+")};
+uint maximum=v[i].y, negativeZero=v[i].z;
+float overflow=uintBitsToFloat(maximum)*2.;
+bool exact=floatBitsToUint(overflow)==0x7f800000u
+  && floatBitsToUint(uintBitsToFloat(negativeZero))==0x80000000u
+  && floatBitsToUint(abs(uintBitsToFloat(negativeZero)))==0u;
+color=vec4(float(sum)/255.,float(exact),0.,1.); }`, `#version 300 es
+void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}`);
+    gl.useProgram(pass.p);
+    ubo = gl.createBuffer();
+    gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+    gl.bufferData(gl.UNIFORM_BUFFER, new Uint32Array([0,0,0,0,100,0x7f7fffff,0x80000000,0]), gl.STATIC_DRAW);
+    gl.uniformBlockBinding(pass.p, gl.getUniformBlockIndex(pass.p,"Probe"),point);
+    gl.bindBufferBase(gl.UNIFORM_BUFFER,point,ubo);
+    gl.uniform1i(pass.i,1);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+    for(const [j,[f,type,T,value]] of specs.entries()) {
+      gl.activeTexture(gl.TEXTURE0+j);
+      arrays.push(gl.getParameter(gl.TEXTURE_BINDING_2D_ARRAY));
+      const tex=gl.createTexture();
+      textures.push(tex);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY,tex);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,gl[f],1,1,1);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,0,1,1,1,f==="R32F"?gl.RED:gl.RED_INTEGER,gl[type],new T([value]));
+      gl.uniform1i(pass["s"+j],j);
+    }
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    const px=new Uint8Array(4);
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+    return px[0]===109 && px[1]===255 && gl.getError()===gl.NO_ERROR;
+  } finally {
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT,alignment);
+    if(indexed && size) gl.bindBufferRange(gl.UNIFORM_BUFFER,point,indexed,offset,size);
+    else gl.bindBufferBase(gl.UNIFORM_BUFFER,point,indexed);
+    gl.bindBuffer(gl.UNIFORM_BUFFER,buf);
+    arrays.forEach((tex,j)=>{ gl.activeTexture(gl.TEXTURE0+j); gl.bindTexture(gl.TEXTURE_2D_ARRAY,tex); });
+    for(const tex of textures) gl.deleteTexture(tex);
+    if(ubo) gl.deleteBuffer(ubo);
+    if(pass) gl.deleteProgram(pass.p);
+  }
 }
 
 // Exercise the production decode and palette lookup. The least significant mantissa bit
@@ -625,6 +699,8 @@ export function probe(gl, ledger, { paged = false } = {}) {
       try {
         verifyPagedAddressing(gl, caps, ledger);
         caps.pagedNative = true;
+        try { caps.gpuExpr = verifyRawInputs(gl); }
+        catch { caps.gpuExpr = false; }
       } catch (error) {
         caps.pagedReason = error.message;
       }

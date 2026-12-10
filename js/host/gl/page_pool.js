@@ -58,10 +58,12 @@ const pageKey = (group, ifd, px, py) => group + "/" + ifd + "/" + px + "/" + py;
 
 export class PagePool {
   /** `account(delta)` hears every GPU byte the pool and the page table hold. */
-  constructor(gl, account, pageChanged = null) {
+  constructor(gl, account, pageChanged = null, accountCpu = null) {
     this.pageChanged = pageChanged;
     this.gl = gl;
     this.account = account;
+    this.accountCpu = accountCpu;
+    this.sampleBytes = 0;
     this.geometry = null;
     this.tex = this.table = this.readFbo = null;
     // CPU mirror of the page table, flushed to the texture once per frame.
@@ -159,6 +161,8 @@ export class PagePool {
     }
     if (this.readFbo) gl.deleteFramebuffer(this.readFbo);
     this.tex = this.table = this.readFbo = this.mirror = this.scratch = this.geometry = null;
+    this.accountCpu?.(-this.sampleBytes);
+    this.sampleBytes = 0;
     this.slots = [];
     this.windows = [];
     this.dirty = [];
@@ -171,6 +175,8 @@ export class PagePool {
   // textures stay; their stale texels are unreachable without a page-table entry.
   freePages() {
     if (!this.geometry) return;
+    this.accountCpu?.(-this.sampleBytes);
+    this.sampleBytes = 0;
     this.slots.fill(null);
     this.pages.clear();
     this.prefix.clear();
@@ -264,6 +270,10 @@ export class PagePool {
       if (!page) { stats.divergences++; return; }
       this.park(a);
       this.pages.delete(pageKey(page.group, page.ifd, page.px, page.py));
+      if (page.samples) {
+        this.sampleBytes -= page.samples.byteLength;
+        this.accountCpu?.(-page.samples.byteLength);
+      }
       this.slots[a] = null;
       stats.evicts++;
     } else if (op === V4_UNMAP) {
@@ -405,46 +415,62 @@ export class PagePool {
     const type = g.rgba || g.format === "R8UI" ? gl.UNSIGNED_BYTE : g.format === "R16UI" ? gl.UNSIGNED_SHORT :
       g.format === "R16I" ? gl.SHORT : g.format === "R32F" ? gl.FLOAT : gl.UNSIGNED_INT;
     const alignment = texelBytes(g.format);
-    const priorAlignment = alignment < 4 ? gl.getParameter(gl.UNPACK_ALIGNMENT) : null;
+    const priorAlignment = g.poolId || alignment < 4 ? gl.getParameter(gl.UNPACK_ALIGNMENT) : null;
     const comps = g.rgba ? 4 : 1;
     let wrote = false;
-    for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
-      for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
-        const slot = this.pages.get(pageKey(group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
-        // The strip's rows that fall in this page, in tile rows and in page texels.
-        const r0 = Math.max(prefix, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
-        if (r0 < r1) stats.stripSegments++;
-        if (!page || page.win < 0 || page.ready === page.rows) {
-          if (r0 < r1) stats.segmentsSkipped++;
-          continue;
-        }
-        if (r0 < r1) {
-          const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
-          const [cellX, cellY, layer] = slotOrigin(g, slot);
-          if (!wrote) {
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
-            // The segment's rows are `w` texels apart in the strip. Its first texel is the
-            // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
-            // image height, so no skip state is used at all.
-            if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
-            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
-            wrote = true;
+    const priorRowLength = g.poolId ? gl.getParameter(gl.UNPACK_ROW_LENGTH) : 0;
+    try {
+      for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
+        for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
+          const slot = this.pages.get(pageKey(group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
+          // The strip's rows that fall in this page, in tile rows and in page texels.
+          const r0 = Math.max(prefix, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
+          if (r0 < r1) stats.stripSegments++;
+          if (!page || page.win < 0 || page.ready === page.rows) {
+            if (r0 < r1) stats.segmentsSkipped++;
+            continue;
           }
-          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, cellX + c0 - (px << log2), cellY + y0 + r0 - (py << log2), layer,
-            c1 - c0, r1 - r0, 1, format, type, values.subarray(comps * ((r0 - start) * w + c0 - x0)));
-        }
-        const ready = Math.max(page.ready, this.pageReady(level, page));
-        if (ready !== page.ready) {
-          page.ready = ready;
-          this.write(page.win, px, py, (slot | (ready << PT_READY_SHIFT) | PT_VALID) >>> 0);
+          if (r0 < r1) {
+            const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
+            const [cellX, cellY, layer] = slotOrigin(g, slot);
+            if (!wrote) {
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
+              // The segment's rows are `w` texels apart in the strip. Its first texel is the
+              // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
+              // image height, so no skip state is used at all.
+              if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
+              gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
+              wrote = true;
+            }
+            if (g.poolId) {
+              if (!page.samples) {
+                page.samples = new values.constructor(size * size);
+                this.sampleBytes += page.samples.byteLength;
+                this.accountCpu?.(page.samples.byteLength);
+              }
+              for (let r = r0; r < r1; r++) {
+                const src = (r - start) * w + c0 - x0;
+                page.samples.set(values.subarray(src, src + c1 - c0),
+                  ((y0 + r) & (size - 1)) * size + (c0 & (size - 1)));
+              }
+            }
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, cellX + c0 - (px << log2), cellY + y0 + r0 - (py << log2), layer,
+              c1 - c0, r1 - r0, 1, format, type, values.subarray(comps * ((r0 - start) * w + c0 - x0)));
+          }
+          const ready = Math.max(page.ready, this.pageReady(level, page));
+          if (ready !== page.ready) {
+            page.ready = ready;
+            this.write(page.win, px, py, (slot | (ready << PT_READY_SHIFT) | PT_VALID) >>> 0);
+          }
         }
       }
-    }
-    if (wrote) {
-      if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, priorAlignment);
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    } finally {
+      if (wrote) {
+        if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, priorAlignment);
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, priorRowLength);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+      }
     }
     return wrote;
   }
@@ -506,6 +532,14 @@ export class PagePool {
     if (!page || page.win !== level.window || (y & mask) >= page.ready) return null;
     const [cellX, cellY, layer] = slotOrigin(g, slot);
     return [cellX + (x & mask), cellY + (y & mask), layer];
+  }
+
+  rawWord(ifd, x, y, group) {
+    if (!this.locate(ifd, x, y, group)) return null;
+    const size = this.pageSize, slot = this.pages.get(pageKey(group, ifd, Math.floor(x/size), Math.floor(y/size)));
+    const samples = this.slots[slot].samples, i = (y % size)*size + x % size;
+    if (samples instanceof Float32Array) return new Uint32Array(samples.buffer)[i];
+    return samples[i] >>> 0;
   }
 
   // Read a Rust-requested band of a complete tile in page-sized rectangles.

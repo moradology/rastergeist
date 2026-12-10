@@ -62,7 +62,7 @@ function readLayer(dv, start, end) {
     stretch = {min: [float(), float(), float()], max: [float(), float(), float()], gamma: float()};
   }
   if (at !== end) throw Error("Trailing GPU layer words");
-  return {bindings, segments, stretch};
+  return {bindings, segments, stretch, wire:new Uint8Array(dv.buffer,dv.byteOffset+start,end-start).slice()};
 }
 
 export const V4_NO_WINDOW = 0xffffffff;
@@ -75,14 +75,18 @@ export function manifestVersion(bytes) {
 }
 
 /** The POOL command of a Manifest v4 blob (the one that allocates the pool and its page table), or null. */
-export function poolCommand(bytes, poolId = 0) {
+export function* poolCommands(bytes) {
   if (manifestVersion(bytes) !== 4 || bytes.byteLength < V4_HEADER_BYTES) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const n = Math.min(dv.getUint32(12, true), Math.floor((bytes.byteLength - V4_HEADER_BYTES) / (4 * COMMAND_WORDS)));
   for (let i = 0; i < n; i++) {
     const at = V4_HEADER_BYTES + 4 * COMMAND_WORDS * i;
-    if (dv.getUint32(at, true) === (poolId * 256 + V4_POOL)) return Array.from({ length: COMMAND_WORDS }, (_, j) => dv.getUint32(at + 4 * j, true));
+    if ((dv.getUint32(at, true) & 255) === V4_POOL) yield Array.from({ length: COMMAND_WORDS }, (_, j) => dv.getUint32(at + 4 * j, true));
   }
+}
+
+export function poolCommand(bytes, poolId = 0) {
+  for (const cmd of poolCommands(bytes)) if (cmd[0] >>> 8 === poolId) return cmd;
   return null;
 }
 
@@ -102,7 +106,18 @@ export function readV4(bytes, lastSeq) {
   }
   const layerWords = u32(28), layerEnd = at + 4 * layerWords;
   if (Boolean(layerWords) !== Boolean(flags & V4_FLAG_GPU_EXPR) || layerEnd > bytes.byteLength) throw Error("Invalid GPU layer length");
-  const gpuLayer = layerWords ? readLayer(dv, at, layerEnd) : null;
+  let gpuLayer = null, sceneLayers = null;
+  if (layerWords && (flags & V4_FLAG_MOSAIC)) {
+    sceneLayers = new Map();
+    while (at < layerEnd) {
+      if (at + 8 > layerEnd) throw Error("Truncated scene expression");
+      const index = u32(at), end = at + 8 + 4 * u32(at+4);
+      if (end > layerEnd || sceneLayers.has(index)) throw Error("Invalid scene expression");
+      sceneLayers.set(index, readLayer(dv, at+8, end));
+      at = end;
+    }
+    gpuLayer = sceneLayers.values().next().value;
+  } else if (layerWords) gpuLayer = readLayer(dv, at, layerEnd);
   at = layerEnd;
   const records = [];
   for (let i = 0; i < nScene; i++) {
@@ -147,6 +162,6 @@ export function readV4(bytes, lastSeq) {
     }
     return { ...s, vertices, indices };
   });
-  return { seq, flags, ...(gpuLayer && {gpuLayer}), rgba: Boolean(flags & V4_FLAG_RGBA), rowStreaming: Boolean(flags & V4_FLAG_ROW_STREAMING),
+  return { seq, flags, ...(gpuLayer && {gpuLayer}), ...(sceneLayers && {sceneLayers}), rgba: Boolean(flags & V4_FLAG_RGBA), rowStreaming: Boolean(flags & V4_FLAG_ROW_STREAMING),
     mosaic: Boolean(flags & V4_FLAG_MOSAIC), commands, scenes };
 }

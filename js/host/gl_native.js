@@ -5,7 +5,7 @@ import {
   TILE_VS as vertex, createTexture, linkProgram, probe, program,
 } from "./gl/programs.js";
 import {
-  ManifestSequenceError, manifestVersion, poolCommand,
+  ManifestSequenceError, manifestVersion, poolCommand, poolCommands,
 } from "./gl/manifest_codec.js";
 import { PagedView, initPagedPass } from "./gl/paged_view.js";
 import { pageTableBytes, poolBytes, poolGeometry } from "./gl/page_pool.js";
@@ -23,7 +23,7 @@ export {
   COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, INSTANCE_BUFFER_BYTES, MAX_LEVELS, MESH_OVERLAY_FS, ManifestSequenceError,
   PAGED_ADDRESSING_GLSL, PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAN_TELEMETRY_IDLE,
   TILE_INPUTS_GLSL, createTexture, decodeR32ui, initPagedPass, linkProgram, manifestVersion, meshFromVertices, meshPixel,
-  pageTableBytes, poolBytes, poolCommand, poolGeometry, program, sceneGeometryBytes,
+  pageTableBytes, poolBytes, poolCommand, poolCommands, poolGeometry, program, sceneGeometryBytes,
 };
 
 export const LUT_BYTES = 256 * 4;
@@ -139,6 +139,7 @@ export class NativeRenderer {
     // Manifest v4 executor (./gl/paged_view.js): the page pool, the installed scene, whether
     // the installed view is paged, and its counters. `pagedVersion` counts installs (the
     // scene uniforms of each pass follow it); `fixedLevel` >= 0 pins the sampled level.
+    this.pools = new Map();
     this.pool = null;
     this.paged = null;
     this.pagedScenes = [];
@@ -161,6 +162,7 @@ export class NativeRenderer {
 
   /** The data program of the installed view: paged or per tile, scalar or RGBA8. */
   dataPass() {
+    if (this.gpuLayer && this.drawsPaged) return this.rawPass.pass();
     return this.isRgba ? this.pagedRgbaData : this.pagedData;
   }
 
@@ -168,7 +170,7 @@ export class NativeRenderer {
   get drawsData() { return this.drawsPaged; }
 
   /** Whether the renderer holds anything the residency ledger counts: tiles, a page pool or a scene mesh. */
-  get holdsResidency() { return Boolean(this.pool?.geometry) || Boolean(this.paged); }
+  get holdsResidency() { return this.pools.size > 0 || Boolean(this.paged); }
 
   /** True once after a failed Manifest v4 dropped everything: the ledger must be cleared, not rolled back. */
   takeResidencyLost() {
@@ -267,6 +269,11 @@ export class NativeRenderer {
 
   dispose() {
     this.clear();
+    if (this.rawPass) {
+      this.account(-this.rawPass.ring.size);
+      this.rawPass.dispose();
+      this.rawPass = null;
+    }
     this.releasePan("dispose");
     if (this.pan.copy) this.gl.deleteProgram(this.pan.copy.p);
     this.pan.copy = null;

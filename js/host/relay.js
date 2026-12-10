@@ -1,6 +1,6 @@
 // Forward ordered Manifest v4 commands, strips and styles to the MapLibre context.
 import { PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
-import { V4_FLAG_ROW_STREAMING, manifestVersion } from "./gl/manifest_codec.js";
+import { V4_FLAG_MOSAIC, V4_FLAG_ROW_STREAMING, manifestVersion } from "./gl/manifest_codec.js";
 
 const copy = (view) => view.slice();
 
@@ -10,6 +10,8 @@ export class RelayForwarder {
   constructor(sink) {
     this.sink = sink;
     this.cpuBytes = 0;
+    this.claimBytes = 0;
+    this.plannedClaimBytes = 0;
     this.streaming = false;
     this.installing = false;
     this.rowStreaming = false;
@@ -24,7 +26,7 @@ export class RelayForwarder {
   reservePan() {}
 
   /** GPU bytes the host renderer holds outside tiles: its colour ramp and world-copy origins (the drawable is MapLibre's). */
-  fixedGpuBytes() { return RENDERER_BYTES + (this.claimBytes ?? 0); }
+  fixedGpuBytes() { return RENDERER_BYTES + (this.rawFixedBytes ?? 0) + (this.claimBytes ?? 0); }
 
   setScenes(keys) { this.sink.op({ op: "scenes", keys }); }
 
@@ -42,10 +44,13 @@ export class RelayForwarder {
   *manifestSteps(bytes) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (manifestVersion(bytes) !== 4) throw Error("Unsupported native manifest");
-    this.rowStreaming = Boolean(dv.getUint32(8, true) & V4_FLAG_ROW_STREAMING);
+    const flags = dv.getUint32(8, true);
+    this.rowStreaming = Boolean(flags & V4_FLAG_ROW_STREAMING);
     this.streaming = true;
     const blob = copy(bytes);
-    this.sink.op({ op: "manifest", bytes: blob }, [blob.buffer], blob.byteLength);
+    const needsClaim = Boolean(flags & V4_FLAG_MOSAIC) && dv.getUint32(16, true) >= 2;
+    this.sink.op({ op: "manifest", bytes: blob, query: this.rawQuery }, [blob.buffer], blob.byteLength);
+    this.claimBytes = needsClaim ? this.plannedClaimBytes : 0;
   }
 
   upload(desc, values) {

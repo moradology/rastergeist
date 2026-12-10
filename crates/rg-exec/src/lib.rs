@@ -34,15 +34,17 @@ mod eval;
 mod planning;
 mod query;
 use planning::StepOutcome;
+pub use query::QueryProgram;
 use query::{
-    ActiveQuery, Admission, Analytics, PagedTiles, PlanStage, QueryPhase, QueryProgram, RunState,
-    StagedView, Target, UnitState, Warmup, deps_ready,
+    ActiveQuery, Admission, Analytics, PagedTiles, PlanStage, QueryPhase, RunState, StagedView,
+    Target, UnitState, Warmup, deps_ready,
 };
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
 mod band_pool;
 mod gpu_layer;
+pub use gpu_layer::CursorExpression;
 pub mod manifest_v4;
 mod page_pool;
 mod page_residency;

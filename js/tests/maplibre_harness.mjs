@@ -55,7 +55,7 @@ const ENABLE_CAPS = ["BLEND", "CULL_FACE", "DEPTH_TEST", "DITHER", "POLYGON_OFFS
 const PIXEL_STORE = ["UNPACK_ALIGNMENT", "UNPACK_ROW_LENGTH", "UNPACK_SKIP_ROWS", "UNPACK_SKIP_PIXELS",
   "UNPACK_IMAGE_HEIGHT", "UNPACK_SKIP_IMAGES", "UNPACK_FLIP_Y_WEBGL", "UNPACK_PREMULTIPLY_ALPHA_WEBGL",
   "UNPACK_COLORSPACE_CONVERSION_WEBGL", "PACK_ALIGNMENT", "PACK_ROW_LENGTH", "PACK_SKIP_ROWS", "PACK_SKIP_PIXELS"];
-const UNITS = 8;
+const UNITS = 16;
 
 // Attribute locations of the tile vertex shaders (TILE_INPUTS_GLSL): per-vertex, then per-instance.
 // Shared with the worker tests' mock (gl_mock.mjs), like the two fetch helpers below.

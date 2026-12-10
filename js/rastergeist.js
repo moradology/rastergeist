@@ -460,11 +460,11 @@ function normalizeInspection(m) {
     x: m.x,
     y: m.y,
     source: gpu ? "gpu" : "engine",
-    kind: gpu ? "scalar" : exact.kind,
+    kind: gpu ? (gpu.rgb ? "rgb" : "scalar") : exact.kind,
     valid: primary.valid,
     value: primary.valid ? primary.value : NaN,
-    rgb: gpu ? null : exact.rgb,
-    rgba: gpu ? null : exact.rgba,
+    rgb: primary.rgb ?? null,
+    rgba: primary.rgba ?? null,
     ifd: primary.ifd,
     srcX: exact?.srcX ?? null,
     srcY: exact?.srcY ?? null,
@@ -506,7 +506,7 @@ export class RastergeistClient {
     // Pass false for per-tile rendering, or { pageSize, maxArrayTextureLayers,
     // maxTextureSize } to override pool sizing. Mosaics use per-tile rendering.
     this._pagedNative = options.pagedNative ?? true;
-    this._gpuExpr = options.gpuExpr ?? false;
+    this._gpuExpr = options.gpuExpr ?? true;
     this._debounceMs = options.debounceMs ?? 80;
     this._dedupe = options.dedupe !== false;
     this._worker = null;
@@ -612,7 +612,7 @@ export class RastergeistClient {
     const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
     init.pagedNative = this._pagedNative;
     if (opts.gpuExpr !== undefined) this._gpuExpr = opts.gpuExpr;
-    if (this._gpuExpr) init.gpuExpr = true;
+    if (!this._gpuExpr) init.gpuExpr = false;
     if (globalThis.document) {
       init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
         mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };
@@ -850,7 +850,6 @@ export class RastergeistClient {
     const scenes = hasMosaic ? normalizeMosaic(opts.mosaic) : null;
 
     const rgb = isRgbOpts(opts);
-    if (rgb && scenes) throw new RangeError("RGB is not supported for mosaics; use a scalar formula");
     let irBytes = opts.irBytes ?? null;
     let rgbIrBytes = null;
     if (rgb) {
@@ -1129,10 +1128,9 @@ export class RastergeistClient {
 
   /**
    * Value at an EPSG:3857 point from data that is already resident; never fetches, renders or
-   * touches the active query. Resolves `null` where nothing is loaded. In native mode scalar
-   * layers read the exact R32UI texel being drawn (`source: "gpu"`); otherwise, and always for
-   * True-Color layers, the engine evaluates the active expression from its warm block cache
-   * (`source: "engine"`). Rejects on a worker error, a failed `init()`, `dispose()` or after
+   * touches the active query. Native expression layers evaluate the displayed texel from
+   * resident band samples. Evaluated scalar layers read their R32UI texel. The engine supplies
+   * a warm-cache readout when available. Rejects on error, disposal or after
    * `timeoutMs` (default 5000; `0` disables).
    */
   inspect(x, y, opts = {}) {

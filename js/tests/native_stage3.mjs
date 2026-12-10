@@ -59,7 +59,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   };
   const run = (edits = {}) => receive("done", () => send("nativeTiles3857", { ...query, ...edits }));
   // Align pages with the TIFF grid to expose independently predictable row frontiers.
-  await receive("ready", () => worker.postMessage({ type: "init", canvas, pagedNative: {pageSize:32}, testHooks: true }, [canvas]));
+  const ready = await receive("ready", () => worker.postMessage({ type: "init", canvas, pagedNative: {pageSize:32}, testHooks: true }, [canvas]));
   await receive("nativeView", () => send("nativeTiles3857", { ...query, slowMo: "step" }));
 
   // Independent oracle in global IFD texels, including provisional taps and the coarse
@@ -189,8 +189,8 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   // pages are warm. Complete an expression over those blocks before checking cache reuse.
   await run({ irBytes: compileFormula("b0 + 3", { b0: 0 }) });
   const expr = await run({ irBytes: compileFormula("b0 + 7", { b0: 0 }) });
-  assert(!expr.httpGets && expr.proof.rows === 160 && expr.fragsEmitted > 0, "warm expression failed "+JSON.stringify([expr.httpGets,expr.proof.rows,expr.fragsEmitted,expr.stats]));
-  assert(expr.stripBytes === 5 * 32 * 32 * 4, "unexpected native interior upload size");
+  assert(!expr.httpGets && (ready.capabilities.gpuExpr ? expr.proof.rows === 0 && expr.fragsEmitted === 0 : expr.proof.rows === 160 && expr.fragsEmitted > 0), "warm expression failed "+JSON.stringify([expr.httpGets,expr.proof.rows,expr.fragsEmitted,expr.stats]));
+  assert(expr.stripBytes === (ready.capabilities.gpuExpr ? 0 : 5 * 32 * 32 * 4), "unexpected native interior upload size");
   const edited = await pixels();
   checkFrame(edited, 7);
 

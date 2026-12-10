@@ -330,7 +330,7 @@ export interface RastergeistClientOptions {
    * other standalone views use screen patches. Default true.
    */
   pagedNative?: boolean | PagedNativeOptions;
-  /** Request raw-band expression records when the renderer supports them. Default false. */
+  /** Evaluate eligible expressions over native band textures. Defaults to true after a successful WebGL2 probe. */
   gpuExpr?: boolean;
   /** Default `scheduleRender` delay. Default 80 ms. */
   debounceMs?: number;
@@ -351,7 +351,7 @@ export interface PagedNativeOptions {
 export interface InitOptions {
   testHooks?: boolean;
   pagedNative?: boolean | PagedNativeOptions;
-  /** Request raw-band expression records when the renderer supports them. Default false. */
+  /** Evaluate eligible expressions over native band textures. Defaults to true after a successful WebGL2 probe. */
   gpuExpr?: boolean;
 }
 
@@ -435,6 +435,8 @@ export interface Capabilities extends GpuProfile {
    * not. Probed only for a client that asked for `pagedNative`; false otherwise.
    */
   pagedNative?: boolean;
+  /** The context passed the typed band texture and uniform-buffer expression probe. */
+  gpuExpr?: boolean;
   pagedReason?: string | null;
 }
 export interface ReadyMessage extends GpuProfile {
@@ -604,8 +606,10 @@ export interface ExactReadout {
   /** RGB only: displayed RGBA8 texel after stretch + gamma (`[0,0,0,0]` when invalid). */
   rgba: [number, number, number, number] | null;
 }
-/** The exact R32UI texel drawn by the native GPU path (scalar layers only). */
+/** The resident texel under the cursor in a native view. */
 export interface GpuReadout {
+  rgb?: [number, number, number];
+  rgba?: [number, number, number, number];
   value: number;
   valid: boolean;
   ifd: number;
