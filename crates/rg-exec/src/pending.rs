@@ -12,8 +12,7 @@
 //!   failed ([`Pending::take_failed`]). It is retired as soon as the host
 //!   proves the install (a strip lands) or a newer view replaces it.
 //!
-//! The snapshot is generic so the tile-keyed Manifest v3 state and the page
-//! pool of Manifest v4 roll back through one mechanism, bit for bit.
+//! A snapshot includes the page pool, window placements and undelivered commands.
 
 /// What one manifest changed, and the manifest it belongs to.
 pub(crate) struct Snapshot<S> {

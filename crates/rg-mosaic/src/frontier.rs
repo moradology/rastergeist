@@ -35,15 +35,6 @@ impl CoverageLayer {
         }
     }
 
-    /// A contributor that will never be drawn: its cells stay outstanding,
-    /// including any it already made valid.
-    fn revoke(&mut self, tile: &ScreenMask) {
-        for (x, y) in tile.cells() {
-            self.waiting[y * ScreenMask::SIDE + x] += 1;
-            self.valid.0[y] &= !(1 << x);
-        }
-    }
-
     /// `interior` is the graph's mask for this layer's scene and level.
     fn arrive(&mut self, interior: &ScreenMask, tile: &ScreenMask, bad: &ScreenMask) {
         for (x, y) in tile.cells() {
@@ -63,19 +54,12 @@ impl CoverageLayer {
 
 /// What the host and the static planner tell a new [`MosaicFrontier`].
 #[derive(Default)]
-pub struct Host<'a> {
-    /// Manifest tile IDs the host reported dropped before the frontier was
-    /// built ([`MosaicFrontier::drop_tiles`] handles later reports).
-    pub dropped: &'a [u32],
+pub struct Host {
     /// The manifest's coarse level may preview it below the draw floor
     /// ([`crate::MosaicLayout::coarse_preview`]). That preview is drawn
     /// smaller than the floor the padded screen grid assumes, so while it
     /// holds a coarse tile is cancelled only by exact coarse witnesses.
     pub coarse_preview: bool,
-    /// The host never acknowledged its coarse drops for this manifest
-    /// (`Cmd::DropMosaicTiles`): silence cannot be told from "none dropped",
-    /// so no coarse tile may witness another and every coarse tile streams.
-    pub drops_unreported: bool,
 }
 
 /// Streamed coarse evidence of a scene whose every coarse tile streams.
@@ -134,11 +118,6 @@ pub struct MosaicFrontier {
     /// plan skips. Their unobserved prefix may hold nodata, so they never
     /// witness coverage or publish validity.
     resumed: Vec<bool>,
-    /// Tiles the host dropped from its manifest (coarse tiles over its texture
-    /// size or GPU budget). They are never drawn, so never witnesses. Each
-    /// dropped tile has already resolved its screen-grid successors' count
-    /// once; later strips or a cancellation of its own never resolve it again.
-    dropped: Vec<bool>,
     /// Tiles this frontier cancelled.
     cancelled: Vec<bool>,
     /// Every painter scene in the view.
@@ -189,7 +168,7 @@ impl UnprimedFrontier {
         pinned: impl Fn(usize) -> bool,
         known: impl Fn(usize) -> Option<Option<Rect>>,
         is_resumed: impl Fn(usize) -> bool,
-        host: Host<'_>,
+        host: Host,
         coarse_units: usize,
     ) -> Option<Self> {
         MosaicFrontier::build(dag, plan, pinned, known, is_resumed, host, coarse_units).map(Self)
@@ -225,7 +204,7 @@ impl MosaicFrontier {
         pinned: impl Fn(usize) -> bool,
         known: impl Fn(usize) -> Option<Option<Rect>>,
         is_resumed: impl Fn(usize) -> bool,
-        host: Host<'_>,
+        host: Host,
         coarse_units: usize,
     ) -> Option<Self> {
         let dag = dag.into();
@@ -271,12 +250,8 @@ impl MosaicFrontier {
         // A certified coarse preview is drawn below the floor that screen-grid
         // proofs assume: keep its coarse tiles off the screen path.
         let coarse_screen = |l: usize| host.coarse_preview && coarse(l) && dag.screen_edge(l);
-        // Witnesses share their target's level, so releasing every coarse
-        // target disables every coarse witness of a silent host.
-        let unacked = |l: usize| host.drops_unreported && coarse(l);
         let mut counts = FrontierCounts::new(&dag);
-        for l in (0..n).filter(|&l| pinned(l) || waits_outside[l] || coarse_screen(l) || unacked(l))
-        {
+        for l in (0..n).filter(|&l| pinned(l) || waits_outside[l] || coarse_screen(l)) {
             counts.release(l);
         }
         let mut layers = BTreeMap::new();
@@ -294,19 +269,8 @@ impl MosaicFrontier {
                 }
             }
         }
-        let mut dropped = vec![false; n];
-        for &t in host.dropped {
-            if let Some(d) = dropped.get_mut(t as usize) {
-                *d = true;
-            }
-        }
-        // A dropped resident texture is no longer drawn: no recorded validity.
         let known: Vec<_> = (0..n)
-            .map(|t| {
-                (units[t].is_empty() && !dropped[t])
-                    .then(|| known(t))
-                    .flatten()
-            })
+            .map(|t| units[t].is_empty().then(|| known(t)).flatten())
             .collect();
         let resumed: Vec<bool> = (0..n)
             .map(|t| !units[t].is_empty() && is_resumed(t))
@@ -314,7 +278,7 @@ impl MosaicFrontier {
         // Tiles that will never supply evidence resolve their screen-grid
         // successors now: a dropped tile exactly once, here.
         for (t, range) in units.iter().enumerate() {
-            if dropped[t] || (range.is_empty() && known[t].is_none()) {
+            if range.is_empty() && known[t].is_none() {
                 for &l in dag.successors(t) {
                     counts.resolve_one(l);
                 }
@@ -322,7 +286,7 @@ impl MosaicFrontier {
         }
         for (t, (tile, range)) in dag.tiles().iter().zip(&units).enumerate() {
             if let Some(layer) = layers.get_mut(&(tile.scene, tile.level)) {
-                if range.is_empty() || resumed[t] || dropped[t] {
+                if range.is_empty() || resumed[t] {
                     // A resident texture streams nothing in this query, a
                     // resumed tile omits its prefix rows, and a dropped tile is
                     // never drawn. Keep its entire filter support outstanding
@@ -341,8 +305,7 @@ impl MosaicFrontier {
         // An exact target with a region no candidate can ever certify (all
         // dropped, resumed, or resident without recorded validity) fails now:
         // release it at once instead of on its next witness event.
-        let viable =
-            |u: usize| !resumed[u] && !dropped[u] && (!units[u].is_empty() || known[u].is_some());
+        let viable = |u: usize| !resumed[u] && (!units[u].is_empty() || known[u].is_some());
         for l in 0..n {
             if counts.waiting(l)
                 && dag
@@ -416,7 +379,6 @@ impl MosaicFrontier {
             released_log: BTreeSet::new(),
             known,
             resumed,
-            dropped,
             cancelled: vec![false; n],
             scenes,
             overviews,
@@ -476,46 +438,6 @@ impl MosaicFrontier {
 
     /// Whether tile `t` has already resolved its screen-grid successors'
     /// predecessor count: it streams nothing, completed, or was cancelled.
-    fn resolved(&self, t: usize, table: &impl StripProgress) -> bool {
-        self.units[t].is_empty() || self.strips_left(t, table) == 0 || self.cancelled[t]
-    }
-
-    /// The host dropped these manifest tiles after this frontier was built.
-    /// They stop counting as witnesses: cells they made valid are revoked, and
-    /// their waiting successors resolve now (released unless other witnesses
-    /// still cover them). Unknown and repeated IDs are ignored, and a tile
-    /// resolves its successors' counts at most once whatever its state (never
-    /// fetched, streaming, complete, or itself cancelled). Returns the unit
-    /// ranges this proves hidden, as [`Self::observe`] does.
-    ///
-    /// A witness may already have cancelled a tile before its drop was
-    /// reported; that cancellation is final. Hosts therefore report drops
-    /// before installing any tile of the manifest (before the engine can
-    /// finish planning it).
-    pub fn drop_tiles(
-        &mut self,
-        tiles: &[u32],
-        plan: &Plan,
-        table: &impl StripProgress,
-    ) -> Vec<Range<usize>> {
-        let mut events = Vec::new();
-        for &t in tiles {
-            let t = t as usize;
-            if self.dropped.get(t) != Some(&false) {
-                continue;
-            }
-            self.dropped[t] = true;
-            self.known[t] = None;
-            let tile = &self.dag.tiles()[t];
-            if let Some(layer) = self.layers.get_mut(&(tile.scene, tile.level)) {
-                let r = tile.spec.valid_rect;
-                layer.revoke(&tile.invalid_cells(Rect::new(0, 0, r.width(), r.height())));
-            }
-            events.push((t, true, !self.resolved(t, table)));
-        }
-        self.propagate(events, plan, table)
-    }
-
     /// Apply the recorded validity of resident textures (once, via
     /// [`UnprimedFrontier::preload`]).
     fn apply_preload(&mut self, plan: &Plan, table: &impl StripProgress) -> Vec<Range<usize>> {
@@ -597,9 +519,8 @@ impl MosaicFrontier {
                 .copied()
                 .filter(|&u| {
                     !self.resumed[u]
-                        && !self.dropped[u]
                         && (!self.units[u].is_empty() || self.known[u].is_some())
-                        && self.invalid[u].is_none_or(|r| r.intersect(region.band).is_none())
+                        && self.invalid[u].is_none_or(|r| r.intersect(region.footprint).is_none())
                 })
                 .peekable();
             if viable.peek().is_none() {
@@ -623,20 +544,13 @@ impl MosaicFrontier {
         table: &impl StripProgress,
     ) -> Vec<Range<usize>> {
         let complete = self.strips_left(t, table) == 0;
-        // A dropped tile already resolved its successors (`dropped`).
-        let resolves = !self.dropped[t];
         if self.resumed[t] {
             // The prefix was never observed in this query: this tile can
             // neither certify coverage nor contribute valid cells to its layer.
-            return self.propagate(vec![(t, true, complete && resolves)], plan, table);
+            return self.propagate(vec![(t, true, complete)], plan, table);
         }
         let tile = &self.dag.tiles()[t];
-        // A dropped tile's strips still describe its data (validity, overview
-        // evidence), but it is never drawn: no valid cells in its layer.
-        let layer = self
-            .layers
-            .get_mut(&(tile.scene, tile.level))
-            .filter(|_| resolves);
+        let layer = self.layers.get_mut(&(tile.scene, tile.level));
         let mut invalid: Option<Rect> = None;
         // Search both ends of each row, including the last pixel of the last strip.
         // A bounding box of invalid texels may keep extra work alive.
@@ -693,7 +607,7 @@ impl MosaicFrontier {
             self.release_predicted_failures(plan);
         }
         self.propagate(
-            vec![(t, invalid.is_some() || complete, complete && resolves)],
+            vec![(t, invalid.is_some() || complete, complete)],
             plan,
             table,
         )
@@ -736,8 +650,7 @@ impl MosaicFrontier {
                     // A skipped tile never supplies its own validity evidence.
                     let r = dag.tiles()[l].spec.valid_rect;
                     self.invalid[l] = Some(Rect::new(0, 0, r.width(), r.height()));
-                    // A dropped tile resolved its successors when dropped.
-                    events.push((l, true, !self.dropped[l]));
+                    events.push((l, true, true));
                     // Higher coarse data hides a cancelled coarse tile, so it
                     // adds no nodata to its scene's overview.
                     let tile = &dag.tiles()[l];

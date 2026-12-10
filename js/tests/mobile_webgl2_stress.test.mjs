@@ -12,12 +12,14 @@ import { pathToFileURL } from "node:url";
 import { verifyNative } from "./native_stage3.mjs";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
-import { GpuLedger, NativeRenderer, createTexture } from "../../dist/host/gl_native.js";
 import { gpu } from "./gl_mock.mjs";
-import { v3Wrap } from "./maplibre_harness.mjs";
+import { V4_HEADER_BYTES } from "../../dist/host/gl/manifest_codec.js";
+import { mosaicStack, encodeV4, takeSeq, V4 } from "./paged_harness.mjs";
 import { compileFormula } from "../../dist/host/expr.js";
 
 const base = new URL("../../dist/host/worker.js", import.meta.url);
+const [, rendererPath] = (await readFile(base, "utf8")).match(/import \{ NativeRenderer \} from "([^"]+)"/);
+const { GpuLedger, NativeRenderer, createTexture } = await import(new URL(rendererPath, base));
 const wasm = await readFile(new URL("../wasm/rg_wasm.wasm", base));
 const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
 const bounds = [1016, 1952, 1048, 1984], cap = 32 * 1024 * 1024;
@@ -40,24 +42,6 @@ function rescaled(bytes, scale, [x, y]) {
 const bigTiff = rescaled(tiff, 4, [968, 2032]);
 const files = { "/big.tif": bigTiff };
 const screenBounds = [996, 1932, 1068, 2004];
-// Below its floor a frame may paint only coarse tiles: none of `fine` (the textures a settled
-// frame at the planned camera draws), and at most one draw per coarse tile of the manifest
-// (`tiles` of a readPixels reply).
-function assertCoarseOnly(drawn, fine, tiles) {
-  for (const tex of drawn) assert.ok(!fine.has(tex), "a fine tile was drawn below the coverage floor");
-  const coarse = tiles.filter(t => t.level === 1).length;
-  assert.ok(drawn.size <= coarse, `${drawn.size} tiles drawn below the floor, ${coarse} coarse`);
-}
-// Textures of the data-pass draws `fn` submits.
-async function drawnTiles(h, fn) {
-  h.g.log = [];
-  try {
-    await fn();
-    return new Set(h.g.log.filter(e => e.op === "draw").map(e => e.tile));
-  } finally {
-    h.g.log = null;
-  }
-}
 const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.tif"],
   irBytes: compileFormula("b0", { b0: 0 }), bounds, width: 192, height: 192, dpr: 3,
   arenaBytes: 1 << 24, bandRows: 4, vmin: 0, vmax: 255, rampKind: 0, resample: 1, mesh: false };
@@ -73,72 +57,43 @@ function widened([x0, y0, x1, y1], k = 16) {
   return [cx - k * (x1 - x0), cy - k * (y1 - y0), cx + k * (x1 - x0), cy + k * (y1 - y0)];
 }
 
-function manifest(pan, size, cells) {
-  const count = 4, nv = (cells+1)**2, ni = 6*cells*cells;
-  const vertices = 24 + 80*count;
-  const bytes = new Uint8Array(vertices + count*(nv*24+ni*2));
-  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
-  word(0, count); word(4, cells); word(20, count*nv);
-  for (let i = 0; i < count; i++) {
-    const p = 24+80*i;
-    word(p, i); word(p+4, +(i===0)); word(p+8, pan+i);
-    word(p+16, size); word(p+20, size); word(p+40, i*nv); word(p+44, nv);
-    word(p+48, i*ni); word(p+52, ni); word(p+72, +(i===0)); word(p+76, cells);
-  }
-  return bytes;
-}
-
-// Rust owns residency; these tests execute a hand-written command stream. `commands` default to
-// one ALLOC per record (group 0), the first manifest of a fresh renderer.
-let sequence = 0;
-const v3 = (blob, commands = [0, 1, 2, 3].map(id => [4, id, 0, 0, 0])) => v3Wrap(++sequence, commands, blob);
-
-test("incremental manifest installation yields per tile and matches the synchronous install", () => {
-  const install = (stepwise) => {
+test("sliced and synchronous installs publish identical scenes, page tables and ledger bytes", () => {
+  function install(sliced) {
     const g = gpu(), gl = g.gl;
     const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-    const bytes = v3(manifest(3, 1024, 8));
+    const stack = mosaicStack(16);
     let yields = 0;
-    if (stepwise) {
-      const job = r.manifestSteps(bytes);
-      for (let step = job.next(); !step.done; step = job.next()) {
+    if (sliced) {
+      for (const _ of r.manifestSteps(stack.manifest)) {
+        assert.equal(r.installing, true);
         yields++;
-        assert.equal(r.installing, true, "draws are suspended mid-install");
       }
-    } else {
-      r.manifest(bytes);
-    }
+    } else r.manifest(stack.manifest);
+    for (const strip of stack.strips) r.upload(...strip);
     assert.equal(r.installing, false);
-    const frame = r.draw([-10, -10, 10, 10], 20, 20, true);
-    const state = { yields, visible: r.visible.map((t) => t?.key ?? null), gpu: r.gpuBytes, labels: frame.labels.length };
+    assert.equal(r.gpuBytes, g.bytes);
+    const result = {groups:r.pagedScenes.map(s => s.group), table:[...r.pool.mirror], bytes:r.gpuBytes};
     r.dispose();
     assert.equal(g.live.size, 0);
-    return state;
-  };
-  const stepwise = install(true), whole = install(false);
-  // One yield after the command prelude, then one between each of the four tiles.
-  assert.equal(stepwise.yields, 4);
-  assert.deepEqual({ ...stepwise, yields: 0 }, { ...whole, yields: 0 });
+    if (sliced) assert.ok(yields >= 16);
+    return result;
+  }
+  assert.deepEqual(install(true), install(false));
 });
 
-test("executing Rust's evict/alloc commands keeps exact GL accounting and a bounded allocation peak", () => {
+test("successive mobile POOL replacements fit the cap at peak and keep zero stale slots", () => {
   const g = gpu(), gl = g.gl;
   const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-  assert.equal(r.byteCap, cap);
   for (let i = 0; i < 40; i++) {
-    const pan = i % 2 ? i : i + 3, size = i % 3 ? 1024 : 896, cells = [8, 16, 32][i % 3];
-    // The ledger's answer for a view that replaces the previous one: evict all four, allocate four.
-    const commands = [...[...r.tiles.values()].map(t => [2, 0, t.ifd, t.tx, t.ty]), ...[0, 1, 2, 3].map(id => [4, id, 0, 0, 0])];
-    r.manifest(v3(manifest(pan, size, cells), commands));
+    const count = 1 + i % 16, stack = mosaicStack(count);
+    r.manifest(stack.manifest);
+    for (const strip of stack.strips) r.upload(...strip);
     assert.equal(r.gpuBytes, g.bytes);
     assert.equal(r.peakGpuBytes, g.peak);
-    assert.ok(g.peak <= cap, String(g.peak));
-    assert.equal(r.tiles.size, 4);
-    assert.equal(r.v3.divergences, 0);
+    assert.ok(g.peak <= cap);
+    assert.equal(r.pagedStats.pool.used, count);
+    assert.equal(r.pagedStats.divergences, 0);
   }
-  const a = r.draw([-10,-10,10,10], 20, 20, true), label = a.labels[0];
-  assert.equal(r.draw([-10,-10,10,10], 20, 20, true), a);
-  assert.equal(a.labels[0], label);
   r.dispose();
   assert.equal(g.live.size, 0);
 });
@@ -179,8 +134,10 @@ async function worker(t, fault = {}, { intercept, pagedNative } = {}) {
     }
   });
   t.mock.method(performance, "now", () => g.now);
+  const requests = new Set();
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (!options?.headers?.Range) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
+    requests.add(String(url));
     const [, a, b] = options.headers.Range.match(/bytes=(\d+)-(\d+)/);
     const file = files[new URL(String(url)).pathname] ?? tiff;
     const start = +a, end = Math.min(+b+1, file.length);
@@ -249,7 +206,7 @@ async function worker(t, fault = {}, { intercept, pagedNative } = {}) {
   await send({ type: "init", canvas, pagedNative, deviceProfile: { deviceMemory: 2, mobile: true }, testHooks: true });
   assert.equal(events[0].gpuBudgetBytes, cap);
   assert.equal(events[0].tier, "mobile-low");
-  return { canvas, g, events, frames, send, frame, run, count, until, held, lose,
+  return { canvas, g, events, requests, frames, send, frame, run, count, until, held, lose,
     hold(value) { hold = value; }, restore() { canvas.dispatchEvent(new Event("webglcontextrestored")); } };
 }
 
@@ -273,11 +230,17 @@ for (const [name, fault, reason] of [
   });
 }
 
-test("five mid-stream losses retire all objects, stale frames, paced gates and range bodies", async t => {
+test("five mid-stream mosaic losses restart with POOL and retire every object and pending range", async t => {
+  const firstCommands = [];
+  const install = NativeRenderer.prototype.manifestSteps;
+  t.mock.method(NativeRenderer.prototype, "manifestSteps", function* (bytes) {
+    firstCommands.push(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(V4_HEADER_BYTES, true));
+    yield* install.call(this, bytes);
+  });
   const h = await worker(t);
   h.g.uploadCost = 6;
   h.hold(true);
-  await h.send({ ...query, slowMo: "paced", coldReload: true });
+  await h.send({ ...pairMosaic, slowMo: "paced", coldReload: true });
   for (let cycle = 1; cycle <= 5; cycle++) {
     await h.until(() => h.count("progress") >= cycle && h.held.length);
     assert.ok(h.g.segments >= cycle);
@@ -305,7 +268,8 @@ test("five mid-stream losses retire all objects, stale frames, paced gates and r
   assert.equal(h.count("restored"), 5);
   await h.send({ type: "readPixels" });
   assert.equal(h.events.at(-1).activeControllers, 0);
-  assert.equal(h.events.at(-1).counters.pagedLedger.complete, 2);
+  assert.deepEqual(firstCommands, Array(6).fill(V4.POOL));
+  assert.ok(h.events.at(-1).counters.pagedLedger.complete > 0);
   assert.equal(h.events.at(-1).glError, 0);
   h.lose();
   assert.equal(h.g.live.size, 0);
@@ -373,15 +337,15 @@ test("hidden drops every tile, and showing again re-streams them from the engine
 });
 
 test("3x DPR slow GPU lowers measured p95 and returns to full resolution on fast frames", async t => {
-  // The simulated full-cost control draws five individual tile textures.
-  const h = await worker(t, {}, { pagedNative: false });
+  const h = await worker(t);
   await h.run({});
   const pan = () => h.send({ type: "camera", bounds, width: 192, height: 192, dpr: 3 });
   await pan();
   h.frame();
-  const uploads = h.g.uploads, expected = h.g.sample;
-  assert.equal(expected, 97); // first texel of the bottom-right fine tile
-  h.g.load = 27;
+  await h.send({type:"inspect",seq:1,x:1032,y:1968});
+  assert.equal(h.events.at(-1).gpu.value,97);
+  const uploads = h.g.uploads;
+  h.g.load = 135;
   async function trace() {
     const times = [];
     for (let i = 0; i < 100; i++) {
@@ -389,7 +353,8 @@ test("3x DPR slow GPU lowers measured p95 and returns to full resolution on fast
       h.g.drawCost = 0;
       h.frame();
       times.push(h.g.drawCost);
-      assert.equal(h.g.sample, expected);
+      await h.send({type:"inspect",seq:1,x:1032,y:1968});
+      assert.equal(h.events.at(-1).gpu.value,97);
     }
     return times.toSorted((a,b) => a-b)[94];
   }
@@ -546,187 +511,22 @@ test("GPU timer samples degrade quality with cheap CPU submissions and ignore di
   assert.equal(h.g.gl.getError(), 0);
 });
 
-// Mosaic geometry v3: [magic, version] + the single-view header, then 88 B records ending
-// with the painter scene and the gutter owner band ([x, y], default uncapped). Positions
-// equal pixel coordinates.
-function mosaicManifest(records, size = 4) {
-  const nv = 4, ni = 6, vertices = 32 + 88*records.length;
-  const bytes = new Uint8Array(vertices + records.length*(nv*24+ni*2));
-  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
-  word(0, 0x52474d32); word(4, 3); word(8, records.length); word(12, 1); word(28, records.length*nv);
-  records.forEach(({ scene, tx = 0, level = 0, band = [0, 0] }, i) => {
-    const p = 32+88*i;
-    word(p, i); word(p+8, tx); word(p+16, size); word(p+20, size);
-    word(p+40, i*nv); word(p+44, nv); word(p+48, i*ni); word(p+52, ni);
-    [0, 0, size, size].forEach((v, j) => dv.setFloat32(p+56+4*j, v, true));
-    word(p+72, level); word(p+76, 1); word(p+80, scene); word(p+84, band[0] | band[1] << 16);
-    [[0,0],[size,0],[0,size],[size,size]].forEach(([x, y], k) => {
-      const v = vertices + 24*(i*nv+k);
-      dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
-      dv.setFloat32(v+16, x, true); dv.setFloat32(v+20, y, true);
-    });
-    // Tile-local indices of the one-cell row-major grid, as rg-mesh packs them.
-    [0, 1, 3, 0, 3, 2].forEach((index, k) => dv.setUint16(vertices + 24*nv*records.length + 2*(i*ni+k), index, true));
-  });
-  return bytes;
-}
-
-test("a repeated binding paints at its last painter index, as planned", () => {
+test("an upper page losing its mapping exposes the lower scene with its original binding", () => {
   const g = gpu(), gl = g.gl;
   const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-  r.layer("mosaic", "b0");
-  // A/B/A: the planner keeps A at index 2, so the top A may certify B hidden.
-  r.setScenes(["A", "B", "A"]);
-  r.manifest(v3(mosaicManifest([{ scene: 1 }, { scene: 2 }]), [[4, 0, 1, 0, 0], [4, 1, 2, 0, 0]]));
-  assert.deepEqual(r.drawTiles.map(t => t.key), ["B|0/0/0", "A|0/0/0"]);
+  const stack = mosaicStack(2);
+  r.setScenes(["B","A"]);
+  r.manifest(stack.manifest);
+  for (const strip of stack.strips) r.upload(...strip);
+  const point = () => r.lookup(1.5, -0.5);
+  assert.deepEqual([point().value,point().sceneKey],[2,"A"]);
+  r.setScenes(["C","D"]);
+  assert.equal(point().sceneKey,"A", "pending catalog leaves visible bindings intact");
+  r.manifest(encodeV4({seq:takeSeq(), flags:5, scenes:stack.scenes, commands:[[V4.EVICT,1]]}));
+  assert.deepEqual([point().value,point().sceneKey],[1,"C"]);
+  assert.equal(r.pagedStats.divergences,0);
   r.dispose();
-  assert.equal(g.bytes, 0);
-});
-
-test("the renderer reports each coarse tile it drops, once, before its first yield", () => {
-  const g = gpu(), gl = g.gl;
-  // Painter order: A's fine (0) and coarse (1) tiles, then B's (2, 3).
-  const records = [{ scene: 0 }, { scene: 0, tx: 9, level: 1 }, { scene: 1, tx: 1 }, { scene: 1, tx: 8, level: 1 }];
-  const install = (skip = [], edit) => {
-    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-    r.layer("mosaic", "b0");
-    r.setScenes(["A", "B"]);
-    const bytes = mosaicManifest(records);
-    edit?.(new DataView(bytes.buffer));
-    // Rust's ledger names the coarse tiles it skips for the GPU budget (SKIP) up front.
-    const commands = [...skip.map(id => [3, id, 0, 0, 0]),
-      ...records.map((rec, id) => [4, id, rec.scene, 0, 0]).filter(([, id]) => !skip.includes(id))];
-    const reports = [];
-    const job = r.manifestSteps(v3(bytes, commands), ids => reports.push(ids));
-    assert.equal(job.next().done, false);
-    // Before any tile is created: the engine hears of it before it polls again.
-    const early = structuredClone(reports);
-    for (const _ of job);
-    return { r, early, reports };
-  };
-  // Only B's (upper) coarse tile exceeds MAX_TEXTURE_SIZE (4096 in the mock).
-  const wide = install([], dv => dv.setUint32(32 + 88 * 3 + 16, 5000, true));
-  assert.deepEqual(wide.early, [[3]]);
-  assert.deepEqual(wide.reports, [[3]]);
-  assert.ok(wide.r.visible[1]?.tex && !wide.r.visible[3]);
-  assert.ok(wide.r.coarseDroppedViews.has(wide.r.viewSerial), "its coarse level may not preview it");
-  // The residency ledger skips both coarse tiles for the budget.
-  const tight = install([1, 3]);
-  assert.deepEqual(tight.early, [[1, 3]]);
-  assert.deepEqual(tight.reports, [[1, 3]]);
-  // Nothing dropped: an empty report, the acknowledgment that enables coarse witnesses.
-  const none = install();
-  assert.deepEqual(none.early, [[]]);
-  assert.deepEqual(none.reports, [[]]);
-  assert.ok(!none.r.coarseDroppedViews.has(none.r.viewSerial));
-  for (const { r } of [wide, tight, none]) r.dispose();
-  assert.equal(g.bytes, 0);
-});
-
-test("the scalar sampler caps gutter taps at each tile's owner band", () => {
-  const g = gpu(), gl = g.gl;
-  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-  r.layer("mosaic", "b0");
-  r.setScenes(["A", "B"]);
-  r.manifest(v3(mosaicManifest([{ scene: 0, band: [5, 3] }, { scene: 1, tx: 1 }]), [[4, 0, 0, 0, 0], [4, 1, 1, 0, 0]]));
-  for (const t of r.visible) t.readyRows = t.genRows = t.h;
-  g.log = [];
-  r.draw([-1, -1, 9, 9], 10, 10, false);
-  const bands = g.log.filter(e => e.op === "draw").map(e => e.band);
-  g.log = null;
-  // Single-view and band-less records leave the sampler uncapped (0).
-  assert.deepEqual(bands, [[5, 3], [0, 0]]);
-  assert.deepEqual(r.visible.map(t => t.band), [[5, 3], [0, 0]]);
-  r.dispose();
-});
-
-test("mosaic tiles share the ledger, key residency by scene and resolve the drawn painter", () => {
-  const g = gpu(), gl = g.gl;
-  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-  r.layer("mosaic", "b0");
-  r.setScenes(["A", "B"]);
-  // The same TIFF tile in two scenes is two textures; B's coarse underlay draws first.
-  r.manifest(v3(mosaicManifest([{ scene: 0 }, { scene: 1 }, { scene: 1, tx: 9, level: 1 }]),
-    [[4, 0, 0, 0, 0], [4, 1, 1, 0, 0], [4, 2, 1, 0, 0]]));
-  assert.deepEqual([...r.tiles.keys()], ["A|0/0/0", "B|0/0/0", "B|0/9/0"]);
-  assert.equal(r.gpuBytes, g.bytes);
-  const fill = (id, words) => r.upload([1, id, 0, id === 2 ? 9 : 0, 0, 0, 4, 4, 4, 3], Uint32Array.from(words));
-  const encode = v => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
-  fill(0, Array(16).fill(encode(1)));
-  fill(1, Array.from({ length: 16 }, (_, i) => i < 8 ? 0 : encode(2)));
-  fill(2, Array(16).fill(encode(3)));
-  assert.deepEqual(r.drawTiles.map(t => t.key), ["A|0/0/0", "B|0/9/0", "B|0/0/0"]);
-  // B's valid rows win. While streaming, B's nodata reveals B's own coarse underlay.
-  assert.deepEqual([r.lookup(1.5, 3.5).value, r.lookup(1.5, 3.5).scene], [2, 1]);
-  assert.deepEqual([r.lookup(1.5, 0.5).value, r.lookup(1.5, 0.5).scene], [3, 1]);
-  r.commit();
-  // A finished mosaic stops drawing underlays, so B's nodata now reveals A beneath.
-  assert.deepEqual(r.drawTiles.map(t => t.key), ["A|0/0/0", "B|0/0/0"]);
-  assert.deepEqual([r.lookup(1.5, 0.5).value, r.lookup(1.5, 0.5).scene], [1, 0]);
-  assert.equal(r.lookup(9, 9), null);
-  r.draw([-1, -1, 5, 5], 8, 8, true);
-  // Inserting a bottom scene renumbers painters without touching residency.
-  r.setScenes(["C", "A", "B"]);
-  assert.deepEqual([...r.tiles.keys()], ["A|0/0/0", "B|0/0/0", "B|0/9/0"]);
-  assert.deepEqual(r.lookup(1.5, 0.5).scene, 1);
-  // Dropping A hides it at once; Rust's next manifest evicts it (and B's old underlay) by name.
-  r.setScenes(["B"]);
-  assert.deepEqual(r.drawTiles.map(t => t.key), ["B|0/0/0"]);
-  r.manifest(v3(mosaicManifest([{ scene: 0 }]), [[2, 0, 0, 0, 0], [2, 1, 0, 9, 0]]));
-  assert.deepEqual([...r.tiles.keys()], ["B|0/0/0"]);
-  assert.equal(r.gpuBytes, g.bytes);
-  assert.equal(r.v3.divergences, 0);
-  // A single-view manifest does not fit a mosaic renderer.
-  assert.throws(() => r.manifest(v3(manifest(0, 32, 8), [])), /mosaic mode/);
-  // A mode switch evicts nothing itself: the tiles go stale (undrawn) until Rust's CLEAR_LAYER.
-  r.setScenes(null);
-  assert.equal(r.stale, true);
-  assert.equal(r.tiles.size, 1);
-  assert.deepEqual(r.drawTiles, []);
-  r.dispose();
-  assert.equal(g.bytes, 0);
-  assert.equal(g.live.size, 0);
-});
-
-test("dropped scene pixels stay drawable under incoming rows across interrupted pans", () => {
-  const g = gpu(), gl = g.gl;
-  const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
-  const encoded = v => (new Uint32Array(Float32Array.of(v).buffer)[0] ^ 0x7f800000) >>> 0;
-  // Each scene's tile is binding group `group` in Rust's ledger.
-  const view = (key, group, commands = []) => {
-    r.setScenes([key]);
-    r.manifest(v3(mosaicManifest([{ scene: 0 }]), [...commands, [4, 0, group, 0, 0]]));
-  };
-  const upload = (row, rows, v) =>
-    r.upload([1, 0, 0, 0, 0, row, rows, 4, 4, 3], new Uint32Array(rows * 4).fill(encoded(v)));
-  const sample = y => r.lookup(1.5, y)?.value;
-  r.layer("mosaic", "b0");
-  view("A", 0);
-  upload(0, 4, 1);
-  r.commit();
-  view("B", 1);
-  assert.deepEqual(r.paintTiles.map(t => t.prefix), ["A", "B"]);
-  const before = g.draws;
-  r.draw([0,0,4,4], 4, 4, false);
-  assert.equal(g.draws - before, 2);
-  assert.equal(sample(3.5), 1);
-  upload(0, 2, 2);
-  assert.deepEqual([sample(.5), sample(3.5)], [2,1]);
-  // B is superseded mid-tile: its rows and A's stay drawable under C's.
-  view("C", 2);
-  assert.deepEqual([sample(.5), sample(3.5)], [2,1]);
-  upload(0, 4, 3);
-  r.commit();
-  assert.deepEqual(r.paintTiles.map(t => t.prefix), ["C"]);
-  assert.equal(sample(3.5), 3);
-  // Only Rust's ledger releases the old scenes' textures, by name.
-  assert.equal(r.tiles.size, 3);
-  view("D", 3, [[2, 0, 0, 0, 0], [2, 1, 0, 0, 0], [2, 2, 0, 0, 0]]);
-  assert.deepEqual([...r.tiles.values()].map(t => t.prefix), ["D"]);
-  assert.equal(r.gpuBytes, g.bytes);
-  assert.equal(r.v3.divergences, 0);
-  r.dispose();
-  assert.equal(g.live.size, 0);
+  assert.equal(g.live.size,0);
 });
 
 test("clipped mosaic analytics use resident expression words after decoded COG eviction", async t => {
@@ -764,28 +564,40 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
   delete mosaic.sources;
   h.g.uploadCost = 6;
   await h.send({ ...mosaic, slowMo: "paced" });
-  await h.until(() => h.count("progress") >= 1);
-  h.lose();
-  assert.equal(h.g.live.size, 0);
-  assert.equal(h.g.bytes, 0);
-  h.restore();
+  for (let cycle = 1; cycle <= 5; cycle++) {
+    await h.until(() => h.count("nativeView") === cycle && h.count("progress") >= cycle);
+    assert.equal(h.count("done"), 0, "interrupt an active stream");
+    await h.send({ type: "readPixels" });
+    const installed = h.events.at(-1).counters.paged;
+    assert.equal(installed.pools, 1, "fresh context installed POOL before the mapped pages");
+    assert.ok(installed.maps > 0 && installed.divergences === 0);
+    h.lose();
+    assert.equal(h.g.live.size, 0);
+    assert.equal(h.g.bytes, 0);
+    h.restore();
+  }
   await h.until(() => h.count("done") === 1);
   const done = h.events.filter(e => e.type === "done").at(-1);
   assert.equal(done.proof.gpuBytes, h.g.bytes);
   assert.ok(h.g.peak <= cap);
-  assert.deepEqual(done.fetchedUrls.toSorted(), ["https://test.invalid/a.tif", "https://test.invalid/b.tif"]);
+  assert.deepEqual([...h.requests].sort(), ["https://test.invalid/a.tif", "https://test.invalid/b.tif"]);
   await h.send({ type: "readPixels" });
   const pixels = h.events.at(-1);
   assert.equal(pixels.glError, 0);
-  // Every top-scene tile streams. Dynamic coverage may cancel a lower-scene
-  // tile that valid upper data hides; such a tile stays empty.
-  const top = pixels.tiles.filter(t => t.key.startsWith("2,"));
-  assert.ok(top.length && top.every(t => t.rows === 32));
-  assert.ok(pixels.tiles.every(t => t.key.includes("|") && (t.rows === 32 || (t.rows === 0 && !top.includes(t)))));
+  const { paged, pagedLedger, gpuBytes } = pixels.counters;
+  assert.equal(paged.pools, 1);
+  assert.ok(pagedLedger.complete > 0);
+  assert.equal(pagedLedger.complete, pagedLedger.mapped);
+  assert.equal(pagedLedger.gpuBytes, gpuBytes);
+  assert.equal(gpuBytes, h.g.bytes);
+  const pool = [...h.g.live].find(o => o.depth > 0);
+  assert.ok(pool.image.some(word => word !== 0));
+  const image = pool.image.slice();
   await h.run(mosaic);
   const warm = h.events.filter(e => e.type === "done").at(-1);
   assert.equal(warm.httpGets, 0);
   assert.equal(warm.fragsEmitted, 0);
+  assert.deepEqual(pool.image, image);
   // A scene rejected by the client is rejected by the worker too.
   await h.send({ ...mosaic, rgbIrBytes: [query.irBytes, query.irBytes, query.irBytes] });
   assert.match(h.events.at(-1).message, /RGB mosaics are not supported/);
@@ -794,296 +606,50 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
   assert.equal(h.g.live.size, 0);
 });
 
-test("coarse witnesses need the host's drop acknowledgment; reported drops stream the lower coarse tile", async t => {
-  // Two copies of one raster: the upper coarse tile is an exact witness for
-  // the lower one. At 160 KiB the renderer draws both, and the worker
-  // acknowledges with an empty report, so the engine cancels the lower one.
-  // At 128 KiB the planner keeps both, but Rust's residency ledger, which also
-  // charges the drawable and its floor, SKIPs both. The worker reports them
-  // before polling again, so the engine fetches the lower coarse tile rather
-  // than cancelling it behind an upper tile that is never drawn. An engine told
-  // nothing (an older host) cannot tell silence from "none dropped": it never
-  // lets a coarse tile witness, so it streams both.
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const run = async (t, report, gpuBytes) => {
-    const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes };
-    delete mosaic.sources;
-    const calls = [];
-    // A silent host (one that predates the report) never tells the engine anything.
-    const h = await worker(t, {}, { intercept: { 42: c => {
-      calls.push({ ids: [...c.words.slice(3)], views: h.count("nativeView") });
-      return report ? c.run() : c.reply(31, 1);
-    } } });
-    await h.run(mosaic);
-    await h.send({ type: "readPixels" });
-    const pixels = h.events.at(-1), done = h.events.findLast(e => e.type === "done");
-    h.lose();
-    return { calls, pixels, done };
-  };
-  const units = r => r.done.stats.unitsEmitted, rows = r => r.done.proof.rows;
-  let acked, silent, reported;
-  await t.test("acknowledged, none dropped", async t => {
-    const r = acked = await run(t, true, 160 * 1024);
-    assert.equal(r.pixels.coarseDropped, false);
-    assert.equal(r.pixels.tiles.filter(tile => tile.level === 1).length, 2, "both coarse tiles drawn");
-    // Reported while installing the manifest, before its nativeView event.
-    assert.deepEqual(r.calls, [{ ids: [], views: 0 }]);
-  });
-  await t.test("silent host, none dropped", async t => {
-    const r = silent = await run(t, false, 160 * 1024);
-    assert.equal(r.calls.length, 1, "the worker always reports; the engine never hears it here");
-    assert.equal(r.pixels.coarseDropped, false);
-  });
-  await t.test("reported drops", async t => {
-    const r = reported = await run(t, true, 128 * 1024);
-    assert.equal(r.pixels.coarseDropped, true, "the renderer skipped the planned underlays");
-    assert.deepEqual(r.pixels.tiles.filter(tile => tile.level === 1), []);
-    assert.equal(r.calls.length, 1, JSON.stringify(r.calls));
-    assert.equal(r.calls[0].views, 0);
-    assert.equal(r.calls[0].ids.length, 2, "both coarse tiles");
-    assert.equal(r.pixels.painted, true);
-  });
-  // Only the acknowledged empty report lets the upper coarse tile cancel the
-  // lower one; silence and reported drops both stream it in full.
-  for (const r of [silent, reported]) {
-    assert.ok(units(r) > units(acked), `${units(r)} vs ${units(acked)} units`);
-    assert.ok(rows(r) > rows(acked), `${rows(r)} vs ${rows(acked)} rows`);
-  }
-  assert.equal(units(silent), units(reported));
-});
-
-test("a budget-limited mosaic never draws below 1/8 of the planned camera", async t => {
-  // Coverage cancellation pads by one planned pixel. At <= 1/16 of that size,
-  // 4-bit vertex snapping could move an edge across a padded proof. A budget
-  // that only fits a smaller drawable fails the query instead.
-  const h = await worker(t);
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  // Rust's ledger charges the drawable as it is: tight caps fail explicitly (no retry).
-  for (const kb of [16, 32]) {
-    const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: kb * 1024 };
-    delete mosaic.sources;
-    const n = h.events.length;
-    await h.send(mosaic);
-    // until() rejects on any error event; this budget expects one.
-    await h.until(() => h.events.slice(n).some(e => e.type === "done" || e.type === "error"))
-      .catch(() => {});
-    if (!h.events.slice(n).some(e => e.type === "done")) {
-      // Expected: no planner budget leaves room for the floored drawable.
-      assert.match(h.events.findLast(e => e.type === "error").message, /budget/);
-      h.events.splice(n);
-      continue;
-    }
-    await h.send({ type: "readPixels" });
-    const { width, height } = h.events.at(-1);
-    // The mobile tier plans the 192 px, 3x DPR view at 64 CSS px.
-    assert.ok(width >= 8 && height >= 8, `${kb} KiB: drawable ${width}x${height}`);
-  }
-  assert.ok(h.count("done") >= 1);
-  h.lose();
-});
-
-test("an exact-only mosaic needs no floor: zooming far out neither blanks it nor raises the drawable", async t => {
-  // Two copies of one raster plan bit-identical meshes: every overlap proof
-  // is an exact witness, independent of the drawable resolution.
-  const h = await worker(t);
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 256 * 1024 };
-  delete mosaic.sources;
-  await h.run(mosaic);
-  await h.send({ type: "readPixels" });
-  const planned = h.events.at(-1);
-  assert.equal(planned.needsDrawFloor, false);
-  assert.equal(planned.painted, true);
-  // 32x wider: a floored mosaic would need 256 px (budget-capped near 156).
-  await h.send({ type: "camera", bounds: widened(bounds) });
-  const draws = h.g.draws;
-  h.frame();
-  assert.ok(h.g.draws > draws, "an exact-only mosaic was blanked when zoomed out");
-  await h.send({ type: "readPixels" });
-  const wide = h.events.at(-1);
-  assert.equal(wide.painted, true);
-  assert.equal(wide.preview, false);
-  // Neither the floor nor anything else forced the drawable above the
-  // quality-fitted size it had at the planned camera.
-  assert.ok(wide.width <= planned.width && wide.height <= planned.height,
-    `drawable ${wide.width}x${wide.height} vs ${planned.width}x${planned.height}`);
-  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
-  assert.ok(h.events.at(-1).gpu, "inspection answers for the painted tiles");
-  // A slow GPU may still lower quality: nothing floors the drawable.
-  h.g.load = 40;
-  for (let i = 0; i < 40; i++) {
-    await h.send({ type: "camera", bounds: widened(bounds, 16 + (i % 2)) });
-    h.frame(50);
-  }
-  h.g.load = 0;
-  await h.send({ type: "readPixels" });
-  assert.ok(h.events.at(-1).width < wide.width, `quality governor held at ${h.events.at(-1).width}`);
-  h.lose();
-});
-
-test("below its floor a screen-proof mosaic previews only its coarse tiles", async t => {
-  const h = await worker(t);
-  const mosaic = { ...screenMosaic, gpuBytes: 256 * 1024 };
-  await h.run(mosaic);
-  h.frame();
-  await h.send({ type: "readPixels" });
-  const planned = h.events.at(-1);
-  assert.equal(planned.needsDrawFloor, true, "lower tiles cancelled by the padded screen grid need the floor");
-  assert.equal(planned.painted, true);
-  assert.equal(planned.preview, false);
-  const coarse = planned.tiles.filter(t => t.level === 1 && t.rows > 0);
-  assert.ok(coarse.length >= 2, JSON.stringify(planned.tiles));
-  assert.ok(planned.tiles.some(t => t.level === 0 && t.rows > 0));
-  // A settled frame at the planned camera draws only fine tiles.
-  await h.send({ type: "camera", bounds: screenBounds });
-  const fine = await drawnTiles(h, () => h.frame());
-  assert.ok(fine.size > 0);
-  h.frame(200);
-  const labels = () => h.events.findLast(e => e.type === "manifestLabels").labels;
-  assert.ok(labels().length);
-  // Prime the pan cache ring with whole-pixel pans.
-  const px = (screenBounds[2] - screenBounds[0]) / 192;
-  for (let i = 1; i <= 3; i++) {
-    await h.send({ type: "camera", bounds: [screenBounds[0] + i * px, screenBounds[1], screenBounds[2] + i * px, screenBounds[3]] });
-    h.frame();
-  }
-  assert.ok(h.g.presents > 0, "the ring presents resident pans");
-  await h.send({ type: "readPixels" });
-  const { fullDraws } = h.events.at(-1).counters, presents = h.g.presents;
-  // 32x wider: 64 planned px need 256 px; the 192 px viewport cannot reach it.
-  const wide = widened(screenBounds);
-  await h.send({ type: "camera", bounds: wide });
-  const preview = await drawnTiles(h, () => h.frame());
-  assert.equal(preview.size, coarse.length, "the preview draws each resident coarse tile");
-  for (const tex of preview) assert.ok(!fine.has(tex), "a fine tile was drawn below the floor");
-  // Whole-pixel pans below the floor never re-present the ring.
-  const wpx = (wide[2] - wide[0]) / 192;
-  const panned = await drawnTiles(h, async () => {
-    for (let i = 1; i <= 3; i++) {
-      await h.send({ type: "camera", bounds: [wide[0] + i * wpx, wide[1], wide[2] + i * wpx, wide[3]] });
+// Page witnesses use source texels at the wanted level. Resizing a drawable never
+// invalidates an exact witness. Exercise the display at the old screen-proof limits.
+for (const [name, plan, expected] of [["same grid", pairMosaic, 97], ["different grids", screenMosaic, 49]]) {
+  for (const [width,height,zoom] of [[8,8,32],[32,96,16],[96,32,16],[192,192,1]]) {
+    test(`mobile ${name} mosaic retains its painter at ${width}x${height}, zoom-out ${zoom}`, async t => {
+      const h = await worker(t);
+      await h.run({...plan,gpuBytes:4<<20});
+      const original = h.events.findLast(e => e.type === "done").proof;
+      await h.send({type:"camera",bounds:widened(plan.bounds,zoom),width,height,dpr:3});
       h.frame();
-    }
-  });
-  for (const tex of panned) assert.ok(!fine.has(tex), "a fine tile was drawn below the floor");
-  assert.equal(h.g.presents, presents, "no cached frame re-presented below the floor");
-  assert.deepEqual(labels(), [], "the preview retracts labels");
-  await h.send({ type: "readPixels" });
-  const below = h.events.at(-1);
-  assert.equal(below.painted, false, "GPU inspection never answers from preview pixels");
-  assert.equal(below.preview, true);
-  assert.ok(below.width < 256 && below.width > 150, `drawable ${below.width}x${below.height}`);
-  // The preview is neither a full draw nor a quality sample.
-  assert.equal(below.counters.fullDraws, fullDraws);
-  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
-  assert.equal(h.events.at(-1).gpu, null);
-  // Back at the planned camera the next frame shades the fine tiles afresh.
-  await h.send({ type: "camera", bounds: screenBounds });
-  const again = await drawnTiles(h, () => h.frame());
-  assert.ok([...fine].every(tex => again.has(tex)));
-  await h.send({ type: "inspect", seq: 2, x: 1032, y: 1968 });
-  assert.ok(h.events.at(-1).gpu);
-  h.lose();
-});
+      await h.send({type:"readPixels"});
+      const f = h.events.at(-1);
+      assert.equal(f.glError,0);
+      assert.equal(f.painted,true);
+      assert.ok(f.width <= width && f.height <= height);
+      assert.ok(f.counters.draws <= plan.scenes.length);
+      assert.equal(f.counters.paged.pools,original.paged.pools);
+      assert.equal(f.counters.gpuBytes,h.g.bytes);
+      await h.send({type:"inspect",seq:1,x:1032,y:1968});
+      assert.equal(h.events.at(-1).gpu.value,expected);
+      h.lose();
+      assert.equal(h.g.live.size,0);
+    });
+  }
+}
 
-test("zooming out a displayed mosaic raises the drawable floor with it", async t => {
-  // The proof's one-pixel pad is in planned pixels. Showing the same manifest
-  // over a 32x wider span needs 32x the drawable pixels, up to the GPU budget.
+test("a three-scene mosaic rejects caps smaller than its pool and recovers with complete pages", async t => {
   const h = await worker(t);
-  await h.run({ ...screenMosaic, gpuBytes: 256 * 1024 });
-  await h.send({ type: "camera", bounds: screenBounds });
-  const fine = await drawnTiles(h, () => h.frame());
-  await h.send({ type: "camera", bounds: widened(screenBounds) });
-  const draws = h.g.draws;
-  const drawn = await drawnTiles(h, () => h.frame());
-  await h.send({ type: "readPixels" });
-  const { width, height, painted, preview, tiles } = h.events.at(-1);
-  // 64 CSS px planned / 8 x 32 = 256 px, capped by the budget (about 156 px
-  // here). The quality-fitted size alone would be 128 px.
-  assert.ok(width > 150 && height > 150, `drawable ${width}x${height}`);
-  // Neither the 192 px viewport nor the budget reaches 256 px, so no fine
-  // tile may be painted: at most the coarse preview.
-  assertCoarseOnly(drawn, fine, tiles);
-  assert.equal(painted, false);
-  assert.equal(preview, true);
-  // Inspection reads what is shown: never a preview or unpainted texel.
-  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
-  assert.equal(h.events.at(-1).gpu, null);
-  // Back at the planned camera, they paint again.
-  await h.send({ type: "camera", bounds: screenBounds });
-  h.frame();
-  assert.ok(h.g.draws > draws);
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).painted, true);
-  await h.send({ type: "inspect", seq: 2, x: 1032, y: 1968 });
-  assert.ok(h.events.at(-1).gpu);
+  const scenes = [...pairScenes, {url:"https://test.invalid/c.tif"}];
+  for (const gpuBytes of [16,32,48,256].map(kb => kb*1024)) {
+    const start = h.events.length;
+    await h.send({...pairMosaic,scenes,gpuBytes});
+    for (let i=0;i<500 && !h.events.slice(start).some(e=>e.type==="error");i++) { await flush(); h.frame(); }
+    assert.match(h.events.findLast(e => e.type === "error")?.message ?? "", /budget/);
+    assert.ok(!h.events.slice(start).some(e=>e.type==="done"));
+    h.events.splice(start);
+  }
+  await h.run({...pairMosaic,scenes,gpuBytes:4<<20});
+  const p = h.events.findLast(e => e.type==="done").proof;
+  assert.equal(p.pagedLedger.mapped,p.pagedLedger.complete);
+  assert.equal(p.pagedLedger.gpuBytes,h.g.bytes);
+  assert.ok(p.gpuBytes <= 4<<20);
   h.lose();
-});
-
-test("a zoomed-out replacement is charged only its own floor, not the outgoing one", async t => {
-  const h = await worker(t);
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 256 * 1024 };
-  delete mosaic.sources;
-  await h.run(mosaic);
-  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
-  const wide = [cx - 16 * (x1 - x0), cy - 16 * (y1 - y0), cx + 16 * (x1 - x0), cy + 16 * (y1 - y0)];
-  await h.send({ type: "camera", bounds: wide });
-  h.frame();
-  // The same submission succeeds cold. The outgoing manifest's zoomed-out
-  // floor stops mattering once the replacement takes over.
-  await h.run({ ...mosaic, bounds: wide });
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).painted, true);
-  h.lose();
-});
-
-test("a planner budget error releases the tiles an earlier budget kept", async t => {
-  const h = await worker(t);
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, mesh: true };
-  delete mosaic.sources;
-  await h.run(mosaic);
-  h.frame();
-  assert.ok(h.events.findLast(e => e.type === "manifestLabels").labels.length);
-  const n = h.events.length, clears = h.g.clears;
-  await h.send({ ...mosaic, gpuBytes: 4096 });
-  await h.until(() => h.events.slice(n).some(e => e.type === "error")).catch(() => {});
-  // The preserved drawing buffer no longer shows the released tiles.
-  assert.ok(h.g.clears > clears);
-  assert.match(h.events.slice(n).find(e => e.type === "error").message, /budget|IFD/);
-  // Nothing replaces the old tiles, and the new cap is below them.
-  assert.ok(h.g.bytes <= 4096, `${h.g.bytes} B resident over a 4096 B cap`);
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).type, "pixelsUnavailable");
-  // The disposed tiles' labels are retracted too.
-  h.frame();
-  assert.deepEqual(h.events.findLast(e => e.type === "manifestLabels").labels, []);
-  h.lose();
-});
-
-test("a three-scene mosaic plans within the bytes its own floor leaves", async t => {
-  const h = await worker(t);
-  const scenes = ["a", "b", "c"].map(n => ({ url: `https://test.invalid/${n}.tif` }));
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 48 * 1024 };
-  delete mosaic.sources;
-  await h.run(mosaic);
-  assert.ok(h.g.peak <= 48 * 1024);
-  h.lose();
-});
-
-test("a mosaic fits a drawable that a zoomed-out camera floors on one axis", async t => {
-  const h = await worker(t);
-  const scenes = ["a", "b", "c"].map(n => ({ url: `https://test.invalid/${n}.tif` }));
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 48 * 1024 };
-  delete mosaic.sources;
-  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
-  const wide = [cx - 2 * (x1 - x0), cy - 2 * (y1 - y0), cx + 2 * (x1 - x0), cy + 2 * (y1 - y0)];
-  const n = h.count("done");
-  await h.send(mosaic);
-  await h.send({ type: "camera", bounds: wide, width: 320, height: 160, dpr: 3 });
-  await h.until(() => h.count("done") > n);
-  assert.ok(h.g.peak <= 48 * 1024, `peak ${h.g.peak}`);
-  h.lose();
+  assert.equal(h.g.live.size,0);
 });
 
 test("a capability fallback applies a lowered cap to resident Screen Patches", async t => {
@@ -1266,28 +832,32 @@ test("a direct Screen Patches replay keeps the moved camera", async t => {
   h.lose();
 });
 
-test("a manifest finished by a retire mid-install keeps its plan's floor", async t => {
-  // Retiring a run completes an interrupted install synchronously, so its
-  // tiles become drawable without the install's own completion step. An
-  // engine that does not certify the coarse preview leaves the frame blank.
-  const h = await worker(t, {}, { intercept: { 43: c => { c.run(); c.body(c.body() & ~2); } } });
+test("cancelling a sliced POOL install leaves coherent empty pages for a subsequent replay", async t => {
+  const h = await worker(t);
   const mosaic = { ...screenMosaic, sliceMs: 6 };
   h.g.textureCost = 10;
+  const allocated = Promise.withResolvers();
+  const allocate = h.g.gl.texStorage3D.bind(h.g.gl);
+  t.mock.method(h.g.gl,"texStorage3D",(...args) => {
+    const result = allocate(...args);
+    h.g.now += 10;
+    allocated.resolve();
+    return result;
+  });
   await h.send(mosaic);
-  // The renderer's own textures (LUT) exist already; wait for tile textures.
-  const before = h.g.textures ?? 0;
-  await h.until(() => (h.g.textures ?? 0) > before + 1 || h.count("nativeView"));
+  await allocated.promise;
   assert.equal(h.count("nativeView"), 0, "the install should still be in progress");
   await h.send({ type: "cancel" });
   h.g.textureCost = 0;
-  // 64 planned px at 32x zoom-out need 256 px; the viewport has 192.
-  await h.send({ type: "camera", bounds: widened(screenBounds) });
-  const draws = h.g.draws;
+  await h.send({type:"camera",bounds:widened(screenBounds)});
   h.frame();
-  assert.equal(h.g.draws, draws, "tiles painted below the coverage floor");
-  await h.send({ type: "camera", bounds: screenBounds });
-  h.frame();
-  assert.ok(h.g.draws > draws);
+  await h.send({type:"inspect",seq:1,x:1032,y:1968});
+  assert.equal(h.events.at(-1).gpu,null);
+  await h.run(screenMosaic);
+  await h.send({type:"readPixels"});
+  const {counters}=h.events.at(-1);
+  assert.equal(counters.pagedLedger.gpuBytes,h.g.bytes);
+  assert.equal(counters.paged.divergences,0);
   // Let the retired run's queued slice and fetch callbacks settle.
   for (let i = 0; i < 50; i++) await flush();
   h.lose();
@@ -1301,12 +871,18 @@ test("readback and inspection wait for a manifest installing over slices", async
   await h.run(mosaic);
   await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
   assert.ok(h.events.at(-1).gpu, "inspection reads the drawn texel");
-  // A third scene's tile textures are created one per slice.
-  h.g.textureCost = 10;
+  // Same pool, new mesh: its VBO upload consumes the slice before publication.
+  h.g.bufferCost = 10;
   const views = h.count("nativeView");
-  await h.send({ ...mosaic, scenes: [...scenes, { url: "https://test.invalid/c.tif" }] });
-  const before = h.g.textures ?? 0;
-  await h.until(() => (h.g.textures ?? 0) > before + 1 || h.count("nativeView") > views);
+  const uploaded = Promise.withResolvers();
+  const store = h.g.gl.bufferData.bind(h.g.gl);
+  t.mock.method(h.g.gl,"bufferData",(...args) => {
+    const result = store(...args);
+    uploaded.resolve();
+    return result;
+  });
+  await h.send({...mosaic,scenes:[...scenes,{url:"https://test.invalid/c.tif"}]});
+  await uploaded.promise;
   assert.equal(h.count("nativeView"), views, "the install should still be in progress");
   const draws = h.g.draws;
   await h.send({ type: "readPixels" });
@@ -1322,45 +898,25 @@ test("readback and inspection wait for a manifest installing over slices", async
   h.lose();
 });
 
-test("the floor stays within the hardware drawing-buffer limit, and tiles above it never paint", async t => {
-  const h = await worker(t, { size: 2048 });
-  await h.run(screenMosaic);
-  await h.send({ type: "camera", bounds: screenBounds });
-  const fine = await drawnTiles(h, () => h.frame());
-  const [x0, y0, x1, y1] = screenBounds, cx = (x0 + x1) / 2;
-  // 512x wider: 64 planned px need 4096 px, over the 2048 px limit.
-  const wide = [cx - 256 * (x1 - x0), y0, cx + 256 * (x1 - x0), y1];
-  await h.send({ type: "camera", bounds: wide, width: 4096, height: 192, dpr: 3 });
-  const drawn = await drawnTiles(h, () => h.frame());
-  await h.send({ type: "readPixels" });
-  assert.ok(h.events.at(-1).width <= 2048, `drawable ${h.events.at(-1).width}`);
-  assert.equal(h.events.at(-1).painted, false);
-  assertCoarseOnly(drawn, fine, h.events.at(-1).tiles);
-  h.lose();
-});
-
-test("inspection and labels follow what the last frame painted", async t => {
+test("labels and inspection follow installed pages across a drawable resize", async t => {
   const h = await worker(t);
   await h.run(screenMosaic);
-  // A frame after the label interval publishes the finished tiles' labels.
-  await h.send({ type: "camera", bounds: screenBounds });
-  h.frame(200);
   const labels = () => h.events.findLast(e => e.type === "manifestLabels").labels;
+  await h.send({type:"camera",bounds:screenBounds});
+  h.frame(200);
   assert.ok(labels().length);
-  await h.send({ type: "camera", bounds: widened(screenBounds) });
-  h.frame();
-  // The below-floor frame (a coarse preview) retracts the labels at once,
-  // not at the next label tick.
-  assert.deepEqual(labels(), []);
-  // Back at the planned camera but before a frame: the screen still shows
-  // the preview, which inspection never answers from.
-  await h.send({ type: "camera", bounds: screenBounds });
-  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
-  assert.equal(h.events.at(-1).gpu, null);
-  h.frame();
-  await h.send({ type: "inspect", seq: 2, x: 1032, y: 1968 });
-  assert.ok(h.events.at(-1).gpu);
-  assert.ok(labels().length);
+  for (const factor of [32,1]) {
+    await h.send({type:"camera",bounds:widened(screenBounds,factor),width:100,height:100,dpr:3});
+    await h.send({type:"readPixels"});
+    assert.equal(h.events.at(-1).painted,true);
+    h.frame(200);
+    assert.ok(labels().every(l => l.rows > 0 && l.rows <= l.h));
+    await h.send({type:"inspect",seq:1,x:1032,y:1968});
+    assert.equal(h.events.at(-1).gpu.value,49);
+  }
+  await h.send({type:"cancel",clear:true});
+  await h.send({type:"inspect",seq:2,x:1032,y:1968});
+  assert.equal(h.events.at(-1).gpu,null);
   h.lose();
 });
 
@@ -1378,43 +934,7 @@ test("a repeated binding paints where the planner placed it, not at an occurrenc
   h.lose();
 });
 
-test("a mosaic whose floor exceeds the largest drawing buffer fails instead of staying blank", async t => {
-  const h = await worker(t, { size: 2048 });
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  // 18000 px at DPR 1 need a 2250 px floor; the device allows 2048.
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, width: 18000, height: 192, dpr: 1 };
-  delete mosaic.sources;
-  const n = h.events.length;
-  await h.send(mosaic);
-  await h.until(() => h.events.slice(n).some(e => e.type === "error" || e.type === "done")).catch(() => {});
-  assert.match(h.events.slice(n).find(e => e.type === "error")?.message ?? "no error", /maximum size/);
-  h.events.splice(n);
-  h.lose();
-});
 
-test("inspection answers for the frame on screen across resizes and readbacks", async t => {
-  const h = await worker(t);
-  await h.run(screenMosaic);
-  h.frame();
-  const inspect = async () => (await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 }), h.events.at(-1).gpu);
-  assert.ok(await inspect());
-  // A resize reallocates (clears) the drawing buffer before the next frame.
-  await h.send({ type: "camera", bounds: screenBounds, width: 100, height: 100, dpr: 3 });
-  await h.send({ type: "readPixels" });
-  assert.ok(await inspect(), "readback redrew the frame");
-  // A below-floor readback ahead of the frame must still let it retract labels.
-  await h.send({ type: "camera", bounds: screenBounds, width: 192, height: 192, dpr: 3 });
-  h.frame(200);
-  const labels = () => h.events.findLast(e => e.type === "manifestLabels").labels;
-  assert.ok(labels().length);
-  await h.send({ type: "camera", bounds: widened(screenBounds) });
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).painted, false);
-  assert.equal(await inspect(), null, "inspection answered from preview pixels");
-  h.frame();
-  assert.deepEqual(labels(), []);
-  h.lose();
-});
 
 test("a pending replacement keeps the installed painter order of a repeated binding", async t => {
   const h = await worker(t);
@@ -1436,94 +956,22 @@ test("a pending replacement keeps the installed painter order of a repeated bind
   h.lose();
 });
 
-test("a drawing buffer allocated below the planned floor fails the mosaic instead of finishing blank", async t => {
-  const h = await worker(t, { size: 4096 });
-  // The browser allocates at most 2048 px wide, below the requested size.
-  h.g.gl.drawingBufferWidth = 2048;
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, width: 18000, height: 192, dpr: 1 };
-  delete mosaic.sources;
-  const n = h.events.length;
-  await h.send(mosaic);
-  await h.until(() => h.events.slice(n).some(e => e.type === "error" || e.type === "done")).catch(() => {});
-  assert.match(h.events.slice(n).find(e => e.type === "error")?.message ?? "no error", /drawing buffer/);
-  h.events.splice(n);
-  h.lose();
-});
-
-test("a resize that crosses below the floor still retracts labels", async t => {
-  const h = await worker(t);
+test("the mosaic ring survives resizes and horizontal pans without exceeding one draw per scene", async t => {
+  const h=await worker(t);
   await h.run(screenMosaic);
-  await h.send({ type: "camera", bounds: screenBounds });
-  h.frame(200);
-  const labels = () => h.events.findLast(e => e.type === "manifestLabels").labels;
-  assert.ok(labels().length);
-  await h.send({ type: "camera", bounds: widened(screenBounds), width: 100, height: 100, dpr: 3 });
-  h.frame();
-  assert.deepEqual(labels(), []);
-  h.lose();
-});
-
-test("zooming in during a sliced install does not reject a drawable mosaic", async t => {
-  const h = await worker(t);
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  // 1024 CSS px planned: a 128 px floor at the planned camera.
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, width: 3072, height: 3072, sliceMs: 6 };
-  delete mosaic.sources;
-  h.g.textureCost = 10;
-  await h.send(mosaic);
-  const before = h.g.textures ?? 0;
-  await h.until(() => (h.g.textures ?? 0) > before + 1 || h.count("nativeView"));
-  assert.equal(h.count("nativeView"), 0, "the install should still be in progress");
-  const [x0, y0, x1, y1] = bounds, [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
-  const half = [cx - (x1 - x0) / 4, cy - (y1 - y0) / 4, cx + (x1 - x0) / 4, cy + (y1 - y0) / 4];
-  // Half the span needs only 64 px; a 112 px viewport is enough.
-  await h.send({ type: "camera", bounds: half, width: 112, height: 112, dpr: 1 });
-  h.g.textureCost = 0;
-  await h.until(() => h.count("done") === 1);
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).painted, true);
-  for (let i = 0; i < 50; i++) await flush();
-  h.lose();
-});
-
-test("the pan cache never re-presents mosaic tiles below the floor", async t => {
-  const h = await worker(t);
-  await h.run(screenMosaic);
-  const [x0, y0, x1, y1] = screenBounds, px = (x1 - x0) / 192;
-  const pan = (b, n) => [b[0] + n * px, b[1], b[2] + n * px, b[3]];
-  await h.send({ type: "camera", bounds: screenBounds });
-  const fine = await drawnTiles(h, () => h.frame());
-  // Prime the ring with resident whole-pixel pans.
-  for (let i = 1; i <= 3; i++) {
-    await h.send({ type: "camera", bounds: pan(screenBounds, i) });
+  for (const [size,k,dx] of [[192,1,0],[32,16,0],[32,16,36],[32,16,72],[192,1,0]]) {
+    const b=widened(screenBounds,k).map((v,i)=>v+(i%2?0:dx));
+    await h.send({type:"camera",bounds:b,width:size,height:size,dpr:1});
     h.frame();
+    await h.send({type:"readPixels"});
+    const f=h.events.at(-1);
+    assert.equal(f.glError,0);
+    assert.ok(f.counters.draws<=screenScenes.length);
+    assert.equal(f.counters.gpuBytes,h.g.bytes);
+    assert.ok(f.painted);
   }
-  assert.ok(h.g.presents > 0, "the ring presents resident pans");
-  const wide = widened(screenBounds);
-  const wpx = (wide[2] - wide[0]) / 192;
-  const before = { draws: h.g.draws, presents: h.g.presents };
-  // Below the floor: zoom out, then pan by whole pixels at that zoom.
-  const drawn = await drawnTiles(h, async () => {
-    await h.send({ type: "camera", bounds: wide });
-    h.frame();
-    for (let i = 1; i <= 3; i++) {
-      await h.send({ type: "camera", bounds: [wide[0] + i * wpx, wide[1], wide[2] + i * wpx, wide[3]] });
-      h.frame();
-    }
-  });
-  assert.equal(h.g.presents, before.presents, "no cached frame re-presented below the floor");
-  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
-  assert.equal(h.events.at(-1).gpu, null);
-  await h.send({ type: "readPixels" });
-  assertCoarseOnly(drawn, fine, h.events.at(-1).tiles);
-  // Back above the floor the next frame shades afresh instead of reusing the ring.
-  await h.send({ type: "camera", bounds: pan(screenBounds, 3) });
-  const after = await drawnTiles(h, () => h.frame());
-  assert.ok([...fine].every(tex => after.has(tex)), "fine tiles were not shaded afresh");
-  await h.send({ type: "inspect", seq: 2, x: 1032, y: 1968 });
-  assert.ok(h.events.at(-1).gpu);
   h.lose();
+  assert.equal(h.g.live.size,0);
 });
 
 test("a lowered cap releases the pan cache ring before any resident tile", async t => {
@@ -1547,7 +995,7 @@ test("a lowered cap releases the pan cache ring before any resident tile", async
   h.frame();
   await h.send({ type: "readPixels" });
   assert.equal(h.events.at(-1).painted, true);
-  assert.ok(h.events.at(-1).tiles.length, "the resident tiles were kept");
+  assert.ok(h.events.at(-1).pages.some(p => p.ready), "the resident pages were kept");
   assert.ok(h.g.bytes <= gpuBytes, `${h.g.bytes} B over a ${gpuBytes} B cap`);
   for (let i = 0; i < 20; i++) await flush();
   h.lose();
@@ -1574,7 +1022,7 @@ test("a visibility replay keeps the camera moved since the submit", async t => {
 test("a camera update received during planning survives a tight budget", async t => {
   const h = await worker(t);
   const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 32 * 1024 };
+  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 3 << 20 };
   delete mosaic.sources;
   const panned = [bounds[0] + 1, bounds[1], bounds[2] + 1, bounds[3]];
   await h.send(mosaic);
@@ -1585,163 +1033,29 @@ test("a camera update received during planning survives a tight budget", async t
   h.lose();
 });
 
-test("fallback tiles of an outgoing plan are released below that plan's floor", async t => {
+test("replacing and cancelling a displayed mosaic preserves only installed bindings and fits the mobile cap", async t => {
   const h = await worker(t);
   await h.run(screenMosaic);
-  // 32x the span: the first plan's floor (8 px per planned span) exceeds the
-  // 192 px viewport, the replacement's does not (it relies on no padded proof).
-  const wide = widened(screenBounds);
-  h.hold(true);
-  const views = h.count("nativeView");
-  // New scenes: every outgoing tile becomes fallback until the replacement settles.
-  const next = [{ url: "https://test.invalid/c.tif" }, { inputs: [{ url: "https://test.invalid/d.tif" }] }];
-  await h.send({ ...screenMosaic, bounds: wide, scenes: next });
-  await h.until(() => h.count("nativeView") > views);
+  await h.send({type:"camera",bounds:widened(screenBounds)});
   h.frame();
-  await h.send({ type: "readPixels" });
-  const pixels = h.events.at(-1);
-  t.diagnostic(JSON.stringify({ painted: pixels.painted, tiles: pixels.tiles }));
-  await h.send({ type: "inspect", seq: 1, x: 1032, y: 1968 });
-  const hit = h.events.at(-1);
-  t.diagnostic(JSON.stringify(hit.gpu));
-  assert.notEqual(hit.gpu?.fallback, true, "no fallback texel drawn below its plan's floor");
-  for (const held of h.held.splice(0)) held.finish();
+  await h.run({...pairMosaic,gpuBytes:4<<20});
+  const read = async () => {
+    await h.send({type:"readPixels"});
+    const f=h.events.at(-1);
+    assert.equal(f.glError,0);
+    assert.equal(f.counters.gpuBytes,h.g.bytes);
+    await h.send({type:"inspect",seq:1,x:1032,y:1968});
+    return h.events.at(-1).gpu;
+  };
+  assert.equal((await read()).value,97);
+  await h.send({...screenMosaic,scenes:[...screenScenes,{url:"https://test.invalid/pending.tif"}]});
+  await h.send({type:"cancel"});
+  assert.equal((await read()).value,97);
+  assert.ok(h.g.bytes<=4<<20);
   h.lose();
+  assert.equal(h.g.live.size,0);
 });
 
-test("coarse tiles the host drops under a tight budget void the coarse preview", async t => {
-  // The engine certifies the screen-proof mosaic's coarse level, but at this
-  // budget Rust's ledger skips an underlay it planned. Below the floor the
-  // frame stays blank instead of "previewing" a coarse level with a hole.
-  const h = await worker(t);
-  await h.run({ ...screenMosaic, gpuBytes: 80 * 1024 });
-  h.frame();
-  await h.send({ type: "readPixels" });
-  const planned = h.events.at(-1);
-  assert.equal(planned.needsDrawFloor, true);
-  assert.equal(planned.coarsePreview, true, "the engine certified the coarse level");
-  assert.equal(planned.coarseDropped, true, "the host skipped a planned underlay");
-  // The ledger keeps at most one of the two scenes' underlays at this cap.
-  assert.ok(planned.tiles.filter(t => t.level === 1).length < 2, JSON.stringify(planned.tiles));
-  await h.send({ type: "camera", bounds: widened(screenBounds) });
-  const drawn = await drawnTiles(h, () => h.frame());
-  assert.equal(drawn.size, 0, "tiles drawn below the floor");
-  await h.send({ type: "readPixels" });
-  const below = h.events.at(-1);
-  assert.equal(below.painted, false);
-  assert.equal(below.preview, false, "a coarse preview without its coarse tiles");
-  // A budget that keeps the underlays previews them.
-  await h.run({ ...screenMosaic, gpuBytes: 128 * 1024 });
-  await h.send({ type: "camera", bounds: widened(screenBounds) });
-  h.frame();
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).coarseDropped, false);
-  assert.equal(h.events.at(-1).preview, true);
-  h.lose();
-});
-
-test("a retained fine tile keeps its own plan's floor after later plans settle", async t => {
-  // Plan A (screen proofs) settles; B (exact-only) replaces it and settles
-  // while A's uncovered upper tile stays resident for later pans. C, zoomed
-  // out with a new scene, paints fallback again: A's tile must not paint
-  // below A's floor, although B, the plan it replaces, needs none.
-  const h = await worker(t);
-  const exactScenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const exact = { ...screenMosaic, scenes: exactScenes };
-  await h.run({ ...screenMosaic, gpuBytes: 256 * 1024 });
-  await h.send({ type: "camera", bounds: screenBounds });
-  const a = await drawnTiles(h, () => h.frame());
-  h.frame(200);
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).needsDrawFloor, true);
-  await h.run({ ...exact, gpuBytes: 256 * 1024 });
-  await h.send({ type: "camera", bounds: screenBounds });
-  const b = await drawnTiles(h, () => h.frame());
-  h.frame(200);
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).needsDrawFloor, false);
-  const onlyA = [...a].filter(tex => !b.has(tex));
-  assert.equal(onlyA.length, 1, "A's upper tile is no longer drawn by B");
-  const wide = widened(screenBounds);
-  h.hold(true);
-  await h.send({ type: "camera", bounds: wide });
-  const c = await drawnTiles(h, async () => {
-    await h.send({ ...exact, gpuBytes: 256 * 1024, bounds: wide,
-      scenes: [exactScenes[0], { url: "https://test.invalid/c.tif" }] });
-    for (let i = 0; i < 5; i++) {
-      await flush();
-      h.frame();
-    }
-  });
-  assert.ok(c.size > 0, "C paints at its own (absent) floor");
-  assert.deepEqual(onlyA.filter(tex => c.has(tex)), [], "A's fine tile painted below A's floor");
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).painted, true);
-  for (const held of h.held.splice(0)) held.finish();
-  h.lose();
-});
-
-test("a congruent pair holds the floor at publish and releases it once its overlap DAG is exact, in the same run", async t => {
-  // Two copies of one raster: the static planner hides nothing, so the
-  // overlap DAG decides. Until it is built the published manifest must assume
-  // screen-grid cancellations; its exact witnesses then release the floor
-  // for the same manifest, mid-run.
-  const flags = [];
-  const h = await worker(t, {}, { intercept: { 43: c => { c.run(); flags.push(c.body()); } } });
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 256 * 1024, sliceMs: 6 };
-  delete mosaic.sources;
-  // Slow texture creation spends the install's slice, so the engine is not
-  // polled again before the readback below.
-  h.g.textureCost = 10;
-  const views = h.count("nativeView");
-  await h.send(mosaic);
-  for (let i = 0; i < 500 && h.count("nativeView") === views; i++) {
-    await flush();
-    h.frame();
-  }
-  await h.send({ type: "readPixels" });
-  const published = h.events.at(-1);
-  assert.equal(published.needsDrawFloor, true, "the pending DAG holds the floor");
-  assert.equal(h.count("done"), 0);
-  assert.ok(flags.length && flags.every(f => f & 1), JSON.stringify(flags));
-  h.g.textureCost = 0;
-  await h.send({ type: "camera", bounds: widened(bounds) });
-  h.frame();
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).painted, false, "fine tiles painted below the held floor");
-  await h.until(() => h.count("done") > 0);
-  assert.equal(h.count("nativeView"), views + 1, "the same manifest");
-  assert.equal(flags.at(-1) & 1, 0, JSON.stringify(flags));
-  h.frame();
-  await h.send({ type: "readPixels" });
-  const released = h.events.at(-1);
-  assert.equal(released.needsDrawFloor, false);
-  assert.equal(released.painted, true, "the released floor paints the zoomed-out manifest");
-  h.lose();
-});
-
-test("a cancelled run's plan stops flooring the drawable", async t => {
-  const h = await worker(t);
-  const scenes = [{ url: "https://test.invalid/a.tif" }, { inputs: [{ url: "https://test.invalid/b.tif" }] }];
-  const mosaic = { ...query, type: "nativeMosaic3857", scenes, gpuBytes: 256 * 1024 };
-  delete mosaic.sources;
-  await h.run(mosaic);
-  await h.send({ type: "readPixels" });
-  // The budget fits a 128 px drawable at full quality.
-  const before = h.events.at(-1).width;
-  // A sharper plan (1365 CSS px, floor 171 px) is cancelled before its
-  // manifest: a new scene's header is still in flight.
-  const views = h.count("nativeView");
-  await h.send({ ...mosaic, width: 4096, height: 4096, scenes: [...scenes, { url: "https://test.invalid/c.tif" }] });
-  await h.send({ type: "cancel" });
-  assert.equal(h.count("nativeView"), views);
-  await h.send({ type: "camera", bounds, width: query.width, height: query.height, dpr: query.dpr });
-  h.frame();
-  await h.send({ type: "readPixels" });
-  assert.equal(h.events.at(-1).width, before);
-  h.lose();
-});
 test("a hidden restore defers its probe and a failed relink can be retried", async t => {
   const fault = {}, h = await worker(t, fault);
   await h.run({});

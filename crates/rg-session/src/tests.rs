@@ -293,6 +293,7 @@ fn poll_record_wire_round_trips_every_payload() {
             tag: PollTag::NativeStrip,
             query: 6,
             payload: Payload::NativeStrip {
+                group: 42,
                 tile_id: 1,
                 ifd: 2,
                 tx: 3,
@@ -801,29 +802,7 @@ fn config_commands_and_palette() {
         s.command(Cmd::ResidentStats(QueryId(1))),
         [Event::Reply(Reply::ResidentStats(None))]
     );
-    // No published mosaic manifest: a drop report is refused (nothing is
-    // recorded), and no mosaic constrains the drawable.
-    assert_eq!(
-        s.command(Cmd::DropMosaicTiles {
-            query: QueryId(1),
-            tiles: vec![],
-        }),
-        [Event::Reply(Reply::DropMosaicTiles(false))]
-    );
-    assert_eq!(
-        s.command(Cmd::MosaicDrawFlags(QueryId(1))),
-        [Event::Reply(Reply::MosaicDrawFlags(None))]
-    );
     for cmd in [
-        Cmd::DropMosaicTiles {
-            query: QueryId(3),
-            tiles: vec![0, 7, u32::MAX],
-        },
-        Cmd::DropMosaicTiles {
-            query: QueryId(3),
-            tiles: vec![],
-        },
-        Cmd::MosaicDrawFlags(QueryId(5)),
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
         Cmd::SetNativeMaxTextureSize(16384),
@@ -1127,6 +1106,7 @@ fn wire_round_trips_submits_and_rejects_malformed_commands() {
                 matrix: [1.; 16],
             }),
             resident_analytics: true,
+            lut_opaque: false,
         };
         let bytes = encode_cmd(&Cmd::SubmitWith(sub.clone(), opts.clone()));
         match decode_cmd(&bytes).unwrap() {
@@ -1315,15 +1295,7 @@ fn latest_mailboxes_are_scoped_to_their_query() {
         s.command(Cmd::ResidentStats(a)),
         [Event::Reply(Reply::ResidentStats(None))]
     );
-    assert_eq!(
-        s.command(Cmd::MosaicDrawFlags(a)),
-        [Event::Reply(Reply::MosaicDrawFlags(None))]
-    );
     assert!(s.native_stats(p).is_some());
-    assert!(matches!(
-        s.command(Cmd::MosaicDrawFlags(p)).as_slice(),
-        [Event::Reply(Reply::MosaicDrawFlags(Some(_)))]
-    ));
 }
 
 #[test]

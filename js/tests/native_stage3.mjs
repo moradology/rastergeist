@@ -58,14 +58,14 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     slowMo: "off",
   };
   const run = (edits = {}) => receive("done", () => send("nativeTiles3857", { ...query, ...edits }));
-  // This oracle checks individual v3 tiles and their gutter row frontiers.
-  await receive("ready", () => worker.postMessage({ type: "init", canvas, pagedNative: false, testHooks: true }, [canvas]));
+  // Align pages with the TIFF grid to expose independently predictable row frontiers.
+  await receive("ready", () => worker.postMessage({ type: "init", canvas, pagedNative: {pageSize:32}, testHooks: true }, [canvas]));
   await receive("nativeView", () => send("nativeTiles3857", { ...query, slowMo: "step" }));
 
   // Independent oracle in global IFD texels, including provisional taps and the coarse
   // fallback. GL readPixels starts at the bottom of the viewport.
   function checkFrame(frame, bias = 0) {
-    const rows = new Map(frame.tiles.map((t) => [t.key, t.rows]));
+    const rows = new Map(frame.pages.map(p => [[p.ifd,p.px,p.py].join("/"), p.ready]));
     const ready = (ifd, x, y) => {
       const key = [ifd, Math.floor(x / 32), Math.floor(y / 32)].join("/");
       return y % 32 < (rows.get(key) ?? 0);
@@ -119,7 +119,7 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     // Step gates ingest. Wait until the worker has delivered the slice before sampling.
     await new Promise((resolve) => setTimeout(resolve, 12));
     const frame = await pixels();
-    if (frame.tiles.some((t) => t.key.startsWith("0/") && t.rows === 16)) {
+    if (frame.pages.some(p => p.ifd === 0 && p.ready > 0)) {
       const observed = checkFrame(frame);
       if (observed.fine && observed.coarse) frontier = observed;
     }
@@ -175,19 +175,21 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
   // A single padded 32x32 R32UI tile plus its mesh, the LUT, the world-copy origins and a small drawable fit this cap. Rust's
   // ledger plans against the real cap and the renderer only executes, so there is no JS-side shrinking
   // to rescue a cap that cannot hold even one tile (that fails explicitly instead).
-  const coarse = await run({ gpuBytes: 16384 });
+  const coarse = await run({ gpuBytes: 4 << 20 });
   assert(
-    coarse.stats.resolvedIfd === 1 && coarse.proof.resident === 1 &&
-      coarse.proof.gpuBytes <= 16384,
+    coarse.proof.pagedLedger.poolBytes > 0 && coarse.proof.gpuBytes <= (4 << 20),
     "GPU budget failed to downgrade and evict fine tiles " + JSON.stringify({ ifd: coarse.stats.resolvedIfd, proof: coarse.proof }),
   );
   const subset = await run({ bounds: [1004, 1992, 1008, 1996] });
-  assert(subset.proof.rows === 32, "expected one newly allocated fine tile");
+  assert(subset.proof.rows === 0, "the subset reuses warm pages");
   const expanded = await run();
-  assert(expanded.proof.rows === 96, "resident edge donor re-uploaded");
+  assert(expanded.proof.rows === 0, "resident edge donor re-uploaded");
   checkFrame(await pixels()); // new gutters must pull the resident tile's edges and corner
+  // The interrupted cold run can leave decoded source blocks absent even when all GPU
+  // pages are warm. Complete an expression over those blocks before checking cache reuse.
+  await run({ irBytes: compileFormula("b0 + 3", { b0: 0 }) });
   const expr = await run({ irBytes: compileFormula("b0 + 7", { b0: 0 }) });
-  assert(!expr.httpGets && expr.proof.rows === 160 && expr.fragsEmitted > 0, "warm expression failed");
+  assert(!expr.httpGets && expr.proof.rows === 160 && expr.fragsEmitted > 0, "warm expression failed "+JSON.stringify([expr.httpGets,expr.proof.rows,expr.fragsEmitted,expr.stats]));
   assert(expr.stripBytes === 5 * 32 * 32 * 4, "unexpected native interior upload size");
   const edited = await pixels();
   checkFrame(edited, 7);

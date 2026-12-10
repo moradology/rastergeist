@@ -105,23 +105,20 @@ fn render(
     let stats = net
         .drive(&mut engine, |engine, action| {
             match action {
-                Action::NativeView(blob) => {
-                    let word = |i| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
-                    assert_eq!(word(0), 0x5247_4d32);
-                    for id in 0..word(8) {
-                        let p = 32 + id as usize * 88;
-                        let key = (
-                            order[word(p + 80) as usize],
-                            word(p + 4) as u16,
-                            word(p + 8),
-                            word(p + 12),
-                        );
+                Action::PlannedGeometry(meshes) => {
+                    for (scene, m) in &meshes {
+                        let t = m.tile;
+                        let key = (order[*scene], t.primary_ifd, t.tx, t.ty);
                         keys.push(key);
                         if analytics && textures.contains_key(&key) {
-                            assert!(engine.resume_native_rows(query, id, word(p + 20)));
+                            assert!(engine.resume_native_rows(
+                                query,
+                                t.tile_id,
+                                t.valid_rect.height()
+                            ));
                         }
                     }
-                    manifest = blob;
+                    manifest = meshes;
                 }
                 Action::NativeStrip {
                     tile_id,
@@ -154,12 +151,16 @@ fn render(
         })
         .unwrap();
     let mut frame = vec![0; (camera.width * camera.height) as usize];
-    fragments(&manifest, camera, |tile, _, size, _, own, idx| {
-        let value = textures[&keys[tile]][(own[1] * size[0] + own[0]) as usize];
-        if value != 0 {
-            frame[idx] = value;
-        } // discard invalid owning texels
-    });
+    fragments(
+        manifest.iter().map(|(_, m)| m),
+        camera,
+        |tile, _, size, _, own, idx| {
+            let value = textures[&keys[tile]][(own[1] * size[0] + own[0]) as usize];
+            if value != 0 {
+                frame[idx] = value;
+            } // discard invalid owning texels
+        },
+    );
     Capture {
         frame,
         stats,

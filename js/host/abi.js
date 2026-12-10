@@ -123,11 +123,8 @@ const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
-  residentStats: 30, dropMosaicTiles: 31, mosaicDrawFlags: 32, manifestAck: 33, pagePoolStats: 34,
+  residentStats: 30, manifestAck: 33, pagePoolStats: 34,
 };
-
-/** `mosaicDrawFlags()` bits (rg-session `Reply::MosaicDrawFlags`). */
-export const MOSAIC_NEEDS_DRAW_FLOOR = 1, MOSAIC_COARSE_PREVIEW = 2;
 
 const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
 
@@ -159,7 +156,7 @@ export function decodePoll(u8) {
     case POLL.strip:
       Object.assign(rec, {
         // [query, tile_id, ifd, tx, ty, row_start, row_count, tile_w, tile_h, format]
-        desc: [rec.query, ...Array.from({ length: 9 }, (_, i) => u32(4 * i))],
+        desc: [rec.query, ...Array.from({ length: 10 }, (_, i) => u32(4 * i))],
         token: u64(40), len: Number(u64(48)),
       });
       break;
@@ -169,6 +166,7 @@ export function decodePoll(u8) {
     case POLL.residentAnalytics:
       // [tile, first row, rows, width] of a committed texture to reduce for analytics.
       rec.request = [u32(0), u32(4), u32(8), u32(12)];
+      if (dv.getUint32(8, true) === 32) rec.address = [u32(16), u32(20), u32(24), u32(28)];
       break;
     case POLL.done: {
       const n = u32(68);
@@ -263,7 +261,7 @@ export class Abi {
   setNativeGpuBudget(bytes) { this.run(cmd(2).u64(bytes)); }
   /** GPU bytes the renderer holds outside tiles (LUT, drawable, ...): exact input to Rust's residency ledger. */
   setNativeFixedGpuBytes(bytes) { this.run(cmd(37).u64(bytes)); }
-  /** The renderer's real byte cap; Manifest v3 decisions are made against it. 0 = planning budget. */
+  /** The renderer's real byte cap; Manifest v4 decisions are made against it. 0 = planning budget. */
   setNativeResidencyCap(bytes) { this.run(cmd(38).u64(bytes)); }
   /** The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself. */
   setNativeMaxTextureSize(size) { this.run(cmd(44).u32(size)); }
@@ -279,7 +277,7 @@ export class Abi {
    */
   setPagedNative(on, pageSize = 0) { this.run(cmd(48).bool(on).u32(pageSize)); }
   /**
-   * Manifest v3 `seq` could not be installed: the ledger rolls back exactly its delta.
+   * Manifest v4 `seq` could not be installed: the ledger rolls back exactly its delta.
    * Returns false when the rollback snapshot was already retired (fall back to `clearNativeResidency()`).
    */
   manifestFailed(seq) {
@@ -315,9 +313,10 @@ export class Abi {
    * donors. `residentAnalytics`: the renderer keeps its committed R32UI words and answers
    * `residentAnalytics` poll records, so analytics never decode resident tiles again.
    */
-  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null } = {}) {
+  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null, lutOpaque = true } = {}) {
     const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
-      .bytes(palette ?? new Uint8Array(0)).u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0));
+      .bytes(palette ?? new Uint8Array(0))
+      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8));
     if (projection) w.u32(projection.width).u32(projection.height).f64s(projection.matrix);
     SUBMIT[kind](w, args);
     return this.one(w, EV.submitted).view.getUint32(0, true);
@@ -365,28 +364,6 @@ export class Abi {
   /** Answer a `residentAnalytics` record with rows of the committed texture. Throws if stale. */
   supplyResidentAnalytics(query, tile, y, words) {
     this.run(cmd(40).u32(query).u32(tile).u32(y).wordArray(words));
-  }
-  /**
-   * Report manifest tile IDs the renderer dropped from `query`'s published mosaic manifest
-   * (coarse tiles over MAX_TEXTURE_SIZE or skipped by the residency plan). The engine never
-   * counts them as overlap witnesses. Send it once per mosaic manifest, before polling again,
-   * even with no IDs: that acknowledgment is what lets coarse tiles witness other coarse tiles.
-   * Returns false (the engine recorded nothing) for a stale query, a query without a published
-   * mosaic manifest or an ID outside it.
-   */
-  dropMosaicTiles(query, tiles) {
-    return this.one(cmd(42).u32(query).words(tiles), EV.dropMosaicTiles).view.getUint32(0, true) !== 0;
-  }
-  /**
-   * Draw constraints of the last published mosaic manifest: `MOSAIC_NEEDS_DRAW_FLOOR` (draw at
-   * least 1/`MOSAIC_MIN_DRAW_FRACTION` of the planned camera on each axis; set while its
-   * overlap DAG is pending, may clear later, never sets again) and `MOSAIC_COARSE_PREVIEW`
-   * (its coarse tiles alone leave no hole below that floor). `null` unless `query` is the
-   * latest submitted query.
-   */
-  mosaicDrawFlags(query) {
-    const { view, len } = this.one(cmd(43).u32(query), EV.mosaicDrawFlags);
-    return len ? view.getUint32(0, true) : null;
   }
   /** Tile ids of `query` safe to retain; empty unless it is the latest submitted query. */
   completedTiles(query, cap) {

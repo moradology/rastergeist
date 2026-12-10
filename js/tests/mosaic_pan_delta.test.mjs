@@ -127,7 +127,6 @@ test("a cleaner newcomer entering on the east costs one COG block", async t => {
     uniform(name, value);
   };
   const drawFilter = async () => {
-    sampledBilinear = undefined;
     await send({ type: "readPixels" });
     return sampledBilinear;
   };
@@ -187,4 +186,5 @@ test("a cleaner newcomer entering on the east costs one COG block", async t => {
   view = boundsAt(100, 100, span - 100, span - 100);
   const aliased = await settle();
   assert.ok(aliased.sketch.valid > 0 && aliased.sketch.invalid === 0);
+  await send({type:"visibility",hidden:true});
 });

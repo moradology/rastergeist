@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
+  Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -89,6 +89,9 @@ export interface UploadBudget {
 }
 
 export interface SourceSpec {
+  /** Scalar mosaic scenes in bottom-to-top painter order. */
+  scenes?: MosaicScene[];
+  mosaic?: MosaicScene[];
   /** One COG URL, a comma-separated list, or an array of band URLs (bound as b0, b1, …). */
   url?: string | readonly string[];
   /** @deprecated Alias of `url` (array form). */
@@ -158,7 +161,7 @@ export interface RastergeistLayerOptions extends SourceSpec {
    * Use the GPU virtual page pool (Manifest v4): the layer's view lives in one
    * `TEXTURE_2D_ARRAY` of fixed-size pages plus a page table and is drawn with one instanced
    * call, so layer opacity is applied once per pixel. Needs `selfTest` (the probe verifies
-   * the pool on MapLibre's context); elsewhere the per-tile path runs. Default true.
+   * array sampling on MapLibre's context). Default true.
    */
   pagedNative?: boolean | PagedNativeOptions;
   /** Worker module URL (default `../host/worker.js` next to this module). */
@@ -220,12 +223,13 @@ export interface RastergeistTelemetry {
   bytesFetched: number;
   httpRequests: number;
   /** Tiles drawn this frame (fine level plus any coarser underlay). */
-  activeTiles: number;
-  residentTiles: number;
+  mappedPages: number;
+  residentPages: number;
   /** Manifest v4 executor, page pool and page table counters; null unless `pagedNative` is active. */
   paged: PagedTelemetry | null;
   /** Paged scenes the last frame's data pass drew (0 or 1 for a single view). */
   scenesDrawn: number;
+  claimTarget: "direct" | "private" | "budget-exceeded";
   /** Instanced draw calls of the last frame: one per drawn tile and pass, whatever the number of world copies. */
   drawCalls: number;
   /** World copies those draws covered (instances). */

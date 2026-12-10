@@ -46,7 +46,7 @@ pub struct Inspection {
 }
 
 /// Per-query settings carried by [`Cmd::SubmitWith`]. Nothing persists on the session.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubmitOptions {
     /// Viewport analytics `(min, max, num_bins)` for native camera / mosaic queries;
     /// `None` or `num_bins == 0` disables them.
@@ -63,6 +63,23 @@ pub struct SubmitOptions {
     /// [`crate::PollTag::ResidentAnalytics`] with [`Cmd::SupplyResidentAnalytics`], so
     /// viewport analytics of resident tiles never decode them again.
     pub resident_analytics: bool,
+    /// True when every LUT entry has `alpha == 255` (default true). Disables
+    /// opacity-witness fetch skipping when false so transparent palette classes
+    /// still reveal lower mosaic scenes.
+    pub lut_opaque: bool,
+}
+
+impl Default for SubmitOptions {
+    fn default() -> Self {
+        Self {
+            native_histogram: None,
+            custom_palette: None,
+            nearest_filter: false,
+            projection: None,
+            resident_analytics: false,
+            lut_opaque: true,
+        }
+    }
 }
 
 /// Data answered by a read-only or registry [`Cmd`].
@@ -93,9 +110,6 @@ pub enum Reply {
     /// bilinear restyle needs a new plan for omitted gutter donors (0/1), and partial rows
     /// the host retained instead of streaming them again.
     ResidentStats(Option<[u64; 4]>),
-    /// Whether [`Cmd::DropMosaicTiles`] was accepted (`false`: stale query, no published
-    /// mosaic manifest, or an ID outside it; nothing was recorded).
-    DropMosaicTiles(bool),
     /// Whether [`Cmd::ManifestFailed`] matched the latest manifest's rollback snapshot
     /// (`false`: a tile-mutating host event or newer view had already retired it, so the
     /// host should fall back to [`Cmd::ClearNativeResidency`]).
@@ -107,9 +121,6 @@ pub enum Reply {
     /// bytes, per-tile textures and meshes, pool, page table, scene mesh): it
     /// equals the host's GL ledger whenever the two agree.
     PagePoolStats([u64; 9]),
-    /// Draw constraints of the last published mosaic manifest as bit flags:
-    /// [`MOSAIC_NEEDS_DRAW_FLOOR`] and [`MOSAIC_COARSE_PREVIEW`].
-    MosaicDrawFlags(Option<u32>),
     SketchSummary(Option<[f64; 10]>),
     SketchRebin(Option<Vec<u32>>),
     RampLut(Option<Box<[u8; 1024]>>),
@@ -261,7 +272,7 @@ pub enum Cmd {
     SetNativeGpuBudget(u64),
     /// GPU bytes the host renderer holds outside tiles (ramp LUT, drawable, ...).
     SetNativeFixedGpuBytes(u64),
-    /// The host renderer's real GPU budget; Manifest v3 decisions are made against it.
+    /// The host renderer's real GPU budget; Manifest v4 decisions are made against it.
     SetNativeResidencyCap(u64),
     /// The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself.
     SetNativeMaxTextureSize(u32),
@@ -278,7 +289,7 @@ pub enum Cmd {
         on: bool,
         page_size: u32,
     },
-    /// The host could not install manifest `seq` (v3 or v4); the ledger rolls back exactly
+    /// The host could not install manifest `seq`; the ledger rolls back exactly
     /// its delta and the query planned around it is cancelled. Answered by [`Reply::ManifestAck`].
     ManifestFailed {
         seq: u32,
@@ -362,15 +373,6 @@ pub enum Cmd {
     ResidentStats(QueryId),
     /// The ledger's page-pool counters and total GPU bytes (see [`Reply::PagePoolStats`]).
     PagePoolStats,
-    /// Draw constraints of the last published mosaic manifest (see
-    /// [`Reply::MosaicDrawFlags`]). [`MOSAIC_NEEDS_DRAW_FLOOR`]: some tile is
-    /// omitted, or may be cancelled, only by a proof padded in planned camera
-    /// pixels, so the host must draw at least 1/`rg_mosaic::MOSAIC_MIN_DRAW_FRACTION`
-    /// of the planned camera size on each axis. It is conservatively set while the
-    /// overlap DAG is pending and may clear later for the same manifest, never set
-    /// again. [`MOSAIC_COARSE_PREVIEW`]: painting only the coarse tiles below that
-    /// floor leaves no hole where a coarse tile was omitted on fine evidence.
-    MosaicDrawFlags(QueryId),
     SketchSummary(QueryId),
     /// Early-stop counters of a completed run (see [`Reply::EarlyStop`]).
     EarlyStop(QueryId),
@@ -420,24 +422,4 @@ pub enum Cmd {
         y: u32,
         words: Vec<u32>,
     },
-    /// The host dropped these manifest tile IDs from `query`'s mosaic manifest (coarse
-    /// tiles whose padded texture exceeds its maximum texture size or that its GPU
-    /// budget skipped). They never count as overlap witnesses, so lower coarse tiles
-    /// waiting on them are released (and fetched) instead of cancelled.
-    ///
-    /// Send it once the dropped set is known, synchronously on receiving the manifest
-    /// and before the next poll, so before the overlap DAG can finish and any witness
-    /// counts. Later reports are still applied. Send it even when nothing was dropped
-    /// (`tiles` empty): that acknowledgment is what lets coarse tiles witness other
-    /// coarse tiles. A host that never sends it gets no coarse witnesses, so no coarse
-    /// tile is cancelled. Answered by [`Reply::DropMosaicTiles`].
-    DropMosaicTiles {
-        query: QueryId,
-        tiles: Vec<u32>,
-    },
 }
-
-/// Bit of [`Reply::MosaicDrawFlags`]: the mosaic needs the drawable floor.
-pub const MOSAIC_NEEDS_DRAW_FLOOR: u32 = 1;
-/// Bit of [`Reply::MosaicDrawFlags`]: its coarse tiles alone leave no hole.
-pub const MOSAIC_COARSE_PREVIEW: u32 = 2;

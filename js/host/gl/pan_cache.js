@@ -1,6 +1,5 @@
 import { CAP, WORLD } from "../../geo/mercator.js";
 import { BG, PAN_COPY_FS, PAN_COPY_VS, program } from "./programs.js";
-import { intersects } from "./coverage.js";
 
 // GPU pan cache. The settled view lives in an RGBA8 ring texture the size of the
 // drawable: view pixel (i, j) is stored at texel ((ox + i) mod W, (oy + j) mod H).
@@ -65,19 +64,16 @@ function sampledRefBounds(scene, pan) {
 // NativeRenderer constructor).
 export class PanCache {
   // True when tile `t` paints pixels inside the cached view.
-  panShows(t) {
-    const pan = this.pan;
-    return Boolean(pan?.valid && t.tex && t.readyRows > 0 && t.origin && intersects(t, pan.world));
-  }
-
   // Record each window's last revision that changed addressable samples inside
   // the ring. POOL/CLEAR_LAYER and geometry/style changes invalidate separately.
   pagedPanChange(win, px, py, firstRow, endRow, version) {
     const pan = this.pan;
     if (!pan?.valid || !this.drawsPaged) return;
-    const scene = this.paged, level = scene.levels.find(l => l.window === win);
+    const scene = this.pagedScenes.find(s => s.levels.some(l => l.window === win));
+    const level = scene?.levels.find(l => l.window === win);
     if (!level || (this.fixedLevel >= 0 && level !== scene.levels[this.fixedLevel])) return;
-    if (pan.sampledWorld !== pan.world) {
+    if (pan.sampledWorld !== pan.world || pan.sampledScene !== scene) {
+      pan.sampledScene = scene;
       pan.sampledWorld = pan.world;
       pan.sampledRef = sampledRefBounds(scene, pan);
     }
@@ -96,43 +92,37 @@ export class PanCache {
     this.invalidatePan("page");
   }
 
-  pagedSignature() {
-    return this.drawsPaged
-      ? [this.paged.key, this.paged.group, this.paged.levelKey, this.fixedLevel, this.pan.windowVersions].join("|")
-      : "v4|";
+  // The optional ring yields to memory already assigned by the Rust ledger.
+  fitPanBeforeAllocation(delta) {
+    if (this.panCacheBytes && this.gpuBytes + delta > this.byteCap) {
+      this.panStats.budgetEvictions++;
+      this.releasePan("budget");
+    }
   }
 
-  // The cached pixels depend on the painter groups (scene and level, in draw order)
-  // of the tiles they show, not on the order inside a group: the planner's meshes
-  // pair shared edges, so same-level tiles never overlap. A resident pan re-inserts
-  // its tiles in manifest order without changing the signature. Each tile's gutter
-  // owner band is part of its entry: the sampler's band changes its pixels. Tiles
-  // with no ready rows discard every fragment and are left out.
-  panSignature(list) {
-    // A paged view has no tiles: its pixels follow the scene and the pool (./paged_view.js).
-    if (this.pagedView) return this.pagedSignature();
-    const preview = this.sceneKeys ? (this.pendingView || !this.settled ? "P|" : "S|") : "";
-    let signature = preview, group = null, keys = [];
-    const flush = () => { if (group !== null) signature += group + ":" + keys.sort().join(",") + ";"; };
-    for (const t of list) {
-      if (!this.panShows(t)) continue;
-      const g = (t.prefix ?? "") + "/" + t.ifd;
-      if (g !== group) {
-        flush();
-        group = g;
-        keys = [];
-      }
-      keys.push(t.key + "#" + (t.band?.[0] ?? 0) + "x" + (t.band?.[1] ?? 0));
-    }
-    flush();
-    return signature;
+  pagedSignature() {
+    return this.drawsPaged
+      ? [...this.pagedScenes.map(s => [s.key,s.group,s.levelKey].join("/")), this.fixedLevel, this.pan.windowVersions].join("|")
+      : "v4|";
   }
 
   // Ring path: re-shade only what the ring lacks, then present it with one quad.
   drawCached(bounds, width, height, showMesh, exact, repaint, moved, now, target) {
     const gl = this.gl, pan = this.pan, stats = this.panStats;
     const shift = this.panMiss(bounds, width, height, showMesh, exact, repaint, moved);
-    const miss = shift.miss;
+    // A wrapped or diagonal dirty region splits into up to 4 ring pieces. Keep
+    // damage-strip retention when the extra draws stay bounded (S * pieces <= 64)
+    // and the dirty area is under half the viewport; otherwise re-anchor to <= S draws.
+    let miss = shift.miss;
+    if (!miss && this.pagedView && this.mosaicClaims) {
+      const dx = shift.kx - pan.kx, dy = shift.ky - pan.ky;
+      const dirtyPx = Math.abs(dx) * height + Math.abs(dy) * Math.max(0, width - Math.abs(dx));
+      const crossed = (old, next, n) => Math.floor(old / n) !== Math.floor(next / n) && mod(old, n) && mod(next, n);
+      const sx = dx ? (mod(shift.ky, height) ? 2 : 1) * (crossed(pan.kx, shift.kx, width) ? 2 : 1) : 0;
+      const sy = dy ? (mod(shift.kx, width) ? 2 : 1) * (crossed(pan.ky, shift.ky, height) ? 2 : 1) : 0;
+      const pieces = sx + sy;
+      if (pieces > 1 && (this.pagedScenes.length * pieces > 64 || dirtyPx * 2 >= width * height)) miss = "wrap";
+    }
     const rects = [];
     if (miss) {
       // Re-anchor the lattice at the exact camera and shade the whole view.
@@ -189,6 +179,7 @@ export class PanCache {
           const sy0 = Math.max(ry0 + py, 0), sy1 = Math.min(ry1 + py, height);
           if (sx0 >= sx1 || sy0 >= sy1) continue;
           gl.viewport(px, py, width, height);
+          this.setPageViewport(dataPass, px, py, width, height);
           gl.scissor(sx0, sy0, sx1 - sx0, sy1 - sy0);
           gl.clear(gl.COLOR_BUFFER_BIT);
           // Shade only the pixel centers inside the display cap.
@@ -198,7 +189,13 @@ export class PanCache {
           // Cull tiles to this piece (one pixel of slack for float32 bounding boxes).
           const cull = [view[0] + (sx0 - px - 1) * pw, view[1] + (vy0 - 1) * ph,
             view[0] + (sx1 - px + 1) * pw, view[1] + (vy1 + 1) * ph];
-          this.drawPassTiles(dataPass, dataPass, mx, my, cull, now);
+          const claim = this.pagedView && this.mosaicClaims;
+          if (claim) this.beginClaims("ring");
+          try {
+            this.drawScenesInView(dataPass, dataPass, mx, my, cull, now);
+          } finally {
+            if (claim) gl.disable(gl.STENCIL_TEST);
+          }
         }
       }
     }
@@ -224,7 +221,7 @@ export class PanCache {
       gl.scissor(0, capLo, width, capHi - capLo);
       gl.enable(gl.SCISSOR_TEST);
       this.beginPass(this.overlay, dataPass, pan.spanX, pan.spanY);
-      flashing = this.drawPassTiles(this.overlay, dataPass, mx, my, view, now);
+      flashing = this.drawScenesInView(this.overlay, dataPass, mx, my, view, now);
     }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
@@ -233,11 +230,7 @@ export class PanCache {
     pan.valid = true;
     pan.reason = null;
     pan.last = miss ? "full" : "pan";
-    const painted = this.paintTiles ?? this.drawTiles;
-    for (const t of painted) {
-      if (t.readyRows && t.origin && intersects(t, view)) t.lastUse = ++this.useSerial;
-    }
-    pan.signature = this.panSignature(painted);
+    pan.signature = this.pagedSignature();
     stats.shadedPx += shaded;
     if (miss) {
       stats.fullDraws++;
@@ -309,6 +302,8 @@ export class PanCache {
     if (!pan.tex && !pan.fbo) return;
     pan.reason = reason;
     pan.rearm = reason === "resize";
+    if (pan.stencil) gl.deleteRenderbuffer(pan.stencil);
+    pan.stencil = null;
     if (pan.fbo) gl.deleteFramebuffer(pan.fbo);
     if (pan.tex) {
       gl.deleteTexture(pan.tex);
@@ -338,9 +333,10 @@ export class PanCache {
   // only into budget the resident tiles leave free.
   ensurePan(width, height, target) {
     const pan = this.pan, gl = this.gl;
-    if (pan.tex && pan.w === width && pan.h === height) return null;
+    const claims = !!(this.pagedView && this.mosaicClaims);
+    if (pan.tex && pan.w === width && pan.h === height && !!pan.stencil === claims) return null;
     this.releasePan("resize");
-    const bytes = width * height * 4;
+    const bytes = width * height * (claims ? 8 : 4);
     if (!(width > 0 && height > 0) || Math.max(width, height) > (this.capabilities?.maxTextureSize ?? Infinity)) {
       return "size";
     }
@@ -358,6 +354,14 @@ export class PanCache {
       if (!pan.fbo) throw Error("Cannot allocate pan cache framebuffer");
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, pan.fbo);
       gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pan.tex, 0);
+      if (claims) {
+        pan.stencil = gl.createRenderbuffer();
+        if (!pan.stencil) throw Error("Cannot allocate mosaic claim stencil");
+        gl.bindRenderbuffer(gl.RENDERBUFFER, pan.stencil);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, width, height);
+        gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, pan.stencil);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      }
       if (gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         throw Error("Incomplete pan cache framebuffer");
       }

@@ -40,10 +40,7 @@ mod registry;
 mod session;
 mod wire;
 
-pub use cmd::{
-    Cmd, Event, Inspection, MOSAIC_COARSE_PREVIEW, MOSAIC_NEEDS_DRAW_FLOOR, Outcome, Reply,
-    RunKind, Submit, SubmitOptions, Terminal,
-};
+pub use cmd::{Cmd, Event, Inspection, Outcome, Reply, RunKind, Submit, SubmitOptions, Terminal};
 pub use limits::{
     Limits, MAX_BINDINGS, MAX_INPUTS_PER_SCENE, MAX_MOSAIC_INPUTS, MAX_PROBE_SOURCES, MAX_SCENES,
     MOSAIC_MIN_DRAW_FRACTION,

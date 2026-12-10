@@ -24,21 +24,11 @@
 import assert from "node:assert/strict";
 import { CAP, WORLD } from "../geo/mercator.js";
 import { NativeRenderer, createTexture } from "../host/gl_native.js";
-import { gpu, mosaicManifest } from "./gl_mock.mjs";
-import { buildManifest, v3Wrap } from "./maplibre_harness.mjs";
-import { PagedFixture } from "./paged_harness.mjs";
+import { gpu } from "./gl_mock.mjs";
+import { PagedFixture, mosaicStack } from "./paged_harness.mjs";
 
-const WIDTH = 1920, HEIGHT = 1080, ALLOC = 4;
+const WIDTH = 1920, HEIGHT = 1080;
 
-// The 2^z x 2^z tiles of the world at level z, as offsets from the shared anchor of their IFD.
-function worldTiles(z) {
-  const n = 2 ** z, size = WORLD / n;
-  return Array.from({ length: n * n }, (_, id) => {
-    const tx = id % n, ty = Math.floor(id / n);
-    return { id, ifd: 0, tx, ty, w: 4, h: 4, origin: [-CAP, CAP], extent: [tx * size, -(ty + 1) * size, (tx + 1) * size, -ty * size] };
-  });
-}
-const single = (tiles) => (r) => r.manifest(v3Wrap(1, tiles.map((tile) => [ALLOC, tile.id, 0, 0, 0]), buildManifest(tiles)));
 // The same cols x rows tiles of 4 x 4 texels (each `size` wide on the ground) over a 2x overview,
 // as one paged scene: 8-texel pages, every page of both levels mapped.
 const paged = (cols, rows, origin, size) => (r) => r.manifest(new PagedFixture({ levels: [
@@ -48,24 +38,16 @@ const paged = (cols, rows, origin, size) => (r) => r.manifest(new PagedFixture({
 const across = (worlds) => [-worlds * CAP, -CAP, worlds * CAP, CAP];
 
 const SCENARIOS = [
-  { name: "tiles48", view: [0, -6, 8, 0], install: single(Array.from({ length: 48 }, (_, id) => {
-    const tx = id % 8, ty = Math.floor(id / 8);
-    return { id, ifd: 0, tx, ty, w: 4, h: 4, origin: [0, 0], extent: [tx, -ty - 1, tx + 1, -ty] };
-  })) },
   { name: "tiles48/v4", view: [0, -6, 8, 0], paged: true, install: paged(8, 6, [0, 0], 1) },
-  { name: "copies3", view: across(2.9), install: single(worldTiles(1)) },
   { name: "copies3/v4", view: across(2.9), paged: true, install: paged(2, 2, [-CAP, CAP], WORLD / 2) },
-  { name: "copies5", view: across(4.9), install: single(worldTiles(2)) },
   { name: "copies5/v4", view: across(4.9), paged: true, install: paged(4, 4, [-CAP, CAP], WORLD / 4) },
-  { name: "copies5+mesh", view: across(4.9), mesh: true, install: single(worldTiles(2)) },
   { name: "copies5+mesh/v4", view: across(4.9), mesh: true, paged: true, install: paged(4, 4, [-CAP, CAP], WORLD / 4) },
-  { name: "mosaic16", view: [0, 0, 16, 16], install(r) {
-    r.setScenes(Array.from({ length: 16 }, (_, scene) => "scene" + scene));
-    r.manifest(mosaicManifest(Array.from({ length: 64 }, (_, i) => {
-      const scene = i >> 2, x = 4 * (i & 3), y = scene;
-      return { scene, tx: i & 3, corners: [[x, y], [x + 4, y], [x, y + 1], [x + 4, y + 1]] };
-    })));
-  } },
+  {name:"mosaic16/v4", view:[0,-32,32,0], paged:true, install(r) {
+    const stack = mosaicStack(16);
+    r.manifest(stack.manifest);
+    for (const strip of stack.strips) r.upload(...strip);
+  }},
+
 ];
 
 // The context with every function call counted by name.

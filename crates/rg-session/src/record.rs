@@ -111,6 +111,7 @@ pub enum Payload {
         len: u64,
     },
     NativeStrip {
+        group: u32,
         tile_id: u32,
         ifd: u32,
         tx: u32,
@@ -128,6 +129,10 @@ pub enum Payload {
     },
     /// `[tile, first row, rows, width]` of the requested texture rows.
     ResidentAnalytics([u32; 4]),
+    PageAnalytics {
+        request: [u32; 4],
+        address: [u32; 4],
+    },
     Done(DoneSummary),
     Failed {
         message: String,
@@ -228,6 +233,7 @@ impl PollRecord {
             Payload::Fetch { .. } => 32,
             Payload::CancelFetch { .. } | Payload::NativeView { .. } => 8,
             Payload::ResidentAnalytics(_) => 16,
+            Payload::PageAnalytics { .. } => 32,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
             Payload::Done(d) => 64 + 8 + 4 * d.histogram.len(),
@@ -268,6 +274,11 @@ impl PollRecord {
             }
             Payload::CancelFetch { id } => w.u64(*id),
             Payload::NativeView { len } => w.u64(*len),
+            Payload::PageAnalytics { request, address } => {
+                for v in request.iter().chain(address) {
+                    w.u32(*v);
+                }
+            }
             Payload::ResidentAnalytics(request) => {
                 for v in request {
                     w.u32(*v);
@@ -288,6 +299,7 @@ impl PollRecord {
                 w.u64(*len);
             }
             Payload::NativeStrip {
+                group,
                 tile_id,
                 ifd,
                 tx,
@@ -305,7 +317,7 @@ impl PollRecord {
                 ] {
                     w.u32(*v);
                 }
-                w.at += 4;
+                w.u32(*group);
                 w.u64(*token);
                 w.u64(*len);
             }
@@ -359,7 +371,15 @@ impl PollRecord {
             PollTag::CancelFetch => Payload::CancelFetch { id: r.u64()? },
             PollTag::NativeView => Payload::NativeView { len: r.u64()? },
             PollTag::ResidentAnalytics => {
-                Payload::ResidentAnalytics([r.u32()?, r.u32()?, r.u32()?, r.u32()?])
+                let request = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+                if body.len() == 32 {
+                    Payload::PageAnalytics {
+                        request,
+                        address: [r.u32()?, r.u32()?, r.u32()?, r.u32()?],
+                    }
+                } else {
+                    Payload::ResidentAnalytics(request)
+                }
             }
             PollTag::Emit => {
                 let rect = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
@@ -374,8 +394,9 @@ impl PollRecord {
             }
             PollTag::NativeStrip => {
                 let f: [u32; 9] = std::array::from_fn(|_| r.u32().unwrap_or(0));
-                r.u32()?;
+                let group = r.u32()?;
                 Payload::NativeStrip {
+                    group,
                     tile_id: f[0],
                     ifd: f[1],
                     tx: f[2],

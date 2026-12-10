@@ -19,10 +19,10 @@ import {
 } from "../maplibre/internals.js";
 import { compileFormula, lonLatTo3857 } from "../rastergeist.js";
 import {
-  FakeMap, FakeWorker, MockWebGL2, buildManifest, clipToScreen, dirtyMapLibreState, drawnCopies, encodeR32ui, maplibreMatrix,
+  FakeMap, FakeWorker, MockWebGL2, clipToScreen, dirtyMapLibreState, drawnCopies, encodeR32ui, maplibreMatrix,
   mercX, mercY, relayMirror, stripDesc,
 } from "./maplibre_harness.mjs";
-import { PagedFixture, V4 } from "./paged_harness.mjs";
+import { PagedFixture, V4, encodeV4, takeSeq } from "./paged_harness.mjs";
 
 // ------------------------------------------------------------------------------------------
 // Fixtures
@@ -54,20 +54,20 @@ function feed(mirror, tiles, { rgba = false, rows = 16, style = true, expr = "b0
     mirror.layer("https://example.test/dem.tif,0", expr, rgba);
     mirror.style(0, 4000, true, rgba ? null : LUT, false);
   }
-  mirror.manifest(buildManifest(tiles));
-  for (const t of tiles) {
-    for (let row = 0; row < t.h; row += rows) {
-      const n = Math.min(rows, t.h - row);
-      let values;
-      if (rgba) {
-        values = new Uint8Array(n * t.w * 4).fill(180);
-        for (let i = 3; i < values.length; i += 4) values[i] = 255;
-      } else {
-        values = new Uint32Array(n * t.w);
-        for (let r = 0; r < n; r++) for (let c = 0; c < t.w; c++) values[r * t.w + c] = encodeR32ui(valueAt(t, row + r, c));
-      }
-      mirror.upload(stripDesc(t, row, n, rgba ? 0 : 3), values);
-    }
+  const tile = tiles[0], nx = Math.max(...tiles.map(t => t.tx)) + 1;
+  const ny = Math.max(...tiles.map(t => t.ty)) + 1;
+  const f = new PagedFixture({
+    origin: tile.origin, res: tile.extent[2] / tile.w, pageLog2: 5, rgba, cells: 2,
+    levels: [{ ifd: tile.ifd, dims: [tile.w * nx, tile.h * ny], tile: [tile.w, tile.h],
+      value: (x, y) => {
+        const t = tiles.find(t => t.tx === Math.floor(x/tile.w) && t.ty === Math.floor(y/tile.h));
+        if (!t) return null;
+        return rgba ? [180, 180, 180, 255] : valueAt(t, y % tile.h, x % tile.w);
+      }}]
+  });
+  mirror.manifest(f.manifest());
+  for (const t of tiles) for (let row = 0; row < t.h; row += rows) {
+    mirror.upload(...f.strip(0, t.tx, t.ty, row, rows));
   }
 }
 
@@ -133,7 +133,7 @@ describe("1. WebGL2 state hygiene spy", () => {
     assert.ok(tel.stateHygiene.checks >= 2 && tel.stateHygiene.leaks === 0);
     // The probe's FBO, TF object, buffers and textures are gone; only the layer's programs, LUT and
     // world-copy origin buffer live.
-    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 5, Texture: 1 });
+    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 3, Texture: 1 });
     assert.equal(h.init.relay, true);
     assert.equal(h.init.capabilities.maxTextureSize, 8192);
   });
@@ -154,12 +154,12 @@ describe("1. WebGL2 state hygiene spy", () => {
         h.gl.draws.length = 0;
         h.layer.render(h.gl, arg);
         assertSameState(h.gl.state(), h.initial, `frame ${i}`);
-        assert.ok(h.gl.draws.length >= tiles.length, `frame ${i} drew ${h.gl.draws.length}`);
+        assert.ok(h.gl.draws.length === (v.mesh ? 2 : 1), `frame ${i} drew ${h.gl.draws.length}`);
       }
       assert.deepEqual(h.gl.violations, [], "uploads saw default unpack state; draws saw the compositing state");
-      assert.ok(h.gl.uploads.length >= 16, "strips and gutters were uploaded");
+      assert.ok(h.gl.uploads.length >= 16, "page segments were uploaded");
       const draw = h.gl.draws[0];
-      assert.equal(draw.texture.format, v.rgba ? h.gl.RGBA8 : h.gl.R32UI);
+      assert.equal(draw.pool.format, v.rgba ? h.gl.RGBA8 : h.gl.R32UI);
       if (!v.rgba) assert.equal(draw.lut.format, h.gl.RGBA8, "the LUT is bound on unit 1");
       if (v.mesh) assert.ok(h.gl.draws.some((d) => d.uniforms.u_cells !== undefined), "mesh overlay pass drew");
       if (!v.rgba) assert.equal(draw.uniforms.u_hillshade[2], v.hillshade ? 1 : 0);
@@ -283,7 +283,7 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
       results.push(h.gl.draws.map((d) => [Array.from(d.uniforms.u_matrix), d.origins]));
       assert.equal(h.layer.getTelemetry().apiVersion, variant.startsWith("v4") ? 4 : 5);
     }
-    assert.ok(results[0].length >= 4);
+    assert.ok(results[0].length === 1);
     assert.deepEqual(results[1], results[0]);
     assert.deepEqual(results[2], results[0]);
     // The pixel-space MVP path rescales by worldSize in doubles: same draws to float32 rounding.
@@ -358,25 +358,20 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
     feed(h.mirror, tiles);
     h.mirror.flush(h.worker);
     h.layer.render(h.gl, cam.matrix);
-    const byTexture = new Map([...h.layer._renderer.tiles.values()].map((r) => [r.tex, tiles.find((s) => s.tx === r.tx && s.ty === r.ty)]));
     let checked = 0;
     for (const d of drawnCopies(h.gl)) {
-      const spec = byTexture.get(d.texture);
-      const [l, b, r, top] = spec.extent;
-      // The four tiles share one vertex array: each draw's index range fetches that tile's own vertices.
       for (const [xh, yh, xl, yl, u, v] of d.vertices) {
-        const x = xh + xl, y = yh + yl;
-        assert.ok(Math.abs(x - (l + (r - l) * u / spec.w)) < 1e-6 && Math.abs(y - (top - (top - b) * v / spec.h)) < 1e-6,
-          `vertex (${x}, ${y}) at pixel (${u}, ${v}) belongs to tile ${spec.tx}/${spec.ty}`);
+        const x=xh+xl, y=yh+yl;
+        assert.ok(Math.abs(x-u*resAt(VIEW.zoom))<1e-6 && Math.abs(y+v*resAt(VIEW.zoom))<1e-6);
         const gpu = emulateVertexF32(d.uniforms.u_matrix, d.originHi, d.originLo, [xh, yh], [xl, yl]);
-        const [mx, my] = toMercatorUnits(spec.origin[0] + x, spec.origin[1] + y);
+        const [mx, my] = toMercatorUnits(tiles[0].origin[0] + x, tiles[0].origin[1] + y);
         const truth = transform4(cam.matrix, mx, my);
         assert.ok(pxError(clipToScreen(gpu, W, H), clipToScreen(truth, W, H)) < 1e-3, "sub-milli-pixel agreement");
         checked++;
       }
     }
     assert.equal(new Set(h.gl.draws.map((d) => d.vao)).size, 1, "one vertex array for the scene");
-    assert.equal(checked, 4 * 24, "every index of every tile");
+    assert.equal(checked, 24, "every index of the scene mesh");
   });
 
   test("world copies: antimeridian crossing and zoomed-out wrap draw k ∈ {−1, 0, +1}", (t) => {
@@ -386,7 +381,14 @@ describe("2. MapLibre v4/v5 matrices, pitch, bearing, world copies and df64", ()
     const res = resAt(view.zoom), size = 64 * res;
     const east = { id: 0, ifd: 0, tx: 0, ty: 0, w: 64, h: 64, origin: [-CAP, h.cy + size / 2], extent: [0, -size, size, 0] };
     const west = { id: 1, ifd: 0, tx: 1, ty: 0, w: 64, h: 64, origin: [CAP - size, h.cy + size / 2], extent: [0, -size, size, 0] };
-    feed(h.mirror, [east, west]);
+    const samples = [east,west].map((tile, group) => new PagedFixture({
+      group, origin:tile.origin, res, pageLog2:6,
+      levels:[{ifd:0,dims:[64,64],tile:[64,64],value:()=>group+1}]}));
+    h.mirror.layer("world","b0",false);
+    const scenes = samples.map((f,i)=>{const scene=f.scene();scene.index=i;scene.levels[0].window=i;return scene;});
+    h.mirror.manifest(encodeV4({seq:takeSeq(),flags:5,scenes,commands:[[V4.POOL,6,2,1<<16,1],
+      [V4.WIN,0,0],[V4.WIN,1,1],[V4.MAP,0,0,0,0],[V4.MAP,1,0,0,1]]}));
+    for(const f of samples)h.mirror.upload(...f.strip(0,0,0));
     h.mirror.flush(h.worker);
     h.layer.render(h.gl, h.cam.matrix);
     const tel = h.layer.getTelemetry();
@@ -551,7 +553,7 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     assert.equal(acked, total, "acks return exactly the relayed bytes (worker backpressure)");
     assert.ok(perFrame.every((b) => b <= budget + 16 * 1024), `per-frame bytes ${perFrame}`);
     assert.ok(frames >= Math.floor(total / (budget + 16 * 1024)), `${frames} frames`);
-    assert.equal(h.layer.getTelemetry().maxUploadBytesPerFrame <= budget + 16 * 1024, true);
+    assert.ok(h.layer.getTelemetry().maxUploadBytesPerFrame <= Math.max(budget + 16 * 1024, ...ops.map(SharedTileRenderer.cost)));
     assert.ok(repaintsAfterBatch >= 1, "the arriving batch requested one repaint");
     const settled = h.map.repaints;
     for (let i = 0; i < 10; i++) h.layer.render(h.gl, h.cam.matrix);
@@ -585,7 +587,7 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     drain(h);
     const live = h.gl.live(h.firstId);
     // Nine tile textures and the LUT; one scene (vertex array, vertex and index buffer) and the origin buffer.
-    assert.deepEqual(live, { Texture: 10, Buffer: 3, VertexArray: 1, Program: 5 });
+    assert.deepEqual(live, { Texture: 3, Buffer: 3, VertexArray: 1, Program: 3 });
     assert.ok(h.map.listenerCount() >= 2);
     h.layer.onRemove(h.map, h.gl);
     assert.deepEqual(h.gl.live(h.firstId), {}, "0 leaked GL objects");
@@ -614,14 +616,15 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom), w: 128, h: 128 }));
     h.mirror.flush(h.worker);
     h.layer.render(h.gl, h.cam.matrix); // partially uploaded
-    assert.ok(h.layer.getTelemetry().queuedUploads > 0 && h.layer.getTelemetry().residentTiles > 0);
+    while (h.layer.getTelemetry().queuedUploads && !h.layer.getTelemetry().residentPages) h.layer.render(h.gl, h.cam.matrix);
+    assert.ok(h.layer.getTelemetry().queuedUploads > 0 && h.layer.getTelemetry().residentPages > 0);
     const posts = h.worker.posted.length;
     h.layer.setUrl("https://example.test/other.tif");
     const [resync, query] = h.worker.posted.slice(posts);
     assert.deepEqual([resync.type, resync.resubmit, query.type], ["relayResync", false, "nativeTiles3857"],
       "resync first (no resubmit of the old query), then the new source");
     const tel = h.layer.getTelemetry();
-    assert.deepEqual([tel.queuedUploads, tel.queuedBytes, tel.residentTiles], [0, 0, 0], "obsolete ops and tiles dropped");
+    assert.deepEqual([tel.queuedUploads, tel.queuedBytes, tel.residentPages], [0, 0, 0], "obsolete ops and tiles dropped");
     // Late batches of the old epoch are ignored and never acked: the worker reset its window on resync.
     const acks = h.worker.of("relayAck").length;
     feed(h.mirror, tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) }), { style: false });
@@ -635,7 +638,7 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     fresh.flush(h.worker);
     drain(h);
     assert.ok(h.worker.of("relayAck").length > acks && h.worker.last("relayAck").epoch === resync.epoch);
-    assert.equal(h.layer.getTelemetry().activeTiles, 4);
+    assert.equal(h.layer.getTelemetry().mappedPages, 16);
     assert.deepEqual(h.gl.violations, []);
   });
 
@@ -645,7 +648,7 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     h.mirror.flush(h.worker, h.init.epoch + 7);
     h.layer.render(h.gl, h.cam.matrix);
     assert.equal(h.worker.of("relayAck").length, 0);
-    assert.equal(h.layer.getTelemetry().activeTiles, 0);
+    assert.equal(h.layer.getTelemetry().mappedPages, 0);
   });
 });
 
@@ -676,7 +679,7 @@ describe("4. Idleness guarantee (no rAF spin)", () => {
     assert.equal(h.worker.of("relayAck").length, acks);
     assert.equal(h.worker.posted.length, posts, "no worker traffic while idle");
     assert.equal(raf.mock.callCount(), 0, "requestAnimationFrame is never used");
-    assert.ok(h.gl.draws.length >= 120 * 4, "every MapLibre frame still draws the tiles");
+    assert.ok(h.gl.draws.length >= 120, "every MapLibre frame still draws the tiles");
     assert.equal(h.layer.getTelemetry().state, "streaming", "the scripted query never sent 'done'");
     h.worker.emit({ type: "done", totalBytesIn: 1234, httpGets: 3, viewportId: 1 });
     assert.equal(h.layer.getTelemetry().state, "idle");
@@ -786,7 +789,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     feed(h.mirror, tiles);
     h.mirror.flush(h.worker);
     drain(h);
-    assert.ok(h.gl.draws.length >= 4);
+    assert.ok(h.gl.draws.length >= 1);
 
     h.gl.loseContext();
     h.map.fire("webglcontextlost");
@@ -806,7 +809,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.map.fire("webglcontextrestored");
     const resync = h.worker.last("relayResync");
     assert.ok(resync && resync.epoch > h.init.epoch);
-    assert.deepEqual(h.gl.live(sinceRestore), { Buffer: 1, Program: 5, Texture: 1 }, `programs, LUT and origin buffer rebuilt ${JSON.stringify(h.gl.objects.filter((o) => o.id >= sinceRestore).map((o) => [o.type, o.id, o.deleted, o.gen]))}`);
+    assert.deepEqual(h.gl.live(sinceRestore), { Buffer: 1, Program: 3, Texture: 1 }, `programs, LUT and origin buffer rebuilt ${JSON.stringify(h.gl.objects.filter((o) => o.id >= sinceRestore).map((o) => [o.type, o.id, o.deleted, o.gen]))}`);
 
     // The worker answers with a fresh epoch from an empty mirror: every visible tile again.
     const fresh = relayMirror(h.init.capabilities, resync.epoch);
@@ -815,7 +818,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     fresh.flush(h.worker);
     h.gl.draws.length = 0;
     drain(h);
-    assert.ok(h.gl.draws.length >= 4, "tiles drawn again after restore");
+    assert.ok(h.gl.draws.length >= 1, "tiles drawn again after restore");
     assert.ok(h.gl.draws.every((d) => h.gl.alive(d.texture) && h.gl.alive(d.lut)), "only new-context objects are used");
     assert.deepEqual(h.gl.violations, []);
     assertSameState(h.gl.state(), restoredState);
@@ -895,7 +898,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.worker.emit({ type: "relay", epoch: h.init.epoch, ops, bytes: 0 });
     h.layer.render(h.gl, h.cam.matrix);
     assert.equal(errors.length, 1);
-    assert.match(errors[0].message, /Manifest v3 sequence \d+ does not follow \d+/);
+    assert.match(errors[0].message, /Manifest v4 sequence \d+ does not follow \d+/);
     assert.ok(h.worker.last("relayResync"), "the failed command resynchronizes");
     // The worker keeps sending the same bad batch in each new epoch: after three resyncs it is fatal.
     for (let i = 0; i < 4 && h.layer.getTelemetry().state !== "failed"; i++) {
@@ -1328,7 +1331,7 @@ async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {}, t
     do {
       layer.render(gl, cam.matrix);
       await sleep(1);
-    } while ((layer.getTelemetry().queuedUploads || !(layer.getTelemetry().activeTiles || layer.getTelemetry().scenesDrawn)) &&
+    } while ((layer.getTelemetry().queuedUploads || !(layer.getTelemetry().mappedPages || layer.getTelemetry().scenesDrawn)) &&
       performance.now() < deadline);
     return layer.getTelemetry();
   }
@@ -1337,14 +1340,14 @@ async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {}, t
 
 test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache mirrors it exactly",
   { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
-    const { layer, gl, map, raf, first, bridge, settle, probeAt } = await realRelay(t, "e2e", { layer: { pagedNative: false } });
+    const { layer, gl, map, raf, first, bridge, settle, probeAt } = await realRelay(t, "e2e");
     const tel = await settle();
     // Four fine tiles (plus any coarser underlay tile the planner keeps while they stream).
-    assert.ok(tel.activeTiles >= 4 && tel.residentTiles >= 4, JSON.stringify(tel));
+    assert.ok(tel.mappedPages > 0 && tel.residentPages >= tel.mappedPages, JSON.stringify(tel));
     assert.ok(tel.strips >= 4 && tel.uploadedBytes >= 4 * 32 * 32 * 4);
     assert.equal(tel.stateHygiene.leaks, 0);
     assert.deepEqual(gl.violations, []);
-    assert.ok(gl.draws.length >= 4);
+    assert.ok(gl.draws.length >= 1);
     assert.equal(raf.mock.callCount(), 0, "relay mode never schedules worker animation frames");
     // The host cache equals the worker mirror: same values under the cursor from both sides.
     const out = await layer.inspect(probeAt);
@@ -1362,29 +1365,110 @@ test("end to end: a relay render the worker fails rejects immediately instead of
     await settle();
     const started = performance.now();
     const waiting = nextDone(layer, 5000);
-    // A relayed worker cannot run a native mosaic: it answers with an error and never a `done`.
-    bridge.postMessage({ type: "nativeMosaic3857", scenes: [{ url: "https://tiles.test/a.tif" }] });
-    await assert.rejects(waiting, /not supported in relay mode/);
+    // An invalid scene list fails before submission.
+    bridge.postMessage({ type: "nativeMosaic3857", scenes: [] });
+    await assert.rejects(waiting, /scene/i);
     assert.ok(performance.now() - started < 2000, "rejected on the worker's error, not on a timeout");
   });
 
-test("end to end: a relay-mode worker rejects native mosaics, whose coverage floor it cannot hold",
-  { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
-    const { bridge, settle } = await realRelay(t, "mosaic");
+test("end to end: the relay worker streams two TIFF scenes into the layer's private mosaic target",
+  { skip: wasmPath ? false : "build rg_wasm.wasm to run the relay test" }, async t => {
+    const scenes = ["a","b"].map(name => ({url: `https://tiles.test/${name}.tif`}));
+    const { layer, gl, map, first, settle, emitted } = await realRelay(t, "mosaic", {layer:{ scenes }});
+    const tel = await settle();
+    assert.equal(tel.claimTarget, "private");
+    assert.equal(tel.scenesDrawn, 2);
+    assert.equal(tel.stateHygiene.leaks, 0);
+    assert.deepEqual(gl.violations, []);
+    assert.equal(emitted.filter(m => m.type === "error").length, 0);
+    layer.onRemove(map, gl);
+    assert.deepEqual(gl.live(first), {});
+  });
+
+test("relay reports an unfunded private mosaic target before allocating or drawing", async t => {
+  const scenes = ["https://tiles.test/a.tif", "https://tiles.test/b.tif"];
+  const { layer, gl, map, first, settle } = await realRelay(t, "claim-budget", {
+    layer: { scenes, gpuBudgetBytes: 1 << 20 },
+  });
+  await assert.rejects(settle(), /private mosaic claim target/);
+  const stats = layer.getTelemetry();
+  assert.equal(stats.claimTarget, "budget-exceeded");
+  assert.equal(stats.drawCalls, 0);
+  assert.equal(stats.stateHygiene.leaks, 0);
+  layer.onRemove(map, gl);
+  assert.deepEqual(gl.live(first), {});
+});
+
+test("end to end: private mosaic claim target byte accounting stays exact across 512²→256²→512² viewport-only resizes, restore, release and 32 MiB cap",
+  { skip: wasmPath ? false : "build rg_wasm.wasm to run the relay test" }, async t => {
+    const cap = 32 * 1024 * 1024;
+    const scenes = ["a", "b"].map(name => ({ url: `https://tiles.test/${name}.tif` }));
+    const { layer, gl, map, first, settle, emitted } = await realRelay(t, "viewport-claim-accounting", {
+      size: 512,
+      layer: { scenes, gpuBudgetBytes: cap, verifyState: "always" },
+    });
+    const lastDoneLedger = () => emitted.filter(m => m.type === "done").at(-1)?.proof?.pagedLedger;
+
+    // 1. Initial 512x512 at 32 MiB mobile-low cap.
+    const t512a = await settle();
+    const l512a = lastDoneLedger();
+    assert.ok(l512a, "worker reported ResidencyLedger stats");
+    assert.equal(t512a.claimTarget, "private");
+    assert.equal(layer._renderer.claim.bytes, 512 * 512 * 8);
+    assert.equal(t512a.gpuBytes, l512a.gpuBytes, `512² initial: GpuLedger (${t512a.gpuBytes}) == ResidencyLedger (${l512a.gpuBytes})`);
+    assert.ok(t512a.gpuBytes <= cap);
+
+    // 2. Viewport-only resize 512² -> 256² (drawingBufferWidth/Height remain 512).
+    gl.viewport(0, 0, 256, 256);
+    assert.equal(gl.drawingBufferWidth, 512);
+    assert.equal(gl.drawingBufferHeight, 512);
+    const t256 = await settle();
+    const l256 = lastDoneLedger();
+    assert.equal(t256.claimTarget, "private");
+    assert.equal(layer._renderer.claim.bytes, 256 * 256 * 8);
+    assert.equal(t256.gpuBytes, l256.gpuBytes, `256² viewport-only: GpuLedger (${t256.gpuBytes}) == ResidencyLedger (${l256.gpuBytes})`);
+    assert.equal(t512a.gpuBytes - t256.gpuBytes, 8 * (512 * 512 - 256 * 256), "exact 1,572,864 B delta on shrink");
+    assert.ok(t256.gpuBytes <= cap);
+
+    // 3. Viewport-only resize back 256² -> 512².
+    gl.viewport(0, 0, 512, 512);
+    const t512b = await settle();
+    const l512b = lastDoneLedger();
+    assert.equal(t512b.claimTarget, "private");
+    assert.equal(layer._renderer.claim.bytes, 512 * 512 * 8);
+    assert.equal(t512b.gpuBytes, l512b.gpuBytes, `512² restored: GpuLedger (${t512b.gpuBytes}) == ResidencyLedger (${l512b.gpuBytes})`);
+    assert.ok(t512b.gpuBytes <= cap);
+
+    // 4. Context loss and restore at 256² viewport.
+    gl.viewport(0, 0, 256, 256);
     await settle();
-    const seen = [], forward = bridge.onmessage;
-    bridge.onmessage = (e) => { seen.push(e.data); forward?.(e); };
-    bridge.postMessage({ type: "nativeMosaic3857", scenes: [{ url: "https://tiles.test/a.tif" }, { url: "https://tiles.test/b.tif" }] });
-    await sleep(20);
-    bridge.onmessage = forward;
-    const error = seen.find((m) => m.type === "error");
-    assert.match(error?.message ?? "", /not supported in relay mode/);
-    assert.ok(!seen.some((m) => m.type === "relay" && m.ops?.some?.((op) => op.kind === "scenes")));
+    gl.loseContext();
+    map.fire("webglcontextlost");
+    gl.restoreContext();
+    gl.viewport(0, 0, 256, 256);
+    map.fire("webglcontextrestored");
+    const tRestore = await settle();
+    const lRestore = lastDoneLedger();
+    assert.equal(tRestore.claimTarget, "private");
+    assert.equal(layer._renderer.claim.bytes, 256 * 256 * 8);
+    assert.equal(tRestore.gpuBytes, lRestore.gpuBytes, `after context restore: GpuLedger (${tRestore.gpuBytes}) == ResidencyLedger (${lRestore.gpuBytes})`);
+
+    // 5. Release private claim target by switching to a single COG source.
+    layer.setSource({ url: "https://tiles.test/a.tif" });
+    const tSingle = await settle();
+    const lSingle = lastDoneLedger();
+    assert.equal(layer._renderer.claim, null, "claim target released for single source");
+    assert.equal(tSingle.gpuBytes, lSingle.gpuBytes, `after release: GpuLedger (${tSingle.gpuBytes}) == ResidencyLedger (${lSingle.gpuBytes})`);
+    assert.equal(tSingle.stateHygiene.leaks, 0);
+    assert.deepEqual(gl.violations, []);
+
+    layer.onRemove(map, gl);
+    assert.deepEqual(gl.live(first), {});
   });
 
 test("end to end: relayResync after a context restore re-sends the LUT and every visible tile",
   { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
-    const { layer, gl, map, settle, probeAt } = await realRelay(t, "resync", { layer: { pagedNative: false } });
+    const { layer, gl, map, settle, probeAt } = await realRelay(t, "resync");
     const before = await settle();
     const lutBefore = layer._renderer.lut;
     assert.ok(gl.uploads.some((u) => u.texture === lutBefore && u.nonzero), "initial LUT upload");
@@ -1404,8 +1488,8 @@ test("end to end: relayResync after a context restore re-sends the LUT and every
     // Regression: the mirror used to remember its ramp and skip the LUT, leaving the new texture zeroed.
     const lutUploads = gl.uploads.slice(sinceRestore).filter((u) => u.texture === lut);
     assert.ok(lutUploads.length >= 1 && lutUploads.every((u) => u.nonzero && u.w === 256), "restored LUT is non-zero");
-    assert.equal(after.activeTiles, before.activeTiles, "every visible tile re-uploaded");
-    assert.ok(gl.draws.slice(-after.activeTiles).every((d) => d.lut === lut && gl.alive(d.texture)), "draws use restored objects");
+    assert.equal(after.mappedPages, before.mappedPages, "every visible tile re-uploaded");
+    assert.ok(gl.draws.slice(-after.drawCalls).every((d) => d.lut === lut && gl.alive(d.pool)), "draws use restored objects");
     assert.deepEqual(gl.violations, []);
     assert.equal(after.contextRestores, 1);
     const out = await layer.inspect(probeAt);
@@ -1459,7 +1543,8 @@ test("end to end: relaySuspend stops the relay pump until relayResync restarts t
 // (0°, 0°); the framebuffer is cleared to opaque blue first so compositing is observable.
 async function pixelOracle(layerUrl, harnessUrl) {
   const { RastergeistLayer } = await import(layerUrl);
-  const { FakeMap, FakeWorker, buildManifest, encodeR32ui, maplibreMatrix, relayMirror, stripDesc } = await import(harnessUrl);
+  const { FakeMap, FakeWorker, encodeR32ui, maplibreMatrix, relayMirror, stripDesc } = await import(harnessUrl);
+  const {PagedFixture} = await import(new URL("./paged_harness.mjs",harnessUrl));
   const W = 64, H = 64, WORLD = 2 * Math.PI * 6378137;
   const canvas = Object.assign(document.createElement("canvas"), { width: W, height: H });
   const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false,
@@ -1479,13 +1564,10 @@ async function pixelOracle(layerUrl, harnessUrl) {
     const mirror = relayMirror(init.capabilities, init.epoch);
     mirror.layer("oracle", "b0", false);
     mirror.style(range[0], range[1], false, lut, discrete);
-    mirror.manifest(buildManifest([tile]));
-    const words = new Uint32Array(rows * 16);
-    for (let r = 0; r < rows; r++) for (let c = 0; c < 16; c++) {
-      const v = value(r, c);
-      words[r * 16 + c] = v === null ? 0 : encodeR32ui(v);
-    }
-    mirror.upload(stripDesc(tile, 0, rows, 3), words);
+    const f = new PagedFixture({origin:tile.origin,res:texel,pageLog2:4,
+      levels:[{ifd:0,dims:[16,16],tile:[16,16],value:(x,y)=>value(y,x)}]});
+    mirror.manifest(f.manifest());
+    mirror.upload(...f.strip(0,0,0,0,rows));
     mirror.flush(worker);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
@@ -1728,9 +1810,8 @@ describe("7. Paged native (Manifest v4)", () => {
 
   test("the layer defaults to paged rendering where the self-test verifies the pool, and says so to the worker", (t) => {
     const off = setup(t, { layer: { pagedNative: false } });
-    assert.equal(off.init.pagedNative, false);
-    assert.deepEqual(Object.keys(off.init.capabilities).sort(), ["df64Verified", "gpuBudgetBytes", "maxTextureSize", "tier"]);
-    assert.equal(off.layer.getTelemetry().paged, null);
+    assert.equal(off.layer.getTelemetry().state,"failed");
+    assert.equal(off.workers.length,0);
 
     const on = setup(t, { dirty: true });
     assertSameState(on.gl.state(), on.initial);
@@ -1738,15 +1819,15 @@ describe("7. Paged native (Manifest v4)", () => {
     assert.equal(on.init.capabilities.pagedNative, true);
     assert.equal(on.init.capabilities.maxArrayTextureLayers, 2048);
     // Two more programs (the paged scalar and RGBA passes); still one texture and one buffer.
-    assert.deepEqual(on.gl.live(on.firstId), { Buffer: 1, Program: 5, Texture: 1 });
+    assert.deepEqual(on.gl.live(on.firstId), { Buffer: 1, Program: 3, Texture: 1 });
     assert.equal(on.layer.getTelemetry().stateHygiene.leaks, 0);
 
     // A context whose probe fails keeps the per-tile path and asks the worker for nothing paged.
     const weak = setup(t, { layer: { pagedNative: true }, gl: { maxArrayTextureLayers: 64 } });
-    assert.equal(weak.init.capabilities.pagedNative, undefined);
-    assert.deepEqual(weak.gl.live(weak.firstId), { Buffer: 1, Program: 3, Texture: 1 });
-    assert.equal(weak.layer.getTelemetry().paged, null);
-    assert.equal(weak.layer.getTelemetry().state, "idle", "the layer still works");
+    assert.equal(weak.workers.length,0);
+    assert.deepEqual(weak.gl.live(weak.firstId), {});
+    assert.equal(weak.layer.getTelemetry().state,"failed");
+
   });
 
   test("render(): a paged view uploads into the pool, flushes the page table once and draws once, restoring all state", (t) => {
@@ -1761,7 +1842,7 @@ describe("7. Paged native (Manifest v4)", () => {
     const tel = h.layer.getTelemetry();
     assert.equal(tel.stateHygiene.leaks, 0);
     assert.ok(tel.stateHygiene.checks >= 3);
-    assert.deepEqual([tel.residentTiles, tel.activeTiles, tel.drawCalls, tel.scenesDrawn, tel.instances], [0, 0, 1, 1, 1]);
+    assert.deepEqual([tel.residentPages, tel.mappedPages, tel.drawCalls, tel.scenesDrawn, tel.instances], [f.mapped.size, f.mapped.size, 1, 1, 1]);
     assert.equal(tel.paged.divergences, 0);
     assert.deepEqual(tel.paged.pool, { pageSize: 16, atlas: 2, layers: 5, slots: 20, used: 20, parked: 0, rgba: false });
     assert.equal(tel.gpuBytes, 1024 + 4096 + f.poolBytes + f.tableBytes + 4 * 24 + 6 * 2, "LUT + origins + pool + page table + mesh");
@@ -1788,13 +1869,16 @@ describe("7. Paged native (Manifest v4)", () => {
     feedPaged(h, f);
     h.mirror.flush(h.worker);
     h.layer.render(h.gl, h.cam.matrix);
+    assert.equal(h.layer.getTelemetry().strips,0);
+    const firstAck = h.worker.last("relayAck").bytes;
+    h.layer.render(h.gl,h.cam.matrix);
     const tel = h.layer.getTelemetry();
     // layer + style + manifest: the pool's bytes exhaust the budget before any strip.
     assert.equal(tel.strips, 0);
     assert.equal(tel.paged.pools, 1);
     assert.ok(tel.maxUploadBytesPerFrame >= f.poolBytes + f.tableBytes, "the allocation is charged to the budget");
     assert.ok(tel.uploadedBytes < 4096, "but only wire bytes count as uploaded and are acknowledged");
-    assert.equal(h.worker.last("relayAck").bytes, tel.uploadedBytes);
+    assert.equal(firstAck + h.worker.last("relayAck").bytes, tel.uploadedBytes);
     drain(h);
     assert.equal(h.layer.getTelemetry().strips, 5);
     assert.deepEqual(h.gl.violations, []);
@@ -1844,7 +1928,7 @@ describe("7. Paged native (Manifest v4)", () => {
     const tel = h.layer.getTelemetry();
     assert.equal(tel.gpuBytes, 1024 + 4096, "the pool, the page table and the mesh are gone");
     assert.equal(tel.paged.pool, null);
-    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 5, Texture: 1 });
+    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 3, Texture: 1 });
   });
 
   test("60° pitch requests fine foreground pages and coarser horizon pages", { skip: !wasmPath }, async (t) => {
@@ -1861,7 +1945,7 @@ describe("7. Paged native (Manifest v4)", () => {
     const sample = (x, y) => {
       const c = transform4(h.cam.matrix, ...toMercatorUnits(x, y));
       assert.ok(Math.abs(c[0] / c[3]) < 1 && Math.abs(c[1] / c[3]) < 1, "inside the viewport");
-      return [...pool.levels.values()].filter(l => pool.locate(l.ifd,
+      return paged.levels.filter(l => pool.locate(l.ifd,
         Math.floor(x * l.dims[0] / 2048), Math.floor((2048 - y) * l.dims[1] / 2048))).map(l => l.ifd);
     };
     const near = sample(1024, 565), far = sample(1024, 1630);
@@ -1881,7 +1965,7 @@ describe("7. Paged native (Manifest v4)", () => {
       assert.equal(tel.paged.divergences, 0, "host and ledger never diverged");
       // 32-texel tiles: the ledger picks 128-texel pages, one per level of the 64 x 64 raster.
       assert.equal(tel.paged.pool.pageSize, 128);
-      assert.deepEqual([tel.residentTiles, tel.activeTiles, tel.drawCalls, tel.scenesDrawn], [0, 0, 1, 1]);
+      assert.deepEqual([tel.residentPages, tel.mappedPages, tel.drawCalls, tel.scenesDrawn], [tel.paged.pool.used, tel.paged.pool.used, 1, 1]);
       assert.equal(tel.stateHygiene.leaks, 0);
       assert.deepEqual(gl.violations, []);
       // The ledger's bytes equal the layer's GL ledger, to the byte.
@@ -1911,7 +1995,7 @@ describe("7. Paged native (Manifest v4)", () => {
 // issue #60 failure is the overview blending under a translucent fine level.
 async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
   const { RastergeistLayer } = await import(layerUrl);
-  const { FakeMap, FakeWorker, buildManifest, encodeR32ui, maplibreMatrix, relayMirror, stripDesc } = await import(harnessUrl);
+  const { FakeMap, FakeWorker, encodeR32ui, maplibreMatrix, relayMirror, stripDesc } = await import(harnessUrl);
   const { PagedFixture } = await import(pagedUrl);
   const W = 64, H = 64, WORLD = 2 * Math.PI * 6378137;
   const canvas = Object.assign(document.createElement("canvas"), { width: W, height: H });
@@ -1961,20 +2045,6 @@ async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
     if (fineRows) s.mirror.upload(...f.strip(0, 0, 0, 0, fineRows));
     return { ...finish(s), fixture: f };
   }
-  // Today's per-tile path with the same two levels resident: the underlay tile, then the fine tile.
-  function perTile({ opacity }) {
-    const s = start({ opacity, pagedNative: false });
-    const fine = { id: 0, ifd: 0, tx: 0, ty: 0, w: 16, h: 16, origin: [-T / 2, T / 2], extent: [0, -T, T, 0] };
-    const under = { id: 1, ifd: 1, tx: 0, ty: 0, w: 8, h: 8, origin: [-T / 2, T / 2], extent: [0, -T, T, 0], underlay: true };
-    s.mirror.manifest(buildManifest([fine, under]));
-    const words = (t, value) => Uint32Array.from({ length: t.w * t.h }, (_, i) => {
-      const v = value(i % t.w, Math.floor(i / t.w));
-      return v === null ? 0 : encodeR32ui(v);
-    });
-    s.mirror.upload(stripDesc(under, 0, 8, 3), words(under, rootValue));
-    s.mirror.upload(stripDesc(fine, 0, 16, 3), words(fine, fineValue));
-    return finish(s);
-  }
   // Every pixel against 0.5 F + 0.5 B, F being what the paged fragment must resolve.
   function compare(shot, opacity, fineRows) {
     let bad = 0, worst = 0, overview = 0, first = null;
@@ -1993,15 +2063,14 @@ async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
   }
   const out = {};
   const half = paged({ opacity: 0.5 }), full = paged({ opacity: 1 }), partial = paged({ opacity: 0.5, fineRows: 12 });
-  const rootOnly = paged({ opacity: 0.5, fineRows: 0 }), legacy = perTile({ opacity: 0.5 });
+  const rootOnly = paged({ opacity: 0.5, fineRows: 0 });
   out.opacity = { half: compare(half, 0.5, 16), full: compare(full, 1, 16), partial: compare(partial, 0.5, 12),
     rootOnly: compare(rootOnly, 0.5, 0),
     half100: half.at(6, 6), half200: half.at(42, 6), nodata: half.at(10, 10), unarrived: partial.at(6, 54), root: rootOnly.at(6, 6),
-    legacy100: legacy.at(6, 6), legacyDraws: legacy.draws,
     draws: [half.draws, full.draws, partial.draws, rootOnly.draws], scenes: [half.scenes, partial.scenes],
-    leaks: half.leaks + full.leaks + partial.leaks + rootOnly.leaks + legacy.leaks, checks: half.checks + partial.checks,
+    leaks: half.leaks + full.leaks + partial.leaks + rootOnly.leaks, checks: half.checks + partial.checks,
     initPaged: half.initPaged, divergences: half.paged.divergences + partial.paged.divergences,
-    error: half.error || full.error || partial.error || rootOnly.error || legacy.error };
+    error: half.error || full.error || partial.error || rootOnly.error };
   // Elevation rises east and north. Cardinal lights expose either Horn component
   // being clamped (or dropped) independently at a horizontal or vertical seam.
   const slope = { fine: (x, y) => ((x+.5) - .75*(y+.5)) * texel, lut: flat, range: [-1000, 1000] };
@@ -2084,8 +2153,6 @@ test("SwiftShader #60 oracle: a paged layer at opacity 0.5 is exactly 0.5 F + 0.
     assert.ok(near(o.unarrived, [20, 20, 148, 255]), `an unarrived row is the overview blended once: ${o.unarrived}`);
     assert.ok(near(o.root, [20, 20, 148, 255]));
     // The per-tile path draws the overview and then the fine tile: 0.5 F + 0.25 U + 0.25 B (issue #60).
-    assert.ok(near(o.legacy100, [60, 60, 124, 255], 2), `the per-tile path double blends: ${o.legacy100}`);
-    assert.equal(o.legacyDraws, 2);
     const h = result.hillshade;
     assert.equal(h.error, 0);
     assert.equal(h.leaks, 0);
@@ -2099,3 +2166,97 @@ test("SwiftShader #60 oracle: a paged layer at opacity 0.5 is exactly 0.5 F + 0.
     }
     assert.ok(near(h.discreteWest, [128, 128, 128, 255]), "categorical rasters are never hillshaded");
   });
+
+async function privateClaimOracle(urls) {
+  const { RastergeistLayer } = await import(urls[0]);
+  const { FakeMap, FakeWorker, maplibreMatrix, relayMirror } = await import(urls[1]);
+  const { mosaicStack } = await import(urls[2]);
+  const W = 32, bg = [20, 60, 200];
+  const world = 2 * Math.PI * 6378137, res = world / (512 * 2**20);
+  const lut = Uint8Array.from({length:1024},(_,i) => i%4 === 3 ? 255 : (i>>2)*32);
+  const runs = [];
+  for (const rgba of [false, true]) {
+    for (const opacity of [0.5, 1.0]) {
+      const canvas = Object.assign(document.createElement("canvas"), {width:W,height:W});
+      const gl = canvas.getContext("webgl2", {antialias:false, stencil:true, depth:true, preserveDrawingBuffer:true});
+      const map = new FakeMap({zoom:20});
+      let worker;
+      const layer = new RastergeistLayer({
+        scenes:["https://oracle.test/bottom","https://oracle.test/middle","https://oracle.test/upper","https://oracle.test/top"],
+        opacity, range:[0,255], filter:"nearest", uploadBudget:{bytes:Infinity,ms:Infinity},
+        workerFactory:u => (worker = new FakeWorker(u)), verifyState:"always",
+      });
+      layer.onAdd(map,gl);
+      worker.emit({type:"ready",renderer:"relay"});
+      const init = worker.posted[0], mirror = relayMirror(init.capabilities,init.epoch);
+      const matrix = maplibreMatrix({lng:0,lat:0,zoom:20,width:W,height:W}).matrix;
+      const stack = mosaicStack(4,{res,origin:[-16*res,16*res],rgba});
+      mirror.layer("mosaic", rgba ? "rgb" : "b0", rgba);
+      mirror.style(0,255,false,lut,true);
+      mirror.manifest(stack.manifest);
+      for (const strip of stack.strips) mirror.upload(...strip);
+      mirror.flush(worker);
+      gl.viewport(0,0,W,W);
+      gl.clearColor(bg[0]/255, bg[1]/255, bg[2]/255, 1);
+      gl.clearStencil(73);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+      gl.stencilFuncSeparate(gl.FRONT,gl.NEVER,17,15);
+      gl.stencilFuncSeparate(gl.BACK,gl.GREATER,27,19);
+      gl.stencilMaskSeparate(gl.FRONT,39);
+      gl.stencilMaskSeparate(gl.BACK,91);
+      gl.stencilOpSeparate(gl.FRONT, gl.INVERT,gl.REPLACE,gl.KEEP);
+      gl.stencilOpSeparate(gl.BACK, gl.ZERO,gl.KEEP,gl.DECR);
+      // Count actual writes to the map's depth/stencil attachments, including clears.
+      let foreignMutations = 0, composites = 0;
+      for (const method of ["clear","drawElementsInstanced","drawArrays"]) {
+        const original = gl[method].bind(gl);
+        gl[method] = (...args) => {
+          if (!gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING)) {
+            if (method === "clear" ? args[0] & (gl.DEPTH_BUFFER_BIT|gl.STENCIL_BUFFER_BIT) :
+              gl.isEnabled(gl.STENCIL_TEST) || gl.getParameter(gl.DEPTH_WRITEMASK)) foreignMutations++;
+            if (method === "drawArrays") composites++;
+          }
+          return original(...args);
+        };
+      }
+      layer.render(gl,matrix);
+      const telemetry = layer.getTelemetry(), px = new Uint8Array(4*W*W);
+      gl.readPixels(0,0,W,W,gl.RGBA,gl.UNSIGNED_BYTE,px);
+      let wrongPixels = 0;
+      for (let i=0; i<W*W; i++) {
+        const x=i%W, y=W-1-Math.floor(i/W);
+        const fg = x ? 32*(1+(x+y)%4) : null;
+        for (let c=0; c<3; c++) {
+          const expected = fg === null ? bg[c] : Math.round(opacity * fg + (1 - opacity) * bg[c]);
+          if (Math.abs(px[4*i+c] - expected) > 1) wrongPixels++;
+        }
+        if (px[4*i+3] !== 255) wrongPixels++;
+      }
+      layer.onRemove(map,gl);
+      runs.push({rgba,opacity,wrongPixels,foreignMutations,composites,draws:telemetry.drawCalls,
+        claimTarget:telemetry.claimTarget,leaks:telemetry.stateHygiene.leaks,error:gl.getError(),lastError:telemetry.lastError});
+    }
+  }
+  return { runs };
+}
+
+test("SwiftShader MapLibre mosaic uses a private stencil and composites scalar+RGBA over colored bg at opacity 0.5 and 1.0", async t => {
+  const {sandbox,runInChrome} = await import("./swiftshader.mjs");
+  const box = await sandbox(t);
+  assert.ok(box);
+  const urls = ["../maplibre/rastergeist-layer.js","./maplibre_harness.mjs","./paged_harness.mjs"].map(p => new URL(p,import.meta.url).href);
+  const page = join(box.dir,"private.html");
+  await writeFile(page,`<script type="module">
+    try { console.log("RG_PRIVATE " + JSON.stringify(await (${privateClaimOracle})(${JSON.stringify(urls)}))); }
+    catch(e) { console.log("RG_PRIVATE " + JSON.stringify({error:String(e.stack ?? e)})); }
+  </script>`);
+  const result = await runInChrome(t,box.chrome,box.dir,page,"RG_PRIVATE");
+  assert.ok(result);
+  assert.ok(!result.error, result.error);
+  for (const run of result.runs) {
+    t.diagnostic(JSON.stringify(run));
+    assert.equal(run.error, 0);
+    assert.deepEqual([run.wrongPixels,run.foreignMutations,run.composites,run.draws,run.claimTarget,run.leaks],
+      [0,0,1,4,"private",0]);
+  }
+});

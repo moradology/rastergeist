@@ -3,7 +3,7 @@
 // js/host/ and js/maplibre/. A grep over the shipped (non-test) sources, comments excluded.
 // Run: node --test js/tests/no_js_residency.test.mjs
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 // Recursive: the renderer's submodules (js/host/gl/*) are scanned too.
@@ -92,4 +92,26 @@ test("native submits carry no resident-tile list", () => {
   const abi = stripComments(readFileSync(new URL("../host/abi.js", import.meta.url), "utf8"));
   assert.ok(!/a\.have\b/.test(abi));
   assert.ok(!/\bkeys\(/.test(abi));
+});
+
+test("native rendering accepts only page commands and has no per-tile coverage protocol", () => {
+  const forbidden = /\b(?:FallbackCoverage|readV3|V3_ALLOC|u_band|dropMosaicTiles|mosaicDrawFlags)\b/;
+  for (const { name, file, dir } of files) {
+    assert.doesNotMatch(stripComments(readFileSync(new URL(file, dir), "utf8")), forbidden, name);
+  }
+});
+
+
+test("Rust and the native hosts share only the v4 residency protocol", () => {
+  const root = new URL("../../", import.meta.url);
+  assert.equal(existsSync(new URL("crates/rg-exec/src/manifest_v3.rs", root)), false);
+  const retired = /\b(?:DropMosaicTiles|MosaicDrawFlags|FallbackCoverage|u_band|underlayIfd|drawPassTiles|pack_scenes|MOSAIC_VERSION|FineWithUnderlay|PairedOutcome|EMPTY_LEVEL_CELLS|consumer_strip|gutter_band|owner_band|resident_gutters)\b/;
+  for (const file of ["rg-mesh/src/lib.rs", "rg-mesh/src/cover.rs", "rg-mesh/src/mesh.rs",
+    "rg-mosaic/src/mosaic.rs", "rg-mosaic/src/mosaic/overlap.rs", "rg-session/src/cmd.rs",
+    "rg-exec/src/residency.rs", "rg-exec/src/planning.rs"]) {
+    assert.doesNotMatch(stripComments(readFileSync(new URL("crates/" + file, root), "utf8")), retired, file);
+  }
+  for (const { name, file, dir } of files) {
+    assert.doesNotMatch(stripComments(readFileSync(new URL(file, dir), "utf8")), retired, name);
+  }
 });

@@ -17,15 +17,12 @@
 //  (Oracle 5, MapLibre opacity, lives in maplibre_layer.test.mjs.)
 // Run: node --test js/tests/paged_sampling.test.mjs
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { glob, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { acquireChromeLock } from "./chrome_lock.mjs";
+import { sandbox, runInChrome } from "./swiftshader.mjs";
 
 // ---- In the page: renderer oracles ---------------------------------------------------------
 
@@ -123,11 +120,11 @@ async function rendererOracles(nativeUrl, harnessUrl) {
   const result = {};
   {
     // Time synchronous compile + link status checks in a fresh SwiftShader context.
-    const { linkProgram, TILE_VS, SCALAR_FS, PAGED_SCALAR_FS, PAGED_RGBA_FS } =
+    const { linkProgram, TILE_VS, PAGED_SCALAR_FS, PAGED_RGBA_FS } =
       await import(new URL("./gl/programs.js", nativeUrl));
     const gl = document.createElement("canvas").getContext("webgl2");
     result.compileMs = {};
-    for (const [name, fs] of Object.entries({ tile: SCALAR_FS, pagedScalar: PAGED_SCALAR_FS, pagedRgba: PAGED_RGBA_FS })) {
+    for (const [name, fs] of Object.entries({ pagedScalar: PAGED_SCALAR_FS, pagedRgba: PAGED_RGBA_FS })) {
       const start = performance.now(), p = linkProgram(gl, TILE_VS, fs);
       result.compileMs[name] = performance.now() - start;
       gl.deleteProgram(p);
@@ -547,8 +544,8 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
     }
     return { bad, off1, data, nodata, first };
   }
-  const CONFIGS = { v3: false, a0: { pageSize: 16 }, a1: { pageSize: 16, maxArrayTextureLayers: 4 }, auto: undefined };
-  const out = { configs: {}, atlasDiffs: 0, atlasCompared: 0, v3Diffs: 0 }, frames = {};
+  const CONFIGS = { a0: { pageSize: 16 }, a1: { pageSize: 16, maxArrayTextureLayers: 4 }, auto: undefined };
+  const out = { configs: {}, atlasDiffs: 0, atlasCompared: 0 }, frames = {};
   for (const [name, pagedNative] of Object.entries(CONFIGS)) {
     const s = await session(pagedNative), record = { capabilities: { pagedNative: s.ready.capabilities.pagedNative,
       maxArrayTextureLayers: s.ready.capabilities.maxArrayTextureLayers }, views: {} };
@@ -572,10 +569,9 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
     s.close();
   }
   for (const key of Object.keys(frames.a0)) {
-    const a = frames.a0[key], b = frames.a1[key], c = frames.v3[key];
+    const a = frames.a0[key], b = frames.a1[key];
     for (let o = 0; o < a.length; o++) {
       if (a[o] !== b[o]) out.atlasDiffs++;
-      if (Math.abs(a[o] - c[o]) > 1) out.v3Diffs++;
     }
     out.atlasCompared += a.length;
   }
@@ -583,42 +579,6 @@ async function endToEnd(makeWorker, compileFormula, fixtureUrl) {
 }
 
 // ---- Node side -------------------------------------------------------------------------------
-
-async function findChrome() {
-  const shells = process.platform === "darwin" ? await Array.fromAsync(glob(join(homedir(),
-    "Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"))) : [];
-  return process.env.CHROME_BIN ?? [...shells.sort().reverse(), "/usr/bin/google-chrome", "/usr/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync);
-}
-
-// Run `page` (a file) in headless Chrome on SwiftShader and return the JSON it logs after `tag`.
-async function runInChrome(t, chrome, dir, page, tag) {
-  const processFlags = process.platform === "darwin" ? ["--no-zygote", "--single-process", "--in-process-gpu"] : [];
-  const browser = spawn(chrome, ["--headless", "--no-sandbox", ...processFlags, "--disable-gpu-compositing", "--use-gl=angle",
-    "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--allow-file-access-from-files", "--enable-logging=stderr",
-    "--disable-background-networking", "--disable-dev-shm-usage", "--user-data-dir=" + join(dir, "profile"),
-    pathToFileURL(page).href], { stdio: ["ignore", "ignore", "pipe"] });
-  const closed = new Promise((resolve) => browser.once("close", resolve));
-  t.after(async () => { browser.kill(); await closed; });
-  const pattern = new RegExp(tag + " (\\{.*\\})\", source:");
-  for await (const line of createInterface({ input: browser.stderr })) {
-    const match = line.match(pattern);
-    if (match) return JSON.parse(match[1]);
-  }
-  return null;
-}
-
-async function sandbox(t) {
-  const chrome = await findChrome();
-  if (!chrome) return null;
-  const release = await acquireChromeLock();
-  const dir = await mkdtemp(join(tmpdir(), "rg-paged-"));
-  t.after(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 4 });
-    await release();
-  });
-  return { chrome, dir };
-}
 
 test("SwiftShader paged oracles: seams, atlas shapes, row frontier, absent vs nodata, one draw", { timeout: 180000 }, async (t) => {
   const box = await sandbox(t);
@@ -805,10 +765,9 @@ test("SwiftShader end to end: the worker and WASM engine stream seam_3857.tif th
     const result = await runInChrome(t, box.chrome, box.dir, page, "RG_PAGED_E2E");
     assert.ok(result, "Chrome exited before reporting the end-to-end run");
     assert.ok(!result.error, result.error);
-    const { v3, a0, a1, auto } = result.configs;
+    const { a0, a1, auto } = result.configs;
     const brief = (c) => Object.fromEntries(Object.entries(c.views).map(([k, v]) => [k,
       { draws: v.draws, bad: v.bad, off1: v.off1, gpuBytes: v.gpuBytes, ledger: v.ledgerGpuBytes, pool: v.paged?.pool ?? null }]));
-    t.diagnostic("v3 " + JSON.stringify(brief(v3)));
     t.diagnostic("v4 L_max=2048 " + JSON.stringify(brief(a0)));
     t.diagnostic("v4 L_max=4 " + JSON.stringify(brief(a1)));
     t.diagnostic("v4 default page size " + JSON.stringify(brief(auto)));
@@ -840,15 +799,5 @@ test("SwiftShader end to end: the worker and WASM engine stream seam_3857.tif th
     assert.ok(a1.views["x8.bilinear"].paged.pool.atlas > 1 && a1.views["x8.bilinear"].paged.pool.layers <= 4, "L_max = 4: an atlas per layer");
     assert.equal(result.atlasDiffs, 0, `${result.atlasDiffs} of ${result.atlasCompared} bytes differ between L_max = 2048 and L_max = 4`);
     assert.ok(result.atlasCompared > 500000);
-    // The explicit v3 opt-out renders the same source and skips the page-pool probe.
-    assert.equal(v3.capabilities.pagedNative, false);
-    for (const [key, v] of Object.entries(v3.views)) {
-      assert.equal(v.bad, 0, `v3 ${key}: ${JSON.stringify(v.first)}`);
-      assert.equal(v.paged, null, "v3: no paged executor");
-      assert.ok(v.resident >= 1);
-    }
-    assert.equal(result.v3Diffs, 0, "v3 and v4 frames agree within one ramp bin everywhere");
-    const v3Draws = Math.max(...Object.values(v3.views).map((v) => v.draws));
-    t.diagnostic(`data-pass draws of a shaded frame: v3 ${v3Draws} (four fine tiles and the underlay), v4 1`);
-    assert.ok(v3Draws > 1, "the per-tile path draws once per tile; the paged view collapses them into one draw");
+
   });

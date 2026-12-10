@@ -70,7 +70,7 @@ export class PagePool {
     // Levels of the installed scene by IFD ({ dims, tile }) and its binding group: they
     // locate a strip's tile and bound a page's rows.
     this.group = 0;
-    this.levels = new Map();
+    this.sceneLevels = new Map();
     // Row prefix of each tile that streamed into the installed view.
     this.prefix = new Map();
     // Bumped whenever a fragment could sample something else: the pan cache's signature.
@@ -175,8 +175,13 @@ export class PagePool {
 
   /** The scene whose strips arrive next: its binding group and levels ({ ifd, dims, tile }). */
   setScene(group, levels) {
-    this.group = group;
-    this.levels = new Map(levels.map((level) => [level.ifd, level]));
+    this.setScenes([{group, levels}]);
+  }
+
+  setScenes(records) {
+    this.group = records[0]?.group;
+    this.sceneLevels = new Map(records.map(({group, levels}) =>
+      [group, new Map(levels.map(level => [level.ifd, level]))]));
     this.prefix.clear();
   }
 
@@ -299,7 +304,7 @@ export class PagePool {
       stats.warmMaps++;
     } else if (!page && held === undefined) {
       if (ready) throw Error(`Manifest v4 resumes ${ready} rows of a page the pool does not hold`);
-      const level = this.levels.get(w.ifd);
+      const level = this.sceneLevels.get(w.group)?.get(w.ifd);
       if (!level) throw Error("Manifest v4 maps a page of a level its scene does not list");
       const size = this.pageSize;
       page = { group: w.group, ifd: w.ifd, px, py, ready: 0, rows: Math.min(size, level.dims[1] - py * size), win: -1 };
@@ -317,20 +322,20 @@ export class PagePool {
 
   // ---- Strips ------------------------------------------------------------------------
 
-  readyOf(ifd, px, py) {
-    const slot = this.pages.get(pageKey(this.group, ifd, px, py));
+  readyOf(ifd, px, py, group) {
+    const slot = this.pages.get(pageKey(group, ifd, px, py));
     return slot === undefined ? 0 : this.slots[slot].ready;
   }
 
   // Rows [0, n) of the tile at texels [x0, x1) × [y0, y1) that the pool holds: what the
   // ready rows of every page it overlaps cover. (`PageState::tile_rows` in rg-exec.)
-  tileRows(ifd, x0, y0, x1, y1) {
+  tileRows(ifd, x0, y0, x1, y1, group) {
     const log2 = this.geometry.pageLog2;
     let rows = 0;
     for (let py = y0 >> log2; py <= (y1 - 1) >> log2; py++) {
       const top = py << log2, bandEnd = Math.min((py + 1) << log2, y1);
       let have = Infinity;
-      for (let px = x0 >> log2; px <= (x1 - 1) >> log2; px++) have = Math.min(have, top + this.readyOf(ifd, px, py));
+      for (let px = x0 >> log2; px <= (x1 - 1) >> log2; px++) have = Math.min(have, top + this.readyOf(ifd, px, py, group));
       have = Math.min(have, bandEnd);
       if (have <= y0 + rows) break;
       rows = have - y0;
@@ -341,16 +346,17 @@ export class PagePool {
 
   // The row prefix of tile (tx, ty) while the installed view streams: what its strips
   // reached, or what the pages already held of it.
-  tilePrefix(level, tx, ty) {
-    const held = this.prefix.get(level.ifd + "/" + tx + "/" + ty);
+  tilePrefix(level, tx, ty, group) {
+    const held = this.prefix.get(group + "/" + level.ifd + "/" + tx + "/" + ty);
     if (held !== undefined) return held;
     const [tw, th] = level.tile, x0 = tx * tw, y0 = ty * th;
-    return this.tileRows(level.ifd, x0, y0, Math.min(x0 + tw, level.dims[0]), Math.min(y0 + th, level.dims[1]));
+    return this.tileRows(level.ifd, x0, y0, Math.min(x0 + tw, level.dims[0]), Math.min(y0 + th, level.dims[1]), group);
   }
 
   // The contiguous rows of `page` that every tile overlapping it has filled.
   // (`PageState::page_ready` in rg-exec; both sides run it on the same strips.)
   pageReady(level, page) {
+    const group = page.group;
     const log2 = this.geometry.pageLog2, [tw, th] = level.tile;
     const top = page.py << log2, left = page.px << log2;
     const right = Math.min(left + (1 << log2), level.dims[0]);
@@ -359,7 +365,7 @@ export class PagePool {
       const bandEnd = Math.min((ty + 1) * th, level.dims[1], top + page.rows);
       let have = Infinity;
       for (let tx = Math.floor(left / tw); tx <= Math.floor((right - 1) / tw); tx++) {
-        have = Math.min(have, ty * th + this.tilePrefix(level, tx, ty));
+        have = Math.min(have, ty * th + this.tilePrefix(level, tx, ty, group));
       }
       have = Math.min(have, bandEnd);
       if (have <= top + ready) break;
@@ -374,25 +380,25 @@ export class PagePool {
   // the slot its page is mapped to, and advance the row frontier of every page the tile
   // overlaps. Segments of unmapped or complete pages are skipped. Returns whether any
   // texel was written.
-  upload(ifd, tx, ty, start, count, w, h, values) {
-    const gl = this.gl, g = this.geometry, level = this.levels.get(ifd);
+  upload(ifd, tx, ty, start, count, w, h, values, group = this.group) {
+    const gl = this.gl, g = this.geometry, level = this.sceneLevels.get(group)?.get(ifd);
     if (!g || !level) throw Error("Native strip differs from manifest: no such level");
     const [tw, th] = level.tile, x0 = tx * tw, y0 = ty * th;
     if (w !== Math.min(tw, level.dims[0] - x0) || h !== Math.min(th, level.dims[1] - y0) || !count || start + count > h) {
       throw Error("Native strip differs from manifest or row sequence");
     }
-    const prefix = this.tilePrefix(level, tx, ty), end = start + count;
+    const prefix = this.tilePrefix(level, tx, ty, group), end = start + count;
     if (start > prefix) throw Error("Native strip differs from manifest or row sequence");
     // A replayed strip: every row is already counted.
     if (end <= prefix) return false;
-    this.prefix.set(ifd + "/" + tx + "/" + ty, end);
+    this.prefix.set(group + "/" + ifd + "/" + tx + "/" + ty, end);
     const log2 = g.pageLog2, size = 1 << log2, stats = this.stats;
     const format = g.rgba ? gl.RGBA : gl.RED_INTEGER, type = g.rgba ? gl.UNSIGNED_BYTE : gl.UNSIGNED_INT;
     const comps = g.rgba ? 4 : 1;
     let wrote = false;
     for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
       for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
-        const slot = this.pages.get(pageKey(this.group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
+        const slot = this.pages.get(pageKey(group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
         // The strip's rows that fall in this page, in tile rows and in page texels.
         const r0 = Math.max(prefix, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
         if (r0 < r1) stats.stripSegments++;
@@ -475,23 +481,52 @@ export class PagePool {
 
   // Where texel (x, y) of level `ifd` lives: [pool x, pool y, layer], or null when its
   // page is unmapped or its row has not arrived. The CPU twin of the shader's lookup.
-  locate(ifd, x, y) {
-    const g = this.geometry, level = this.levels.get(ifd);
+  locate(ifd, x, y, group = this.group) {
+    const g = this.geometry, level = this.sceneLevels.get(group)?.get(ifd);
     if (!g || !level || x < 0 || y < 0 || x >= level.dims[0] || y >= level.dims[1]) return null;
     const log2 = g.pageLog2, mask = (1 << log2) - 1;
     const px = x >> log2, py = y >> log2;
     if (level.window < 0 || !this.inside(level.window, px, py)) return null;
-    const slot = this.pages.get(pageKey(this.group, ifd, px, py));
+    const slot = this.pages.get(pageKey(group, ifd, px, py));
     const page = slot === undefined ? null : this.slots[slot];
     if (!page || page.win !== level.window || (y & mask) >= page.ready) return null;
     const [cellX, cellY, layer] = slotOrigin(g, slot);
     return [cellX + (x & mask), cellY + (y & mask), layer];
   }
 
+  // Read a Rust-requested band of a complete tile in page-sized rectangles.
+  readRect(group, ifd, x, y, width, height) {
+    const gl = this.gl, size = this.pageSize;
+    const words = new Uint32Array(width * height);
+    const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    this.readFbo ??= gl.createFramebuffer();
+    if (!this.readFbo) throw Error("Cannot allocate analytics read framebuffer");
+    try {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
+      for (let j = 0; j < height;) {
+        const h = Math.min(height - j, size - (y + j) % size);
+        for (let i = 0; i < width;) {
+          const w = Math.min(width - i, size - (x + i) % size);
+          const at = this.locate(ifd, x + i, y + j, group);
+          if (!at) throw Error("Analytics requested an unmapped page");
+          const rgba = new Uint32Array(4 * w * h);
+          gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.tex, 0, at[2]);
+          gl.readPixels(at[0], at[1], w, h, gl.RGBA_INTEGER, gl.UNSIGNED_INT, rgba);
+          for (let row = 0; row < h; row++)
+            for (let col = 0; col < w; col++)
+              words[(j + row) * width + i + col] = rgba[4 * (row * w + col)];
+          i += w;
+        }
+        j += h;
+      }
+    } finally { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound); }
+    return words;
+  }
+
   // The word of texel (x, y) of level `ifd`, read back from the R32UI pool (value
   // inspection; the pool keeps no CPU copy), or null when the texel is not resident.
-  read(ifd, x, y) {
-    const gl = this.gl, at = this.locate(ifd, x, y);
+  read(ifd, x, y, group = this.group) {
+    const gl = this.gl, at = this.locate(ifd, x, y, group);
     if (!at || this.geometry.rgba) return null;
     const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     this.readFbo ??= gl.createFramebuffer();

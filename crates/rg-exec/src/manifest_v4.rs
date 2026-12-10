@@ -3,14 +3,13 @@
 //! Rust's [`ResidencyLedger`](crate::residency::ResidencyLedger) owns the page
 //! pool, the page table and every budget decision; the host executes the
 //! commands verbatim and never searches, budgets or reports what it holds.
-//! Emitted for single views of an engine with `Config::paged_native`; every
-//! other native view stays [Manifest v3](crate::manifest_v3).
+//! Single views and mosaics share this format. Mosaic scene records run front to back.
 //!
 //! # Layout (little endian)
 //! ```text
 //! Offset  Size             Field
 //! 0       4                MAGIC  0x52474d34 ("4MGR")
-//! 4       4                seq    shared with Manifest v3: monotonic per engine, never repeats
+//! 4       4                seq    monotonic per engine, never repeats
 //! 8       4                flags  bit0 MOSAIC, bit1 RGBA, bit2 ROW_STREAMING, bit3 U32_INDICES
 //! 12      4                n_cmd
 //! 16      4                n_scene
@@ -39,7 +38,7 @@
 //! | 0x09 | `MAP`         | win                                        | px      | py                            | `slot \| ready << 16` |
 //!
 //! * `CLEAR_LAYER` — the layer identity changed (mode or sources): every
-//!   resident tile of an earlier Manifest v3 layer, every page, every window
+//!   resident page, every window
 //!   and the scene mesh go. The pool itself stays unless `POOL` follows.
 //! * `DROP_PAGES` — the expression, stretch or pixel format changed: every
 //!   page and window goes; the scene mesh stays.
@@ -55,7 +54,7 @@
 //! * `MAP` — page `(px, py)` of the window's level lives in `slot` with
 //!   `ready` rows already present. The slot is free (a cold map) or already
 //!   holds that page (a warm map of a parked page: no upload, and `ready > 0`
-//!   resumes its strips, Manifest v3's `RESUME`).
+//!   resumes its strips).
 //!
 //! # Scene record (80 B + 56 B per level)
 //! ```text
@@ -585,6 +584,6 @@ mod tests {
         assert_eq!(bytes[bytes.len() - 2..], 3u16.to_le_bytes());
         // Truncated or foreign bytes are not a manifest.
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
-        assert_eq!(decode(&crate::manifest_v3::MAGIC.to_le_bytes()), None);
+        assert_eq!(decode(&0x52474d33_u32.to_le_bytes()), None);
     }
 }

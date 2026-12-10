@@ -1,12 +1,10 @@
 # GPU virtual page pool (Manifest v4)
 
-The per-tile native path keeps one texture per resident tile and draws each tile with its
-own draw call: a 48-tile view costs 48 draws, 48 texture binds and ~315 GL calls per
-frame. The page pool replaces that, for single views, with one texture, one page table and
-**one instanced draw per frame**, whatever the tile count.
+The page pool uses one array texture and one page table for the entire view. Each visible scene
+costs one instanced draw, including all of its world copies.
 
-Single views use the pool by default after the WebGL2 capability probe passes. Set
-`pagedNative: false` to use the per-tile renderer. Mosaics continue to use Manifest v3.
+Single views and mosaics use the pool by default after the WebGL2 capability probe passes. Set
+`pagedNative: false` to use screen patches in the standalone renderer. The MapLibre layer requires WebGL2 and the page pool.
 
 ```js
 new RastergeistClient(canvas, { pagedNative: true });      // standalone worker renderer
@@ -15,8 +13,7 @@ new RastergeistLayer({ id, pagedNative: true, selfTest: true }); // MapLibre cus
 
 Rust: `Config::paged_native`, `Cmd::SetPagedNative`, `Cmd::SetGpuLimits`. The pool is used
 when the option is set **and** the WebGL2 probe verifies it (`capabilities.pagedNative`,
-`capabilities.pagedReason` otherwise). Mosaics and devices that fail the probe keep
-Manifest v3.
+`capabilities.pagedReason` otherwise). The standalone worker falls back to screen patches when the probe fails.
 
 ## Pieces
 
@@ -57,8 +54,7 @@ The host keeps a CPU mirror of the table and flushes the dirty rows once per fra
 
 The full layout is the module doc of `crates/rg-exec/src/manifest_v4.rs`. In short: a 32 B
 header, 20 B commands `[op, a, b, c, d]`, scene records (80 B + 56 B per level), then
-vertices and indices. `seq` is shared with Manifest v3, so one engine can switch between
-them and the host still rejects anything out of order.
+vertices and indices. The host checks the strictly increasing per-engine sequence before applying commands.
 
 Commands are applied in stream order:
 
@@ -70,8 +66,7 @@ Commands are applied in stream order:
 `max(old, new)` and never their sum. A `MAP` into a slot that already holds the page is a
 warm map: no upload, and `ready > 0` resumes its strips.
 
-The strip descriptor is the v3 one. The host resolves `ifd` to a level of the installed
-scene, cuts the strip at page boundaries and writes each segment with `texSubImage3D` into
+The strip descriptor includes its binding group. The host resolves `(group, ifd)` to the scene level, cuts the strip at page boundaries and writes each segment with `texSubImage3D` into
 the slot its page is mapped to. Only `UNPACK_ROW_LENGTH` is set; the segment start is a
 subarray offset, because drivers reject `UNPACK_SKIP_ROWS` for 3D uploads.
 
@@ -118,6 +113,18 @@ A cached pan tracks page-table changes within its sampled footprint. Ready rows 
 that footprint cause a repaint. Resident integer-pixel pans shade only the exposed strips.
 Scalar lookup reads the finest resident source texel and preserves its original word.
 
+## Mosaic rendering
+
+Scene records are ordered from the top of the painter stack down. The first
+valid fragment at a pixel increments its stencil value from zero to one.
+An absent or nodata fragment discards, leaving the next scene eligible.
+Standalone rendering uses the drawing buffer stencil or a D24S8 attachment
+on the pan ring. MapLibre renders the stack to a private RGBA8 and D24S8
+framebuffer, then applies layer opacity once in a premultiplied composite.
+Both mosaic offscreen targets cost eight bytes per drawable pixel. A single-scene view without stencil claims uses a four-byte pan ring.
+
+The planner checks every upper level on matching meshes and exactly registered axis-aligned quads. Every upper page covering the lower filter footprint must remain funded and completely opaque. Pending witnesses are checked again before admitting lower TIFF strips, so a page completed during the same query can save a fetch. Strips with outstanding analytics still run.
+
 ## Invariants
 
 - **Rust decides, host executes.** The host never chooses a slot, a page to drop or a pool
@@ -138,13 +145,12 @@ Scalar lookup reads the finest resident source texel and preserves its original 
 
 ## Limits of this stage
 
-- Single views only. Mosaics stay on Manifest v3.
 - One window per level: pages further apart than a window (8192 texels of that level at
   `P ≥ 128`) cannot be mapped together. A single view never needs that.
-- Viewport analytics use the engine’s decoded data. The pool keeps no per-tile CPU value copy
-  for analytics or lookup. HUD tile labels are off while the pool is active.
+- Viewport analytics use decoded blocks or bounded R32UI readback from the standalone pool.
+  Labels project mapped page centres through their scene meshes.
 - Pixel lookup reads one texel back from the pool (`readPixels`, `RGBA_INTEGER`).
-- The page table is 1 MiB for `P ≤ 128` and 256 KiB for `P = 256`.
+- The 64-window page table is 1 MiB for `P ≤ 128` and 256 KiB for `P = 256`. Larger mosaics allocate additional windows within the device texture limit.
 - The MapLibre layer needs `selfTest` (the default) for `pagedNative`, since the probe is
   what verifies array-texture addressing.
 
@@ -154,11 +160,9 @@ Scalar lookup reads the finest resident source texel and preserves its original 
 
 | Scenario | Path | Draw calls | Instances | Textures | GL calls |
 |---|---|---|---|---|---|
-| 48 tiles | v3 | 48 | 48 | 49 | 314–315 |
+| 16 overlapping scenes | v4 | 16 | 16 | 3 | 171–172 |
 | 48 tiles | v4 | 1 | 1 | 3 | 23–24 |
-| 3 world copies | v3 | 4 | 12 | 5 | 50–51 |
 | 3 world copies | v4 | 1 | 3 | 3 | 23–24 |
-| 5 world copies | v3 | 16 | 84 | 17 | 137–138 |
 | 5 world copies | v4 | 1 | 6 | 3 | 23–24 |
 
 Tests: `js/tests/paged_manifest.test.mjs` (codec and executor),

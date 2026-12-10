@@ -239,17 +239,15 @@ test("a pool the GPU refuses fails the run, empties both sides, and the next vie
     assert.equal(p.paged.pool.used, 20);
   });
 
-test("a worker that opts out stays on the per-tile path, command for command", { skip }, async (t) => {
+test("a worker that opts out renders screen patches without allocating a page pool", { skip }, async (t) => {
   const { compileFormula } = await import(new URL("expr.js", workerUrl));
   const h = await worker(t, { pagedNative: false });
   assert.equal(h.ready.capabilities.pagedNative, false, "nobody asked for the pool: it is not even probed");
-  await h.render(query(compileFormula));
-  const p = await h.counters();
-  assert.equal(p.paged, null);
-  assert.equal(p.pagedLedger, null);
-  assert.ok(p.resident >= 4, "per-tile textures");
+  const done = await h.render(query(compileFormula));
+  assert.ok(h.events.some(e => e.type === "mode" && e.mode === "patches"));
+  assert.ok(done.proof.warpPx > 0, "the fallback evaluated data");
+  assert.ok(!h.events.some(e => e.type === "nativeView"));
   assert.equal(h.textures().filter((o) => o.depth).length, 0);
   assert.equal(h.g.calls.texStorage3D ?? 0, 0, "no array texture was ever created");
   assert.equal(h.g.segments, 0);
-  assert.equal(p.gpuBytes, h.g.bytes);
 });

@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { compileFormula } from "../../dist/host/expr.js";
+import { gpu } from "./gl_mock.mjs";
 import { RelayForwarder } from "../../dist/host/relay.js";
 
 const workerUrl = new URL("../../dist/host/worker.js", import.meta.url);
@@ -30,19 +31,6 @@ test("terminal transitions come only from poll records and session terminal even
   assert.match(source, /abi\.onTerminal = /);
   assert.match(source, /current\.to\(outcome\)/);
 });
-
-function mockGl(oomOnTiles = false) {
-  // `oomOnTiles`: the driver runs out of memory on any texture taller than the 1-row LUT.
-  let pending = 0;
-  return new Proxy({
-    getShaderParameter: () => true,
-    getProgramParameter: (_, param) => param === "LINK_STATUS",
-    NO_ERROR: 0,
-    OUT_OF_MEMORY: 0x505,
-    getError: () => { const e = pending; pending = 0; return e; },
-    texStorage2D: (...[, , , , h]) => { if (oomOnTiles && h > 1) pending = 0x505; },
-  }, { get: (gl, key) => gl[key] ?? (key === key.toUpperCase() ? key : () => ({})) });
-}
 
 async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false } = {}) {
   const requests = [], events = [];
@@ -77,9 +65,11 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     delete globalThis.requestAnimationFrame;
   });
   // Relay mode: the host owns the GL context; the worker only forwards ops.
+  const driver = gpu();
   if (relay) await send({ type: "init", relay: true, epoch: 1, testHooks: true,
-    capabilities: { maxTextureSize: 4096, gpuBudgetBytes: 64 << 20 } });
-  else await send({ type: "init", canvas: { getContext: () => mockGl(oomOnTiles), addEventListener() {} }, testHooks: true });
+    capabilities: { maxTextureSize: 4096, maxArrayTextureLayers: 256, pagedNative: true, gpuBudgetBytes: 64 << 20 } });
+  else await send({ type: "init", canvas: { getContext: () => driver.gl, addEventListener() {} }, testHooks: true });
+  driver.failPool = oomOnTiles;
   const view = (extra) => send({
     type: "nativeTiles3857", sources: ["https://tiles.s3.amazonaws.com/seam.tif"],
     irBytes: compileFormula("b0", { b0: 0 }), bounds: [1004, 1976, 1056, 1992], width: 128, height: 128,

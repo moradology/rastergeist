@@ -1,12 +1,14 @@
 //! Moved verbatim from `lib.rs`.
 
 use super::*;
+use crate::page_residency::PageCoverage;
 
 pub(crate) enum Target {
     /// Painter-ordered scenes, each binding the expression slots independently.
     Mosaic {
         analytics: bool,
         camera: Camera3857,
+        projection: Option<rg_plan::GroundProjection>,
         scenes: Vec<MosaicScene>,
         have: MosaicResidency,
         /// Opacity of resident textures and the host's sampler state.
@@ -80,6 +82,8 @@ pub(crate) enum StagedView {
 /// decides after planning: a view that rebuilt the pool holds none of the
 /// tiles the submit-time `have` listed.
 pub(crate) struct PagedTiles {
+    /// Independently funded coarsest level, admitted before refinement.
+    pub root_ifd: Option<u16>,
     /// Tiles streamed besides the visible ones (each shares an incomplete
     /// page with one of them), with manifest tile ids after theirs.
     pub extra: Vec<rg_plan::NativeTileSpec>,
@@ -137,6 +141,9 @@ pub(crate) struct RunState {
     pub(crate) scenes: Vec<MosaicScene>,
     /// Which units admission may currently consider.
     pub(crate) admission: Admission,
+    page_waiters: BTreeMap<u32, Vec<usize>>,
+    evidence_revision: u64,
+    await_page_evidence: bool,
 }
 
 /// Admission gate over the coarse underlay prefix of a plan.
@@ -229,6 +236,9 @@ impl RunState {
             frontier,
             scenes,
             admission,
+            page_waiters: BTreeMap::new(),
+            evidence_revision: 0,
+            await_page_evidence: true,
         }
     }
 
@@ -316,49 +326,12 @@ pub(crate) struct ActiveQuery {
     /// the host supplies for viewport analytics.
     pub(crate) retained_rows: BTreeMap<u32, u32>,
     /// What the page pool asks of a paged view (Manifest v4); `None` for a
-    /// Manifest v3 view.
+    /// Manifest v4 view.
     pub(crate) paged: Option<PagedTiles>,
-    /// The host supplies complete textures' words for viewport analytics.
-    pub(crate) resident_words: bool,
-    /// Where this query's mosaic manifest stands in the coarse-drop protocol.
-    pub(crate) drops: DropProtocol,
+    pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
     /// The ledger generation the submitted `have` / opaque evidence came from.
     pub(crate) residency_gen: ResidencyGeneration,
     pub(crate) phase: QueryPhase,
-}
-
-/// The host reports the coarse tiles it dropped from a mosaic manifest
-/// ([`Engine::drop_mosaic_tiles`]) after receiving it, even when it drops none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DropProtocol {
-    /// No manifest published yet (or planning failed or restarted): reports
-    /// are refused.
-    #[default]
-    Unpublished,
-    /// The manifest is out; the frontier is not built. `pending` are the
-    /// reported IDs (sorted, deduplicated): never coverage witnesses. Until
-    /// `acked`, silence cannot be told from "no coarse tile dropped", so no
-    /// coarse tile witnesses another.
-    Published { acked: bool, pending: Vec<u32> },
-    /// The frontier consumed the reports; later ones go straight to it.
-    Frontier,
-}
-
-impl DropProtocol {
-    pub(crate) fn published() -> Self {
-        Self::Published {
-            acked: false,
-            pending: Vec::new(),
-        }
-    }
-
-    /// Reports taken for the frontier and whether the host acknowledged.
-    pub(crate) fn take_for_frontier(&mut self) -> (Vec<u32>, bool) {
-        match std::mem::replace(self, Self::Frontier) {
-            Self::Published { acked, pending } => (pending, acked),
-            _ => (Vec::new(), false),
-        }
-    }
 }
 
 impl ActiveQuery {
@@ -676,6 +649,8 @@ impl UnitTable {
                 (from, to),
                 (Gated, Eligible)
                     | (Gated, Skipped)
+                    | (Eligible, Skipped)
+                    | (Eligible, Gated)
                     | (Eligible, Admitted)
                     | (Admitted, Ready)
                     | (Ready, Done)
@@ -684,7 +659,10 @@ impl UnitTable {
         );
         self.state[pos] = to;
         match to {
-            Gated => unreachable!("units are born gated"),
+            Gated => {
+                self.eligible.remove(&pos);
+                self.resident.remove(&pos);
+            }
             Eligible => {
                 self.eligible.insert(pos);
             }
@@ -710,6 +688,10 @@ impl UnitTable {
                 }
             }
             Done | Skipped => {
+                if from == Eligible {
+                    self.eligible.remove(&pos);
+                    self.resident.remove(&pos);
+                }
                 if to == Done {
                     self.live -= 1;
                     self.done += 1;
@@ -798,7 +780,7 @@ impl Engine {
         };
         // A manifest published for a superseded query is never delivered.
         self.pending_actions
-            .retain(|action| !matches!(action, Action::NativeView(_)));
+            .retain(|action| !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_)));
         let phase = if invalid {
             QueryPhase::Failed(ExecError::InvalidInputs)
         } else {
@@ -819,8 +801,7 @@ impl Engine {
             submitted_ms: self.clock_ms,
             retained_rows: BTreeMap::new(),
             paged: None,
-            resident_words: self.resident_words,
-            drops: DropProtocol::Unpublished,
+            mosaic_extra: Vec::new(),
             residency_gen: self.residency.generation(),
             phase,
         });
@@ -840,7 +821,7 @@ impl Engine {
                     | StepOutcome::Planned {
                         manifest: Some(blob),
                         ..
-                    } => self.pending_actions.push_back(Action::NativeView(blob)),
+                    } => self.pending_actions.push_back(blob),
                     StepOutcome::Failed(err) => self.apply_step_failure(err),
                     _ => {}
                 }
@@ -883,6 +864,22 @@ impl Engine {
             }
         }
 
+        if let Some(run) = self.query.as_mut().and_then(|q| q.phase.run_mut()) {
+            let pages = self.residency.pages();
+            if run.evidence_revision != pages.evidence_revision && !run.page_waiters.is_empty() {
+                run.page_waiters.retain(|id, positions| {
+                    if pages.coverage(*id) == PageCoverage::Pending {
+                        return true;
+                    }
+                    for &pos in positions.iter() {
+                        run.units.transition(pos, UnitState::Eligible);
+                    }
+                    false
+                });
+            }
+            run.evidence_revision = pages.evidence_revision;
+        }
+
         // Admit units atomically while arena has room, collecting newly needed blocks for coalescing.
         let max_blocks_this_wave = max_new_fetches.saturating_mul(8);
         'admit: loop {
@@ -912,10 +909,45 @@ impl Engine {
                     Some(index) => index,
                     None => match run.units.first_eligible(limit) {
                         Some(index) => index,
+                        None if run.units.none_live() && !run.page_waiters.is_empty() => {
+                            // No witness can advance: release the waiters and fetch conservatively.
+                            run.await_page_evidence = false;
+                            for positions in std::mem::take(&mut run.page_waiters).into_values() {
+                                for pos in positions {
+                                    run.units.transition(pos, UnitState::Eligible);
+                                }
+                            }
+                            continue;
+                        }
                         None => break,
                     },
                 };
                 let unit = &plan.units[index];
+                if self.ledger_residency
+                    && !run.scenes.is_empty()
+                    && let Some(t) = unit.native_tile()
+                    && run.analytics.native().is_none_or(|h| {
+                        matches!(
+                            h.masks.get(t.tile_id as usize),
+                            None | Some(rg_plan::ClipMask::Empty)
+                        )
+                    })
+                {
+                    match self.residency.pages().coverage(t.tile_id) {
+                        PageCoverage::Opaque => {
+                            self.skip_units(vec![index..index + 1]);
+                            continue;
+                        }
+                        PageCoverage::Pending
+                            if run.await_page_evidence && limit == plan.units.len() =>
+                        {
+                            run.page_waiters.entry(t.tile_id).or_default().push(index);
+                            run.units.transition(index, UnitState::Gated);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if candidate.is_some() && !deps_ready(&self.blocks, unit) {
                     run.units.unmark_resident(index);
                     continue;
@@ -1416,13 +1448,15 @@ impl Engine {
     pub fn submit_native_mosaic_with_pixels(
         &mut self,
         scenes: Vec<MosaicScene>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         program: Program,
         have: MosaicResidency,
         pixels: rg_mosaic::ResidentPixels,
         analytics: bool,
         histogram: Option<(f32, f32, usize)>,
     ) -> QueryId {
+        let display = camera.into();
+        let camera = display.camera;
         let mut inputs: Vec<InputBinding> = Vec::new();
         for input in scenes
             .iter()
@@ -1444,6 +1478,7 @@ impl Engine {
             ResampleMode::Nearest,
             Target::Mosaic {
                 analytics,
+                projection: display.projection,
                 camera,
                 scenes,
                 have,
@@ -1545,15 +1580,6 @@ impl Engine {
     /// Commit what the superseded (or finished) query streamed, as the host's
     /// `commit()` does: tiles whose strips all executed.
     pub(super) fn settle_residency(&mut self) {
-        let Some(view) = self.residency.view_query() else {
-            return;
-        };
-        if self.active_query_id() == Some(view) {
-            let done: Vec<u32> = self.completed_native_tiles().collect();
-            for id in done {
-                self.residency.advance_rows(id, u32::MAX);
-            }
-        }
         self.residency.commit();
     }
 
@@ -1600,17 +1626,9 @@ impl Engine {
                 let group = residency.group(inputs);
                 *have = residency.have_single(group);
             }
-            Target::Mosaic {
-                scenes,
-                have,
-                pixels,
-                ..
-            } => {
+            Target::Mosaic { scenes, have, .. } => {
                 let live = scenes.iter().map(|s| s.inputs.clone()).collect();
                 *have = residency.have_mosaic(&live);
-                // The ledger saw every strip of these textures: it certifies
-                // the ones without a single nodata texel.
-                pixels.opaque = residency.opaque_mosaic(&live);
             }
             _ => {}
         }
@@ -1639,6 +1657,5 @@ impl Engine {
         q.residency_gen = generation;
         q.retained_rows.clear();
         q.paged = None;
-        q.drops = DropProtocol::Unpublished;
     }
 }

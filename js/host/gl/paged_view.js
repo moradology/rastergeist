@@ -7,7 +7,7 @@
 import { CAP, WORLD } from "../../geo/mercator.js";
 import { BG, MAX_LEVELS } from "./programs.js";
 import { V4_CLEAR_LAYER, V4_DROP_PAGES, V4_POOL, readV4 } from "./manifest_codec.js";
-import { LUT_UNIT, PAGE_TABLE_UNIT, POOL_UNIT, PagePool, pageTableBytes, poolGeometry } from "./page_pool.js";
+import { LUT_UNIT, PAGE_TABLE_UNIT, POOL_UNIT, PagePool, poolBytes, pageTableBytes, poolGeometry } from "./page_pool.js";
 import { SceneGeometry } from "./scene_geometry.js";
 import { decodeR32ui, meshFromVertices, meshPixel } from "./coverage.js";
 
@@ -34,7 +34,7 @@ export function initPagedPass(gl, pass) {
 //   v4          executor counters
 export class PagedView {
   /** Whether frames draw a paged scene instead of per-tile textures. */
-  get drawsPaged() { return this.pagedView && !this.stale && Boolean(this.paged) && Boolean(this.pool?.geometry); }
+  get drawsPaged() { return this.pagedView && !this.stale && this.pagedScenes.length > 0 && Boolean(this.pool?.geometry); }
 
   /** Counters of the Manifest v4 executor and the pool (RFC #68 section 5.3). */
   get pagedStats() {
@@ -49,12 +49,15 @@ export class PagedView {
 
   // The scene mesh leaves the GPU (CLEAR_LAYER, a view without a mesh, clear()).
   _dropPagedScene() {
-    const scene = this.paged;
-    if (!scene) return;
+    for (const scene of this.pagedScenes) this._releaseScene(scene);
+    this.pagedScenes = [];
+    this.paged = null;
+  }
+
+  _releaseScene(scene) {
     this.invalidatePan("geometry");
     this.cpuBytes -= scene.mesh.byteLength + scene.vertices.byteLength + scene.indices.byteLength;
     scene.geometry.dispose();
-    this.paged = null;
   }
 
   // Everything paged leaves the GPU: the pool, the page table and the scene mesh.
@@ -67,16 +70,15 @@ export class PagedView {
   // Install a Manifest v4 in one step: the commands in wire order, then the scene. A failure
   // after the first command leaves nothing paged behind (`residencyLost`), since a partially
   // applied stream cannot be rolled back to what the ledger's snapshot describes.
-  _installV4(bytes) {
+  *_installV4(bytes) {
     if (!this.pagedEnabled) throw Error("This renderer was not created with pagedNative: it cannot execute Manifest v4");
-    if (this.sceneKeys) throw Error("Manifest v4 does not match the renderer's mosaic mode");
     this.syncDrawable();
     // Parsed and validated before anything changes.
     const plan = readV4(bytes, this.lastSeq);
-    if (plan.mosaic || plan.scenes.length > 1) throw Error("Manifest v4 mosaics are not supported by this renderer");
+    if (!plan.mosaic && plan.scenes.length > 1) throw Error("Multiple scenes require a mosaic manifest");
     if (plan.rgba !== this.isRgba) throw Error("Manifest v4 pixel format differs from the layer");
     const record = plan.scenes[0] ?? null;
-    if (record && (!record.levels.length || record.levels.length > MAX_LEVELS)) {
+    for (const record of plan.scenes) if (!record.levels.length || record.levels.length > MAX_LEVELS) {
       throw Error("Manifest v4 scene lists " + record.levels.length + " levels");
     }
     this.streaming = true;
@@ -91,9 +93,6 @@ export class PagedView {
       for (; i < commands.length; i++) {
         const op = commands[i][0];
         if (op === V4_CLEAR_LAYER) {
-          // Tiles of an earlier per-tile layer, and the scene buffers they leave empty.
-          this._clearTiles();
-          this.syncGeometry();
           pool.freePages();
           this._dropPagedScene();
         } else if (op === V4_DROP_PAGES) {
@@ -102,8 +101,10 @@ export class PagedView {
         } else if (op === V4_POOL) {
           const geometry = poolGeometry(commands[i]);
           if (geometry.rgba !== this.isRgba) throw Error("Manifest v4 pool format differs from the layer");
+          this.fitPanBeforeAllocation(poolBytes(geometry) + pageTableBytes(geometry) - pool.bytes);
           this.invalidatePan("pool");
           pool.create(geometry);
+          yield;
         } else {
           break;
         }
@@ -112,10 +113,28 @@ export class PagedView {
       // the pool unallocated until a subsequent view actually intersects data.
       if (!pool.geometry && (record || i < commands.length)) throw Error("Manifest v4 names pages before any POOL");
       // The levels route strips and bound each page's rows: MAPs need them.
-      if (record) pool.setScene(record.group, record.levels);
-      else pool.prefix.clear();
-      for (; i < commands.length; i++) pool.execute(commands[i]);
-      this._installScene(record);
+      pool.setScenes(plan.scenes);
+      for (; i < commands.length; i++) {
+        pool.execute(commands[i]);
+        if ((i & 63) === 63) yield;
+      }
+      const retained = new Map(this.pagedScenes.map(scene => [scene.group, scene]));
+      const groups = new Set(plan.scenes.map(scene => scene.group));
+      if (groups.size !== plan.scenes.length) throw Error("Duplicate scene binding in Manifest v4");
+      for (const old of this.pagedScenes) if (!groups.has(old.group)) this._releaseScene(old);
+      this.pagedScenes = this.pagedScenes.filter(scene => groups.has(scene.group));
+      const ordered = [];
+      for (const record of plan.scenes) {
+        const old = retained.get(record.group);
+        const scene = this._installScene(record, old);
+        ordered.push(scene);
+        if (old !== scene) this.pagedScenes.push(scene);
+        if (ordered.length < plan.scenes.length) yield;
+      }
+      this.pagedScenes = ordered;
+      this.paged = ordered[0] ?? null;
+      this.mosaicClaims = plan.mosaic;
+      this.installedSceneKeys = this.sceneKeys;
     } catch (error) {
       this.clear();
       this.residencyLost = true;
@@ -125,43 +144,34 @@ export class PagedView {
     this.pagedVersion++;
     this.rowStreaming = plan.rowStreaming;
     this.ifd = record ? record.levels[record.refLevel]?.ifd ?? record.levels[0].ifd : undefined;
-    this.underlayIfd = null;
     this.cells = record?.cells ?? 0;
-    this.visible = [];
-    this.skipped = new Set();
     this.viewSerial++;
     this.settled = false;
     // The manifest was accepted under the layer the renderer now holds.
     this.installedLayer = this.layerKey();
     this.stale = false;
-    this.rebuildDrawTiles();
+
   }
 
   // The manifest's scene replaces the installed one. An unchanged mesh keeps its buffers;
   // its levels and their windows are always the manifest's.
-  _installScene(record) {
-    if (!record) {
-      this._dropPagedScene();
-      return;
-    }
-    const pool = this.pool, g = pool.geometry, old = this.paged;
+  _installScene(record, old) {
+    const pool = this.pool, g = pool.geometry;
     for (const level of record.levels) {
       if (level.window >= 0 && !pool.windows[level.window]) throw Error("Manifest v4 scene names a window no command placed");
     }
     const same = old && old.key === record.key && old.origin[0] === record.origin[0] && old.origin[1] === record.origin[1] &&
       old.vertices.length === record.vertices.length && old.indices.length === record.indices.length;
+    if (old && !same) {
+      this._releaseScene(old);
+      this.pagedScenes = this.pagedScenes.filter(scene => scene !== old);
+    }
     const scene = same ? old : {
       key: record.key, origin: record.origin, vertices: record.vertices, indices: record.indices,
-      ni: record.indices.length, mesh: meshFromVertices(record.vertices), geometry: old?.geometry ?? null, indexOffset: 0,
+      ni: record.indices.length, mesh: meshFromVertices(record.vertices), indexOffset: 0,
     };
     if (!same) {
       this.invalidatePan("geometry");
-      // The old mesh leaves the buffers before the new one enters: one exactly fitting upload.
-      if (old) {
-        old.geometry.remove(old);
-        this.cpuBytes -= old.mesh.byteLength + old.vertices.byteLength + old.indices.byteLength;
-        this.paged = null;
-      }
       const geometry = scene.geometry ?? new SceneGeometry(this.gl, this.origins, (delta) => this.accountTiles(delta));
       try {
         geometry.add(scene);
@@ -171,9 +181,9 @@ export class PagedView {
         throw error;
       }
       this.cpuBytes += scene.mesh.byteLength + scene.vertices.byteLength + scene.indices.byteLength;
-      this.paged = scene;
+
     }
-    Object.assign(scene, { group: record.group, bbox: record.bounds, size: record.size, cells: record.cells,
+    Object.assign(scene, { index: record.index, group: record.group, bbox: record.bounds, size: record.size, cells: record.cells,
       refLevel: record.refLevel, levels: record.levels, lodBias: record.lodBias });
     // Level uniforms, finest first (see PAGED_ADDRESSING_GLSL).
     const n = record.levels.length;
@@ -190,6 +200,7 @@ export class PagedView {
     // Its origin is immaterial; a change to the sampling lattice isn't.
     scene.levelKey = record.lodBias + "|" + record.levels.map(({ ifd, dims, anchor, phase, scale, octave, window }) =>
       [ifd, ...dims, ...anchor, ...phase, ...scale, octave, window].join(",")).join(";");
+    return scene;
   }
 
   // A strip of the installed paged view: the pool cuts it at page boundaries.
@@ -199,7 +210,16 @@ export class PagedView {
     if (format !== (this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT) || values.length !== count * w * comps || !this.pool?.geometry) {
       throw Error("Native strip differs from manifest or row sequence");
     }
-    return this.pool.upload(ifd, tx, ty, start, count, w, h, values);
+    const uploaded = this.pool.upload(ifd, tx, ty, start, count, w, h, values, desc[10]);
+    if (uploaded) {
+      const scene = this.pagedScenes.find(s => s.group === (desc[10] ?? this.paged.group));
+      const level = scene?.levels.find(l => l.ifd === ifd);
+      if (level) {
+        const y = (ty*level.tile[1]+start-level.anchor[1]-level.phase[1])/level.scale[1];
+        scene.flash = {at:performance.now(), y, end:y+count/level.scale[1]};
+      }
+    }
+    return uploaded;
   }
 
   /** Upload the page-table rows that changed (hosts with an upload phase call this before drawing). */
@@ -217,16 +237,13 @@ export class PagedView {
     if (pass.sceneVersion !== this.pagedVersion) {
       pass.sceneVersion = this.pagedVersion;
       gl.uniform3i(pass.u_pool_geometry, g.pageLog2, g.atlasLog2, g.sideLog2);
-      gl.uniform1i(pass.u_levels, scene.levels.length);
+
       gl.uniform1i(pass.u_slots, pool.slotCount);
       gl.uniform1i(pass.u_pool_layers, g.layers);
-      gl.uniform1fv(pass.u_octave, scene.uniforms.octave);
-      gl.uniform1f(pass.u_lod_bias, scene.lodBias);
-      gl.uniform4iv(pass.u_level_anchor, scene.uniforms.anchor);
-      gl.uniform4fv(pass.u_level_map, scene.uniforms.map);
-      gl.uniform4iv(pass.u_level_window, scene.uniforms.window);
     }
+    this._bindScene(pass, scene);
     const style = pass.style ??= [];
+
     const next = [+Boolean(this.bilinear), this.maxTaps, +Boolean(this.discrete), this.ramp?.[0] ?? 0, this.ramp?.[1] ?? 0,
       this.fixedLevel];
     if (next.some((v, i) => !Object.is(v, style[i]))) {
@@ -239,6 +256,29 @@ export class PagedView {
     }
   }
 
+  _bindScene(pass, scene) {
+    if (pass.levelUniforms === scene.uniforms) return;
+    pass.levelUniforms = scene.uniforms;
+    const gl = this.gl;
+    gl.uniform1i(pass.u_levels, scene.levels.length);
+    gl.uniform1fv(pass.u_octave, scene.uniforms.octave);
+    gl.uniform1f(pass.u_lod_bias, scene.lodBias);
+    gl.uniform4iv(pass.u_level_anchor, scene.uniforms.anchor);
+    gl.uniform4fv(pass.u_level_map, scene.uniforms.map);
+    gl.uniform4iv(pass.u_level_window, scene.uniforms.window);
+  }
+
+  beginClaims(target) {
+    const gl = this.gl;
+    this.frame.claimTarget = target;
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilMask(0xff);
+    gl.clearStencil(0);
+    gl.clear(gl.STENCIL_BUFFER_BIT);
+    gl.stencilFunc(gl.EQUAL, 0, 0xff);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
+  }
+
   // Uniforms of the standalone paged data pass for a camera span of spanX × spanY.
   _beginPagedPass(pass, spanX, spanY) {
     const gl = this.gl;
@@ -249,9 +289,17 @@ export class PagedView {
 
   // Draw the scene at every world copy that meets `cull`, relative to the camera centre
   // (mx, my): one instanced draw whatever the number of tiles, levels or copies.
-  _drawPagedScene(pass, dataPass, mx, my, cull) {
+  drawScenesInView(pass, dataPass, mx, my, cull, now) {
     if (!this.drawsPaged) return false;
-    const gl = this.gl, origins = this.origins, scene = this.paged;
+    let flashing = false;
+    for (const scene of this.pagedScenes) {
+      flashing = this._drawSceneCopies(scene, pass, dataPass, mx, my, cull, now) || flashing;
+    }
+    return flashing;
+  }
+
+  _drawSceneCopies(scene, pass, dataPass, mx, my, cull, now) {
+    const gl = this.gl, origins = this.origins;
     const [ox, oy] = scene.origin, [left, bottom, right, top] = scene.bbox;
     origins.begin();
     if (oy + top < cull[1] || oy + bottom > cull[3]) return false;
@@ -264,17 +312,45 @@ export class PagedView {
     }
     origins.bind();
     gl.bindVertexArray(scene.geometry.vao);
+    let fade = 0;
     if (pass !== dataPass) {
       // The mesh overlay: the scene's tessellation, every row counted as arrived.
       gl.uniform2f(pass.u_size, scene.size[0], scene.size[1]);
       gl.uniform1f(pass.u_ready, scene.size[1]);
       gl.uniform1f(pass.u_cells, scene.cells);
-      gl.uniform3f(pass.u_strip, 0, 0, 0);
+      fade = scene.flash ? Math.max(0, 1 - (now - scene.flash.at) / 300) : 0;
+      gl.uniform3f(pass.u_strip, scene.flash?.y ?? 0, scene.flash?.end ?? 0, fade);
     } else {
+      this._bindScene(pass, scene);
       this.frame.scenesDrawn++;
     }
-    this.drawCopies(scene, origins.run(0), last - first + 1);
-    return false;
+    this.drawCopies(scene, origins.run(0), last - first + 1, pass);
+    return fade > 0;
+  }
+
+  frameLabels() {
+    const labels = [], bounds = this.drawBounds;
+    if (!bounds || !this.drawsPaged) return labels;
+    const size = this.pool.pageSize;
+    for (const page of this.pool.slots) {
+      if (!page || page.win < 0 || !page.ready) continue;
+      const scene = this.pagedScenes.find(s => s.group === page.group);
+      const level = scene?.levels.find(l => l.window === page.win);
+      if (!level) continue;
+      const center = [page.px, page.py].map((p, i) => {
+        const lo = p * size, hi = Math.min(lo + size, level.dims[i]);
+        return ((lo + hi) / 2 - level.anchor[i] - level.phase[i]) / level.scale[i];
+      });
+      const point = meshPixel(scene.mesh, scene.indices, scene.ni, ...center, true);
+      if (!point) continue;
+      const x = point[0] + scene.origin[0], y = point[1] + scene.origin[1];
+      if (y < bounds[1] || y > bounds[3]) continue;
+      const key = [page.group, level.ifd, page.px, page.py].join("/");
+      for (let k = Math.ceil((bounds[0] - x) / WORLD); x + k * WORLD <= bounds[2]; k++) {
+        labels.push({key, x: x + k * WORLD, y, rows: page.ready, h: page.rows});
+      }
+    }
+    return labels;
   }
 
   // Inspect the exact source value at the finest resident level (or the pinned
@@ -282,7 +358,21 @@ export class PagedView {
   // read back from the pool (the pool keeps no CPU copy). Null for RGBA8 layers.
   _pagedLookup(x, y) {
     if (!this.drawsPaged || this.isRgba || !(Math.abs(y) < CAP)) return null;
-    const scene = this.paged, [left, bottom, right, top] = scene.bbox;
+    let top = null;
+    for (const scene of this.pagedScenes) {
+      const hit = this._sceneLookup(scene, x, y);
+      if (hit && this.mosaicClaims) {
+        hit.scene = scene.index;
+        hit.sceneKey = this.installedSceneKeys?.[scene.index];
+      }
+      if (hit?.valid) return hit;
+      top ??= hit;
+    }
+    return top;
+  }
+
+  _sceneLookup(scene, x, y) {
+    const [left, bottom, right, top] = scene.bbox;
     const ly = y - scene.origin[1];
     if (ly < bottom || ly > top) return null;
     let lx = x - scene.origin[0];
@@ -297,7 +387,7 @@ export class PagedView {
       // The shader's float32 arithmetic: phi + s * q, then the integer anchor.
       const at = [0, 1].map((i) => Math.min(level.dims[i] - 1, Math.max(0,
         level.anchor[i] + Math.floor(f(level.phase[i] + f(level.scale[i] * f(q[i])))))));
-      const word = this.pool.read(level.ifd, at[0], at[1]);
+      const word = this.pool.read(level.ifd, at[0], at[1], scene.group);
       if (word === null) continue;
       const value = decodeR32ui(word), [tw, th] = level.tile;
       const tx = Math.floor(at[0] / tw), ty = Math.floor(at[1] / th);

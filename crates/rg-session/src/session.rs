@@ -267,7 +267,8 @@ impl Session {
             Err(error) => return vec![Event::Rejected { error }],
         };
         let e = &mut self.engine;
-        e.set_resident_analytics(options.resident_analytics);
+        e.set_page_readback(options.resident_analytics);
+        e.set_lut_opaque(options.lut_opaque);
         let display = |camera| rg_plan::PageCamera {
             camera,
             projection: options.projection,
@@ -311,7 +312,7 @@ impl Session {
                 histogram,
             } => e.submit_native_mosaic_with_pixels(
                 scenes,
-                camera,
+                display(camera),
                 program,
                 resident,
                 rg_exec::ResidentPixels {
@@ -454,18 +455,6 @@ impl Session {
                     u64::from(s.streaming),
                     self.engine.residency_overflows(),
                 ]))];
-            }
-            Cmd::MosaicDrawFlags(q) => {
-                let flags = self.is_latest(q).then(|| {
-                    let s = self.engine.native_stats();
-                    (u32::from(s.mosaic_needs_draw_floor) * crate::cmd::MOSAIC_NEEDS_DRAW_FLOOR)
-                        | (u32::from(s.mosaic_coarse_preview) * crate::cmd::MOSAIC_COARSE_PREVIEW)
-                });
-                return vec![Event::Reply(Reply::MosaicDrawFlags(flags))];
-            }
-            Cmd::DropMosaicTiles { query, tiles } => {
-                let accepted = self.engine.drop_mosaic_tiles(query, &tiles);
-                return vec![Event::Reply(Reply::DropMosaicTiles(accepted))];
             }
             Cmd::SupplyResidentAnalytics {
                 query,
@@ -631,7 +620,10 @@ impl Session {
                 Some(request) => PollRecord {
                     tag: PollTag::ResidentAnalytics,
                     query: self.query_hint(),
-                    payload: Payload::ResidentAnalytics(request),
+                    payload: match self.engine.analytics_address(request[0]) {
+                        Some(address) => Payload::PageAnalytics { request, address },
+                        None => Payload::ResidentAnalytics(request),
+                    },
                 },
                 None => PollRecord {
                     tag: PollTag::Yield,
@@ -664,6 +656,7 @@ impl Session {
                 query: self.query_hint(),
                 payload: Payload::CancelFetch { id: id.0 },
             },
+            Action::PlannedGeometry(_) => unreachable!("sessions enable the GPU residency ledger"),
             Action::NativeView(blob) => {
                 let len = blob.len() as u64;
                 let query = self.query_hint();
@@ -714,6 +707,7 @@ impl Session {
                     tag: PollTag::NativeStrip,
                     query: query.0,
                     payload: Payload::NativeStrip {
+                        group: self.engine.strip_group(query, tile_id),
                         tile_id,
                         ifd: u32::from(ifd),
                         tx,

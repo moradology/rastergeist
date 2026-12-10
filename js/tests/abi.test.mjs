@@ -163,7 +163,6 @@ test("engine QueryIds are disjoint across engines and mailboxes are query-scoped
   assert.notEqual(a.nativeStats(qa), null);
   assert.equal(a.nativeStats(qb), null, "another query's counters are never returned");
   assert.equal(a.residentStats(qb), null);
-  assert.equal(a.mosaicDrawFlags(qb), null);
   assert.deepEqual(a.completedTiles(qb, 8), []);
   assert.equal(a.view(qb).length, 0);
 });

@@ -125,6 +125,17 @@ export class InstanceOrigins {
     return (first - this.windowFirst) * INSTANCE_BYTES;
   }
 
+  /** Stage one df64 anchor for each consecutive group of world copies. */
+  uploadAnchors(first, count, stride) {
+    const anchors = Math.ceil(count / stride);
+    for (let i = 0; i < anchors; i++) {
+      const start = (first + i * stride) * INSTANCE_WORDS;
+      this.held.set(this.bits.subarray(start, start + INSTANCE_WORDS), i * INSTANCE_WORDS);
+    }
+    this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, this.held, 0, anchors * INSTANCE_WORDS);
+    this.windowCount = 0;
+  }
+
   dispose() {
     this.gl.deleteBuffer(this.buffer);
     this.buffer = null;

@@ -28,7 +28,7 @@ export function gpu(fault = {}) {
   const state = { live, bytes: 0, peak: 0, reads: 0, draws: 0, instances: 0, glCalls: 0, calls: {}, clears: 0, errors: 0,
     now: 0, load: 0, measureWork: true, taps: 24, drawCost: 0, uploads: 0, sample: null,
     uploadCost: 0, frame: 0, uploadFrames: [], shaded: 0, presents: 0, log: null, segments: 0 };
-  let unit = "TEXTURE0", fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
+  let unit = "TEXTURE0", rb, fb, prog, viewport = [0, 0, 1, 1], vao, tf, query, queryStart;
   let box = [0, 0, 0, 0];
   // Vertex array state (element buffer, attribute pointers, divisors) is per object.
   const defaultVao = { kind: "VertexArray", attributes: [] };
@@ -68,19 +68,20 @@ export function gpu(fault = {}) {
     }
     return INSTANCE_ATTRIBUTES.map((index) => {
       const a = vao.attributes[index];
-      assert.ok(a?.enabled && valid(a.buffer) && a.divisor === 1, "per-instance attribute " + index);
+      assert.ok(a?.enabled && valid(a.buffer) && a.divisor >= 1, "per-instance attribute " + index);
       return a;
     });
   }
   const gl = {
-    NO_ERROR: 0, getError: () => state.errors,
+    NO_ERROR: 0, OUT_OF_MEMORY: 0x505, getError() {const error=state.errors; state.errors=0; return error;},
     getParameter(key) {
       return ({ disjoint: !!fault.disjoint, MAX_TEXTURE_SIZE: fault.size ?? 4096, CURRENT_PROGRAM: prog, VIEWPORT: viewport,
         MAX_ARRAY_TEXTURE_LAYERS: fault.layers ?? 2048, MAX_3D_TEXTURE_SIZE: 2048, TEXTURE_BINDING_2D_ARRAY: arrays.get(unit),
         ACTIVE_TEXTURE: unit, TEXTURE_BINDING_2D: bindings.get(unit), VERTEX_ARRAY_BINDING: vao,
         ARRAY_BUFFER_BINDING: formats.get("ARRAY_BUFFER"), TRANSFORM_FEEDBACK_BINDING: tf,
         TRANSFORM_FEEDBACK_BUFFER_BINDING: formats.get("TRANSFORM_FEEDBACK_BUFFER"),
-        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb, SAMPLES: fault.samples ?? 0 })[key] ?? null;
+        DRAW_FRAMEBUFFER_BINDING: fb, READ_FRAMEBUFFER_BINDING: fb, SAMPLES: fault.samples ?? 0,
+        STENCIL_BITS: fault.stencilBits ?? 8 })[key] ?? null;
     },
     isContextLost: () => Boolean(fault.lost),
     getExtension: name => fault.timer && name === "EXT_disjoint_timer_query_webgl2"
@@ -135,7 +136,7 @@ export function gpu(fault = {}) {
       assert.ok(tex && tex.w === undefined, "texStorage3D needs a fresh bound array texture");
       assert.ok(depth <= (fault.layers ?? 2048) && Math.max(w, h) <= (fault.size ?? 4096), "pool within the device limits");
       // `state.failPool`: the driver refuses the allocation.
-      if (state.failPool) throw Error("mock GL: out of memory allocating the page pool");
+      if (state.failPool) {state.errors=0x505; return;}
       state.textures = (state.textures ?? 0) + 1;
       allocate(tex, w * h * depth * 4);
       Object.assign(tex, { w, h, depth, fmt });
@@ -199,6 +200,7 @@ export function gpu(fault = {}) {
       attribute(index).divisor = divisor;
     },
     bufferData(target, data) {
+      state.now += state.bufferCost ?? 0;
       const buf = bound(target);
       allocate(buf, data.byteLength ?? data);
       buf.uploads = (buf.uploads ?? 0) + 1;
@@ -212,6 +214,15 @@ export function gpu(fault = {}) {
       store.set(bytes, at);
     },
     bindVertexArray(o) { vao = valid(o); state.log?.push({ op: "bindVertexArray", vao: o }); },
+    bindRenderbuffer(_, r) { rb = valid(r); },
+    renderbufferStorage(_, format, width, height) {
+      assert.equal(format, "DEPTH24_STENCIL8");
+      allocate(rb, width * height * 4);
+    },
+    framebufferRenderbuffer(_, attachment, target, r) {
+      assert.equal(attachment, "DEPTH_STENCIL_ATTACHMENT");
+      valid(fb).stencil = valid(r);
+    },
     bindFramebuffer(_, f) { fb = valid(f); },
     framebufferTexture2D(_, attachment, target, tex) { valid(fb).attachment = valid(tex); },
     framebufferTextureLayer(_, attachment, tex, level, layer) { Object.assign(valid(fb), { attachment: valid(tex), layer }); },
@@ -264,7 +275,11 @@ export function gpu(fault = {}) {
       state.reads++;
       // One texel of the pool layer attached for value inspection, or the probe's pixel.
       const image = fb.attachment.image;
-      if (format === "RGBA_INTEGER") dest.set([image[(fb.layer * fb.attachment.h + y) * fb.attachment.w + x], 0, 0, 1]);
+      if (format === "RGBA_INTEGER") {
+        for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+          dest.set([image[(fb.layer * fb.attachment.h + y + j) * fb.attachment.w + x + i], 0, 0, 1], 4 * (j * w + i));
+        }
+      }
       else dest.set(image);
     },
     // The df64 probe: one point through the instanced attribute path into transform
@@ -314,14 +329,14 @@ export function gpu(fault = {}) {
       // decoded interior texel as an independent nearest-sample control.
       const [, , w, h] = region();
       state.shaded += w * h * instances;
-      record("draw", { tile: tex, band: uniforms.get("u_band"), vao, vertices, origins });
+      record("draw", { tile: tex, vao, vertices, origins });
       const cost = instances * state.load * w * h / (192*192) * (0.6 + 0.4*state.taps/24);
       if (state.measureWork) state.now += cost;
       state.drawCost += cost;
       if (tex.image) state.sample = new Float32Array(Uint32Array.of(tex.image[tex.w+1] ^ 0x7f800000).buffer)[0];
     },
   };
-  for (const kind of ["Shader", "Program", "Texture", "Buffer", "VertexArray", "TransformFeedback", "Framebuffer", "Query"]) {
+  for (const kind of ["Shader", "Program", "Texture", "Buffer", "VertexArray", "TransformFeedback", "Framebuffer", "Renderbuffer", "Query"]) {
     gl["create"+kind] = () => { const obj = { kind, bytes: 0 }; live.add(obj); return obj; };
     gl["delete"+kind] = obj => {
       if (obj == null) return;
@@ -354,48 +369,4 @@ export function gpu(fault = {}) {
     };
   } });
   return state;
-}
-
-// Mosaic manifest v3 ([magic, version] + the single-view header, then 88 B records ending with
-// the painter scene and the gutter owner band ([x, y], default uncapped); `corners` are positions
-// relative to the f64 `origin`, which equal pixel coordinates by default) behind a Manifest v3 command
-// header, as Rust's residency ledger emits it. Each record is ALLOCated unless `alloc: false`
-// (the tile already holds a texture); `group` (default: the scene) names its binding group;
-// `resume: rows` adds a RESUME command keeping that many rows of an incomplete texture.
-// `evict` lists `[group, ifd, tx, ty]` tiles the ledger releases first. Sequence numbers only
-// increase (gaps are allowed).
-let mosaicSeq = 0;
-export function mosaicManifest(records, size = 4, { evict = [] } = {}) {
-  const nv = 4, ni = 6, vertices = 32 + 88*records.length;
-  const bytes = new Uint8Array(vertices + records.length*(nv*24+ni*2));
-  const dv = new DataView(bytes.buffer), word = (p, n) => dv.setUint32(p, n, true);
-  word(0, 0x52474d32); word(4, 3); word(8, records.length); word(12, 1); word(28, records.length*nv);
-  records.forEach(({ scene, tx = 0, level = 0, corners, origin = [0, 0], band = [0, 0] }, i) => {
-    const p = 32+88*i;
-    word(p, i); word(p+8, tx); word(p+16, size); word(p+20, size);
-    dv.setFloat64(p+24, origin[0], true); dv.setFloat64(p+32, origin[1], true);
-    word(p+40, i*nv); word(p+44, nv); word(p+48, i*ni); word(p+52, ni);
-    const uv = [[0,0],[size,0],[0,size],[size,size]];
-    const positions = corners ?? uv;
-    const xs = positions.map(([x]) => x), ys = positions.map(([,y]) => y);
-    [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].forEach((v, j) => dv.setFloat32(p+56+4*j, v, true));
-    word(p+72, level); word(p+76, 1); word(p+80, scene); word(p+84, band[0] | band[1] << 16);
-    positions.forEach(([x, y], k) => {
-      const v = vertices + 24*(i*nv+k);
-      dv.setFloat32(v, x, true); dv.setFloat32(v+4, y, true);
-      dv.setFloat32(v+16, uv[k][0], true); dv.setFloat32(v+20, uv[k][1], true);
-    });
-    // Tile-local indices of the one-cell row-major grid, as rg-mesh packs them.
-    [0, 1, 3, 0, 3, 2].forEach((index, k) => dv.setUint16(vertices + 24*nv*records.length + 2*(i*ni+k), index, true));
-  });
-  const commands = evict.map(([group, ifd, tx, ty]) => [2, group, ifd, tx, ty]);
-  records.forEach(({ scene, group = scene, alloc = true, resume = 0 }, i) => {
-    if (alloc) commands.push([4, i, group, 0, 0]);
-    if (resume) commands.push([5, i, resume, 0, 0]);
-  });
-  const head = new Uint32Array([0x52474d33, ++mosaicSeq, commands.length, ...commands.flat()]);
-  const out = new Uint8Array(head.byteLength + bytes.byteLength);
-  out.set(new Uint8Array(head.buffer));
-  out.set(bytes, head.byteLength);
-  return out;
 }

@@ -573,7 +573,7 @@ fn stress_partial_cap_clip_and_wholly_outside_zero_block_gets() {
         let stats = net
             .drive(&mut engine, |_, a| {
                 assert!(
-                    matches!(a, Action::NativeView(_)),
+                    matches!(a, Action::PlannedGeometry(_)),
                     "{name}: unexpected non-empty action {a:?}"
                 );
                 Ok(())
