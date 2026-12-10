@@ -19,6 +19,38 @@ pub enum RowView<'a> {
     },
 }
 
+/// A borrowed run of pixels from one logical band. Selecting a plane in
+/// plane-major storage yields consecutive samples; interleaved bands retain
+/// their native stride. Both feed the same numeric and validity kernels.
+#[derive(Clone, Copy)]
+pub struct BandSamples<'a> {
+    pub bytes: &'a [u8],
+    pub stride: u16,
+    pub plane: u16,
+}
+impl<'a> BandSamples<'a> {
+    #[inline]
+    pub fn byte_offset(self, pixel: usize, bytes_per_sample: usize) -> usize {
+        (pixel * usize::from(self.stride) + usize::from(self.plane)) * bytes_per_sample
+    }
+
+    pub fn view(
+        self,
+        sample_type: SampleType,
+        byte_order: ByteOrder,
+        nodata: Option<f64>,
+    ) -> RowView<'a> {
+        RowView::Raw {
+            bytes: self.bytes,
+            sample_type,
+            byte_order,
+            samples_per_pixel: self.stride,
+            band_offset: self.plane,
+            nodata,
+        }
+    }
+}
+
 // A rounded f64 sentinel can accidentally match a different, valid f32 sample.
 #[inline]
 pub(crate) fn exact_f32(value: f64) -> Option<f32> {

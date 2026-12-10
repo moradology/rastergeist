@@ -664,6 +664,7 @@ fn run_scenario_with(
                 source,
                 offset,
                 len,
+                ..
             } => {
                 link.enqueue(id, source, offset, len);
             }
@@ -749,7 +750,9 @@ fn run_scenario_with(
             Action::Idle => assert!(link.step_one(&mut engine).unwrap(), "deadlock in {name}"),
             Action::ProvisionalStretch { .. } | Action::Yield => continue,
             Action::Failed { err, .. } => panic!("{name}: {err}"),
-            Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => unreachable!(),
+            Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+                unreachable!()
+            }
         }
     }
     let scenes: BTreeSet<_> = tiles.values().map(|t| t.scene).collect();

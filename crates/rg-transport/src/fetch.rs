@@ -167,6 +167,7 @@ pub enum OwnerChange {
 
 #[derive(Debug, Clone)]
 pub struct Fetch {
+    pub object: rg_core::ObjectId,
     pub source: SourceId,
     pub range: Range<u64>,
     /// Absolute offset of the next byte expected.
@@ -179,6 +180,7 @@ impl Fetch {
     pub fn metadata(source: SourceId, range: Range<u64>) -> Self {
         let cap = (range.end - range.start) as usize;
         Self {
+            object: rg_core::ObjectId::ROOT,
             source,
             cursor: range.start,
             range,
@@ -187,6 +189,13 @@ impl Fetch {
                 buf: Vec::with_capacity(cap),
             },
         }
+    }
+
+    pub fn object_metadata(source: SourceId, object: rg_core::ObjectId, range: Range<u64>) -> Self {
+        let mut fetch = Self::metadata(source, range.start..range.start);
+        fetch.object = object;
+        fetch.range = range;
+        fetch
     }
 
     pub fn blocks(
@@ -198,6 +207,7 @@ impl Fetch {
     ) -> Self {
         let owner = Self::normalized(owner, range.start, range.end);
         Self {
+            object: blocks.first().map_or(rg_core::ObjectId::ROOT, |b| b.object),
             source,
             cursor: range.start,
             range,
@@ -811,6 +821,7 @@ mod tests {
 
     fn blk(idx: u32, offset: u64, len: u32) -> CoalescedBlock {
         CoalescedBlock {
+            object: rg_core::ObjectId::ROOT,
             key: BlockKey {
                 source: S,
                 ifd: 0,

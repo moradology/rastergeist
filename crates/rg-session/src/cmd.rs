@@ -91,7 +91,7 @@ pub enum Reply {
     Limits(crate::Limits),
     SourceBounds(Option<[f64; 6]>),
     /// Live counters of the latest submitted query; `None` for any other `QueryId`.
-    NativeStats(Option<[u64; 12]>),
+    NativeStats(Option<[u64; 13]>),
     /// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled,
     /// partial_refetches]` of a completed run, or `None` before `Done`.
     EarlyStop(Option<[u64; 6]>),

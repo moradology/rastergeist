@@ -594,6 +594,7 @@ function liveCounters() {
     error: s[9] / 1e6,
     firstBytes: s[10],
     blockLen: s[11],
+    missing_shards: s[12] ?? 0,
     resident: 0,
     // Manifest v4 executor and page pool counters (null unless this worker's renderer is paged).
     paged: isLocal() && native.pagedEnabled ? native.pagedStats : null,
@@ -2397,8 +2398,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const href = new URL(url, self.location.href);
     href.hash = "";
     const started = performance.now();
+    const head = len === 0n;
     const pending = fetch(href, {
-      headers: { Range: `bytes=${offset}-${offset + len - 1n}` },
+      method: head ? "HEAD" : "GET",
+      headers: head ? {} : { Range: `bytes=${offset}-${offset + len - 1n}` },
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
     });
@@ -2420,6 +2423,12 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     }
 
     current.pump?.(); // Headers can release sibling ranges while the first body streams.
+    if (head || resp.status === 404) {
+      await resp.body?.cancel();
+      abi.fetchEnd(fetchId, true);
+      current.pump?.();
+      return;
+    }
     const reader = resp.body.getReader();
     while (!stale()) {
       // The idle deadline covers only this network wait.

@@ -19,6 +19,10 @@ cogzilla-raster.workspace = true
 cogzilla-proj.workspace = true
 
 [dev-dependencies]
+cogzilla-tiff = { workspace = true, features = ["test-util"] }
+flate2.workspace = true
+ruzstd.workspace = true
+serde_json = "1"
 rg-index = { path = "../rg-index" }
 rg-wasm.workspace = true
 rg-session.workspace = true

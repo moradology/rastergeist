@@ -678,6 +678,7 @@ impl Engine {
     }
 
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
+        self.zarr.remove(source);
         if self.sources.install(source, index) {
             self.source_replaced(source);
         }

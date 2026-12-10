@@ -849,6 +849,7 @@ fn fetch(engine: &mut Engine) -> (FetchId, SourceId, std::ops::Range<usize>) {
         source,
         offset,
         len,
+        ..
     } = action
     else {
         panic!("expected GET: {action:?}")

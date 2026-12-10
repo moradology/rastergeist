@@ -11,6 +11,8 @@ fn spec(compression: Compression, width: u32, height: u32) -> BlockSpec {
         height,
         compression,
         sample_type: SampleType::Uint8,
+        layout: crate::SampleLayout::Interleaved { spp: 1 },
+        zarr_codec: None,
         samples_per_pixel: 1,
         planar_config: PlanarConfig::Chunky,
         predictor: Predictor::None,
@@ -141,6 +143,10 @@ fn chunk_parity_across_predictors_orders_and_channels() {
                         predictor,
                         sample_type,
                         byte_order,
+                        layout: crate::SampleLayout::Interleaved {
+                            spp: samples_per_pixel,
+                        },
+                        zarr_codec: None,
                         samples_per_pixel,
                         ..spec(codec, 113, 19)
                     };
@@ -472,6 +478,8 @@ fn zstd_raw_and_rle_blocks_publish_immediately() {
 #[test]
 fn unrepresentable_block_dimensions_are_rejected_before_decoding() {
     let huge = BlockSpec {
+        layout: crate::SampleLayout::Interleaved { spp: u16::MAX },
+        zarr_codec: None,
         samples_per_pixel: u16::MAX,
         ..spec(Compression::Lzw, u32::MAX, u32::MAX)
     };

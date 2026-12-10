@@ -7,7 +7,7 @@ use cogzilla_tiff::{CogIndex, TileLocation};
 use rg_core::mercator::WORLD;
 use rg_core::{BlockKey, F32Reg, Mask, PixelFormat, QueryId, SourceId, Summary, r32ui};
 use rg_expr::{Expr, Program};
-use rg_format::tile_block_index;
+use rg_format::source::geometry_tile_block_index;
 use rg_georef::{IfdChoice, InputBinding, source_point_to_pixel};
 pub use rg_georef::{SourceBounds3857, footprint_3857};
 use rg_kernel::{Frame, ResampleMode, RowView, decode_sample_f64, pack_rgb_rgba8};
@@ -102,7 +102,7 @@ fn locate(
     let (tw, th) = (ifd.tile_width.max(1), ifd.tile_height.max(1));
     let (tx, ty) = (px / tw, py / th);
     let block = if binding.band < ifd.samples_per_pixel {
-        match tile_block_index(ifd, tx, ty, binding.band) {
+        match geometry_tile_block_index(ifd, tx, ty, binding.band) {
             Some((block_idx, TileLocation::Data { .. })) => {
                 let band_offset = match ifd.planar_config {
                     PlanarConfig::Chunky => binding.band,
@@ -149,6 +149,7 @@ fn lane0(frame: &Frame, reg: usize) -> Option<f32> {
 #[allow(clippy::too_many_arguments)]
 fn inspect(
     sources: &crate::sources::SourceTable,
+    zarr: &crate::zarr::ZarrSources,
     blocks: &impl BlockRows,
     frame: &mut Frame,
     inputs: &[InputBinding],
@@ -201,6 +202,14 @@ fn inspect(
                     .and_then(|(crs, (sx, sy))| locate(cog, crs, b, idx, *sx, *sy)),
             );
         }
+        for (binding, loc) in inputs.iter().zip(&mut locs) {
+            if let Some(index) = zarr.ready.get(&binding.source)
+                && let Some((key, _, _, plane)) = loc.as_mut().and_then(|l| l.block.as_mut())
+            {
+                key.block_idx = index.physical_block(key.ifd, key.block_idx)?;
+                *plane = index.plane_for(key.ifd, binding.band)?;
+            }
+        }
         if !locs.iter().flatten().all(|l| resident(blocks, l)) {
             continue 'level;
         }
@@ -217,20 +226,14 @@ fn inspect(
             };
             let spec = blocks.spec(&key);
             let bps = spec.bytes_per_sample();
-            let off = col as usize * usize::from(spec.samples_per_pixel) * bps;
-            let bytes = &blocks.row_bytes(&key, row)[off..];
+            let mut band = blocks.plane_rows(&key, row..row + 1, band_offset, spec);
+            let off = col as usize * usize::from(band.stride) * bps;
+            band.bytes = &band.bytes[off..];
             if i == 0 {
-                let s = usize::from(band_offset) * bps;
-                raw = decode_sample_f64(&bytes[s..s + bps], spec.sample_type, spec.byte_order);
+                let s = band.byte_offset(0, bps);
+                raw = decode_sample_f64(&band.bytes[s..s + bps], spec.sample_type, spec.byte_order);
             }
-            views[i] = RowView::Raw {
-                bytes,
-                sample_type: spec.sample_type,
-                byte_order: spec.byte_order,
-                samples_per_pixel: spec.samples_per_pixel,
-                band_offset,
-                nodata: spec.nodata,
-            };
+            views[i] = band.view(spec.sample_type, spec.byte_order, spec.nodata);
         }
         let mut hit = PointInspection {
             valid: false,
@@ -340,6 +343,7 @@ impl Engine {
         for (scene, inputs) in groups.iter().enumerate().rev() {
             let Some(mut hit) = inspect(
                 &self.sources,
+                &self.zarr,
                 &self.blocks,
                 &mut self.frame,
                 inputs,

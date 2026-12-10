@@ -23,6 +23,7 @@ mod coalescing_tests;
 /// One physical block slice inside a coalesced HTTP byte-range fetch.
 #[derive(Debug, Clone, Copy)]
 pub struct CoalescedBlock {
+    pub object: rg_core::ObjectId,
     pub key: BlockKey,
     pub offset: u64,
     pub len: u32,
@@ -32,6 +33,7 @@ pub struct CoalescedBlock {
 /// from the same source. Gap bytes between blocks are streamed through and discarded in O(1).
 #[derive(Debug, Clone)]
 pub struct CoalescedRange {
+    pub object: rg_core::ObjectId,
     pub source: SourceId,
     pub start: u64,
     pub end: u64,
@@ -64,14 +66,22 @@ pub fn coalesce_block_ranges_where(
         return Vec::new();
     }
     // Process the outer block first even when a shorter alias has the smaller key.
-    reqs.sort_unstable_by_key(|r| (r.key.source, r.offset, std::cmp::Reverse(r.len), r.key));
+    reqs.sort_unstable_by_key(|r| {
+        (
+            r.key.source,
+            r.object,
+            r.offset,
+            std::cmp::Reverse(r.len),
+            r.key,
+        )
+    });
 
     let mut spans: Vec<CoalescedRange> = Vec::with_capacity(reqs.len());
     let mut gap_bytes: u64 = 0;
     for r in reqs {
         let r_end = r.offset.saturating_add(r.len as u64);
         if let Some(last) = spans.last_mut() {
-            if last.source == r.key.source {
+            if last.source == r.key.source && last.object == r.object {
                 let new_end = last.end.max(r_end);
                 let contained = r.offset >= last.start && r_end <= last.end;
                 let total_gap = gap_bytes.saturating_add(r.offset.saturating_sub(last.end));
@@ -92,6 +102,7 @@ pub fn coalesce_block_ranges_where(
         gap_bytes = 0;
         spans.push(CoalescedRange {
             source: r.key.source,
+            object: r.object,
             start: r.offset,
             end: r_end,
             blocks: vec![r],

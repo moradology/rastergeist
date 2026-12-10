@@ -280,6 +280,7 @@ dependencies = [
  "flate2",
  "rg-core",
  "ruzstd",
+ "serde_json",
  "thiserror",
  "twox-hash",
  "weezl",
@@ -389,6 +390,7 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "flate2",
  "rg-core",
  "rg-decode",
  "rg-exec",
@@ -400,6 +402,8 @@ dependencies = [
  "rg-plan",
  "rg-session",
  "rg-wasm",
+ "ruzstd",
+ "serde_json",
 ]
 
 [[package]]

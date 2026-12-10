@@ -30,6 +30,8 @@ fn decoder(reuse: bool) -> StreamBlockDecoder {
         width: 1,
         height: 1,
         sample_type: SampleType::Uint8,
+        layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+        zarr_codec: None,
         samples_per_pixel: 1,
         planar_config: PlanarConfig::Chunky,
         compression: Compression::Zstd,

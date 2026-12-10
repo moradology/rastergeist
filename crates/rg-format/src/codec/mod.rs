@@ -2,6 +2,7 @@ mod deflate;
 mod jpeg;
 mod lzw;
 mod raw;
+mod zarr;
 mod zstd;
 
 use deflate::DeflateDecoder;
@@ -42,6 +43,7 @@ pub(crate) trait BlockCodec {
 }
 
 enum Codec {
+    Zarr(Box<zarr::ZarrDecoder>),
     Uncompressed(UncompressedDecoder),
     Deflate(DeflateDecoder),
     Zstd(ZstdDecoder),
@@ -105,21 +107,28 @@ impl StreamBlockDecoder {
             predictor: spec.predictor,
             sample_type: spec.sample_type,
         };
-        let codec = match spec.compression {
-            Compression::None => Codec::Uncompressed(UncompressedDecoder),
-            Compression::Deflate => Codec::Deflate(DeflateDecoder::new()),
-            Compression::Zstd => Codec::Zstd(ZstdDecoder::new()),
-            Compression::Lzw => Codec::Lzw(LzwBlockDecoder::new()),
-            Compression::Jpeg => {
-                if spec.sample_type != SampleType::Uint8
-                    || !matches!(spec.samples_per_pixel, 1 | 3 | 4)
-                    || spec.predictor != Predictor::None
-                {
-                    return Err(unsupported());
-                }
-                Codec::Jpeg(JpegBlockDecoder::new(jpeg_tables))
+        let codec = if let Some(chunk) = spec.zarr_codec {
+            if mode != SinkMode::Full {
+                return Err(FormatError::InvalidWindow);
             }
-            _ => return Err(unsupported()),
+            Codec::Zarr(Box::new(zarr::ZarrDecoder::new(chunk)?))
+        } else {
+            match spec.compression {
+                Compression::None => Codec::Uncompressed(UncompressedDecoder),
+                Compression::Deflate => Codec::Deflate(DeflateDecoder::new()),
+                Compression::Zstd => Codec::Zstd(ZstdDecoder::new()),
+                Compression::Lzw => Codec::Lzw(LzwBlockDecoder::new()),
+                Compression::Jpeg => {
+                    if spec.sample_type != SampleType::Uint8
+                        || !matches!(spec.samples_per_pixel, 1 | 3 | 4)
+                        || spec.predictor != Predictor::None
+                    {
+                        return Err(unsupported());
+                    }
+                    Codec::Jpeg(JpegBlockDecoder::new(jpeg_tables))
+                }
+                _ => return Err(unsupported()),
+            }
         };
         let mut decoder = Self {
             sink,
@@ -135,7 +144,7 @@ impl StreamBlockDecoder {
     /// `>= spec.height`, decodes the whole block. JPEG blocks decode whole tiles at
     /// `finish` and ignore the horizon.
     pub fn with_stop_row(mut self, stop_row: Option<u32>) -> Self {
-        if !matches!(self.codec, Codec::Jpeg(_)) {
+        if !matches!(self.codec, Codec::Jpeg(_) | Codec::Zarr(_)) {
             debug_assert_eq!(
                 self.sink.written(),
                 0,
@@ -210,6 +219,7 @@ impl StreamBlockDecoder {
         }
         self.step(|codec, sink| {
             match codec {
+                Codec::Zarr(c) => c.push(input, sink),
                 Codec::Uncompressed(c) => c.push(input, sink),
                 Codec::Deflate(c) => c.push(input, sink),
                 Codec::Zstd(c) => c.push(input, sink),
@@ -218,6 +228,7 @@ impl StreamBlockDecoder {
             }?;
             Ok(sink.watermark())
         })
+        .map(|_| self.watermark())
     }
 
     /// Consume a prefix of input without overwriting any unacknowledged rows.
@@ -232,6 +243,7 @@ impl StreamBlockDecoder {
                 return Ok(0);
             }
             match codec {
+                Codec::Zarr(c) => c.push(input, sink).map(|()| input.len()),
                 Codec::Uncompressed(c) => {
                     let n = sink.spare().len().min(input.len());
                     c.push(&input[..n], sink)?;
@@ -261,7 +273,8 @@ impl StreamBlockDecoder {
 
     /// All complete rows currently addressable in one borrowed slice.
     pub fn exportable_rows(&self) -> std::ops::Range<u32> {
-        self.sink.exportable_rows()
+        let rows = self.sink.exportable_rows();
+        rows.start..rows.end.min(self.watermark())
     }
 
     /// Gate zune coefficient and scanline allocations on the geometry reserved by
@@ -301,6 +314,7 @@ impl StreamBlockDecoder {
         }
         self.step(|codec, sink| {
             match codec {
+                Codec::Zarr(c) => c.finish(sink),
                 Codec::Uncompressed(c) => c.finish(sink),
                 Codec::Deflate(c) => c.finish(sink),
                 Codec::Zstd(c) => c.finish(sink),
@@ -336,7 +350,19 @@ impl StreamBlockDecoder {
 
     #[inline]
     pub fn watermark(&self) -> u32 {
-        self.sink.watermark()
+        let spec = self.sink.spec();
+        if self.state != Lifecycle::Finished
+            && spec.zarr_codec.is_some_and(|c| c.has_crc32c())
+        {
+            return 0;
+        }
+        self.sink.complete_spatial_rows()
+    }
+
+    /// Published rows from one selected plane, in native byte order.
+    pub fn plane_rows_bytes(&self, plane: u16, rows: std::ops::Range<u32>) -> &[u8] {
+        assert!(rows.end <= self.watermark());
+        self.sink.plane_rows(plane, rows)
     }
 
     #[inline]
@@ -353,6 +379,7 @@ impl StreamBlockDecoder {
     /// Borrow consecutive complete rows from a partially decoded block.
     #[inline]
     pub fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
+        assert!(rows.end <= self.watermark(), "rows have not been published");
         self.sink.rows(rows)
     }
 }

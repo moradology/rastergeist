@@ -410,6 +410,8 @@ mod jpeg_tests {
             width: 16,
             height: 16,
             sample_type: SampleType::Uint8,
+            layout: crate::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::Jpeg,
@@ -445,6 +447,8 @@ mod jpeg_tests {
             width: 16,
             height: 16,
             sample_type: SampleType::Uint8,
+            layout: crate::SampleLayout::Interleaved { spp: 3 },
+            zarr_codec: None,
             samples_per_pixel: 3,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::Jpeg,
@@ -478,6 +482,8 @@ mod jpeg_tests {
         let (standalone, tables, abbreviated) = make_dc_jpeg(16, 8, &[21, 123, 235]);
         let spec = BlockSpec {
             height: 8,
+            layout: crate::SampleLayout::Interleaved { spp: 3 },
+            zarr_codec: None,
             samples_per_pixel: 3,
             photometric: 2,
             ..gray_spec(16)
@@ -572,6 +578,8 @@ mod jpeg_tests {
             width: side,
             height: side,
             sample_type: SampleType::Uint8,
+            layout: crate::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::Jpeg,

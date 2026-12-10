@@ -1141,7 +1141,10 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
         Reply::NativeStats(s) => record(
             out,
             EV_NATIVE_STATS,
-            &s.map_or(vec![], |s| s.iter().flat_map(|x| x.to_le_bytes()).collect()),
+            &s.map_or(vec![], |s| {
+                let n = if s[12] == 0 { 12 } else { 13 };
+                s[..n].iter().flat_map(|x| x.to_le_bytes()).collect()
+            }),
         ),
         Reply::EarlyStop(s) => record(
             out,

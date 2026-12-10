@@ -130,6 +130,14 @@ impl BlockDescriptor {
     }
 
     fn validate(&self) -> Result<(), DescError> {
+        if self.spec.zarr_codec.is_some()
+            || !matches!(
+                self.spec.layout,
+                rg_format::SampleLayout::Interleaved { .. }
+            )
+        {
+            return Err(DescError("local chunk codec"));
+        }
         if self.len == 0
             || self.spec.width == 0
             || self.spec.height == 0
@@ -347,6 +355,10 @@ impl FetchDescriptor {
                 width,
                 height,
                 sample_type,
+                layout: rg_format::SampleLayout::Interleaved {
+                    spp: samples_per_pixel,
+                },
+                zarr_codec: None,
                 samples_per_pixel,
                 planar_config,
                 compression,

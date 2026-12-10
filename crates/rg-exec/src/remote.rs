@@ -301,6 +301,7 @@ impl Engine {
             run.units.wait_for_replay(pos);
         }
         let block = CoalescedBlock {
+            object: pb.object,
             key,
             offset: pb.offset,
             len: pb.compressed_len,
@@ -333,6 +334,7 @@ impl Engine {
             q.stats.blocks_fetched += 1;
         }
         self.planned_ranges.push_front(CoalescedRange {
+            object: block.object,
             source: key.source,
             start: block.offset,
             end: block.offset + u64::from(block.len),

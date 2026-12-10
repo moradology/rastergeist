@@ -542,6 +542,8 @@ mod tests {
             width: 1,
             height: 1,
             sample_type: SampleType::Uint8,
+            layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+            zarr_codec: None,
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::None,
@@ -590,6 +592,7 @@ mod tests {
             SourceId(1),
             0..10,
             vec![rg_transport::CoalescedBlock {
+                object: rg_core::ObjectId::ROOT,
                 key,
                 offset: 0,
                 len: 10,
@@ -680,6 +683,7 @@ mod tests {
                     .fetches
                     .insert(FetchId(3), feeder(block_key(5), FetchOwner::Foreground));
                 engine.pending_actions.push_back(Action::Fetch {
+                    object: rg_core::ObjectId::ROOT,
                     id: FetchId(3),
                     source: SourceId(1),
                     offset: 0,

@@ -46,6 +46,14 @@ impl Registry {
         id
     }
 
+    /// Intern a transport URL independently of the parent source's block identity.
+    pub(crate) fn object(&mut self, source: SourceId, key: &str) -> Option<SourceId> {
+        let base = self.url(source)?;
+        let (path, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+        let url = format!("{}/{}{}", path.trim_end_matches('/'), key, suffix);
+        Some(self.source(&url, ""))
+    }
+
     pub fn url(&self, source: SourceId) -> Option<&str> {
         self.urls.get(&source.0).map(String::as_str)
     }
@@ -56,4 +64,13 @@ impl Registry {
         let next = self.origins.len() as u32 + 1;
         *self.origins.entry(origin.to_owned()).or_insert(next)
     }
+}
+
+pub(crate) fn zarr_base(url: &str) -> String {
+    let (path, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+    let path = path.trim_end_matches('/');
+    format!(
+        "{}{suffix}",
+        path.strip_suffix("/zarr.json").unwrap_or(path)
+    )
 }

@@ -45,6 +45,7 @@ use query::{
 mod block_stats;
 mod coverage;
 mod sources;
+mod zarr;
 use coverage::ValidityCache;
 pub use sources::{IndexOrigin, InstallStatus, PackTrust};
 mod band_pool;
@@ -202,6 +203,7 @@ pub struct QueryStats {
     pub native: NativeStats,
     pub decode_paths: DecodePaths,
     pub issued_block_bytes: u64,
+    pub missing_shards: u64,
     pub bytes_ingested_metadata: u64,
     pub bytes_ingested_blocks: u64,
     /// Late or duplicate row transfers ignored during this query.
@@ -286,6 +288,7 @@ pub enum Action {
         bytes: Vec<u8>,
     },
     Fetch {
+        object: rg_core::ObjectId,
         id: FetchId,
         source: SourceId,
         offset: u64,
@@ -363,6 +366,7 @@ pub struct Engine {
 
     /// Engine-wide metadata cache & sparse parsers.
     sources: sources::SourceTable,
+    zarr: zarr::ZarrSources,
 
     /// Engine-wide decoded block cache + arena accounting + reusable buffer pools.
     blocks: BlockStore,
@@ -427,6 +431,7 @@ impl Engine {
             next_frag_token: 1,
             tick: 0,
             sources: sources::SourceTable::default(),
+            zarr: Default::default(),
             blocks: BTreeMap::new(),
             decoder_generation: 0,
             clock_ms: None,
@@ -790,6 +795,9 @@ impl Engine {
         let Some(source) = self.fetches.get(&id).map(Fetch::source) else {
             return Ok(());
         };
+        if self.zarr.contains(source) {
+            return self.zarr_response_begin(id, source, meta);
+        }
         match self.sources.pin_validator(source, meta) {
             sources::PinOutcome::PackStale => {
                 self.retry_stale_pack(source);
@@ -874,6 +882,24 @@ impl Engine {
                 "packed source requires response headers before bytes".into(),
             ));
         }
+        if let Some(f) = self
+            .fetches
+            .get(&id)
+            .filter(|f| self.zarr.contains(f.source))
+        {
+            if f.phase != rg_transport::FetchPhase::Streaming {
+                return Err(ExecError::RangeContract(
+                    id,
+                    "Zarr source requires response headers before bytes".into(),
+                ));
+            }
+            if f.is_metadata() && f.cursor.saturating_add(chunk.len() as u64) > f.range.end {
+                return Err(ExecError::RangeContract(
+                    id,
+                    "Zarr metadata exceeds its requested extent".into(),
+                ));
+            }
+        }
         self.network.ingest(id, chunk.len());
         if self.fetches.get(&id).is_some_and(Fetch::is_metadata) {
             let ingest = self
@@ -932,10 +958,19 @@ impl Engine {
             source,
             range,
             body: FetchBody::Metadata { buf },
+            object,
             ..
         }) = self.fetches.remove(&id)
         {
-            self.sources.push_chunk(source, range.start, buf);
+            if self.zarr.contains(source) {
+                if let Err(e) = self.finish_zarr_metadata(source, object, range, buf)
+                    && let Some(q) = &mut self.query
+                {
+                    q.fail(e);
+                }
+            } else {
+                self.sources.push_chunk(source, range.start, buf);
+            }
         }
     }
 
@@ -1058,6 +1093,11 @@ impl Engine {
             return self.dispatch_only();
         }
 
+        let waiting_for_zarr = match self.poll_zarr_metadata() {
+            Some(Action::Idle) => true,
+            Some(action) => return action,
+            None => false,
+        };
         // Phase 1: Sans-IO sparse metadata discovery.
         if self.sources.any_poll_needed() {
             for source in self.sources.poll_needed_ids() {
@@ -1104,6 +1144,7 @@ impl Engine {
                 self.fetches
                     .insert(id, Fetch::metadata(source, offset..offset + len));
                 self.pending_actions.push_back(Action::Fetch {
+                    object: rg_core::ObjectId::ROOT,
                     id,
                     source,
                     offset,
@@ -1114,7 +1155,10 @@ impl Engine {
             return Action::Idle;
         }
 
-        if self.fetches.values().any(Fetch::is_metadata) {
+        if waiting_for_zarr || self.fetches.values().any(Fetch::is_metadata) {
+            if let Some(action) = self.poll_zarr_pages() {
+                return action;
+            }
             return Action::Idle;
         }
 
@@ -1229,6 +1273,9 @@ impl Engine {
             return Action::Yield;
         }
 
+        if let Some(action) = self.poll_zarr_pages() {
+            return action;
+        }
         loop {
             // Phase 3: Atomic consumer-side admission + streaming range coalescing.
             if let Err(err) = self.admit_units() {
@@ -1425,6 +1472,7 @@ impl Engine {
                 self.planned_ranges.insert(
                     index,
                     CoalescedRange {
+                        object: fetch.object,
                         source: fetch.source,
                         start: fetch.range.start,
                         end: fetch.range.end,
@@ -1455,6 +1503,7 @@ impl Engine {
         }
         self.fetches.insert(id, fetch);
         remote.or(Some(Action::Fetch {
+            object: span.object,
             id,
             source: span.source,
             offset: span.start,

@@ -16,6 +16,7 @@ fn row_blocks(gaps: &[u64]) -> Vec<CoalescedBlock> {
     (0..=gaps.len())
         .map(|i| {
             let block = CoalescedBlock {
+                object: rg_core::ObjectId::ROOT,
                 key: BlockKey {
                     source: SourceId(1),
                     ifd: 0,
@@ -83,6 +84,19 @@ fn cellular_and_multiplexed_costs_preserve_useful_bytes() {
             [vec![0, 1], vec![2]]
         );
     }
+}
+
+#[test]
+fn identical_and_adjacent_offsets_are_local_to_one_object() {
+    let mut blocks = row_blocks(&[0, 0, 0]);
+    for (i, b) in blocks.iter_mut().enumerate() {
+        b.object = rg_core::ObjectId((i % 2) as u32 + 1);
+        b.offset = (i / 2) as u64 * u64::from(b.len);
+    }
+    assert_eq!(
+        layout(blocks, link(H1, 1000, 1000), 5, 1 << 20),
+        [vec![0, 2], vec![1, 3]]
+    );
 }
 
 #[test]

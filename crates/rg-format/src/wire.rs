@@ -55,7 +55,10 @@ const CRC_TABLE: [u32; 256] = {
 };
 /// Castagnoli CRC, reflected, initial and final XOR 0xffffffff.
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(!0u32, |crc, b| {
+    crc32c_extend(0, bytes)
+}
+pub(crate) fn crc32c_extend(previous: u32, bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!previous, |crc, b| {
         (crc >> 8) ^ CRC_TABLE[((crc as u8) ^ b) as usize]
     })
 }

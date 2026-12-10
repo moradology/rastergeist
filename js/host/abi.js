@@ -424,7 +424,7 @@ export class Abi {
   nativeStats(query) {
     const { view: v, len } = this.one(cmd(22).u32(query), EV.nativeStats);
     if (!len) return null;
-    return Array.from({ length: 12 }, (_, i) => Number(v.getBigUint64(8 * i, true)));
+    return Array.from({ length: len / 8 }, (_, i) => Number(v.getBigUint64(8 * i, true)));
   }
   arena() {
     const v = this.one(cmd(23), EV.arena).view;

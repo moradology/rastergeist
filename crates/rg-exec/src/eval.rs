@@ -170,11 +170,14 @@ impl Engine {
                 let dep = &unit.deps[0];
                 let spec = BlockRows::spec(&self.blocks, &dep.block);
                 let bytes = sample.bytes_per_sample();
-                let stride = usize::from(spec.samples_per_pixel) * bytes;
-                let offset =
-                    dep.tile_x_off as usize * stride + usize::from(dep.band_offset) * bytes;
                 for (y, dst) in out.chunks_exact_mut(w * bytes).enumerate() {
-                    let row = self.blocks.row_bytes(&dep.block, dep.row_start + y as u32);
+                    let y = dep.row_start + y as u32;
+                    let band = self
+                        .blocks
+                        .plane_rows(&dep.block, y..y + 1, dep.band_offset, spec);
+                    let stride = usize::from(band.stride) * bytes;
+                    let offset = band.byte_offset(dep.tile_x_off as usize, bytes);
+                    let row = band.bytes;
                     if stride == bytes
                         && (bytes == 1 || spec.byte_order == rg_core::ByteOrder::Little)
                     {
@@ -217,17 +220,20 @@ impl Engine {
                             if ix0 >= ix1 || iy0 >= iy1 {
                                 continue;
                             }
-                            let spp = spec.samples_per_pixel as usize;
-                            let boff = dep.band_offset as usize;
                             let bps = spec.sample_type.bytes_per_sample();
                             for sy in iy0..iy1 {
-                                let row_bytes = self.blocks.row_bytes(&dep.block, sy - by0);
+                                let row = sy - by0;
+                                let band = self.blocks.plane_rows(
+                                    &dep.block,
+                                    row..row + 1,
+                                    dep.band_offset,
+                                    spec,
+                                );
                                 let dst_y = (sy - warp.src_rect.y0) as usize;
                                 for sx in ix0..ix1 {
-                                    let sample_idx = ((sx - bx0) as usize) * spp + boff;
-                                    let byte_off = sample_idx * bps;
+                                    let byte_off = band.byte_offset((sx - bx0) as usize, bps);
                                     let raw = decode_sample_f64(
-                                        &row_bytes[byte_off..byte_off + bps],
+                                        &band.bytes[byte_off..byte_off + bps],
                                         spec.sample_type,
                                         spec.byte_order,
                                     );
@@ -334,14 +340,10 @@ impl Engine {
                     for dep in &unit.deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let row = dep.row_start + local_y as u32;
-                        physical[dep.input_idx as usize] = RowView::Raw {
-                            bytes: self.blocks.row_bytes(&dep.block, row),
-                            sample_type: spec.sample_type,
-                            byte_order: spec.byte_order,
-                            samples_per_pixel: spec.samples_per_pixel,
-                            band_offset: dep.band_offset,
-                            nodata: spec.nodata,
-                        };
+                        physical[dep.input_idx as usize] = self
+                            .blocks
+                            .plane_rows(&dep.block, row..row + 1, dep.band_offset, spec)
+                            .view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
                     let mirrored =
                         if fill_reg.is_none() && histogram_only && unit.deps.len() < slots {
@@ -456,17 +458,15 @@ impl Engine {
                     for dep in &unit.deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let first = dep.row_start + y as u32;
-                        let bytes = self
+                        row_views[dep.input_idx as usize] = self
                             .blocks
-                            .rows_bytes(&dep.block, first..first + rows as u32);
-                        row_views[dep.input_idx as usize] = RowView::Raw {
-                            bytes,
-                            sample_type: spec.sample_type,
-                            byte_order: spec.byte_order,
-                            samples_per_pixel: spec.samples_per_pixel,
-                            band_offset: dep.band_offset,
-                            nodata: spec.nodata,
-                        };
+                            .plane_rows(
+                                &dep.block,
+                                first..first + rows as u32,
+                                dep.band_offset,
+                                spec,
+                            )
+                            .view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
 
                     evaluate(&row_views, tile_x, dst);

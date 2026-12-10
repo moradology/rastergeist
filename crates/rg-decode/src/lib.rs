@@ -318,6 +318,7 @@ impl DecodeWorker {
                 Body::Codec(Box::new(d))
             };
             blocks.push(CoalescedBlock {
+                object: rg_core::ObjectId::ROOT,
                 key: b.key,
                 offset: b.offset,
                 len: b.len,

@@ -219,11 +219,20 @@ export declare function selectVisibleItems(items: readonly StacItem[], viewportB
 export declare function bboxTo3857(bbox: readonly number[] | undefined): [number, number, number, number] | undefined;
 export declare function extractEpsg(item: StacItem): number | null;
 export declare function isCogAsset(asset: StacAsset | undefined, requireHttps?: boolean): boolean;
+/**
+ * A STAC API `datetime` parameter (an instant, `start/end`, or an open `../end` / `start/..`
+ * interval) as inclusive epoch-ms bounds, or null when it cannot be parsed.
+ */
+export declare function parseDatetimeInterval(value: string): [number, number] | null;
+export declare function stacRowMatcher(bbox?: readonly number[], datetime?: string, cloudCap?: number): (item: StacItem) => boolean;
 /** True for rejections caused by an abort signal (`AbortError`), not a timeout or HTTP error. */
 export declare function isAbortError(err: unknown): boolean;
 /** True for rejections caused by `timeoutMs` elapsing (`TimeoutError`). */
 export declare function isTimeoutError(err: unknown): boolean;
 export interface SearchStacOptions {
+    /** Install inline metadata returned by static catalog readers. */
+    installHeaderPack?: PackInstaller;
+    packTrust?: PackTrust;
     /** Forwarded to `fetch`; aborting it rejects with the signal's reason. */
     signal?: AbortSignal;
     /**
@@ -441,6 +450,7 @@ export declare const MAX_STAC_GRID_LEVEL = 14;
 export declare class LazyStacCatalog {
     private readonly backend;
     private readonly pack?;
+    private readonly embeddedHeaders;
     private collections;
     private readonly limit;
     private readonly baseQuery?;

@@ -1016,6 +1016,12 @@ impl Engine {
                         },
                     )
                 });
+                self.zarr.bind_geometry(
+                    &mut plan,
+                    &mut q.shard_pages,
+                    q.output.format,
+                    self.arena.budget(),
+                )?;
                 let mut sim = plan.simulate_min(self.arena.budget())?;
                 sim.pruned = report;
                 Ok((plan, sim, stretch))
@@ -1146,7 +1152,10 @@ impl Engine {
                 }
                 if let Some(BlockState::Decoding { decoder, .. }) =
                     self.blocks.get_mut(key).map(|cb| &mut cb.state)
-                    && !decoder.extend_stop_row(self.cfg.early_stop.then_some(pb.needed_rows))
+                    && !decoder.extend_stop_row(
+                        (self.cfg.early_stop && pb.spec.zarr_codec.is_none())
+                            .then_some(pb.needed_rows),
+                    )
                 {
                     // Already stopped short of the new horizon: its discarded input is
                     // gone, so `can_reach` fails and admission replaces it.
