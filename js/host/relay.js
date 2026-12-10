@@ -47,6 +47,7 @@ export class RelayForwarder {
   }
 
   style(min, max, bilinear, lut, discrete = false) {
+    this.bilinear = Boolean(bilinear);
     const table = lut ? copy(lut) : null;
     this.sink.op({ op: "style", min, max, bilinear: Boolean(bilinear), discrete: Boolean(discrete), lut: table },
       table ? [table.buffer] : [], table ? table.byteLength : 0);

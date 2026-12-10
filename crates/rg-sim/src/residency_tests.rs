@@ -225,7 +225,11 @@ fn run(
 }
 
 fn ledger_engine() -> Engine {
-    let mut engine = Engine::new(Config::default());
+    // This host executes v3 commands and retains per-tile words.
+    let mut engine = Engine::new(Config {
+        paged_native: false,
+        ..Config::default()
+    });
     engine.set_ledger_residency(true);
     engine
 }

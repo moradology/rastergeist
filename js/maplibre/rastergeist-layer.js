@@ -1,13 +1,13 @@
 // Rastergeist × MapLibre GL JS — a `CustomLayerInterface` that draws Rastergeist's
-// native-TIFF-tile curved meshes directly inside MapLibre's own WebGL2 context.
+// georeferenced raster meshes directly inside MapLibre's own WebGL2 context.
 //
 // Architecture
 //   worker (host/worker.js, relay mode)          main thread (this module)
 //   ───────────────────────────────────          ─────────────────────────
 //   WASM planner + HTTP 206 range streaming      RastergeistLayer.render(gl, …)
 //   push decoders → R32UI / RGBA8 strips    ──▶  FIFO of cache ops, drained under a
-//   Rust residency ledger → Manifest v3          per-frame byte/ms upload budget into
-//   evict/alloc/commit stream, forwarded         the same NativeRenderer code on `gl`
+//   Rust ledger → v4 pages or v3 tiles           per-frame byte/ms upload budget into
+//   ordered manifest and texture updates         the same NativeRenderer code on `gl`
 //                                           ◀──  acks (backpressure), resyncs (epochs)
 //
 // Every GL state the layer touches is snapshotted and restored (GLStateGuard), the
@@ -62,6 +62,33 @@ const TELEMETRY_STATES = {
   "removed-lost": "context-lost",
 };
 
+// Store the ground points under the viewport corners when submitting a plan. The
+// cross product of the clip.x = nx*w and clip.y = ny*w planes at ground z = 0
+// gives homogeneous Mercator (x, y, w), including directions on the horizon.
+function plannedCamera(m, width, height) {
+  const corners = [];
+  for (const nx of [-1, 1]) {
+    for (const ny of [-1, 1]) {
+      const a = m[0] - nx * m[3], b = m[4] - nx * m[7], c = m[12] - nx * m[15];
+      const d = m[1] - ny * m[3], e = m[5] - ny * m[7], f = m[13] - ny * m[15];
+      corners.push([b * f - c * e, c * d - a * f, a * e - b * d, nx, ny]);
+    }
+  }
+  return { width, height, corners };
+}
+
+// A half-drawable-pixel deadband is relative to the *submitted* camera. Tiny
+// deltas accumulate into a replan on a slow drag. Testing each corner retains
+// pitch and bearing, including rotations that leave the axis-aligned bounds equal.
+function coversCamera(plan, m, width, height) {
+  if (!plan || width !== plan.width || height !== plan.height) return false;
+  return plan.corners.every(([x, y, w, nx, ny]) => {
+    const cw = m[3] * x + m[7] * y + m[15] * w;
+    const cx = m[0] * x + m[4] * y + m[12] * w, cy = m[1] * x + m[5] * y + m[13] * w;
+    return Math.abs(cx / cw - nx) * width <= 1 && Math.abs(cy / cw - ny) * height <= 1;
+  });
+}
+
 /**
  * MapLibre GL JS custom layer streaming a Cloud-Optimized GeoTIFF through Rastergeist.
  *
@@ -89,9 +116,9 @@ export class RastergeistLayer {
     this._maxCopies = o.maxWorldCopies ?? 4;
     this._maxPitchExtent = o.maxPitchExtent ?? 6;
     this._restoreOnContextLoss = o.restoreOnContextLoss ?? true;
-    // Opt in to the GPU virtual page pool (Manifest v4) for this layer's single view. Takes
-    // effect where the WebGL2 self-test verifies the pool; elsewhere the per-tile path runs.
-    this._pagedNative = o.pagedNative ?? false;
+    // Single views use the Manifest v4 page pool after the WebGL2 probe succeeds.
+    // An explicit false or an unavailable pool selects the per-tile renderer.
+    this._pagedNative = o.pagedNative ?? true;
     this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
     this._listeners = new Map();
     this._source = null;
@@ -130,7 +157,6 @@ export class RastergeistLayer {
     this._queuedBytes = 0;
     this._pendingAck = 0;
     this._matrix = null;
-    this._cameraKey = "";
     this._viewport = [1, 1];
     this._planTimer = 0;
     this._lastPlanAt = -Infinity;
@@ -591,7 +617,7 @@ export class RastergeistLayer {
     const caps = this._caps;
     const out = { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
       df64Verified: caps.df64Verified ?? false };
-    // The page pool's limits only travel when the layer asked for it and the probe verified it.
+    // A successful probe supplies the limits for the page pool.
     if (this._pagedActive()) Object.assign(out, { pagedNative: true, maxArrayTextureLayers: caps.maxArrayTextureLayers ?? 0 });
     return out;
   }
@@ -815,14 +841,16 @@ export class RastergeistLayer {
   // ------------------------------------------------------------------ camera → planner
 
   _observeCamera(m, width, height) {
-    let key = `${width}x${height}`;
-    for (let i = 0; i < 16; i++) key += "," + m[i];
+    if (width === this._viewport[0] && height === this._viewport[1] &&
+        this._matrix && m.every((v, i) => v === this._matrix[i])) return;
+    // extractMatrix gives us an owned copy, even if MapLibre reuses its input.
     this._matrix = m;
     this._viewport = [width, height];
-    if (key === this._cameraKey) return;
-    this._cameraKey = key;
     clearTimeout(this._planTimer);
-    const wait = performance.now() - this._lastPlanAt >= this._planMaxWait ? 0 : this._planDelay;
+    this._planTimer = 0;
+    if (coversCamera(this._lastPlan, m, width, height)) return;
+    const remaining = this._planMaxWait - (performance.now() - this._lastPlanAt);
+    const wait = Math.max(0, Math.min(this._planDelay, remaining));
     this._planTimer = setTimeout(() => this._plan(), wait);
   }
 
@@ -833,11 +861,13 @@ export class RastergeistLayer {
     if (this._lost) this._replanOnRestore = true;
     if (this._state !== "ready" || !this._source || !this._matrix) return false;
     const [width, height] = this._viewport;
+    if (!force && coversCamera(this._lastPlan, this._matrix, width, height)) return false;
     const plan = planViewport(this._matrix, width, height, { maxExtent: this._maxPitchExtent });
     if (!plan) return false;
-    const key = plan.bounds.map((v) => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
-    if (!force && key === this._lastPlan) return false;
-    this._lastPlan = key;
+    const boundsKey = this._pagedActive() ? null : plan.bounds.map(v => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
+    const sameBounds = boundsKey !== null && boundsKey === this._lastPlan?.boundsKey;
+    this._lastPlan = { ...plannedCamera(this._matrix, width, height), boundsKey };
+    if (!force && sameBounds) return false; // Only v3 queries depend solely on the bounds.
     this._planRev = this._sourceRev;
     this._lastPlanAt = performance.now();
     const s = this._source, st = this._style;
@@ -860,6 +890,7 @@ export class RastergeistLayer {
       slowMo: "off",
       viewportId: ++this._viewportId,
     };
+    if (this._pagedActive()) msg.projection = { width, height, matrix: Array.from(this._matrix) };
     if (st.paletteBytes) msg.paletteBytes = st.paletteBytes;
     if (s.rgb) {
       msg.rgbIrBytes = s.rgbIrBytes;
@@ -919,8 +950,7 @@ export class RastergeistLayer {
     };
     const init = { type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
       capabilities: this._relayCapabilities() };
-    // Only a layer that opts in says so: the worker's default is the per-tile path.
-    if (this._pagedNative) init.pagedNative = this._pagedNative;
+    init.pagedNative = this._pagedNative;
     worker.postMessage(init);
   }
 

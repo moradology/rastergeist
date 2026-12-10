@@ -5,7 +5,8 @@ own draw call: a 48-tile view costs 48 draws, 48 texture binds and ~315 GL calls
 frame. The page pool replaces that, for single views, with one texture, one page table and
 **one instanced draw per frame**, whatever the tile count.
 
-It is opt-in and off by default. The Manifest v3 path does not change when it is off.
+Single views use the pool by default after the WebGL2 capability probe passes. Set
+`pagedNative: false` to use the per-tile renderer. Mosaics continue to use Manifest v3.
 
 ```js
 new RastergeistClient(canvas, { pagedNative: true });      // standalone worker renderer
@@ -94,6 +95,29 @@ compilers inline every call, so the centre, footprint and hillshade samples each
 a single call site of the sampler: the first SwiftShader frame of the paged pass takes
 ~180 ms, against ~255 ms for the per-tile pass (and ~915 ms with one call site per use).
 
+For each fragment the shader takes both derivatives of the reference-coordinate varying
+before any discard. It uses `log2(max(σmin, σmax / 16)) + lod_bias` to bracket the
+desired resolution on the overview octaves derived from the IFD grids. Rust uses the
+same `log2(1.15)` bias for page demand and writes it as an f32 at byte 76 of each
+Manifest v4 scene. Earlier v4 records have zero in that field. Scalar and RGB reconstruction blend
+in the last quarter of each interval. Nearest sampling rounds to one level. At every level
+the owning texel determines availability and nodata before any filtering.
+
+MapLibre sends the exact Mercator-to-clip matrix and drawable dimensions with each paged
+query. Camera changes accumulate relative to the submitted view. Motion beyond half a
+drawable pixel at any projected ground corner triggers a debounced replan.
+Rust clips scene triangles in homogeneous coordinates, bounds the perspective-correct
+Jacobian over screen regions and requests pages for the corresponding levels, plus the
+coarse fallback. Under pool pressure the ledger reserves the root, then funds pitched
+pages in nearest clip-space `w` order. For top-down views it first fits complete
+coverage at a coarser level, then uses spare slots for already-resident detail. TIFF
+tiles remain the units of I/O. A standalone bounds-only camera uses an orthographic
+projection.
+
+A cached pan tracks page-table changes within its sampled footprint. Ready rows entering
+that footprint cause a repaint. Resident integer-pixel pans shade only the exposed strips.
+Scalar lookup reads the finest resident source texel and preserves its original word.
+
 ## Invariants
 
 - **Rust decides, host executes.** The host never chooses a slot, a page to drop or a pool
@@ -117,7 +141,8 @@ a single call site of the sampler: the first SwiftShader frame of the paged pass
 - Single views only. Mosaics stay on Manifest v3.
 - One window per level: pages further apart than a window (8192 texels of that level at
   `P ≥ 128`) cannot be mapped together. A single view never needs that.
-- Resident analytics and HUD tile labels are off while the pool is active.
+- Viewport analytics use the engine’s decoded data. The pool keeps no per-tile CPU value copy
+  for analytics or lookup. HUD tile labels are off while the pool is active.
 - Pixel lookup reads one texel back from the pool (`readPixels`, `RGBA_INTEGER`).
 - The page table is 1 MiB for `P ≤ 128` and 256 KiB for `P = 256`.
 - The MapLibre layer needs `selfTest` (the default) for `pagedNative`, since the probe is

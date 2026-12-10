@@ -642,7 +642,7 @@ ${PAGED_SAMPLING_GLSL}
 // Lambertian relief on level l (see relief() in LAYER_DATA_SHADER): Horn's kernel on the
 // level's renormalised bilinear samples, which cross page boundaries like any other tap.
 // ldx, ldy are the level-texel screen derivatives.
-float relief(int l, float z, vec2 ldx, vec2 ldy, vec2 pdx, vec2 pdy) {
+float relief(int l, vec2 ldx, vec2 ldy, vec2 pdx, vec2 pdy) {
   mat2 T = mat2(ldx, ldy), P = mat2(pdx, pdy);
   float dt = determinant(T);
   if (abs(dt) < 1e-20) return 1.;
@@ -650,9 +650,14 @@ float relief(int l, float z, vec2 ldx, vec2 ldy, vec2 pdx, vec2 pdy) {
   float dj = determinant(J);
   if (abs(dj) < 1e-20) return 1.;
   vec2 x = levelX(l, v_px);
-  // The 3x3 neighbourhood, row by row, through one copy of the sampler.
-  float e[9];
-  for (int k = 0; k < 9; ++k) e[k] = k == 4 ? z : centerValue(l, x + vec2(float(k % 3 - 1), float(k / 3 - 1)), z);
+  // The centre belongs to this level even in the blend band. Use it for any
+  // missing neighbours so a difference between overview elevations adds no slope.
+  float e[9], centre = 0.;
+  for (int k = 0; k < 9; ++k) {
+    int i = (k + 4) % 9;
+    e[i] = centerValue(l, x + vec2(float(i % 3 - 1), float(i / 3 - 1)), centre);
+    if (k == 0) centre = e[i];
+  }
   vec2 g = vec2((e[2] + 2.*e[5] + e[8]) - (e[0] + 2.*e[3] + e[6]), (e[6] + 2.*e[7] + e[8]) - (e[0] + 2.*e[1] + e[2])) / 8.;
   vec2 slope = inverse(transpose(J)) * g * cosh((u_origin_y + v_pos.y) / 6378137.) * u_hillshade.y;
   vec3 n = normalize(vec3(-slope, 1.));
@@ -665,23 +670,27 @@ void main() {
   vec2 pdx = dFdx(v_pos), pdy = dFdy(v_pos);
   if (outsideCap()) discard;
   int l;
-  uint word;
+  float value, blend;
   // Absent: nothing resident here yet. Nodata: authoritative, the basemap shows through.
-  if (resolveLevel(v_px, l, word) != PRESENT) discard;
-  float value = decode(word);
+  if (sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, value, l, blend) != PRESENT) discard;
   vec4 c;
   if (u_discrete) {
     float r = floor(value + 0.5);
     if (r < 0. || r > 255.) discard;
     c = texelFetch(u_lut, ivec2(int(r), 0), 0);
   } else {
-    c = lutColor(rampIndex(u_bilinear ? levelValue(l, v_px, dx, dy, value) : value));
+    c = lutColor(rampIndex(value));
   }
   vec3 rgb = c.rgb;
   // Class IDs are not elevations: categorical rasters are never shaded.
   if (!u_discrete && u_hillshade.z > 0.) {
-    vec2 s = u_level_map[l].zw;
-    rgb = clamp(rgb * relief(l, value, s * dx, s * dy, pdx, pdy), 0., 1.);
+    float shade = 1.;
+    for (int k = 0; k <= int(blend > 0.); ++k) {
+      vec2 s = u_level_map[l+k].zw;
+      float light = relief(l+k, s*dx, s*dy, pdx, pdy);
+      shade = k == 0 ? light : mix(shade, light, blend);
+    }
+    rgb = clamp(rgb * shade, 0., 1.);
   }
   float a = c.a * u_opacity;
   if (a <= 0.) discard;
@@ -697,19 +706,19 @@ precision highp usampler2D;
 precision highp sampler2DArray;
 in vec2 v_px;
 uniform float u_opacity;
-uniform bool u_bilinear;
+uniform bool u_bilinear, u_discrete;
 uniform int u_max_taps;
 out vec4 color;
 ${CAP_CLIP_GLSL}
 ${PAGED_ADDRESSING_GLSL}
 ${PAGED_RGBA_SAMPLING_GLSL}
 void main() {
+  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   if (outsideCap()) discard;
   int l;
-  vec4 px;
-  if (resolveLevel(v_px, l, px) != PRESENT) discard;
-  vec3 rgb = px.rgb;
-  if (u_bilinear && u_max_taps > 1) rgb = bilinear(l, v_px, rgb);
+  float blend;
+  vec3 rgb;
+  if (sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, rgb, l, blend) != PRESENT) discard;
   color = vec4(rgb * u_opacity, u_opacity);
 }`;
 

@@ -92,7 +92,7 @@ How it fits together:
   scenes are sub-millimetre exact (see the tests), world copies (`k·WORLD`) wrap across the antimeridian as
   instances of one draw call per tile (`getTelemetry()` reports `drawCalls` and `instances`), and the Mercator cap
   is clipped per fragment.
-- **Page pool (opt-in).** `pagedNative: true` (client and layer; default off) draws a single view from one
+- **Page pool.** `pagedNative: true` (the client and layer default) draws a single view from one
   `TEXTURE_2D_ARRAY` of fixed-size pages and a page table, with one instanced draw call per frame instead of one per
   tile. Rust still decides everything (Manifest v4); `getTelemetry().paged` reports the executor's counters. See
   [docs/page-pool.md](docs/page-pool.md).

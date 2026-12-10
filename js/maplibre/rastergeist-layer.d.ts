@@ -155,10 +155,10 @@ export interface RastergeistLayerOptions extends SourceSpec {
   /** Re-add the layer after MapLibre v5 removes it on WebGL context loss (default true). */
   restoreOnContextLoss?: boolean;
   /**
-   * Opt in to the GPU virtual page pool (Manifest v4): the layer's view lives in one
+   * Use the GPU virtual page pool (Manifest v4): the layer's view lives in one
    * `TEXTURE_2D_ARRAY` of fixed-size pages plus a page table and is drawn with one instanced
    * call, so layer opacity is applied once per pixel. Needs `selfTest` (the probe verifies
-   * the pool on MapLibre's context); elsewhere the per-tile path runs. Default false.
+   * the pool on MapLibre's context); elsewhere the per-tile path runs. Default true.
    */
   pagedNative?: boolean | PagedNativeOptions;
   /** Worker module URL (default `../host/worker.js` next to this module). */

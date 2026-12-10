@@ -54,9 +54,11 @@ pub struct SubmitOptions {
     /// A 1024-byte RGBA8 LUT that `ramp = 6` selects (viewport queries); other lengths are
     /// ignored.
     pub custom_palette: Option<Vec<u8>>,
-    /// The host samples native mosaic textures with nearest filtering, so a lower tile
-    /// hidden by resident pixels need not stay planned as a bilinear gutter donor.
+    /// Select the nearest paged mip. For mosaics, hidden tiles need not be
+    /// kept as bilinear gutter donors when the host samples nearest.
     pub nearest_filter: bool,
+    /// Optional actual drawable camera for perspective-correct page planning.
+    pub projection: Option<rg_plan::GroundProjection>,
     /// The host keeps a CPU mirror of its complete R32UI native textures and answers
     /// [`crate::PollTag::ResidentAnalytics`] with [`Cmd::SupplyResidentAnalytics`], so
     /// viewport analytics of resident tiles never decode them again.

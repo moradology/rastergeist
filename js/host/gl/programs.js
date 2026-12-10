@@ -255,7 +255,9 @@ export const PAGED_ADDRESSING_GLSL = `#define MAX_LEVELS ${MAX_LEVELS}
 uniform highp usampler2D u_pt;
 // x: page side log2, y: atlas cells per layer side log2, z: window side log2 (pages).
 uniform ivec3 u_pool_geometry;
-uniform int u_levels;
+uniform int u_levels, u_slots, u_pool_layers;
+uniform float u_octave[MAX_LEVELS];
+uniform float u_lod_bias;
 // >= 0 samples that level only (oracles, previews); -1 walks from the finest level.
 uniform int u_fixed_level;
 // Per level, finest first:
@@ -288,11 +290,12 @@ bool rowReady(uint e, int localY) {
 }
 
 // Pool texel of page-local texel 'local' of the entry's slot.
-ivec3 poolTexel(uint e, ivec2 local) {
+bool poolTexel(uint e, ivec2 local, out ivec3 at) {
   int slot = int(e & 0x7fffu), bits = 2 * u_pool_geometry.y;
   int cell = slot & ((1 << bits) - 1);
   ivec2 c = ivec2(cell & ((1 << u_pool_geometry.y) - 1), cell >> u_pool_geometry.y);
-  return ivec3((c << u_pool_geometry.x) + local, slot >> bits);
+  at = ivec3((c << u_pool_geometry.x) + local, slot >> bits);
+  return slot < u_slots && at.z < u_pool_layers;
 }
 
 // One-entry memo: the taps of a footprint mostly share a page.
@@ -324,9 +327,143 @@ bool insideLevel(int l, ivec2 t) {
 bool resident(int l, ivec2 t, out ivec3 at) {
   uint e = entryFor(l, t >> u_pool_geometry.x);
   ivec2 local = t & pageMask();
-  at = poolTexel(e, local);
-  return rowReady(e, local.y);
+  return rowReady(e, local.y) && poolTexel(e, local, at);
+}
+
+// Bracket the screen footprint on the actual per-IFD octave axis. Compute the small
+// singular value by det(J)/sigmaMax to retain precision for long, narrow footprints.
+int wantedLevel(vec2 dx, vec2 dy, bool filtered, out float blend) {
+  blend = 0.;
+  if (u_fixed_level >= 0) return u_fixed_level;
+  float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
+  float major = sqrt(.5 * (xx + yy + length(vec2(xx - yy, 2.*xy))));
+  float minor = abs(dx.x*dy.y - dx.y*dy.x) / max(major, 1.e-20);
+  float lambda = log2(max(max(minor, major/16.), 1.e-20)) + u_lod_bias;
+  for (int l = 0; l + 1 < u_levels; ++l) {
+    float lo = u_octave[l], hi = u_octave[l+1];
+    if (lambda < hi) {
+      float t = clamp((lambda-lo)/max(hi-lo, 1.e-8), 0., 1.);
+      if (!filtered) return t < .5 ? l : l+1;
+      // RFC 2.3: the final quarter of each interval blends into its next level.
+      blend = max(4.*t-3., 0.);
+      return l;
+    }
+  }
+  return u_levels-1;
 }`;
+
+// Both pool formats integrate the same parallelogram. Specialize the accumulator so a
+// scalar pass carries one weighted value and an RGBA pass carries three.
+function pagedFilter(rgba) {
+  const valueType = rgba ? "vec3" : "float", sumType = rgba ? "vec4" : "vec2";
+  const channels = rgba ? "rgb" : "x", weight = rgba ? "a" : "y";
+  return `// The filtered value of level l under q, whose screen derivatives are dx, dy (reference
+// texels per pixel). 'own' is the fragment's own texel value at that level.
+//
+// Under magnification that is the bilinear centre sample. Under minification the screen
+// pixel's footprint is integrated in strips perpendicular to its major singular axis (see
+// footprint() in SCALAR_SAMPLING_GLSL: the same quadrature), blended with the centre sample
+// near sigma = 1. The centre and the strip samples share one loop, so the shader holds a
+// single copy of bilinear(): the compiled fragment stays small however many taps it takes.
+${valueType} footprintAt(int l, vec2 q, vec2 dx, vec2 dy, ${valueType} own) {
+  vec2 at = levelX(l, q);
+  dx *= u_level_map[l].zw;
+  dy *= u_level_map[l].zw;
+  float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
+  // I - J^T J is positive semidefinite exactly when sigma_max <= 1 (magnification).
+  vec2 margin = 1. - vec2(xx,yy);
+  bool centreOnly = u_max_taps <= 1 || (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy);
+  if (xx < yy) {
+    vec2 tmp = dx; dx = dy; dy = tmp;
+  }
+  if (xy < 0.) dy = -dy;
+  float gap = abs(xx - yy), spread = length(vec2(gap, 2.*xy));
+  vec2 axis = vec2(gap + spread, 2.*abs(xy));
+  axis = axis.x > 1.e-5*(xx+yy) ? normalize(axis) : vec2(1.,0.);
+  float a = axis.x, b = axis.y, span = a+b;
+  vec2 major = a*dx + b*dy, minor = -b*dx + a*dy;
+
+  float width = length(minor)/a;
+  float sigma = sqrt(.5*(xx+yy+spread)), extent = span*sigma;
+  int budget = max(1, u_max_taps - (sigma < 1.15 ? 1 : 0));
+  int ny = min(budget, int(clamp(ceil(1.6*width), 1., 4.)));
+  bool alternate = ny == 2 && width < 1.2 && extent >= 8.;
+  int nx = alternate ? min(16, 2*budget/3) : int(clamp(ceil(2.*extent), 1., float(min(16, budget/ny))));
+  float ds = span/float(nx);
+  float invB = 1./max(b, 1.e-8);
+
+  // Sample 0 is the centre when it is needed; the strips follow, row y of strip x.
+  bool centre = centreOnly || sigma < 1.15;
+  ${valueType} centreValue = own;
+  ${sumType} total = ${sumType}(0.);
+  int x = 0, y = 0;
+  for (int k = 0; k <= 64; ++k) {
+    vec2 p = at;
+    int rows = 1;
+    float area = 0.;
+    if (!centre) {
+      if (x >= nx) break;
+      float s = (float(x)+.5)*ds-.5*span;
+      float lo = max((a*s-.5)*invB, (-.5-b*s)/a);
+      float hi = min((a*s+.5)*invB, ( .5-b*s)/a);
+      rows = alternate ? 1 + (x & 1) : ny;
+      area = (hi-lo)/float(rows);
+      float stepT = area * (alternate ? 1.63299316 : 1.+.32/float(rows*rows));
+      float t = .5*(lo+hi) + (float(y)+.5-.5*float(rows))*stepT;
+      p = at + s*major + t*minor;
+    }
+    ${sumType} sum = bilinear(l, p);
+    if (centre) {
+      centre = false;
+      if (sum.${weight} > 0.) centreValue = sum.${channels}/sum.${weight};
+      if (centreOnly) return centreValue;
+    } else {
+      if (sum.${weight} > 0.) total += ${sumType}(sum.${channels}/sum.${weight}, 1.)*area;
+      if (++y >= rows) {
+        y = 0;
+        ++x;
+      }
+    }
+  }
+  ${valueType} value = total.${weight} > 0. ? total.${channels}/total.${weight} : own;
+  if (sigma < 1.15) value = mix(centreValue, value, clamp((sigma-1.)/.15, 0., 1.));
+  return value;
+}
+
+int sampleLevels(vec2 q, vec2 dx, vec2 dy, bool filtered,
+                 out ${valueType} value, out int selected, out float blend) {
+  int first = wantedLevel(dx, dy, filtered, blend);
+  ${rgba ? `// The one-tap governor bypasses filtering but retains the continuously planned level.
+  filtered = filtered && u_max_taps > 1;
+  if (!filtered) blend = 0.;` : ""}
+  int end = u_fixed_level >= 0 ? min(first + 1, u_levels) : u_levels;
+  selected = -1;
+  value = ${valueType}(0.);
+  for (int l = first; l < end; ++l) {
+    ${rgba ? "vec4" : "uint"} texel;
+    int state = texelState(l, ownTexel(l, q), texel);
+    if (state == PRESENT) {
+      ${valueType} v = ${rgba ? "texel.rgb" : "decode(texel)"};
+      if (filtered) v = footprintAt(l, q, dx, dy, v);
+      if (selected >= 0) {
+        value = mix(value, v, blend);
+        return PRESENT;
+      }
+      selected = l;
+      value = v;
+      if (l != first) blend = 0.;
+      if (blend <= 0.) return PRESENT;
+    } else if (selected >= 0) {
+      // Only the immediate coarser level can contribute to the blend.
+      blend = 0.;
+      return PRESENT;
+    } else if (state == NODATA) {
+      return NODATA;
+    }
+  }
+  return selected >= 0 ? PRESENT : ABSENT;
+}`;
+}
 
 // Scalar R32UI reconstruction over the pool: renormalised bilinear taps and the anisotropic
 // screen-footprint integral, with no gutters and no truncation (a tap resolves whatever page
@@ -355,9 +492,9 @@ vec2 bilinear(int l, vec2 x) {
   vec4 wt = vec4((1.-f.x)*(1.-f.y), f.x*(1.-f.y), (1.-f.x)*f.y, f.x*f.y);
   if (all(lessThan(local, ivec2(pageMask()))) && insideLevel(l, i) && insideLevel(l, i + 1)) {
     uint e = entryFor(l, i >> u_pool_geometry.x);
-    if (rowReady(e, local.y + 1)) {
+    ivec3 p;
+    if (rowReady(e, local.y + 1) && poolTexel(e, local, p)) {
       // Fast path: the 2x2 taps share one page whose two rows have arrived.
-      ivec3 p = poolTexel(e, local);
       uvec4 w4 = uvec4(texelFetch(u_pool, p, 0).r, texelFetch(u_pool, p + ivec3(1,0,0), 0).r,
                        texelFetch(u_pool, p + ivec3(0,1,0), 0).r, texelFetch(u_pool, p + ivec3(1,1,0), 0).r);
       bvec4 ok = notEqual(w4, uvec4(0u));
@@ -377,93 +514,7 @@ float centerValue(int l, vec2 x, float fallback) {
   return sum.y > 0. ? sum.x/sum.y : fallback;
 }
 
-// The filtered value of level l under q, whose screen derivatives are dx, dy (reference
-// texels per pixel). 'own' is the fragment's own texel value at that level.
-//
-// Under magnification that is the bilinear centre sample. Under minification the screen
-// pixel's footprint is integrated in strips perpendicular to its major singular axis (see
-// footprint() in SCALAR_SAMPLING_GLSL: the same quadrature), blended with the centre sample
-// near sigma = 1. The centre and the strip samples share one loop, so the shader holds a
-// single copy of bilinear(): the compiled fragment stays small however many taps it takes.
-float levelValue(int l, vec2 q, vec2 dx, vec2 dy, float own) {
-  vec2 at = levelX(l, q);
-  dx *= u_level_map[l].zw;
-  dy *= u_level_map[l].zw;
-  float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
-  // I - J^T J is positive semidefinite exactly when sigma_max <= 1 (magnification).
-  vec2 margin = 1. - vec2(xx,yy);
-  bool centreOnly = u_max_taps <= 1 || (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy);
-  if (xx < yy) {
-    vec2 tmp = dx; dx = dy; dy = tmp;
-  }
-  if (xy < 0.) dy = -dy;
-  float gap = abs(xx - yy), spread = length(vec2(gap, 2.*xy));
-  vec2 axis = vec2(gap + spread, 2.*abs(xy));
-  axis = axis.x > 1.e-5*(xx+yy) ? normalize(axis) : vec2(1.,0.);
-  float a = axis.x, b = axis.y, span = a+b;
-  vec2 major = a*dx + b*dy, minor = -b*dx + a*dy;
-
-  float width = length(minor)/a;
-  float sigma = sqrt(.5*(xx+yy+spread)), extent = span*sigma;
-  int budget = u_max_taps - (sigma < 1.15 ? 1 : 0);
-  int ny = min(budget, int(clamp(ceil(1.6*width), 1., 4.)));
-  bool alternate = ny == 2 && width < 1.2 && extent >= 8.;
-  int nx = alternate ? min(16, 2*budget/3) : int(clamp(ceil(2.*extent), 1., float(min(16, budget/ny))));
-  float ds = span/float(nx);
-  float invB = 1./max(b, 1.e-8);
-
-  // Sample 0 is the centre when it is needed; the strips follow, row y of strip x.
-  bool centre = centreOnly || sigma < 1.15;
-  float centreValue = own;
-  vec2 total = vec2(0.);
-  int x = 0, y = 0;
-  for (int k = 0; k <= 64; ++k) {
-    vec2 p = at;
-    int rows = 1;
-    float area = 0.;
-    if (!centre) {
-      if (x >= nx) break;
-      float s = (float(x)+.5)*ds-.5*span;
-      float lo = max((a*s-.5)*invB, (-.5-b*s)/a);
-      float hi = min((a*s+.5)*invB, ( .5-b*s)/a);
-      rows = alternate ? 1 + (x & 1) : ny;
-      area = (hi-lo)/float(rows);
-      float stepT = area * (alternate ? 1.63299316 : 1.+.32/float(rows*rows));
-      float t = .5*(lo+hi) + (float(y)+.5-.5*float(rows))*stepT;
-      p = at + s*major + t*minor;
-    }
-    vec2 sum = bilinear(l, p);
-    if (centre) {
-      centre = false;
-      if (sum.y > 0.) centreValue = sum.x/sum.y;
-      if (centreOnly) return centreValue;
-    } else {
-      if (sum.y > 0.) total += vec2(sum.x/sum.y, 1.)*area;
-      if (++y >= rows) {
-        y = 0;
-        ++x;
-      }
-    }
-  }
-  float value = total.y > 0. ? total.x/total.y : own;
-  if (sigma < 1.15) value = mix(centreValue, value, clamp((sigma-1.)/.15, 0., 1.));
-  return value;
-}
-
-// The first level, finest first, that holds the fragment's own texel: its state, its word
-// and (in 'level') which one. ABSENT when no level does.
-int resolveLevel(vec2 q, out int level, out uint word) {
-  int state = ABSENT, l = max(u_fixed_level, 0);
-  int end = u_fixed_level >= 0 ? min(u_fixed_level + 1, u_levels) : u_levels;
-  word = 0u;
-  level = l;
-  for (; l < end; ++l) {
-    state = texelState(l, ownTexel(l, q), word);
-    level = l;
-    if (state != ABSENT) break;
-  }
-  return state;
-}`;
+${pagedFilter(false)}`;
 
 // The RGBA8 pool: alpha below one half is nodata. Needs PAGED_ADDRESSING_GLSL in scope.
 export const PAGED_RGBA_SAMPLING_GLSL = `uniform highp sampler2DArray u_pool;
@@ -477,32 +528,29 @@ int texelState(int l, ivec2 t, out vec4 px) {
   return px.a < .5 ? NODATA : PRESENT;
 }
 
-vec4 tap(int l, ivec2 t, float w) {
-  vec4 px;
-  return texelState(l, t, px) == PRESENT ? vec4(px.rgb * w, w) : vec4(0.);
-}
-
-// Renormalised bilinear colour of level l under q; 'own' when no tap is present.
-vec3 bilinear(int l, vec2 q, vec3 own) {
-  vec2 x = levelX(l, q), b = floor(x - .5), f = x - .5 - b;
-  ivec2 i = u_level_anchor[l].xy + ivec2(b);
+// A ready 2x2 block needs one table lookup. Both address paths then share
+// one RGBA fetch site per tap, including at page seams and partial rows.
+vec4 bilinear(int l, vec2 x) {
+  vec2 b = floor(x-.5), f = x-.5-b;
+  ivec2 i = u_level_anchor[l].xy + ivec2(b), local = i & pageMask();
   vec4 wt = vec4((1.-f.x)*(1.-f.y), f.x*(1.-f.y), (1.-f.x)*f.y, f.x*f.y), sum = vec4(0.);
-  for (int k = 0; k < 4; ++k) sum += tap(l, i + ivec2(k & 1, k >> 1), wt[k]);
-  return sum.a > 0. ? sum.rgb / sum.a : own;
+  ivec3 base = ivec3(0);
+  bool samePage = false;
+  if (all(lessThan(local, ivec2(pageMask()))) && insideLevel(l, i) && insideLevel(l, i+1)) {
+    uint e = entryFor(l, i >> u_pool_geometry.x);
+    samePage = rowReady(e, local.y+1) && poolTexel(e, local, base);
+  }
+  for (int k = 0; k < 4; ++k) {
+    ivec2 offset = ivec2(k & 1, k >> 1);
+    ivec3 at = base + ivec3(offset, 0);
+    if (!samePage && (!insideLevel(l, i+offset) || !resident(l, i+offset, at))) continue;
+    vec4 px = texelFetch(u_pool, at, 0);
+    if (px.a >= .5) sum += vec4(px.rgb, 1.) * wt[k];
+  }
+  return sum;
 }
 
-int resolveLevel(vec2 q, out int level, out vec4 px) {
-  int state = ABSENT, l = max(u_fixed_level, 0);
-  int end = u_fixed_level >= 0 ? min(u_fixed_level + 1, u_levels) : u_levels;
-  px = vec4(0.);
-  level = l;
-  for (; l < end; ++l) {
-    state = texelState(l, ownTexel(l, q), px);
-    level = l;
-    if (state != ABSENT) break;
-  }
-  return state;
-}`;
+${pagedFilter(true)}`;
 
 // Paged data passes of the standalone renderer: one fragment resolves the fine level, its
 // row frontier and the root fallback, so the scene is one draw and each pixel one write.
@@ -526,12 +574,11 @@ void main() {
   // Derivatives must be evaluated before the non-uniform level walk.
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   int l;
-  uint word;
-  int state = resolveLevel(v_px, l, word);
+  float value, blend;
+  int state = sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, value, l, blend);
   // Nothing resident under this fragment: the cleared background stays.
   if (state == ABSENT) discard;
   if (state == NODATA) { color = vec4(u_bg, 1.); return; }
-  float value = decode(word);
   if (u_discrete) {
     float r = floor(value + 0.5);
     if (r < 0. || r > 255.) { color = vec4(u_bg, 1.); return; }
@@ -539,7 +586,6 @@ void main() {
     color = vec4(mix(u_bg, c.rgb, c.a), 1.);
     return;
   }
-  if (u_bilinear) value = levelValue(l, v_px, dx, dy, value);
   vec4 c = lutColor(rampIndex(value));
   color = vec4(mix(u_bg,c.rgb,c.a),1.);
 }`;
@@ -551,19 +597,19 @@ precision highp usampler2D;
 precision highp sampler2DArray;
 in vec2 v_px;
 uniform vec3 u_bg;
-uniform bool u_bilinear;
+uniform bool u_bilinear, u_discrete;
 uniform int u_max_taps;
 out vec4 color;
 ${PAGED_ADDRESSING_GLSL}
 ${PAGED_RGBA_SAMPLING_GLSL}
 void main() {
+  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   int l;
-  vec4 px;
-  int state = resolveLevel(v_px, l, px);
+  float blend;
+  vec3 rgb;
+  int state = sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, rgb, l, blend);
   if (state == ABSENT) discard;
   if (state == NODATA) { color = vec4(u_bg, 1.); return; }
-  vec3 rgb = px.rgb;
-  if (u_bilinear && u_max_taps > 1) rgb = bilinear(l, v_px, rgb);
   color = vec4(rgb, 1.);
 }`;
 
@@ -797,9 +843,11 @@ function verifyPagedAddressing(gl, caps, ledger) {
       ${PAGED_ADDRESSING_GLSL}
       ${PAGED_SAMPLING_GLSL}
       void main() {
-        int l;
-        uint word;
-        color = resolveLevel(vec2(1.5, .5), l, word) == PRESENT ? lutColor(rampIndex(decode(word))) : vec4(0.);
+        int level;
+        float value, blend;
+        // At matched resolution the finest level is wanted but has no window.
+        int state = sampleLevels(vec2(1.5, .5), vec2(1., 0.), vec2(0., 1.), false, value, level, blend);
+        color = state == PRESENT && level == 1 ? lutColor(rampIndex(value)) : vec4(0.);
       }`, PAN_COPY_VS);
     const expected = new Uint8Array([201, 83, 19, 255]);
     gl.activeTexture(gl.TEXTURE1);
@@ -828,12 +876,16 @@ function verifyPagedAddressing(gl, caps, ledger) {
     gl.uniform1i(shader.u_pt, 2);
     gl.uniform2f(shader.u_ramp, -65536.015625, 12416);
     gl.uniform3i(shader.u_pool_geometry, 1, 1, 1);
-    gl.uniform1i(shader.u_levels, 1);
+    gl.uniform1i(shader.u_slots, 8);
+    gl.uniform1i(shader.u_pool_layers, 2);
     gl.uniform1i(shader.u_fixed_level, -1);
-    // The anchor texel (2, 0) of a 4 x 2 level; q = (1.5, .5) is its texel (3, 0).
-    gl.uniform4iv(shader.u_level_anchor, new Int32Array([2, 0, 4, 2]));
-    gl.uniform4fv(shader.u_level_map, new Float32Array([0, 0, 1, 1]));
-    gl.uniform4iv(shader.u_level_window, new Int32Array([0, 0, 0, 0]));
+    gl.uniform1i(shader.u_levels, 2);
+    gl.uniform1fv(shader.u_octave, new Float32Array([0, 1]));
+    // Unmapped fine -> atlas-backed overview. Its anchor, phase and half scale
+    // turn q = (1.5, .5) into texel (3, 0), the one nonzero word in the pool.
+    gl.uniform4iv(shader.u_level_anchor, new Int32Array([5, 0, 8, 4, 2, 0, 4, 2]));
+    gl.uniform4fv(shader.u_level_map, new Float32Array([0, 0, 1, 1, .5, 0, .5, .5]));
+    gl.uniform4iv(shader.u_level_window, new Int32Array([-1, 0, 0, 0, 0, 0, 0, 0]));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     const pixel = new Uint8Array(4);
     gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);

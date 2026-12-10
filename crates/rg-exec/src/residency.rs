@@ -608,21 +608,44 @@ impl ResidencyLedger {
         group: GroupId,
         tiles: &[PagedTile],
         mesh: Option<&SceneMesh>,
+        display: Option<(rg_plan::PageCamera, u64)>,
         layer: &[LevelGeometry],
         row_streaming: bool,
     ) -> Result<PagedPlan, Overflow> {
         if let Some(undone) = self.pending.supersede() {
             self.restore_pending(undone.state);
         }
+        let limits = self.paged_limits(cap);
+        let footprint = match display.zip(mesh) {
+            Some(((camera, budget), mesh)) => {
+                let log2 = limits.page_log2(layer);
+                let table = crate::page_table::PageTableGeometry::choose(log2, limits.max_texture);
+                match self
+                    .pages
+                    .fit_camera_pages(mesh, camera, group, log2, table.side(), budget)
+                {
+                    Ok(pages) => Some(pages),
+                    Err(err) => {
+                        self.overflows += 1;
+                        return Err(err);
+                    }
+                }
+            }
+            None => None,
+        };
         let before = self.take_view();
+        // A source can touch the ground bounding box while missing the
+        // rotated frustum. An empty first view has neither a mesh nor a pool.
+        let mesh = mesh.filter(|_| footprint.as_ref().is_none_or(|p| !p.is_empty()));
         let view = PagedView {
             group,
             tiles,
             mesh,
+            footprint: footprint.as_ref(),
             layer,
             rgba: self.rgba,
         };
-        let (decisions, extra) = match self.pages.begin_view(&view, self.paged_limits(cap)) {
+        let (decisions, extra) = match self.pages.begin_view(&view, limits) {
             Ok(planned) => planned,
             Err(overflow) => {
                 self.restore_view(before);

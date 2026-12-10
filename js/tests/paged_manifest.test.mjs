@@ -95,6 +95,10 @@ describe("wire codec", () => {
     assert.deepEqual(plan.commands[0], f.poolCommand());
     assert.deepEqual(poolGeometry(plan.commands[0]), { pageLog2: 4, atlasLog2: 1, rgba: false, layers: f.layers,
       sideLog2: f.sideLog2, colsLog2: 1, rows: 1 });
+    assert.equal(plan.scenes[0].lodBias, 0, "older v4 records have zero in the reserved word");
+    const lodBias = Math.fround(Math.log2(1.15));
+    assert.equal(readV4(fixture({ lodBias }).manifest(), 0).scenes[0].lodBias, lodBias);
+    assert.throws(() => readV4(fixture({ lodBias: Infinity }).manifest(), 0), /LOD bias/);
     assert.equal(plan.rowStreaming, true);
     assert.equal(plan.rgba, false);
     const scene = plan.scenes[0], sent = f.scene();
@@ -312,6 +316,9 @@ describe("direct executor", () => {
     assert.deepEqual(at(21, 37), { value: NaN, valid: false, ifd: 0, tx: 0, ty: 1, col: 21, row: 5 }, "nodata does not fall through to the overview");
     assert.deepEqual(at(63, 63), { value: value(63, 63), valid: true, ifd: 0, tx: 1, ty: 1, col: 31, row: 31 });
     assert.equal(r.lookup(1000 - 5, 2000 - 5), null, "outside the scene");
+    f.levels[0].window = -1;
+    r.manifest(f.update());
+    assert.equal(at(5, 5).ifd, 1, "an unbound fine window cannot answer even if its slots still hold data");
     assert.equal(r.cpuBytes, r.paged.mesh.byteLength + r.paged.vertices.byteLength + r.paged.indices.byteLength,
       "no CPU copy of the texels is kept");
   });
@@ -340,6 +347,9 @@ describe("one draw per frame", () => {
     assert.equal(broken.tested, true);
     assert.equal(broken.pagedNative, false);
     assert.match(broken.pagedReason, /TEXTURE_2D_ARRAY page lookup readback failed/);
+    const noFallback = NativeRenderer.capabilities(gpu({ levelWalk: true }).gl, {}, new GpuLedger(), PAGED);
+    assert.equal(noFallback.pagedNative, false);
+    assert.match(noFallback.pagedReason, /TEXTURE_2D_ARRAY page lookup readback failed/);
     const few = NativeRenderer.capabilities(gpu({ layers: 128 }).gl, {}, new GpuLedger(), PAGED);
     assert.equal(few.pagedNative, false);
     assert.match(few.pagedReason, /MAX_ARRAY_TEXTURE_LAYERS below 256/);
@@ -374,12 +384,15 @@ describe("one draw per frame", () => {
       assert.fail("unterminated " + signature);
     };
     const calls = (text, name) => text.match(new RegExp("\\b" + name + "\\(", "g"))?.length ?? 0;
-    assert.equal(calls(body(PAGED_SAMPLING_GLSL, "float levelValue("), "bilinear"), 1);
+    assert.equal(calls(body(PAGED_SAMPLING_GLSL, "float footprintAt("), "bilinear"), 1);
     assert.equal(calls(body(PAGED_SAMPLING_GLSL, "vec2 bilinear("), "tap"), 1);
     assert.equal(calls(body(PAGED_SAMPLING_GLSL, "vec2 bilinear("), "entryFor"), 1);
-    assert.equal(calls(body(PAGED_RGBA_SAMPLING_GLSL, "vec3 bilinear("), "tap"), 1);
+    assert.equal(calls(body(PAGED_RGBA_SAMPLING_GLSL, "vec4 bilinear("), "texelFetch"), 1);
     assert.equal(calls(body(LAYER_PAGED_DATA_SHADER, "float relief("), "centerValue"), 1);
-    assert.equal(calls(body(LAYER_PAGED_DATA_SHADER, "void main("), "levelValue"), 1);
+    assert.equal(calls(body(LAYER_PAGED_DATA_SHADER, "void main("), "sampleLevels"), 1);
+    assert.equal(calls(body(PAGED_SAMPLING_GLSL, "int sampleLevels("), "footprintAt"), 1);
+    assert.equal(calls(body(PAGED_RGBA_SAMPLING_GLSL, "int sampleLevels("), "footprintAt"), 1);
+    assert.equal(calls(body(PAGED_RGBA_SAMPLING_GLSL, "vec3 footprintAt("), "bilinear"), 1);
   });
 
   test("the probe leaks no GL object or byte", () => {
@@ -419,6 +432,29 @@ describe("one draw per frame", () => {
     r.dispose();
     assert.equal(g.bytes, 0);
     assert.equal(g.live.size, 0, "dispose deletes every GL object");
+  });
+
+  test("an off-raster first view clears the frame and allocates its first pool only when data enters", () => {
+    const g = gpu(), gl = g.gl;
+    const r = new NativeRenderer(gl, (...args) => createTexture(gl, ...args), CAPS, undefined, { pagedNative: true });
+    r.layer("src", "b0");
+    const empty = () => encodeV4({ seq: takeSeq(), commands: [] });
+    r.manifest(empty());
+    r.commit(64, 64);
+    const bounds = [1000, 1360, 1640, 2000], draw = () => r.draw(bounds, 64, 64, false);
+    assert.equal(r.pagedStats.pool, null);
+    assert.equal(draw().draws, 0);
+    assert.equal(r.lookup(1205, 1595), null);
+    const f = fixture();
+    r.manifest(f.manifest());
+    stream(r, f, 0);
+    assert.equal(draw().draws, 1);
+    assert.equal(r.lookup(1205, 1595).value, value(20, 40));
+    r.manifest(empty());
+    assert.equal(draw().draws, 0);
+    assert.equal(r.lookup(1205, 1595), null);
+    r.dispose();
+    assert.equal(g.live.size, 0);
   });
 
   test("the pan cache follows the pool: a strip, a page-table change or a new mesh re-shades, a steady pan does not", () => {

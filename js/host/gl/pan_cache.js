@@ -1,4 +1,4 @@
-import { CAP } from "../../geo/mercator.js";
+import { CAP, WORLD } from "../../geo/mercator.js";
 import { BG, PAN_COPY_FS, PAN_COPY_VS, program } from "./programs.js";
 import { intersects } from "./coverage.js";
 
@@ -24,6 +24,42 @@ export function isPan(a, b) {
     (a[0] !== b[0] || a[1] !== b[1]);
 }
 
+// Reference texel bounds that can contribute to the ring. Inside a triangle q is
+// affine in screen space. Bound it over the intersection of the ring and triangle
+// boxes, enlarged by one screen pixel for the anisotropic footprint and rounding.
+// This runs lazily on a page change, never in the resident pan draw loop.
+function sampledRefBounds(scene, pan) {
+  const m = scene.mesh, idx = scene.indices, [ox, oy] = scene.origin;
+  const [x0, y0, x1, y1] = pan.world;
+  const dx = pan.spanX / pan.w, dy = pan.spanY / pan.h;
+  const range = [Infinity, Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = 4 * idx[i], b = 4 * idx[i + 1], c = 4 * idx[i + 2];
+    const x = m[a], y = m[a + 1], bx = m[b] - x, by = m[b + 1] - y;
+    const cx = m[c] - x, cy = m[c + 1] - y, det = bx * cy - by * cx;
+    if (!det) continue;
+    const left = Math.min(0, bx, cx), right = Math.max(0, bx, cx);
+    const bottom = Math.max(Math.min(0, by, cy), y0 - oy - y);
+    const top = Math.min(Math.max(0, by, cy), y1 - oy - y);
+    if (bottom > top) continue;
+    const first = Math.ceil((x0 - ox - x - right) / WORLD);
+    const last = Math.floor((x1 - ox - x - left) / WORLD);
+    if (first > last) continue;
+    // Every copy samples the same triangle. The last copy gives the smallest
+    // contributing local x, and the first gives the largest.
+    const lo = Math.max(left, x0 - ox - x - last * WORLD);
+    const hi = Math.min(right, x1 - ox - x - first * WORLD);
+    for (let axis = 0; axis < 2; axis++) {
+      const q = m[a + 2 + axis], qb = m[b + 2 + axis] - q, qc = m[c + 2 + axis] - q;
+      const sx = (qb * cy - qc * by) / det, sy = (qc * bx - qb * cx) / det;
+      const pad = Math.abs(sx * dx) + Math.abs(sy * dy);
+      range[axis] = Math.min(range[axis], q + Math.min(lo * sx, hi * sx) + Math.min(bottom * sy, top * sy) - pad);
+      range[axis + 2] = Math.max(range[axis + 2], q + Math.max(lo * sx, hi * sx) + Math.max(bottom * sy, top * sy) + pad);
+    }
+  }
+  return range;
+}
+
 // NativeRenderer methods for the ring, installed on its prototype by gl_native.js.
 // `this` is the renderer; its state lives in `this.pan` and `this.panStats` (see the
 // NativeRenderer constructor).
@@ -32,6 +68,38 @@ export class PanCache {
   panShows(t) {
     const pan = this.pan;
     return Boolean(pan?.valid && t.tex && t.readyRows > 0 && t.origin && intersects(t, pan.world));
+  }
+
+  // Record each window's last revision that changed addressable samples inside
+  // the ring. POOL/CLEAR_LAYER and geometry/style changes invalidate separately.
+  pagedPanChange(win, px, py, firstRow, endRow, version) {
+    const pan = this.pan;
+    if (!pan?.valid || !this.drawsPaged) return;
+    const scene = this.paged, level = scene.levels.find(l => l.window === win);
+    if (!level || (this.fixedLevel >= 0 && level !== scene.levels[this.fixedLevel])) return;
+    if (pan.sampledWorld !== pan.world) {
+      pan.sampledWorld = pan.world;
+      pan.sampledRef = sampledRefBounds(scene, pan);
+    }
+    const r = pan.sampledRef;
+    if (r[0] > r[2]) return;
+    const size = this.pool.pageSize, x = px * size, y = py * size;
+    const low = [x, y + firstRow], high = [x + size, y + endRow];
+    for (let i = 0; i < 2; i++) {
+      const f = level.scale[i], base = level.anchor[i] + level.phase[i];
+      // Include the outer bilinear tap and the edge-clamped owning texel.
+      const min = Math.min(level.dims[i] - 1, base + Math.min(f * r[i], f * r[i + 2]) - 1);
+      const max = Math.max(0, base + Math.max(f * r[i], f * r[i + 2]) + 1);
+      if (min >= high[i] || max < low[i]) return;
+    }
+    (pan.windowVersions ??= [])[win] = version;
+    this.invalidatePan("page");
+  }
+
+  pagedSignature() {
+    return this.drawsPaged
+      ? [this.paged.key, this.paged.group, this.paged.levelKey, this.fixedLevel, this.pan.windowVersions].join("|")
+      : "v4|";
   }
 
   // The cached pixels depend on the painter groups (scene and level, in draw order)
@@ -189,6 +257,7 @@ export class PanCache {
   panMiss(bounds, width, height, showMesh, exact, repaint, moved) {
     const pan = this.pan;
     if (!pan.valid) return { miss: pan.reason ?? "invalid" };
+    if (this.pagedView && this.pagedSignature() !== pan.signature) return { miss: "pages" };
     if (showMesh !== pan.mesh) return { miss: "meshOverlay" };
     if (this.maxTaps !== pan.maxTaps) return { miss: "quality" };
     const [x0, y0, x1, y1] = bounds;

@@ -82,7 +82,8 @@ export class PagedView {
     this.streaming = true;
     this.lastSeq = plan.seq;
     this.v4.manifests++;
-    const pool = this.pool ??= new PagePool(this.gl, (delta) => this.accountTiles(delta));
+    const pool = this.pool ??= new PagePool(this.gl, (delta) => this.accountTiles(delta),
+      this.pagedPanChange.bind(this));
     try {
       let i = 0;
       const commands = plan.commands;
@@ -107,7 +108,9 @@ export class PagedView {
           break;
         }
       }
-      if (!pool.geometry) throw Error("Manifest v4 names pages before any POOL");
+      // A first off-raster camera has no scene or page commands. Rust leaves
+      // the pool unallocated until a subsequent view actually intersects data.
+      if (!pool.geometry && (record || i < commands.length)) throw Error("Manifest v4 names pages before any POOL");
       // The levels route strips and bound each page's rows: MAPs need them.
       if (record) pool.setScene(record.group, record.levels);
       else pool.prefix.clear();
@@ -171,7 +174,7 @@ export class PagedView {
       this.paged = scene;
     }
     Object.assign(scene, { group: record.group, bbox: record.bounds, size: record.size, cells: record.cells,
-      refLevel: record.refLevel, levels: record.levels });
+      refLevel: record.refLevel, levels: record.levels, lodBias: record.lodBias });
     // Level uniforms, finest first (see PAGED_ADDRESSING_GLSL).
     const n = record.levels.length;
     const anchor = new Int32Array(4 * n), map = new Float32Array(4 * n), window = new Int32Array(4 * n);
@@ -182,8 +185,11 @@ export class PagedView {
       window.set(w ? [(win & ((1 << g.colsLog2) - 1)) << g.sideLog2, (win >> g.colsLog2) << g.sideLog2, w.ox, w.oy]
         : [-1, 0, 0, 0], 4 * l);
     });
-    scene.uniforms = { anchor, map, window };
-    scene.levelKey = record.levels.map((level, l) => level.ifd + ":" + window.subarray(4 * l, 4 * l + 4).join(",")).join(";");
+    scene.uniforms = { anchor, map, window, octave: Float32Array.from(record.levels, (l) => l.octave) };
+    // A toroidal window can slide with every visible entry still mapped.
+    // Its origin is immaterial; a change to the sampling lattice isn't.
+    scene.levelKey = record.lodBias + "|" + record.levels.map(({ ifd, dims, anchor, phase, scale, octave, window }) =>
+      [ifd, ...dims, ...anchor, ...phase, ...scale, octave, window].join(",")).join(";");
   }
 
   // A strip of the installed paged view: the pool cuts it at page boundaries.
@@ -193,21 +199,11 @@ export class PagedView {
     if (format !== (this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT) || values.length !== count * w * comps || !this.pool?.geometry) {
       throw Error("Native strip differs from manifest or row sequence");
     }
-    if (!this.pool.upload(ifd, tx, ty, start, count, w, h, values)) return false;
-    // New texels are not baked into the ring yet: the next frame is a full draw.
-    this.invalidatePan("upload");
-    this.stripsSinceCommit++;
-    return true;
+    return this.pool.upload(ifd, tx, ty, start, count, w, h, values);
   }
 
   /** Upload the page-table rows that changed (hosts with an upload phase call this before drawing). */
   flushPages() { return this.pool?.geometry ? this.pool.flush() : 0; }
-
-  // What the cached pixels of a paged view depend on: the mesh, its levels and windows, and
-  // every page-table entry or texel the pool changed since (the pool's version).
-  pagedSignature() {
-    return this.drawsPaged ? "v4|" + this.paged.key + "|" + this.paged.levelKey + "|" + this.pool.version : "v4|";
-  }
 
   // Bind the pool, the page table and the scene's uniforms for `pass`, a paged data program
   // in use. Uniforms are per program: only what changed since its last draw is sent.
@@ -222,6 +218,10 @@ export class PagedView {
       pass.sceneVersion = this.pagedVersion;
       gl.uniform3i(pass.u_pool_geometry, g.pageLog2, g.atlasLog2, g.sideLog2);
       gl.uniform1i(pass.u_levels, scene.levels.length);
+      gl.uniform1i(pass.u_slots, pool.slotCount);
+      gl.uniform1i(pass.u_pool_layers, g.layers);
+      gl.uniform1fv(pass.u_octave, scene.uniforms.octave);
+      gl.uniform1f(pass.u_lod_bias, scene.lodBias);
       gl.uniform4iv(pass.u_level_anchor, scene.uniforms.anchor);
       gl.uniform4fv(pass.u_level_map, scene.uniforms.map);
       gl.uniform4iv(pass.u_level_window, scene.uniforms.window);
@@ -277,8 +277,8 @@ export class PagedView {
     return false;
   }
 
-  // Exact scalar value under an EPSG:3857 point, as the paged pass resolves it: the finest
-  // level whose texel has arrived; nodata is an opaque hit with `valid: false`. The texel is
+  // Inspect the exact source value at the finest resident level (or the pinned
+  // overview). An arrived nodata texel is an opaque hit with `valid: false`. The texel is
   // read back from the pool (the pool keeps no CPU copy). Null for RGBA8 layers.
   _pagedLookup(x, y) {
     if (!this.drawsPaged || this.isRgba || !(Math.abs(y) < CAP)) return null;

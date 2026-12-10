@@ -50,7 +50,8 @@ const pageKey = (group, ifd, px, py) => group + "/" + ifd + "/" + px + "/" + py;
 
 export class PagePool {
   /** `account(delta)` hears every GPU byte the pool and the page table hold. */
-  constructor(gl, account) {
+  constructor(gl, account, pageChanged = null) {
+    this.pageChanged = pageChanged;
     this.gl = gl;
     this.account = account;
     this.geometry = null;
@@ -201,7 +202,15 @@ export class PagePool {
   }
 
   write(win, px, py, entry) {
-    this.mirror[this.texel(win, px, py)] = entry;
+    const i = this.texel(win, px, py), old = this.mirror[i];
+    if (old === entry) return;
+    this.mirror[i] = entry;
+    const prevRows = (old >>> PT_READY_SHIFT) & 511, nextRows = (entry >>> PT_READY_SHIFT) & 511;
+    // A change from absent to mapped-but-empty still samples as absent. For a
+    // growing prefix only the newly addressable rows can alter a cached pixel.
+    const first = ((old ^ entry) & 0x7fff) ? 0 : Math.min(prevRows, nextRows);
+    const end = Math.max(prevRows, nextRows);
+    if (first < end) this.pageChanged?.(win, px, py, first, end, this.version + 1);
     const row = py & ((1 << this.geometry.sideLog2) - 1), span = this.dirty[win];
     if (span) {
       span[0] = Math.min(span[0], row);
@@ -251,7 +260,12 @@ export class PagePool {
       stats.unmaps++;
     } else if (op === V4_WIN_FREE) {
       if (!this.windows[a]) { stats.divergences++; return; }
-      for (const page of this.slots) if (page && page.win === a) page.win = -1;
+      for (const page of this.slots) {
+        if (page && page.win === a) {
+          if (page.ready) this.pageChanged?.(a, page.px, page.py, 0, page.ready, this.version + 1);
+          page.win = -1;
+        }
+      }
       this.clearWindow(a);
       this.windows[a] = null;
     } else if (op === V4_WIN) {
@@ -380,7 +394,7 @@ export class PagePool {
       for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
         const slot = this.pages.get(pageKey(this.group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
         // The strip's rows that fall in this page, in tile rows and in page texels.
-        const r0 = Math.max(start, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
+        const r0 = Math.max(prefix, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
         if (r0 < r1) stats.stripSegments++;
         if (!page || page.win < 0 || page.ready === page.rows) {
           if (r0 < r1) stats.segmentsSkipped++;
@@ -465,9 +479,11 @@ export class PagePool {
     const g = this.geometry, level = this.levels.get(ifd);
     if (!g || !level || x < 0 || y < 0 || x >= level.dims[0] || y >= level.dims[1]) return null;
     const log2 = g.pageLog2, mask = (1 << log2) - 1;
-    const slot = this.pages.get(pageKey(this.group, ifd, x >> log2, y >> log2));
+    const px = x >> log2, py = y >> log2;
+    if (level.window < 0 || !this.inside(level.window, px, py)) return null;
+    const slot = this.pages.get(pageKey(this.group, ifd, px, py));
     const page = slot === undefined ? null : this.slots[slot];
-    if (!page || page.win < 0 || (y & mask) >= page.ready) return null;
+    if (!page || page.win !== level.window || (y & mask) >= page.ready) return null;
     const [cellX, cellY, layer] = slotOrigin(g, slot);
     return [cellX + (x & mask), cellY + (y & mask), layer];
   }
@@ -479,12 +495,16 @@ export class PagePool {
     if (!at || this.geometry.rgba) return null;
     const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     this.readFbo ??= gl.createFramebuffer();
+    if (!this.readFbo) throw Error("Cannot allocate page-pool read framebuffer");
     const out = new Uint32Array(4);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
-    gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.tex, 0, at[2]);
-    gl.readPixels(at[0], at[1], 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound);
-    return out[0];
+    try {
+      gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.tex, 0, at[2]);
+      gl.readPixels(at[0], at[1], 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
+      return out[0];
+    } finally {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound);
+    }
   }
 
   dispose() { this.release(); }

@@ -146,7 +146,7 @@ test("executing Rust's evict/alloc commands keeps exact GL accounting and a boun
 // `intercept[op](call)` wraps the engine's handling of one `rg_command` op: `call.words` are the
 // command's words (op first), `call.run()` lets the engine answer, `call.reply(tag, word)` answers
 // with one single-word event instead, and `call.body(n)` reads/rewrites the first reply word.
-async function worker(t, fault = {}, { intercept } = {}) {
+async function worker(t, fault = {}, { intercept, pagedNative } = {}) {
   const g = gpu(fault), events = [], frames = new Map(), held = [];
   let serial = 0, hold = false;
   const scope = { location: base, postMessage: e => events.push(structuredClone(e)) };
@@ -246,7 +246,7 @@ async function worker(t, fault = {}, { intercept } = {}) {
     await until(() => count("done") > n);
   };
   function lose() { g.bytes -= drawable; drawable = 0; canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true })); }
-  await send({ type: "init", canvas, deviceProfile: { deviceMemory: 2, mobile: true }, testHooks: true });
+  await send({ type: "init", canvas, pagedNative, deviceProfile: { deviceMemory: 2, mobile: true }, testHooks: true });
   assert.equal(events[0].gpuBudgetBytes, cap);
   assert.equal(events[0].tier, "mobile-low");
   return { canvas, g, events, frames, send, frame, run, count, until, held, lose,
@@ -280,7 +280,7 @@ test("five mid-stream losses retire all objects, stale frames, paced gates and r
   await h.send({ ...query, slowMo: "paced", coldReload: true });
   for (let cycle = 1; cycle <= 5; cycle++) {
     await h.until(() => h.count("progress") >= cycle && h.held.length);
-    assert.ok(h.g.uploads >= cycle);
+    assert.ok(h.g.segments >= cycle);
     const stale = [...h.frames.values()], pending = h.held.splice(0);
     h.lose();
     h.lose();
@@ -298,14 +298,14 @@ test("five mid-stream losses retire all objects, stale frames, paced gates and r
     stale.forEach(fn => fn());
     assert.equal(h.g.draws, draws);
     pending.forEach(r => r.finish());
-    assert.equal(h.g.reads, cycle + 1);
+    assert.equal(h.g.reads, 2 * (cycle + 1)); // scalar and page-pool probes
   }
   await h.until(() => h.count("done") === 1);
   assert.equal(h.count("nativeView"), 6);
   assert.equal(h.count("restored"), 5);
   await h.send({ type: "readPixels" });
   assert.equal(h.events.at(-1).activeControllers, 0);
-  assert.ok(h.events.at(-1).tiles.every(t => t.rows === 32));
+  assert.equal(h.events.at(-1).counters.pagedLedger.complete, 2);
   assert.equal(h.events.at(-1).glError, 0);
   h.lose();
   assert.equal(h.g.live.size, 0);
@@ -334,7 +334,8 @@ test("hidden drops every tile, and showing again re-streams them from the engine
 });
 
 test("3x DPR slow GPU lowers measured p95 and returns to full resolution on fast frames", async t => {
-  const h = await worker(t);
+  // The simulated full-cost control draws five individual tile textures.
+  const h = await worker(t, {}, { pagedNative: false });
   await h.run({});
   const pan = () => h.send({ type: "camera", bounds, width: 192, height: 192, dpr: 3 });
   await pan();
@@ -376,13 +377,14 @@ test("3x DPR slow GPU lowers measured p95 and returns to full resolution on fast
 test("expensive strip uploads yield after one strip and complete every tile", async t => {
   const h = await worker(t);
   h.g.uploadCost = 7;
+  const before = h.g.segments; // exclude the capability probe
   await h.run({});
-  assert.ok(h.g.uploads >= 10);
-  assert.equal(new Set(h.g.uploadFrames).size, h.g.uploads);
+  assert.ok(h.g.segments >= 10);
+  assert.equal(new Set(h.g.segmentFrames.slice(before)).size, h.g.segments - before);
   await h.send({ type: "readPixels" });
   const pixels = h.events.at(-1);
-  assert.equal(pixels.tiles.length, 5);
-  assert.ok(pixels.tiles.every(t => t.rows === 32));
+  assert.equal(pixels.counters.pagedLedger.complete, 2);
+  assert.equal(pixels.counters.pagedLedger.streaming, 0);
   assert.equal(pixels.glError, 0);
 });
 
@@ -493,7 +495,7 @@ test("GPU timer samples degrade quality with cheap CPU submissions and ignore di
   const h = await worker(t, fault);
   h.g.measureWork = false;
   await h.run({});
-  h.g.load = 30;
+  h.g.load = 150; // one paged scene draw carries the full simulated GPU load
   async function pan() { await h.send({ type: "camera", bounds }); h.frame(); }
   for (let i = 0; i < 12; i++) await pan();
   assert.equal(h.count("quality"), 0);
@@ -1717,7 +1719,7 @@ test("a hidden restore defers its probe and a failed relink can be retried", asy
   fault.compile = false;
   await h.run({});
   assert.equal(h.count("restored"), 1);
-  assert.equal(h.g.reads, reads + 1);
+  assert.equal(h.g.reads, reads + 2); // both probes run on the restored context
   assert.equal(h.g.gl.getError(), 0);
 });
 

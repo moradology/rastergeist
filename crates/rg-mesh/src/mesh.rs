@@ -207,6 +207,8 @@ pub(super) struct MeshConfig<'a> {
     pub role: MeshLevel,
     /// Refine the raster outline so that paired levels share it.
     pub refine_perimeter: bool,
+    /// Only mosaic overlap proofs consume per-triangle gutter reach.
+    pub owner_bands: bool,
     pub camera: Camera3857,
     pub pieces: &'a [Bounds],
 }
@@ -273,7 +275,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 refinement_error: 0.,
                 coverage: TileCoverage::Whole,
                 origin_error: 0.,
-                reach: Some([0.; 2]),
+                reach: config.owner_bands.then_some([0.; 2]),
             },
             shared_grid: domain.is_regular().then_some(config.cells),
             vertices: BTreeMap::new(),
@@ -776,13 +778,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.draft.error = self.draft.error.max(error);
         // The owner band the sampler enforces must not truncate the modelled
         // filter footprint of any triangle, measured on the packed mesh.
-        let planned = [1, 2]
-            .map(|j| std::array::from_fn(|k| (actual[j][k] - actual[0][k]) / self.resolution[k]));
-        self.draft.reach = self
-            .draft
-            .reach
-            .zip(crate::cover::gutter_reach(t.map(|s| s.uv), planned))
-            .map(|(a, b)| [a[0].max(b[0]), a[1].max(b[1])]);
+        if let Some(reach) = self.draft.reach {
+            let planned = [1, 2].map(|j| {
+                std::array::from_fn(|k| (actual[j][k] - actual[0][k]) / self.resolution[k])
+            });
+            self.draft.reach = crate::cover::gutter_reach(t.map(|s| s.uv), planned)
+                .map(|r| [reach[0].max(r[0]), reach[1].max(r[1])]);
+        }
         if !capped {
             self.draft.refinement_error = self.draft.refinement_error.max(error);
         }
@@ -1232,6 +1234,7 @@ mod tests {
             cells: 8,
             role: MeshLevel::Fine,
             refine_perimeter: false,
+            owner_bands: false,
             camera,
             pieces,
         }
@@ -1517,6 +1520,7 @@ mod tests {
                 cells: 8,
                 role: MeshLevel::Fine,
                 refine_perimeter: true,
+                owner_bands: true,
                 camera,
                 pieces: &[],
             };

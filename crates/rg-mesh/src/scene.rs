@@ -26,7 +26,10 @@ use crate::{Camera3857, MeshLevel, NativeView, Projection};
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::CogIndex;
 use rg_core::{Rect, SourceId};
-use rg_georef::{GeoGrid, InputBinding, NativeTileSpec, PlanError, Point, source_grids};
+use rg_georef::{
+    Footprint, GeoGrid, InputBinding, NativeTileSpec, PlanError, Point, SourceGrids,
+    ViewProjection, coverage_scale, resolve_cached_grid, source_grids,
+};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -68,6 +71,8 @@ pub struct SceneMesh {
     /// `q` runs over `[0, width] x [0, height]`.
     pub rect: Rect,
     pub levels: Vec<SceneLevel>,
+    /// Index of the reference grid in the sorted sampling pyramid.
+    pub ref_level: u16,
     /// `px` holds `q`.
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u16>,
@@ -113,6 +118,7 @@ impl SceneMesh {
             origin,
             bounds,
             rect,
+            ref_level: 0,
             levels,
             vertices,
             indices,
@@ -180,8 +186,35 @@ fn scene_level(
     })
 }
 
+/// Resolve bindings before deduplicating scales. A fixed binding may name
+/// the second of two same-scale IFDs (e.g. an independent sibling image).
+fn compatible_levels(
+    grids: &BTreeMap<SourceId, SourceGrids>,
+    inputs: &[InputBinding],
+) -> Result<Vec<(f64, u16, bool)>, PlanError> {
+    let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
+    let cache = &grids[&primary];
+    let mut levels = Vec::new();
+    for i in 0..cache.cog.ifds.len() {
+        let ifd = i as u16;
+        if let Ok(level) = resolve_cached_grid(grids, inputs, ifd) {
+            levels.push((
+                cache.require(primary, ifd)?.decimation(),
+                ifd,
+                level.row_streaming,
+            ));
+        }
+    }
+    if levels.is_empty() {
+        return Err(resolve_cached_grid(grids, inputs, 0).unwrap_err());
+    }
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    levels.dedup_by(|a, b| a.0 == b.0);
+    Ok(levels)
+}
+
 /// The scene mesh of a planned single view: one tessellation of the bounding
-/// rectangle of `view`'s fine tiles, and its fine and root (underlay) levels.
+/// rectangle of `view`'s fine tiles, with the registered sampling pyramid.
 /// `None` for a view without fine tiles.
 pub fn plan_scene_mesh(
     sources: &BTreeMap<SourceId, CogIndex>,
@@ -200,25 +233,92 @@ pub fn plan_scene_mesh(
     }) else {
         return Ok(None);
     };
+    build_scene(sources, inputs, camera, rect, view.resolved_ifd)
+}
+
+/// Build the paged display geometry directly on the source lattice. The outer
+/// rectangle is tile-aligned for stable geometry on small resident pans. Tiles
+/// are never tessellated or charged for gutters on this path.
+pub fn plan_paged_scene(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+) -> Result<(NativeView, Option<SceneMesh>), PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
-    let cog = sources
-        .get(&primary)
-        .ok_or(PlanError::MissingSource(primary))?;
-    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
     let grids = source_grids(sources, inputs)?;
     let cache = &grids[&primary];
-    let reference = cache.require(primary, view.resolved_ifd)?;
+    let points = Cell::new(0);
+    let base = Projection::for_ifd(cache.cog, 0, &points)?;
+    let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&base, p)).collect();
+    let scale = coverage_scale(&base, &footprints, camera.resolution());
+    let compatible = compatible_levels(&grids, inputs)?;
+    let (_, ifd, streaming) = compatible
+        .iter()
+        .rev()
+        .find(|l| l.0 <= scale)
+        .unwrap_or(&compatible[0]);
+    let (ifd, streaming) = (*ifd, *streaming);
+    let proj = Projection::for_ifd(cache.cog, ifd, &points)?;
+    let meta = &cache.cog.ifds[usize::from(ifd)];
+    let mut view = NativeView {
+        resolved_ifd: ifd,
+        row_streaming: streaming,
+        ..NativeView::empty()
+    };
+    let mut rect: Option<Rect> = None;
+    for (i, &piece) in pieces.iter().enumerate() {
+        let bounds = if ifd == 0 {
+            footprints[i].tile_bounds(proj.rect())
+        } else {
+            Footprint::new(&proj, piece).tile_bounds(proj.rect())
+        };
+        let range = |axis: usize, step: u32, limit: u32| {
+            let step = f64::from(step);
+            let lo = (((bounds[axis] - 2.) / step).floor() * step) as u32;
+            let hi = (((bounds[axis + 2] + 2.) / step).ceil() * step) as u32;
+            (lo.min(limit), hi.min(limit))
+        };
+        let (x0, x1) = range(0, meta.tile_width, meta.width);
+        let (y0, y1) = range(1, meta.tile_height, meta.height);
+        if x0 < x1 && y0 < y1 {
+            rect = Some(rect.map_or(Rect::new(x0, y0, x1, y1), |r| {
+                Rect::new(r.x0.min(x0), r.y0.min(y0), r.x1.max(x1), r.y1.max(y1))
+            }));
+        }
+    }
+    view.proj_points = points.get();
+    let mesh = match rect {
+        Some(rect) => build_scene(sources, inputs, camera, rect, ifd)?,
+        None => None,
+    };
+    Ok((view, mesh))
+}
+
+fn build_scene(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    rect: Rect,
+    reference_ifd: u16,
+) -> Result<Option<SceneMesh>, PlanError> {
+    let pieces = camera.pieces()?;
+    let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
+    let grids = source_grids(sources, inputs)?;
+    let cache = &grids[&primary];
+    let cog = cache.cog;
+    let src = CrsModel::from_geo_keys(&cog.geo_keys)?;
+    let reference = cache.require(primary, reference_ifd)?;
     let points = Cell::new(0);
     let proj = Projection {
         src: Cow::Borrowed(&src),
-        ifd: &cog.ifds[usize::from(view.resolved_ifd)],
+        ifd: &cog.ifds[usize::from(reference_ifd)],
         grid: Cow::Borrowed(reference),
         points: &points,
     };
     let spec = NativeTileSpec {
         tile_id: 0,
-        primary_ifd: view.resolved_ifd,
+        primary_ifd: reference_ifd,
         tx: 0,
         ty: 0,
         valid_rect: rect,
@@ -231,6 +331,7 @@ pub fn plan_scene_mesh(
             cells,
             role: MeshLevel::Fine,
             refine_perimeter: false,
+            owner_bands: false,
             camera,
             pieces: &pieces,
         };
@@ -258,27 +359,34 @@ pub fn plan_scene_mesh(
             Err(PlanError::GeometryLimit)
         };
     };
-    // The fine level, then the root: the level of the view's underlay tiles.
-    let root = view
-        .tiles
-        .iter()
-        .find(|m| m.level == MeshLevel::Underlay)
-        .map(|m| m.tile.primary_ifd);
-    let mut levels = Vec::with_capacity(2);
-    for ifd in [Some(view.resolved_ifd), root].into_iter().flatten() {
+    let mut levels = Vec::new();
+    for (_, ifd, _) in compatible_levels(&grids, inputs)? {
         let grid = cache.require(primary, ifd)?;
-        match scene_level(cog, reference, grid, &src, ifd, rect) {
-            Some(level) => levels.push(level),
-            // The reference level always maps onto itself.
-            None if ifd == view.resolved_ifd => return Err(PlanError::GeometryLimit),
-            None => {}
+        if let Some(level) = scene_level(cog, reference, grid, &src, ifd, rect) {
+            levels.push(level);
         }
+    }
+    levels.sort_by(|a, b| a.octave.total_cmp(&b.octave));
+    // WebGL2 uniform budget. Retain the active neighbourhood and a coarse fallback.
+    if levels.len() > 16 {
+        let reference_index = levels
+            .iter()
+            .position(|l| l.ifd == reference_ifd)
+            .unwrap_or(0);
+        let start = reference_index.saturating_sub(7).min(levels.len() - 16);
+        let root = *levels.last().unwrap();
+        levels = levels[start..start + 15].to_vec();
+        levels.push(root);
     }
     let key = GeometryKey::of(m.origin, &m.vertices, &m.indices);
     Ok(Some(SceneMesh {
         origin: m.origin,
         bounds: m.bounds,
         rect,
+        ref_level: levels
+            .iter()
+            .position(|l| l.ifd == reference_ifd)
+            .ok_or(PlanError::GeometryLimit)? as u16,
         levels,
         vertices: m.vertices,
         indices: m.indices,

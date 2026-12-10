@@ -410,6 +410,7 @@ export class MockWebGL2 {
   uniform4f(l, a, b, c, d) { this.setUniform(l, [a, b, c, d]); }
   uniform2i(l, a, b) { this.setUniform(l, [a, b]); }
   uniform3i(l, a, b, c) { this.setUniform(l, [a, b, c]); }
+  uniform1fv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform4iv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform4fv(l, v) { this.setUniform(l, Array.from(v)); }
   uniform2fv(l, v) { this.setUniform(l, Array.from(v)); }
