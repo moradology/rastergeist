@@ -10,9 +10,11 @@
 //! [`Cmd::IngestBytes`] (bulk data plane: `rg_ingest_bytes`) have no wire form.
 //!
 //! `Submit` (op 16): `hist_bins:u32 hist_min:f32 hist_max:f32 | palette:bytes | flags:u32 |
-//! kind:u32 | variant fields`, where the first three are the per-query [`SubmitOptions`]
+//! [drawable projection] | kind:u32 | variant fields`, where the first three are the per-query [`SubmitOptions`]
 //! histogram, `palette` the custom palette (empty for none) and `flags` bit 0
-//! `nearest_filter`, bit 1 `resident_analytics`. See [`encode_cmd`] for variant layouts;
+//! `nearest_filter`, bit 1 `resident_analytics`. Bit 2 includes the drawing buffer width
+//! and height (u32 each) and 16 column-major f64 Mercator-to-clip coefficients before
+//! the submit kind. See [`encode_cmd`] for variant layouts;
 //! it is the executable specification.
 //!
 //! # Events
@@ -183,10 +185,24 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
             let palette = r.bytes()?;
             let flags = r.u32()?;
-            if flags & !3 != 0 {
+            if flags & !7 != 0 {
                 return err("unknown submit flags");
             }
+            let projection = if flags & 4 != 0 {
+                let viewport = [r.u32()?, r.u32()?];
+                let mut matrix = [0.; 16];
+                for entry in &mut matrix {
+                    *entry = r.f64()?;
+                }
+                if viewport.contains(&0) || !matrix.iter().all(|v| v.is_finite()) {
+                    return err("invalid drawable projection");
+                }
+                Some(rg_plan::GroundProjection { matrix, viewport })
+            } else {
+                None
+            };
             let options = SubmitOptions {
+                projection,
                 native_histogram: (bins > 0).then_some((min, max, bins)),
                 custom_palette: (!palette.is_empty()).then_some(palette),
                 nearest_filter: flags & 1 != 0,
@@ -638,7 +654,17 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
     let (min, max, bins) = o.native_histogram.unwrap_or((0.0, 0.0, 0));
     w.u32(16).u32(bins).f32(min).f32(max);
     w.bytes(o.custom_palette.as_deref().unwrap_or(&[]));
-    w.u32(u32::from(o.nearest_filter) | u32::from(o.resident_analytics) << 1);
+    w.u32(
+        u32::from(o.nearest_filter)
+            | u32::from(o.resident_analytics) << 1
+            | u32::from(o.projection.is_some()) << 2,
+    );
+    if let Some(p) = o.projection {
+        w.u32(p.viewport[0]).u32(p.viewport[1]);
+        for x in p.matrix {
+            w.f64(x);
+        }
+    }
     match s {
         Submit::SingleBand {
             source,

@@ -116,6 +116,8 @@ export function gpu(fault = {}) {
     uniform2f(name, x, y) { uniforms.set(name, [x, y]); },
     uniform2i(name, x, y) { uniforms.set(name, [x, y]); },
     uniform3i(name, x, y, z) { uniforms.set(name, [x, y, z]); },
+    uniform1f(name, v) { uniforms.set(name, v); },
+    uniform1fv(name, v) { uniforms.set(name, Array.from(v)); },
     uniform4iv(name, v) { uniforms.set(name, Array.from(v)); },
     uniform4fv(name, v) { uniforms.set(name, Array.from(v)); },
     pixelStorei(name, value) { if (name in unpack) unpack[name] = value; },
@@ -147,6 +149,7 @@ export function gpu(fault = {}) {
       const channels = fmt === "RGBA" ? 4 : 1, rowLength = unpack.UNPACK_ROW_LENGTH || w;
       assert.deepEqual([unpack.UNPACK_SKIP_ROWS, unpack.UNPACK_SKIP_PIXELS], [0, 0], "3D uploads use no unpack skips");
       state.segments++;
+      (state.segmentFrames ??= []).push(state.frame);
       state.now += state.uploadCost;
       for (let row = 0; row < h; row++) {
         const from = row * rowLength * channels;
@@ -227,18 +230,26 @@ export function gpu(fault = {}) {
       const lut = bindings.get("TEXTURE" + uniforms.get("u_lut"));
       let word;
       if (prog.uniforms.includes("u_pool")) {
-        // The paged addressing probe: the texel under q = (1.5, .5) of level 0, through the
-        // page table (slot | ready << 15 | VALID << 24) and the atlas (layer, cell, texel).
+        // Independently walk the probe's levels, stopping on the first arrived
+        // own texel (including a zero word). The overview contains the test word.
         const pool = arrays.get("TEXTURE" + uniforms.get("u_pool")), table = bindings.get("TEXTURE" + uniforms.get("u_pt"));
-        const [p, a, side] = uniforms.get("u_pool_geometry"), [ax, ay] = uniforms.get("u_level_anchor");
-        const [phiX, phiY, sx, sy] = uniforms.get("u_level_map"), [blockX, blockY, pageX, pageY] = uniforms.get("u_level_window");
-        const tx = ax + Math.floor(phiX + sx * 1.5), ty = ay + Math.floor(phiY + sy * 0.5), mask = (1 << side) - 1;
-        const px = tx >> p, py = ty >> p, inside = px - pageX >= 0 && px - pageX <= mask && py - pageY >= 0 && py - pageY <= mask;
-        const entry = inside ? table.image[(blockY + (py & mask)) * table.w + blockX + (px & mask)] : 0;
-        const slot = entry & 0x7fff, ready = (entry >>> 15) & 0x1ff, cell = slot & ((1 << (2 * a)) - 1);
-        const layer = fault.atlas ? 0 : slot >> (2 * a), lx = tx & ((1 << p) - 1), ly = ty & ((1 << p) - 1);
-        const x = ((cell & ((1 << a) - 1)) << p) + lx, y = ((cell >> a) << p) + ly;
-        word = (entry >>> 24) & 1 && ly < ready ? pool.image[(layer * pool.h + y) * pool.w + x] : 0;
+        const [p, a, side] = uniforms.get("u_pool_geometry"), mask = (1 << side) - 1;
+        const levels = fault.levelWalk ? 1 : uniforms.get("u_levels");
+        for (let l = 0; l < levels; l++) {
+          const [ax, ay] = uniforms.get("u_level_anchor").slice(4*l);
+          const [phiX, phiY, sx, sy] = uniforms.get("u_level_map").slice(4*l);
+          const [blockX, blockY, pageX, pageY] = uniforms.get("u_level_window").slice(4*l);
+          const tx = ax + Math.floor(phiX + sx * 1.5), ty = ay + Math.floor(phiY + sy * .5);
+          const px = tx >> p, py = ty >> p;
+          if (blockX < 0 || px-pageX < 0 || px-pageX > mask || py-pageY < 0 || py-pageY > mask) continue;
+          const entry = table.image[(blockY + (py & mask)) * table.w + blockX + (px & mask)];
+          const slot = entry & 0x7fff, ready = (entry >>> 15) & 0x1ff, cell = slot & ((1 << (2 * a)) - 1);
+          const layer = fault.atlas ? 0 : slot >> (2 * a), lx = tx & ((1 << p) - 1), ly = ty & ((1 << p) - 1);
+          if (!((entry >>> 24) & 1) || ly >= ready) continue;
+          const x = ((cell & ((1 << a) - 1)) << p) + lx, y = ((cell >> a) << p) + ly;
+          word = pool.image[(layer * pool.h + y) * pool.w + x];
+          break;
+        }
         if (!word) return fb.attachment.image.fill(0);
       } else {
         word = fault.fetch ? 0 : bindings.get("TEXTURE" + uniforms.get("u_tile")).image[0];

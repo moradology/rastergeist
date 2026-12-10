@@ -654,7 +654,7 @@ impl Sim {
     }
 
     /// Submit a camera and drive it to `end`. True if the query finished.
-    fn step(&mut self, camera: Camera3857, end: End) -> bool {
+    fn step(&mut self, camera: impl Into<rg_plan::PageCamera>, end: End) -> bool {
         let before = self.engine.page_pool_fingerprint();
         self.engine
             .submit_native_camera(self.inputs.clone(), camera, self.program.clone(), vec![]);
@@ -778,7 +778,8 @@ fn random_walk(seed: u64, dim: u32, tile: u32, page_size: u32, cap: u64, steps: 
 #[test]
 fn a_command_only_host_stays_in_lockstep_over_a_random_walk() {
     // 256-texel tiles under a low cap: 128-texel pages, and a pool far smaller than the layer.
-    let sim = random_walk(11, 2048, 256, 0, 8 * MIB, 220);
+    // Whole-view overview fitting reduces churn; keep testing at least 100 evictions.
+    let sim = random_walk(11, 2048, 256, 0, 8 * MIB, 360);
     let h = &sim.host;
     assert!(
         h.manifests > 150 && sim.strips > 1500,
@@ -851,6 +852,51 @@ fn tiles_that_no_page_size_divides_stay_in_lockstep() {
 }
 
 #[test]
+fn pitched_camera_streams_local_mip_bands_and_a_coarse_fallback() {
+    // Ground-plane pinhole projection. At y=512 the pixel footprint is
+    // 1x1 texel; near y=2048 its minor axis spans more than three texels.
+    let width = 1024.;
+    let world = rg_core::mercator::WORLD;
+    let mut m = [0.; 16];
+    m[0] = 2. * world / width;
+    m[5] = -2. * world / width;
+    m[12] = -m[0] * 0.5 - 2. * 1024. / width;
+    m[13] = -m[5] * 0.5 - 2. * 512. / width;
+    m[7] = -world * 0.0015;
+    m[15] = 1. - m[7] * 0.5 - 512. * 0.0015;
+
+    let display = rg_plan::PageCamera {
+        camera: Camera3857 {
+            bounds: [0., 0., 2048., 2048.],
+            width: 1024,
+            height: 1024,
+        },
+        projection: Some(rg_plan::GroundProjection {
+            matrix: m,
+            viewport: [1024; 2],
+        }),
+        nearest: false,
+    };
+    let mut sim = Sim::new(5, cog(2048, 256), 128);
+    assert!(sim.step(display, End::Finish));
+    let has = |ifd, px, py| {
+        sim.host
+            .by_page
+            .keys()
+            .any(|p| (p.ifd, p.px, p.py) == (ifd, px, py))
+    };
+    // Compare the same two world positions at each physical resolution.
+    assert!(has(0, 8, 13), "fine foreground");
+    assert!(!has(0, 8, 1), "no fine I/O at the horizon");
+    assert!(has(1, 4, 0), "coarser horizon");
+    assert!(!has(1, 4, 6), "no intermediate I/O in the foreground");
+    assert!(
+        has(3, 1, 0),
+        "root is always available for streaming fallback"
+    );
+}
+
+#[test]
 fn a_warm_view_streams_nothing_and_a_pan_streams_only_new_pages() {
     let mut sim = Sim::new(5, cog(2048, 256), 0);
     sim.engine.set_native_residency_cap(64 * MIB);
@@ -893,9 +939,12 @@ fn a_warm_view_streams_nothing_and_a_pan_streams_only_new_pages() {
 }
 
 #[test]
-fn the_default_engine_never_emits_manifest_v4() {
+fn an_opted_out_engine_emits_manifest_v3() {
     let file = cog(512, 256);
-    let mut engine = Engine::new(Config::default());
+    let mut engine = Engine::new(Config {
+        paged_native: false,
+        ..Config::default()
+    });
     engine.set_ledger_residency(true);
     engine.register_source_index(SourceId(1), parse_cog(&file).unwrap());
     let mut net = SimNet::new(3, 64, 4096);

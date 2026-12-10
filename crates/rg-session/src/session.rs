@@ -268,6 +268,11 @@ impl Session {
         };
         let e = &mut self.engine;
         e.set_resident_analytics(options.resident_analytics);
+        let display = |camera| rg_plan::PageCamera {
+            camera,
+            projection: options.projection,
+            nearest: options.nearest_filter,
+        };
         let query = match prepared {
             Prepared::Window(spec) => e.submit(*spec),
             Prepared::Rgb {
@@ -284,14 +289,20 @@ impl Session {
                 program,
                 have,
                 histogram,
-            } => e.submit_native_camera_with_histogram(inputs, camera, program, have, histogram),
+            } => e.submit_native_camera_with_histogram(
+                inputs,
+                display(camera),
+                program,
+                have,
+                histogram,
+            ),
             Prepared::CameraRgb {
                 inputs,
                 camera,
                 programs,
                 stretch,
                 have,
-            } => e.submit_native_camera_rgb(inputs, camera, programs, stretch, have),
+            } => e.submit_native_camera_rgb(inputs, display(camera), programs, stretch, have),
             Prepared::Mosaic {
                 scenes,
                 camera,

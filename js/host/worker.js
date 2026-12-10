@@ -227,7 +227,7 @@ let testHooks = false;
 // maxTextureSize }` to force the page side (a power of two, 8..256) or to lower the device
 // limits the ledger shapes the pool's atlas for (tests and diagnostics).
 let pagedOption = null;
-function setPagedOption(value) {
+function setPagedOption(value = true) {
   pagedOption = value ? { pageSize: 0, ...(typeof value === "object" ? value : {}) } : null;
 }
 const pagedActive = () => Boolean(pagedOption) && capabilities?.pagedNative === true;
@@ -1574,6 +1574,7 @@ self.onmessage = async (ev) => {
       ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete") ? { discrete: null } : null),
       ...msg.style,
     });
+    const previousFilter = native?.bilinear;
     let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
     if (native && surface.name === "active" && nativeMode) {
       try {
@@ -1591,7 +1592,14 @@ self.onmessage = async (ev) => {
       }
     }
     reply(true, drawn);
-    refreshMosaicFilter();
+    // Nearest and continuous select different mip intervals. Keep the current
+    // pages while Rust plans any newly needed pages for the same viewport.
+    if (previousFilter !== native?.bilinear && pagedActive() && replayToken.msg.type !== "nativeMosaic3857") {
+      await submit({ ...replayToken.msg, coldReload: false, forceReplay: false },
+        { camera: replayCamera(), resubmit: true });
+    } else {
+      refreshMosaicFilter();
+    }
     return;
   }
   if (msg.type === "mesh") {
@@ -1917,8 +1925,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     }
     // Single views go through the page pool (Manifest v4) when the renderer can execute it.
     // A change empties the ledger; the renderer is empty too (a new renderer or engine).
-    // Hosts that never asked for it send nothing: the engine's default is the per-tile path.
-    if (pagedOption) abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
+    abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
     nativeFloorBytes = mosaic ? floor : 0;
     nativeConfigured = true;
     reportedFixed = null; // a replacement engine's ledger starts at zero: always report here
@@ -1943,12 +1950,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   wasmCpuMs = 0;
 
   const ownsTextures = isLocal();
+  const projection = pagedActive() && !mosaic ? msg.projection : null;
   let qid = 0;
   if (isRgb) {
     qid = nativeMode
       ? abi.submit("nativeCameraRgb", {
         bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
-      })
+      }, { projection, nearestFilter: !native.bilinear })
       : abi.submit("viewportRgb", {
         bindings, bounds, width, height, resample, ir: rgbIrBytes, vmin, vmax, gamma,
       });
@@ -1980,7 +1988,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       qid = abi.submit("nativeCamera", {
         bindings, bounds, width, height, ir: irBytes,
         // A paged renderer keeps no CPU copy of its texels: the engine reduces what it decodes.
-      }, { histogram, residentAnalytics: ownsTextures && !native.pagedEnabled });
+      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: ownsTextures && !native.pagedEnabled });
     } else if (isMap) {
       qid = abi.submit("viewport", {
         sources: srcIds, bands: msg.inputs ? msg.inputs.map((i) => i.band ?? 0) : null, bounds,

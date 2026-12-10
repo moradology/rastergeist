@@ -348,10 +348,11 @@ impl Engine {
                 })
             }
             Target::Camera {
-                camera,
+                display,
                 have,
                 analytics,
             } => {
+                let camera = &display.camera;
                 // A paged single view (Manifest v4) plans against the page
                 // pool: its budget is what the pool can hold of this layer.
                 let cap = self.residency.cap_or(self.native_gpu_bytes);
@@ -379,14 +380,36 @@ impl Engine {
                 });
                 let staged = match stage.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
-                    _ => rg_plan::plan_native_view_with_residency(
-                        self.sources.indices(),
-                        &q.inputs,
-                        *camera,
-                        budget,
-                        have,
-                    )
-                    .and_then(|view| {
+                    _ => (|| {
+                        if layer.is_some() && !*analytics {
+                            return rg_plan::plan_paged_scene(
+                                self.sources.indices(),
+                                &q.inputs,
+                                *camera,
+                            );
+                        }
+                        // Exact native-resolution analytics still need the visible
+                        // reference tile masks. Display-only paged views skip them.
+                        let view = rg_plan::plan_native_view_with_residency(
+                            self.sources.indices(),
+                            &q.inputs,
+                            *camera,
+                            budget,
+                            have,
+                        )?;
+                        let mesh = if layer.is_some() {
+                            rg_plan::plan_scene_mesh(
+                                self.sources.indices(),
+                                &q.inputs,
+                                *camera,
+                                &view,
+                            )?
+                        } else {
+                            None
+                        };
+                        Ok((view, mesh))
+                    })()
+                    .and_then(|(view, mesh)| {
                         self.native_stats.observe_camera_view(&view);
                         let group = self.residency.group(&q.inputs);
                         let overflow = |o: residency::Overflow| PlanError::ResidencyOverflow {
@@ -394,12 +417,6 @@ impl Engine {
                             cap: o.cap,
                         };
                         let blob = if let Some(layer) = &layer {
-                            let mesh = rg_plan::plan_scene_mesh(
-                                self.sources.indices(),
-                                &q.inputs,
-                                *camera,
-                                &view,
-                            )?;
                             let tiles: Vec<_> = view
                                 .tiles
                                 .iter()
@@ -418,6 +435,7 @@ impl Engine {
                                     group,
                                     &tiles,
                                     mesh.as_ref(),
+                                    Some((*display, budget)),
                                     layer,
                                     view.row_streaming,
                                 )
@@ -481,6 +499,7 @@ impl Engine {
                         }
                         None => have.iter().copied().collect(),
                     };
+                    self.native_stats.tiles_visible = tiles.len() as u64;
                     if let (true, Some(program)) = (*analytics, q.program.scalar()) {
                         // Underlay tiles get empty masks, so coarse units never count.
                         let mut masks =

@@ -272,6 +272,7 @@ async function streamView(t, cap) {
   r.layer("seam", "b0");
   const abi = new Abi(wasm, wasm.rg_engine_new(1 << 24, 8)), scratch = wasm.rg_alloc(fixture.length);
   // The planner's budget is generous: only the ledger's exact bytes meet the cap.
+  abi.setPagedNative(false, 0); // Exercise the per-tile v3 charge model.
   abi.setNativeGpuBudget(1 << 26);
   abi.setNativeResidencyCap(cap);
   abi.setNativeFixedGpuBytes(r.fixedGpuBytes());

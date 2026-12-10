@@ -68,7 +68,7 @@
 //! +32  f64   origin_x            +40  f64  origin_y     (EPSG:3857 m)
 //! +48  f32x4 bounds (left, bottom, right, top) relative to the origin
 //! +64  u32   size_x              +68  u32  size_y       (reference texels the mesh spans)
-//! +72  u32   mesh cells          +76  u32  reserved
+//! +72  u32   mesh cells          +76  f32  lod_bias (octaves)
 //! per level, finest first:
 //! +0   u32   ifd
 //! +4   u32   dims_x              +8   u32  dims_y
@@ -272,7 +272,7 @@ pub(crate) fn encode(seq: u32, flags: u32, commands: &[PageCmd], scenes: &[Scene
             &[
                 s.index,
                 s.group.raw(),
-                m.levels.len() as u32,
+                m.levels.len() as u32 | (u32::from(m.ref_level) << 16),
                 first_vertex,
                 m.vertices.len() as u32,
                 first_index,
@@ -286,7 +286,12 @@ pub(crate) fn encode(seq: u32, flags: u32, commands: &[PageCmd], scenes: &[Scene
         f32s(&mut out, &m.bounds);
         u32s(
             &mut out,
-            &[m.rect.width(), m.rect.height(), u32::from(m.cells), 0],
+            &[
+                m.rect.width(),
+                m.rect.height(),
+                u32::from(m.cells),
+                rg_plan::LOD_BIAS.to_bits(),
+            ],
         );
         for (level, window) in m.levels.iter().zip(&s.windows) {
             u32s(
@@ -351,6 +356,7 @@ pub struct DecodedScene {
     pub bounds: [f32; 4],
     pub size: [u32; 2],
     pub cells: u32,
+    pub lod_bias: f32,
     pub levels: Vec<DecodedLevel>,
 }
 
@@ -412,6 +418,7 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
             ],
             size: [u32_at(at + 64)?, u32_at(at + 68)?],
             cells: u32_at(at + 72)?,
+            lod_bias: f32_at(at + 76)?,
             levels: Vec::with_capacity(n_levels),
         };
         at += SCENE_BYTES;
@@ -552,6 +559,7 @@ mod tests {
         assert_eq!((s.vertices.clone(), s.indices.clone()), (0..4, 0..6));
         assert_eq!((s.origin, s.bounds), (m.origin, m.bounds));
         assert_eq!((s.size, s.cells), ([64, 32], 1));
+        assert_eq!(s.lod_bias, 1.15_f64.log2() as f32);
         assert_eq!(s.levels.len(), 2);
         for (level, (decoded, window)) in m.levels.iter().zip(s.levels.iter().zip([Some(2), None]))
         {

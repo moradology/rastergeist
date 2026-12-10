@@ -58,7 +58,8 @@ export async function verifyNative(worker, canvas, compileFormula, base, testCon
     slowMo: "off",
   };
   const run = (edits = {}) => receive("done", () => send("nativeTiles3857", { ...query, ...edits }));
-  await receive("ready", () => worker.postMessage({ type: "init", canvas, testHooks: true }, [canvas]));
+  // This oracle checks individual v3 tiles and their gutter row frontiers.
+  await receive("ready", () => worker.postMessage({ type: "init", canvas, pagedNative: false, testHooks: true }, [canvas]));
   await receive("nativeView", () => send("nativeTiles3857", { ...query, slowMo: "step" }));
 
   // Independent oracle in global IFD texels, including provisional taps and the coarse

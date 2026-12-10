@@ -315,9 +315,10 @@ export class Abi {
    * donors. `residentAnalytics`: the renderer keeps its committed R32UI words and answers
    * `residentAnalytics` poll records, so analytics never decode resident tiles again.
    */
-  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false } = {}) {
+  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null } = {}) {
     const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
-      .bytes(palette ?? new Uint8Array(0)).u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0));
+      .bytes(palette ?? new Uint8Array(0)).u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0));
+    if (projection) w.u32(projection.width).u32(projection.height).f64s(projection.matrix);
     SUBMIT[kind](w, args);
     return this.one(w, EV.submitted).view.getUint32(0, true);
   }

@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { glob, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
+import { deflateSync } from "node:zlib";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { acquireChromeLock } from "./chrome_lock.mjs";
@@ -132,7 +133,7 @@ describe("1. WebGL2 state hygiene spy", () => {
     assert.ok(tel.stateHygiene.checks >= 2 && tel.stateHygiene.leaks === 0);
     // The probe's FBO, TF object, buffers and textures are gone; only the layer's programs, LUT and
     // world-copy origin buffer live.
-    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 3, Texture: 1 });
+    assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 5, Texture: 1 });
     assert.equal(h.init.relay, true);
     assert.equal(h.init.capabilities.maxTextureSize, 8192);
   });
@@ -584,7 +585,7 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     drain(h);
     const live = h.gl.live(h.firstId);
     // Nine tile textures and the LUT; one scene (vertex array, vertex and index buffer) and the origin buffer.
-    assert.deepEqual(live, { Texture: 10, Buffer: 3, VertexArray: 1, Program: 3 });
+    assert.deepEqual(live, { Texture: 10, Buffer: 3, VertexArray: 1, Program: 5 });
     assert.ok(h.map.listenerCount() >= 2);
     h.layer.onRemove(h.map, h.gl);
     assert.deepEqual(h.gl.live(h.firstId), {}, "0 leaked GL objects");
@@ -689,6 +690,54 @@ describe("4. Idleness guarantee (no rAF spin)", () => {
     assert.equal(h.map.repaints, repaints);
   });
 
+  test("paged replans ignore subpixel jitter, accumulate drags, and retain pitch and bearing changes", (t) => {
+    let now = 1000;
+    t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const tick = ms => { now += ms; t.mock.timers.tick(ms); };
+    const h = setup(t, { layer: { planDelayMs: 50, planMaxWaitMs: 120 } });
+    const width = h.gl.drawingBufferWidth, height = h.gl.drawingBufferHeight;
+    const render = (offsetPx, pitch = 0, bearing = 0) => {
+      const lng = VIEW.lng + offsetPx * 360 / h.cam.worldSize;
+      const m = maplibreMatrix({ ...VIEW, lng, pitch, bearing, width, height }).matrix;
+      h.layer.render(h.gl, m);
+      return Array.from(m);
+    };
+    const plans = () => h.worker.of("nativeTiles3857");
+    const base = render(0);
+    tick(1);
+    assert.deepEqual(plans()[0].projection.matrix, base);
+
+    // Both sides of the anchor can move indefinitely within a half pixel.
+    for (const delta of [0.2, -0.3, 0.4, 0.1]) { render(delta); tick(130); }
+    assert.equal(plans().length, 1);
+    // A sequence of individually subpixel moves is measured from the submitted
+    // camera, so a slow drag eventually crosses the replan threshold.
+    for (const delta of [0.2, 0.35, 0.45, 0.6]) { render(delta); tick(1); }
+    assert.equal(plans().length, 2);
+
+    // A sustained drag submits the latest matrix at the maximum wait bound.
+    let latest;
+    for (let step = 1; step <= 6; step++) {
+      latest = render(step * 3);
+      tick(20);
+    }
+    assert.equal(plans().length, 3);
+    assert.deepEqual(plans()[2].projection.matrix, latest);
+
+    // A half turn has the same top-down AABB, but reverses the ground-to-screen
+    // transform. A pitch change must likewise carry a new perspective matrix.
+    const rotated = render(18, 0, 180);
+    tick(50);
+    assert.deepEqual(plans()[3].projection.matrix, rotated);
+    plans()[2].bounds.forEach((v, i) => assert.ok(Math.abs(v - plans()[3].bounds[i]) < 1e-3));
+    const pitched = render(18, 60, 180);
+    tick(50);
+    assert.deepEqual(plans()[4].projection.matrix, pitched);
+    for (const delta of [-0.03, 0.02, -0.04, 0]) { render(18 + delta, 60, 180); tick(130); }
+    assert.equal(plans().length, 5);
+  });
+
   test("repaints are requested only for new data or changed settings", (t) => {
     const h = setup(t);
     const r0 = h.map.repaints;
@@ -757,7 +806,7 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.map.fire("webglcontextrestored");
     const resync = h.worker.last("relayResync");
     assert.ok(resync && resync.epoch > h.init.epoch);
-    assert.deepEqual(h.gl.live(sinceRestore), { Buffer: 1, Program: 3, Texture: 1 }, `programs, LUT and origin buffer rebuilt ${JSON.stringify(h.gl.objects.filter((o) => o.id >= sinceRestore).map((o) => [o.type, o.id, o.deleted, o.gen]))}`);
+    assert.deepEqual(h.gl.live(sinceRestore), { Buffer: 1, Program: 5, Texture: 1 }, `programs, LUT and origin buffer rebuilt ${JSON.stringify(h.gl.objects.filter((o) => o.id >= sinceRestore).map((o) => [o.type, o.id, o.deleted, o.gen]))}`);
 
     // The worker answers with a fresh epoch from an empty mirror: every visible tile again.
     const fresh = relayMirror(h.init.capabilities, resync.epoch);
@@ -1151,10 +1200,68 @@ function nextDone(layer, timeoutMs = 10000) {
   });
 }
 
-/** The real relay worker + WASM engine on seam_3857.tif, bridged to a layer on the strict GL mock. */
-async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {} } = {}) {
+// Five tiled IFDs on a 2048² EPSG:3857 metre grid. Lay out the TIFF directories first,
+// then the deflated 128² tiles in coarse-to-fine order, as in a range-readable COG.
+function pitchedCog() {
+  const tile = deflateSync(Buffer.alloc(128 * 128, 123));
+  const SHORT = 3, LONG = 4, DOUBLE = 12;
+  const width = { [SHORT]: 2, [LONG]: 4, [DOUBLE]: 8 };
+  let cursor = 8;
+  const levels = [2048, 1024, 512, 256, 128].map((size, level) => {
+    const tiles = (size / 128) ** 2;
+    const offsets = Array(tiles).fill(0);
+    const tags = [
+      [254, LONG, [Number(level > 0)]], [256, LONG, [size]], [257, LONG, [size]],
+      [258, SHORT, [8]], [259, SHORT, [8]], [262, SHORT, [1]], [277, SHORT, [1]],
+      [322, LONG, [128]], [323, LONG, [128]], [324, LONG, offsets],
+      [325, LONG, Array(tiles).fill(tile.length)],
+    ];
+    if (level === 0) tags.push(
+      [33550, DOUBLE, [1, 1, 0]], [33922, DOUBLE, [0, 0, 0, 0, size, 0]],
+      [34735, SHORT, [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857]],
+    );
+    const start = cursor;
+    cursor += 2 + tags.length * 12 + 4;
+    const entries = tags.map(([tag, type, values], i) => {
+      const entry = start + 2 + i * 12;
+      const bytes = width[type] * values.length;
+      const valueAt = bytes <= 4 ? entry + 8 : cursor;
+      if (bytes > 4) cursor += bytes;
+      return { tag, type, values, entry, valueAt };
+    });
+    return { start, entries, offsets };
+  });
+  for (const { offsets } of [...levels].reverse()) {
+    for (let i = 0; i < offsets.length; i++) {
+      offsets[i] = cursor;
+      cursor += tile.length;
+    }
+  }
+  const file = Buffer.alloc(cursor);
+  file.write("II", 0);
+  file.writeUInt16LE(42, 2);
+  file.writeUInt32LE(levels[0].start, 4);
+  const writeValue = { [SHORT]: file.writeUInt16LE, [LONG]: file.writeUInt32LE, [DOUBLE]: file.writeDoubleLE };
+  for (const [i, { start, entries, offsets }] of levels.entries()) {
+    file.writeUInt16LE(entries.length, start);
+    file.writeUInt32LE(levels[i + 1]?.start ?? 0, start + 2 + entries.length * 12);
+    for (const { tag, type, values, entry, valueAt } of entries) {
+      file.writeUInt16LE(tag, entry);
+      file.writeUInt16LE(type, entry + 2);
+      file.writeUInt32LE(values.length, entry + 4);
+      values.forEach((v, j) => writeValue[type].call(file, v, valueAt + j * width[type]));
+      if (valueAt !== entry + 8) file.writeUInt32LE(valueAt, entry + 8);
+    }
+    for (const offset of offsets) tile.copy(file, offset);
+  }
+  return file;
+}
+
+/** The real relay worker and WASM engine bridged to a layer on the strict GL mock. */
+async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {}, tiff = null,
+  center = [1032, 1968], zoom = 21.3, pitch = 0, size = 512 } = {}) {
   const wasm = await readFile(wasmPath);
-  const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
+  tiff ??= await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (String(url).endsWith(".wasm")) return new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
     const [, a, b] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
@@ -1189,12 +1296,12 @@ async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {} } 
     }
     queueMicrotask(() => { if (!bridge.terminated) bridge.onmessage?.({ data: msg }); });
   };
-  const gl = new MockWebGL2({ width: 512, height: 512 });
-  const map = new FakeMap({ zoom: 21 });
+  const gl = new MockWebGL2({ width: size, height: size });
+  const map = new FakeMap({ zoom });
   // seam_3857.tif: four 32x32 tiles covering x 1000..1064 m, y 1936..2000 m (1 m pixels). The camera
   // looks at the shared tile corner; the probe point is a pixel center inside the south-east tile.
   const toLngLat = (x, y) => [(x / CAP) * 180, (Math.atan(Math.exp((y / CAP) * Math.PI)) * 360) / Math.PI - 90];
-  const [lng, lat] = toLngLat(1032, 1968);
+  const [lng, lat] = toLngLat(...center);
   const layer = new RastergeistLayer({ url: "https://tiles.test/seam.tif", range: [0, 256], colormap: "viridis",
     workerFactory: () => bridge, verifyState: "always", ...layerOptions });
   const first = gl.nextId;
@@ -1211,7 +1318,7 @@ async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {} } 
   const ready = new Promise((resolve) => layer.on("ready", resolve));
   layer.onAdd(map, gl);
   await ready;
-  const cam = maplibreMatrix({ lng, lat, zoom: 21.3, width: 512, height: 512 });
+  const cam = maplibreMatrix({ lng, lat, zoom, pitch, width: size, height: size });
   /** Render MapLibre frames until a query completes and every relayed op is uploaded. */
   async function settle() {
     const done = nextDone(layer);
@@ -1230,7 +1337,7 @@ async function realRelay(t, tag, { interrupt = null, layer: layerOptions = {} } 
 
 test("end to end: relay-mode worker decodes seam_3857.tif and the layer's cache mirrors it exactly",
   { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
-    const { layer, gl, map, raf, first, bridge, settle, probeAt } = await realRelay(t, "e2e");
+    const { layer, gl, map, raf, first, bridge, settle, probeAt } = await realRelay(t, "e2e", { layer: { pagedNative: false } });
     const tel = await settle();
     // Four fine tiles (plus any coarser underlay tile the planner keeps while they stream).
     assert.ok(tel.activeTiles >= 4 && tel.residentTiles >= 4, JSON.stringify(tel));
@@ -1277,7 +1384,7 @@ test("end to end: a relay-mode worker rejects native mosaics, whose coverage flo
 
 test("end to end: relayResync after a context restore re-sends the LUT and every visible tile",
   { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
-    const { layer, gl, map, settle, probeAt } = await realRelay(t, "resync");
+    const { layer, gl, map, settle, probeAt } = await realRelay(t, "resync", { layer: { pagedNative: false } });
     const before = await settle();
     const lutBefore = layer._renderer.lut;
     assert.ok(gl.uploads.some((u) => u.texture === lutBefore && u.nonzero), "initial LUT upload");
@@ -1619,13 +1726,13 @@ describe("7. Paged native (Manifest v4)", () => {
     for (const l of [1, 0]) for (const [tx, ty] of f.tiles(l)) mirror.upload(...f.strip(l, tx, ty));
   }
 
-  test("the layer opts in only where the self-test verifies the pool, and says so to the worker", (t) => {
-    const off = setup(t);
-    assert.equal("pagedNative" in off.init, false, "the default init message is unchanged");
+  test("the layer defaults to paged rendering where the self-test verifies the pool, and says so to the worker", (t) => {
+    const off = setup(t, { layer: { pagedNative: false } });
+    assert.equal(off.init.pagedNative, false);
     assert.deepEqual(Object.keys(off.init.capabilities).sort(), ["df64Verified", "gpuBudgetBytes", "maxTextureSize", "tier"]);
     assert.equal(off.layer.getTelemetry().paged, null);
 
-    const on = setup(t, { layer: { pagedNative: true }, dirty: true });
+    const on = setup(t, { dirty: true });
     assertSameState(on.gl.state(), on.initial);
     assert.equal(on.init.pagedNative, true);
     assert.equal(on.init.capabilities.pagedNative, true);
@@ -1740,9 +1847,34 @@ describe("7. Paged native (Manifest v4)", () => {
     assert.deepEqual(h.gl.live(h.firstId), { Buffer: 1, Program: 5, Texture: 1 });
   });
 
+  test("60° pitch requests fine foreground pages and coarser horizon pages", { skip: !wasmPath }, async (t) => {
+    // 2048² metre-grid EPSG:3857 COG, 128² tiles, constant value 123 at each overview.
+    const h = await realRelay(t, "pitched", { tiff: pitchedCog(), center: [1024, 820],
+      zoom: Math.log2(WORLD / (512 * 1.75)), pitch: 60, size: 256 });
+    const tel = await h.settle();
+    const msg = h.bridge.posted.find(m => m.type === "nativeTiles3857");
+    assert.deepEqual(msg.projection.matrix, Array.from(h.cam.matrix));
+    assert.deepEqual([msg.projection.width, msg.projection.height], [256, 256]);
+    const { pool, paged } = h.layer._renderer;
+    assert.equal(paged.lodBias, Math.fround(Math.log2(1.15)), "renderer receives the planner's bias over the wire");
+    // Independent screen projection of two points along the central ground transect.
+    const sample = (x, y) => {
+      const c = transform4(h.cam.matrix, ...toMercatorUnits(x, y));
+      assert.ok(Math.abs(c[0] / c[3]) < 1 && Math.abs(c[1] / c[3]) < 1, "inside the viewport");
+      return [...pool.levels.values()].filter(l => pool.locate(l.ifd,
+        Math.floor(x * l.dims[0] / 2048), Math.floor((2048 - y) * l.dims[1] / 2048))).map(l => l.ifd);
+    };
+    const near = sample(1024, 565), far = sample(1024, 1630);
+    assert.ok(near.includes(0), `foreground levels ${near}`);
+    assert.ok(!far.includes(0) && far.some(l => l > 0), `horizon levels ${far}`);
+    assert.equal(tel.stateHygiene.leaks, 0);
+    assert.equal(tel.drawCalls, 1);
+    t.diagnostic(`60° pitched COG, foreground IFDs [${near}], horizon IFDs [${far}]`);
+  });
+
   test("end to end: the relay worker's engine streams seam_3857.tif as Manifest v4 into the layer's pool",
     { skip: wasmPath ? false : "build rg_wasm.wasm (scripts/build-pages.sh) to run the WASM relay test" }, async (t) => {
-      const { layer, gl, map, first, bridge, emitted, settle, probeAt } = await realRelay(t, "paged", { layer: { pagedNative: true } });
+      const { layer, gl, map, first, bridge, emitted, settle, probeAt } = await realRelay(t, "paged");
       const tel = await settle();
       assert.equal(bridge.posted[0].pagedNative, true);
       assert.ok(tel.paged.manifests >= 1 && tel.paged.pools >= 1, JSON.stringify(tel.paged));
@@ -1813,6 +1945,7 @@ async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
     const pixels = new Uint8Array(W * H * 4);
     gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     const tel = layer.getTelemetry();
+    if (tel.lastError) throw Error(tel.lastError);
     layer.onRemove(map, gl);
     const at = (x, y) => Array.from(pixels.subarray(4 * ((H - 1 - y) * W + x), 4 * ((H - 1 - y) * W + x) + 4));
     return { at, pixels, draws: tel.drawCalls, scenes: tel.scenesDrawn, leaks: tel.stateHygiene.leaks, checks: tel.stateHygiene.checks,
@@ -1869,13 +2002,24 @@ async function pagedOpacityOracle(layerUrl, harnessUrl, pagedUrl) {
     leaks: half.leaks + full.leaks + partial.leaks + rootOnly.leaks + legacy.leaks, checks: half.checks + partial.checks,
     initPaged: half.initPaged, divergences: half.paged.divergences + partial.paged.divergences,
     error: half.error || full.error || partial.error || rootOnly.error || legacy.error };
-  // Hillshade on the paged bilinear taps: the surface rises 1 m per metre eastward (a west-facing slope).
-  const slope = { fine: (x) => (x + 0.5) * texel, lut: flat, range: [0, 1000] };
+  // Elevation rises east and north. Cardinal lights expose either Horn component
+  // being clamped (or dropped) independently at a horizontal or vertical seam.
+  const slope = { fine: (x, y) => ((x+.5) - .75*(y+.5)) * texel, lut: flat, range: [-1000, 1000] };
   const shade = (azimuth, discrete = false) => paged({ opacity: 1, ...slope, discrete,
     hillshade: { enabled: true, azimuth, altitude: 45, strength: 1, exaggeration: 1 } });
-  const west = shade(270), east = shade(90);
-  out.hillshade = { west: west.at(30, 30), east: east.at(30, 30), off: paged({ opacity: 1, ...slope }).at(30, 30),
-    discreteWest: shade(270, true).at(30, 30), leaks: west.leaks + east.leaks, error: west.error || east.error };
+  const shots = [270, 90, 180, 0].map(azimuth => shade(azimuth));
+  const [west, east, south, north] = shots;
+  let seamDiff = 0;
+  for (let i = 8; i < 56; i++) for (const shot of shots) {
+    const interior = shot.at(12, 12)[0];
+    for (let j = 28; j < 36; j++) {
+      seamDiff = Math.max(seamDiff, Math.abs(shot.at(i,j)[0] - interior), Math.abs(shot.at(j,i)[0] - interior));
+    }
+  }
+  out.hillshade = { seamDiff, west: west.at(30, 30), east: east.at(30, 30),
+    south: south.at(30, 30), north: north.at(30, 30), off: paged({ opacity: 1, ...slope }).at(30, 30),
+    discreteWest: shade(270, true).at(30, 30), leaks: shots.reduce((n, shot) => n + shot.leaks, 0),
+    error: shots.find(shot => shot.error)?.error ?? 0 };
   return out;
 }
 
@@ -1945,8 +2089,13 @@ test("SwiftShader #60 oracle: a paged layer at opacity 0.5 is exactly 0.5 F + 0.
     const h = result.hillshade;
     assert.equal(h.error, 0);
     assert.equal(h.leaks, 0);
+    assert.equal(h.seamDiff, 0, "paged Horn relief is uniform across every internal page seam");
     assert.ok(near(h.off, [128, 128, 128, 255]), `hillshade off: ${h.off}`);
-    assert.ok(h.west[0] > 170, `west-lit west-facing slope is brighter than flat: ${h.west}`);
-    assert.ok(h.east[0] < 20, `east light leaves the west-facing slope in shadow: ${h.east}`);
+    // Unit normal (-1,-.75,1) / hypot(1,.75,1), normalized by the
+    // 45-degree light's vertical component, times the flat grey of 128.
+    const norm = Math.hypot(1, .75, 1);
+    for (const [shot, dot] of [[h.west, 2], [h.east, 0], [h.south, 1.75], [h.north, .25]]) {
+      assert.ok(Math.abs(shot[0] - 128*dot/norm) <= 1, `Horn illumination ${shot}, expected ${128*dot/norm}`);
+    }
     assert.ok(near(h.discreteWest, [128, 128, 128, 255]), "categorical rasters are never hillshaded");
   });

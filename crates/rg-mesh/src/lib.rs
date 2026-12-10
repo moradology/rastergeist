@@ -20,7 +20,7 @@ pub use clip::{ClipMask, ClipRows, ClipRowsBuilder, clip_masks};
 mod mesh;
 pub use mesh::{GeometryKey, MeshTopology, MeshVertex, TileCoverage, TileMesh};
 mod scene;
-pub use scene::{SceneLevel, SceneMesh, plan_scene_mesh};
+pub use scene::{SceneLevel, SceneMesh, plan_paged_scene, plan_scene_mesh};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera3857 {
@@ -329,15 +329,7 @@ pub fn plan_native_view_with_residency(
     gpu_bytes: u64,
     have: &[TileCoord],
 ) -> Result<NativeView, PlanError> {
-    let (mut view, _, _, _) = plan_native_view_from_rank(
-        sources,
-        inputs,
-        camera,
-        gpu_bytes,
-        have,
-        RankRange::ALL,
-        None,
-    )?;
+    let (mut view, _, _, _) = search_levels(sources, inputs, camera, gpu_bytes, have, None)?;
     view.assign_tile_ids();
     Ok(view)
 }
@@ -475,6 +467,7 @@ struct LevelSearch<'a> {
     pieces: &'a [Bounds],
     footprints: &'a [Footprint],
     occlusion: Option<&'a dyn MeshOcclusion>,
+    owner_bands: bool,
 }
 
 impl LevelSearch<'_> {
@@ -506,6 +499,7 @@ impl LevelSearch<'_> {
             paired,
             budget,
             self.occlusion,
+            self.owner_bands,
         )
     }
 
@@ -620,6 +614,25 @@ pub fn plan_native_view_from_rank(
     ranks: RankRange,
     occlusion: Option<&dyn MeshOcclusion>,
 ) -> Result<(NativeView, usize, Vec<f64>, ResidentSkips), PlanError> {
+    search_levels(
+        sources,
+        inputs,
+        camera,
+        gpu_bytes,
+        have,
+        Some((ranks, occlusion)),
+    )
+}
+
+fn search_levels(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    gpu_bytes: u64,
+    have: &[TileCoord],
+    mosaic: Option<(RankRange, Option<&dyn MeshOcclusion>)>,
+) -> Result<(NativeView, usize, Vec<f64>, ResidentSkips), PlanError> {
+    let (ranks, occlusion) = mosaic.unwrap_or((RankRange::ALL, None));
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let cog = sources
@@ -638,6 +651,7 @@ pub fn plan_native_view_from_rank(
         camera,
         pieces: &pieces,
         footprints: &[],
+        owner_bands: mosaic.is_some(),
         occlusion,
     };
     let (footprints, ratio) = {
@@ -735,6 +749,7 @@ fn level_meshes(
     refine_perimeter: bool,
     budget: u64,
     occlusion: Option<&dyn MeshOcclusion>,
+    owner_bands: bool,
 ) -> Result<LevelOutcome, PlanError> {
     let ifd = proj.ifd;
     let mut regions = Vec::with_capacity(pieces.len());
@@ -779,6 +794,7 @@ fn level_meshes(
             cells,
             role,
             refine_perimeter,
+            owner_bands,
             camera,
             pieces,
         };

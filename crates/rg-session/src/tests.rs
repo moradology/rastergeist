@@ -1122,6 +1122,10 @@ fn wire_round_trips_submits_and_rejects_malformed_commands() {
             native_histogram: Some((0.0, 9.0, 32)),
             custom_palette: Some(vec![9; 1024]),
             nearest_filter: true,
+            projection: Some(rg_plan::GroundProjection {
+                viewport: [600, 400],
+                matrix: [1.; 16],
+            }),
             resident_analytics: true,
         };
         let bytes = encode_cmd(&Cmd::SubmitWith(sub.clone(), opts.clone()));

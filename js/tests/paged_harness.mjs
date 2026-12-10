@@ -42,6 +42,7 @@ export function encodeV4({ seq, flags = V4.FLAG_ROW_STREAMING, commands = [], sc
     dv.setFloat64(at + 32, scene.origin[0], true); dv.setFloat64(at + 40, scene.origin[1], true);
     scene.bounds.forEach((v, j) => f32(at + 48 + 4 * j, v));
     u32(at + 64, scene.size[0]); u32(at + 68, scene.size[1]); u32(at + 72, scene.cells ?? 1);
+    f32(at + 76, scene.lodBias ?? 0);
     at += 80;
     for (const level of levels) {
       u32(at, level.ifd); u32(at + 4, level.dims[0]); u32(at + 8, level.dims[1]);
@@ -68,10 +69,10 @@ export const takeSeq = () => nextSeq++;
  * top-left corner in EPSG:3857 metres and `res` the reference texel size.
  */
 export class PagedFixture {
-  constructor({ levels, pageLog2 = 4, atlasLog2 = 0, origin = [0, 0], res = 1, group = 0, rgba = false, cells = 1 }) {
+  constructor({ levels, pageLog2 = 4, atlasLog2 = 0, origin = [0, 0], res = 1, group = 0, rgba = false, cells = 1, lodBias = 0 }) {
     this.levels = levels.map((level, l) => ({ ...level, scale: [level.dims[0] / levels[0].dims[0], level.dims[1] / levels[0].dims[1]],
       window: l }));
-    Object.assign(this, { pageLog2, atlasLog2, origin, res, group, rgba, cells });
+    Object.assign(this, { pageLog2, atlasLog2, origin, res, group, rgba, cells, lodBias });
     const pages = (level) => [0, 1].map((i) => Math.ceil(level.dims[i] / (1 << pageLog2)));
     const total = this.levels.reduce((n, level) => n + pages(level)[0] * pages(level)[1], 0);
     // Every page of every level fits; the window is the smallest power of two that spans a level.
@@ -130,7 +131,7 @@ export class PagedFixture {
     }
     return {
       index: 0, group: this.group, refLevel: 0, key: (0x9e3779b1 * (n + 7 * w + 13 * h)) >>> 0, origin: this.origin,
-      bounds: [0, -h * this.res, w * this.res, 0], size: [w, h], cells: n,
+      bounds: [0, -h * this.res, w * this.res, 0], size: [w, h], cells: n, lodBias: this.lodBias,
       levels: this.levels.map((level) => ({ ifd: level.ifd, dims: level.dims, anchor: [0, 0], phase: [0, 0], scale: level.scale,
         octave: -0.5 * Math.log2(level.scale[0] * level.scale[1]), window: level.window, tile: level.tile })),
       vertices: Float32Array.from(vertices), indices: Uint16Array.from(indices),

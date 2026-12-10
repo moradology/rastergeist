@@ -119,8 +119,9 @@ export function readV4(bytes, lastSeq) {
       key: u32(at + 28),
       origin: [dv.getFloat64(at + 32, true), dv.getFloat64(at + 40, true)],
       bounds: [f32(at + 48), f32(at + 52), f32(at + 56), f32(at + 60)],
-      size: [u32(at + 64), u32(at + 68)], cells: u32(at + 72), levels: [],
+      size: [u32(at + 64), u32(at + 68)], cells: u32(at + 72), lodBias: f32(at + 76), levels: [],
     };
+    if (!Number.isFinite(scene.lodBias)) throw Error("Non-finite Manifest v4 scene LOD bias");
     at += V4_SCENE_BYTES;
     if (at + V4_LEVEL_BYTES * nLevels > bytes.byteLength) throw Error("Truncated Manifest v4 level record");
     for (let l = 0; l < nLevels; l++, at += V4_LEVEL_BYTES) {

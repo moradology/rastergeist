@@ -342,7 +342,7 @@ export class NativeRenderer {
   // count as resident-and-complete is Rust's decision (COMMIT commands), not tracked here.
   commit(width, height) {
     this.streaming = false;
-    if (this.stripsSinceCommit) this.invalidatePan("commit");
+    if (!this.pagedView && this.stripsSinceCommit) this.invalidatePan("commit");
     this.stripsSinceCommit = 0;
     // A finished mosaic has every fine tile resident. Its coarse underlays would
     // otherwise show through the fine level's nodata, since mosaic painters discard it.

@@ -977,7 +977,8 @@ test("worker: GPU-timer governor path ignores cheap ring frames for upgrades",
     const quality = () => h.events.filter((e) => e.type === "quality");
     // Timer queries report a slow GPU: repeated cameras repaint in full and step down.
     h.g.measureWork = false;
-    h.g.load = 30;
+    // A single paged draw must still miss 16.6 ms at the 0.7x, six-tap step.
+    h.g.load = 64;
     for (let i = 0; i < 16; i++) { await h.send({ type: "camera", bounds: q.bounds }); h.frame(); }
     assert.deepEqual(quality().map((e) => e.maxTaps), [12, 6, 1]);
     // A light load: ring frames cost a sliver of a full frame and never upgrade quality.
@@ -1001,7 +1002,8 @@ test("worker: cheap ring frames never raise quality; full frames do; the ring is
     await h.send(q);
     await h.until(() => h.count("done") === 1);
     // A slow GPU: stationary full frames step quality down to 1 tap at 0.55× resolution.
-    h.g.load = 30;
+    // A single paged draw must still miss 16.6 ms at the 0.7x, six-tap step.
+    h.g.load = 64;
     for (let i = 0; i < 12; i++) { await h.send({ type: "camera", bounds: q.bounds }); h.frame(); }
     const quality = () => h.events.filter((e) => e.type === "quality");
     assert.deepEqual(quality().map((e) => e.maxTaps), [12, 6, 1]);
@@ -1223,6 +1225,94 @@ async function panOracle(glNativeUrl, buildScene, rampLut) {
   return report;
 }
 
+// One v4 scene on two renderers. Compare every ring frame to a direct draw of
+// exactly the same pages, including a transition from the overview to new rows.
+function pagedPanScenario(gl, NativeRenderer, createTexture, PagedFixture, lut, readPixels) {
+  const width = 32, height = 16;
+  const fixture = new PagedFixture({ pageLog2: 4, levels: [
+    { ifd: 0, dims: [128, 64], tile: [16, 16], value: (x, y) => x === 21 && y === 17 ? null : 120 + ((x ^ y) & 31) },
+    { ifd: 1, dims: [32, 16], tile: [16, 16], value: () => 16 },
+  ] });
+  const cached = new NativeRenderer(gl, (...args) => createTexture(gl, ...args), undefined, undefined,
+    { panCache: true, pagedNative: true });
+  const cold = new NativeRenderer(gl, (...args) => createTexture(gl, ...args), cached.capabilities, undefined,
+    { panCache: false, pagedNative: true });
+  const onBoth = (method, ...args) => { cached[method](...args); cold[method](...args); };
+  const strip = (...args) => onBoth("upload", ...fixture.strip(...args));
+  const kinds = [];
+  let mismatches = 0, changed = 0;
+  function frame(x) {
+    const bounds = [x, -24, x + width, -8];
+    kinds.push(cached.draw(bounds, width, height, false).kind);
+    if (!readPixels) return [];
+    const read = () => {
+      const px = new Uint8Array(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    };
+    const ring = read();
+    cold.draw(bounds, width, height, false);
+    const direct = read();
+    for (let i = 0; i < ring.length; i += 4) {
+      if (ring[i] !== direct[i] || ring[i + 1] !== direct[i + 1] || ring[i + 2] !== direct[i + 2]) mismatches++;
+    }
+    return ring;
+  }
+  try {
+    onBoth("layer", "raster", "b0", false);
+    onBoth("style", 0, 255, false, lut, true);
+    onBoth("manifest", fixture.manifest({ pages: { 0: [[0, 0], [1, 1]] } }));
+    for (const [tx, ty] of fixture.tiles(1)) strip(1, tx, ty);
+    strip(0, 0, 0);
+    onBoth("commit", width, height);
+    frame(4); frame(5);
+    // A page lands in the *same window*, far outside the cached viewport.
+    onBoth("manifest", fixture.update(fixture.mapCommands(0, [[7, 1]])));
+    strip(0, 7, 1);
+    onBoth("commit", width, height);
+    frame(6);
+    // Slide the toroidal window by one page, retaining every visible entry.
+    const [win] = fixture.windowCommands();
+    win[4] = -1;
+    onBoth("manifest", fixture.update([win]));
+    const before = frame(7);
+    const previous = cached.lookup(20.5, -17.5);
+    strip(0, 1, 1, 0, 4); // Only rows 16..19 of this fine page are now visible.
+    const after = frame(7);
+    const arrived = cached.lookup(20.5, -17.5), nodata = cached.lookup(21.5, -17.5);
+    const pending = cached.lookup(20.5, -20.5);
+    for (let i = 0; i < before.length; i += 4) if (before[i] !== after[i]) changed++;
+    onBoth("commit", width, height);
+    frame(8); frame(9);
+    return { kinds, mismatches, changed, previous: previous.ifd, arrived: arrived.value, nodata: nodata.valid,
+      pending: pending.ifd, tiles: cached.tiles.size, full: cached.panStats.fullDraws, pans: cached.panStats.panBlits,
+      shaded: cached.panStats.panShadedPx, presented: cached.panStats.panPx, misses: cached.panStats.misses };
+  } finally {
+    cached.dispose();
+    cold.dispose();
+  }
+}
+
+function assertPagedPan(out, pixels) {
+  assert.deepEqual(out.kinds, ["full", "pan", "pan", "pan", "full", "pan", "pan"]);
+  assert.deepEqual([out.full, out.pans, out.shaded, out.presented], [2, 5, 80, 2560]);
+  assert.deepEqual([out.tiles, out.previous, out.pending], [0, 1, 1]);
+  assert.equal(out.arrived, 120 + ((20 ^ 17) & 31));
+  assert.equal(out.nodata, false);
+  if (pixels) {
+    assert.equal(out.mismatches, 0, "all cached pixels match direct draws");
+    assert.equal(out.changed, 16 * 4, "exactly the newly ready rows replace the overview");
+  }
+}
+
+test("a paged pan ring tracks only contributing changes to its window", async () => {
+  const { PagedFixture } = await import("./paged_harness.mjs");
+  const g = gpu();
+  const out = pagedPanScenario(g.gl, NativeRenderer, createTexture, PagedFixture, rampLut(), false);
+  assertPagedPan(out, false);
+  assert.equal(g.live.size, 0);
+});
+
 // Five WEBGL_lose_context / webglcontextrestored cycles on a settled pan cache. Every
 // WebGL object is counted at create/delete: dispose() after a loss must leave none, and
 // each restored context must settle to the same pixels as a cold draw.
@@ -1313,6 +1403,11 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
         const args = [${JSON.stringify(new URL("../host/gl_native.js", import.meta.url).href)},
           ${buildScene.toString()}, ${rampLut.toString()}];
         const report = await (${panOracle.toString()})(...args);
+        const { NativeRenderer, createTexture } = await import(args[0]);
+        const { PagedFixture } = await import(${JSON.stringify(new URL("./paged_harness.mjs", import.meta.url).href)});
+        const surface = new OffscreenCanvas(32, 16);
+        const gl = surface.getContext("webgl2", { alpha: false, antialias: false, preserveDrawingBuffer: true });
+        report.paged = (${pagedPanScenario.toString()})(gl, NativeRenderer, createTexture, PagedFixture, args[2](), true);
         const lossStart = performance.now();
         report.loss = await (${lossOracle.toString()})(...args);
         report.ms.loss = Math.round(performance.now() - lossStart);
@@ -1333,6 +1428,7 @@ test("SwiftShader WebGL2: ring pans copy retained pixels exactly and shade strip
       const r = JSON.parse(match[1]);
       assert.ok(!r.error, r.error);
       t.diagnostic("SwiftShader pan oracle " + JSON.stringify({ ...r, errorDetail: undefined }));
+      assertPagedPan(r.paged, true);
       // Zero blur, zero drift: exact copies, exact strips, exact full frames.
       assert.equal(r.errors, 0, JSON.stringify(r.errorDetail?.slice(0, 8)));
       // Against a cold draw at the final camera, a carried pixel can differ only where

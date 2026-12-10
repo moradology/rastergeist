@@ -1,7 +1,7 @@
 // The built worker and its WASM engine with `pagedNative` (issue #68 PR 2), on the worker tests'
 // mock GL: single views arrive as Manifest v4, live in the page pool and draw once per frame;
 // Rust's residency ledger and the worker's GL ledger agree to the byte through pans, hidden-page
-// trims, context losses and a failed pool allocation; a worker that does not opt in is untouched.
+// trims, context losses and a failed pool allocation; a worker that opts out is untouched.
 // Run: node --test js/tests/worker_paged.test.mjs   (after scripts/build-pages.sh)
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -166,10 +166,26 @@ test("a paged worker streams a single view into the pool, draws it once per fram
       `${zoomed.paged.ptFlushBytes} B flushed in ${zoomed.paged.ptFlushes} flushes`);
   });
 
+test("changing the sampler replans its mip demand while a range edit only redraws", { skip }, async t => {
+  const { compileFormula } = await import(new URL("expr.js", workerUrl));
+  const h = await worker(t);
+  await h.render(query(compileFormula, { width: 36, height: 36, resample: 0 }));
+  const manifests = () => h.count("nativeView");
+  assert.equal(manifests(), 1);
+  await h.send({ type: "nativeStyle", style: { vmin: 2 } });
+  assert.equal(manifests(), 1);
+  await h.send({ type: "nativeStyle", style: { resample: 1 } });
+  await h.until(() => h.count("done") === 2);
+  assert.equal(manifests(), 2);
+  const proof = await h.counters();
+  assert.equal(proof.paged.pools, 1);
+  assertParity(h, proof, "after changing the sampler");
+});
+
 test("hidden pages, context losses and replacement engines all restart the pool from POOL, in lockstep",
   { skip }, async (t) => {
     const { compileFormula } = await import(new URL("expr.js", workerUrl));
-    const h = await worker(t, { pagedNative: true });
+    const h = await worker(t);
     const q = query(compileFormula);
     await h.render(q);
     const first = await h.counters();
@@ -223,9 +239,9 @@ test("a pool the GPU refuses fails the run, empties both sides, and the next vie
     assert.equal(p.paged.pool.used, 20);
   });
 
-test("a worker that does not opt in stays on the per-tile path, command for command", { skip }, async (t) => {
+test("a worker that opts out stays on the per-tile path, command for command", { skip }, async (t) => {
   const { compileFormula } = await import(new URL("expr.js", workerUrl));
-  const h = await worker(t);
+  const h = await worker(t, { pagedNative: false });
   assert.equal(h.ready.capabilities.pagedNative, false, "nobody asked for the pool: it is not even probed");
   await h.render(query(compileFormula));
   const p = await h.counters();

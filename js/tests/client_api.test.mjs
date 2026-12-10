@@ -79,7 +79,7 @@ describe("RastergeistClient lifecycle", () => {
     const p = client.init(canvas);
     assert.equal(canvas.transfers, 1);
     const init = worker.posted[0];
-    assert.deepEqual(init, { type: "init", canvas: canvas.offscreen, testHooks: true });
+    assert.deepEqual(init, { type: "init", canvas: canvas.offscreen, testHooks: true, pagedNative: true });
     assert.deepEqual(worker.transfers[0], [canvas.offscreen]);
     assert.ok(String(worker.url).endsWith("/host/worker.js"));
     worker.emit({ type: "ready", renderer: "webgl2" });

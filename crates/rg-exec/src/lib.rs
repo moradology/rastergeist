@@ -131,8 +131,8 @@ pub struct Config {
     pub dynamic_coverage: bool,
     /// Render single views from the GPU virtual page pool (Manifest v4): a
     /// fixed `TEXTURE_2D_ARRAY` of pages behind a page table, drawn as one
-    /// instanced mesh per scene. Off (the default), every native view is
-    /// Manifest v3. See [`Engine::set_paged_native`].
+    /// instanced mesh per scene. Enabled by default for single views. Mosaics
+    /// and hosts that disable the pool use Manifest v3. See [`Engine::set_paged_native`].
     pub paged_native: bool,
     /// Page size of the pool in texels: a power of two in `8..=256`, or 0 to
     /// let the ledger choose (256, or 128 for small tiles or a low cap).
@@ -152,7 +152,7 @@ impl Default for Config {
             drain_policy: DrainPolicy::default(),
             early_stop: true,
             dynamic_coverage: true,
-            paged_native: false,
+            paged_native: true,
             page_size: 0,
         }
     }

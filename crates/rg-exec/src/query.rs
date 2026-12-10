@@ -14,7 +14,7 @@ pub(crate) enum Target {
     },
     Camera {
         analytics: bool,
-        camera: Camera3857,
+        display: rg_plan::PageCamera,
         have: Vec<TileCoord>,
     },
     Window {
@@ -1308,7 +1308,7 @@ impl Engine {
     pub fn submit_native_camera(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         program: Program,
         have: Vec<TileCoord>,
     ) -> QueryId {
@@ -1322,7 +1322,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::Camera {
-                camera,
+                display: camera.into(),
                 have,
                 analytics: false,
             },
@@ -1334,7 +1334,7 @@ impl Engine {
     pub fn submit_native_camera_with_histogram(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         program: Program,
         have: Vec<TileCoord>,
         histogram: Option<(f32, f32, usize)>,
@@ -1350,7 +1350,7 @@ impl Engine {
     pub fn submit_native_camera_with_sketch(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         program: Program,
         have: Vec<TileCoord>,
         histogram: Option<(f32, f32, usize)>,
@@ -1365,7 +1365,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::Camera {
-                camera,
+                display: camera.into(),
                 have,
                 analytics: true,
             },
@@ -1456,7 +1456,7 @@ impl Engine {
     pub fn submit_native_camera_rgb(
         &mut self,
         inputs: Vec<InputBinding>,
-        camera: Camera3857,
+        camera: impl Into<rg_plan::PageCamera>,
         programs: [Program; 3],
         stretch: RgbStretch,
         have: Vec<TileCoord>,
@@ -1471,7 +1471,7 @@ impl Engine {
             },
             ResampleMode::Nearest,
             Target::Camera {
-                camera,
+                display: camera.into(),
                 have,
                 analytics: false,
             },
