@@ -2,7 +2,7 @@ use super::*;
 use rg_core::r32ui;
 use rg_expr::Expr;
 
-const FLOATS: [u32; 18] = [
+pub(super) const FLOATS: [u32; 18] = [
     0,
     0x8000_0000,
     1,

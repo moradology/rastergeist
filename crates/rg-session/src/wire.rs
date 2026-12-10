@@ -323,6 +323,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
                 content_range_end_inclusive: r.opt_u64()?,
                 content_length: r.opt_u64()?,
                 validator: if r.bool()? { Some(r.str()?) } else { None },
+                complete_length: if r.0.is_empty() { None } else { Some(r.u64()?) },
             };
             if op == 53 {
                 Cmd::RemoteResponse { fetch, meta }
@@ -352,6 +353,18 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             epoch: r.u32()?,
             fetch: FetchId(r.u64()?),
             freed: r.u64()?,
+        },
+        59 => Cmd::InstallHeaderPack {
+            trust: if r.bool()? {
+                rg_exec::PackTrust::Unverified
+            } else {
+                rg_exec::PackTrust::Verified
+            },
+            bytes: r.bytes()?,
+        },
+        60 => Cmd::AttachBlockStats {
+            source: SourceId(r.u32()?),
+            bytes: r.bytes()?,
         },
         57 => Cmd::ExternalFailed {
             key: r.key()?,
@@ -778,6 +791,9 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
             if let Some(v) = &meta.validator {
                 w.bytes(v.as_bytes());
             }
+            if let Some(n) = meta.complete_length {
+                w.u64(n);
+            }
         }
         Cmd::RemoteProgress { fetch, cursor } => {
             w.u32(54).u64(fetch.0).u64(*cursor);
@@ -812,6 +828,14 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
                 .u32(*epoch)
                 .u64(fetch.0)
                 .u64(*freed);
+        }
+        Cmd::InstallHeaderPack { bytes, trust } => {
+            w.u32(59)
+                .u32(u32::from(*trust == rg_exec::PackTrust::Unverified))
+                .bytes(bytes);
+        }
+        Cmd::AttachBlockStats { source, bytes } => {
+            w.u32(60).u32(source.0).bytes(bytes);
         }
         Cmd::ExternalFailed { key, generation } => {
             w.u32(57).key(*key).u32(*generation);
@@ -1046,6 +1070,26 @@ pub fn encode_events(events: &[Event]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for event in events {
         match event {
+            Event::PackInstalled { entries } => {
+                let statuses: Vec<u8> = entries
+                    .iter()
+                    .map(|e| match e {
+                        rg_exec::InstallStatus::Installed => 1,
+                        rg_exec::InstallStatus::Partial => 2,
+                        rg_exec::InstallStatus::Rejected => 0,
+                    })
+                    .collect();
+                record(&mut out, 35, &statuses);
+            }
+            Event::ProvisionalStretch {
+                query, p02, p98, ..
+            } => {
+                record(
+                    &mut out,
+                    36,
+                    &u32s(&[query.0, p02.to_bits(), p98.to_bits()]),
+                );
+            }
             Event::Rejected { error } => return Err(error.clone()),
             Event::Submitted { query, kind } => {
                 record(&mut out, EV_SUBMITTED, &u32s(&[query.0, kind_code(*kind)]));

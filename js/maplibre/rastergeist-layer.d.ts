@@ -330,6 +330,9 @@ export interface RastergeistLayerEvents {
 }
 
 export declare class RastergeistLayer {
+  installHeaderPack(bytes: Uint8Array, trust?: "verified" | "unverified"): boolean;
+  attachBlockStats(source: string | number, bytes: Uint8Array, revision?: unknown): boolean;
+
   constructor(options?: RastergeistLayerOptions);
   readonly id: string;
   readonly type: "custom";

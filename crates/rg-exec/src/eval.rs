@@ -25,7 +25,10 @@ impl Engine {
         let histogram_only = unit.histogram_only();
         let raw_band = match unit.kind {
             UnitKind::Native {
-                output: rg_plan::NativeOutput::Band { pool, sample_type },
+                output:
+                    rg_plan::NativeOutput::Band {
+                        pool, sample_type, ..
+                    },
                 ..
             } => Some((pool, sample_type)),
             _ => None,
@@ -71,20 +74,47 @@ impl Engine {
                 .filter(|_| !matches!(clip, Some(ClipMask::Empty)))
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
 
-            // Histogram units always run the VM so every counted lane is the value the
+            // Populate one frame register for the entire fill. All output packers,
+            // clip-masked reductions and validity observers below consume it normally.
+            let fill_reg = match unit.kind {
+                UnitKind::Fill {
+                    fill: rg_expr::Prune::Const(value),
+                    ..
+                } => {
+                    self.frame.f[0].0.fill(value);
+                    self.frame.s[0] = rg_core::Summary::AllValid;
+                    Some(0)
+                }
+                UnitKind::Fill {
+                    fill: rg_expr::Prune::Nodata,
+                    ..
+                } => {
+                    self.frame.s[0] = rg_core::Summary::NoneValid;
+                    Some(0)
+                }
+                _ => None,
+            };
+
+            // Histogram units always use the VM register so every counted lane is the value the
             // VM would display. The fused path serves display-only scalar R32UI strips.
             let r32ui_only = q.output.format == PixelFormat::R32ui
                 && unit_hist.is_none()
                 && unit_sketch.is_none()
                 && !histogram_only;
             let fused = match &q.program {
-                QueryProgram::Scalar(prog) if r32ui_only => rg_kernel::R32uiPlan::compile(prog),
+                QueryProgram::Scalar(prog) if r32ui_only && fill_reg.is_none() => {
+                    rg_kernel::R32uiPlan::compile(prog)
+                }
                 _ => None,
             };
             // A sketch exists exactly for camera units with a non-empty clip mask.
             let camera_hist = unit_sketch.is_some();
             debug_assert!(!histogram_only || camera_hist);
+            let mut evaluated_lanes = 0u64;
             let mut evaluate = |views: &[RowView<'_>], x0: usize, row: &mut [u8]| {
+                if fill_reg.is_none() {
+                    evaluated_lanes += (row.len() / bpp) as u64;
+                }
                 if fused.as_ref().is_some_and(|p| {
                     p.write_row(views, x0, row) == rg_kernel::WriteRowOutcome::Written
                 }) {
@@ -95,7 +125,8 @@ impl Engine {
                     let cx0 = x0 + chunk * LANES;
                     match &q.program {
                         QueryProgram::Scalar(prog) => {
-                            let reg = self.frame.eval_chunk(prog, views, cx0, len);
+                            let reg = fill_reg
+                                .unwrap_or_else(|| self.frame.eval_chunk(prog, views, cx0, len));
                             if let Some(hist) = &mut unit_hist {
                                 self.frame.accumulate_histogram(reg, len, hist);
                             }
@@ -312,16 +343,17 @@ impl Engine {
                             nodata: spec.nodata,
                         };
                     }
-                    let mirrored = if histogram_only && unit.deps.len() < slots {
-                        self.residency.bands().analytics_rows(
-                            q.id,
-                            tile.unwrap(),
-                            unit.output_rect.y0 + local_y as u32,
-                            &unit.deps,
-                        )
-                    } else {
-                        Vec::new()
-                    };
+                    let mirrored =
+                        if fill_reg.is_none() && histogram_only && unit.deps.len() < slots {
+                            self.residency.bands().analytics_rows(
+                                q.id,
+                                tile.unwrap(),
+                                unit.output_rect.y0 + local_y as u32,
+                                &unit.deps,
+                            )
+                        } else {
+                            Vec::new()
+                        };
                     let mut combined;
                     let row_views = if mirrored.is_empty() {
                         &physical
@@ -351,11 +383,16 @@ impl Engine {
                             continue;
                         }
                         let len = end - x;
+                        if fill_reg.is_none() {
+                            evaluated_lanes += len as u64;
+                        }
                         let program = q
                             .program
                             .scalar()
                             .expect("camera histograms are scalar-only");
-                        let reg = self.frame.eval_chunk(program, row_views, tile_x + x, len);
+                        let reg = fill_reg.unwrap_or_else(|| {
+                            self.frame.eval_chunk(program, row_views, tile_x + x, len)
+                        });
                         let ranges =
                             spans
                                 .iter()
@@ -436,6 +473,7 @@ impl Engine {
                 }
             }
 
+            self.native_stats.evaluated_lanes += evaluated_lanes;
             if !histogram_only && tile.is_some() && self.native_stats.first_strip_block_len == 0 {
                 if let Some(dep) = unit
                     .deps

@@ -1014,6 +1014,9 @@ describe("6. Runtime controls and inspect(lngLat)", () => {
     h.layer.render(h.gl, h.cam.matrix); // camera known: auto range applies to a submitted plan
     h.layer._plan();
     const { viewportId } = h.worker.last("nativeTiles3857");
+    h.worker.emit({ type: "provisionalStretch", viewportId, p02: 4, p98: 40 });
+    assert.deepEqual(h.layer._range, { kind: "provisional", rev: h.layer._sourceRev, range: [4, 40] });
+    assert.deepEqual([style(h).vmin, style(h).vmax], [4, 40]);
     h.worker.emit({ type: "progress", bytesIn: 512, httpGets: 1 });
     assert.deepEqual([h.layer.getTelemetry().bytesFetched, h.layer.getTelemetry().httpRequests], [512, 1], "live run counted");
     h.worker.emit({ type: "done", viewportId, totalBytesIn: 2048, httpGets: 2,

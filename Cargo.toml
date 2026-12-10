@@ -4,6 +4,7 @@ exclude = ["vendor/ruzstd"]
 members = [
     "crates/rg-core",
     "crates/rg-format",
+    "crates/rg-index",
     "crates/rg-georef",
     "crates/rg-expr",
     "crates/rg-kernel",

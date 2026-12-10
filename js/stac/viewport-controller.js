@@ -134,6 +134,7 @@ export class StacViewportController {
     this.stacCloudFloor = deps.stacCloudFloor ?? 50;
     this._seq = 0;
     this._inflight = 0;
+    this.packReadFailures = 0;
     this._wait = null;
     this._rerankPending = false;
     // This viewport's own painter stack: only builds that were rendered advance it.
@@ -146,6 +147,14 @@ export class StacViewportController {
   get seq() { return this._seq; }
   /** True while the latest refresh is waiting on a STAC search. */
   get searching() { return this._wait !== null; }
+
+  async _readHeaderPacks(bounds, query, signal) {
+    try {
+      await this.catalog.readHeaderPacks?.(bounds, query, signal);
+    } catch (error) {
+      if (!signal.aborted && !isAbort(error)) this.packReadFailures++;
+    }
+  }
 
   /**
    * Search parameters for the current filter: the cloud cap pushed to STAC is at least
@@ -240,10 +249,14 @@ export class StacViewportController {
       this.setStatus(preview.scenes.length
         ? `Showing ${preview.scenes.length} cached scene(s) · querying STAC for this viewport…`
         : "Querying STAC for this viewport…");
+      // The accelerator shares the search deadline. A missing, slow or corrupt pack
+      // leaves uncovered sources on the ordinary parser path.
+      void this._readHeaderPacks(bounds, query, wait.signal);
       const pending = this.catalog.ensureCoverage(bounds, { ...query, force: forceStac, signal: wait.signal });
       // Abandon the superseded wait only now, after this refresh had the chance to join its search.
       abandonPrevious();
       const result = await pending;
+      wait.abort();
       if (seq !== this._seq) return { fetched: result.fetched, superseded: true };
       if (this._wait === wait) this._wait = null;
       this._rerankPending = false;
@@ -283,6 +296,7 @@ export class StacViewportController {
       }
       return { fetched: false, superseded: seq !== this._seq, error };
     } finally {
+      wait.abort();
       abandonPrevious();
       if (this._wait === wait) this._wait = null;
       this._inflight--;

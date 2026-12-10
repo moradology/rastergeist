@@ -31,6 +31,7 @@ use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
+    ProvisionalStretch,
     Idle,
     Fetch,
     Emit,
@@ -55,6 +56,7 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
+            Self::ProvisionalStretch => 19,
             Self::Idle => 0,
             Self::Fetch => 1,
             Self::Emit => 2,
@@ -76,6 +78,7 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
+            19 => Self::ProvisionalStretch,
             0 => Self::Idle,
             1 => Self::Fetch,
             2 => Self::Emit,
@@ -109,6 +112,10 @@ pub struct DoneSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
+    ProvisionalStretch {
+        p02: f32,
+        p98: f32,
+    },
     None,
     Fetch {
         id: u64,
@@ -260,6 +267,20 @@ impl PollRecord {
         }
     }
 
+    /// Planning events use the poll stream so that their position relative to
+    /// fetch dispatch is preserved for a native host as well as the WASM ABI.
+    pub fn event(&self) -> Option<crate::Event> {
+        match self.payload {
+            Payload::ProvisionalStretch { p02, p98 } => Some(crate::Event::ProvisionalStretch {
+                query: QueryId(self.query),
+                p02,
+                p98,
+                approx: "block-footprint",
+            }),
+            _ => None,
+        }
+    }
+
     /// If this record terminates a run, the terminal it represents.
     pub fn terminal(&self, kind: RunKind) -> Option<Terminal> {
         let outcome = match (&self.tag, &self.payload) {
@@ -281,6 +302,7 @@ impl PollRecord {
 
     fn payload_len(&self) -> usize {
         pad8(match &self.payload {
+            Payload::ProvisionalStretch { .. } => 8,
             Payload::None => 0,
             Payload::DecodeFetch { .. } => 24,
             Payload::ExternalDecode { .. } | Payload::ExtendDecode { .. } => 32,
@@ -314,6 +336,10 @@ impl PollRecord {
         w.u32(plen as u32);
         w.u32(0);
         match &self.payload {
+            Payload::ProvisionalStretch { p02, p98 } => {
+                w.u32(p02.to_bits());
+                w.u32(p98.to_bits());
+            }
             Payload::None => {}
             Payload::Fetch {
                 id,
@@ -451,6 +477,10 @@ impl PollRecord {
         let body = bytes.get(HEADER..end).ok_or(WireError::Truncated)?;
         let mut r = Reader { buf: body, at: 0 };
         let payload = match tag {
+            PollTag::ProvisionalStretch => Payload::ProvisionalStretch {
+                p02: f32::from_bits(r.u32()?),
+                p98: f32::from_bits(r.u32()?),
+            },
             PollTag::Idle | PollTag::Yield => Payload::None,
             PollTag::Fetch => {
                 let (id, offset, len) = (r.u64()?, r.u64()?, r.u64()?);

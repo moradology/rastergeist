@@ -200,6 +200,72 @@ impl Session {
         }
     }
 
+    fn install_header_pack(&mut self, bytes: &[u8], trust: rg_exec::PackTrust) -> Event {
+        use rg_exec::{IndexOrigin, InstallStatus, PackTrust};
+        let mut entries = Vec::new();
+        if let Ok(pack) = rg_format::pack::HeaderPackView::parse(bytes) {
+            let origin = IndexOrigin::Pack {
+                pack_rev: pack.pack_rev(),
+            };
+            for page in pack.pages() {
+                for entry in page.entries() {
+                    let mut install = || {
+                        let entry = entry.ok()?;
+                        if entry.format != 1 {
+                            return None;
+                        }
+                        // Packed timestamps are seconds. Live response validators and RGBS
+                        // both use the canonical HTTP Last-Modified header.
+                        let modified = (1..253_402_300_800)
+                            .contains(&entry.last_modified_s)
+                            .then(|| {
+                                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(
+                                    entry.last_modified_s as u64,
+                                ))
+                            })
+                            .flatten()
+                            .map(httpdate::fmt_http_date);
+                        let validator = if entry.validator_kind == 1
+                            && entry.validator.starts_with('"')
+                            && entry.validator.ends_with('"')
+                            && entry.validator.len() >= 2
+                        {
+                            Some(entry.validator.to_owned())
+                        } else {
+                            modified.clone()
+                        };
+                        if validator.is_none() && trust == PackTrust::Verified {
+                            return None;
+                        }
+                        let payload = entry.payload().ok()?;
+                        let sections = entry.sections(&payload).ok()?;
+                        let snapshot = sections.snapshot?;
+                        let id = self.registry.pack_source(entry.url);
+                        let status = self.engine.install_pack_snapshot(
+                            id,
+                            snapshot.chunks().map(|(off, b)| (off, b.to_vec())),
+                            validator,
+                            entry.object_size,
+                            origin,
+                            modified,
+                            trust,
+                        );
+                        if status != InstallStatus::Rejected
+                            && let Some(stats) = sections.stats
+                            && let Ok(table) =
+                                rg_format::stats::BlockStatsTable::parse(stats.to_vec())
+                        {
+                            self.engine.attach_stats(id, table);
+                        }
+                        Some(status)
+                    };
+                    entries.push(install().unwrap_or(InstallStatus::Rejected));
+                }
+            }
+        }
+        Event::PackInstalled { entries }
+    }
+
     // ---- run table -------------------------------------------------------------------
 
     /// The running run (the engine's active query), if any.
@@ -510,6 +576,14 @@ impl Session {
             }
             Cmd::SetDrainingEnabled(on) => self.engine.set_draining_enabled(on),
             Cmd::SetClockMs(ms) => self.engine.set_clock_ms(ms),
+            Cmd::InstallHeaderPack { bytes, trust } => {
+                return vec![self.install_header_pack(&bytes, trust)];
+            }
+            Cmd::AttachBlockStats { source, bytes } => {
+                if let Ok(table) = rg_format::stats::BlockStatsTable::parse(bytes) {
+                    self.engine.attach_stats(source, table);
+                }
+            }
             Cmd::RegisterSource { source, index } => {
                 // A replaced source fails the active query inside the engine; the
                 // `Failed` action is delivered by the next poll.
@@ -662,6 +736,7 @@ impl Session {
                     content_range_start: range_start,
                     content_range_end_inclusive: None,
                     content_length: None,
+                    complete_length: None,
                     validator: None,
                 };
                 if let Err(e) = self.engine.response_begin(fetch, &meta) {
@@ -877,6 +952,13 @@ impl Session {
         let action = self.engine.poll_held(budget);
         let gpu_layer = matches!(action, Action::GpuLayer(_));
         match action {
+            Action::ProvisionalStretch {
+                query, p02, p98, ..
+            } => PollRecord {
+                tag: PollTag::ProvisionalStretch,
+                query: query.0,
+                payload: Payload::ProvisionalStretch { p02, p98 },
+            },
             Action::Idle => PollRecord::idle(),
             // A dispatch-only poll never asks the host for analytics work.
             Action::Yield if budget.0 > 0 => match self.engine.resident_analytics_request() {

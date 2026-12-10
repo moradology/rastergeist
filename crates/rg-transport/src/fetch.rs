@@ -15,6 +15,8 @@ pub struct ResponseMeta {
     pub content_range_start: Option<u64>,
     pub content_range_end_inclusive: Option<u64>,
     pub content_length: Option<u64>,
+    /// Complete object size from Content-Range (independent of this response body).
+    pub complete_length: Option<u64>,
     pub validator: Option<String>,
 }
 
@@ -825,6 +827,7 @@ mod tests {
             content_range_start: None,
             content_range_end_inclusive: None,
             content_length: None,
+            complete_length: None,
             validator: None,
         }
     }

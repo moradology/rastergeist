@@ -30,6 +30,7 @@ fn submit_probe(engine: &mut Engine, source: SourceId) -> FetchId {
                 content_range_start: Some(0),
                 content_range_end_inclusive: None,
                 content_length: None,
+                complete_length: None,
                 validator: None,
             },
         )
@@ -128,6 +129,7 @@ fn dispatch_head_start_concurrency_cap_and_cancellation() {
                     content_range_start: Some(offset),
                     content_range_end_inclusive: None,
                     content_length: None,
+                    complete_length: None,
                     validator: None,
                 },
             )
@@ -227,6 +229,7 @@ fn overlapping_body_intervals_use_only_verified_network_bytes() {
                     content_range_start: Some(0),
                     content_range_end_inclusive: None,
                     content_length: None,
+                    complete_length: None,
                     validator: None,
                 },
             )

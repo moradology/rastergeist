@@ -226,7 +226,7 @@ fn load_strided(
     for i in 0..len {
         let start = ((x0 + i) * samples_per_pixel as usize + band_offset as usize) * bps;
         let raw = read_sample_f64(&bytes[start..start + bps], sample_type, byte_order);
-        let missing = nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan());
+        let missing = nodata_matches(sample_type, nodata, raw);
         mask[i] = u8::from(!missing).wrapping_neg();
         values[i] = if missing { 0. } else { transform(raw as f32) };
         valid += usize::from(!missing);
@@ -242,6 +242,156 @@ pub(crate) fn summary_from_counts(valid_cnt: usize, len: usize) -> Summary {
         Summary::AllValid
     } else {
         Summary::Mixed
+    }
+}
+
+/// `raw` is the decoded source value widened to f64. All supported sample
+/// types widen exactly, so equality here cannot invent a rounded sentinel.
+#[inline]
+pub fn nodata_matches(_sample_type: SampleType, nodata: Option<f64>, raw: f64) -> bool {
+    nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan())
+}
+
+/// Exact sample counts and extrema for one in-image block plane. The indexer
+/// checks the plane's pixel count fits u32 before feeding its samples here.
+#[derive(Debug, Clone, Copy)]
+pub struct RawBlockSummary {
+    pub min: f64,
+    pub max: f64,
+    pub valid_count: u32,
+    pub sentinel_count: u32,
+    pub has_valid_nan: bool,
+}
+
+impl Default for RawBlockSummary {
+    fn default() -> Self {
+        Self {
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            valid_count: 0,
+            sentinel_count: 0,
+            has_valid_nan: false,
+        }
+    }
+}
+
+impl RawBlockSummary {
+    /// Returns the validity of the raw sample under the indexed sentinel.
+    pub fn record(&mut self, ty: SampleType, nodata: Option<f64>, raw: f64) -> bool {
+        if nodata_matches(ty, nodata, raw) {
+            self.sentinel_count += 1;
+            return false;
+        }
+        self.valid_count += 1;
+        if raw.is_nan() {
+            self.has_valid_nan = true;
+        } else {
+            self.min = self.min.min(raw);
+            self.max = self.max.max(raw);
+        }
+        true
+    }
+}
+
+/// Whether `nodata` can equal any decoded sample of `ty` (under `nodata_matches`).
+#[inline]
+pub fn nodata_representable(ty: SampleType, v: f64) -> bool {
+    match ty {
+        SampleType::Uint8 => {
+            v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u8::MAX)).contains(&v)
+        }
+        SampleType::Int8 => {
+            v.is_finite()
+                && v.fract() == 0.0
+                && (f64::from(i8::MIN)..=f64::from(i8::MAX)).contains(&v)
+        }
+        SampleType::Uint16 => {
+            v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&v)
+        }
+        SampleType::Int16 => {
+            v.is_finite()
+                && v.fract() == 0.0
+                && (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&v)
+        }
+        SampleType::Uint32 => {
+            v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&v)
+        }
+        SampleType::Int32 => {
+            v.is_finite()
+                && v.fract() == 0.0
+                && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v)
+        }
+        SampleType::Float32 => v.is_nan() || f64::from(v as f32) == v,
+        SampleType::Float64 => true,
+        _ => true,
+    }
+}
+
+/// Recover the raw value hull before applying a different runtime sentinel.
+/// A changed sentinel inside the hull can introduce invalid lanes. Counts alone
+/// cannot distinguish their exact number.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_nodata(
+    sample_type: SampleType,
+    mut min: f64,
+    mut max: f64,
+    mut valid: u32,
+    total: u32,
+    sentinels: u32,
+    mut has_nan: bool,
+    indexed: Option<f64>,
+    runtime: Option<f64>,
+) -> rg_expr::AbsVal {
+    use rg_expr::{AbsVal, Validity3::*};
+    if total == 0
+        || valid.checked_add(sentinels) != Some(total)
+        || sentinels != 0 && indexed.is_none()
+    {
+        return AbsVal::UNKNOWN;
+    }
+    let same = match (indexed, runtime) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b || a.is_nan() && b.is_nan(),
+        _ => false,
+    };
+    if valid == 0 {
+        min = f64::INFINITY;
+        max = f64::NEG_INFINITY;
+        has_nan = false;
+    } else if min.is_nan()
+        || max.is_nan()
+        || min > max && !(has_nan && min == f64::INFINITY && max == f64::NEG_INFINITY)
+    {
+        return AbsVal::UNKNOWN;
+    }
+    if !same && sentinels != 0 {
+        if let Some(s) = indexed {
+            valid += sentinels;
+            if s.is_nan() {
+                has_nan = true;
+            } else {
+                min = min.min(s);
+                max = max.max(s);
+            }
+        }
+    }
+    if valid == 0 {
+        return AbsVal::INVALID;
+    }
+    let may_match = !same
+        && runtime.is_some_and(|v| {
+            nodata_representable(sample_type, v)
+                && ((has_nan && v.is_nan()) || (min <= v && v <= max))
+        });
+    AbsVal {
+        validity: if valid == total && !may_match {
+            AllValid
+        } else {
+            Mixed
+        },
+        lo: min as f32,
+        hi: max as f32,
+        nan: has_nan,
     }
 }
 

@@ -56,6 +56,7 @@ fn meta(d: &FetchDescriptor) -> ResponseMeta {
         content_range_start: Some(d.start),
         content_range_end_inclusive: Some(d.end - 1),
         content_length: Some(d.end - d.start),
+        complete_length: None,
         validator: d.validator.clone(),
     }
 }

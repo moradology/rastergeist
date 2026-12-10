@@ -1952,6 +1952,7 @@ fn reversed_overview_pipelines_fine_handshake_without_sharing_the_coarse_link() 
                                     content_range_start: Some(range.start as u64),
                                     content_range_end_inclusive: Some(range.end as u64 - 1),
                                     content_length: Some(range.len() as u64),
+                                    complete_length: None,
                                     validator: None,
                                 },
                             )

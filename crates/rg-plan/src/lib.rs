@@ -17,6 +17,8 @@ pub use rg_mesh::{
     plan_paged_scene_with_masks, plan_scene_mesh,
 };
 mod native;
+pub mod prune;
+pub use prune::{BlockStats, ProvisionalStretch, PruneReport};
 mod wanted;
 mod warp;
 pub use native::NativeRowPlanner;
@@ -104,6 +106,8 @@ pub enum NativeOutput {
     Display,
     /// A strip from one physical band, before the expression and calibration.
     Band {
+        /// Logical VM binding, retained even when the physical planner takes one input.
+        slot: u8,
         pool: u32,
         sample_type: rg_core::SampleType,
     },
@@ -123,6 +127,11 @@ pub enum UnitKind {
     },
     /// Reprojected: resample one source window per input.
     Warped(Vec<UnitInputWarp>),
+    /// The expression is proven uniform. Keep the original output and analytics routing.
+    Fill {
+        fill: rg_expr::Prune,
+        inner: Box<UnitKind>,
+    },
 }
 
 /// One schedulable output rectangle.
@@ -139,16 +148,24 @@ pub struct PlannedUnit {
 }
 
 impl PlannedUnit {
+    pub fn output_kind(&self) -> &UnitKind {
+        if let UnitKind::Fill { inner, .. } = &self.kind {
+            inner
+        } else {
+            &self.kind
+        }
+    }
+
     pub fn native_tile(&self) -> Option<NativeTileSpec> {
-        match self.kind {
-            UnitKind::Native { tile, .. } => Some(tile),
-            UnitKind::Aligned | UnitKind::Warped(_) => None,
+        match self.output_kind() {
+            UnitKind::Native { tile, .. } => Some(*tile),
+            _ => None,
         }
     }
 
     pub fn histogram_only(&self) -> bool {
         matches!(
-            self.kind,
+            self.output_kind(),
             UnitKind::Native {
                 output: NativeOutput::HistogramOnly,
                 ..
@@ -199,6 +216,7 @@ pub struct PlannedBlock {
 /// Offline Belady's MIN simulation report computed *before* fetching a single byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinSimReport {
+    pub pruned: PruneReport,
     pub unique_blocks: usize,
     pub total_compressed_bytes: u64,
     pub peak_decoded_bytes: usize,
@@ -659,7 +677,13 @@ impl PlanBuilder {
                     PlanarConfig::Planar => 0,
                 };
                 let dep = BlockDep {
-                    input_idx: inp_idx as u8,
+                    input_idx: match kind {
+                        UnitKind::Native {
+                            output: NativeOutput::Band { slot, .. },
+                            ..
+                        } => slot,
+                        _ => inp_idx as u8,
+                    },
                     block: key,
                     tile_x_off: vis.x0 - tx * tw,
                     row_start: y - ty * th,
@@ -1003,6 +1027,7 @@ impl Plan {
         let total_compressed_bytes = self.blocks.values().map(|b| b.compressed_len as u64).sum();
 
         Ok(MinSimReport {
+            pruned: PruneReport::default(),
             unique_blocks: self.blocks.len(),
             total_compressed_bytes,
             peak_decoded_bytes,

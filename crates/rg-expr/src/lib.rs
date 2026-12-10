@@ -10,6 +10,8 @@ use thiserror::Error;
 
 pub mod gpu;
 pub mod gpu_ref;
+pub mod interval;
+pub use interval::{AbsVal, Prune, Validity3, decide};
 
 pub const MAX_REGS: usize = 16;
 
@@ -472,6 +474,7 @@ impl Dag {
         let mut reg_in_use = [false; MAX_REGS];
         let mut max_reg = 0u8;
         let mut num_inputs = 0u16;
+        let mut ratios = Vec::new();
         let mut insns: Vec<Insn> = Vec::with_capacity(order.len());
 
         for (pos, &nid) in order.iter().enumerate() {
@@ -499,6 +502,11 @@ impl Dag {
             if let Op::Band { input_idx, .. } = op {
                 num_inputs = num_inputs.max(u16::from(input_idx) + 1);
             }
+            if matches!(op, Op::Div(..)) {
+                if let Some(form) = LinearForm::recognize(&self.nodes, nid) {
+                    ratios.push((pos, form));
+                }
+            }
             insns.push(Insn { dst, op });
         }
 
@@ -514,6 +522,7 @@ impl Dag {
             num_regs: max_reg,
             num_inputs,
             linear_form,
+            ratios,
         };
         debug_assert!(program.validate().is_ok(), "{program:?}");
         Ok(program)
@@ -638,6 +647,7 @@ pub struct Program {
     num_regs: u8,
     num_inputs: u16,
     linear_form: Option<LinearForm>,
+    ratios: Vec<(usize, LinearForm)>,
 }
 
 /// A band load `(input + offset) * scale` used by a [`LinearForm`].
@@ -751,6 +761,7 @@ impl Program {
             num_regs,
             num_inputs,
             linear_form: None,
+            ratios: Vec::new(),
         };
         program.validate()?;
         // Rename registers forward into SSA ids, one per definition, so hand-written
@@ -759,7 +770,13 @@ impl Program {
         let mut nodes = Vec::with_capacity(program.insns.len());
         for insn in &program.insns {
             nodes.push(insn.op.map(|r| def[usize::from(r)]));
-            def[usize::from(insn.dst)] = NodeId(nodes.len() as u32 - 1);
+            let id = NodeId(nodes.len() as u32 - 1);
+            def[usize::from(insn.dst)] = id;
+            if matches!(insn.op, Op::Div(..)) {
+                if let Some(form) = LinearForm::recognize(&nodes, id) {
+                    program.ratios.push((nodes.len() - 1, form));
+                }
+            }
         }
         program.linear_form = LinearForm::recognize(&nodes, def[usize::from(output_reg)]);
         Ok(program)

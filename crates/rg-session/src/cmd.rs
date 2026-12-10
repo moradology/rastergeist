@@ -130,6 +130,15 @@ pub enum Reply {
 /// Result of applying a [`Cmd`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    PackInstalled {
+        entries: Vec<rg_exec::InstallStatus>,
+    },
+    ProvisionalStretch {
+        query: QueryId,
+        p02: f32,
+        p98: f32,
+        approx: &'static str,
+    },
     /// A submit was accepted and now owns `query` in the run table.
     Submitted { query: QueryId, kind: RunKind },
     /// A run ended without a poll (superseded or cancelled).
@@ -277,6 +286,14 @@ impl Submit {
 /// Every host operation on the engine.
 #[derive(Debug)]
 pub enum Cmd {
+    InstallHeaderPack {
+        bytes: Vec<u8>,
+        trust: rg_exec::PackTrust,
+    },
+    AttachBlockStats {
+        source: SourceId,
+        bytes: Vec<u8>,
+    },
     // ---- configuration -------------------------------------------------------------
     SetBudget {
         arena_bytes: usize,

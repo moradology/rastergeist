@@ -1,0 +1,149 @@
+// Collection header packs are opt-in. A single prefix usually contains the whole directory.
+const PREFIX = 16 * 1024, MAX_PAGE = 64 * 1024 * 1024, MAX_TABLE = 16 * 1024 * 1024;
+const table = Uint32Array.from({ length: 256 }, (_, byte) => {
+  let crc = byte;
+  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0x82f63b78 : 0);
+  return crc >>> 0;
+});
+function crc32c(bytes) {
+  let crc = -1;
+  for (const b of bytes) crc = (crc >>> 8) ^ table[(crc ^ b) & 255];
+  return (~crc) >>> 0;
+}
+const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+function check(ok) { if (!ok) throw new Error("Invalid or changed header pack"); }
+
+export function urlKey(href) { return String(href).split(/[?#]/, 1)[0]; }
+
+export function discoverHeaderPack(option, collection) {
+  const configured = typeof option === "function" ? option(collection) : option;
+  const href = configured ?? collection?.links?.find(link => link.rel === "rastergeist:header-pack")?.href;
+  if (!href) return undefined;
+  const base = collection?.links?.find(link => link.rel === "self")?.href;
+  return base ? new URL(href, base).href : href;
+}
+
+function intersects(a, b) {
+  if (a[1] > b[3] || a[3] < b[1]) return false;
+  const spans = r => r[0] <= r[2] ? [[r[0], r[2]]] : [[-180, r[2]], [r[0], 180]];
+  return spans(a).some(([w,e]) => spans(b).some(([l,r]) => w <= r && l <= e));
+}
+function timeRange(datetime) {
+  if (!datetime) return [-Infinity, Infinity];
+  const [start, end = start] = datetime.split("/");
+  const a = Date.parse(start), b = Date.parse(end);
+  return [Number.isFinite(a) ? a : -Infinity, Number.isFinite(b) ? b : Infinity];
+}
+
+// Assemble one self-contained file for the Rust parser. Page-relative offsets and CRCs
+// remain unchanged. The original pack revision accompanies every installed page.
+function singlePage(header, record, page) {
+  const result = new Uint8Array(192 + page.length);
+  result.set(header.subarray(0, 128)); result.set(record, 128); result.set(page, 192);
+  const dv = view(result);
+  dv.setUint32(12, 1, true);
+  dv.setBigUint64(16, BigInt(dv.getUint32(176, true)), true);
+  dv.setBigUint64(24, 128n, true); dv.setBigUint64(32, 64n, true);
+  dv.setBigUint64(160, 192n, true);
+  dv.setUint32(124, crc32c(result.subarray(0, 124)), true);
+  return result;
+}
+
+function packRevHex(header) {
+  let out = "";
+  for (let i = 48; i < 64; i++) out += header[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+export class HeaderPackClient {
+  constructor(url, {fetchImpl = fetch, install, trust = "verified"} = {}) {
+    this.url = url;
+    this.fetchImpl = fetchImpl;
+    this.install = install;
+    this.trust = trust;
+    this.pageCache = new Map();
+    this._cachedRev = null;
+  }
+
+  async range(start, length, signal, pin) {
+    const end = start + BigInt(length) - 1n;
+    const response = await this.fetchImpl(this.url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+    const reader = response.body?.getReader();
+    check(reader);
+    try {
+      const h = response.headers;
+      const partial = response.status === 206;
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(h.get("Content-Range") ?? "");
+      check(partial ? match && BigInt(match[1]) === start : response.status === 200 && start === 0n);
+      const total = partial ? BigInt(match[3]) : BigInt(h.get("Content-Length") ?? -1);
+      const last = partial ? BigInt(match[2]) : total - 1n;
+      check(total > 0n && last === (end < total ? end : total - 1n) && last >= start);
+      const etag = h.get("ETag"), modified = h.get("Last-Modified");
+      const validator = etag && !etag.startsWith("W/") ? etag : modified;
+      check(!pin || (validator && validator === pin.validator && total === pin.total));
+      const size = Number(last - start + 1n);
+      const bytes = new Uint8Array(size);
+      let at = 0;
+      while (at < size) {
+        const {value, done} = await reader.read();
+        check(!done && value.length <= size - at);
+        bytes.set(value, at); at += value.length;
+      }
+      check((await reader.read()).done);
+      return {bytes, total, validator};
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
+
+  async read(bbox, {datetime, signal, install = this.install} = {}) {
+    if (!install) throw new TypeError("A header pack install callback is required");
+    const prefix = await this.range(0n, PREFIX, signal);
+    const bytes = prefix.bytes, dv = view(bytes);
+    check(bytes.length >= 128 && dv.getUint32(0, true) === 0x4b504752 && dv.getUint16(4, true) === 1 &&
+      dv.getUint32(8, true) === 128 && dv.getUint32(64, true) === 4326 &&
+      dv.getUint32(124, true) === crc32c(bytes.subarray(0,124)));
+    const n = dv.getUint32(12,true), off = dv.getBigUint64(24,true), len = n * 64;
+    check(len <= MAX_TABLE && dv.getBigUint64(32,true) === BigInt(len) &&
+      off >= 128n && off % 8n === 0n && off + BigInt(len) <= prefix.total);
+    const read = async (offset, size) => offset + BigInt(size) <= BigInt(bytes.length)
+      ? bytes.subarray(Number(offset), Number(offset) + size)
+      : (await this.range(offset, size, signal, prefix)).bytes;
+    const directory = await read(off, len), records = view(directory);
+    const [from,to] = timeRange(datetime);
+    const selected = [];
+    let entries = 0n, previousEnd = off + BigInt(len);
+    for (let i = 0; i < len; i += 64) {
+      const pageOffset = records.getBigUint64(i+32,true), pageLen = records.getBigUint64(i+40,true);
+      const count = records.getUint32(i+48,true);
+      check(pageLen <= MAX_PAGE && pageLen >= BigInt(count)*80n && pageOffset >= previousEnd &&
+        pageOffset % 8n === 0n && pageOffset + pageLen <= prefix.total);
+      entries += BigInt(count); previousEnd = pageOffset + pageLen;
+      const hull = [0,4,8,12].map(k => records.getFloat32(i+k,true));
+      if (intersects(hull,bbox) && Number(records.getBigInt64(i+16,true)) <= to &&
+          (records.getBigInt64(i+24,true) === -(1n << 63n) || Number(records.getBigInt64(i+24,true)) >= from)) selected.push([i,pageOffset,Number(pageLen)]);
+    }
+    check(entries === dv.getBigUint64(16,true));
+    const rev = packRevHex(bytes);
+    if (this._cachedRev !== null && this._cachedRev !== rev) this.pageCache.clear();
+    this._cachedRev = rev;
+    let cursor = 0;
+    const next = async () => {
+      while (cursor < selected.length) {
+        signal?.throwIfAborted();
+        const [i,offset,size] = selected[cursor++];
+        const cacheKey = `${rev}:${i / 64}`;
+        let page = this.pageCache.get(cacheKey);
+        if (!page) {
+          page = await read(offset,size);
+          signal?.throwIfAborted();
+          check(crc32c(page) === records.getUint32(i+52,true));
+          this.pageCache.set(cacheKey, page);
+        }
+        await install(singlePage(bytes, directory.subarray(i,i+64), page), this.trust);
+      }
+    };
+    await Promise.all(Array.from({length: Math.min(4,selected.length)}, next));
+    return selected.length;
+  }
+}

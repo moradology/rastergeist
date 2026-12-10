@@ -140,7 +140,10 @@ impl Engine {
             self.pending_actions.retain(|action| {
                 !matches!(
                     action,
-                    Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+                    Action::NativeView(_)
+                        | Action::GpuLayer(_)
+                        | Action::PlannedGeometry(_)
+                        | Action::ProvisionalStretch { .. }
                 )
             });
             self.residency.rollback();

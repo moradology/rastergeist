@@ -2,6 +2,7 @@
 
 pub use cogzilla_raster::{Affine2D, BandIndex, Bounds, ByteRange, Crs, SampleType};
 
+pub mod coarse;
 pub mod mercator;
 
 /// Fixed SIMD vector chunk length (256 lanes = 1 KiB per f32 register).

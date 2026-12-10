@@ -11,6 +11,9 @@ use rg_core::SourceId;
 pub struct Registry {
     sources: BTreeMap<(String, String), SourceId>,
     urls: BTreeMap<u32, String>,
+    /// IDs reserved by spatial pages, claimed by the first matching signed href.
+    packed: BTreeMap<String, SourceId>,
+    latest: BTreeMap<String, SourceId>,
     origins: BTreeMap<String, u32>,
 }
 
@@ -20,10 +23,26 @@ impl Registry {
         if let Some(&id) = self.sources.get(&(url.to_owned(), revision.to_owned())) {
             return id;
         }
-        let id = SourceId(self.urls.len() as u32 + 1);
+        let key = url.split(['?', '#']).next().unwrap_or(url);
+        let id = self
+            .packed
+            .remove(key)
+            .unwrap_or_else(|| SourceId(self.urls.len() as u32 + 1));
+        self.latest.insert(key.to_owned(), id);
         self.sources
             .insert((url.to_owned(), revision.to_owned()), id);
         self.urls.insert(id.0, url.to_owned());
+        id
+    }
+
+    pub(crate) fn pack_source(&mut self, url: &str) -> SourceId {
+        let key = url.split(['?', '#']).next().unwrap_or(url);
+        if let Some(id) = self.latest.get(key).or_else(|| self.packed.get(key)) {
+            return *id;
+        }
+        let id = SourceId(self.urls.len() as u32 + 1);
+        self.packed.insert(key.to_owned(), id);
+        self.urls.insert(id.0, key.to_owned());
         id
     }
 

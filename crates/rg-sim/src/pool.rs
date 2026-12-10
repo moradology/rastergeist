@@ -793,6 +793,7 @@ fn response(s: &InflightStream, validator: Option<String>) -> ResponseMeta {
         content_range_start: Some(s.offset),
         content_range_end_inclusive: Some(s.end.saturating_sub(1)),
         content_length: Some(s.end - s.offset),
+        complete_length: None,
         validator,
     }
 }

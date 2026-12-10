@@ -155,6 +155,7 @@ impl SimNet {
                             },
                         );
                     }
+                    Action::ProvisionalStretch { .. } => {}
                     Action::Cancel { id } => {
                         self.inflight.remove(&id);
                     }
@@ -200,6 +201,7 @@ impl SimNet {
                     content_range_start: Some(stream.offset),
                     content_range_end_inclusive: Some(stream.end.saturating_sub(1)),
                     content_length: Some(stream.end - stream.offset),
+                    complete_length: Some(self.files[&stream.source].len() as u64),
                     validator: self.etags.get(&stream.source).cloned(),
                 };
                 engine
@@ -600,6 +602,7 @@ mod tests {
                 content_range_start: None,
                 content_range_end_inclusive: None,
                 content_length: Some(999_999),
+                complete_length: None,
                 validator: Some("\"v1\"".to_string()),
             },
         );
@@ -966,3 +969,12 @@ mod session_tests;
 
 #[cfg(test)]
 mod early_stop_tests;
+
+#[cfg(test)]
+mod pruning_tests;
+
+#[cfg(test)]
+mod pack_tests;
+
+#[cfg(test)]
+mod sentinel2_tests;

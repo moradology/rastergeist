@@ -16,7 +16,7 @@
 use crate::{CompileError, Dag, Expr, F32Bits, Insn, Op, Program};
 use CompileError::InvalidProgram;
 
-mod analysis;
+pub(crate) mod analysis;
 pub use analysis::{
     Analysis, BandInterval, Facts, InstructionFacts, Interval, ValidityFact, analyze,
 };

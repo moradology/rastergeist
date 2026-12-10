@@ -42,9 +42,11 @@ use query::{
     ActiveQuery, Admission, Analytics, PagedTiles, PlanStage, QueryPhase, RunState, StagedView,
     Target, UnitState, Warmup, deps_ready,
 };
+mod block_stats;
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
+pub use sources::{IndexOrigin, InstallStatus, PackTrust};
 mod band_pool;
 mod gpu_layer;
 pub use gpu_layer::CursorExpression;
@@ -256,6 +258,12 @@ pub struct Timeline {
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
 #[derive(Debug)]
 pub enum Action {
+    ProvisionalStretch {
+        query: QueryId,
+        p02: f32,
+        p98: f32,
+        approx: &'static str,
+    },
     DecodeFetch {
         id: FetchId,
         worker: u8,
@@ -610,7 +618,10 @@ impl Engine {
         self.pending_actions.retain(|action| {
             !matches!(
                 action,
-                Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+                Action::NativeView(_)
+                    | Action::GpuLayer(_)
+                    | Action::PlannedGeometry(_)
+                    | Action::ProvisionalStretch { .. }
             )
         });
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
@@ -776,15 +787,72 @@ impl Engine {
 
     /// Validate HTTP response headers against the strict range & validator-pinning contract.
     pub fn response_begin(&mut self, id: FetchId, meta: &ResponseMeta) -> Result<(), ExecError> {
-        let sources = &mut self.sources;
-        let source = self
-            .fetches
-            .response_begin(id, meta, |source, v| sources.pin_validator(source, v))
-            .map_err(|e| ExecError::RangeContract(id, e.0))?;
-        if let Some(source) = source {
-            self.network.begin(id, source);
+        let Some(source) = self.fetches.get(&id).map(Fetch::source) else {
+            return Ok(());
+        };
+        match self.sources.pin_validator(source, meta) {
+            sources::PinOutcome::PackStale => {
+                self.retry_stale_pack(source);
+                return Ok(());
+            }
+            sources::PinOutcome::Changed(old) => {
+                return Err(ExecError::RangeContract(
+                    id,
+                    format!(
+                        "source validator changed: pinned={old}, got={}",
+                        meta.validator.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+            sources::PinOutcome::Accepted => {}
         }
+        self.fetches
+            .response_begin(id, meta, |_, _| Ok(()))
+            .map_err(|e| ExecError::RangeContract(id, e.0))?;
+        self.sources.observe_response(source, meta);
+        self.network.begin(id, source);
         Ok(())
+    }
+
+    fn retry_stale_pack(&mut self, source: SourceId) {
+        // The retry verifies remaining packed participants before planning. More
+        // than one stale entry can therefore fall back within the same restart.
+        if self.query.as_ref().is_some_and(|q| {
+            q.retrying_pack
+                && matches!(q.phase, QueryPhase::Discovering(_))
+                && q.inputs.iter().any(|input| input.source == source)
+        }) {
+            self.sources.remove(source);
+            self.invalidate_source_state(source);
+            self.sources.want_parse(source);
+            return;
+        }
+        let retry = self.query.as_mut().and_then(|q| {
+            if !q.inputs.iter().any(|i| i.source == source) {
+                return None;
+            }
+            Some((
+                q.id,
+                q.inputs.clone(),
+                q.program.clone(),
+                q.output.clone(),
+                q.resample,
+                q.retry_target.take()?,
+            ))
+        });
+        self.sources.remove(source);
+        self.source_replaced(source);
+        if let Some((id, inputs, program, output, resample, target)) = retry {
+            self.pending_actions.retain(|a| !matches!(a, Action::Failed { query, .. } | Action::ProvisionalStretch { query, .. } if *query == id));
+            self.start_query_with_id(id, inputs, program, output, resample, target);
+            let q = self.query.as_mut().expect("restarted query");
+            q.retrying_pack = true;
+            q.retry_target = None;
+            for input in &q.inputs {
+                self.sources.queue_identity(input.source);
+            }
+            self.sources.want_parse(source);
+        }
     }
 
     /// Push an arbitrary network chunk for an in-flight fetch.
@@ -796,6 +864,14 @@ impl Engine {
         if self.decode_pool.is_active(id) {
             return Err(ExecError::DecodeProtocol(
                 "compressed bytes sent to remote destination",
+            ));
+        }
+        if self.fetches.get(&id).is_some_and(|f| {
+            self.sources.packed(f.source) && f.phase != rg_transport::FetchPhase::Streaming
+        }) {
+            return Err(ExecError::RangeContract(
+                id,
+                "packed source requires response headers before bytes".into(),
             ));
         }
         self.network.ingest(id, chunk.len());
@@ -871,7 +947,10 @@ impl Engine {
         if let Some(i) = self.pending_actions.iter().position(|a| {
             matches!(
                 a,
-                Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+                Action::NativeView(_)
+                    | Action::GpuLayer(_)
+                    | Action::PlannedGeometry(_)
+                    | Action::ProvisionalStretch { .. }
             )
         }) {
             return self.pending_actions.remove(i).unwrap();
@@ -958,7 +1037,10 @@ impl Engine {
             self.pending_actions.retain(|action| {
                 !matches!(
                     action,
-                    Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+                    Action::NativeView(_)
+                        | Action::GpuLayer(_)
+                        | Action::PlannedGeometry(_)
+                        | Action::ProvisionalStretch { .. }
                 )
             });
             self.residency.rollback();
@@ -995,10 +1077,18 @@ impl Engine {
                 };
                 match parser.poll_parse(probe) {
                     Ok(SparseParseResult::Complete(index)) => {
+                        if !self.sources.packed_index_fits(source, &index) {
+                            self.retry_stale_pack(source);
+                            return Action::Yield;
+                        }
                         self.sources.install(source, *index);
                     }
                     Ok(SparseParseResult::NeedsRanges(ranges)) => {
                         self.sources.queue_ranges(source, ranges);
+                    }
+                    Err(_) if self.sources.packed(source) => {
+                        self.retry_stale_pack(source);
+                        return Action::Yield;
                     }
                     Err(e) => return self.fail_query(ExecError::Format(e)),
                 }
@@ -1028,6 +1118,16 @@ impl Engine {
             return Action::Idle;
         }
 
+        if let Some(error) = self.query.as_mut().and_then(|q| q.pack_plan_error.take()) {
+            return self.fail_query(ExecError::Plan(error));
+        }
+        if let Some(action) = self.query.as_mut().and_then(|q| {
+            q.phase.run()?;
+            q.pack_actions.pop_front()
+        }) {
+            return action;
+        }
+
         // Phase 2: Build static bipartite Plan (aligned or reprojected). Staged
         // (mosaic / analytics) planning advances one bounded step at a time,
         // each charged to the budget in native pixels like decoding. A newly
@@ -1037,6 +1137,15 @@ impl Engine {
         while self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             match self.prepare_plan(remaining) {
                 StepOutcome::Failed(err) => {
+                    let q = self.query.as_mut().unwrap();
+                    let mut queued = false;
+                    for input in &q.inputs {
+                        queued |= self.sources.queue_identity(input.source);
+                    }
+                    if queued {
+                        q.pack_plan_error = Some(err);
+                        return Action::Yield;
+                    }
                     self.apply_step_failure(err);
                     return self
                         .finish_query(QueryExit::Failed)
@@ -1044,13 +1153,60 @@ impl Engine {
                 }
                 StepOutcome::Planned { manifest } => {
                     self.reconcile_ranges();
-                    published = manifest;
+                    let q = self.query.as_mut().unwrap();
+                    let run = q.phase.run().expect("installed plan");
+                    let mut unconfirmed: BTreeSet<_> = q
+                        .inputs
+                        .iter()
+                        .map(|i| i.source)
+                        .filter(|&source| self.sources.needs_identity(source))
+                        .collect();
+                    if !unconfirmed.is_empty() {
+                        // A normal cold dense plan already checks each source on
+                        // its first data response. Sparse and off-screen sources
+                        // can disappear entirely from the dependency graph.
+                        for key in run.plan.blocks.keys() {
+                            if !run.units.liveness().cancelled(key) {
+                                unconfirmed.remove(&key.source);
+                            }
+                            if unconfirmed.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(manifest) = manifest {
+                        q.pack_actions.push_front(manifest);
+                    }
+                    let mut queued = false;
+                    for source in unconfirmed {
+                        queued |= self.sources.queue_identity(source);
+                    }
+                    if queued {
+                        return Action::Yield;
+                    }
+                    published = q.pack_actions.pop_front();
                     break;
                 }
                 StepOutcome::Pending {
                     manifest: Some(blob),
-                    ..
-                } => return blob,
+                    cost,
+                } => {
+                    let q = self.query.as_mut().unwrap();
+                    if !q
+                        .inputs
+                        .iter()
+                        .any(|i| self.sources.needs_identity(i.source))
+                    {
+                        return blob;
+                    }
+                    // Finish deriving block dependencies before exposing a view
+                    // whose only evidence may still be packed geometry.
+                    q.pack_actions.push_back(blob);
+                    remaining = remaining.saturating_sub(cost.max(1));
+                    if remaining == 0 {
+                        break;
+                    }
+                }
                 StepOutcome::Pending {
                     cost,
                     manifest: None,
@@ -1064,6 +1220,9 @@ impl Engine {
         }
         if let Some(blob) = published {
             return blob;
+        }
+        if let Some(action) = self.pending_actions.pop_front() {
+            return action;
         }
         // The budget ran out mid-plan; the host polls again for the next step.
         if self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
@@ -1126,6 +1285,15 @@ impl Engine {
             && self.planned_ranges.is_empty()
             && self.fetches.values().all(Fetch::is_background)
         {
+            // Dynamic occlusion may have retired the last intended read after
+            // planning. Do not publish completion on unchecked packed evidence.
+            let mut queued = false;
+            for input in &self.query.as_ref().unwrap().inputs {
+                queued |= self.sources.queue_identity(input.source);
+            }
+            if queued {
+                return Action::Yield;
+            }
             return self
                 .finish_query(QueryExit::Completed)
                 .expect("a running query completes");

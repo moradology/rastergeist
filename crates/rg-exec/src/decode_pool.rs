@@ -435,7 +435,9 @@ impl Engine {
         id: FetchId,
         fetch: &Fetch,
     ) -> Option<Result<Action, WaitForCredit>> {
-        if self.decode_pool.workers.is_empty() {
+        // Pack identity (including complete length) is checked on the coordinator
+        // before any compressed bytes can reach a local or delegated decoder.
+        if self.decode_pool.workers.is_empty() || self.sources.packed(fetch.source) {
             return None;
         }
         let mut descriptors = Vec::new();

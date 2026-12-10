@@ -1,0 +1,13 @@
+export interface PackCollection {
+  id?: string;
+  links?: Array<{rel?: string; href?: string}>;
+}
+export type HeaderPackOption = string | ((collection?: PackCollection) => string | undefined);
+export type PackTrust = "verified" | "unverified";
+export type PackInstaller = (bytes: Uint8Array, trust: PackTrust) => unknown;
+export declare function urlKey(href: string): string;
+export declare function discoverHeaderPack(option?: HeaderPackOption, collection?: PackCollection): string | undefined;
+export declare class HeaderPackClient {
+  constructor(url: string, options?: {fetchImpl?: typeof fetch; install?: PackInstaller; trust?: PackTrust});
+  read(bbox: readonly [number,number,number,number], options?: {datetime?: string; signal?: AbortSignal; install?: PackInstaller}): Promise<number>;
+}

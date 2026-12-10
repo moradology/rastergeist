@@ -39,7 +39,12 @@
     },
     "./decode-worker": "./host/decode_worker.js",
     "./worker": "./host/worker.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./stac/header-pack": {
+      "types": "./stac/header-pack.d.ts",
+      "import": "./stac/header-pack.js",
+      "default": "./stac/header-pack.js"
+    }
   },
   "files": [
     "rastergeist.js",
@@ -75,6 +80,8 @@
     "maplibre/rastergeist-layer.d.ts",
     "maplibre/internals.js",
     "maplibre/internals.d.ts",
+    "stac/header-pack.js",
+    "stac/header-pack.d.ts",
     "stac/mosaic.js",
     "stac/mosaic.d.ts",
     "stac/viewport-controller.js",

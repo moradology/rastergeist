@@ -54,6 +54,8 @@ impl BandWork {
             self.tile,
             mode,
             NativeOutput::Band {
+                slot: u8::try_from(self.slot)
+                    .map_err(|_| PlanError::InvalidNativeTile("GPU slot outside program domain"))?,
                 pool: self.pool,
                 sample_type: self.sample,
             },

@@ -58,6 +58,20 @@ class RangeRequest {
 
 async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
   const requests = [], events = [];
+  const wallNow = performance.now.bind(performance);
+  if (protocol === "http/1.1" && slowMo === "off") {
+    // This mock renderer consumes strips synchronously. Give its work zero
+    // simulated GPU time so cold JIT or host load cannot close the upload
+    // gate halfway through the prefix being tested. Network turns still advance.
+    let turnTime;
+    t.mock.method(performance, "now", () => {
+      if (turnTime === undefined) {
+        turnTime = wallNow();
+        setImmediate(() => { turnTime = undefined; });
+      }
+      return turnTime;
+    });
+  }
   let auto = true;
   const counts = {};
   for (const name of ["upload", "commit", "clear"]) {
@@ -100,9 +114,9 @@ async function setup(t, { protocol = "http/1.1", slowMo = "off" } = {}) {
   // Step and paced playback need credits and animation frames. Network modes
   // use the worker's real throttle timers. Finish as soon as the event arrives.
   async function until(predicate) {
-    const deadline = performance.now() + 3000;
+    const deadline = wallNow() + 3000;
     while (!predicate()) {
-      assert.ok(performance.now() < deadline, JSON.stringify(events));
+      assert.ok(wallNow() < deadline, JSON.stringify(events));
       if (slowMo === "step") await send({ type: "netStep" });
       for (const frame of frames.splice(0)) frame();
       await new Promise(resolve => setTimeout(resolve, 1));

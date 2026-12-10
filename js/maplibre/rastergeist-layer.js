@@ -136,7 +136,7 @@ export class RastergeistLayer {
       colormap: cmap.name, vmin: range.vmin ?? 0, vmax: range.vmax ?? 1, autoRange: range.auto,
       resample: normalizeResample(o.filter ?? o.resample ?? "bilinear"),
     };
-    // Range intent: manual | awaitingSketch(rev) | applied(rev, range). `_style.autoRange` mirrors "awaiting".
+    // Range intent: manual | awaitingSketch(rev) | provisional(rev, range) | applied(rev, range). `_style.autoRange` mirrors "awaiting".
     this._range = range.auto ? { kind: "awaitingSketch", rev: this._sourceRev } : { kind: "manual" };
     this._opacity = 1;
     this.setOpacity(o.opacity ?? 1);
@@ -348,7 +348,7 @@ export class RastergeistLayer {
       // keeps the current scalar stretch, or goes "auto" when switching away from RGB.
       if (source.range !== undefined) range = normalizeRange(source.range);
       else if (next.rgb) range = normalizeRange(RGB_DEFAULT_RANGE);
-      else if (wasRgb || this._range.kind === "awaitingSketch") range = normalizeRange("auto");
+      else if (wasRgb || ["awaitingSketch", "provisional"].includes(this._range.kind)) range = normalizeRange("auto");
     }
     // The relay FIFO includes Rust's page-table commits. Keep it in order when only
     // the formula or stretch changes over the same physical inputs.
@@ -361,7 +361,7 @@ export class RastergeistLayer {
     if (colormap) Object.assign(this._style, colormap);
     if (resample !== null) this._style.resample = resample;
     if (range) this._setRange(next.rgb || !range.auto ? { kind: "manual" } : { kind: "awaitingSketch", rev: this._sourceRev }, range);
-    else if (this._range.kind === "awaitingSketch") this._range = { kind: "awaitingSketch", rev: this._sourceRev };
+    else if (["awaitingSketch", "provisional"].includes(this._range.kind)) this._range = { kind: "awaitingSketch", rev: this._sourceRev };
     this._t.sketch = null;
     this._sketchStamp = null;
     // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
@@ -1025,6 +1025,15 @@ export class RastergeistLayer {
     this._waiters.clear();
   }
 
+  /** Install an explicitly configured page before submitting its scenes. */
+  installHeaderPack(bytes, trust = "verified") {
+    return this._post({ type: "installHeaderPack", bytes, trust });
+  }
+
+  attachBlockStats(source, bytes, revision) {
+    return this._post({ type: "attachBlockStats", source, bytes, revision });
+  }
+
   _post(msg, transfer) {
     if (!this._worker) return false;
     if (transfer) this._worker.postMessage(msg, transfer);
@@ -1098,6 +1107,15 @@ export class RastergeistLayer {
         this._run = { bytes: m.bytesIn ?? this._run.bytes, gets: m.httpGets ?? this._run.gets };
         this._emit("progress", m);
         break;
+      case "provisionalStretch": {
+        if (!this._isCurrent(m, true) || !this._style.autoRange || this._range.rev !== this._sourceRev ||
+            !Number.isFinite(m.p02) || !Number.isFinite(m.p98) || !(m.p02 < m.p98)) return;
+        this._range = { kind: "provisional", rev: this._sourceRev, range: [m.p02, m.p98] };
+        this._style.vmin = m.p02;
+        this._style.vmax = m.p98;
+        this._sendStyle({ vmin: m.p02, vmax: m.p98 });
+        break;
+      }
       case "done": {
         // A late result must neither end the current plan nor restretch it.
         if (!this._isCurrent(m, true)) return;
@@ -1111,7 +1129,7 @@ export class RastergeistLayer {
           t.sketch = { ...m.sketch, bins: [...(m.sketch.bins ?? [])], rampColors: m.rampColors ?? [] };
           this._sketchStamp = { rev: this._sourceRev, viewportId: m.viewportId };
           const r = this._range;
-          if (r.kind === "awaitingSketch" && r.rev === this._sourceRev) this._applyAutoRange(m.sketch);
+          if (["awaitingSketch", "provisional"].includes(r.kind) && r.rev === this._sourceRev) this._applyAutoRange(m.sketch);
         }
         this._emit("done", m);
         this._emitTelemetry();

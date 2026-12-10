@@ -3,6 +3,7 @@
 use super::*;
 use crate::page_residency::PageCoverage;
 
+#[derive(Clone)]
 pub(crate) enum Target {
     /// Painter-ordered scenes, each binding the expression slots independently.
     Mosaic {
@@ -344,6 +345,10 @@ pub(crate) struct ActiveQuery {
     pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
     /// The ledger generation the submitted `have` / opaque evidence came from.
     pub(crate) residency_gen: ResidencyGeneration,
+    pub(crate) retry_target: Option<Target>,
+    pub(crate) retrying_pack: bool,
+    pub(crate) pack_actions: VecDeque<Action>,
+    pub(crate) pack_plan_error: Option<PlanError>,
     pub(crate) phase: QueryPhase,
 }
 
@@ -764,14 +769,29 @@ impl Engine {
         resample: ResampleMode,
         target: Target,
     ) -> QueryId {
+        let id = QueryId(self.next_query_id);
+        self.next_query_id += 1;
+        self.start_query_with_id(id, inputs, program, output, resample, target)
+    }
+
+    pub(crate) fn start_query_with_id(
+        &mut self,
+        id: QueryId,
+        inputs: Vec<InputBinding>,
+        program: QueryProgram,
+        output: OutputSpec,
+        resample: ResampleMode,
+        target: Target,
+    ) -> QueryId {
         // The previous query settles (and a manifest that never reached the
         // host is undone) before the new one reads the ledger.
         self.detach_query();
+        let retry_target = inputs
+            .iter()
+            .any(|input| self.sources.packed(input.source))
+            .then(|| target.clone());
         let mut target = target;
         self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
-
-        let id = QueryId(self.next_query_id);
-        self.next_query_id += 1;
 
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
@@ -840,6 +860,10 @@ impl Engine {
             retained_rows: BTreeMap::new(),
             paged: None,
             mosaic_extra: Vec::new(),
+            retry_target,
+            retrying_pack: false,
+            pack_actions: VecDeque::new(),
+            pack_plan_error: None,
             residency_gen: self.residency.generation(),
             phase,
         });
@@ -848,7 +872,11 @@ impl Engine {
             .values()
             .any(rg_transport::Fetch::is_background)
         {
-            if !self.sources.any_poll_needed()
+            if !self.query.as_ref().is_some_and(|q| {
+                q.inputs
+                    .iter()
+                    .any(|i| self.sources.needs_identity(i.source))
+            }) && !self.sources.any_poll_needed()
                 && self.query.as_ref().is_some_and(|q| q.phase.is_planning())
             {
                 match self.prepare_plan(1) {
@@ -1705,6 +1733,7 @@ impl Engine {
         Self::read_ledger_evidence(&mut self.residency, &q.inputs, target);
         q.residency_gen = generation;
         q.retained_rows.clear();
+        q.pack_actions.clear();
         q.paged = None;
     }
 }

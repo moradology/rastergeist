@@ -69,6 +69,21 @@ const BASE = {
 };
 
 describe("RastergeistClient lifecycle", () => {
+  test("reports pack statuses and only the current viewport's provisional range", async () => {
+    const { client, worker } = await readyClient();
+    const events = [];
+    for (const event of ["packInstalled", "provisionalStretch"]) client.on(event, m => events.push(m));
+    client.render(BASE);
+    const { viewportId } = worker.posted.at(-1);
+    const pack = { type: "packInstalled", entries: ["Installed", "Partial", "Rejected"] };
+    const stretch = { type: "provisionalStretch", viewportId, qid: 1, p02: 4, p98: 20, approx: "block-footprint" };
+    worker.emit(pack);
+    worker.emit({ ...stretch, viewportId: viewportId - 1 });
+    worker.emit(stretch);
+    assert.deepEqual(events, [pack, stretch]);
+    client.dispose();
+  });
+
   test("init with HTMLCanvasElement transfers control and resolves on ready", async () => {
     const { client, worker } = makeClient({ testHooks: true });
     const canvas = new MockHtmlCanvas();

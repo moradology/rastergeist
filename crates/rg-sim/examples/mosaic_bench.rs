@@ -16,6 +16,9 @@
 //! - Cross-UTM seam pixel exactness (0 nodata overwrite of valid lower item)
 //! - Peak WASM arena bytes and peak GPU VRAM bytes
 
+#[path = "mosaic_bench/header_pack.rs"]
+mod header_pack;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cogzilla_proj::CrsModel;
@@ -200,7 +203,8 @@ struct ActiveConn {
 
 /// Deterministic discrete-event HTTP/1.1 6-connection link simulator (80 ms RTT + 25 MB/s).
 struct Http11Link {
-    files: BTreeMap<SourceId, Vec<u8>>,
+    files: BTreeMap<SourceId, std::sync::Arc<[u8]>>,
+    rtt_ms: f64,
     now_ms: f64,
     queue: VecDeque<PendingReq>,
     active: BTreeMap<FetchId, ActiveConn>,
@@ -215,10 +219,15 @@ impl Http11Link {
     fn new(fixtures: &[MosaicFixture]) -> Self {
         let mut files = BTreeMap::new();
         for f in fixtures {
-            files.insert(f.source_id, f.bytes.clone());
+            files.insert(f.source_id, std::sync::Arc::from(f.bytes.as_slice()));
         }
+        Self::from_files(files, RTT_MS)
+    }
+
+    fn from_files(files: BTreeMap<SourceId, std::sync::Arc<[u8]>>, rtt_ms: f64) -> Self {
         Self {
             files,
+            rtt_ms,
             now_ms: 0.0,
             queue: VecDeque::new(),
             active: BTreeMap::new(),
@@ -260,7 +269,7 @@ impl Http11Link {
                 req.id,
                 ActiveConn {
                     cursor: req.offset,
-                    next_event_ms: self.now_ms + RTT_MS,
+                    next_event_ms: self.now_ms + self.rtt_ms,
                     headers_sent: false,
                     req,
                 },
@@ -287,6 +296,7 @@ impl Http11Link {
                 content_range_start: Some(conn.req.offset),
                 content_range_end_inclusive: Some(conn.req.end.saturating_sub(1)),
                 content_length: Some(conn.req.end.saturating_sub(conn.req.offset)),
+                complete_length: Some(self.files[&conn.req.source].len() as u64),
                 validator: Some(format!("\"scene-{}\"", conn.req.source.0)),
             };
             engine
@@ -725,7 +735,7 @@ fn run(
                     unreachable!("local benchmark has no decode pool")
                 }
                 Action::Idle => assert!(link.step_one(engine).unwrap(), "deadlock"),
-                Action::Yield => continue,
+                Action::ProvisionalStretch { .. } | Action::Yield => continue,
                 Action::Failed { err, .. } => panic!("mosaic bench: {err}"),
                 Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => unreachable!(),
             }
@@ -758,6 +768,10 @@ fn run(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--header-pack") {
+        header_pack::benchmark();
+        return;
+    }
     let (fixtures, camera) = build_mosaic_fixtures();
     if std::env::args().nth(1).as_deref() == Some("--webgl-fixtures") {
         let dir = std::path::PathBuf::from(std::env::args_os().nth(2).expect("fixture directory"));

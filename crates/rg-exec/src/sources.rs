@@ -48,6 +48,64 @@ pub(crate) fn physical_level_boundaries(cog: &CogIndex) -> Vec<u64> {
         .collect()
 }
 
+// Live objects answer incorrect offsets with 416. Check recorded indices before
+// planner range arithmetic, including indices completed by live top-up reads.
+fn index_fits(index: &CogIndex, size: u64) -> bool {
+    index.ifds.iter().all(|level| {
+        level
+            .tile_offsets
+            .iter()
+            .zip(&level.tile_byte_counts)
+            .all(|(&offset, &len)| {
+                len == 0
+                    || offset
+                        .checked_add(u64::from(len))
+                        .is_some_and(|end| end <= size)
+            })
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexOrigin {
+    #[default]
+    Probed,
+    Pack {
+        pack_rev: [u8; 16],
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PackTrust {
+    #[default]
+    Verified,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStatus {
+    Installed,
+    Partial,
+    Rejected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PinOutcome {
+    Accepted,
+    Changed(String),
+    PackStale,
+}
+
+#[derive(Default)]
+struct ObjectIdentity {
+    trust: PackTrust,
+    modified: Option<String>,
+    origin: IndexOrigin,
+    size: Option<u64>,
+    /// Only an observed response may authorize using a sidecar to omit all I/O.
+    confirmed_validator: Option<String>,
+    response_observed: bool,
+}
+
 /// Lifecycle of one source's metadata. A source is either still being parsed or
 /// ready; derived caches live inside `Ready`, so replacing the entry drops them.
 pub(crate) enum SourceEntry {
@@ -65,6 +123,7 @@ pub(crate) enum SourceEntry {
         // borrow a plain `BTreeMap<SourceId, CogIndex>`; it is always present
         // exactly when the entry is `Ready`.
         validator: Option<String>,
+        identity_queued: bool,
         level_boundaries: OnceCell<Vec<u64>>,
         dense_levels: OnceCell<Vec<bool>>,
         crs: OnceCell<Option<CrsModel>>,
@@ -74,6 +133,8 @@ pub(crate) enum SourceEntry {
 #[derive(Default)]
 pub(crate) struct SourceTable {
     entries: BTreeMap<SourceId, SourceEntry>,
+    identities: BTreeMap<SourceId, ObjectIdentity>,
+    stats: BTreeMap<SourceId, rg_format::stats::BlockStatsTable>,
     indices: BTreeMap<SourceId, CogIndex>,
 }
 
@@ -116,6 +177,10 @@ impl SourceTable {
     pub(crate) fn install(&mut self, id: SourceId, index: CogIndex) -> bool {
         let prev = self.entries.remove(&id);
         let replaced = matches!(prev, Some(SourceEntry::Ready { .. }));
+        if replaced {
+            self.identities.remove(&id);
+            self.stats.remove(&id);
+        }
         let validator = match prev {
             Some(SourceEntry::Parsing { validator, .. }) => validator,
             _ => None,
@@ -124,6 +189,7 @@ impl SourceTable {
             id,
             SourceEntry::Ready {
                 validator,
+                identity_queued: false,
                 level_boundaries: OnceCell::new(),
                 dense_levels: OnceCell::new(),
                 crs: OnceCell::new(),
@@ -228,6 +294,14 @@ impl SourceTable {
         for (&id, e) in &self.entries {
             if let SourceEntry::Parsing { queued, .. } = e {
                 out.extend(std::iter::repeat_n(id, queued.len()));
+            } else if matches!(
+                e,
+                SourceEntry::Ready {
+                    identity_queued: true,
+                    ..
+                }
+            ) {
+                out.push(id);
             }
         }
         out
@@ -242,6 +316,16 @@ impl SourceTable {
                     return Some((id, r.start, r.end - r.start));
                 }
                 pos -= queued.len();
+            } else if let SourceEntry::Ready {
+                identity_queued: queued @ true,
+                ..
+            } = e
+            {
+                if pos == 0 {
+                    *queued = false;
+                    return Some((id, 0, 1));
+                }
+                pos -= 1;
             }
         }
         None
@@ -255,27 +339,260 @@ impl SourceTable {
         }
     }
 
-    /// Pin the response validator; `Err(pinned)` when it differs from the pinned one.
-    pub(crate) fn pin_validator(&mut self, id: SourceId, v: &str) -> Result<(), String> {
-        let slot = match self.entries.get_mut(&id) {
+    pub(super) fn packed(&self, id: SourceId) -> bool {
+        self.identities
+            .get(&id)
+            .is_some_and(|i| matches!(i.origin, IndexOrigin::Pack { .. }))
+    }
+
+    pub(super) fn needs_identity(&self, id: SourceId) -> bool {
+        self.identities.get(&id).is_some_and(|i| {
+            matches!(i.origin, IndexOrigin::Pack { .. })
+                && i.trust == PackTrust::Verified
+                && !i.response_observed
+        })
+    }
+
+    /// Validate a packed object when the plan cannot use block response headers.
+    pub(super) fn queue_identity(&mut self, id: SourceId) -> bool {
+        if self.needs_identity(id)
+            && let Some(SourceEntry::Ready {
+                identity_queued, ..
+            }) = self.entries.get_mut(&id)
+        {
+            *identity_queued = true;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn packed_index_fits(&self, id: SourceId, index: &CogIndex) -> bool {
+        self.identities
+            .get(&id)
+            .filter(|i| matches!(i.origin, IndexOrigin::Pack { .. }))
+            .and_then(|i| i.size)
+            .is_none_or(|size| index_fits(index, size))
+    }
+
+    fn install_snapshot(
+        &mut self,
+        id: SourceId,
+        chunks: impl IntoIterator<Item = (u64, Vec<u8>)>,
+        validator: Option<String>,
+        size: u64,
+        origin: IndexOrigin,
+    ) -> InstallStatus {
+        // A late page must never replace an in-flight live parser or a warm index.
+        if self.entries.contains_key(&id) {
+            return InstallStatus::Rejected;
+        }
+        let mut parser = SparseCogParser::new();
+        for (offset, bytes) in chunks {
+            if offset
+                .checked_add(bytes.len() as u64)
+                .is_none_or(|end| end > size)
+            {
+                return InstallStatus::Rejected;
+            }
+            parser.push_chunk(offset, bytes);
+        }
+        let parsed = match parser.poll_parse(16 * 1024) {
+            Ok(value) => value,
+            Err(_) => return InstallStatus::Rejected,
+        };
+        if let SparseParseResult::Complete(index) = &parsed
+            && !index_fits(index, size)
+        {
+            return InstallStatus::Rejected;
+        }
+        self.entries.insert(
+            id,
+            SourceEntry::Parsing {
+                parser,
+                queued: VecDeque::new(),
+                poll_needed: false,
+                validator,
+            },
+        );
+        self.identities.insert(
+            id,
+            ObjectIdentity {
+                origin,
+                size: Some(size),
+                ..ObjectIdentity::default()
+            },
+        );
+        match parsed {
+            SparseParseResult::Complete(index) => {
+                self.install(id, *index);
+                InstallStatus::Installed
+            }
+            // Poll again on demand. A spatial page may contain assets outside the query.
+            SparseParseResult::NeedsRanges(_) => InstallStatus::Partial,
+        }
+    }
+
+    pub(super) fn pin_validator(&self, id: SourceId, meta: &ResponseMeta) -> PinOutcome {
+        let slot = match self.entries.get(&id) {
             Some(SourceEntry::Parsing { validator, .. })
             | Some(SourceEntry::Ready { validator, .. }) => validator,
-            None => return Ok(()),
+            None => return PinOutcome::Accepted,
         };
-        match slot {
-            Some(pinned) if pinned != v => Err(pinned.clone()),
-            Some(_) => Ok(()),
-            None => {
-                *slot = Some(v.to_owned());
-                Ok(())
+        let identity = self.identities.get(&id);
+        let size_changed = identity
+            .and_then(|i| i.size)
+            .zip(meta.complete_length)
+            .is_some_and(|(a, b)| a != b);
+        if let Some(i) = identity.filter(|i| matches!(i.origin, IndexOrigin::Pack { .. })) {
+            if size_changed || meta.status == 416 {
+                return PinOutcome::PackStale;
+            }
+            let matches = match meta.validator.as_deref() {
+                // An opt-in to an opaque origin still checks every exposed validator.
+                None => i.trust == PackTrust::Unverified,
+                Some(v) if slot.as_deref() == Some(v) && v.starts_with('"') => true,
+                Some(v) if i.modified.as_deref() == Some(v) || slot.as_deref() == Some(v) => {
+                    meta.complete_length.is_some() || i.trust == PackTrust::Unverified
+                }
+                Some(_) => slot.is_none() && i.trust == PackTrust::Unverified,
+            };
+            return if matches {
+                PinOutcome::Accepted
+            } else {
+                PinOutcome::PackStale
+            };
+        }
+        if size_changed {
+            return PinOutcome::Changed("object size".into());
+        }
+        if let Some(v) = &meta.validator {
+            if let Some(pinned) = slot.as_ref()
+                && pinned != v
+            {
+                return PinOutcome::Changed(pinned.clone());
+            }
+        }
+        PinOutcome::Accepted
+    }
+
+    pub(super) fn observe_response(&mut self, id: SourceId, meta: &ResponseMeta) {
+        let Some(SourceEntry::Parsing { validator, .. } | SourceEntry::Ready { validator, .. }) =
+            self.entries.get_mut(&id)
+        else {
+            return;
+        };
+        if validator.is_none() {
+            validator.clone_from(&meta.validator);
+        }
+        let identity = self.identities.entry(id).or_default();
+        identity.response_observed = true;
+        if let Some(n) = meta.complete_length {
+            identity.size = Some(n);
+            if let Some(v) = meta
+                .validator
+                .as_ref()
+                .filter(|v| !v.is_empty() && !v.starts_with("W/"))
+                && identity.confirmed_validator.as_ref() != Some(v)
+            {
+                identity.confirmed_validator = Some(v.clone());
             }
         }
     }
 
-    /// Drop all in-progress parses (query teardown); ready entries stay.
+    pub(crate) fn attach_stats(
+        &mut self,
+        id: SourceId,
+        table: rg_format::stats::BlockStatsTable,
+    ) -> bool {
+        let view = table.view();
+        if view.validator.is_empty()
+            || self.validator(id).is_some_and(|v| v != view.validator)
+                && self.identities.get(&id).and_then(|i| i.modified.as_deref())
+                    != Some(view.validator)
+            || self
+                .identities
+                .get(&id)
+                .and_then(|i| i.size)
+                .is_some_and(|n| n != view.object_size)
+        {
+            return false;
+        }
+        self.stats.insert(id, table);
+        true
+    }
+
+    pub(crate) fn stats(&self, id: SourceId) -> Option<&rg_format::stats::BlockStatsTable> {
+        let table = self.stats.get(&id)?;
+        let view = table.view();
+        let identity = self.identities.get(&id)?;
+        (identity.size == Some(view.object_size)
+            && identity.confirmed_validator.as_deref() == Some(view.validator))
+        .then_some(table)
+    }
+
+    /// Stats usable for approximate provisional stretch: live-confirmed stats, or
+    /// cold verified pack-origin stats whose recorded validator and size match
+    /// before the first live response arrives. Never used for pruning.
+    pub(crate) fn provisional_stats(
+        &self,
+        id: SourceId,
+    ) -> Option<&rg_format::stats::BlockStatsTable> {
+        if let Some(table) = self.stats(id) {
+            return Some(table);
+        }
+        let table = self.stats.get(&id)?;
+        let view = table.view();
+        let identity = self.identities.get(&id)?;
+        let validator_matches = self.validator(id) == Some(view.validator)
+            || identity.modified.as_deref() == Some(view.validator);
+        (matches!(identity.origin, IndexOrigin::Pack { .. })
+            && identity.trust == PackTrust::Verified
+            && !identity.response_observed
+            && !view.validator.is_empty()
+            && identity.size == Some(view.object_size)
+            && validator_matches)
+            .then_some(table)
+    }
+
+    pub(crate) fn has_stats(&self) -> bool {
+        !self.stats.is_empty()
+    }
+
+    pub(super) fn remove(&mut self, id: SourceId) {
+        self.entries.remove(&id);
+        self.indices.remove(&id);
+        self.identities.remove(&id);
+        self.stats.remove(&id);
+    }
+
+    /// Keep recorded bytes across view changes. An abandoned partial source becomes
+    /// dormant until a new query requests it, so it never holds up unrelated sources.
     pub(crate) fn drop_parsing(&mut self) {
-        self.entries
-            .retain(|_, e| matches!(e, SourceEntry::Ready { .. }));
+        self.entries.retain(|id, e| {
+            if let SourceEntry::Ready {
+                identity_queued, ..
+            } = e
+            {
+                *identity_queued = false;
+                return true;
+            }
+            if self
+                .identities
+                .get(id)
+                .is_some_and(|i| matches!(i.origin, IndexOrigin::Pack { .. }))
+                && let SourceEntry::Parsing {
+                    queued,
+                    poll_needed,
+                    ..
+                } = e
+            {
+                queued.clear();
+                *poll_needed = false;
+                return true;
+            }
+            self.identities.remove(id);
+            false
+        });
     }
 
     /// Physical level boundaries of a ready source, if already derived.
@@ -318,6 +635,48 @@ impl SourceTable {
 }
 
 impl Engine {
+    pub fn install_snapshot(
+        &mut self,
+        id: SourceId,
+        chunks: impl IntoIterator<Item = (u64, Vec<u8>)>,
+        validator: Option<String>,
+        size: u64,
+        origin: IndexOrigin,
+    ) -> InstallStatus {
+        self.sources
+            .install_snapshot(id, chunks, validator, size, origin)
+    }
+
+    /// Install an entry with both validators available to browsers. A bucket may
+    /// expose Last-Modified while hiding a strong ETag from JavaScript.
+    pub fn install_pack_snapshot(
+        &mut self,
+        id: SourceId,
+        chunks: impl IntoIterator<Item = (u64, Vec<u8>)>,
+        validator: Option<String>,
+        size: u64,
+        origin: IndexOrigin,
+        modified: Option<String>,
+        trust: PackTrust,
+    ) -> InstallStatus {
+        let status = self.install_snapshot(id, chunks, validator, size, origin);
+        if status != InstallStatus::Rejected
+            && let Some(identity) = self.sources.identities.get_mut(&id)
+        {
+            identity.trust = trust;
+            identity.modified = modified;
+        }
+        status
+    }
+
+    pub fn attach_stats(
+        &mut self,
+        source: SourceId,
+        table: rg_format::stats::BlockStatsTable,
+    ) -> bool {
+        self.sources.attach_stats(source, table)
+    }
+
     pub fn register_source_index(&mut self, source: SourceId, index: CogIndex) {
         if self.sources.install(source, index) {
             self.source_replaced(source);
@@ -334,6 +693,10 @@ impl Engine {
             let failed = self.fail_query(ExecError::SourceReplaced(source));
             self.pending_actions.push_back(failed);
         }
+        self.invalidate_source_state(source);
+    }
+
+    pub(super) fn invalidate_source_state(&mut self, source: SourceId) {
         self.decode_pool.invalidate_tables(source);
         self.jpeg_fallback.retain(|(s, _)| *s != source);
         self.histogram_cache.invalidate(source);

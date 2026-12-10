@@ -1,3 +1,4 @@
+import { HeaderPackClient, discoverHeaderPack } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
@@ -965,6 +966,17 @@ function buildMosaicWithMeta(items, opts, metaOf, pins) {
         filteredCount: scenes.length,
     };
 }
+export class StacApiBackend {
+    endpoint;
+    fetchImpl;
+    constructor(endpoint = EARTH_SEARCH_V1_ENDPOINT, fetchImpl = fetch) {
+        this.endpoint = endpoint;
+        this.fetchImpl = fetchImpl;
+    }
+    search(req, opts) {
+        return searchStac(this.endpoint, req, this.fetchImpl, opts);
+    }
+}
 /** Finest discovery grid: 2^14 cells per side, each approximately 2.45 km wide. */
 export const MAX_STAC_GRID_LEVEL = 14;
 function rectsEqual(a, b) {
@@ -1152,13 +1164,13 @@ const MAX_ASSESSED = 16;
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export class LazyStacCatalog {
-    endpoint;
+    backend;
+    pack;
     collections;
     limit;
     baseQuery;
     baseDatetime;
     padFraction;
-    fetchImpl;
     maxItems;
     maxRegions;
     timeoutMs;
@@ -1196,7 +1208,12 @@ export class LazyStacCatalog {
     /** Items evicted by the `maxItems` bound. */
     get evictedItems() { return this.evictionCount; }
     constructor(opts = {}) {
-        this.endpoint = opts.endpoint ?? EARTH_SEARCH_V1_ENDPOINT;
+        this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
+        const packUrl = discoverHeaderPack(opts.headerPack, opts.collection);
+        if (packUrl && opts.installHeaderPack)
+            this.pack = new HeaderPackClient(packUrl, {
+                fetchImpl: opts.fetchImpl, install: opts.installHeaderPack, trust: opts.packTrust,
+            });
         this.collections = [...new Set(opts.collections ?? ["sentinel-2-l2a"])].sort();
         this.limit = opts.limit ?? 40;
         this.baseQuery = opts.query;
@@ -1205,7 +1222,6 @@ export class LazyStacCatalog {
             typeof opts.padFraction === "number" && Number.isFinite(opts.padFraction) && opts.padFraction >= 0
                 ? opts.padFraction
                 : 0.25;
-        this.fetchImpl = opts.fetchImpl ?? fetch;
         this.maxItems = positiveInteger(opts.maxItems, 2000);
         this.maxRegions = positiveInteger(opts.maxRegions, 256);
         this.timeoutMs =
@@ -1283,6 +1299,11 @@ export class LazyStacCatalog {
             const wide = this.coverage(this.padded(view), level, params, false, view);
             return !wide.missing.length && !wide.assess.length;
         });
+    }
+    async readHeaderPacks(bounds, opts, signal) {
+        if (!this.pack)
+            return;
+        await Promise.all(clippedViews(bounds).map(view => this.pack.read(bounds3857ToBbox4326(this.padded(view)), { datetime: opts.datetime ?? this.baseDatetime, signal })));
     }
     /** The view grown by `padFraction` on every side, clamped to the Web Mercator square. */
     padded(view) {
@@ -1823,10 +1844,8 @@ export class LazyStacCatalog {
             onAbort = () => reject(signal.reason);
             signal.addEventListener("abort", onAbort, { once: true });
         });
-        const response = searchStac(this.endpoint, req, this.fetchImpl, { signal });
-        response.catch(() => undefined);
         try {
-            const collection = await Promise.race([response, aborted]);
+            const collection = await Promise.race([this.backend.search(req, { signal }), aborted]);
             if (signal.aborted)
                 throw signal.reason;
             this.requestsMade++;
@@ -2148,6 +2167,8 @@ function regionCovers(region, params) {
  * link means more pages exist, whatever the counts say.
  */
 function isComplete(page, limit) {
+    if (typeof page.complete === "boolean")
+        return page.complete;
     if (Array.isArray(page.links) && page.links.some((link) => link && link.rel === "next"))
         return false;
     const returned = page.features.length;

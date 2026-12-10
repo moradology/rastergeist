@@ -16,3 +16,4 @@ cogzilla-proj.workspace = true
 cogzilla-raster.workspace = true
 cogzilla-tiff.workspace = true
 rg-format.workspace = true
+httpdate = "1"

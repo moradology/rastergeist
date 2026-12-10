@@ -3,6 +3,7 @@
 // ----- Expression builder (re-exported from ./host/expr.js) -----
 
 export declare class ExprRef {
+
   readonly id: number;
   add(other: ExprRef | number): ExprRef;
   sub(other: ExprRef | number): ExprRef;
@@ -599,6 +600,8 @@ export interface RastergeistEventMap {
   view: [ViewMessage];
   cancelled: [CancelledMessage];
   sketch: [SketchEvent];
+  packInstalled: [{ type: "packInstalled"; entries: ("Installed" | "Partial" | "Rejected")[] }];
+  provisionalStretch: [{ type: "provisionalStretch"; qid: number; viewportId?: number; p02: number; p98: number; approx: "block-footprint" }];
 }
 export type RastergeistEvent = keyof RastergeistEventMap;
 
@@ -693,6 +696,9 @@ export interface InspectOptions {
 }
 
 export declare class RastergeistClient {
+  installHeaderPack(bytes: Uint8Array, trust?: "verified" | "unverified"): boolean;
+  attachBlockStats(source: string | number, bytes: Uint8Array, revision?: unknown): boolean;
+
   constructor(options?: RastergeistClientOptions);
   readonly ready: boolean;
   readonly disposed: boolean;
