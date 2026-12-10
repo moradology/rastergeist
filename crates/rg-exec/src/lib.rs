@@ -187,10 +187,19 @@ pub struct QuerySpec {
     pub output: OutputSpec,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodePaths {
+    pub native_jpeg: u32,
+    pub zune_jpeg: u32,
+    pub native_fallbacks: u32,
+}
+
 /// Telemetry counters proving overlap, coalescing efficiency, and bounded memory.
 #[derive(Debug, Clone, Default)]
 pub struct QueryStats {
     pub native: NativeStats,
+    pub decode_paths: DecodePaths,
+    pub issued_block_bytes: u64,
     pub bytes_ingested_metadata: u64,
     pub bytes_ingested_blocks: u64,
     /// Late or duplicate row transfers ignored during this query.
@@ -331,6 +340,7 @@ pub use rg_transport::ResponseMeta;
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
     decode_pool: DecodePool,
+    decoder_host_scratch: usize,
     epoch: u32,
     external_jpeg: bool,
     jpeg_fallback: BTreeSet<(SourceId, u16)>,
@@ -396,6 +406,7 @@ impl Engine {
         residency.set_paged(cfg.paged_native, cfg.page_size);
         Self {
             decode_pool: DecodePool::default(),
+            decoder_host_scratch: 0,
             epoch: remote::next_epoch(),
             external_jpeg: false,
             jpeg_fallback: BTreeSet::new(),
@@ -1259,6 +1270,11 @@ impl Engine {
         self.next_fetch_id += 1;
         let q = self.query.as_mut().unwrap();
         q.stats.http_block_fetches += 1;
+        q.stats.issued_block_bytes += fetch
+            .shares()
+            .iter()
+            .map(|s| u64::from(s.block.len))
+            .sum::<u64>();
         q.warmup = Warmup::Warm;
         if head_start.is_some() {
             self.fetches.clear_head_start();

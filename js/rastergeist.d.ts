@@ -321,6 +321,10 @@ export interface RastergeistClientOptions {
   workerUrl?: string | URL;
   /** Custom worker construction (tests, bundlers). */
   workerFactory?: (url: string | URL) => Worker;
+  decodeWorkers?: "auto" | number;
+  decodeWorkerUrl?: string | URL;
+  decodeWorkerFactory?: (url: string | URL) => Worker;
+  decoders?: { jpeg?: "auto" | "native" | "wasm"; deflate?: "wasm" | "native" };
   /** Enables `readPixels()`. Default false. */
   testHooks?: boolean;
   /**
@@ -356,6 +360,12 @@ export interface InitOptions {
 }
 
 export interface ProofCounters {
+  decodePool?: {
+    M: number; M_p: number; M_d: number; K: number;
+    peakPlanner: number; peakWorkers: number[];
+    workers: Array<{ worker: number; startupMs: number; memBytes: number; held: number;
+      caps: { imageDecoder: boolean; decompressionStream: boolean; copyToRGBA: boolean } }>;
+  };
   wasmCpuMs: number;
   warpPx: number;
   warpCalls: number;
@@ -457,7 +467,12 @@ export interface ProgressMessage {
   proof?: ProofCounters;
   [key: string]: unknown;
 }
+export interface DecodePathStats { nativeJpeg: number; zuneJpeg: number; nativeFallbacks: number; }
 export interface RunStats {
+  decodePaths: DecodePathStats;
+  bytesMeta: number;
+  totalPlannedBytes: number;
+  firstEmitBlockBytes: number;
   /** Exact resident tiles and lower tiles fully covered by valid resident pixels. */
   residentCoveredTilesSkipped: number;
   /** Subset hidden beneath opaque resident tiles from higher priority scenes. */
@@ -468,7 +483,7 @@ export interface RunStats {
   bytesBlocks: number;
   unitsEmitted: number;
   peakArenaBytes: number;
-  [key: string]: number;
+  [key: string]: number | DecodePathStats;
 }
 /** Viewport DDSketch summary for a native render (fixed-bin counts in `bins`). */
 export interface ViewportSketch {

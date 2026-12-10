@@ -322,6 +322,7 @@ fn poll_record_wire_round_trips_every_payload() {
             query: 7,
             payload: Payload::Done(DoneSummary {
                 counters: [1, 2, 3, 4, 5, 6, 7, 8],
+                decode_paths: [2, 3, 1],
                 resolved_ifd: 2,
                 histogram: vec![0, 1, 2, u32::MAX, 5],
             }),

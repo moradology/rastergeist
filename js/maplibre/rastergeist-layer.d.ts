@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
+  RastergeistClientOptions, Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -123,7 +123,7 @@ export interface SourceSpec {
   resample?: FilterMode;
 }
 
-export interface RastergeistLayerOptions extends SourceSpec {
+export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistClientOptions, "decodeWorkers" | "decodeWorkerUrl" | "decodeWorkerFactory" | "decoders"> {
   /** MapLibre layer id (default `"rastergeist"`). */
   id?: string;
   /** Opacity in [0, 1] (default 1). Out-of-range or non-numeric values throw `RangeError`. */

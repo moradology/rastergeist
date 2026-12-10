@@ -160,6 +160,7 @@ struct Staged {
 pub struct DecodeWorker {
     epoch: Option<u32>,
     budget: usize,
+    max_window_rows: u32,
     reserved: usize,
     transport: FetchTable,
     requests: BTreeMap<FetchId, Request>,
@@ -182,6 +183,7 @@ impl DecodeWorker {
         Self {
             epoch: None,
             budget,
+            max_window_rows: u16::MAX.into(),
             reserved: 0,
             transport: FetchTable::default(),
             requests: BTreeMap::new(),
@@ -190,6 +192,12 @@ impl DecodeWorker {
             staging: Vec::new(),
             staged: None,
         }
+    }
+
+    /// Largest row ring negotiated in the worker handshake (zero permits full sinks only).
+    pub fn with_window_limit(mut self, rows: u16) -> Self {
+        self.max_window_rows = rows.into();
+        self
     }
 
     pub fn register_tables(
@@ -267,6 +275,10 @@ impl DecodeWorker {
         let mut blocks = Vec::with_capacity(desc.blocks.len());
         let mut charge = request_charge;
         for b in desc.blocks {
+            if matches!(b.sink_mode, rg_format::SinkMode::Window {rows} if rows > self.max_window_rows)
+            {
+                return Err(DescError("row window exceeds negotiated size"));
+            }
             let id = (b.key, b.generation);
             if self.slots.contains_key(&id) {
                 return Err(DescError("block already assigned"));
@@ -640,6 +652,21 @@ impl DecodeWorker {
             rows,
             bytes,
         })
+    }
+
+    /// The host already transferred every native row directly from its pixel buffer.
+    pub fn external_exported(&mut self, key: BlockKey, generation: u32) -> Result<(), DecodeError> {
+        let s = self
+            .slots
+            .get_mut(&(key, generation))
+            .ok_or(DecodeError::Inactive)?;
+        if !matches!(s.body, Body::External { sent: true, .. }) || s.end.is_some() {
+            return Err(DecodeError::External);
+        }
+        s.body = Body::Pixels(Vec::new());
+        s.exported = s.desc.spec.height;
+        s.end = Some(BlockEnd::Settled { rows: s.exported });
+        Ok(())
     }
 
     pub fn complete_external(

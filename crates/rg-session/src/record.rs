@@ -101,6 +101,7 @@ impl PollTag {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DoneSummary {
     pub counters: [u64; 8],
+    pub decode_paths: [u32; 3],
     pub resolved_ifd: u32,
     /// Histogram bins saturated to `u32`; empty when the query had no histogram.
     pub histogram: Vec<u32>,
@@ -289,7 +290,7 @@ impl PollRecord {
             Payload::PageAnalytics { .. } => 32,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
-            Payload::Done(d) => 64 + 8 + 4 * d.histogram.len(),
+            Payload::Done(d) => 64 + 8 + 12 + 4 * d.histogram.len(),
             Payload::Failed { message } => 4 + message.len(),
         })
     }
@@ -419,6 +420,9 @@ impl PollRecord {
                 for b in &d.histogram {
                     w.u32(*b);
                 }
+                for count in d.decode_paths {
+                    w.u32(count);
+                }
             }
             Payload::Failed { message } => {
                 w.u32(message.len() as u32);
@@ -537,6 +541,7 @@ impl PollRecord {
                     counters,
                     resolved_ifd,
                     histogram,
+                    decode_paths: [r.u32()?, r.u32()?, r.u32()?],
                 })
             }
             PollTag::Failed | PollTag::GridMismatch => {

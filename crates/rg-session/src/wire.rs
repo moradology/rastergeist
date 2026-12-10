@@ -315,16 +315,21 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         52 => Cmd::DecoderLost {
             worker: r.worker()?,
         },
-        53 => Cmd::RemoteResponse {
-            fetch: FetchId(r.u64()?),
-            meta: ResponseMeta {
+        op @ (53 | 58) => {
+            let fetch = FetchId(r.u64()?);
+            let meta = ResponseMeta {
                 status: r.short()?,
                 content_range_start: r.opt_u64()?,
                 content_range_end_inclusive: r.opt_u64()?,
                 content_length: r.opt_u64()?,
                 validator: if r.bool()? { Some(r.str()?) } else { None },
-            },
-        },
+            };
+            if op == 53 {
+                Cmd::RemoteResponse { fetch, meta }
+            } else {
+                Cmd::ResponseHeaders { fetch, meta }
+            }
+        }
         54 => Cmd::RemoteProgress {
             fetch: FetchId(r.u64()?),
             cursor: r.u64()?,
@@ -758,14 +763,18 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::DecoderLost { worker } => {
             w.u32(52).u32((*worker).into());
         }
-        Cmd::RemoteResponse { fetch, meta } => {
-            w.u32(53)
-                .u64(fetch.0)
-                .u32(meta.status.into())
-                .opt_u64(meta.content_range_start)
-                .opt_u64(meta.content_range_end_inclusive)
-                .opt_u64(meta.content_length)
-                .u32(u32::from(meta.validator.is_some()));
+        Cmd::RemoteResponse { fetch, meta } | Cmd::ResponseHeaders { fetch, meta } => {
+            w.u32(if matches!(cmd, Cmd::RemoteResponse { .. }) {
+                53
+            } else {
+                58
+            })
+            .u64(fetch.0)
+            .u32(meta.status.into())
+            .opt_u64(meta.content_range_start)
+            .opt_u64(meta.content_range_end_inclusive)
+            .opt_u64(meta.content_length)
+            .u32(u32::from(meta.validator.is_some()));
             if let Some(v) = &meta.validator {
                 w.bytes(v.as_bytes());
             }

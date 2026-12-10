@@ -69,6 +69,7 @@ enum P2D {
 }
 
 enum D2P {
+    JpegFallback(BlockKey, u32),
     Response(FetchId, ResponseMeta),
     Progress(FetchId, u64),
     Strip {
@@ -163,7 +164,10 @@ impl Port {
                 }) => {
                     match oracle.decode(spec, &spliced) {
                         Ok(pixels) => self.actor.complete_external(key, generation, pixels),
-                        Err(_) => self.actor.fallback_zune(key, generation),
+                        Err(_) => {
+                            self.d2p.push_back(D2P::JpegFallback(key, generation));
+                            self.actor.fallback_zune(key, generation)
+                        }
                     }
                     .map_err(|e| e.to_string())?;
                 }
@@ -682,6 +686,9 @@ impl SimPool {
                     .remote_block_event(w, epoch, key, generation, end)
                     .map_err(|e| e.to_string())?;
             }
+            D2P::JpegFallback(key, generation) => engine
+                .external_failed(key, generation)
+                .map_err(|e| e.to_string())?,
             D2P::End(id, result) => {
                 engine.fetch_end(id, result);
             }

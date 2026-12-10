@@ -58,3 +58,13 @@ export function timingTracker(perf) {
     },
   };
 }
+
+/** Fields used by the same Rust range contract on both sides of dispatch. */
+export function responseHeaders(response, fetchId) {
+  const h = response.headers;
+  const range = /^bytes (\d+)-(\d+)\/(?:\d+|\*)$/i.exec(h.get("Content-Range") ?? "");
+  return { fetchId, status:response.status,
+    crStart:range ? BigInt(range[1]) : null, crEnd:range ? BigInt(range[2]) : null,
+    len:h.has("Content-Length") ? BigInt(h.get("Content-Length")) : null,
+    validator:h.get("ETag") ?? h.get("Last-Modified") };
+}

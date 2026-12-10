@@ -1,0 +1,291 @@
+// Rust assigns each descriptor. This class owns the transports and their lifetimes.
+export function decodeWorkerCap({ hardwareConcurrency = 2, mobile, coarse, deviceMemory } = {}) {
+  if (hardwareConcurrency <= 2 || (deviceMemory != null && deviceMemory <= 2)) return 0;
+  return Math.max(
+    0,
+    Math.min(mobile || (coarse && (deviceMemory ?? 4) <= 4) ? 2 : 4, Math.floor(hardwareConcurrency) - 2)
+  );
+}
+
+export class DecodePool {
+  constructor({
+    module,
+    url = new URL("./decode_worker.js", import.meta.url),
+    cap,
+    epoch,
+    spawn = (url) => new Worker(url, { type: "module" }),
+    activate,
+    lost,
+    consume,
+    busy = () => false,
+    budget = 2 << 20,
+    slabs = 2,
+    slabBytes = 128 << 10,
+    windowRows = 64,
+    caps = {},
+    now = () => performance.now(),
+    idleMs = 60000,
+  }) {
+    Object.assign(this, {
+      module,
+      url,
+      cap,
+      epoch,
+      spawn,
+      activate,
+      lost,
+      consume,
+      busy,
+      budget,
+      slabs,
+      slabBytes,
+      windowRows,
+      caps,
+      now,
+      idleMs,
+    });
+    this.lanes = new Map();
+    this.routes = new Map();
+    this.samples = [];
+    this.nextSpawn = 0;
+    this.loadMs = 0;
+    this.firstSample = 0;
+  }
+
+  charge(ms, backlog) {
+    if (!(ms > 0) || this.lanes.size >= this.cap) return;
+    const t = this.now();
+    if (t < this.nextSpawn) return;
+    this.samples.push([t, ms]);
+    this.loadMs += ms;
+    while (this.samples[this.firstSample]?.[0] <= t - 500) this.loadMs -= this.samples[this.firstSample++][1];
+    if (this.firstSample > 256 && this.firstSample > this.samples.length / 2) {
+      this.samples = this.samples.slice(this.firstSample);
+      this.firstSample = 0;
+    }
+    if (this.loadMs < 175 || !backlog()) return;
+    this.nextSpawn = t + 500;
+    this.clearLoad();
+    void this.start();
+  }
+
+  clearLoad() {
+    this.samples.length = this.firstSample = this.loadMs = 0;
+  }
+  async start() {
+    if (this.lanes.size >= this.cap) return;
+    let worker = 0;
+    while (this.lanes.has(worker)) worker++;
+    const lane = { worker, port: null, ready: false, held: 0, queue: Promise.resolve() };
+    this.lanes.set(worker, lane);
+    try {
+      const port = await this.spawn(this.url, worker);
+      if (this.lanes.get(worker) !== lane) {
+        this.closePort(port);
+        return;
+      }
+      lane.port = port;
+      lane.started = this.now();
+      port.onerror = port.onmessageerror = () => this.drop(lane);
+      port.onmessage = ({ data }) => {
+        if (data.type === "lost") {
+          this.drop(lane);
+          return;
+        }
+        if (data.type === "strip" && !data.jumbo) lane.held++;
+        lane.queue = lane.queue.then(() => this.receive(lane, data)).catch(() => this.drop(lane));
+      };
+      port.start?.();
+      const slabs = Array.from({ length: this.slabs }, () => new ArrayBuffer(this.slabBytes));
+      port.postMessage(
+        {
+          type: "hello",
+          worker,
+          epoch: this.epoch,
+          module: this.module,
+          budget: this.budget,
+          slabBytes: this.slabBytes,
+          windowRows: this.windowRows,
+          caps: this.caps,
+          timeOrigin: performance.timeOrigin,
+          slabs,
+        },
+        slabs
+      );
+    } catch {
+      this.drop(lane);
+    }
+  }
+
+  async receive(lane, m) {
+    const current = () => this.lanes.get(lane.worker) === lane;
+    const fresh = () => current() && m.epoch === this.epoch;
+    try {
+      if (!current()) return;
+      if (m.type === "ready") {
+        lane.memBytes = m.memBytes;
+        lane.startupMs = this.now() - lane.started;
+        lane.caps = m.caps;
+        if (!this.activate(lane.worker, this.budget, this.slabBytes, this.slabs, this.windowRows)) {
+          this.drop(lane);
+          return;
+        }
+        lane.ready = true;
+        this.armIdle();
+        return;
+      }
+      const route = this.routes.get(m.fetchId);
+      if (route?.lane !== lane || route.epoch !== m.epoch) return;
+      if (m.type === "cancelled") {
+        await this.consume(m, route, fresh);
+        this.routes.delete(m.fetchId);
+      } else if (fresh() && !route.cancelled) {
+        await this.consume(m, route, () => fresh() && !route.cancelled);
+        if (m.type === "end") {
+          lane.memBytes = m.memBytes;
+          lane.peakUsed = m.peakUsed;
+          if (!route.cancelled) this.routes.delete(m.fetchId);
+        }
+      }
+    } finally {
+      if (current() && (m.type === "end" || m.type === "cancelled")) this.armIdle();
+      if (m.type === "strip" && !m.jumbo) this.returnSlab(lane, m.slab);
+    }
+  }
+  counters(plannerBudget, peakPlanner) {
+    const ready = [...this.lanes.values()].filter((l) => l.ready);
+    return {
+      M: plannerBudget + ready.length * this.budget,
+      M_p: plannerBudget,
+      M_d: this.budget,
+      K: ready.length,
+      peakPlanner,
+      peakWorkers: ready.map((l) => l.peakUsed ?? 0),
+      workers: ready.map(({ worker, startupMs, memBytes, held, caps }) => ({
+        worker,
+        startupMs,
+        memBytes,
+        held,
+        caps,
+      })),
+    };
+  }
+  returnSlab(lane, slab) {
+    lane.held--;
+    if (lane.port) lane.port.postMessage({ type: "credit", epoch: this.epoch, slabs: [slab] }, [slab]);
+  }
+  dispatch(rec, options) {
+    const lane = this.lanes.get(rec.worker);
+    if (!lane?.ready || rec.epoch !== this.epoch) throw new Error("inactive decode lane");
+    for (const table of rec.tables)
+      lane.port.postMessage({ type: "tables", epoch: rec.epoch, ...table }, [table.bytes]);
+    const desc = rec.blob.buffer;
+    this.routes.set(rec.fetchId, {
+      lane,
+      epoch: rec.epoch,
+      source: rec.source,
+      url: options.url,
+      cursor: new DataView(desc).getBigUint64(24, true),
+    });
+    lane.port.postMessage({ type: "fetch", fetchId: rec.fetchId, epoch: rec.epoch, desc, ...options }, [
+      desc,
+    ]);
+    this.armIdle();
+  }
+  extend(rec) {
+    this.lanes.get(rec.worker)?.port?.postMessage({ ...rec, type: "extend" });
+  }
+  cancel(fetchId) {
+    const r = this.routes.get(fetchId);
+    if (r && !r.cancelled) {
+      r.cancelled = true;
+      r.lane.port.postMessage({ type: "cancel", epoch: r.epoch, fetchId });
+    }
+  }
+  reset(epoch) {
+    this.epoch = epoch;
+    this.clearLoad();
+    for (const id of this.routes.keys()) this.cancel(id);
+    for (const l of this.lanes.values()) l.port?.postMessage({ type: "reset", epoch });
+  }
+  armIdle() {
+    clearTimeout(this.timer);
+    if (!this.lanes.size) return;
+    this.timer = setTimeout(() => {
+      if (!this.busy() && !this.routes.size) this.shrink();
+      else this.armIdle();
+    }, this.idleMs);
+    this.timer.unref?.();
+  }
+  closePort(port) {
+    port.postMessage({ type: "reset", epoch: this.epoch });
+    port.postMessage({ type: "bye", epoch: this.epoch });
+    port.terminate?.();
+    port.close?.();
+  }
+  drop(lane) {
+    if (this.lanes.get(lane.worker) !== lane) return;
+    this.lanes.delete(lane.worker);
+    for (const [id, route] of this.routes) if (route.lane === lane) this.routes.delete(id);
+    if (lane.port) {
+      const p = lane.port;
+      lane.port = null;
+      try {
+        this.closePort(p);
+      } finally {
+        if (lane.ready) this.lost(lane.worker);
+      }
+    }
+  }
+  shrink() {
+    clearTimeout(this.timer);
+    for (const l of this.lanes.values()) this.drop(l);
+  }
+}
+
+/** The UI thread only constructs the Worker and hands off the two endpoints. */
+export class DecodeWorkerBridge {
+  constructor(options) {
+    this.factory = options.decodeWorkerFactory ?? ((url) => new Worker(url, { type: "module" }));
+    this.workers = new Map();
+    this.options = {};
+    if (options.decodeWorkers != null) this.options.decodeWorkers = options.decodeWorkers;
+    if (options.decoders) this.options.decoders = options.decoders;
+    if (options.decodeWorkerUrl) {
+      this.options.decodeWorkerUrl = new URL(
+        options.decodeWorkerUrl,
+        globalThis.location?.href ?? import.meta.url
+      ).href;
+    }
+    if (options.decodeWorkerFactory) this.options.mainDecodeWorkers = true;
+  }
+  handle(m, planner) {
+    if (m.type === "releaseDecodePort") {
+      this.workers.get(m.token)?.terminate();
+      this.workers.delete(m.token);
+      return true;
+    }
+    if (m.type !== "requestDecodePort") return false;
+    const { port1, port2 } = new MessageChannel();
+    let worker;
+    try {
+      worker = this.factory(m.url);
+      this.workers.set(m.token, worker);
+      worker.onerror = worker.onmessageerror = () =>
+        planner.postMessage({ type: "decodePortLost", token: m.token });
+      worker.postMessage({ type: "decodePort", port: port2 }, [port2]);
+      planner.postMessage({ type: "decodePorts", token: m.token, ports: [port1] }, [port1]);
+    } catch {
+      worker?.terminate();
+      this.workers.delete(m.token);
+      port1.close();
+      port2.close();
+      planner.postMessage({ type: "decodePorts", token: m.token, ports: [] });
+    }
+    return true;
+  }
+  close() {
+    for (const w of this.workers.values()) w.terminate();
+    this.workers.clear();
+  }
+}

@@ -549,3 +549,47 @@ fn pool_native_pan_supersedes_queued_strips() {
         }
     }
 }
+
+#[test]
+fn pool_failing_jpeg_oracle_recovers_on_both_lanes() {
+    use std::{cell::Cell, rc::Rc};
+    struct FailingJpegOracle(Rc<Cell<usize>>);
+    impl super::pool::JpegOracle for FailingJpegOracle {
+        fn decode(&mut self, _: rg_format::BlockSpec, _: &[u8]) -> Result<Vec<u8>, String> {
+            self.0.set(self.0.get() + 1);
+            Err("injected native decoder failure".into())
+        }
+    }
+    for tables in [false, true] {
+        for photometric in [2, 6] {
+            let f = jpeg_fixture(tables, photometric);
+            let q = window(
+                &f,
+                Rect::new(0, 0, f.index.full_res().width, f.index.full_res().height),
+            );
+            for seed in 1..=8 {
+                let (mut e, mut p) = setup(&[&f], 0, seed, chunks(seed), Fault::None);
+                let oracle = render_window(&mut e, &mut p, &q, None);
+                for k in [0, 1, 2] {
+                    let (mut e, mut p) = setup(&[&f], k, seed, chunks(seed), Fault::None);
+                    let calls = Rc::new(Cell::new(0));
+                    p.set_jpeg_oracle(FailingJpegOracle(calls.clone()));
+                    e.set_external_jpeg(true);
+                    let rendered = render_window(&mut e, &mut p, &q, None);
+                    assert_identical(&oracle, &rendered);
+                    assert_eq!(
+                        rendered.1.decode_paths,
+                        rg_exec::DecodePaths {
+                            native_jpeg: 0,
+                            zune_jpeg: 1,
+                            native_fallbacks: 1
+                        },
+                        "tables={tables} photometric={photometric} seed={seed} k={k}"
+                    );
+                    assert_eq!(calls.get(), 1);
+                    assert_eq!(p.stats.remote_fetches > 0, k > 0);
+                }
+            }
+        }
+    }
+}

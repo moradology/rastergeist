@@ -10,6 +10,12 @@ const bytes = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta
 const tiff = await readFile(new URL("../demo/fixtures/seam_3857.tif", import.meta.url));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const wasm = instance.exports;
+test("ABI 4 exposes planner and shared-nothing decoder entry points", () => {
+  assert.equal(wasm.rg_abi_version(), 4);
+  for (const name of ["ingest_rows","action_blob_ptr","action_blob_len","dec_new","dec_free","dec_tables",
+    "dec_begin","dec_response","dec_ingest","dec_next","dec_rows_ptr","dec_rows_len","dec_ack","dec_extend",
+    "dec_cancel","dec_end","dec_fallback_zune","dec_ycbcr_to_rgb"]) assert.equal(typeof wasm["rg_" + name], "function", name);
+});
 const ir = compileFormula("b0", { b0: 0 });
 
 function engine(t) {

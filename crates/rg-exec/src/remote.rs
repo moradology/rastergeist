@@ -151,6 +151,7 @@ impl Engine {
                 fetch,
                 dest,
                 stop_row,
+                ..
             } if *w == worker => (Some(*fetch), dest, *stop_row),
             BlockState::External {
                 dest, ready: true, ..
@@ -213,6 +214,21 @@ impl Engine {
         let replay = stopped && horizon > dest.rows;
         let mut cb = self.blocks.remove(&key).unwrap();
         let before = cb.state.allocated_bytes();
+        if cb.state.spec().compression == cogzilla_codec::Compression::Jpeg
+            && let Some(q) = self.query.as_mut()
+        {
+            if matches!(
+                cb.state,
+                BlockState::Remote {
+                    native_jpeg: false,
+                    ..
+                }
+            ) {
+                q.stats.decode_paths.zune_jpeg += 1;
+            } else {
+                q.stats.decode_paths.native_jpeg += 1;
+            }
+        }
         let dest = match cb.state {
             BlockState::Remote { dest, .. } | BlockState::External { dest, .. } => dest,
             _ => unreachable!(),
@@ -247,7 +263,8 @@ impl Engine {
     /// Worker memory is gone. Reissue incomplete blocks with fresh generations
     /// and reuse the planner's already charged destination buffers.
     pub fn decoder_lost(&mut self, worker: u8) {
-        let ids = self.decode_pool.lost(worker);
+        let (ids, released) = self.decode_pool.lost(worker);
+        self.arena.set_budget(self.arena.budget() + released);
         for id in ids {
             self.network.end(id, false);
             self.fetches.remove(&id);
@@ -334,7 +351,10 @@ impl Engine {
                 continue;
             };
             let spec = cb.state.spec();
-            if !self.external_jpeg_enabled(key)
+            if !matches!(
+                (spec.samples_per_pixel, spec.photometric),
+                (1, 0 | 1) | (3, 2 | 6)
+            ) || !self.external_jpeg_enabled(key)
                 || spec.compression != cogzilla_codec::Compression::Jpeg
                 || !matches!(
                     cb.state,
@@ -398,6 +418,20 @@ impl Engine {
 
     /// Re-decode the retained JPEG with zune if the external implementation fails.
     pub fn external_failed(&mut self, key: BlockKey, generation: u32) -> Result<(), ExecError> {
+        if let Some(cb) = self
+            .blocks
+            .get_mut(&key)
+            .filter(|cb| cb.generation == generation)
+            && let BlockState::Remote { native_jpeg, .. } = &mut cb.state
+        {
+            if std::mem::take(native_jpeg) {
+                self.jpeg_fallback.insert((key.source, key.ifd));
+                if let Some(q) = self.query.as_mut() {
+                    q.stats.decode_paths.native_fallbacks += 1;
+                }
+            }
+            return Ok(());
+        }
         if !self.blocks.get(&key).is_some_and(|cb| {
             cb.generation == generation
                 && matches!(cb.state, BlockState::External { ready: true, .. })
@@ -415,6 +449,9 @@ impl Engine {
             unreachable!()
         };
         self.jpeg_fallback.insert((key.source, key.ifd));
+        if let Some(q) = self.query.as_mut() {
+            q.stats.decode_paths.native_fallbacks += 1;
+        }
         let allocated_bytes = dest.buf.len();
         let tables = self
             .sources
@@ -431,6 +468,9 @@ impl Engine {
         self.arena.release(extra);
         match result {
             Ok(block) => {
+                if let Some(q) = self.query.as_mut() {
+                    q.stats.decode_paths.zune_jpeg += 1;
+                }
                 let extent = BlockExtent::of(&block);
                 self.record_block_extent(key, &block, extent);
                 cb.state = BlockState::Settled {

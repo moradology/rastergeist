@@ -352,7 +352,9 @@ name = "rg-wasm"
 version = "0.1.0"
 dependencies = [
  "rg-core",
+ "rg-decode",
  "rg-session",
+ "rg-transport",
 ]
 
 [[package]]

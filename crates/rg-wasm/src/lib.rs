@@ -20,10 +20,13 @@
 // Exports are called by the host with raw pointers into linear memory; they cannot be `unsafe fn`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod decoder;
+pub use decoder::*;
+
 use std::alloc::{Layout, alloc, dealloc};
 
 use rg_core::{FetchId, FragToken, QueryId, WorkBudget};
-use rg_session::{Cmd, Event, Session, SessionConfig, decode_cmd, encode_events};
+use rg_session::{Cmd, Session, SessionConfig, decode_cmd, encode_events};
 
 /// The command was understood but refused; the output holds the UTF-8 message.
 pub const ERR_REJECTED: i32 = -1;
@@ -50,7 +53,7 @@ fn hnd<'a>(h: *mut EngineHandle) -> Option<&'a mut EngineHandle> {
 }
 
 /// Control-plane/data-plane WASM ABI version (`rg_command`/`rg_poll` v2).
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// Return the compiled WASM ABI version so JS hosts detect stale `.wasm` bundles early.
 #[unsafe(no_mangle)]
@@ -92,7 +95,8 @@ pub extern "C" fn rg_engine_new(arena_bytes: usize, streaming_band_rows: u32) ->
             arena_bytes,
             streaming_band_rows,
             ..SessionConfig::default()
-        }),
+        })
+        .with_decoder_host_scratch(decoder::HOST_SCRATCH),
         ingest_error: String::new(),
         cursor: None,
     }))
@@ -227,16 +231,10 @@ pub extern "C" fn rg_ingest_bytes(
     let Ok(bytes) = (unsafe { ffi_bytes(ptr, len) }) else {
         return -1;
     };
-    let cmd = Cmd::IngestBytes {
-        fetch: FetchId(fetch_id),
-        bytes: bytes.to_vec(),
-    };
     h.ingest_error.clear();
-    for event in h.session.command(cmd) {
-        if let Event::Rejected { error } = event {
-            h.ingest_error = error;
-            return -1;
-        }
+    if let Err(error) = h.session.ingest_bytes(FetchId(fetch_id), bytes) {
+        h.ingest_error = error.to_string();
+        return -1;
     }
     0
 }
@@ -352,6 +350,130 @@ pub extern "C" fn rg_view_ptr(handle: *const EngineHandle, query: u32) -> *const
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_view_len(handle: *const EngineHandle, query: u32) -> usize {
     unsafe { handle.as_ref() }.map_or(0, |h| h.session.view(QueryId(query)).len())
+}
+
+fn key_at(ptr: *const u8) -> Option<rg_core::BlockKey> {
+    let bytes = unsafe { ffi_bytes(ptr, 12) }.ok()?;
+    let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    Some(rg_core::BlockKey {
+        source: rg_core::SourceId(word(0)),
+        ifd: word(4).try_into().ok()?,
+        block_idx: word(8),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_ingest_rows(
+    handle: *mut EngineHandle,
+    worker: u8,
+    epoch: u32,
+    key: *const u8,
+    generation: u32,
+    row_start: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let (Some(h), Some(k), Ok(bytes)) = (hnd(handle), key_at(key), unsafe { ffi_bytes(ptr, len) })
+    else {
+        return ERR_BAD_ARGS;
+    };
+    match h
+        .session
+        .ingest_rows(worker, epoch, k, generation, row_start, bytes)
+    {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => ERR_REJECTED,
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_external_jpeg(h: *mut EngineHandle, on: i32) {
+    if let Some(h) = hnd(h) {
+        h.session.set_external_jpeg(on != 0);
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_planner_budget(h: *mut EngineHandle) -> usize {
+    hnd(h).map_or(0, |h| h.session.planner_budget())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_decode_epoch(h: *mut EngineHandle) -> u32 {
+    hnd(h).map_or(0, |h| h.session.decode_epoch())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_decode_backlog(h: *mut EngineHandle) -> i32 {
+    i32::from(hnd(h).is_some_and(|h| h.session.decode_backlog()))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_activate_decoder(
+    h: *mut EngineHandle,
+    worker: u8,
+    budget: usize,
+    slab: u32,
+    slabs: u16,
+    rows: u16,
+) -> i32 {
+    i32::from(hnd(h).is_some_and(|h| {
+        h.session
+            .activate_decoder(worker, budget, slab, slabs, rows)
+    }))
+}
+use rg_session::DecodeAttachment;
+fn attachment<'a>(h: *const EngineHandle) -> Option<&'a DecodeAttachment> {
+    unsafe { h.as_ref() }?.session.decode_attachment()
+}
+fn blob<'a>(h: *const EngineHandle) -> &'a [u8] {
+    match attachment(h) {
+        Some(DecodeAttachment::Descriptor { bytes, .. } | DecodeAttachment::Jpeg { bytes, .. }) => {
+            bytes
+        }
+        None => &[],
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_action_blob_ptr(h: *const EngineHandle) -> *const u8 {
+    blob(h).as_ptr()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_action_blob_len(h: *const EngineHandle) -> usize {
+    blob(h).len()
+}
+
+/// Write [width,height,spp,photometric] or [source,ifd,table_ptr,table_len]
+/// for the indexed attachment. Returns zero once all entries have been read.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_action_info(h: *const EngineHandle, index: usize, out: *mut u8) -> i32 {
+    let Some(out) = out_slice(out, 16) else {
+        return ERR_BAD_ARGS;
+    };
+    let job = attachment(h);
+    let words = match job {
+        Some(DecodeAttachment::Descriptor { tables, .. }) => match tables.get(index) {
+            Some((s, ifd, b)) => [
+                s.0,
+                u32::from(*ifd),
+                b.as_ptr() as usize as u32,
+                b.len() as u32,
+            ],
+            None => return 0,
+        },
+        Some(DecodeAttachment::Jpeg { spec, .. }) if index == 0 => [
+            spec.width,
+            spec.height,
+            spec.samples_per_pixel.into(),
+            spec.photometric.into(),
+        ],
+        _ => return 0,
+    };
+    for (dst, word) in out.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    // 2 requests local zune for an unsupported SOF, precision or sampling layout.
+    if matches!(job,Some(a @ DecodeAttachment::Jpeg{..}) if !a.native_jpeg_supported()) {
+        2
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]

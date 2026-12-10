@@ -84,6 +84,7 @@ pub(crate) enum BlockState {
         feed: Feed,
     },
     Remote {
+        native_jpeg: bool,
         worker: u8,
         fetch: FetchId,
         dest: DecodedBlock,
@@ -432,6 +433,11 @@ impl Engine {
                 self.arena.release(allocated_bytes);
             })?;
             if let BlockState::Settled { block, extent, .. } = &cb.state {
+                if block.spec.compression == cogzilla_codec::Compression::Jpeg
+                    && let Some(q) = self.query.as_mut()
+                {
+                    q.stats.decode_paths.zune_jpeg += 1;
+                }
                 self.record_block_extent(key, block, *extent);
             }
             self.blocks.insert(key, cb);

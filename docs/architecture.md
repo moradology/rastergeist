@@ -16,9 +16,9 @@ The original vision — organizing raster computation around the **flow and life
    - Every `BlockDecoder` is **push-incremental** (`push_bytes(&[u8]) -> advances row watermark`).
    - Unit readiness is a single uniform rule: `∀ dep (block, rows): watermark(block) ≥ rows.end`.
    - Streaming codecs (uncompressed, DEFLATE/LZW/Zstd on tall strips or 1024² tiles, coalesced multi-tile GETs) advance the watermark mid-download; whole-blob codecs (LERC) jump `0 → H` on their final byte. No special-case scheduler paths.
-3. **Single-worker latency reality:**
-   $$T \approx \max(T_{\text{net}},\; T_{\text{decode}} + T_{\text{compute}} + T_{\text{pack}})$$
-   Only network I/O overlaps for free on one Web Worker. Because WASM DEFLATE (~100–200 MPx/s) is ~5–10× slower than SIMD128 arithmetic (~0.5–1+ GPx/s), the complexity budget goes to **I/O planning, incremental decode, and exact memory lifetimes**, not runtime WASM JIT codegen.
+3. **Decode throughput.** With one worker, network I/O overlaps the combined cost of decode, compute and packing. With independent decode workers, the steady-state model becomes
+   $$T \approx \max(T_{\text{net}},\; T_{\text{decode}}/K_{\text{eff}} + T_{\text{xfer}},\; T_{\text{compute}} + T_{\text{pack}} + T_{\text{copy-in}}).$$
+   Effective parallelism depends on admitted ranges, available worker memory and slab credits.
 4. **Exact liveness & deterministic sans-IO core:**
    - A query compiles to a **static bipartite graph** of `source blocks ↔ output units` with exact dynamic pins (`pins(b)`) and static remaining uses (`uses(b)`).
    - Because the future block access order `π` is known before the first fetch, the engine can **simulate memory & I/O offline** and use **Belady's MIN** (optimal eviction) inside a query, backed by a **fixed, pre-grown WASM arena**.
@@ -100,7 +100,7 @@ Class E covers binary32 add, subtract, multiply, comparisons, selection and vali
   - Require `206` (immediately reject `200` to catch GCS decompressive transcoding / ignored ranges).
   - Verify `Content-Range` (or `Content-Length`) and delivered byte count; retry truncated `206` for the remainder.
   - Pin `ETag` (or `Last-Modified` / URL `versionId`) on the first metadata response; abort/restart on `SOURCE_CHANGED`.
-- **Multi-worker scaling (no `SharedArrayBuffer` / COOP+COEP required):** Shared-nothing N workers running the same plan over disjoint Hilbert partitions + a JS fetch hub deduplicating ranges.
+- **Decode workers.** One planner owns the query, connection budget and residency ledger. Under sustained ingest load it can assign whole data ranges to dedicated workers. Each instantiates the planner's compiled module, fetches its range and transfers complete rows in recycled slabs. A slab returns after the planner copies its rows. Both topologies can decode JPEG through browser APIs, with per-IFD zune fallback. See [issue #70](https://github.com/moradology/rastergeist/issues/70).
 - **Native output ports.** An atomic Manifest v4 assigns physical bands to typed array textures and carries their expression, parameters and physical level windows. Rust owns capacity, slots and eviction. The WebGL host executes the commands and uploads native strips. A successful typed-texture and UBO probe enables this path by default. Evaluated scalar and RGBA tiles serve fallback devices and expressions. The WASM accumulation port supplies numeric analytics.
 
 ---
