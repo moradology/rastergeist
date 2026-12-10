@@ -2,12 +2,13 @@
 //
 // Not part of the stable public API: GL state hygiene (GLStateGuard), the float64 projection
 // math (MapLibre Mercator [0,1] Y-down ⇄ EPSG:3857 Y-up, df64 camera-relative origins), the
-// layer's GLSL programs, the NativeRenderer subclass that executes the relayed Manifest v3 command stream on
-// MapLibre's context, and option normalizers. Exported for tests, debugging and advanced hosts.
+// layer's GLSL programs, the NativeRenderer subclass that executes the relayed Manifest v3 / v4 command
+// streams on MapLibre's context, and option normalizers. Exported for tests, debugging and advanced hosts.
 
 import {
-  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL,
-  createTexture, program as linkPass,
+  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, PAGED_ADDRESSING_GLSL,
+  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL,
+  createTexture, initPagedPass, pageTableBytes, poolBytes, poolCommand, poolGeometry, program as linkPass,
 } from "../host/gl_native.js";
 import {
   RAMP, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
@@ -28,7 +29,8 @@ export const COLORMAPS = Object.freeze(Object.keys(RAMP));
 export const DEFAULT_UPLOAD_BUDGET = Object.freeze({ bytes: 4 * 1024 * 1024, ms: 4 });
 /** Default hillshade parameters. */
 export const DEFAULT_HILLSHADE = Object.freeze({ enabled: false, azimuth: 315, altitude: 45, strength: 0.65, exaggeration: 1 });
-const TEXTURE_UNITS = [0, 1];
+// The tile (or page pool) unit, the colour ramp and the page table.
+const TEXTURE_UNITS = [0, 1, 2];
 export const TELEMETRY_INTERVAL_MS = 250;
 
 // ---------------------------------------------------------------------------------------------
@@ -72,7 +74,7 @@ const sameValue = (a, b) => {
 /**
  * Snapshot / restore of every WebGL2 state the layer can touch. `full` adds the
  * framebuffer, transform-feedback and viewport state touched by the one-time GLSL
- * self-test in `onAdd`. Texture and sampler bindings are tracked per unit. Attribute
+ * self-test in `onAdd`. Texture (2D and 2D-array) and sampler bindings are tracked per unit. Attribute
  * pointers and divisors are vertex-array state, and the layer sets them on its own
  * vertex arrays only: restoring the binding restores MapLibre's.
  */
@@ -97,6 +99,7 @@ export class GLStateGuard {
       unpackBuffer: get("PIXEL_UNPACK_BUFFER_BINDING"),
       activeTexture: get("ACTIVE_TEXTURE"),
       textures: [],
+      arrayTextures: [],
       samplers: [],
       pixelStore: UNPACK_DEFAULTS.map(([name]) => get(name)),
       caps: CAPABILITIES.map((name) => gl.isEnabled(gl[name])),
@@ -108,6 +111,8 @@ export class GLStateGuard {
     for (const unit of units) {
       gl.activeTexture(gl.TEXTURE0 + unit);
       s.textures.push(get("TEXTURE_BINDING_2D"));
+      // The page pool is a TEXTURE_2D_ARRAY: its own binding point on each unit.
+      s.arrayTextures.push(get("TEXTURE_BINDING_2D_ARRAY"));
       s.samplers.push(get("SAMPLER_BINDING"));
     }
     gl.activeTexture(s.activeTexture);
@@ -134,6 +139,7 @@ export class GLStateGuard {
     units.forEach((unit, i) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, s.textures[i]);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, s.arrayTextures[i]);
       gl.bindSampler(unit, s.samplers[i]);
     });
     gl.activeTexture(s.activeTexture);
@@ -611,6 +617,102 @@ void main() {
   color = vec4(rgb * u_opacity, u_opacity);
 }`;
 
+// Paged single views (Manifest v4): one mesh per scene whose fragments resolve the fine level,
+// its row frontier and the root fallback themselves. A pixel is written once, so layer opacity
+// is applied once: no overview shows through a translucent fine level (issue #60).
+export const LAYER_PAGED_DATA_SHADER = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp usampler2D;
+precision highp usampler2DArray;
+in vec2 v_px;
+uniform sampler2D u_lut;
+uniform vec2 u_ramp;
+uniform float u_opacity, u_origin_y;
+uniform int u_max_taps;
+uniform bool u_bilinear, u_discrete;
+uniform vec4 u_hillshade;
+uniform vec3 u_light;
+out vec4 color;
+${CAP_CLIP_GLSL}
+${COLOR_LOOKUP_GLSL}
+${PAGED_ADDRESSING_GLSL}
+${PAGED_SAMPLING_GLSL}
+// Lambertian relief on level l (see relief() in LAYER_DATA_SHADER): Horn's kernel on the
+// level's renormalised bilinear samples, which cross page boundaries like any other tap.
+// ldx, ldy are the level-texel screen derivatives.
+float relief(int l, float z, vec2 ldx, vec2 ldy, vec2 pdx, vec2 pdy) {
+  mat2 T = mat2(ldx, ldy), P = mat2(pdx, pdy);
+  float dt = determinant(T);
+  if (abs(dt) < 1e-20) return 1.;
+  mat2 J = P * inverse(T);
+  float dj = determinant(J);
+  if (abs(dj) < 1e-20) return 1.;
+  vec2 x = levelX(l, v_px);
+  // The 3x3 neighbourhood, row by row, through one copy of the sampler.
+  float e[9];
+  for (int k = 0; k < 9; ++k) e[k] = k == 4 ? z : centerValue(l, x + vec2(float(k % 3 - 1), float(k / 3 - 1)), z);
+  vec2 g = vec2((e[2] + 2.*e[5] + e[8]) - (e[0] + 2.*e[3] + e[6]), (e[6] + 2.*e[7] + e[8]) - (e[0] + 2.*e[1] + e[2])) / 8.;
+  vec2 slope = inverse(transpose(J)) * g * cosh((u_origin_y + v_pos.y) / 6378137.) * u_hillshade.y;
+  vec3 n = normalize(vec3(-slope, 1.));
+  float lit = dot(n, u_light) / max(u_light.z, .05);
+  return mix(1., clamp(lit, 0., 1.6), u_hillshade.x);
+}
+void main() {
+  // Derivatives must be evaluated before any non-uniform exit.
+  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
+  vec2 pdx = dFdx(v_pos), pdy = dFdy(v_pos);
+  if (outsideCap()) discard;
+  int l;
+  uint word;
+  // Absent: nothing resident here yet. Nodata: authoritative, the basemap shows through.
+  if (resolveLevel(v_px, l, word) != PRESENT) discard;
+  float value = decode(word);
+  vec4 c;
+  if (u_discrete) {
+    float r = floor(value + 0.5);
+    if (r < 0. || r > 255.) discard;
+    c = texelFetch(u_lut, ivec2(int(r), 0), 0);
+  } else {
+    c = lutColor(rampIndex(u_bilinear ? levelValue(l, v_px, dx, dy, value) : value));
+  }
+  vec3 rgb = c.rgb;
+  // Class IDs are not elevations: categorical rasters are never shaded.
+  if (!u_discrete && u_hillshade.z > 0.) {
+    vec2 s = u_level_map[l].zw;
+    rgb = clamp(rgb * relief(l, value, s * dx, s * dy, pdx, pdy), 0., 1.);
+  }
+  float a = c.a * u_opacity;
+  if (a <= 0.) discard;
+  // MapLibre composites premultiplied color with ONE, ONE_MINUS_SRC_ALPHA.
+  color = vec4(rgb * a, a);
+}`;
+
+export const LAYER_PAGED_RGBA_SHADER = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp usampler2D;
+precision highp sampler2DArray;
+in vec2 v_px;
+uniform float u_opacity;
+uniform bool u_bilinear;
+uniform int u_max_taps;
+out vec4 color;
+${CAP_CLIP_GLSL}
+${PAGED_ADDRESSING_GLSL}
+${PAGED_RGBA_SAMPLING_GLSL}
+void main() {
+  if (outsideCap()) discard;
+  int l;
+  vec4 px;
+  if (resolveLevel(v_px, l, px) != PRESENT) discard;
+  vec3 rgb = px.rgb;
+  if (u_bilinear && u_max_taps > 1) rgb = bilinear(l, v_px, rgb);
+  color = vec4(rgb * u_opacity, u_opacity);
+}`;
+
 // ---------------------------------------------------------------------------------------------
 // GPU side: the native tile cache replayed on MapLibre's context
 // ---------------------------------------------------------------------------------------------
@@ -620,29 +722,48 @@ void main() {
  * passes draw into MapLibre's framebuffer. The caller owns GL state hygiene.
  */
 export class SharedTileRenderer extends NativeRenderer {
-  constructor(gl, caps, ledger = new GpuLedger()) {
-    super(gl, (format, w, h) => createTexture(gl, format, w, h), caps, ledger, { programs: false });
+  // `options.pagedNative`: also link the paged passes, so the relayed engine may send
+  // Manifest v4 (single views on the GPU page pool).
+  constructor(gl, caps, ledger = new GpuLedger(), options = {}) {
+    super(gl, (format, w, h) => createTexture(gl, format, w, h), caps, ledger,
+      { programs: false, pagedNative: Boolean(options.pagedNative) });
     // Assigned one at a time so a failed link frees every program linked before it.
     this.passes = {};
     try {
       this.passes.data = linkPass(gl, LAYER_DATA_SHADER, LAYER_VERTEX_SHADER);
       this.passes.rgba = linkPass(gl, LAYER_RGBA_SHADER, LAYER_VERTEX_SHADER);
       this.passes.mesh = linkPass(gl, MESH_OVERLAY_FS, LAYER_VERTEX_SHADER);
+      if (this.pagedEnabled) {
+        this.passes.pagedData = initPagedPass(gl, linkPass(gl, LAYER_PAGED_DATA_SHADER, LAYER_VERTEX_SHADER));
+        this.passes.pagedRgba = initPagedPass(gl, linkPass(gl, LAYER_PAGED_RGBA_SHADER, LAYER_VERTEX_SHADER));
+      }
     } catch (error) {
       this.dispose();
       throw error;
     }
   }
 
-  /** Bytes an op contributes to the per-frame upload budget. */
-  static cost(op) {
+  /** Bytes of an op on the relay wire: what the worker counted and the host acknowledges. */
+  static wireBytes(op) {
     if (op.op === "strip") return op.values.byteLength;
     if (op.op === "manifest") return op.bytes.byteLength;
     if (op.op === "style") return op.lut ? op.lut.byteLength : 0;
     return 0;
   }
 
-  /** Execute one relayed op: the worker's layer/style/strip calls and Rust's Manifest v3 command stream. */
+  /**
+   * Bytes an op contributes to the per-frame upload budget: its wire bytes, and for a
+   * Manifest v4 that (re)creates the page pool, the pool and its page table. The driver
+   * zero-fills that storage, so the allocation gets a frame's budget to itself.
+   */
+  static cost(op) {
+    const wire = SharedTileRenderer.wireBytes(op);
+    if (op.op !== "manifest") return wire;
+    const pool = poolCommand(op.bytes), geometry = pool && poolGeometry(pool);
+    return wire + (geometry ? poolBytes(geometry) + pageTableBytes(geometry) : 0);
+  }
+
+  /** Execute one relayed op: the worker's layer/style/strip calls and Rust's Manifest v3 / v4 command streams. */
   apply(op) {
     switch (op.op) {
       case "layer": this.layer(op.sources, op.expr, op.rgba); return;
@@ -658,20 +779,24 @@ export class SharedTileRenderer extends NativeRenderer {
 
   /**
    * Draw every resident tile (underlay first) at each of its visible world copies: one
-   * instanced draw per tile and pass. `frame` carries the camera-relative matrix (f64 for
+   * instanced draw per tile and pass. A paged view (Manifest v4) is one scene: one instanced
+   * draw per pass, whatever its tiles, levels and copies. `frame` carries the camera-relative matrix (f64 for
    * culling, f32 for the GPU), the camera center and the visible X range. Returns draw statistics.
    */
   drawLayer(frame) {
     const gl = this.gl, now = performance.now(), origins = this.origins, runs = this.runs;
     const { u64, u32, center, x0, x1, opacity, hillshade, light, showMesh, maxCopies } = frame;
-    const pass = this.isRgba ? this.passes.rgba : this.passes.data;
+    // A paged view (Manifest v4) is one scene drawn once; a per-tile view draws its tiles.
+    const paged = this.pagedView;
+    const pass = paged ? (this.isRgba ? this.passes.pagedRgba : this.passes.pagedData)
+      : this.isRgba ? this.passes.rgba : this.passes.data;
     const stats = { draws: 0, instances: 0, culled: 0, copies: new Set(), flashing: false };
-    const glow = (t) => Math.max(0, 1 - (now - t.flash) / 300);
+    const glow = (t) => (paged ? 0 : Math.max(0, 1 - (now - t.flash) / 300));
     // Cull every world copy in doubles and stage the survivors' camera-relative df64
     // origins once: both passes draw the same instances.
     origins.begin();
     runs.length = 0;
-    for (const t of this.drawTiles) {
+    for (const t of paged ? (this.drawsPaged ? [this.paged] : []) : this.drawTiles) {
       const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
       if (showMesh) stats.flashing ||= glow(t) > 0;
       let [k0, k1] = worldCopyRange(ox, left, right, x0, x1);
@@ -698,24 +823,35 @@ export class SharedTileRenderer extends NativeRenderer {
       const copies = origins.count - first;
       if (copies) runs.push(t, origins.run(first), copies);
     }
-    this.frame.draws = this.frame.instances = 0;
+    this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
     origins.bind();
     for (const p of showMesh ? [pass, this.passes.mesh] : [pass]) {
+      // A paged view with nothing to draw binds nothing.
+      if (paged && !runs.length) break;
       gl.useProgram(p.p);
       gl.uniformMatrix4fv(p.u_matrix, false, u32);
       if (p === pass) {
-        gl.uniform1i(p.u_tile, 0);
         gl.uniform1f(p.u_opacity, opacity);
-        gl.uniform1i(p.u_bilinear, +Boolean(this.bilinear));
-        gl.uniform1i(p.u_max_taps, this.maxTaps);
+        if (paged) {
+          // The pool, the page table, the ramp, and the scene and style uniforms that changed.
+          this.bindPagedPass(p);
+        } else {
+          gl.uniform1i(p.u_tile, 0);
+          gl.uniform1i(p.u_bilinear, +Boolean(this.bilinear));
+          gl.uniform1i(p.u_max_taps, this.maxTaps);
+        }
         if (!this.isRgba) {
-          gl.uniform2fv(p.u_ramp, this.ramp ?? [0, 0]);
-          gl.uniform1i(p.u_discrete, +Boolean(this.discrete));
-          gl.uniform1i(p.u_lut, 1);
+          if (!paged) {
+            gl.uniform2fv(p.u_ramp, this.ramp ?? [0, 0]);
+            gl.uniform1i(p.u_discrete, +Boolean(this.discrete));
+            gl.uniform1i(p.u_lut, 1);
+          }
           gl.uniform4f(p.u_hillshade, hillshade.strength, hillshade.exaggeration, hillshade.enabled ? 1 : 0, 0);
           gl.uniform3f(p.u_light, light[0], light[1], light[2]);
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, this.lut);
+          if (!paged) {
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, this.lut);
+          }
         }
         gl.activeTexture(gl.TEXTURE0);
       }
@@ -723,14 +859,27 @@ export class SharedTileRenderer extends NativeRenderer {
       for (let j = 0; j < runs.length; j += 3) {
         const t = runs[j], oy = t.origin[1];
         if (t.geometry !== scene) gl.bindVertexArray((scene = t.geometry).vao);
-        gl.uniform2f(p.u_size, t.w, t.h);
-        gl.uniform1f(p.u_ready, t.readyRows);
-        if (p === pass) {
-          gl.bindTexture(gl.TEXTURE_2D, t.tex);
-          if (!this.isRgba) gl.uniform1f(p.u_origin_y, oy);
+        if (paged) {
+          if (p === pass) {
+            this.frame.scenesDrawn++;
+            if (!this.isRgba) gl.uniform1f(p.u_origin_y, oy);
+          } else {
+            // The mesh overlay: the scene's tessellation, every row counted as arrived.
+            gl.uniform2f(p.u_size, t.size[0], t.size[1]);
+            gl.uniform1f(p.u_ready, t.size[1]);
+            gl.uniform1f(p.u_cells, t.cells);
+            gl.uniform3f(p.u_strip, 0, 0, 0);
+          }
         } else {
-          gl.uniform1f(p.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
-          gl.uniform3f(p.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow(t));
+          gl.uniform2f(p.u_size, t.w, t.h);
+          gl.uniform1f(p.u_ready, t.readyRows);
+          if (p === pass) {
+            gl.bindTexture(gl.TEXTURE_2D, t.tex);
+            if (!this.isRgba) gl.uniform1f(p.u_origin_y, oy);
+          } else {
+            gl.uniform1f(p.u_cells, (t.cells & 0x80000000) ? this.cells : t.cells);
+            gl.uniform3f(p.u_strip, t.row ?? 0, t.stripEnd ?? 0, glow(t));
+          }
         }
         if (p.u_cap) gl.uniform2f(p.u_cap, CAP - oy, CAP + oy);
         this.drawCopies(t, runs[j + 1], runs[j + 2]);
@@ -739,6 +888,7 @@ export class SharedTileRenderer extends NativeRenderer {
     gl.bindVertexArray(null);
     stats.draws = this.frame.draws;
     stats.instances = this.frame.instances;
+    stats.scenesDrawn = this.frame.scenesDrawn;
     return stats;
   }
 

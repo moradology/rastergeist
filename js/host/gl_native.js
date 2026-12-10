@@ -1,11 +1,15 @@
 import { CAP, WORLD } from "../geo/mercator.js";
 import {
-  BG, COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MESH_OVERLAY_FS, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL,
+  BG, COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MAX_LEVELS, MESH_OVERLAY_FS, PAGED_ADDRESSING_GLSL, PAGED_RGBA_FS,
+  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAGED_SCALAR_FS, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL,
   RGBA_FS as rgbaData, SCALAR_FS as data, TILE_VS as vertex, createTexture, linkProgram, probe, program,
 } from "./gl/programs.js";
 import {
-  ManifestSequenceError, V3_ALLOC, V3_CLEAR_LAYER, V3_COMMIT, V3_DROP_TEXTURES, V3_EVICT, V3_RESUME, V3_SKIP, VERTEX_BYTES, geometryLayout, readV3,
+  ManifestSequenceError, V3_ALLOC, V3_CLEAR_LAYER, V3_COMMIT, V3_DROP_TEXTURES, V3_EVICT, V3_RESUME, V3_SKIP, VERTEX_BYTES, geometryLayout,
+  manifestVersion, poolCommand, readV3,
 } from "./gl/manifest_codec.js";
+import { PagedView, initPagedPass } from "./gl/paged_view.js";
+import { pageTableBytes, poolBytes, poolGeometry } from "./gl/page_pool.js";
 import {
   FallbackCoverage, TileQueries, decodeR32ui, intersects, meshFromVertices, meshPixel, solidRectangle,
 } from "./gl/coverage.js";
@@ -14,12 +18,13 @@ import {
   INSTANCE_BUFFER_BYTES, InstanceOrigins, MAX_INSTANCES, SceneGeometry, sceneGeometryBytes,
 } from "./gl/scene_geometry.js";
 
-// The renderer's shader chunks, program/texture helpers, Manifest v3 codec, coverage, pan
-// cache and scene geometry live in ./gl/; their public names are re-exported here unchanged.
+// The renderer's shader chunks, program/texture helpers, Manifest v3/v4 codec, coverage, pan
+// cache, scene geometry and page pool live in ./gl/; their public names are re-exported here.
 export {
-  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, INSTANCE_BUFFER_BYTES, MESH_OVERLAY_FS, ManifestSequenceError,
-  PAN_TELEMETRY_IDLE, SCALAR_SAMPLING_GLSL, TILE_INPUTS_GLSL, createTexture, decodeR32ui, linkProgram, meshFromVertices,
-  meshPixel, program, sceneGeometryBytes,
+  COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, INSTANCE_BUFFER_BYTES, MAX_LEVELS, MESH_OVERLAY_FS, ManifestSequenceError,
+  PAGED_ADDRESSING_GLSL, PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAN_TELEMETRY_IDLE, SCALAR_SAMPLING_GLSL,
+  TILE_INPUTS_GLSL, createTexture, decodeR32ui, initPagedPass, linkProgram, manifestVersion, meshFromVertices, meshPixel,
+  pageTableBytes, poolBytes, poolCommand, poolGeometry, program, sceneGeometryBytes,
 };
 
 const RGBA8_FORMAT = 0; // rg_core::PixelFormat::Rgba8 strip ABI
@@ -40,8 +45,10 @@ export class GpuLedger {
 }
 
 export class NativeRenderer {
-  static capabilities(gl, profile = {}, ledger) {
-    const caps = gl ? probe(gl, ledger) : { tested: false, reason: "WebGL2 unavailable" };
+  // `options.pagedNative` also verifies the page pool (`caps.pagedNative`, `caps.pagedReason`).
+  static capabilities(gl, profile = {}, ledger, options = {}) {
+    const caps = gl ? probe(gl, ledger, { paged: Boolean(options.pagedNative) })
+      : { tested: false, reason: "WebGL2 unavailable" };
     const nav = globalThis.navigator;
     const memory = profile.deviceMemory ?? nav?.deviceMemory ?? Infinity;
     const mobile = profile.mobile || profile.coarse || nav?.maxTouchPoints > 1 ||
@@ -60,27 +67,38 @@ export class NativeRenderer {
   // costs width × height × 4 bytes of the GPU budget, reserved when a view settles
   // (commit()), on the first pan, or on the first frame after a resize, and only
   // into budget the tiles leave free.
+  // `options.pagedNative` lets the renderer execute Manifest v4 (single views on the GPU
+  // page pool, see ./gl/paged_view.js); whether a view is paged is the engine's decision,
+  // manifest by manifest.
   constructor(gl, createTexture, caps, ledger, options = {}) {
     this.ledger = ledger ?? new GpuLedger();
     this.ownsDrawable = !ledger;
     this.gl = gl;
     this.syncDrawable();
-    caps ??= NativeRenderer.capabilities(gl, {}, this.ledger);
+    caps ??= NativeRenderer.capabilities(gl, {}, this.ledger, options);
     if (caps.reason) throw Error(caps.reason);
     this.texture = createTexture;
-    this.data = this.rgbaData = this.overlay = this.origins = null;
+    this.data = this.rgbaData = this.overlay = this.origins = this.pagedData = this.pagedRgbaData = null;
+    this.pagedEnabled = Boolean(options.pagedNative);
+    if (this.pagedEnabled && caps.pagedNative === false) {
+      throw Error("pagedNative is unavailable: " + (caps.pagedReason ?? "the WebGL2 page pool probe failed"));
+    }
     try {
       if (options.programs !== false) {
         this.data = program(gl, data);
         this.rgbaData = program(gl, rgbaData);
         this.overlay = program(gl, MESH_OVERLAY_FS, vertex, true);
+        if (this.pagedEnabled) {
+          this.pagedData = initPagedPass(gl, program(gl, PAGED_SCALAR_FS));
+          this.pagedRgbaData = initPagedPass(gl, program(gl, PAGED_RGBA_FS));
+        }
       }
       this.df64Verified = caps.df64Verified ?? false;
       // Camera-relative origins of the world copies each pass draws (one per instance).
       this.origins = new InstanceOrigins(gl);
       this.lut = createTexture(gl.RGBA8, 256, 1);
     } catch (error) {
-      for (const pass of [this.data, this.rgbaData, this.overlay]) if (pass) gl.deleteProgram(pass.p);
+      for (const pass of this.passList()) gl.deleteProgram(pass.p);
       this.origins?.dispose();
       throw error;
     }
@@ -97,10 +115,10 @@ export class NativeRenderer {
     // `kind`: "pan" (ring shift + edge strips), "full" (whole view into the ring) or
     // "direct" (legacy draw into the bound framebuffer). `shadedPx` counts the view
     // pixels the data pass re-shaded; `bounds` is the camera the pixels show. `draws`
-    // counts the frame's instanced tile draw calls (data and overlay passes) and
-    // `instances` the world copies they drew.
+    // counts the frame's instanced tile draw calls (data and overlay passes),
+    // `instances` the world copies they drew and `scenesDrawn` the paged scenes among them.
     this.frame = { get labels() { return renderer.frameLabels(); }, flashing: false,
-      kind: "direct", shadedPx: 0, miss: null, bounds: null, snapped: false, draws: 0, instances: 0 };
+      kind: "direct", shadedPx: 0, miss: null, bounds: null, snapped: false, draws: 0, instances: 0, scenesDrawn: 0 };
     this.pan = {
       enabled: Boolean(options.panCache) && options.programs !== false,
       fbo: null, tex: null, copy: null, bytes: 0, w: 0, h: 0,
@@ -156,6 +174,41 @@ export class NativeRenderer {
     this.fixedChanged = null;
     this.groupIndex = new Map();
     this.v3 = { manifests: 0, commands: 0, divergences: 0 };
+    // Manifest v4 executor (./gl/paged_view.js): the page pool, the installed scene, whether
+    // the installed view is paged, and its counters. `pagedVersion` counts installs (the
+    // scene uniforms of each pass follow it); `fixedLevel` >= 0 pins the sampled level.
+    this.pool = null;
+    this.paged = null;
+    this.pagedView = false;
+    this.pagedVersion = 0;
+    this.fixedLevel = -1;
+    // Set when a failed Manifest v4 left nothing resident: the host must clear the ledger
+    // too instead of asking it to roll one manifest back.
+    this.residencyLost = false;
+    this.v4 = { manifests: 0, commands: 0, divergences: 0 };
+  }
+
+  passList() {
+    return [this.data, this.rgbaData, this.overlay, this.pagedData, this.pagedRgbaData].filter(Boolean);
+  }
+
+  /** The data program of the installed view: paged or per tile, scalar or RGBA8. */
+  dataPass() {
+    if (this.pagedView) return this.isRgba ? this.pagedRgbaData : this.pagedData;
+    return this.isRgba ? this.rgbaData : this.data;
+  }
+
+  /** Whether a frame has data to draw (a paged scene, or tiles). */
+  get drawsData() { return this.pagedView ? this.drawsPaged : this.drawTiles.length > 0; }
+
+  /** Whether the renderer holds anything the residency ledger counts: tiles, a page pool or a scene mesh. */
+  get holdsResidency() { return this.tiles.size > 0 || Boolean(this.pool?.geometry) || Boolean(this.paged); }
+
+  /** True once after a failed Manifest v4 dropped everything: the ledger must be cleared, not rolled back. */
+  takeResidencyLost() {
+    const lost = this.residencyLost;
+    this.residencyLost = false;
+    return lost;
   }
 
   /** GPU bytes held outside tiles (LUT, world-copy origins, drawable, patches): Rust's ledger input. */
@@ -311,6 +364,8 @@ export class NativeRenderer {
     this.syncGeometry();
     this.groupIndex?.clear();
     this.visible = [];
+    // The pool, the page table and the scene mesh go with the tiles.
+    this.releasePaged();
     this.rebuildDrawTiles();
     if (this.labels) this.labels.length = this.labelPool.length = 0;
   }
@@ -325,8 +380,8 @@ export class NativeRenderer {
     this.origins.dispose();
     this.account(-RENDERER_BYTES);
     this.lut = this.origins = null;
-    for (const pass of [this.data, this.rgbaData, this.overlay]) if (pass) this.gl.deleteProgram(pass.p);
-    this.data = this.rgbaData = this.overlay = null;
+    for (const pass of this.passList()) this.gl.deleteProgram(pass.p);
+    this.data = this.rgbaData = this.overlay = this.pagedData = this.pagedRgbaData = null;
   }
 
   evict(key, t) {
@@ -494,8 +549,15 @@ export class NativeRenderer {
     return { allocs, resumes };
   }
 
-  // CLEAR_LAYER: every tile goes (the layer identity changed: mode or sources).
+  // CLEAR_LAYER: every tile goes (the layer identity changed: mode or sources). A layer
+  // that leaves the paged path also leaves its pool: the ledger counts none from here on.
   _clearLayer() {
+    this._clearTiles();
+    this.releasePaged();
+  }
+
+  // Every per-tile texture and mesh goes (both manifests' CLEAR_LAYER).
+  _clearTiles() {
     this.releasePan("clear");
     for (const [key, t] of this.tiles) this.evict(key, t);
     this.groupIndex.clear();
@@ -511,6 +573,11 @@ export class NativeRenderer {
   }
 
   *_installManifest(bytes, onDropped = null) {
+    // Manifest v4 (a paged single view) installs in one step: it allocates per pool, not per tile.
+    if (manifestVersion(bytes) === 4) {
+      this._installV4(bytes);
+      return;
+    }
     this.syncDrawable();
     this.streaming = true;
     const plan = this._readV3(bytes);
@@ -552,6 +619,12 @@ export class NativeRenderer {
       }
     }
     const { allocs, resumes } = this._applyV3(plan);
+    // A per-tile view replaces a paged one only behind a CLEAR_LAYER (applied above).
+    if (this.pool?.geometry || this.paged) {
+      this.v4.divergences++;
+      this.releasePaged();
+    }
+    this.pagedView = false;
     const wanted = new Set(entries.map((e) => e.key));
     // Release every obsolete mesh before creating the first replacement. This
     // also bounds transient usage when two visible meshes trade sizes.
@@ -732,6 +805,7 @@ export class NativeRenderer {
   upload(desc, values) {
     // Strips belong to the installed layer; none arrive for one the renderer has left.
     if (this.stale) return false;
+    if (this.pagedView) return this._uploadPaged(desc, values);
     const [, id, ifd, tx, ty, start, count, w, h, format] = desc, t = this.visible[id];
     const expectedFormat = this.isRgba ? RGBA8_FORMAT : R32UI_FORMAT;
     const comps = this.isRgba ? 4 : 1;
@@ -813,7 +887,7 @@ export class NativeRenderer {
     const paint = options?.paint === "coarse" ? "coarse" : options?.paint !== false;
     const previewView = options?.previewView;
     this.syncDrawable();
-    this.frame.draws = this.frame.instances = 0;
+    this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
     // A lost context draws nothing: drop the ring and report the frame, no GL work.
     if (gl.isContextLost?.()) {
@@ -897,7 +971,7 @@ export class NativeRenderer {
     gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
     gl.enable(gl.SCISSOR_TEST);
     let flashing = false;
-    const dataPass = this.isRgba ? this.rgbaData : this.data;
+    const dataPass = this.dataPass();
     const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
     this.drawBounds = bounds;
     // The data and mesh-overlay passes of a preview both see only coarse tiles.
@@ -931,6 +1005,7 @@ export class NativeRenderer {
   // Uniforms shared by every tile of one pass, for a camera span of spanX × spanY.
   beginPass(pass, dataPass, spanX, spanY) {
     const gl = this.gl;
+    if (pass === dataPass && this.pagedView) return this._beginPagedPass(pass, spanX, spanY);
     gl.useProgram(pass.p);
     gl.uniform2f(pass.u_scale, 2 / spanX, 2 / spanY);
     if (pass === dataPass) {
@@ -957,6 +1032,8 @@ export class NativeRenderer {
   // overlay strip is still flashing. `list` overrides the tiles of both passes (a coarse
   // preview).
   drawPassTiles(pass, dataPass, mx, my, cull, now, list = null) {
+    // A paged view is one scene: one instanced draw, whatever its tiles and levels.
+    if (this.pagedView) return this._drawPagedScene(pass, dataPass, mx, my, cull);
     const gl = this.gl, origins = this.origins, runs = this.runs;
     const x0 = cull[0], y0 = cull[1], x1 = cull[2], y1 = cull[3];
     const glow = (t) => Math.max(0, 1 - (now - t.flash) / 300);
@@ -1024,7 +1101,7 @@ export class NativeRenderer {
 
 // The ./gl/ mixins' methods and accessors become NativeRenderer prototype members with
 // their own property descriptors, exactly as if declared in the class body above.
-for (const mixin of [PanCache, FallbackCoverage, TileQueries]) {
+for (const mixin of [PanCache, FallbackCoverage, TileQueries, PagedView]) {
   for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(mixin.prototype))) {
     if (name === "constructor") continue;
     if (Object.hasOwn(NativeRenderer.prototype, name)) throw Error("NativeRenderer." + name + " is defined twice");

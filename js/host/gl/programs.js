@@ -236,6 +236,337 @@ void main() {
   }
   color = vec4(rgb, 1.);
 }`;
+// ---- Paged sampling (Manifest v4) -------------------------------------------------------
+//
+// A paged scene draws one mesh whose vertices carry `q` (in a_px / v_px): the pixel-edge
+// coordinate at the scene's reference level relative to an integer scene anchor. A fragment
+// maps q to level l as X_l = I_l + (phi_l + s_l * q), finds the texel's page in the page
+// table (one R32UI texel per page: slot | ready rows << 15 | VALID << 24, zero = unmapped)
+// and fetches it from the pool, a TEXTURE_2D_ARRAY of 2^a x 2^a pages per layer.
+//
+// A texel is ABSENT (its page is unmapped, outside the level's window, or its row has not
+// arrived), NODATA (inside a resident row but holding no value, or outside the raster) or
+// PRESENT. Absent falls back to a coarser level; nodata is authoritative and never does.
+
+/** Levels a paged scene can sample (the wire format allows more; a scene lists finest first). */
+export const MAX_LEVELS = 16;
+// Shared by the scalar and RGBA pools. Needs nothing in scope.
+export const PAGED_ADDRESSING_GLSL = `#define MAX_LEVELS ${MAX_LEVELS}
+uniform highp usampler2D u_pt;
+// x: page side log2, y: atlas cells per layer side log2, z: window side log2 (pages).
+uniform ivec3 u_pool_geometry;
+uniform int u_levels;
+// >= 0 samples that level only (oracles, previews); -1 walks from the finest level.
+uniform int u_fixed_level;
+// Per level, finest first:
+//   anchor  xy = I_l, the scene anchor's integer texel;  zw = raster size
+//   map     xy = phi_l in [0, 1);                        zw = s_l, level texels per reference texel
+//   window  xy = the window's block origin in the page table (x < 0: the level has no window)
+//           zw = the first page the window addresses
+uniform ivec4 u_level_anchor[MAX_LEVELS];
+uniform vec4 u_level_map[MAX_LEVELS];
+uniform ivec4 u_level_window[MAX_LEVELS];
+
+const uint PT_VALID = 1u << 24;
+const int ABSENT = 0, NODATA = 1, PRESENT = 2;
+
+int pageMask() { return (1 << u_pool_geometry.x) - 1; }
+
+// Page table entry of page 'page' of level l: zero outside the window. Windows are
+// toroidal, so the range check is what keeps a far page from aliasing a mapped one.
+uint pageEntry(int l, ivec2 page) {
+  ivec4 w = u_level_window[l];
+  int side = 1 << u_pool_geometry.z;
+  ivec2 rel = page - w.zw;
+  if (w.x < 0 || any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, ivec2(side)))) return 0u;
+  return texelFetch(u_pt, w.xy + (page & (side - 1)), 0).r;
+}
+
+// Rows [0, ready) of a mapped page have arrived: the frontier only moves down.
+bool rowReady(uint e, int localY) {
+  return (e & PT_VALID) != 0u && localY < int((e >> 15) & 0x1ffu);
+}
+
+// Pool texel of page-local texel 'local' of the entry's slot.
+ivec3 poolTexel(uint e, ivec2 local) {
+  int slot = int(e & 0x7fffu), bits = 2 * u_pool_geometry.y;
+  int cell = slot & ((1 << bits) - 1);
+  ivec2 c = ivec2(cell & ((1 << u_pool_geometry.y) - 1), cell >> u_pool_geometry.y);
+  return ivec3((c << u_pool_geometry.x) + local, slot >> bits);
+}
+
+// One-entry memo: the taps of a footprint mostly share a page.
+int memoLevel = -1;
+ivec2 memoPage = ivec2(0);
+uint memoEntry = 0u;
+uint entryFor(int l, ivec2 page) {
+  if (l != memoLevel || page != memoPage) {
+    memoLevel = l;
+    memoPage = page;
+    memoEntry = pageEntry(l, page);
+  }
+  return memoEntry;
+}
+
+// Level-l coordinate of q relative to the level anchor (texel centres at +.5).
+vec2 levelX(int l, vec2 q) { return u_level_map[l].xy + u_level_map[l].zw * q; }
+
+// The texel of level l under q, kept inside the raster (q on the far mesh edge).
+ivec2 ownTexel(int l, vec2 q) {
+  return clamp(u_level_anchor[l].xy + ivec2(floor(levelX(l, q))), ivec2(0), u_level_anchor[l].zw - 1);
+}
+
+bool insideLevel(int l, ivec2 t) {
+  return all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, u_level_anchor[l].zw));
+}
+
+// Whether texel t (inside the raster) of level l is resident, and where in the pool.
+bool resident(int l, ivec2 t, out ivec3 at) {
+  uint e = entryFor(l, t >> u_pool_geometry.x);
+  ivec2 local = t & pageMask();
+  at = poolTexel(e, local);
+  return rowReady(e, local.y);
+}`;
+
+// Scalar R32UI reconstruction over the pool: renormalised bilinear taps and the anisotropic
+// screen-footprint integral, with no gutters and no truncation (a tap resolves whatever page
+// holds it). Needs PAGED_ADDRESSING_GLSL, decode() (COLOR_LOOKUP_GLSL) and u_max_taps in scope.
+export const PAGED_SAMPLING_GLSL = `uniform highp usampler2DArray u_pool;
+
+int texelState(int l, ivec2 t, out uint word) {
+  word = 0u;
+  if (!insideLevel(l, t)) return NODATA;
+  ivec3 at;
+  if (!resident(l, t, at)) return ABSENT;
+  word = texelFetch(u_pool, at, 0).r;
+  return word == 0u ? NODATA : PRESENT;
+}
+
+// decode(0u) is +inf: a tap is selected, never multiplied by a zero weight.
+vec2 tap(int l, ivec2 t, float w) {
+  uint word;
+  return texelState(l, t, word) == PRESENT ? vec2(decode(word) * w, w) : vec2(0.);
+}
+
+// Renormalised bilinear at level coordinate x: (sum value*w, sum w) over the present taps.
+vec2 bilinear(int l, vec2 x) {
+  vec2 b = floor(x - .5), f = x - .5 - b;
+  ivec2 i = u_level_anchor[l].xy + ivec2(b), local = i & pageMask();
+  vec4 wt = vec4((1.-f.x)*(1.-f.y), f.x*(1.-f.y), (1.-f.x)*f.y, f.x*f.y);
+  if (all(lessThan(local, ivec2(pageMask()))) && insideLevel(l, i) && insideLevel(l, i + 1)) {
+    uint e = entryFor(l, i >> u_pool_geometry.x);
+    if (rowReady(e, local.y + 1)) {
+      // Fast path: the 2x2 taps share one page whose two rows have arrived.
+      ivec3 p = poolTexel(e, local);
+      uvec4 w4 = uvec4(texelFetch(u_pool, p, 0).r, texelFetch(u_pool, p + ivec3(1,0,0), 0).r,
+                       texelFetch(u_pool, p + ivec3(0,1,0), 0).r, texelFetch(u_pool, p + ivec3(1,1,0), 0).r);
+      bvec4 ok = notEqual(w4, uvec4(0u));
+      vec4 v = mix(vec4(0.), vec4(decode(w4.x), decode(w4.y), decode(w4.z), decode(w4.w)), ok);
+      wt = mix(vec4(0.), wt, ok);
+      return vec2(dot(v, wt), wt.x + wt.y + wt.z + wt.w);
+    }
+  }
+  // Page boundary, raster edge or row frontier: each tap resolves its own page.
+  vec2 sum = vec2(0.);
+  for (int k = 0; k < 4; ++k) sum += tap(l, i + ivec2(k & 1, k >> 1), wt[k]);
+  return sum;
+}
+
+float centerValue(int l, vec2 x, float fallback) {
+  vec2 sum = bilinear(l, x);
+  return sum.y > 0. ? sum.x/sum.y : fallback;
+}
+
+// The filtered value of level l under q, whose screen derivatives are dx, dy (reference
+// texels per pixel). 'own' is the fragment's own texel value at that level.
+//
+// Under magnification that is the bilinear centre sample. Under minification the screen
+// pixel's footprint is integrated in strips perpendicular to its major singular axis (see
+// footprint() in SCALAR_SAMPLING_GLSL: the same quadrature), blended with the centre sample
+// near sigma = 1. The centre and the strip samples share one loop, so the shader holds a
+// single copy of bilinear(): the compiled fragment stays small however many taps it takes.
+float levelValue(int l, vec2 q, vec2 dx, vec2 dy, float own) {
+  vec2 at = levelX(l, q);
+  dx *= u_level_map[l].zw;
+  dy *= u_level_map[l].zw;
+  float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
+  // I - J^T J is positive semidefinite exactly when sigma_max <= 1 (magnification).
+  vec2 margin = 1. - vec2(xx,yy);
+  bool centreOnly = u_max_taps <= 1 || (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy);
+  if (xx < yy) {
+    vec2 tmp = dx; dx = dy; dy = tmp;
+  }
+  if (xy < 0.) dy = -dy;
+  float gap = abs(xx - yy), spread = length(vec2(gap, 2.*xy));
+  vec2 axis = vec2(gap + spread, 2.*abs(xy));
+  axis = axis.x > 1.e-5*(xx+yy) ? normalize(axis) : vec2(1.,0.);
+  float a = axis.x, b = axis.y, span = a+b;
+  vec2 major = a*dx + b*dy, minor = -b*dx + a*dy;
+
+  float width = length(minor)/a;
+  float sigma = sqrt(.5*(xx+yy+spread)), extent = span*sigma;
+  int budget = u_max_taps - (sigma < 1.15 ? 1 : 0);
+  int ny = min(budget, int(clamp(ceil(1.6*width), 1., 4.)));
+  bool alternate = ny == 2 && width < 1.2 && extent >= 8.;
+  int nx = alternate ? min(16, 2*budget/3) : int(clamp(ceil(2.*extent), 1., float(min(16, budget/ny))));
+  float ds = span/float(nx);
+  float invB = 1./max(b, 1.e-8);
+
+  // Sample 0 is the centre when it is needed; the strips follow, row y of strip x.
+  bool centre = centreOnly || sigma < 1.15;
+  float centreValue = own;
+  vec2 total = vec2(0.);
+  int x = 0, y = 0;
+  for (int k = 0; k <= 64; ++k) {
+    vec2 p = at;
+    int rows = 1;
+    float area = 0.;
+    if (!centre) {
+      if (x >= nx) break;
+      float s = (float(x)+.5)*ds-.5*span;
+      float lo = max((a*s-.5)*invB, (-.5-b*s)/a);
+      float hi = min((a*s+.5)*invB, ( .5-b*s)/a);
+      rows = alternate ? 1 + (x & 1) : ny;
+      area = (hi-lo)/float(rows);
+      float stepT = area * (alternate ? 1.63299316 : 1.+.32/float(rows*rows));
+      float t = .5*(lo+hi) + (float(y)+.5-.5*float(rows))*stepT;
+      p = at + s*major + t*minor;
+    }
+    vec2 sum = bilinear(l, p);
+    if (centre) {
+      centre = false;
+      if (sum.y > 0.) centreValue = sum.x/sum.y;
+      if (centreOnly) return centreValue;
+    } else {
+      if (sum.y > 0.) total += vec2(sum.x/sum.y, 1.)*area;
+      if (++y >= rows) {
+        y = 0;
+        ++x;
+      }
+    }
+  }
+  float value = total.y > 0. ? total.x/total.y : own;
+  if (sigma < 1.15) value = mix(centreValue, value, clamp((sigma-1.)/.15, 0., 1.));
+  return value;
+}
+
+// The first level, finest first, that holds the fragment's own texel: its state, its word
+// and (in 'level') which one. ABSENT when no level does.
+int resolveLevel(vec2 q, out int level, out uint word) {
+  int state = ABSENT, l = max(u_fixed_level, 0);
+  int end = u_fixed_level >= 0 ? min(u_fixed_level + 1, u_levels) : u_levels;
+  word = 0u;
+  level = l;
+  for (; l < end; ++l) {
+    state = texelState(l, ownTexel(l, q), word);
+    level = l;
+    if (state != ABSENT) break;
+  }
+  return state;
+}`;
+
+// The RGBA8 pool: alpha below one half is nodata. Needs PAGED_ADDRESSING_GLSL in scope.
+export const PAGED_RGBA_SAMPLING_GLSL = `uniform highp sampler2DArray u_pool;
+
+int texelState(int l, ivec2 t, out vec4 px) {
+  px = vec4(0.);
+  if (!insideLevel(l, t)) return NODATA;
+  ivec3 at;
+  if (!resident(l, t, at)) return ABSENT;
+  px = texelFetch(u_pool, at, 0);
+  return px.a < .5 ? NODATA : PRESENT;
+}
+
+vec4 tap(int l, ivec2 t, float w) {
+  vec4 px;
+  return texelState(l, t, px) == PRESENT ? vec4(px.rgb * w, w) : vec4(0.);
+}
+
+// Renormalised bilinear colour of level l under q; 'own' when no tap is present.
+vec3 bilinear(int l, vec2 q, vec3 own) {
+  vec2 x = levelX(l, q), b = floor(x - .5), f = x - .5 - b;
+  ivec2 i = u_level_anchor[l].xy + ivec2(b);
+  vec4 wt = vec4((1.-f.x)*(1.-f.y), f.x*(1.-f.y), (1.-f.x)*f.y, f.x*f.y), sum = vec4(0.);
+  for (int k = 0; k < 4; ++k) sum += tap(l, i + ivec2(k & 1, k >> 1), wt[k]);
+  return sum.a > 0. ? sum.rgb / sum.a : own;
+}
+
+int resolveLevel(vec2 q, out int level, out vec4 px) {
+  int state = ABSENT, l = max(u_fixed_level, 0);
+  int end = u_fixed_level >= 0 ? min(u_fixed_level + 1, u_levels) : u_levels;
+  px = vec4(0.);
+  level = l;
+  for (; l < end; ++l) {
+    state = texelState(l, ownTexel(l, q), px);
+    level = l;
+    if (state != ABSENT) break;
+  }
+  return state;
+}`;
+
+// Paged data passes of the standalone renderer: one fragment resolves the fine level, its
+// row frontier and the root fallback, so the scene is one draw and each pixel one write.
+const pagedData = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp usampler2D;
+precision highp usampler2DArray;
+in vec2 v_px;
+uniform sampler2D u_lut;
+uniform vec2 u_ramp;
+uniform vec3 u_bg;
+uniform int u_max_taps;
+uniform bool u_bilinear, u_discrete;
+out vec4 color;
+${COLOR_LOOKUP_GLSL}
+${PAGED_ADDRESSING_GLSL}
+${PAGED_SAMPLING_GLSL}
+void main() {
+  // Derivatives must be evaluated before the non-uniform level walk.
+  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
+  int l;
+  uint word;
+  int state = resolveLevel(v_px, l, word);
+  // Nothing resident under this fragment: the cleared background stays.
+  if (state == ABSENT) discard;
+  if (state == NODATA) { color = vec4(u_bg, 1.); return; }
+  float value = decode(word);
+  if (u_discrete) {
+    float r = floor(value + 0.5);
+    if (r < 0. || r > 255.) { color = vec4(u_bg, 1.); return; }
+    vec4 c = texelFetch(u_lut, ivec2(int(r), 0), 0);
+    color = vec4(mix(u_bg, c.rgb, c.a), 1.);
+    return;
+  }
+  if (u_bilinear) value = levelValue(l, v_px, dx, dy, value);
+  vec4 c = lutColor(rampIndex(value));
+  color = vec4(mix(u_bg,c.rgb,c.a),1.);
+}`;
+const pagedRgbaData = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp usampler2D;
+precision highp sampler2DArray;
+in vec2 v_px;
+uniform vec3 u_bg;
+uniform bool u_bilinear;
+uniform int u_max_taps;
+out vec4 color;
+${PAGED_ADDRESSING_GLSL}
+${PAGED_RGBA_SAMPLING_GLSL}
+void main() {
+  int l;
+  vec4 px;
+  int state = resolveLevel(v_px, l, px);
+  if (state == ABSENT) discard;
+  if (state == NODATA) { color = vec4(u_bg, 1.); return; }
+  vec3 rgb = px.rgb;
+  if (u_bilinear && u_max_taps > 1) rgb = bilinear(l, v_px, rgb);
+  color = vec4(rgb, 1.);
+}`;
+
 // Mesh/row-frontier diagnostic overlay. Emits premultiplied color for ONE, ONE_MINUS_SRC_ALPHA.
 export const MESH_OVERLAY_FS = `#version 300 es
 precision highp float;
@@ -282,7 +613,7 @@ void main() {
 
 // Tile vertex, scalar (R32UI) data and RGBA8 data passes, under their module names.
 
-export { vertex as TILE_VS, data as SCALAR_FS, rgbaData as RGBA_FS };
+export { vertex as TILE_VS, data as SCALAR_FS, rgbaData as RGBA_FS, pagedData as PAGED_SCALAR_FS, pagedRgbaData as PAGED_RGBA_FS };
 
 export function linkProgram(gl, vs, fs, feedback = false) {
   const p = gl.createProgram();
@@ -317,7 +648,8 @@ export function program(gl, fragment, vertexSource = vertex, feedback = false) {
   const pass = { p };
   for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
     const name = gl.getActiveUniform(p, i).name;
-    pass[name] = gl.getUniformLocation(p, name);
+    // An array uniform is listed as `name[0]`: the location of the whole array.
+    pass[name] = pass[name.replace(/\[0\]$/, "")] = gl.getUniformLocation(p, name);
   }
   return pass;
 }
@@ -325,11 +657,17 @@ export function program(gl, fragment, vertexSource = vertex, feedback = false) {
 // Exercise the production decode and palette lookup. The least significant mantissa bit
 // of -(65536 + 2^-7) selects LUT entry 97. A zeroed fetch, a mediump conversion
 // or a missing XOR produces a different pixel.
-export function probe(gl, ledger) {
+export function probe(gl, ledger, { paged = false } = {}) {
   const maxTextureSize = gl.getParameter?.(gl.MAX_TEXTURE_SIZE);
-  const caps = { maxTextureSize, tested: false, reason: null };
+  // `pagedNative`: the page pool of Manifest v4 works here (`pagedReason` when it does not).
+  // Verified only for a host that asks (`paged`), so every other host runs the probe it
+  // always ran. It is optional: a context without it keeps the per-tile path, so it never
+  // sets `reason`.
+  const caps = { maxTextureSize, tested: false, reason: null, pagedNative: false, pagedReason: null };
   // Lightweight geometry/retention test doubles have no numeric GL limits.
   if (!Number.isFinite(maxTextureSize) && typeof gl.MAX_TEXTURE_SIZE !== "number") return caps;
+  caps.maxArrayTextureLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
+  caps.max3dTextureSize = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE);
   const get = key => gl.getParameter(key);
   const active = get(gl.ACTIVE_TEXTURE), viewport = get(gl.VIEWPORT);
   const drawFbo = get(gl.DRAW_FRAMEBUFFER_BINDING), readFbo = get(gl.READ_FRAMEBUFFER_BINDING);
@@ -401,6 +739,14 @@ export function probe(gl, ledger) {
       throw Error("R32UI XOR decode / LUT readback failed (GL " + error + ", RGBA " + pixel + ")");
     }
     caps.tested = true;
+    if (paged) {
+      try {
+        verifyPagedAddressing(gl, caps, ledger);
+        caps.pagedNative = true;
+      } catch (error) {
+        caps.pagedReason = error.message;
+      }
+    }
   } catch (error) {
     caps.reason = error.message;
   } finally {
@@ -422,6 +768,88 @@ export function probe(gl, ledger) {
     if (lut) { gl.deleteTexture(lut); ledger?.account(-1024); }
   }
   return caps;
+}
+
+// Exercise the production page-table lookup and atlas addressing on a forced a = 1 atlas:
+// the only non-zero pool texel sits in layer 1, cell (1, 1), so a wrong cell origin, layer
+// or page-table decode reads nodata. Runs inside probe(): its framebuffer, viewport and
+// LUT (unit 1) are in place. -65536 selects LUT entry 194 under the probe's ramp.
+function verifyPagedAddressing(gl, caps, ledger) {
+  if (!(caps.maxArrayTextureLayers >= 256)) throw Error("MAX_ARRAY_TEXTURE_LAYERS below 256");
+  const get = key => gl.getParameter(key);
+  gl.activeTexture(gl.TEXTURE0);
+  const array = get(gl.TEXTURE_BINDING_2D_ARRAY);
+  gl.activeTexture(gl.TEXTURE2);
+  const table2 = get(gl.TEXTURE_BINDING_2D);
+  let shader, pool, table, poolBytes = 0;
+  try {
+    shader = program(gl, `#version 300 es
+      precision highp float;
+      precision highp int;
+      precision highp sampler2D;
+      precision highp usampler2D;
+      precision highp usampler2DArray;
+      uniform sampler2D u_lut;
+      uniform vec2 u_ramp;
+      uniform int u_max_taps;
+      out vec4 color;
+      ${COLOR_LOOKUP_GLSL}
+      ${PAGED_ADDRESSING_GLSL}
+      ${PAGED_SAMPLING_GLSL}
+      void main() {
+        int l;
+        uint word;
+        color = resolveLevel(vec2(1.5, .5), l, word) == PRESENT ? lutColor(rampIndex(decode(word))) : vec4(0.);
+      }`, PAN_COPY_VS);
+    const expected = new Uint8Array([201, 83, 19, 255]);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 194, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, expected);
+    // Two layers of 2 x 2 pages of 2 x 2 texels: slot 7 is layer 1, cell (1, 1).
+    pool = gl.createTexture();
+    if (!pool) throw Error("Cannot allocate the probe page pool");
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, pool);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R32UI, 4, 4, 2);
+    poolBytes = 4 * 4 * 2 * 4;
+    ledger?.account(poolBytes);
+    // Page (1, 0) of the level, page-local texel (1, 0).
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 3, 2, 1, 1, 1, 1, gl.RED_INTEGER, gl.UNSIGNED_INT,
+      new Uint32Array([0xc7800000 ^ 0x7f800000]));
+    gl.activeTexture(gl.TEXTURE2);
+    table = createTexture(gl, gl.R32UI, 2, 2);
+    ledger?.account(16);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, 0, 1, 1, gl.RED_INTEGER, gl.UNSIGNED_INT,
+      new Uint32Array([7 | 1 << 15 | 1 << 24]));
+    gl.useProgram(shader.p);
+    gl.uniform1i(shader.u_pool, 0);
+    gl.uniform1i(shader.u_lut, 1);
+    gl.uniform1i(shader.u_pt, 2);
+    gl.uniform2f(shader.u_ramp, -65536.015625, 12416);
+    gl.uniform3i(shader.u_pool_geometry, 1, 1, 1);
+    gl.uniform1i(shader.u_levels, 1);
+    gl.uniform1i(shader.u_fixed_level, -1);
+    // The anchor texel (2, 0) of a 4 x 2 level; q = (1.5, .5) is its texel (3, 0).
+    gl.uniform4iv(shader.u_level_anchor, new Int32Array([2, 0, 4, 2]));
+    gl.uniform4fv(shader.u_level_map, new Float32Array([0, 0, 1, 1]));
+    gl.uniform4iv(shader.u_level_window, new Int32Array([0, 0, 0, 0]));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const pixel = new Uint8Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    const error = gl.getError();
+    if (error !== gl.NO_ERROR || !expected.every((v, i) => pixel[i] === v)) {
+      throw Error("TEXTURE_2D_ARRAY page lookup readback failed (GL " + error + ", RGBA " + pixel + ")");
+    }
+  } finally {
+    if (shader) gl.deleteProgram(shader.p);
+    if (pool) { gl.deleteTexture(pool); ledger?.account(-poolBytes); }
+    if (table) { gl.deleteTexture(table); ledger?.account(-16); }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, table2);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, array);
+  }
 }
 
 export function createTexture(gl, internalFormat, width, height) {

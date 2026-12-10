@@ -1,0 +1,513 @@
+// Manifest v4 (the GPU virtual page pool) on the direct renderer and the MapLibre renderer:
+// the wire codec, the command executor, strip routing into page slots, exact byte accounting,
+// the one-draw scene pass and failure recovery. Pixel output is proven in SwiftShader by
+// js/tests/paged_sampling.test.mjs; the Rust side of every command by rg-sim's page_pool_tests.
+// Run: node --test js/tests/paged_manifest.test.mjs
+import assert from "node:assert/strict";
+import test, { describe } from "node:test";
+
+import {
+  GpuAllocationError, GpuLedger, INSTANCE_BUFFER_BYTES, LUT_BYTES, ManifestSequenceError, NativeRenderer,
+  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, createTexture,
+  manifestVersion, pageTableBytes, poolBytes, poolCommand, poolGeometry, sceneGeometryBytes,
+} from "../host/gl_native.js";
+import { readV4 } from "../host/gl/manifest_codec.js";
+import { GLStateGuard, LAYER_PAGED_DATA_SHADER, SharedTileRenderer } from "../maplibre/internals.js";
+import { gpu } from "./gl_mock.mjs";
+import { MockWebGL2, buildManifest, v3Wrap } from "./maplibre_harness.mjs";
+import { PT_VALID, PagedFixture, V4, encodeR32ui, encodeV4, takeSeq } from "./paged_harness.mjs";
+
+const CAPS = { maxTextureSize: 8192, maxArrayTextureLayers: 2048, gpuBudgetBytes: 1 << 26, tested: true, reason: null, pagedNative: true };
+const FIXED = LUT_BYTES + INSTANCE_BUFFER_BYTES;
+const WORLD = 2 * Math.PI * 6378137;
+
+// A 64 x 64 gradient in 32-texel tiles over a 32 x 32 overview, cut into 16-texel pages: page
+// boundaries fall inside every tile, and four fine tiles share no page. One texel is nodata.
+const value = (x, y) => (x === 21 && y === 37 ? null : 1 + x + 64 * y);
+const levels = () => [
+  { ifd: 0, dims: [64, 64], tile: [32, 32], value },
+  { ifd: 1, dims: [32, 32], tile: [64, 64], value: (x, y) => 10000 + x + 32 * y },
+];
+const fixture = (options = {}) => new PagedFixture({ levels: levels(), pageLog2: 4, atlasLog2: 1, origin: [1000, 2000], res: 10, ...options });
+
+function direct(gl = new MockWebGL2(), options = {}) {
+  const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), CAPS, new GpuLedger(),
+    { programs: false, pagedNative: true, ...options });
+  r.layer("src", "b0", false);
+  r.style(0, 1, false, new Uint8Array(1024), false);
+  return r;
+}
+
+// What the mock context holds: every live buffer and texture (array textures count their layers).
+const glBytes = (gl) => gl.objects.filter((o) => gl.alive(o))
+  .reduce((sum, o) => sum + (o.type === "Buffer" ? o.bytes ?? 0 : o.type === "Texture" ? (o.w ?? 0) * (o.h ?? 0) * (o.depth ?? 1) * 4 : 0), 0);
+const liveObjects = (gl) => gl.objects.filter((o) => gl.alive(o) && ["Texture", "Buffer", "VertexArray", "Framebuffer"].includes(o.type));
+
+// Rust's byte model (rg-exec page_residency.rs): pool texStorage3D + page table + scene mesh.
+function assertExactBytes(r, f, scene = true) {
+  const mesh = scene ? sceneGeometryBytes(r.paged.vertices.length / 6, r.paged.indices.length) : 0;
+  assert.equal(r.bytes, f.poolBytes + f.tableBytes + mesh, "pool + page table + scene mesh, to the byte");
+  assert.equal(r.fixedGpuBytes(), FIXED, "everything else is fixed");
+  assert.equal(r.gpuBytes, glBytes(r.gl), "the ledger counts exactly what GL holds");
+}
+
+// The host's page-table mirror and pool texels against the fixture, for every page and texel.
+function assertLockstep(r, f) {
+  const pool = r.pool, g = pool.geometry;
+  f.levels.forEach((level, l) => {
+    const size = 1 << g.pageLog2;
+    for (let py = 0; py * size < level.dims[1]; py++) {
+      for (let px = 0; px * size < level.dims[0]; px++) {
+        assert.equal(pool.mirror[pool.texel(l, px, py)], f.entry(l, px, py), `page table entry of level ${l} page ${px},${py}`);
+      }
+    }
+    for (let y = 0; y < level.dims[1]; y++) {
+      for (let x = 0; x < level.dims[0]; x++) {
+        const state = f.texel(l, x, y), at = pool.locate(level.ifd, x, y);
+        if (state === "absent") { assert.equal(at, null, `texel ${x},${y} of level ${l} is not resident`); continue; }
+        assert.deepEqual(at, f.poolTexel(l, x, y), `pool address of texel ${x},${y} of level ${l}`);
+        const word = pool.tex.image[(at[2] * pool.tex.h + at[1]) * pool.tex.w + at[0]];
+        assert.equal(word, encodeR32ui(level.value(x, y)), `pool word of texel ${x},${y} of level ${l}`);
+      }
+    }
+  });
+}
+
+// Stream every tile of level l in strips of `rows` rows.
+function stream(r, f, l, rows = Infinity, check = null) {
+  for (const [tx, ty] of f.tiles(l)) {
+    const h = f.tileRect(l, tx, ty)[3] - f.tileRect(l, tx, ty)[1];
+    for (let start = 0; start < h; start += Math.min(rows, h)) {
+      r.upload(...f.strip(l, tx, ty, start, rows));
+      check?.();
+    }
+  }
+}
+
+describe("wire codec", () => {
+  test("readV4 round-trips a manifest and refuses stale, truncated or foreign blobs", () => {
+    const f = fixture(), bytes = f.manifest(), plan = readV4(bytes, 0);
+    assert.equal(manifestVersion(bytes), 4);
+    assert.equal(manifestVersion(v3Wrap(1, [], buildManifest([]))), 3);
+    assert.equal(manifestVersion(new Uint8Array(8)), 0);
+    assert.deepEqual(poolCommand(bytes), f.poolCommand());
+    assert.equal(poolCommand(f.update([])), null, "a manifest that keeps the pool names none");
+    assert.deepEqual(plan.commands[0], f.poolCommand());
+    assert.deepEqual(poolGeometry(plan.commands[0]), { pageLog2: 4, atlasLog2: 1, rgba: false, layers: f.layers,
+      sideLog2: f.sideLog2, colsLog2: 1, rows: 1 });
+    assert.equal(plan.rowStreaming, true);
+    assert.equal(plan.rgba, false);
+    const scene = plan.scenes[0], sent = f.scene();
+    assert.deepEqual(scene.origin, [1000, 2000]);
+    assert.deepEqual(scene.size, [64, 64]);
+    assert.deepEqual(scene.levels.map((l) => [l.ifd, l.dims, l.window, l.tile, l.scale]),
+      [[0, [64, 64], 0, [32, 32], [1, 1]], [1, [32, 32], 1, [64, 64], [0.5, 0.5]]]);
+    assert.deepEqual(scene.vertices, sent.vertices);
+    assert.deepEqual(scene.indices, sent.indices);
+    assert.throws(() => readV4(bytes, plan.seq), ManifestSequenceError);
+    assert.throws(() => readV4(bytes.subarray(0, bytes.length - 2), 0), /length differs/);
+    assert.throws(() => readV4(bytes.subarray(0, 40), 0), /Truncated/);
+    assert.throws(() => readV4(v3Wrap(9, [], buildManifest([])), 0), /Not a Manifest v4/);
+  });
+});
+
+describe("direct executor", () => {
+  test("POOL, WIN and MAP allocate exactly what Rust's ledger charges; strips land in the slots their pages map to", () => {
+    const r = direct(), gl = r.gl, f = fixture();
+    r.manifest(f.manifest());
+    assert.equal(r.pagedView, true);
+    assert.equal(r.tiles.size, 0, "a paged view has no per-tile textures");
+    assertExactBytes(r, f);
+    assert.deepEqual([r.pool.tex.w, r.pool.tex.h, r.pool.tex.depth], [32, 32, f.layers], "2 x 2 pages of 16 texels per layer");
+    assert.equal(f.layers, Math.ceil((16 + 4) / 4));
+    assertLockstep(r, f);
+    // The root first, then the fine level in 5-row strips: after every strip the mirror, the
+    // row frontiers and every resident texel agree with the reference.
+    stream(r, f, 1);
+    assertLockstep(r, f);
+    stream(r, f, 0, 5, () => assertLockstep(r, f));
+    for (const [key, page] of f.mapped) assert.equal(page.ready, page.rows, key + " is complete");
+    assertExactBytes(r, f);
+    const stats = r.pagedStats;
+    assert.equal(stats.divergences, 0);
+    assert.equal(stats.maps, 20);
+    assert.equal(stats.segmentsSkipped, 0);
+    assert.deepEqual(stats.pool, { pageSize: 16, atlas: 2, layers: f.layers, slots: 4 * f.layers, used: 20, parked: 0, rgba: false });
+    assert.deepEqual(stats.pageTable, { windows: 2, bytes: f.tableBytes });
+    assert.deepEqual(gl.violations, [], "no upload saw dirty unpack state");
+    assert.deepEqual(Object.values(gl.s.pixel).slice(1, 4), [0, 0, 0], "the strip segmentation left the unpack state at its defaults");
+  });
+
+  test("the page table reaches the GPU once per frame: only the rows that changed, never per strip", () => {
+    const r = direct(), gl = r.gl, f = fixture();
+    r.manifest(f.manifest());
+    const tableUploads = () => gl.uploads.filter((u) => u.texture === r.pool.table);
+    assert.equal(tableUploads().length, 0, "installing a manifest uploads no page table");
+    const first = r.flushPages();
+    assert.ok(first > 0 && first <= f.tableBytes);
+    assert.equal(tableUploads().length, 2, "one upload per dirty window");
+    assert.equal(r.flushPages(), 0, "nothing changed: nothing uploaded");
+    stream(r, f, 0, 8);
+    assert.equal(tableUploads().length, 2, "strips only dirty the mirror");
+    assert.ok(r.flushPages() > 0);
+    assert.equal(tableUploads().length, 3, "the fine window, once");
+    assert.equal(r.pagedStats.ptFlushes, 2);
+  });
+
+  test("UNMAP parks a page, a warm MAP brings its rows back without an upload, EVICT frees the slot", () => {
+    const r = direct(), f = fixture();
+    r.manifest(f.manifest());
+    stream(r, f, 1);
+    stream(r, f, 0);
+    const pool = r.pool, slot = f.mapped.get("0/1/2").slot, uploads = r.gl.uploads.length;
+    r.manifest(f.update([[V4.UNMAP, 0, 1, 2, 0]]));
+    assert.equal(pool.mirror[pool.texel(0, 1, 2)], 0, "the entry is cleared");
+    assert.equal(pool.locate(0, 20, 40), null, "a parked page is not addressable");
+    assert.deepEqual([pool.used, pool.parked], [20, 1], "it keeps its slot");
+    assert.equal(r.lookup(1000 + 205, 2000 - 405).ifd, 1, "its fragments fall back to the root level");
+    r.manifest(f.update([[V4.MAP, 0, 1, 2, slot | 16 << 16]]));
+    assert.equal(pool.mirror[pool.texel(0, 1, 2)], (slot | 16 << 15 | PT_VALID) >>> 0, "the warm map carries its rows");
+    assert.equal(r.gl.uploads.length, uploads, "no texel was uploaded again");
+    assert.equal(r.pagedStats.warmMaps, 1);
+    assertLockstep(r, f);
+    r.manifest(f.update([[V4.EVICT, slot]]));
+    f.mapped.delete("0/1/2");
+    assert.deepEqual([pool.used, pool.parked], [19, 0]);
+    assertLockstep(r, f);
+    // The page is mapped cold again: its tile streams once more, and only the segments of the
+    // incomplete page are written (the tile's three complete pages are skipped).
+    r.manifest(f.update([[V4.MAP, 0, 1, 2, slot]]));
+    f.mapped.set("0/1/2", { slot, ready: 0, rows: 16 });
+    const skipped = r.pagedStats.segmentsSkipped, written = r.gl.uploads.length;
+    assert.equal(r.upload(...f.strip(0, 0, 1, 0, 32)), true);
+    assert.equal(r.pagedStats.segmentsSkipped - skipped, 3);
+    assert.equal(r.gl.uploads.length - written, 1, "one segment, into the page's slot");
+    assert.equal(r.upload(...f.strip(0, 0, 1, 0, 32)), false, "a replayed strip writes nothing");
+    assertLockstep(r, f);
+    assert.equal(r.pagedStats.divergences, 0);
+    assertExactBytes(r, f);
+  });
+
+  test("commands naming what the pool does not hold are divergences; rows it does not hold are refused", () => {
+    const r = direct(), f = fixture();
+    r.manifest(f.manifest({ mapLevels: [1] }));
+    r.manifest(f.update([[V4.EVICT, 9], [V4.UNMAP, 0, 0, 0, 0], [V4.COMMIT, 0]]));
+    assert.equal(r.pagedStats.divergences, 3, "an empty slot, an unmapped page and an incomplete page");
+    assert.equal(r.pool.used, 4);
+    // A warm map may never promise rows the host lacks: unwritten texels would be shown.
+    assert.throws(() => r.manifest(f.update([[V4.MAP, 0, 0, 0, 7 | 4 << 16]])), /resumes 4 rows/);
+    assert.equal(r.takeResidencyLost(), true, "the failed manifest left nothing behind");
+    assert.equal(r.takeResidencyLost(), false);
+    assert.equal(r.holdsResidency, false);
+    assert.equal(r.gpuBytes, FIXED);
+    assert.deepEqual(liveObjects(r.gl).length, 2, "only the LUT and the origin buffer remain");
+  });
+
+  test("a moved window re-addresses its level; WIN_FREE, DROP_PAGES and CLEAR_LAYER free pages but keep the pool", () => {
+    const r = direct(), f = fixture();
+    r.manifest(f.manifest({ mapLevels: [1] }));
+    stream(r, f, 1);
+    const pool = r.pool, before = r.gpuBytes;
+    // The fine window moves to page (1, 1): pages outside [1, 1 + side) are no longer addressable.
+    r.manifest(f.update([[V4.WIN, 0 | 0 << 16, 0, 1, 1], [V4.MAP, 0, 1, 1, 8]]));
+    assert.equal(r.pagedStats.windowMoves, 1);
+    assert.deepEqual(pool.windows[0], { group: 0, ifd: 0, ox: 1, oy: 1 });
+    assert.equal(pool.mirror[pool.texel(0, 1, 1)], (8 | PT_VALID) >>> 0);
+    assert.deepEqual(Array.from(r.paged.uniforms.window.subarray(0, 4)), [0, 0, 1, 1], "the shader's range check follows the window");
+    assert.throws(() => r.manifest(f.update([[V4.MAP, 0, 0, 0, 9]])), /outside its window/);
+    assert.equal(r.takeResidencyLost(), true);
+
+    const s = direct(), g = fixture();
+    s.manifest(g.manifest());
+    stream(s, g, 1);
+    const bytes = s.gpuBytes;
+    // The fine level loses its window: its scene record names none.
+    g.levels[0].window = -1;
+    s.manifest(g.update([[V4.WIN_FREE, 0]]));
+    assert.equal(s.pool.windows[0], null);
+    assert.deepEqual([s.pool.used, s.pool.parked], [20, 16], "the level's pages are parked, not freed");
+    assert.deepEqual(Array.from(s.paged.uniforms.window.subarray(0, 4)), [-1, 0, 0, 0], "a level without a window resolves nothing");
+    g.levels[0].window = 0;
+    s.manifest(encodeV4({ seq: takeSeq(), commands: [[V4.DROP_PAGES], ...g.windowCommands()], scene: g.scene() }));
+    assert.equal(s.pool.used, 0);
+    assert.equal(s.gpuBytes, bytes, "DROP_PAGES keeps the pool, the page table and the mesh");
+    assert.ok(s.paged);
+    s.manifest(encodeV4({ seq: takeSeq(), commands: [[V4.CLEAR_LAYER]] }));
+    assert.equal(s.paged, null, "CLEAR_LAYER drops the scene mesh");
+    assert.equal(s.gpuBytes, FIXED + g.poolBytes + g.tableBytes, "and keeps the pool unless POOL follows");
+    assert.equal(s.drawsData, false);
+    assert.ok(before > 0);
+  });
+
+  test("a POOL re-init deletes before it allocates: the peak is max(old, new), never their sum", () => {
+    const r = direct(), small = fixture({ atlasLog2: 0 }), big = fixture({ pageLog2: 5, atlasLog2: 0 });
+    r.manifest(small.manifest());
+    const first = r.gpuBytes;
+    r.manifest(big.manifest());
+    assertExactBytes(r, big);
+    assert.equal(r.pagedStats.pools, 2);
+    assert.equal(r.peakGpuBytes, Math.max(first, r.gpuBytes), "the old pool was gone before the new one was allocated");
+    assert.equal(liveObjects(r.gl).filter((o) => o.type === "Texture").length, 3, "the pool, the page table and the LUT");
+  });
+
+  test("leaving the paged path (a Manifest v3 CLEAR_LAYER), clear() and dispose() leave nothing paged behind", () => {
+    const r = direct(), gl = r.gl, f = fixture();
+    r.manifest(f.manifest());
+    stream(r, f, 1);
+    // A mosaic takes over: the ledger emits CLEAR_LAYER in a Manifest v3 and counts no pool from then on.
+    r.layer("mosaic", "b0", false);
+    r.setScenes(["a"]);
+    r.manifest(v3Wrap(takeSeq(), [[6, 0, 0, 0, 0]], Uint8Array.from(new Uint8Array(new Uint32Array([0x52474d32, 3, 0, 8, 0, 0, 0, 0]).buffer))));
+    assert.equal(r.pagedView, false);
+    assert.equal(r.gpuBytes, FIXED);
+    assert.equal(r.pagedStats.divergences, 0, "the CLEAR_LAYER, not a heal, released the pool");
+    // Back to a paged single view: the next Manifest v4 starts with POOL.
+    r.setScenes(null);
+    r.layer("src", "b0", false);
+    const g = fixture();
+    r.manifest(g.manifest());
+    assertExactBytes(r, g);
+    r.clear();
+    assert.equal(r.gpuBytes, FIXED);
+    assert.equal(r.holdsResidency, false);
+    r.manifest(fixture().manifest());
+    r.dispose();
+    assert.equal(r.gpuBytes, 0);
+    assert.deepEqual(liveObjects(gl), [], "every texture, buffer, vertex array and framebuffer is deleted");
+    assert.deepEqual(gl.violations, []);
+  });
+
+  test("a renderer without pagedNative refuses Manifest v4 before touching anything", () => {
+    const gl = new MockWebGL2(), r = direct(gl, { pagedNative: false });
+    assert.throws(() => r.manifest(fixture().manifest()), /not created with pagedNative/);
+    assert.equal(r.takeResidencyLost(), false, "nothing changed: the ledger may roll the manifest back");
+    assert.equal(r.gpuBytes, FIXED);
+    assert.throws(() => new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h),
+      { ...CAPS, pagedNative: false, pagedReason: "MAX_ARRAY_TEXTURE_LAYERS below 256" }, new GpuLedger(), { programs: false, pagedNative: true }),
+    /pagedNative is unavailable: MAX_ARRAY_TEXTURE_LAYERS below 256/);
+  });
+
+  test("a failed pool allocation is a GpuAllocationError that leaves the renderer and its ledger empty", () => {
+    const r = direct(), gl = r.gl, f = fixture();
+    gl.createTexture = () => null;
+    assert.throws(() => r.manifest(f.manifest()), GpuAllocationError);
+    assert.equal(r.takeResidencyLost(), true);
+    assert.equal(r.gpuBytes, FIXED);
+    assert.equal(r.holdsResidency, false);
+  });
+
+  test("lookup() resolves a point like a fragment: finest arrived level, authoritative nodata, root fallback", () => {
+    const r = direct(), f = fixture();
+    r.manifest(f.manifest());
+    const at = (x, y) => r.lookup(1000 + (x + 0.5) * 10, 2000 - (y + 0.5) * 10);
+    assert.equal(at(5, 5), null, "nothing resident");
+    stream(r, f, 1);
+    assert.deepEqual(at(5, 5), { value: 10000 + 2 + 32 * 2, valid: true, ifd: 1, tx: 0, ty: 0, col: 2, row: 2 });
+    r.upload(...f.strip(0, 0, 0, 0, 8));
+    r.upload(...f.strip(0, 1, 0, 0, 8));
+    assert.equal(at(5, 5).ifd, 0, "rows above the frontier come from the fine level");
+    assert.equal(at(5, 5).value, value(5, 5));
+    assert.equal(at(5, 9).ifd, 1, "rows below it from the root");
+    stream(r, f, 0);
+    assert.deepEqual(at(21, 37), { value: NaN, valid: false, ifd: 0, tx: 0, ty: 1, col: 21, row: 5 }, "nodata does not fall through to the overview");
+    assert.deepEqual(at(63, 63), { value: value(63, 63), valid: true, ifd: 0, tx: 1, ty: 1, col: 31, row: 31 });
+    assert.equal(r.lookup(1000 - 5, 2000 - 5), null, "outside the scene");
+    assert.equal(r.cpuBytes, r.paged.mesh.byteLength + r.paged.vertices.byteLength + r.paged.indices.byteLength,
+      "no CPU copy of the texels is kept");
+  });
+});
+
+describe("one draw per frame", () => {
+  // The standalone renderer on the worker tests' mock: draw calls, instances and GL calls.
+  const PAGED = { pagedNative: true };
+  function standalone() {
+    const g = gpu(), gl = g.gl;
+    const caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), PAGED);
+    const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), caps, undefined, PAGED);
+    r.layer("src", "b0", false);
+    r.style(0, 20000, true, new Uint8Array(1024), false);
+    return { g, r, caps };
+  }
+
+  test("the capability probe verifies the page-table and atlas addressing with production shader code", () => {
+    const { caps } = standalone();
+    assert.equal(caps.reason, null);
+    assert.equal(caps.pagedNative, true);
+    assert.equal(caps.maxArrayTextureLayers, 2048);
+    // A driver that mis-addresses the array layer fails the paged probe only: the per-tile path stays usable.
+    const broken = NativeRenderer.capabilities(gpu({ atlas: true }).gl, {}, new GpuLedger(), PAGED);
+    assert.equal(broken.reason, null);
+    assert.equal(broken.tested, true);
+    assert.equal(broken.pagedNative, false);
+    assert.match(broken.pagedReason, /TEXTURE_2D_ARRAY page lookup readback failed/);
+    const few = NativeRenderer.capabilities(gpu({ layers: 128 }).gl, {}, new GpuLedger(), PAGED);
+    assert.equal(few.pagedNative, false);
+    assert.match(few.pagedReason, /MAX_ARRAY_TEXTURE_LAYERS below 256/);
+  });
+
+  test("a host that did not ask for the pool runs the probe it always ran", () => {
+    const asked = gpu(), plain = gpu();
+    NativeRenderer.capabilities(asked.gl, {}, new GpuLedger(), PAGED);
+    const caps = NativeRenderer.capabilities(plain.gl, {}, new GpuLedger());
+    assert.equal(caps.pagedNative, false);
+    assert.equal(caps.pagedReason, null);
+    assert.equal(plain.reads, 1, "one readback: the decode and LUT probe");
+    assert.equal(plain.calls.texStorage3D ?? 0, 0);
+    assert.ok(asked.reads > plain.reads && asked.glCalls > plain.glCalls);
+    // Asking for the pool on capabilities probed without it is an error, not a silent per-tile path.
+    assert.throws(() => new NativeRenderer(plain.gl, (f, w, h) => createTexture(plain.gl, f, w, h), caps, undefined, PAGED),
+      /pagedNative is unavailable/);
+  });
+
+  // SwiftShader, ANGLE and FXC inline every call: a second call site of the sampler is a
+  // second copy of it in the compiled fragment (measured: 915 ms against 178 ms to the first
+  // SwiftShader frame). The centre, footprint and hillshade samples each loop over one site.
+  test("the paged shaders hold one copy of each sampler", () => {
+    const body = (source, signature) => {
+      const start = source.indexOf(signature);
+      assert.ok(start >= 0, signature);
+      let depth = 0, i = source.indexOf("{", start);
+      for (const open = i; i < source.length; i++) {
+        if (source[i] === "{") depth++;
+        else if (source[i] === "}" && --depth === 0) return source.slice(open, i + 1);
+      }
+      assert.fail("unterminated " + signature);
+    };
+    const calls = (text, name) => text.match(new RegExp("\\b" + name + "\\(", "g"))?.length ?? 0;
+    assert.equal(calls(body(PAGED_SAMPLING_GLSL, "float levelValue("), "bilinear"), 1);
+    assert.equal(calls(body(PAGED_SAMPLING_GLSL, "vec2 bilinear("), "tap"), 1);
+    assert.equal(calls(body(PAGED_SAMPLING_GLSL, "vec2 bilinear("), "entryFor"), 1);
+    assert.equal(calls(body(PAGED_RGBA_SAMPLING_GLSL, "vec3 bilinear("), "tap"), 1);
+    assert.equal(calls(body(LAYER_PAGED_DATA_SHADER, "float relief("), "centerValue"), 1);
+    assert.equal(calls(body(LAYER_PAGED_DATA_SHADER, "void main("), "levelValue"), 1);
+  });
+
+  test("the probe leaks no GL object or byte", () => {
+    const g = gpu(), ledger = new GpuLedger();
+    NativeRenderer.capabilities(g.gl, {}, ledger, PAGED);
+    assert.equal(ledger.bytes, 0);
+    assert.equal(g.bytes, 0);
+    assert.equal(g.live.size, 0);
+  });
+
+  test("a four-tile, two-level view is one data-pass draw, whatever the tiles, levels and world copies", () => {
+    const { g, r } = standalone(), f = fixture({ origin: [-320, 320] });
+    const probed = g.segments;
+    r.manifest(f.manifest());
+    stream(r, f, 1);
+    stream(r, f, 0, 8);
+    r.commit(64, 64);
+    const frame = (bounds) => {
+      const before = { draws: g.draws, calls: g.glCalls, instances: g.instances };
+      const out = r.draw(bounds, 64, 64, false);
+      return { draws: g.draws - before.draws, calls: g.glCalls - before.calls, instances: g.instances - before.instances,
+        frame: { ...out } };
+    };
+    const one = frame([-320, -320, 320, 320]);
+    assert.deepEqual([one.draws, one.instances, one.frame.draws, one.frame.scenesDrawn], [1, 1, 1, 1]);
+    // Zoomed out over three worlds: still one draw, one instance per copy.
+    const wide = frame([-1.5 * WORLD, -0.5 * WORLD, 1.5 * WORLD, 0.5 * WORLD]);
+    assert.deepEqual([wide.draws, wide.instances], [1, 3]);
+    // A steady frame re-sends no scene or style uniform and uploads no page table.
+    const steady = frame([-320, -320, 320, 320]);
+    assert.equal(steady.draws, 1);
+    assert.ok(steady.calls <= 25, `a steady single-view frame costs ${steady.calls} GL calls`);
+    assert.equal(r.pagedStats.divergences, 0);
+    // The texture objects: the pool, the page table and the LUT.
+    assert.equal([...g.live].filter((o) => o.kind === "Texture").length, 3);
+    assert.equal(g.segments - probed, r.pagedStats.stripSegments - r.pagedStats.segmentsSkipped, "one texSubImage3D per segment written");
+    r.dispose();
+    assert.equal(g.bytes, 0);
+    assert.equal(g.live.size, 0, "dispose deletes every GL object");
+  });
+
+  test("the pan cache follows the pool: a strip, a page-table change or a new mesh re-shades, a steady pan does not", () => {
+    const g = gpu(), gl = g.gl, caps = NativeRenderer.capabilities(gl, {}, new GpuLedger(), PAGED);
+    const r = new NativeRenderer(gl, (f, w, h) => createTexture(gl, f, w, h), caps, undefined, { pagedNative: true, panCache: true });
+    r.layer("src", "b0", false);
+    r.style(0, 20000, true, new Uint8Array(1024), false);
+    const f = fixture({ origin: [-320, 320] });
+    r.manifest(f.manifest());
+    stream(r, f, 1);
+    r.upload(...f.strip(0, 0, 0, 0, 32));
+    r.commit(64, 64);
+    assert.ok(r.panCacheBytes > 0, "a settled paged view reserves the ring");
+    assert.equal(r.draw([-320, -320, 320, 320], 64, 64, false).kind, "full");
+    assert.equal(r.draw([-310, -320, 330, 320], 64, 64, false).kind, "pan", "a one-pixel pan shifts the ring");
+    const signature = r.pan.signature;
+    r.upload(...f.strip(0, 1, 0, 0, 32));
+    assert.equal(r.pan.valid, false, "new texels invalidate the ring");
+    assert.equal(r.draw([-310, -320, 330, 320], 64, 64, false).kind, "full");
+    assert.notEqual(r.pan.signature, signature, "the signature carries the pool's version");
+    r.manifest(f.update([[V4.UNMAP, 0, 0, 0, 0]]));
+    assert.equal(r.pan.valid, false, "a page-table change invalidates the ring");
+    r.dispose();
+    assert.equal(g.live.size, 0);
+  });
+});
+
+describe("MapLibre renderer", () => {
+  const frame = (opacity = 1) => {
+    const u64 = new Float64Array(16);
+    u64[0] = u64[5] = 1 / 1000; u64[10] = u64[15] = 1;
+    return { u64, u32: Float32Array.from(u64), center: [1320, 1680], x0: -Infinity, x1: Infinity, opacity,
+      hillshade: { enabled: false, strength: 0, exaggeration: 1 }, light: [0, 0, 1], showMesh: false, maxCopies: 4 };
+  };
+
+  test("a paged view draws once under MapLibre's blend state and restores every binding it touched", () => {
+    const gl = new MockWebGL2(), guard = new GLStateGuard(gl);
+    const r = guard.run(() => new SharedTileRenderer(gl, CAPS, new GpuLedger(), { pagedNative: true }));
+    const f = fixture(), manifest = f.manifest();
+    assert.equal(SharedTileRenderer.wireBytes({ op: "manifest", bytes: manifest }), manifest.byteLength);
+    assert.equal(SharedTileRenderer.cost({ op: "manifest", bytes: manifest }), manifest.byteLength + f.poolBytes + f.tableBytes,
+      "a POOL-bearing manifest is charged the pool it allocates");
+    const later = f.update([]);
+    assert.equal(SharedTileRenderer.cost({ op: "manifest", bytes: later }), later.byteLength);
+    const before = gl.state();
+    guard.save();
+    guard.prepareUploads();
+    r.apply({ op: "layer", sources: "src", expr: "b0", rgba: false });
+    r.apply({ op: "style", min: 0, max: 20000, bilinear: true, lut: new Uint8Array(1024), discrete: false });
+    r.apply({ op: "manifest", bytes: manifest });
+    for (const l of [1, 0]) for (const [tx, ty] of f.tiles(l)) {
+      const [desc, values] = f.strip(l, tx, ty);
+      r.apply({ op: "strip", desc, values });
+    }
+    assert.ok(r.flushPages() > 0);
+    guard.prepareDraw();
+    const stats = r.drawLayer(frame(0.5));
+    assert.deepEqual(guard.restore(true), [], "no state leaked");
+    assert.deepEqual(gl.state(), before);
+    assert.deepEqual([stats.draws, stats.instances, stats.scenesDrawn], [1, 1, 1]);
+    const draw = gl.draws.at(-1);
+    assert.equal(draw.pool, r.pool.tex);
+    assert.equal(draw.pageTable, r.pool.table);
+    assert.equal(draw.uniforms.u_opacity, 0.5);
+    assert.deepEqual([draw.uniforms.u_pool, draw.uniforms.u_lut, draw.uniforms.u_pt], [0, 1, 2]);
+    assert.deepEqual(draw.uniforms.u_pool_geometry, [4, 1, f.sideLog2]);
+    assert.equal(draw.uniforms.u_levels, 2);
+    assert.deepEqual(gl.violations, []);
+    assertLockstep(r, f);
+    guard.run(() => r.dispose());
+    assert.deepEqual(liveObjects(gl), []);
+    assert.equal(gl.objects.filter((o) => gl.alive(o) && o.type === "Program").length, 0);
+  });
+
+  test("the guard tracks TEXTURE_2D_ARRAY bindings and unit 2", () => {
+    const gl = new MockWebGL2(), guard = new GLStateGuard(gl);
+    assert.deepEqual(guard.units, [0, 1, 2]);
+    const foreign = gl.createTexture(), table = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, foreign);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, table);
+    guard.save();
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    assert.deepEqual(GLStateGuard.diff(gl, guard.saved), ["activeTexture", "textures[2]", "arrayTextures[0]"]);
+    assert.deepEqual(guard.restore(true), []);
+    assert.equal(gl.s.arrayTextures[0], foreign);
+    assert.equal(gl.s.textures[2], table);
+  });
+});

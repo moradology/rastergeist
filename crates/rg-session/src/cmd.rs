@@ -98,6 +98,13 @@ pub enum Reply {
     /// (`false`: a tile-mutating host event or newer view had already retired it, so the
     /// host should fall back to [`Cmd::ClearNativeResidency`]).
     ManifestAck(bool),
+    /// The residency ledger's side of the page pool, for telemetry and for
+    /// host-side parity checks: `[gpu_bytes, pool_bytes, page_table_bytes,
+    /// resident, mapped, complete, truncated, streaming, overflows]`.
+    /// `gpu_bytes` is every byte the ledger believes the host holds (fixed
+    /// bytes, per-tile textures and meshes, pool, page table, scene mesh): it
+    /// equals the host's GL ledger whenever the two agree.
+    PagePoolStats([u64; 9]),
     /// Draw constraints of the last published mosaic manifest as bit flags:
     /// [`MOSAIC_NEEDS_DRAW_FLOOR`] and [`MOSAIC_COARSE_PREVIEW`].
     MosaicDrawFlags(Option<u32>),
@@ -256,7 +263,20 @@ pub enum Cmd {
     SetNativeResidencyCap(u64),
     /// The host's `MAX_TEXTURE_SIZE` (0: unbounded): the ledger skips oversized underlays itself.
     SetNativeMaxTextureSize(u32),
-    /// The host could not install Manifest v3 `seq`; the ledger rolls back exactly
+    /// The host's device limits (0: unknown): `MAX_TEXTURE_SIZE` and
+    /// `MAX_ARRAY_TEXTURE_LAYERS`. They shape the page pool of the paged native path.
+    SetGpuLimits {
+        max_texture_size: u32,
+        max_array_layers: u32,
+    },
+    /// Opt single views in to (or out of) the GPU virtual page pool and Manifest v4
+    /// (`Config::paged_native`). `page_size` forces the pool's page size in texels
+    /// (a power of two in `8..=256`); 0 lets the ledger choose.
+    SetPagedNative {
+        on: bool,
+        page_size: u32,
+    },
+    /// The host could not install manifest `seq` (v3 or v4); the ledger rolls back exactly
     /// its delta and the query planned around it is cancelled. Answered by [`Reply::ManifestAck`].
     ManifestFailed {
         seq: u32,
@@ -338,6 +358,8 @@ pub enum Cmd {
     },
     /// Incremental-pan counters (see [`Reply::ResidentStats`]).
     ResidentStats(QueryId),
+    /// The ledger's page-pool counters and total GPU bytes (see [`Reply::PagePoolStats`]).
+    PagePoolStats,
     /// Draw constraints of the last published mosaic manifest (see
     /// [`Reply::MosaicDrawFlags`]). [`MOSAIC_NEEDS_DRAW_FLOOR`]: some tile is
     /// omitted, or may be cancelled, only by a proof padded in planned camera

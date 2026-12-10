@@ -827,7 +827,16 @@ fn config_commands_and_palette() {
         Cmd::SetNativeFixedGpuBytes(u64::MAX),
         Cmd::SetNativeResidencyCap(7),
         Cmd::SetNativeMaxTextureSize(16384),
+        Cmd::SetGpuLimits {
+            max_texture_size: 8192,
+            max_array_layers: 2048,
+        },
+        Cmd::SetPagedNative {
+            on: true,
+            page_size: 128,
+        },
         Cmd::ManifestFailed { seq: u32::MAX },
+        Cmd::PagePoolStats,
         Cmd::ClearNativeResidency,
         Cmd::ResidentStats(QueryId(6)),
         Cmd::SupplyResidentAnalytics {

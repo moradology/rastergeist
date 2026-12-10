@@ -40,8 +40,13 @@ impl MeshVertex {
 pub struct GeometryKey(u32);
 
 impl GeometryKey {
+    /// The key as the manifest carries it.
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
     /// FNV-1a over the wire representation of the geometry.
-    fn of(origin: Point, vertices: &[MeshVertex], indices: &[u16]) -> Self {
+    pub(crate) fn of(origin: Point, vertices: &[MeshVertex], indices: &[u16]) -> Self {
         let mut hash = 0x811c9dc5u32;
         for byte in origin
             .iter()

@@ -6,11 +6,13 @@
 // as ordered ops. The host executes them with the same NativeRenderer code that runs
 // standalone, so there is nothing here to mirror, budget or fingerprint.
 //
-// Ordering is carried by the monotonic v3 sequence number inside each manifest.
+// Ordering is carried by the monotonic sequence number inside each manifest. A paged
+// engine's single views arrive as Manifest v4 (the page-pool command stream) and are
+// forwarded the same way: the pool and its page table live in the host's context.
 
 import { PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
+import { V3_COMMAND_WORDS, V3_HEADER_WORDS, V4_FLAG_ROW_STREAMING, manifestVersion } from "./gl/manifest_codec.js";
 
-const V3_HEADER_WORDS = 3, V3_COMMAND_WORDS = 5;
 const copy = (view) => view.slice();
 
 // Forwards renderer calls to `sink.op(op, transfer, bytes)`. It implements the
@@ -26,7 +28,7 @@ export class RelayForwarder {
     this.rowStreaming = false;
     this.cells = undefined;
     this.panCacheBytes = 0;
-    this.frame = { labels: [], flashing: false, draws: 0, instances: 0 };
+    this.frame = { labels: [], flashing: false, draws: 0, instances: 0, scenesDrawn: 0 };
   }
 
   panTelemetry() { return { ...PAN_TELEMETRY_IDLE }; }
@@ -52,10 +54,16 @@ export class RelayForwarder {
 
   *manifestSteps(bytes) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const geometry = 4 * (V3_HEADER_WORDS + V3_COMMAND_WORDS * dv.getUint32(8, true));
-    // Single-view geometry header: [count, cells, _, rowStreaming, ifd, ...].
-    this.cells = dv.getUint32(geometry + 4, true);
-    this.rowStreaming = !!dv.getUint32(geometry + 12, true);
+    if (manifestVersion(bytes) === 4) {
+      // Manifest v4 header: [magic, seq, flags, ...]; the scene (and its mesh cells) is the host's.
+      this.cells = undefined;
+      this.rowStreaming = Boolean(dv.getUint32(8, true) & V4_FLAG_ROW_STREAMING);
+    } else {
+      const geometry = 4 * (V3_HEADER_WORDS + V3_COMMAND_WORDS * dv.getUint32(8, true));
+      // Single-view geometry header: [count, cells, _, rowStreaming, ifd, ...].
+      this.cells = dv.getUint32(geometry + 4, true);
+      this.rowStreaming = !!dv.getUint32(geometry + 12, true);
+    }
     this.streaming = true;
     const blob = copy(bytes);
     this.sink.op({ op: "manifest", bytes: blob }, [blob.buffer], blob.byteLength);
