@@ -25,6 +25,7 @@ use rg_exec::{Config, ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry, PoolGeo
 use rg_expr::{Expr, Program};
 use rg_format::TiffCompression as Compression;
 use rg_plan::{Camera3857, InputBinding};
+use std::collections::BTreeSet;
 
 /// Bytes the model host holds outside the pool (its LUT and origin buffer).
 const FIXED: u64 = 1024 + 4096;
@@ -254,7 +255,7 @@ impl Host {
                         page_log2: a as u8,
                         atlas_log2: (a >> 8) as u8,
                         layers: b as u16,
-                        rgba: a >> 16 & 1 != 0,
+                        format: (a >> 16 & 1 != 0).into(),
                     };
                     let table = PageTableGeometry {
                         side_log2: c as u8,
@@ -1152,4 +1153,356 @@ fn invariant_9_frontier_matches_all_fetch_and_preserves_bytes() {
             "the witness must skip real lower-scene samples"
         );
     }
+}
+
+#[test]
+fn native_band_strips_cursor_and_analytics_match_cpu() {
+    use rg_core::{ByteOrder, SampleType};
+    use rg_kernel::{Frame, RowView};
+    for (sample, ty, nd) in [
+        (GeoTiffSample::U8, SampleType::Uint8, 255.0),
+        (GeoTiffSample::U16, SampleType::Uint16, 65535.5),
+        (GeoTiffSample::I16, SampleType::Int16, -32768.0),
+        (GeoTiffSample::F32, SampleType::Float32, 0.0),
+        (GeoTiffSample::U32, SampleType::Uint32, 16777217.0),
+    ] {
+        let width = 37;
+        let height = 31;
+        let nd_string = nd.to_string();
+        let spec = GeoTiffSpec {
+            width,
+            height,
+            bands: 1,
+            sample,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: Some(&nd_string),
+            bbox: [0., 0., 37., 31.],
+            epsg: 3857,
+        };
+        let mut raw = Vec::new();
+        let bpp = sample.byte_width();
+        for i in 0..(width * height) {
+            let bits = match sample {
+                GeoTiffSample::F32 => [
+                    -0f32,
+                    0.,
+                    f32::from_bits(1),
+                    f32::NAN,
+                    f32::INFINITY,
+                    -30.25,
+                    i as f32,
+                ][i as usize % 7]
+                    .to_bits(),
+                GeoTiffSample::U32 => [1 << 24, (1 << 24) + 1, u32::MAX, i][i as usize % 4],
+                _ => [0, 255, 65535, 32768, i][i as usize % 5],
+            };
+            raw.extend_from_slice(&bits.to_le_bytes()[..bpp]);
+        }
+        let bytes = write_geotiff_with_options(
+            &spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(16),
+                overviews: false,
+                ..Default::default()
+            },
+            |buf| buf.extend_from_slice(&raw),
+        )
+        .to_vec();
+        let mut engine = Engine::new(Config {
+            gpu_expr: true,
+            page_size: 16,
+            ..Default::default()
+        });
+        engine.set_ledger_residency(true);
+        engine.register_source_index(SourceId(1), parse_cog(&bytes).unwrap());
+        let mut net = SimNet::new(91, 64, 4096);
+        net.add_source(SourceId(1), bytes, "band");
+        let program = Program::compile(&Expr::band_scaled(0, 0.5, -2.0)).unwrap();
+        let camera = Camera3857 {
+            bounds: spec.bbox,
+            width,
+            height,
+        };
+        let render = |e: &mut Engine| {
+            e.submit_native_camera_with_histogram(
+                vec![InputBinding::auto(SourceId(1), 0)],
+                camera,
+                program.clone(),
+                vec![],
+                Some((-100., 100., 64)),
+            )
+        };
+        let q = render(&mut engine);
+        let mut seen = vec![false; (width * height) as usize];
+        let mut frame = Frame::default();
+        let stats = net
+            .drive(&mut engine, |e, a| {
+                match a {
+                    Action::GpuLayer(_) => {}
+                    Action::NativeBandStrip {
+                        tile,
+                        row_start,
+                        row_count,
+                        data,
+                        token,
+                        ..
+                    } => {
+                        assert_eq!(data.as_ptr() as usize % 4, 0);
+                        let w = tile.valid_rect.width() as usize;
+                        assert_eq!(data.len(), row_count as usize * w * bpp);
+                        for (dy, row) in data.chunks_exact(w * bpp).enumerate() {
+                            let at = ((tile.valid_rect.y0 + row_start + dy as u32) * width
+                                + tile.valid_rect.x0) as usize;
+                            let reference = &raw[at * bpp..(at + w) * bpp];
+                            assert_eq!(row, reference);
+                            let reg = frame.eval_chunk(
+                                &program,
+                                &[RowView::Raw {
+                                    bytes: reference,
+                                    sample_type: ty,
+                                    byte_order: ByteOrder::Little,
+                                    samples_per_pixel: 1,
+                                    band_offset: 0,
+                                    nodata: Some(nd),
+                                }],
+                                0,
+                                w,
+                            );
+                            let mut packed = vec![0; 4 * w];
+                            frame.pack_r32ui(reg, w, &mut packed);
+                            for (x, px) in row.chunks_exact(bpp).enumerate() {
+                                let mut word = [0; 4];
+                                word[..bpp].copy_from_slice(px);
+                                let actual = e.eval_lane(q, &[u32::from_le_bytes(word)]).unwrap();
+                                assert_eq!(
+                                    actual[0].to_le_bytes(),
+                                    packed[x * 4..x * 4 + 4],
+                                    "{sample:?} at {}",
+                                    at + x
+                                );
+                                assert!(!std::mem::replace(&mut seen[at + x], true));
+                            }
+                        }
+                        e.release(token);
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(seen.iter().all(|v| *v));
+        engine.set_gpu_expr(false);
+        render(&mut engine);
+        let cpu = net
+            .drive(&mut engine, |e, a| {
+                match a {
+                    Action::NativeView(_) => {}
+                    Action::NativeStrip { token, .. } => e.release(token),
+                    a => panic!("{a:?}"),
+                };
+                Ok(())
+            })
+            .unwrap();
+        let (h, c) = (stats.histogram.unwrap(), cpu.histogram.unwrap());
+        assert_eq!(h.bins, c.bins);
+        assert_eq!(h.sum.to_bits(), c.sum.to_bits());
+        assert_eq!(stats.sketch, cpu.sketch);
+    }
+}
+
+#[test]
+fn native_band_pool_byte_ratios_on_one_view() {
+    fn bytes(sample: GeoTiffSample, bands: u8, raw: bool) -> (u64, u64) {
+        let dim = 256;
+        let spec = GeoTiffSpec {
+            width: dim,
+            height: dim,
+            bands: u16::from(bands),
+            sample,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: None,
+            bbox: [0., 0., 256., 256.],
+            epsg: 3857,
+        };
+        let file = write_geotiff_with_options(
+            &spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(128),
+                overviews: false,
+                ..Default::default()
+            },
+            |buf| {
+                buf.resize(
+                    (dim * dim * u32::from(bands)) as usize * sample.byte_width(),
+                    17,
+                )
+            },
+        )
+        .to_vec();
+        let mut e = Engine::new(Config {
+            gpu_expr: raw,
+            page_size: 128,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let id = SourceId(1);
+        e.register_source_index(id, parse_cog(&file).unwrap());
+        let mut net = SimNet::new(5, 64, 4096);
+        net.add_source(id, file, "ratio");
+        let expr = if bands == 1 {
+            Expr::band(0)
+        } else {
+            Expr::norm_diff(Expr::band(0), Expr::band(1))
+        };
+        e.submit_native_camera(
+            (0..bands)
+                .map(|b| InputBinding::auto(id, b.into()))
+                .collect(),
+            camera(128., 128., dim, 1.),
+            Program::compile(&expr).unwrap(),
+            vec![],
+        );
+        net.drive(&mut e, |e, a| {
+            match a {
+                Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                    e.release(token)
+                }
+                Action::GpuLayer(_) | Action::NativeView(_) => {}
+                a => panic!("{a:?}"),
+            };
+            Ok(())
+        })
+        .unwrap();
+        let pool = if raw {
+            e.band_pool_stats().map(|p| p.pool.unwrap().bytes()).sum()
+        } else {
+            e.page_pool_stats().pool.unwrap().bytes()
+        };
+        (pool, e.residency_gpu_bytes())
+    }
+    let (base, total) = bytes(GeoTiffSample::U16, 1, false);
+    for (sample, bands, limit) in [
+        (GeoTiffSample::U8, 1, 0.26),
+        (GeoTiffSample::U16, 1, 0.51),
+        (GeoTiffSample::U16, 2, 1.0),
+    ] {
+        let (native, all) = bytes(sample, bands, true);
+        eprintln!("{bands}x{sample:?}: pool {native}/{base}, total {all}/{total}");
+        assert_eq!(
+            native * 4,
+            base * sample.byte_width() as u64 * u64::from(bands)
+        );
+        assert!(all as f64 / total as f64 <= limit);
+    }
+}
+
+#[test]
+fn failed_band_replacement_restores_warm_pages_mirrors_and_lru() {
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 128,
+        retain_warm: false,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    let mut net = SimNet::new(101, 64, 8192);
+    for id in 1..=3 {
+        let file = make_cog(256, 128, false, |x, y| (x + 2 * y + id * 10) as u16);
+        e.register_source_index(SourceId(id), parse_cog(&file).unwrap());
+        net.add_source(SourceId(id), file, "raw");
+    }
+    // Two whole u16 arrays plus both tables and the scene fit, three cannot.
+    e.set_native_residency_cap(290000);
+    let submit = |e: &mut Engine, ids: [u32; 2], bias: f32| {
+        let p = Program::compile(&Expr::norm_diff(
+            Expr::band_scaled(0, 1., bias),
+            Expr::band(1),
+        ))
+        .unwrap();
+        e.submit_native_camera_with_histogram(
+            ids.map(|id| InputBinding::auto(SourceId(id), 0)).to_vec(),
+            camera(128., 128., 256, 1.),
+            p,
+            vec![],
+            Some((-1., 1., 16)),
+        )
+    };
+    let first = submit(&mut e, [1, 2], 0.);
+    net.drive(&mut e, |e, a| {
+        match a {
+            Action::GpuLayer(_) => {}
+            Action::NativeBandStrip { token, .. } => e.release(token),
+            a => panic!("{a:?}"),
+        };
+        Ok(())
+    })
+    .unwrap();
+    let bytes = e.residency_gpu_bytes();
+    let before = e.page_pool_fingerprint();
+    let lane = e.eval_lane(first, &[177, 23]);
+    submit(&mut e, [3, 1], 0.);
+    let seq = loop {
+        match e.poll(WorkBudget::UNLIMITED) {
+            Action::GpuLayer(blob) => {
+                let view = manifest_v4::decode(&blob).unwrap();
+                let freed: Vec<_> = view
+                    .commands
+                    .iter()
+                    .filter(|w| w[0] & 255 == OP_FREE_POOL)
+                    .map(|w| w[0] >> 8)
+                    .collect();
+                assert_eq!(freed, [2], "only the unreferenced band is evicted");
+                assert!(view.commands.iter().any(|w| w[0] & 255 == OP_MAP));
+                break view.seq;
+            }
+            Action::Yield => {}
+            a => panic!("{a:?}"),
+        }
+    };
+    assert!(e.manifest_failed(seq));
+    assert_eq!(e.page_pool_fingerprint(), before);
+    assert_eq!(e.residency_gpu_bytes(), bytes);
+    assert_eq!(e.eval_lane(first, &[177, 23]), lane);
+    assert!(!e.manifest_failed(seq));
+    submit(&mut e, [1, 2], 0.5);
+    let mut layers = 0;
+    let stats = net
+        .drive(&mut e, |_, a| {
+            match a {
+                Action::GpuLayer(_) => layers += 1,
+                a => panic!("resident inputs require no strips: {a:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        (layers, stats.http_block_fetches, stats.blocks_fetched),
+        (1, 0, 0)
+    );
+    assert_eq!(stats.histogram.unwrap().valid_count, 256 * 256);
+    // The raw VM reads B08's mirror while B03 streams from a cold block cache.
+    submit(&mut e, [3, 1], 0.);
+    let mut strip_pools = BTreeSet::new();
+    let stats = net
+        .drive(&mut e, |e, a| {
+            match a {
+                Action::NativeBandStrip { pool, token, .. } => {
+                    strip_pools.insert(pool);
+                    e.release(token);
+                }
+                Action::GpuLayer(_) => {}
+                a => panic!("{a:?}"),
+            };
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(strip_pools, BTreeSet::from([3]));
+    assert_eq!(stats.blocks_fetched, 4);
+    assert_eq!(stats.histogram.unwrap().valid_count, 256 * 256);
 }

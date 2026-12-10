@@ -16,7 +16,7 @@
 
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
-  residentAnalytics: 8, failed: -1, gridMismatch: -2,
+  residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
 const OUT_CAP = 1 << 16;
@@ -160,6 +160,11 @@ export function decodePoll(u8) {
         token: u64(40), len: Number(u64(48)),
       });
       break;
+    case POLL.nativeBandStrip:
+      Object.assign(rec, {tileId:u32(0), ifd:u32(4), tx:u32(8), ty:u32(12), rowStart:u32(16), rowCount:u32(20),
+        tileWidth:u32(24), tileHeight:u32(28), dtype:u32(32), poolId:u32(36), token:u64(40), len:Number(u64(48))});
+      break;
+    case POLL.gpuLayer:
     case POLL.view:
       rec.len = Number(u64(0));
       break;
@@ -275,6 +280,21 @@ export class Abi {
    * page side, 0: chosen by the ledger). A change empties the ledger like
    * `clearNativeResidency()`: the renderer must hold nothing when it is sent.
    */
+  setGpuExpr(on) { this.run(cmd(50).bool(on)); }
+  /** Raw native bit patterns in binding order; packed R32UI words per output channel. */
+  evalLane(query, samples) {
+    if (samples.length > 256) throw new RangeError("Too many lane inputs");
+    new Uint32Array(this.memory.buffer, this.inPtr, samples.length).set(samples);
+    const n = this.x.rg_eval_lane(this.handle, query, this.inPtr, samples.length, this.outPtr, this.outCap);
+    if (n < 0) throw new AbiError("Invalid GPU layer or lane inputs", n);
+    return new Uint32Array(this.memory.buffer, this.outPtr, n).slice();
+  }
+  /** Borrowed until releaseFrag or WASM memory growth. */
+  bandStrip(record) {
+    const Type = [Uint8Array, null, Uint16Array, Int16Array, Uint32Array, null, Float32Array][record.dtype];
+    if (!Type || record.code !== POLL.nativeBandStrip) throw new TypeError("Invalid native band strip");
+    return new Type(this.memory.buffer, this.fragmentPtr(record.token), record.len / Type.BYTES_PER_ELEMENT);
+  }
   setPagedNative(on, pageSize = 0) { this.run(cmd(48).bool(on).u32(pageSize)); }
   /**
    * Manifest v4 `seq` could not be installed: the ledger rolls back exactly its delta.

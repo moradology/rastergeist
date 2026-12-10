@@ -388,13 +388,15 @@ fn poll_tags_keep_the_legacy_rg_poll_codes() {
         (PollTag::NativeView, 6),
         (PollTag::NativeStrip, 7),
         (PollTag::ResidentAnalytics, 8),
+        (PollTag::GpuLayer, 9),
+        (PollTag::NativeBandStrip, 10),
         (PollTag::Failed, -1),
         (PollTag::GridMismatch, -2),
     ] {
         assert_eq!(tag.code(), code);
         assert_eq!(PollTag::from_code(code), Some(tag));
     }
-    assert_eq!(PollTag::from_code(9), None);
+    assert_eq!(PollTag::from_code(11), None);
 }
 
 // ---- supersession / cancel -------------------------------------------------------------
@@ -1335,4 +1337,203 @@ fn duplicate_terminal_is_dropped_without_a_fresh_full_budget_poll() {
         "superseded {a:?} reported a second terminal"
     );
     let _ = b;
+}
+
+#[test]
+fn resident_band_formula_changes_and_one_missing_band() {
+    // Same physical B08 moves from slot 0 to slot 1 for NDWI.
+    fn normalized_difference(shift: bool) -> Vec<u8> {
+        let mut ir = vec![if shift { 7 } else { 5 }, 0];
+        for slot in [0, 1] {
+            ir.extend([0, slot]);
+            ir.extend(1f32.to_le_bytes());
+            ir.extend(0f32.to_le_bytes());
+        }
+        ir.extend([3, 0, 0, 1, 0, 2, 0, 0, 1, 0]);
+        if shift {
+            ir.push(1);
+            ir.extend(0.5f32.to_le_bytes());
+            ir.extend([2, 3, 0, 4, 0]);
+        }
+        ir.extend([5, 2, 0, if shift { 5 } else { 3 }, 0]);
+        ir
+    }
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: true,
+        ..Default::default()
+    });
+    let file = cog_bytes();
+    for id in 1..=3 {
+        register(&mut s, id, &file);
+    }
+    let mut host = Host::new(file);
+    let mut rng = Rng(9345);
+    let mut ledger = Ledger::default();
+    let mut b08_pool = None;
+    for (step, (ids, shift)) in [
+        ([1, 2], false),
+        ([1, 2], true),
+        ([1, 2], false),
+        ([3, 1], false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (q, events) = submit(
+            &mut s,
+            Submit::NativeCamera {
+                bindings: ids.map(|s| (s, 0)).to_vec(),
+                bounds: BBOX,
+                width: 256,
+                height: 256,
+                ir: normalized_difference(shift),
+            },
+        );
+        ledger.events(&events);
+        let mut fetches = Vec::new();
+        let mut strips = BTreeMap::<u32, usize>::new();
+        let mut layers = 0;
+        let mut terminal = false;
+        for _ in 0..10000 {
+            let rec = host.step(&mut s, &mut ledger, &mut rng, u64::MAX);
+            match (rec.tag, rec.payload) {
+                (PollTag::GpuLayer, _) => {
+                    layers += 1;
+                    let blob = s.view(q);
+                    let d = rg_exec::manifest_v4::decode(blob).unwrap();
+                    let layer = d.gpu_layer.unwrap();
+                    let binding = &layer.bindings[0];
+                    if step == 0 {
+                        b08_pool = Some(binding.pool_id);
+                    }
+                    assert_eq!(binding.source, ids[0]);
+                    assert_eq!(layer.segments[0].outputs.len(), 1);
+                    assert!(
+                        d.commands
+                            .iter()
+                            .all(|w| !matches!(w[0] & 255, 2 | 3 | 5 | 10))
+                    );
+                    if step == 1 || step == 2 {
+                        assert!(d.commands.iter().all(|w| w[0] & 255 != 1));
+                    }
+                }
+                (PollTag::NativeBandStrip, Payload::NativeStrip { group, format, .. }) => {
+                    assert_eq!(format, rg_expr::gpu::GpuDtype::U16 as u32);
+                    *strips.entry(group).or_default() += 1;
+                }
+                (PollTag::Fetch, Payload::Fetch { source, .. }) => fetches.push(source),
+                (PollTag::Done, _) => {
+                    terminal = true;
+                    break;
+                }
+                (PollTag::Idle | PollTag::Yield, _) => {}
+                other => panic!("unexpected poll {other:?}"),
+            }
+        }
+        eprintln!("formula {step}: fetches={fetches:?} strips={strips:?} layers={layers}");
+        assert!(terminal);
+        assert_eq!(layers, 1);
+        match step {
+            0 => {
+                assert_eq!(strips.len(), 2);
+                assert!(fetches.contains(&1) && fetches.contains(&2));
+            }
+            1 | 2 => {
+                assert!(strips.is_empty());
+                assert!(fetches.is_empty());
+            }
+            _ => {
+                assert_eq!(strips.len(), 1);
+                assert!(!strips.contains_key(&b08_pool.unwrap()));
+                assert!(!fetches.is_empty());
+                assert!(fetches.iter().all(|&id| id == 3));
+            }
+        }
+    }
+}
+
+#[test]
+fn superseding_a_held_gpu_manifest_reissues_its_allocations() {
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: true,
+        ..Default::default()
+    });
+    let file = cog_bytes();
+    register(&mut s, 1, &file);
+    let camera = || Submit::NativeCamera {
+        bindings: vec![(1, 0)],
+        bounds: BBOX,
+        width: 256,
+        height: 256,
+        ir: BAND0_IR.to_vec(),
+    };
+    let (first, _) = submit(&mut s, camera());
+    // The WASM host asked for the record's length, but has not consumed it.
+    assert_eq!(s.peek_len(WorkBudget(u64::MAX)), 24);
+    let rejected = rg_exec::manifest_v4::decode(s.view(first)).unwrap();
+    let (second, _) = submit(&mut s, camera());
+    let r = s.poll(WorkBudget(u64::MAX));
+    assert_eq!((r.query, r.tag), (second.0, PollTag::GpuLayer));
+    let retried = rg_exec::manifest_v4::decode(s.view(second)).unwrap();
+    assert!(retried.seq > rejected.seq);
+    assert_eq!(retried.commands, rejected.commands);
+    assert!(
+        retried
+            .commands
+            .iter()
+            .any(|w| w[0] & 255 == rg_exec::manifest_v4::OP_POOL)
+    );
+    assert!(s.eval_lane(first, &[2]).is_none());
+}
+
+#[test]
+fn rejected_held_native_view_preserves_delivered_mailboxes() {
+    let mut s = Session::new(SessionConfig {
+        gpu_expr: true,
+        ..Default::default()
+    });
+    let file = cog_bytes();
+    register(&mut s, 1, &file);
+    let camera = || Submit::NativeCamera {
+        bindings: vec![(1, 0)],
+        bounds: BBOX,
+        width: 256,
+        height: 256,
+        ir: BAND0_IR.to_vec(),
+    };
+    let (first, _) = submit(&mut s, camera());
+    let record = s.poll(WorkBudget::UNLIMITED);
+    assert_eq!((record.query, record.tag), (first.0, PollTag::GpuLayer));
+    let installed = s.view(first).to_vec();
+    let lane = s.eval_lane(first, &[7]).unwrap();
+    let stats = s.command(Cmd::PagePoolStats);
+
+    s.command(Cmd::SetGpuExpr(false));
+    let (next, _) = submit(&mut s, camera());
+    assert_eq!(s.peek_len(WorkBudget::UNLIMITED), 24);
+    let proposed = rg_exec::manifest_v4::decode(s.view(next)).unwrap();
+    assert_eq!(
+        proposed.commands[0],
+        [256 | rg_exec::manifest_v4::OP_FREE_POOL, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        s.command(Cmd::ManifestFailed {
+            seq: proposed.seq - 1
+        }),
+        [Event::Reply(Reply::ManifestAck(false))]
+    );
+    assert_eq!(s.peek_len(WorkBudget(0)), 24);
+    assert_eq!(s.view(first), installed);
+    assert_eq!(s.command(Cmd::PagePoolStats), stats);
+    assert_eq!(s.eval_lane(first, &[7]), Some(lane.clone()));
+
+    assert_eq!(
+        s.command(Cmd::ManifestFailed { seq: proposed.seq }),
+        [Event::Reply(Reply::ManifestAck(true))]
+    );
+    assert!(s.view(next).is_empty());
+    assert_eq!(s.view(first), installed);
+    assert_eq!(s.command(Cmd::PagePoolStats), stats);
+    assert_eq!(s.eval_lane(first, &[7]), Some(lane));
+    assert_eq!(s.poll(WorkBudget::UNLIMITED), PollRecord::idle());
 }

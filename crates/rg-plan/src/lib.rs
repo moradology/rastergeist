@@ -102,6 +102,11 @@ pub struct ReprojPlanMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeOutput {
     Display,
+    /// A strip from one physical band, before the expression and calibration.
+    Band {
+        pool: u32,
+        sample_type: rg_core::SampleType,
+    },
     /// The texture is already resident: evaluate for analytics, write no output.
     HistogramOnly,
 }
@@ -152,7 +157,13 @@ impl PlannedUnit {
     }
 
     pub fn output_bytes(&self, format: PixelFormat) -> usize {
-        if self.histogram_only() {
+        if let UnitKind::Native {
+            output: NativeOutput::Band { sample_type, .. },
+            ..
+        } = self.kind
+        {
+            self.output_rect.area() as usize * sample_type.bytes_per_sample()
+        } else if self.histogram_only() {
             0
         } else {
             self.output_rect.area() as usize * format.bytes_per_pixel()
@@ -429,6 +440,7 @@ impl Plan {
                     format,
                     arena_budget,
                     UnitKind::Aligned,
+                    &[],
                 )?;
             }
         }
@@ -593,6 +605,7 @@ impl PlanBuilder {
         format: PixelFormat,
         arena_budget: usize,
         kind: UnitKind,
+        resident: &[bool],
     ) -> Result<(), PlanError> {
         let primary = &sources[&inputs[0].source].ifds[inputs[0].ifd as usize];
         let (tw, th) = (primary.tile_width, primary.tile_height);
@@ -607,6 +620,9 @@ impl PlanBuilder {
             );
 
             for (inp_idx, binding) in inputs.iter().enumerate() {
+                if resident.get(inp_idx) == Some(&true) {
+                    continue;
+                }
                 let cog = sources
                     .get(&binding.source)
                     .ok_or(PlanError::MissingSource(binding.source))?;
@@ -655,7 +671,7 @@ impl PlanBuilder {
                 let whole_block = matches!(
                     kind,
                     UnitKind::Native {
-                        output: NativeOutput::Display,
+                        output: NativeOutput::Display | NativeOutput::Band { .. },
                         ..
                     }
                 );

@@ -10,8 +10,36 @@
 //! `texelFetch`, so atlas cells need no padding.
 use crate::residency::GroupId;
 
-/// Bytes per texel of both pool formats (`R32UI` and `RGBA8`).
-const TEXEL_BYTES: u64 = 4;
+/// POOL format tag. Values 0 and 1 are the original v4 encodings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PoolFormat {
+    R32ui,
+    Rgba8,
+    R8ui,
+    R16ui,
+    R16i,
+    R32f,
+}
+
+impl PoolFormat {
+    pub fn bytes_per_texel(self) -> u64 {
+        match self {
+            Self::R8ui => 1,
+            Self::R16ui | Self::R16i => 2,
+            _ => 4,
+        }
+    }
+    pub fn slot_bytes(self, page_log2: u8) -> u64 {
+        self.bytes_per_texel() << (2 * page_log2)
+    }
+}
+
+impl From<bool> for PoolFormat {
+    fn from(rgba: bool) -> Self {
+        if rgba { Self::Rgba8 } else { Self::R32ui }
+    }
+}
 /// Largest atlas side per layer, whatever the device allows.
 const MAX_ATLAS_SIDE: u32 = 4096;
 /// A page-table entry addresses its slot in 15 bits.
@@ -25,7 +53,7 @@ pub struct PoolGeometry {
     /// `a`: each layer is an atlas of `2^a x 2^a` pages.
     pub atlas_log2: u8,
     pub layers: u16,
-    pub rgba: bool,
+    pub format: PoolFormat,
 }
 
 impl PoolGeometry {
@@ -45,12 +73,12 @@ impl PoolGeometry {
     /// `texStorage3D` bytes: no gutter, one mip level.
     pub fn bytes(&self) -> u64 {
         let side = u64::from(self.side());
-        u64::from(self.layers) * side * side * TEXEL_BYTES
+        u64::from(self.layers) * side * side * self.format.bytes_per_texel()
     }
 
     /// Bytes of one page.
     pub fn page_bytes(page_log2: u8) -> u64 {
-        TEXEL_BYTES << (2 * page_log2)
+        PoolFormat::R32ui.slot_bytes(page_log2)
     }
 
     /// The pool for a layer that can use at most `demand` pages, inside
@@ -65,9 +93,10 @@ impl PoolGeometry {
         page_log2: u8,
         max_texture: u32,
         max_layers: u32,
-        rgba: bool,
+        format: impl Into<PoolFormat>,
     ) -> Option<Self> {
-        let affordable = bytes / Self::page_bytes(page_log2);
+        let format = format.into();
+        let affordable = bytes / format.slot_bytes(page_log2);
         let pages = affordable.min(demand).min(u64::from(MAX_SLOTS));
         let side_limit = max_texture.min(MAX_ATLAS_SIDE);
         let max_layers = u64::from(max_layers.clamp(1, u32::from(u16::MAX)));
@@ -90,7 +119,7 @@ impl PoolGeometry {
                 page_log2,
                 atlas_log2,
                 layers: needed.min(ceiling).min(max_layers) as u16,
-                rgba,
+                format,
             });
             if needed <= max_layers {
                 break;
@@ -186,7 +215,10 @@ mod tests {
         assert_eq!((g.atlas_log2, g.layers, g.slots()), (2, 2, 32));
         // The same layer with layers to spare is a plain array.
         let g = PoolGeometry::choose(64 * MIB, 20, 4, 2048, 2048, true).unwrap();
-        assert_eq!((g.atlas_log2, g.layers, g.rgba), (0, 20, true));
+        assert_eq!(
+            (g.atlas_log2, g.layers, g.format),
+            (0, 20, PoolFormat::Rgba8)
+        );
         // The budget still bounds a demand it cannot hold.
         let g = PoolGeometry::choose(5 * 1024, 20, 4, 2048, 2048, false).unwrap();
         assert_eq!((g.atlas_log2, g.layers), (0, 5));
@@ -226,5 +258,28 @@ mod tests {
         assert_eq!((slots.free(), slots.owner(b)), (1, None));
         assert_eq!(slots.alloc(key(4)), Some(b));
         assert_eq!(slots.slots(), 3);
+    }
+}
+
+#[cfg(test)]
+mod native_format_tests {
+    use super::*;
+    #[test]
+    fn typed_slots_exactly_exhaust_the_budget() {
+        for (format, bytes) in [
+            (PoolFormat::R8ui, 1),
+            (PoolFormat::R16ui, 2),
+            (PoolFormat::R16i, 2),
+            (PoolFormat::R32f, 4),
+            (PoolFormat::R32ui, 4),
+        ] {
+            for log2 in 3..=8 {
+                let per_slot = (1u64 << (2 * log2)) * bytes;
+                assert!(PoolGeometry::choose(per_slot - 1, 1, log2, 4096, 256, format).is_none());
+                let pool = PoolGeometry::choose(per_slot * 12, 12, log2, 4096, 3, format).unwrap();
+                assert_eq!(pool.slots(), 12);
+                assert_eq!(pool.bytes(), per_slot * 12);
+            }
+        }
     }
 }

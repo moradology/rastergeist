@@ -217,12 +217,7 @@ fn window_early_stop_is_bit_exact_for_every_codec_and_predictor() {
                 let saved = if early_stop { saved_per_block } else { 0 };
                 assert_eq!(es.rows_saved, 2 * saved, "{} {window:?}", codec.name);
                 assert_eq!(es.early_stop_blocks, if saved > 0 { 2 } else { 0 });
-                assert_eq!(
-                    es.rows_decoded,
-                    2 * (256 - saved),
-                    "{}",
-                    codec.name
-                );
+                assert_eq!(es.rows_decoded, 2 * (256 - saved), "{}", codec.name);
                 assert_eq!(es.partial_refetches, 0);
             }
         }
@@ -388,6 +383,9 @@ fn histogram_only_analytics_after_a_shallow_window_reads_every_row() {
             match act {
                 Action::NativeStrip { token, .. } => e.release(token),
                 Action::PlannedGeometry(_) | Action::NativeView(_) => {}
+                Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+                    panic!("unexpected raw band port")
+                }
                 a => panic!("{a:?}"),
             }
             Ok(())
@@ -528,6 +526,9 @@ impl Host {
                     engine.release(token);
                 }
                 Action::PlannedGeometry(_) | Action::NativeView(_) => {}
+                Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+                    panic!("unexpected raw band port")
+                }
                 Action::Done { stats, .. } => self.done = Some(stats),
                 Action::Failed { err, .. } => panic!("query failed: {err}"),
                 Action::Yield => {}

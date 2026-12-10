@@ -42,6 +42,13 @@ pub(crate) enum QueryProgram {
 }
 
 impl QueryProgram {
+    pub fn programs(&self) -> &[Program] {
+        match self {
+            Self::Scalar(p) => std::slice::from_ref(p),
+            Self::Rgb { programs, .. } => programs,
+        }
+    }
+
     /// Histograms are scalar-only; RGB queries never configure one.
     pub(crate) fn scalar(&self) -> Option<&Program> {
         match self {
@@ -536,7 +543,19 @@ impl UnitTable {
         table.unit_tiles = plan
             .units
             .iter()
-            .map(|u| u.native_tile().map(|t| t.tile_id))
+            .map(|u| {
+                u.native_tile()
+                    .filter(|_| {
+                        !matches!(
+                            u.kind,
+                            UnitKind::Native {
+                                output: rg_plan::NativeOutput::Band { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .map(|t| t.tile_id)
+            })
             .collect();
         for tile in table.unit_tiles.iter().flatten() {
             *table.strips_left.entry(*tile).or_default() += 1;
@@ -779,8 +798,12 @@ impl Engine {
             _ => None,
         };
         // A manifest published for a superseded query is never delivered.
-        self.pending_actions
-            .retain(|action| !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_)));
+        self.pending_actions.retain(|action| {
+            !matches!(
+                action,
+                Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+            )
+        });
         let phase = if invalid {
             QueryPhase::Failed(ExecError::InvalidInputs)
         } else {
@@ -1601,6 +1624,10 @@ impl Engine {
         };
         let rgba = output.format == PixelFormat::Rgba8;
         match target {
+            Target::Camera { .. } if self.cfg.gpu_expr => {
+                self.residency.prepare_band_camera();
+                return;
+            }
             Target::Camera { .. } => {
                 self.residency
                     .select_layer(false, inputs, programs, stretch, rgba);

@@ -211,8 +211,8 @@ impl Engine {
                 pixels,
                 projection,
             } => {
-                let paged =
-                    cfg!(target_arch = "wasm32") || (self.ledger_residency && self.residency.is_paged());
+                let paged = cfg!(target_arch = "wasm32")
+                    || (self.ledger_residency && self.residency.is_paged());
                 // Opaque occlusion is exact only when validity is the input's own.
                 let identity = matches!(
                     q.program.scalar().map(|p| p.insns()),
@@ -509,8 +509,8 @@ impl Engine {
                 // A paged single view (Manifest v4) plans against the page
                 // pool: its budget is what the pool can hold of this layer.
                 let cap = self.residency.cap_or(self.native_gpu_bytes);
-                let paged =
-                    cfg!(target_arch = "wasm32") || (self.ledger_residency && self.residency.is_paged());
+                let paged = cfg!(target_arch = "wasm32")
+                    || (self.ledger_residency && self.residency.is_paged());
                 let layer = paged.then(|| {
                     let primary = q.inputs.first().map(|i| i.source);
                     let cog = primary.and_then(|id| self.sources.indices().get(&id));
@@ -533,6 +533,7 @@ impl Engine {
                             self.native_gpu_bytes.min(pool)
                         })
                 });
+                let mut raw_work = None;
                 let staged = match stage.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
                     _ => (|| {
@@ -555,7 +556,6 @@ impl Engine {
                     })()
                     .and_then(|(view, mesh)| {
                         self.native_stats.observe_camera_view(&view);
-                        let group = self.residency.group(&q.inputs);
                         let overflow = |o: residency::Overflow| PlanError::ResidencyOverflow {
                             needed: o.needed,
                             cap: o.cap,
@@ -571,35 +571,86 @@ impl Engine {
                                     root: m.level == rg_plan::MeshLevel::Underlay,
                                 })
                                 .collect();
-                            let plan = self
-                                .residency
-                                .plan_paged_view(
-                                    q.id,
-                                    cap,
-                                    group,
-                                    &tiles,
-                                    mesh.as_ref(),
-                                    Some((*display, page_budget)),
-                                    layer,
-                                    view.row_streaming,
-                                )
-                                .map_err(overflow)?;
-                            // One mesh per scene replaces the per-tile meshes.
-                            self.native_stats.observe_scene_mesh(mesh.as_ref());
-                            let extra = plan.extra.iter().map(|t| NativeTileSpec {
-                                tile_id: t.id,
-                                primary_ifd: t.coord.ifd,
-                                tx: t.coord.tx,
-                                ty: t.coord.ty,
-                                valid_rect: t.rect,
-                            });
-                            q.paged = Some(PagedTiles {
-                                root_ifd: mesh.as_ref().and_then(|m| m.levels.last()).map(|l| l.ifd)
-                                    .filter(|&ifd| ifd != view.resolved_ifd),
-                                extra: extra.collect(),
-                                settled: self.residency.settled_tiles().collect(),
-                            });
-                            Action::NativeView(plan.manifest)
+                            if let Some(expr) = self
+                                .cfg
+                                .gpu_expr
+                                .then(|| {
+                                    crate::gpu_layer::Expression::resolve(
+                                        &self.sources,
+                                        &q.inputs,
+                                        &q.program,
+                                        mesh.as_ref(),
+                                        display.nearest,
+                                    )
+                                })
+                                .flatten()
+                            {
+                                let plan = self
+                                    .residency
+                                    .plan_bands(
+                                        q.id,
+                                        expr,
+                                        cap,
+                                        layer,
+                                        mesh.as_ref(),
+                                        &tiles,
+                                        *display,
+                                        self.native_gpu_bytes,
+                                        view.row_streaming,
+                                    )
+                                    .map_err(overflow)?;
+                                raw_work = Some(plan.work);
+                                self.native_stats.observe_scene_mesh(mesh.as_ref());
+                                Action::GpuLayer(plan.manifest)
+                            } else {
+                                if self.cfg.gpu_expr {
+                                    let stretch = match &q.program {
+                                        QueryProgram::Rgb { stretch, .. } => Some(stretch),
+                                        _ => None,
+                                    };
+                                    self.residency.select_layer(
+                                        false,
+                                        &q.inputs,
+                                        q.program.programs(),
+                                        stretch,
+                                        q.output.format == PixelFormat::Rgba8,
+                                    );
+                                    q.residency_gen = self.residency.generation();
+                                }
+                                let group = self.residency.group(&q.inputs);
+                                let plan = self
+                                    .residency
+                                    .plan_paged_view(
+                                        q.id,
+                                        cap,
+                                        group,
+                                        &tiles,
+                                        mesh.as_ref(),
+                                        Some((*display, page_budget)),
+                                        layer,
+                                        view.row_streaming,
+                                    )
+                                    .map_err(overflow)?;
+                                // One mesh per scene replaces the per-tile meshes.
+                                self.native_stats.observe_scene_mesh(mesh.as_ref());
+                                let extra = plan.extra.iter().map(|t| NativeTileSpec {
+                                    tile_id: t.id,
+                                    primary_ifd: t.coord.ifd,
+                                    tx: t.coord.tx,
+                                    ty: t.coord.ty,
+                                    valid_rect: t.rect,
+                                });
+                                q.paged = Some(PagedTiles {
+                                    root_ifd: mesh
+                                        .as_ref()
+                                        .and_then(|m| m.levels.last())
+                                        .map(|l| l.ifd)
+                                        .filter(|&ifd| ifd != view.resolved_ifd),
+                                    extra: extra.collect(),
+                                    settled: self.residency.settled_tiles().collect(),
+                                });
+                                Action::NativeView(plan.manifest)
+                            }
                         } else {
                             Action::PlannedGeometry(
                                 view.tiles.iter().cloned().map(|m| (0, m)).collect(),
@@ -613,12 +664,14 @@ impl Engine {
                                     .extend(self.residency.pages().readable_tiles());
                             }
                         }
-                        Ok(if *analytics && q.program.scalar().is_some() {
-                            stage.staged = Some(StagedView::Camera(view));
-                            None
-                        } else {
-                            Some(view)
-                        })
+                        Ok(
+                            if raw_work.is_none() && *analytics && q.program.scalar().is_some() {
+                                stage.staged = Some(StagedView::Camera(view));
+                                None
+                            } else {
+                                Some(view)
+                            },
+                        )
                     }),
                 };
                 staged.and_then(|view| {
@@ -653,7 +706,7 @@ impl Engine {
                         });
                         let mut hist =
                             NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
-                        if self.ledger_residency && self.page_readback {
+                        if raw_work.is_none() && self.ledger_residency && self.page_readback {
                             hist.queue_shadows(&tiles, |t| {
                                 q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
                             });
@@ -682,28 +735,58 @@ impl Engine {
                     if let Some(root) = root_ifd {
                         tiles.sort_by_key(|tile| tile.primary_ifd != root);
                     }
-                    let plan = Plan::build_selected_native_rows(
-                        self.sources.indices(),
-                        &q.inputs,
-                        &tiles,
-                        self.cfg.streaming_band_rows,
-                        q.output.format,
-                        self.arena.budget(),
-                        |t| {
-                            camera_tile_mode(
-                                t,
-                                resident.contains(&t.coord()),
-                                retained,
-                                native_hist.as_ref(),
-                            )
-                        },
-                    )?;
+                    let plan = if let Some(work) = raw_work {
+                        let mut planner = rg_plan::NativeRowPlanner::new(
+                            self.sources.indices(),
+                            self.cfg.streaming_band_rows,
+                            q.output.format,
+                            self.arena.budget(),
+                        );
+                        for w in work {
+                            w.append(&mut planner, &q.inputs)?;
+                        }
+                        if let Some(hist) = &native_hist {
+                            for tile in &tiles {
+                                if !matches!(hist.masks[tile.tile_id as usize], ClipMask::Empty) {
+                                    let resident =
+                                        self.residency.bands().resident_inputs(q.id, *tile);
+                                    planner.push_output(
+                                        &q.inputs,
+                                        *tile,
+                                        NativeTileMode::HistogramOnly,
+                                        rg_plan::NativeOutput::HistogramOnly,
+                                        &resident,
+                                    )?;
+                                }
+                            }
+                        }
+                        planner.finish()
+                    } else {
+                        Plan::build_selected_native_rows(
+                            self.sources.indices(),
+                            &q.inputs,
+                            &tiles,
+                            self.cfg.streaming_band_rows,
+                            q.output.format,
+                            self.arena.budget(),
+                            |t| {
+                                camera_tile_mode(
+                                    t,
+                                    resident.contains(&t.coord()),
+                                    retained,
+                                    native_hist.as_ref(),
+                                )
+                            },
+                        )?
+                    };
                     underlay_units = plan
                         .units
                         .iter()
                         .take_while(|u| {
                             u.native_tile().is_some_and(|t| {
-                                root_ifd.map_or(t.primary_ifd != view.resolved_ifd, |root| t.primary_ifd == root)
+                                root_ifd.map_or(t.primary_ifd != view.resolved_ifd, |root| {
+                                    t.primary_ifd == root
+                                })
                             })
                         })
                         .count();

@@ -270,6 +270,7 @@ pub enum Cmd {
         streaming_band_rows: u32,
     },
     SetNativeGpuBudget(u64),
+    SetGpuExpr(bool),
     /// GPU bytes the host renderer holds outside tiles (ramp LUT, drawable, ...).
     SetNativeFixedGpuBytes(u64),
     /// The host renderer's real GPU budget; Manifest v4 decisions are made against it.

@@ -66,6 +66,7 @@ pub(crate) enum SourceEntry {
         // exactly when the entry is `Ready`.
         validator: Option<String>,
         level_boundaries: OnceCell<Vec<u64>>,
+        dense_levels: OnceCell<Vec<bool>>,
         crs: OnceCell<Option<CrsModel>>,
     },
 }
@@ -90,6 +91,21 @@ impl SourceTable {
         self.indices.contains_key(&id)
     }
 
+    /// Cache once per source revision, so a warm formula edit never scans a
+    /// full COG tile directory while negotiating the in-band validity port.
+    pub fn dense_level(&self, id: SourceId, ifd: u16) -> bool {
+        let Some(SourceEntry::Ready { dense_levels, .. }) = self.entries.get(&id) else {
+            return false;
+        };
+        dense_levels.get_or_init(|| {
+            self.indices[&id]
+                .ifds
+                .iter()
+                .map(|l| !l.tile_byte_counts.contains(&0) && !l.tile_offsets.contains(&0))
+                .collect()
+        })[usize::from(ifd)]
+    }
+
     pub(crate) fn first_ready(&self) -> Option<SourceId> {
         self.indices.keys().next().copied()
     }
@@ -109,6 +125,7 @@ impl SourceTable {
             SourceEntry::Ready {
                 validator,
                 level_boundaries: OnceCell::new(),
+                dense_levels: OnceCell::new(),
                 crs: OnceCell::new(),
             },
         );

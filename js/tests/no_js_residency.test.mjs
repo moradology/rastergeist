@@ -74,7 +74,7 @@ test("every slot, window and pool size the page pool uses comes from a Manifest 
   assert.match(pool, /this\.windows\[win\] = \{ group: b, ifd: a >>> 16, ox: c \| 0, oy: d \| 0 \}/, "WIN's origin is the command's");
   // The only texStorage3D takes its size from the POOL command's geometry.
   assert.equal(pool.match(/texStorage3D\(/g)?.length, 1);
-  assert.match(pool, /texStorage3D\(gl\.TEXTURE_2D_ARRAY, 1, geometry\.rgba \? gl\.RGBA8 : gl\.R32UI, side, side, geometry\.layers\)/);
+  assert.match(pool, /texStorage3D\(gl\.TEXTURE_2D_ARRAY, 1, gl\[geometry\.format \?\? \(geometry\.rgba \? "RGBA8" : "R32UI"\)\], side, side, geometry\.layers\)/);
 });
 
 for (const [pattern, what] of FORBIDDEN) {

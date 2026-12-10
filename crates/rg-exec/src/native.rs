@@ -73,17 +73,16 @@ pub struct NativeStats {
 
 /// Owns four-byte-aligned strip bytes. WASM exposes R32UI strips directly as Uint32Array.
 #[derive(Debug)]
-pub struct StripData(Box<[u32]>);
+pub struct StripData(Box<[u32]>, usize);
 
 impl StripData {
     pub(crate) fn new(byte_len: usize) -> Self {
-        debug_assert_eq!(byte_len % 4, 0);
-        Self(vec![0; byte_len / 4].into_boxed_slice())
+        Self(vec![0; byte_len.div_ceil(4)].into_boxed_slice(), byte_len)
     }
 
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         // u32 permits every bit pattern. The mutable byte view has exclusive access.
-        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.0.len() * 4) }
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.1) }
     }
 }
 
@@ -92,7 +91,7 @@ impl std::ops::Deref for StripData {
 
     fn deref(&self) -> &[u8] {
         // All words are initialized and the slice borrows the backing allocation.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 4) }
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.1) }
     }
 }
 

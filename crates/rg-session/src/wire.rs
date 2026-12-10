@@ -275,6 +275,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             page_size: r.u32()?,
         },
         49 => Cmd::PagePoolStats,
+        50 => Cmd::SetGpuExpr(r.bool()?),
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
 }
@@ -626,6 +627,9 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
             max_array_layers,
         } => {
             w.u32(47).u32(*max_texture_size).u32(*max_array_layers);
+        }
+        Cmd::SetGpuExpr(on) => {
+            w.u32(50).u32(u32::from(*on));
         }
         Cmd::SetPagedNative { on, page_size } => {
             w.u32(48).u32(u32::from(*on)).u32(*page_size);

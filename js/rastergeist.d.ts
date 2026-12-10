@@ -330,6 +330,8 @@ export interface RastergeistClientOptions {
    * other standalone views use screen patches. Default true.
    */
   pagedNative?: boolean | PagedNativeOptions;
+  /** Request raw-band expression records when the renderer supports them. Default false. */
+  gpuExpr?: boolean;
   /** Default `scheduleRender` delay. Default 80 ms. */
   debounceMs?: number;
   /** Deduplicate `requestRender`/`scheduleRender` submissions. Default true. */
@@ -349,6 +351,8 @@ export interface PagedNativeOptions {
 export interface InitOptions {
   testHooks?: boolean;
   pagedNative?: boolean | PagedNativeOptions;
+  /** Request raw-band expression records when the renderer supports them. Default false. */
+  gpuExpr?: boolean;
 }
 
 export interface ProofCounters {

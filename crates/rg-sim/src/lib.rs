@@ -155,6 +155,8 @@ impl SimNet {
                     }
                     action @ (Action::Emit { .. }
                     | Action::NativeStrip { .. }
+                    | Action::NativeBandStrip { .. }
+                    | Action::GpuLayer(_)
                     | Action::NativeView(_)
                     | Action::PlannedGeometry(_)) => on_output(engine, action)?,
                     Action::Done { stats, .. } => {

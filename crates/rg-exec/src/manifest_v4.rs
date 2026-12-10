@@ -15,19 +15,34 @@
 //! 16      4                n_scene
 //! 20      4                n_vertex   total over scenes
 //! 24      4                n_index    total over scenes
-//! 28      4                reserved (0)
+//! 28      4                GPU layer length in u32 words (0 for the evaluated path)
 //! 32      20 * n_cmd       commands [op, a, b, c, d]
+//! L       4 * layer_words  GPU layer when FLAG_GPU_EXPR is set
 //! S       scene records    draw order
 //! V       24 * n_vertex    vertices: off_hi.xy f32, off_lo.xy f32, q.xy f32
 //! I       (2|4) * n_index  scene-local indices
 //! ```
+//!
+//! Each GPU layer begins with input and segment counts. Each input contains
+//! pool ID, SourceId, band, PR 1 dtype, flags (nearest, has nodata), two
+//! little-endian words of f64 nodata, f32 scale and offset bits, window count,
+//! then physical (IFD, window) pairs in scene-level order. Calibration is
+//! applied by the BAND instructions. Each segment carries a word count,
+//! output count, the complete PR 1 UBO, and (lo, hi, flags) per output. Flags
+//! carry may-NaN, finite and the validity class (all/none/mixed) in bits 2..3.
+//! RGB adds three minima, three maxima, and gamma as f32 bits.
+//!
+//! Commands address pool `op >> 8`. Pool zero retains the original v4 ABI.
+//! `op & 255 == 10` releases an entire pool/table before replacement arrays
+//! are allocated. POOL's format byte is R32UI, RGBA8, R8UI, R16UI, R16I or
+//! R32F (0..5). All slot and window indices are local to the addressed pool.
 //!
 //! # Commands, in the order the host applies them
 //! `(CLEAR_LAYER | DROP_PAGES)? POOL? COMMIT* EVICT* UNMAP* WIN_FREE* WIN* MAP*`
 //!
 //! | op   | name          | a                                          | b       | c                             | d              |
 //! |------|---------------|--------------------------------------------|---------|-------------------------------|----------------|
-//! | 0x01 | `POOL`        | `page_log2 \| atlas_log2 << 8 \| rgba << 16` | layers  | `win_side_log2 \| cols_log2 << 16` | window rows |
+//! | 0x01 | `POOL`        | `page_log2 \| atlas_log2 << 8 \| format << 16` | layers  | `win_side_log2 \| cols_log2 << 16` | window rows |
 //! | 0x02 | `CLEAR_LAYER` | 0                                          | 0       | 0                             | 0              |
 //! | 0x03 | `DROP_PAGES`  | 0                                          | 0       | 0                             | 0              |
 //! | 0x04 | `COMMIT`      | slot                                       | 0       | 0                             | 0              |
@@ -98,6 +113,10 @@ pub const SCENE_BYTES: usize = 80;
 pub const LEVEL_BYTES: usize = 56;
 pub const VERTEX_BYTES: usize = 24;
 
+pub const FLAG_GPU_EXPR: u32 = 16;
+/// Destroy one pool and its page table. The high 24 bits of a command opcode
+/// select its pool, with zero reserved for the original evaluated pool.
+pub const OP_FREE_POOL: u32 = 10;
 pub const FLAG_MOSAIC: u32 = 1;
 pub const FLAG_RGBA: u32 = 2;
 pub const FLAG_ROW_STREAMING: u32 = 4;
@@ -160,13 +179,13 @@ impl PageCmd {
         }
     }
 
-    fn words(&self) -> [u32; COMMAND_WORDS] {
+    pub(crate) fn words(&self) -> [u32; COMMAND_WORDS] {
         match *self {
             Self::Pool(pool, table) => [
                 OP_POOL,
                 u32::from(pool.page_log2)
                     | u32::from(pool.atlas_log2) << 8
-                    | u32::from(pool.rgba) << 16,
+                    | (pool.format as u32) << 16,
                 u32::from(pool.layers),
                 u32::from(table.side_log2) | u32::from(table.cols_log2) << 16,
                 u32::from(table.rows),
@@ -218,6 +237,23 @@ pub(crate) struct Scene<'a> {
 /// Encode a manifest. Scene indices are 16-bit (meshes hold at most 65535
 /// vertices); `FLAG_U32_INDICES` is reserved for meshes beyond that.
 pub(crate) fn encode(seq: u32, flags: u32, commands: &[PageCmd], scenes: &[Scene]) -> Vec<u8> {
+    debug_assert!(commands.windows(2).all(|c| c[0].rank() <= c[1].rank()));
+    encode_view(
+        seq,
+        flags,
+        &commands.iter().map(PageCmd::words).collect::<Vec<_>>(),
+        scenes,
+        &[],
+    )
+}
+
+pub(crate) fn encode_view(
+    seq: u32,
+    flags: u32,
+    commands: &[[u32; 5]],
+    scenes: &[Scene],
+    layer: &[u32],
+) -> Vec<u8> {
     let vertices: usize = scenes.iter().map(|s| s.mesh.vertices.len()).sum();
     let indices: usize = scenes.iter().map(|s| s.mesh.indices.len()).sum();
     let records: usize = scenes
@@ -252,16 +288,13 @@ pub(crate) fn encode(seq: u32, flags: u32, commands: &[PageCmd], scenes: &[Scene
             scenes.len() as u32,
             vertices as u32,
             indices as u32,
-            0,
+            layer.len() as u32,
         ],
     );
-    debug_assert!(
-        commands.windows(2).all(|c| c[0].rank() <= c[1].rank()),
-        "commands out of order: {commands:?}"
-    );
     for c in commands {
-        u32s(&mut out, &c.words());
+        u32s(&mut out, c);
     }
+    u32s(&mut out, layer);
     let (mut first_vertex, mut first_index) = (0u32, 0u32);
     for s in scenes {
         let m = s.mesh;
@@ -359,6 +392,142 @@ pub struct DecodedScene {
     pub levels: Vec<DecodedLevel>,
 }
 
+/// Decoded raw binding, in expression input order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandBinding {
+    pub pool_id: u32,
+    pub source: u32,
+    pub band: u16,
+    pub dtype: rg_expr::gpu::GpuDtype,
+    pub nearest: bool,
+    pub nodata: Option<f64>,
+    pub scale: f32,
+    pub add_offset: f32,
+    pub windows: Vec<(u16, Option<u16>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerSegment {
+    pub words: Vec<u32>,
+    pub outputs: Vec<rg_expr::gpu::Facts>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuLayer {
+    pub bindings: Vec<BandBinding>,
+    pub segments: Vec<LayerSegment>,
+    pub stretch: Option<rg_kernel::RgbStretch>,
+}
+
+fn decode_layer(bytes: &[u8]) -> Option<GpuLayer> {
+    use rg_expr::gpu::{Facts, GpuDtype, Interval, ValidityFact, decode_gpu};
+    let mut words = bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let inputs = words.next()?;
+    let count = words.next()?;
+    if !(1..=256).contains(&inputs) || !matches!(count, 1 | 3) {
+        return None;
+    }
+    let mut bindings = Vec::new();
+    for _ in 0..inputs {
+        let pool_id = words.next()?;
+        let source = words.next()?;
+        let band = words.next()?.try_into().ok()?;
+        let dtype = match words.next()? {
+            0 => GpuDtype::U8,
+            2 => GpuDtype::U16,
+            3 => GpuDtype::I16,
+            4 => GpuDtype::U32,
+            6 => GpuDtype::F32,
+            _ => return None,
+        };
+        let flags = words.next()?;
+        let nd = u64::from(words.next()?) | (u64::from(words.next()?) << 32);
+        let scale = f32::from_bits(words.next()?);
+        let add_offset = f32::from_bits(words.next()?);
+        let mut windows = Vec::new();
+        for _ in 0..words.next()? {
+            let ifd = words.next()?.try_into().ok()?;
+            let win = words.next()?;
+            windows.push((
+                ifd,
+                if win == NO_WINDOW {
+                    None
+                } else {
+                    Some(win.try_into().ok()?)
+                },
+            ));
+        }
+        if pool_id == 0 || flags > 3 {
+            return None;
+        }
+        bindings.push(BandBinding {
+            pool_id,
+            source,
+            band,
+            dtype,
+            nearest: flags & 1 != 0,
+            nodata: (flags & 2 != 0).then(|| f64::from_bits(nd)),
+            scale,
+            add_offset,
+            windows,
+        });
+    }
+    let mut segments = Vec::new();
+    let mut outputs_count = 0;
+    for _ in 0..count {
+        let n = words.next()? as usize;
+        let channels = words.next()? as usize;
+        if n > words.len() {
+            return None;
+        }
+        let code: Vec<_> = words.by_ref().take(n).collect();
+        let p = decode_gpu(&code).ok()?;
+        if p.outputs().len() != channels || u32::from(p.num_inputs()) > inputs {
+            return None;
+        }
+        let mut outputs = Vec::new();
+        for _ in 0..channels {
+            let lo = f32::from_bits(words.next()?);
+            let hi = f32::from_bits(words.next()?);
+            let flags = words.next()?;
+            let validity = match flags >> 2 {
+                0 => ValidityFact::AllValid,
+                1 => ValidityFact::NoneValid,
+                2 => ValidityFact::Mixed,
+                _ => return None,
+            };
+            outputs.push(Facts {
+                interval: Interval { lo, hi },
+                may_nan: flags & 1 != 0,
+                finite: flags & 2 != 0,
+                validity,
+            });
+        }
+        outputs_count += channels;
+        segments.push(LayerSegment {
+            words: code,
+            outputs,
+        });
+    }
+    let mut float = || words.next().map(f32::from_bits);
+    let stretch = match outputs_count {
+        1 => None,
+        3 => Some(rg_kernel::RgbStretch {
+            min: [float()?, float()?, float()?],
+            max: [float()?, float()?, float()?],
+            gamma: float()?,
+        }),
+        _ => return None,
+    };
+    (words.len() == 0).then_some(GpuLayer {
+        bindings,
+        segments,
+        stretch,
+    })
+}
+
 /// A decoded manifest (tests and tooling).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decoded {
@@ -366,6 +535,7 @@ pub struct Decoded {
     pub flags: u32,
     pub commands: Vec<[u32; COMMAND_WORDS]>,
     pub scenes: Vec<DecodedScene>,
+    pub gpu_layer: Option<GpuLayer>,
     pub vertex_count: u32,
     pub index_count: u32,
 }
@@ -386,6 +556,9 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
     let (n_cmd, n_scene) = (u32_at(12)? as usize, u32_at(16)? as usize);
     let (vertex_count, index_count) = (u32_at(20)?, u32_at(24)?);
     let mut at = HEADER_BYTES;
+    if n_cmd > bytes.len() / (4 * COMMAND_WORDS) || n_scene > bytes.len() / SCENE_BYTES {
+        return None;
+    }
     let mut commands = Vec::with_capacity(n_cmd);
     for _ in 0..n_cmd {
         let mut c = [0; COMMAND_WORDS];
@@ -395,6 +568,17 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         commands.push(c);
         at += 4 * COMMAND_WORDS;
     }
+    let layer_words = u32_at(28)? as usize;
+    if (flags & FLAG_GPU_EXPR != 0) != (layer_words != 0) {
+        return None;
+    }
+    let end = at.checked_add(layer_words.checked_mul(4)?)?;
+    let gpu_layer = if layer_words != 0 {
+        Some(decode_layer(bytes.get(at..end)?)?)
+    } else {
+        None
+    };
+    at = end;
     let mut scenes = Vec::with_capacity(n_scene);
     for _ in 0..n_scene {
         let levels_word = u32_at(at + 8)?;
@@ -449,6 +633,7 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         scenes,
         vertex_count,
         index_count,
+        gpu_layer,
     })
 }
 
@@ -494,7 +679,7 @@ mod tests {
             page_log2: 8,
             atlas_log2: 1,
             layers: 96,
-            rgba: true,
+            format: true.into(),
         };
         let table = PageTableGeometry::choose(8, 4096);
         let group = GroupId::ZERO;

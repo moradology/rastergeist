@@ -34,7 +34,7 @@
 //! back from the pages ([`PageState::tile_rows`]): no per-tile state outlives
 //! a view.
 use crate::manifest_v4::PageCmd;
-use crate::page_pool::{PageKey, PoolGeometry, Slot, SlotAllocator};
+use crate::page_pool::{PageKey, PoolFormat, PoolGeometry, Slot, SlotAllocator};
 use crate::page_table::{PageBox, PageTable, PageTableGeometry};
 use crate::residency::{GroupId, Overflow, TileKey, scene_geometry_bytes};
 use rg_core::{Rect, TileCoord};
@@ -139,6 +139,7 @@ pub(crate) struct PagedView<'a> {
 /// Host limits a paged view is planned under.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PagedLimits {
+    pub band: bool,
     pub mosaic: bool,
     pub cap: u64,
     pub fixed: u64,
@@ -170,14 +171,37 @@ impl PagedLimits {
         }
     }
 
+    pub fn table_geometry(&self, layer: &[LevelGeometry]) -> PageTableGeometry {
+        let log2 = self.page_log2(layer);
+        let mut table = PageTableGeometry::for_levels(log2, self.max_texture, layer.len());
+        if self.band {
+            // A band owns exactly one pyramid. A table covering more pages than
+            // its largest IFD or more windows than levels would be wasted VRAM.
+            let span = layer
+                .iter()
+                .flat_map(|l| l.pages(log2))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            table.side_log2 = table
+                .side_log2
+                .min((u32::BITS - (span - 1).leading_zeros()) as u8);
+            let n = layer.len().clamp(1, u16::MAX as usize) as u32;
+            let across = (self.max_texture >> table.side_log2).max(1);
+            table.cols_log2 = across.min(n).ilog2() as u8;
+            table.rows = n.div_ceil(1 << table.cols_log2).min(across) as u16;
+        }
+        table
+    }
+
     /// The pool and page table a fresh `POOL` would create for `layer`.
     fn geometry(
         &self,
         layer: &[LevelGeometry],
-        rgba: bool,
+        format: impl Into<PoolFormat> + Copy,
     ) -> (Option<PoolGeometry>, PageTableGeometry) {
         let page_log2 = self.page_log2(layer);
-        let table = PageTableGeometry::for_levels(page_log2, self.max_texture, layer.len());
+        let table = self.table_geometry(layer);
         let demand: u64 = layer
             .iter()
             .map(|l| {
@@ -203,14 +227,14 @@ impl PagedLimits {
         };
         let free = self
             .cap
-            .saturating_sub(self.fixed + table.bytes() + MESH_RESERVE);
+            .saturating_sub(self.fixed + table.bytes() + if self.band { 0 } else { MESH_RESERVE });
         let pool = PoolGeometry::choose(
             free - (free >> POOL_SLACK_SHIFT),
             demand,
             page_log2,
             self.max_texture,
             self.max_layers,
-            rgba,
+            format,
         );
         (pool, table)
     }
@@ -333,7 +357,29 @@ impl PageState {
         self.pool.map_or(0, |p| p.bytes()) + table + self.mesh_bytes
     }
 
-    fn page_log2(&self) -> u8 {
+    pub fn band_tile(&self, id: u32) -> Option<rg_plan::NativeTileSpec> {
+        let ((_, c), rect) = self.view.get(id as usize)?.as_ref()?;
+        Some(rg_plan::NativeTileSpec {
+            tile_id: id,
+            primary_ifd: c.ifd,
+            tx: c.tx,
+            ty: c.ty,
+            valid_rect: *rect,
+        })
+    }
+
+    pub fn band_slot(&self, ifd: u16, x: u32, y: u32) -> Option<(Slot, bool)> {
+        let log = self.page_log2();
+        self.pages
+            .get(&PageKey {
+                group: GroupId::default(),
+                ifd,
+                px: x >> log,
+                py: y >> log,
+            })
+            .map(|p| (p.slot, p.mapped))
+    }
+    pub fn page_log2(&self) -> u8 {
         self.pool.map_or(PAGE_LOG2, |p| p.page_log2)
     }
 
@@ -663,14 +709,14 @@ impl PageState {
         &self,
         limits: PagedLimits,
         layer: &[LevelGeometry],
-        rgba: bool,
+        format: impl Into<PoolFormat> + Copy,
     ) -> Option<u64> {
         let pool = match self.pool {
             // Size the request to the capacity available to a large view.
             // Fitting to the old pool after a cap increase would prevent the
             // request from ever becoming large enough to trigger regrowth.
-            Some(pool) if self.keeps(pool, limits, layer, rgba, usize::MAX) => Some(pool),
-            _ => limits.geometry(layer, rgba).0,
+            Some(pool) if self.keeps(pool, limits, layer, format, usize::MAX) => Some(pool),
+            _ => limits.geometry(layer, format).0,
         };
         let Some(pool) = pool else {
             return Some(0);
@@ -683,7 +729,7 @@ impl PageState {
             })
             .sum();
         (u64::from(pool.slots()) < demand)
-            .then(|| u64::from(pool.slots()) * PoolGeometry::page_bytes(pool.page_log2))
+            .then(|| u64::from(pool.slots()) * pool.format.slot_bytes(pool.page_log2))
     }
 
     /// Fit orthographic views at a coherent resolution before allocating any
@@ -874,15 +920,15 @@ impl PageState {
         pool: PoolGeometry,
         limits: PagedLimits,
         layer: &[LevelGeometry],
-        rgba: bool,
+        format: impl Into<PoolFormat> + Copy,
         wanted: usize,
     ) -> bool {
-        let (ideal, table) = limits.geometry(layer, rgba);
+        let (ideal, table) = limits.geometry(layer, format);
         let fits = limits.fixed + pool.bytes() + table.bytes() + self.mesh_bytes <= limits.cap;
         let regrow = wanted > pool.slots() as usize
             && ideal.is_some_and(|i| u64::from(i.slots()) * 2 >= u64::from(pool.slots()) * 3);
         pool.page_log2 == limits.page_log2(layer)
-            && pool.rgba == rgba
+            && pool.format == format.into()
             && self.table.geometry == Some(table)
             && pool.side() <= limits.max_texture
             && u32::from(pool.layers) <= limits.max_layers
@@ -912,13 +958,13 @@ impl PageState {
         views: &[PagedView],
         limits: PagedLimits,
         layer: &[LevelGeometry],
-        rgba: bool,
+        format: impl Into<PoolFormat> + Copy,
     ) -> Result<(Vec<PageCmd>, Vec<PagedTile>), Overflow> {
         let page_log2 = limits.page_log2(layer);
         let mut wanted = Vec::new();
         let mut mesh_bytes = 0;
         for view in views {
-            if let Some(m) = view.mesh {
+            if let Some(m) = view.mesh.filter(|_| !limits.band) {
                 mesh_bytes += scene_geometry_bytes(m.vertices.len() as u64, m.indices.len() as u64);
             }
             let group = view.group;
@@ -1014,18 +1060,18 @@ impl PageState {
                 } else {
                     0
                 };
-                self.keeps(pool, limits, layer, rgba, wanted.len() - omitted)
+                self.keeps(pool, limits, layer, format, wanted.len() - omitted)
             }
             None => wanted.is_empty(),
         };
         if !keeps {
-            let (pool, table) = limits.geometry(layer, rgba);
+            let (pool, table) = limits.geometry(layer, format);
             let Some(pool) = pool else {
                 return Err(Overflow {
                     needed: limits.fixed
                         + table.bytes()
-                        + MESH_RESERVE
-                        + PoolGeometry::page_bytes(page_log2),
+                        + if limits.band { 0 } else { MESH_RESERVE }
+                        + format.into().slot_bytes(page_log2),
                     cap: limits.cap,
                 });
             };
@@ -1154,7 +1200,7 @@ impl PageState {
             return Err(Overflow {
                 needed: needed
                     + mesh_bytes
-                    + (roots - slots) as u64 * PoolGeometry::page_bytes(page_log2),
+                    + (roots - slots) as u64 * format.into().slot_bytes(page_log2),
                 cap: limits.cap,
             });
         }
@@ -1477,6 +1523,7 @@ mod tests {
 
     fn limits(cap: u64, page_size: u32) -> PagedLimits {
         PagedLimits {
+            band: false,
             mosaic: false,
             cap,
             fixed: 0,

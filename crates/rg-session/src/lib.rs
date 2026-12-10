@@ -21,8 +21,8 @@
 //! counts against the arena, so the host must release **exactly once per record, including
 //! on upload errors and for records of already-superseded queries**. A token's bytes stay
 //! readable across polls; they are not invalidated by later `command`s or `poll`s. The
-//! `NativeView` manifest is the exception: it is a single buffer replaced by the next
-//! `NativeView` (`Session::view`) and needs no release.
+//! manifest mailbox ([`Session::view`]) needs no release. A peek can inspect the queued
+//! proposal by query ID. Consuming its record replaces the delivered manifest.
 //!
 //! # Registry and limits
 //!

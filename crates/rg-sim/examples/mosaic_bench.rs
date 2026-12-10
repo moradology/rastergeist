@@ -722,7 +722,7 @@ fn run(
                 Action::Idle => assert!(link.step_one(engine).unwrap(), "deadlock"),
                 Action::Yield => continue,
                 Action::Failed { err, .. } => panic!("mosaic bench: {err}"),
-                Action::Emit { .. } => unreachable!(),
+                Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => unreachable!(),
             }
             if coarse_at.is_none() {
                 for &sid in &metrics.scenes {

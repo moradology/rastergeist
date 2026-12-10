@@ -45,7 +45,15 @@ impl<S> Pending<S> {
 
     /// Whether the latest manifest has not reached the host yet.
     pub fn is_queued(&self) -> bool {
-        matches!(self.0, Some((Stage::Queued, _)))
+        self.queued_state().is_some()
+    }
+
+    /// State the host still holds while a replacement is queued.
+    pub fn queued_state(&self) -> Option<&S> {
+        match &self.0 {
+            Some((Stage::Queued, snapshot)) => Some(&snapshot.state),
+            _ => None,
+        }
     }
 
     /// The host received the manifest: keep its snapshot for a failure report.
