@@ -1554,6 +1554,7 @@ fn decode_protocol_round_trips_records_and_strictly_frames_commands() {
         content_range_start: Some(0),
         content_range_end_inclusive: Some(u64::MAX),
         content_length: None,
+        complete_length: None,
         validator: Some("é-tag".into()),
     };
     let commands = [

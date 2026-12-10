@@ -1,6 +1,30 @@
 //! Moved verbatim from `lib.rs`.
 
 use super::*;
+use crate::block_stats::StatsInputs;
+use rg_plan::{ProvisionalStretch, PruneReport};
+
+fn apply_stats(
+    plan: &mut Plan,
+    program: &QueryProgram,
+    resample: ResampleMode,
+    inputs: StatsInputs<'_>,
+) -> (PruneReport, Option<ProvisionalStretch>) {
+    let Some(program) = program.scalar().filter(|_| inputs.sources.has_stats()) else {
+        return (PruneReport::default(), None);
+    };
+    // The sketch footprint needs the original block graph, including soon-to-be fills.
+    let stretch = plan.provisional_stretch(program, &inputs, &|_| {
+        program
+            .linear_form()
+            .map_or_else(rg_kernel::Affine1::default, |form| rg_kernel::Affine1 {
+                scale: form.left.scale.get(),
+                offset: form.left.offset.get(),
+                ..Default::default()
+            })
+    });
+    (plan.prune(program, &inputs, resample), stretch)
+}
 
 /// Work for one camera or mosaic tile: `complete` textures are skipped (or
 /// evaluated for analytics unless the host supplies their words), and a
@@ -195,6 +219,7 @@ impl Engine {
         let mut manifest = None;
         let mut step_cost = 0u64;
         let mut preloaded = Vec::new();
+        let mut acceleration = None;
         let adaptive = self.link.is_adaptive()
             && q.inputs
                 .iter()
@@ -525,7 +550,7 @@ impl Engine {
                             (h > 1).then(|| u64::from(rows.min(h - 1)))
                         })
                         .sum();
-                    let (plan, coarse_units) = layout.schedule_with_extra(
+                    let (mut plan, coarse_units) = layout.schedule_with_extra(
                         &q.mosaic_extra,
                         self.sources.indices(),
                         scenes,
@@ -536,6 +561,15 @@ impl Engine {
                             camera_tile_mode(t, resident(id, t), retained, native_hist.as_ref())
                         },
                     )?;
+                    acceleration = Some(apply_stats(
+                        &mut plan,
+                        &q.program,
+                        q.resample,
+                        StatsInputs {
+                            sources: &self.sources,
+                            external_jpeg: self.external_jpeg,
+                        },
+                    ));
                     underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
                     let mut dynamic_floor = false;
@@ -970,13 +1004,25 @@ impl Engine {
                 .map(Some),
         };
         let plan_res = plan_res.and_then(|plan| {
-            plan.map(|plan| {
-                let sim = plan.simulate_min(self.arena.budget())?;
-                Ok((plan, sim))
+            plan.map(|mut plan| {
+                let (report, stretch) = acceleration.unwrap_or_else(|| {
+                    apply_stats(
+                        &mut plan,
+                        &q.program,
+                        q.resample,
+                        StatsInputs {
+                            sources: &self.sources,
+                            external_jpeg: self.external_jpeg,
+                        },
+                    )
+                });
+                let mut sim = plan.simulate_min(self.arena.budget())?;
+                sim.pruned = report;
+                Ok((plan, sim, stretch))
             })
             .transpose()
         });
-        let (plan, sim) = match plan_res {
+        let (plan, sim, stretch) = match plan_res {
             Ok(Some(planned)) => planned,
             Ok(None) => {
                 // Phase one: publish the geometry now, plan on the next poll.
@@ -994,6 +1040,25 @@ impl Engine {
             }
             Err(e) => return StepOutcome::Failed(e),
         };
+        if let Some(stretch) = stretch {
+            let action = Action::ProvisionalStretch {
+                query: q.id,
+                p02: stretch.p02,
+                p98: stretch.p98,
+                approx: stretch.approx,
+            };
+            if q.inputs
+                .iter()
+                .any(|i| self.sources.needs_identity(i.source))
+            {
+                q.pack_actions.push_back(action);
+            } else {
+                self.pending_actions.push_back(action);
+            }
+        }
+        self.native_stats.units_pruned =
+            u64::from(sim.pruned.units_const) + u64::from(sim.pruned.units_nodata);
+        self.native_stats.bytes_pruned = sim.pruned.bytes_dropped;
         self.native_stats.tiles_scheduled = plan
             .units
             .iter()

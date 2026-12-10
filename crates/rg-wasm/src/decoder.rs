@@ -91,6 +91,7 @@ pub extern "C" fn rg_dec_response(
             content_range_start: start.try_into().ok(),
             content_range_end_inclusive: end.try_into().ok(),
             content_length: len.try_into().ok(),
+            complete_length: None,
             validator: (!v.is_empty()).then(|| v.to_owned()),
         },
     ))

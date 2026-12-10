@@ -19,6 +19,7 @@ cogzilla-raster.workspace = true
 cogzilla-proj.workspace = true
 
 [dev-dependencies]
+rg-index = { path = "../rg-index" }
 rg-wasm.workspace = true
 rg-session.workspace = true
 

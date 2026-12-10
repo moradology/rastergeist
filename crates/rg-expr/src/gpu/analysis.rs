@@ -258,21 +258,18 @@ fn compare(a: Facts, b: Facts) -> Facts {
     )
 }
 
-fn transfer(op: Op<Facts>, bands: &[BandInterval]) -> Facts {
+pub(crate) fn transfer(op: Op<Facts>, band_at: impl Fn(u8) -> Option<BandInterval>) -> Facts {
     match op {
         Op::Band {
             input_idx,
             scale,
             add_offset,
         } => {
-            let band = bands
-                .get(usize::from(input_idx))
-                .copied()
-                .unwrap_or(BandInterval {
-                    interval: Interval::ALL,
-                    may_nan: true,
-                    validity: Mixed,
-                });
+            let band = band_at(input_idx).unwrap_or(BandInterval {
+                interval: Interval::ALL,
+                may_nan: true,
+                validity: Mixed,
+            });
             let r = band.interval;
             let a = if r.lo.is_nan()
                 || r.hi.is_nan()
@@ -417,7 +414,7 @@ pub fn analyze(program: &Program, bands: &[BandInterval]) -> Analysis {
             }
         }
         instructions.push(InstructionFacts {
-            result: transfer(op, bands),
+            result: transfer(op, |idx| bands.get(usize::from(idx)).copied()),
             identity_band: matches!(op, Op::Band { scale, add_offset, .. }
                 if scale.get() == 1. && add_offset.get() == 0.),
             imm_nan: match op {

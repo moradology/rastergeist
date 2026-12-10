@@ -75,3 +75,9 @@ impl FormatError {
 
 #[cfg(test)]
 mod stream_tests;
+
+pub mod pack;
+pub mod stats;
+mod wire;
+pub use stats::BlockStatsTable;
+pub use wire::{WireError, crc32c};

@@ -1056,6 +1056,7 @@ fn native_and_camera_wait_for_first_headers_only_for_large_h2_bodies() {
                             content_range_start: Some(offset),
                             content_range_end_inclusive: None,
                             content_length: None,
+                            complete_length: None,
                             validator: None,
                         },
                     )

@@ -163,7 +163,7 @@ impl TimedSimNet {
                     Action::Failed { err, .. } => {
                         return Err(format!("query failed: {err}"));
                     }
-                    Action::Yield => continue,
+                    Action::ProvisionalStretch { .. } | Action::Yield => continue,
                     Action::DecodeFetch { .. }
                     | Action::ExtendDecode { .. }
                     | Action::ExternalDecode { .. } => {
@@ -222,6 +222,7 @@ impl TimedSimNet {
                         content_range_start: Some(a.offset),
                         content_range_end_inclusive: Some(a.end.saturating_sub(1)),
                         content_length: Some(a.end - a.offset),
+                        complete_length: None,
                         validator: self.etags.get(&a.source).cloned(),
                     };
                     engine

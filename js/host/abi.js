@@ -17,7 +17,7 @@
 export const ABI_VERSION = 4;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
-  decodeFetch: 16, externalDecode: 17, extendDecode: 18,
+  provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
   residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
@@ -148,6 +148,9 @@ export function decodePoll(u8) {
   const u32 = (o) => dv.getUint32(16 + o, true);
   const u64 = (o) => dv.getBigUint64(16 + o, true);
   switch (code) {
+    case POLL.provisionalStretch:
+      Object.assign(rec, { p02: dv.getFloat32(16, true), p98: dv.getFloat32(20, true), approx: "block-footprint" });
+      break;
     case POLL.decodeFetch:
       Object.assign(rec, { worker: u32(0), epoch: u32(4), fetchId: u64(8), len: Number(u64(16)) });
       break;
@@ -262,6 +265,15 @@ export class Abi {
   resolveSource(url, revision) {
     return this.one(cmd(9).str(url).str(JSON.stringify(revision ?? null)), EV.source).view.getUint32(0, true);
   }
+  installHeaderPack(bytes, trust = "verified") {
+    // Each 80-byte entry contributes at most one byte to the result. Size
+    // the reply before applying the command, so a large page never replays.
+    this.growOut(8 + Math.floor(bytes.byteLength / 80));
+    const { view } = this.one(cmd(59).bool(trust === "unverified").bytes(bytes), 35);
+    return Array.from(new Uint8Array(view.buffer, view.byteOffset, view.byteLength),
+      status => ["Rejected", "Installed", "Partial"][status]);
+  }
+  attachBlockStats(source, bytes) { this.run(cmd(60).u32(source).bytes(bytes)); }
   resolveOrigin(origin) {
     return this.one(cmd(10).str(origin), EV.origin).view.getUint32(0, true);
   }
@@ -283,11 +295,12 @@ export class Abi {
   }
   decoderLost(worker) { this.run(cmd(52).u32(worker)); }
   remoteResponse(headers) { this.responseHeaders(headers, 53); }
-  responseHeaders({fetchId, status, crStart, crEnd, len, validator}, opcode = 58) {
+  responseHeaders({fetchId, status, crStart, crEnd, len, validator, completeLength}, opcode = 58) {
     const w = cmd(opcode).u64(fetchId).u32(status);
     for (const n of [crStart, crEnd, len]) { w.bool(n != null); if (n != null) w.u64(n); }
     w.bool(validator != null);
     if (validator != null) w.str(validator);
+    if (completeLength != null) w.u64(completeLength);
     this.run(w);
   }
   remoteProgress(id, cursor) { this.run(cmd(54).u64(id).u64(cursor)); }

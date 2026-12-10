@@ -1072,7 +1072,8 @@ test("mosaic.ts, mosaic.js and mosaic.d.ts declare the same exports and class me
   for (const [name, kind] of ts) assert.equal(dts.get(name), kind, `${name} kind in mosaic.d.ts`);
   for (const name of [...ts].filter(([, k]) => k === "class").map(([n]) => n)) {
     const tsMembers = [...classMembers(TS, name, 2)].sort();
-    assert.ok(tsMembers.length > 10, `parsed ${name} members`);
+    if (name === "StacApiBackend") assert.deepEqual(tsMembers, ["constructor", "endpoint", "fetchImpl", "search"]);
+    else assert.ok(tsMembers.length > 10, `parsed ${name} members`);
     assert.deepEqual([...classMembers(JS, name, 4)].sort(), tsMembers, `${name} members in mosaic.js`);
     assert.deepEqual([...classMembers(DTS, name, 4)].sort(), tsMembers, `${name} members in mosaic.d.ts`);
   }

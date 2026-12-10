@@ -382,7 +382,9 @@ fn histogram_only_analytics_after_a_shallow_window_reads_every_row() {
         net.drive(engine, |e, act| {
             match act {
                 Action::NativeStrip { token, .. } => e.release(token),
-                Action::PlannedGeometry(_) | Action::NativeView(_) => {}
+                Action::ProvisionalStretch { .. }
+                | Action::PlannedGeometry(_)
+                | Action::NativeView(_) => {}
                 Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
                     panic!("unexpected raw band port")
                 }
@@ -525,7 +527,9 @@ impl Host {
                     self.strips.push((row_start, row_count, data.to_vec()));
                     engine.release(token);
                 }
-                Action::PlannedGeometry(_) | Action::NativeView(_) => {}
+                Action::ProvisionalStretch { .. }
+                | Action::PlannedGeometry(_)
+                | Action::NativeView(_) => {}
                 Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
                     panic!("unexpected raw band port")
                 }
@@ -554,6 +558,7 @@ impl Host {
                 content_range_start: Some(*cursor),
                 content_range_end_inclusive: Some(*end - 1),
                 content_length: Some(*end - *cursor),
+                complete_length: None,
                 validator: Some("\"v1\"".into()),
             };
             engine.response_begin(id, &meta).unwrap();

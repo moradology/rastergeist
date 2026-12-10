@@ -1,3 +1,4 @@
+import { HeaderPackClient, discoverHeaderPack, type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
@@ -91,6 +92,8 @@ export interface StacItem {
 }
 
 export interface StacFeatureCollection {
+  complete?: boolean;
+  revision?: string;
   type: "FeatureCollection";
   features: StacItem[];
   links?: Array<{ rel?: string; href?: string; [key: string]: unknown }>;
@@ -1309,7 +1312,27 @@ function buildMosaicWithMeta(
   };
 }
 
+export interface StacSearchBackend {
+  search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
+}
+export class StacApiBackend implements StacSearchBackend {
+  private readonly endpoint: string;
+  private readonly fetchImpl: typeof fetch;
+  constructor(endpoint = EARTH_SEARCH_V1_ENDPOINT, fetchImpl: typeof fetch = fetch) {
+    this.endpoint = endpoint;
+    this.fetchImpl = fetchImpl;
+  }
+  search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection> {
+    return searchStac(this.endpoint, req, this.fetchImpl, opts);
+  }
+}
+
 export interface LazyStacCatalogOptions {
+  backend?: StacSearchBackend;
+  headerPack?: HeaderPackOption;
+  collection?: PackCollection;
+  packTrust?: PackTrust;
+  installHeaderPack?: PackInstaller;
   endpoint?: string;
   collections?: string[];
   limit?: number;
@@ -1710,13 +1733,13 @@ interface InFlightSearch {
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export class LazyStacCatalog {
-  private readonly endpoint: string;
+  private readonly backend: StacSearchBackend;
+  private readonly pack?: HeaderPackClient;
   private collections: string[];
   private readonly limit: number;
   private readonly baseQuery?: Record<string, Record<string, unknown>>;
   private readonly baseDatetime?: string;
   private readonly padFraction: number;
-  private readonly fetchImpl: typeof fetch;
   private readonly maxItems: number;
   private readonly maxRegions: number;
   private readonly timeoutMs: number;
@@ -1756,7 +1779,11 @@ export class LazyStacCatalog {
   get evictedItems(): number { return this.evictionCount; }
 
   constructor(opts: LazyStacCatalogOptions = {}) {
-    this.endpoint = opts.endpoint ?? EARTH_SEARCH_V1_ENDPOINT;
+    this.backend = opts.backend ?? new StacApiBackend(opts.endpoint, opts.fetchImpl);
+    const packUrl = discoverHeaderPack(opts.headerPack, opts.collection);
+    if (packUrl && opts.installHeaderPack) this.pack = new HeaderPackClient(packUrl, {
+      fetchImpl: opts.fetchImpl, install: opts.installHeaderPack, trust: opts.packTrust,
+    });
     this.collections = [...new Set(opts.collections ?? ["sentinel-2-l2a"])].sort();
     this.limit = opts.limit ?? 40;
     this.baseQuery = opts.query;
@@ -1765,7 +1792,7 @@ export class LazyStacCatalog {
       typeof opts.padFraction === "number" && Number.isFinite(opts.padFraction) && opts.padFraction >= 0
         ? opts.padFraction
         : 0.25;
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+
     this.maxItems = positiveInteger(opts.maxItems, 2000);
     this.maxRegions = positiveInteger(opts.maxRegions, 256);
     this.timeoutMs =
@@ -1850,6 +1877,12 @@ export class LazyStacCatalog {
       const wide = this.coverage(this.padded(view), level, params, false, view);
       return !wide.missing.length && !wide.assess.length;
     });
+  }
+
+  async readHeaderPacks(bounds: readonly [number, number, number, number], opts: CoverageQuery, signal: AbortSignal): Promise<void> {
+    if (!this.pack) return;
+    await Promise.all(clippedViews(bounds).map(view => this.pack!.read(bounds3857ToBbox4326(this.padded(view)),
+      { datetime: opts.datetime ?? this.baseDatetime, signal })));
   }
 
   /** The view grown by `padFraction` on every side, clamped to the Web Mercator square. */
@@ -2415,10 +2448,8 @@ export class LazyStacCatalog {
       onAbort = () => reject(signal.reason);
       signal.addEventListener("abort", onAbort, { once: true });
     });
-    const response = searchStac(this.endpoint, req, this.fetchImpl, { signal });
-    response.catch(() => undefined);
     try {
-      const collection = await Promise.race([response, aborted]);
+      const collection = await Promise.race([this.backend.search(req, { signal }), aborted]);
       if (signal.aborted) throw signal.reason;
       this.requestsMade++;
       return collection;
@@ -2756,6 +2787,7 @@ function regionCovers(region: CoveredRegion, params: SearchParams): boolean {
  * link means more pages exist, whatever the counts say.
  */
 function isComplete(page: StacFeatureCollection, limit: number | undefined): boolean {
+  if (typeof page.complete === "boolean") return page.complete;
   if (Array.isArray(page.links) && page.links.some((link) => link && link.rel === "next")) return false;
   const returned = page.features.length;
   const matched = page.numberMatched ?? page.context?.matched;

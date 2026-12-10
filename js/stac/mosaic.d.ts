@@ -1,3 +1,4 @@
+import { type HeaderPackOption, type PackCollection, type PackInstaller, type PackTrust } from "./header-pack.js";
 /**
  * Zero-dependency TypeScript STAC API client, deterministic item filter/deduplicator,
  * and builder for the `mosaic` option of `RastergeistClient.render()` (`js/rastergeist.js`).
@@ -45,6 +46,8 @@ export interface StacItem {
     collection?: string;
 }
 export interface StacFeatureCollection {
+    complete?: boolean;
+    revision?: string;
     type: "FeatureCollection";
     features: StacItem[];
     links?: Array<{
@@ -250,7 +253,21 @@ export declare function filterAndOrderStacItems(items: readonly StacItem[], filt
  * scene's). At most `MAX_MOSAIC_SCENES` scenes are kept (the top-most).
  */
 export declare function buildRastergeistMosaic(items: readonly StacItem[], opts?: BuildMosaicOptions): BuiltMosaic;
+export interface StacSearchBackend {
+    search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
+}
+export declare class StacApiBackend implements StacSearchBackend {
+    private readonly endpoint;
+    private readonly fetchImpl;
+    constructor(endpoint?: string, fetchImpl?: typeof fetch);
+    search(req: StacSearchRequest, opts: SearchStacOptions): Promise<StacFeatureCollection>;
+}
 export interface LazyStacCatalogOptions {
+    backend?: StacSearchBackend;
+    headerPack?: HeaderPackOption;
+    collection?: PackCollection;
+    packTrust?: PackTrust;
+    installHeaderPack?: PackInstaller;
     endpoint?: string;
     collections?: string[];
     limit?: number;
@@ -422,13 +439,13 @@ export declare const MAX_STAC_GRID_LEVEL = 14;
  *   once on insert, so culling and sorting never repeat projection or date parsing.
  */
 export declare class LazyStacCatalog {
-    private readonly endpoint;
+    private readonly backend;
+    private readonly pack?;
     private collections;
     private readonly limit;
     private readonly baseQuery?;
     private readonly baseDatetime?;
     private readonly padFraction;
-    private readonly fetchImpl;
     private readonly maxItems;
     private readonly maxRegions;
     private readonly timeoutMs;
@@ -480,6 +497,7 @@ export declare class LazyStacCatalog {
      * caller explicitly seeded coverage of the viewport using `addItems`.
      */
     isCovered(viewportBounds3857: readonly [number, number, number, number], query?: CoverageQuery): boolean;
+    readHeaderPacks(bounds: readonly [number, number, number, number], opts: CoverageQuery, signal: AbortSignal): Promise<void>;
     /** The view grown by `padFraction` on every side, clamped to the Web Mercator square. */
     private padded;
     /** Forget regions whose failed gap-fill follow-up has waited long enough to be retried. */

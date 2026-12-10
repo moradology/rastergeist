@@ -424,6 +424,7 @@ impl Http11Link {
                 content_range_start: Some(conn.req.offset),
                 content_range_end_inclusive: Some(conn.req.end.saturating_sub(1)),
                 content_length: Some(conn.req.end.saturating_sub(conn.req.offset)),
+                complete_length: None,
                 validator: Some(format!("\"scene-{}\"", conn.req.source.0)),
             };
             engine
@@ -746,7 +747,7 @@ fn run_scenario_with(
             | Action::ExtendDecode { .. }
             | Action::ExternalDecode { .. } => unreachable!("local benchmark has no decode pool"),
             Action::Idle => assert!(link.step_one(&mut engine).unwrap(), "deadlock in {name}"),
-            Action::Yield => continue,
+            Action::ProvisionalStretch { .. } | Action::Yield => continue,
             Action::Failed { err, .. } => panic!("{name}: {err}"),
             Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => unreachable!(),
         }

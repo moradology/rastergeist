@@ -1332,6 +1332,17 @@ self.onmessage = async (ev) => {
   // Every message handler starts a fresh event-loop turn.
   slice.newTurn();
   const msg = ev.data;
+  if (msg.type === "installHeaderPack" || msg.type === "attachBlockStats") {
+    await ensureWasm();
+    if (msg.type === "installHeaderPack") {
+      const entries = abi.installHeaderPack(msg.bytes, msg.trust);
+      self.postMessage({ type: "packInstalled", entries });
+    } else {
+      const source = typeof msg.source === "string" ? resolveSource(msg.source, msg.revision) : msg.source;
+      abi.attachBlockStats(source, msg.bytes);
+    }
+    return;
+  }
   if (msg.type === "decodePortLost") {
     handedPorts.get(msg.token)?.onerror?.();
     return;
@@ -2083,6 +2094,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         void externalDecode(rec);
       } else if (code === POLL.extendDecode) {
         decodePool.extend(rec);
+      } else if (code === POLL.provisionalStretch) {
+        self.postMessage({ type: "provisionalStretch", qid: rec.query, viewportId: msg.viewportId,
+          p02: rec.p02, p98: rec.p98, approx: rec.approx });
       } else if (code === 8) {
         const [tile, first, rows, width] = rec.request;
         const [group, ifd, x, y] = rec.address;
@@ -2301,6 +2315,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       if (code === 1 || code === POLL.decodeFetch) issueFetch(rec);
       else if (code === POLL.extendDecode) decodePool.extend(rec);
       else if (code === POLL.externalDecode) void externalDecode(rec);
+      else if (code === POLL.provisionalStretch) self.postMessage({ type: "provisionalStretch",
+        qid: rec.query, viewportId: msg.viewportId, p02: rec.p02, p98: rec.p98, approx: rec.approx });
       else if (code === 5) cancelFetch(rec);
       else if (code < 0) failRun(code, rec);
       else break;

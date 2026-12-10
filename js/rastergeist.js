@@ -272,7 +272,7 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch"];
+const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "provisionalStretch"];
 const WORKER_EVENT = {
   ready: "ready",
   restored: "restored",
@@ -288,8 +288,10 @@ const WORKER_EVENT = {
   nativeStyled: "styled",
   nativeView: "view",
   cancelled: "cancelled",
+  packInstalled: "packInstalled",
+  provisionalStretch: "provisionalStretch",
 };
-const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback"]);
+const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback", "provisionalStretch"]);
 const RENDER_TYPES = ["nativeTiles3857", "nativeMosaic3857", "viewport3857", "xyzTile", "run"];
 /** Max painter scenes per mosaic, matching `rg_submit_native_mosaic_3857`. */
 export const MAX_MOSAIC_SCENES = 256;
@@ -650,6 +652,15 @@ export class RastergeistClient {
         setTimeout(() => { throw e; }, 0);
       }
     }
+  }
+
+  /** Install an explicitly configured page before submitting its scenes. */
+  installHeaderPack(bytes, trust = "verified") {
+    return this._post({ type: "installHeaderPack", bytes, trust });
+  }
+
+  attachBlockStats(source, bytes, revision) {
+    return this._post({ type: "attachBlockStats", source, bytes, revision });
   }
 
   _post(msg, transfer) {

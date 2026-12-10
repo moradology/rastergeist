@@ -516,3 +516,32 @@ describe("demo helpers", () => {
     assert.equal(stickyFlags.at(-1), true);
   });
 });
+
+test("header page discovery overlaps the search and a slow page cannot hold the final render", async () => {
+  const h = harness();
+  let packSignal;
+  h.catalog.readHeaderPacks = (_bounds, _query, signal) => {
+    packSignal = signal;
+    return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  };
+  const pending = h.controller.refresh();
+  assert.ok(packSignal && !packSignal.aborted);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls.length, 1);
+  h.calls[0].respond([ITEM_A]);
+  assert.equal((await pending).fetched, true);
+  assert.equal(h.renders.at(-1).phase, "final");
+  assert.ok(packSignal.aborted);
+  assert.equal(h.controller.packReadFailures, 0);
+});
+
+test("a broken pack is counted while live STAC coverage still renders", async () => {
+  const h = harness();
+  h.catalog.readHeaderPacks = () => { throw new Error("Invalid header pack CRC"); };
+  const pending = h.controller.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  h.calls[0].respond([ITEM_A]);
+  assert.equal((await pending).fetched, true);
+  assert.equal(h.controller.packReadFailures, 1);
+  assert.equal(h.renders.at(-1).phase, "final");
+});

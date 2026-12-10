@@ -103,6 +103,7 @@ export interface ViewportCatalog<M extends BuiltMosaic = BuiltMosaic> {
   rerank?(): void;
   isCovered(bounds: Bounds3857, query?: CoverageQuery): boolean;
   ensureCoverage(bounds: Bounds3857, opts?: EnsureCoverageOptions): Promise<{ fetched: boolean; partial?: boolean }>;
+  readHeaderPacks?(bounds: Bounds3857, opts: CoverageQuery, signal: AbortSignal): Promise<void>;
   buildVisibleMosaic(bounds: Bounds3857, opts?: BuildVisibleMosaicOptions): M;
 }
 
@@ -222,6 +223,8 @@ export declare class StacViewportController<M extends BuiltMosaic = BuiltVisible
   readonly stacCloudFloor: number;
   /** Number of STAC searches this controller is waiting on. */
   readonly fetching: number;
+  /** Failed accelerator reads across refreshes, excluding cancelled requests. */
+  readonly packReadFailures: number;
   /** Sequence number of the latest refresh. */
   readonly seq: number;
   /** True while the latest refresh is waiting on a STAC search. */
