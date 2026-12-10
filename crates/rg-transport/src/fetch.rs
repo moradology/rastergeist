@@ -381,12 +381,22 @@ pub fn demux(
     out
 }
 
+/// Cursor movement shared by local byte ingestion and remote progress reports.
+/// A progress acknowledgement covers transport bytes. Decoder completion is
+/// acknowledged separately so a failing final slice cannot settle a block.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Advance {
+    pub received: u64,
+    pub foreground: u64,
+}
+
 /// Result of feeding one chunk to a fetch.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Ingest {
     pub slices: Vec<BlockSlice>,
     /// Block bytes to charge to a live query (zero for background fetches).
     pub block_bytes: u64,
+
     /// Metadata bytes to charge to a live query.
     pub metadata_bytes: u64,
 }
@@ -533,6 +543,22 @@ impl FetchTable {
         }
     }
 
+    /// The network cursor of a remote fetch can pass a live block while its
+    /// row slabs are still queued. Reclaim that GET until decode acknowledges
+    /// delivery; treating it as a speculative tail could cancel pinned rows.
+    pub fn reassign_remote(&mut self, id: FetchId, live_end: Option<u64>) -> OwnerChange {
+        if let Some((body, cursor, _)) = self.blocks_mut(id)
+            && live_end.is_some_and(|end| end <= cursor)
+        {
+            if body.owner == FetchOwner::Foreground {
+                return OwnerChange::Unchanged;
+            }
+            body.owner = FetchOwner::Foreground;
+            return OwnerChange::Updated;
+        }
+        self.reassign(id, live_end)
+    }
+
     /// The decoder `(key, generation)` stopped: no fetch owes it bytes any more. Returns
     /// the fetches whose pending share was abandoned.
     pub fn abandon(&mut self, key: BlockKey, generation: u32) -> Vec<FetchId> {
@@ -672,13 +698,6 @@ impl FetchTable {
                 meta.status
             )));
         }
-        if let Some(v) = &meta.validator
-            && let Err(pinned) = pin(f.source, v)
-        {
-            return Err(RangeContract(format!(
-                "source validator changed: pinned={pinned}, got={v}"
-            )));
-        }
         if let Some(rs) = meta.content_range_start
             && rs != f.range.start
         {
@@ -687,8 +706,51 @@ impl FetchTable {
                 f.range.start
             )));
         }
+        // Metadata probes can legitimately end at EOF before the requested
+        // upper bound. Block descriptors require the complete byte range.
+        if !f.is_metadata()
+            && (meta
+                .content_length
+                .is_some_and(|len| len != f.range.end - f.range.start)
+                || meta
+                    .content_range_end_inclusive
+                    .is_some_and(|end| end.checked_add(1) != Some(f.range.end)))
+        {
+            return Err(RangeContract(
+                "response extent differs from block range".into(),
+            ));
+        }
+        if let Some(v) = &meta.validator
+            && let Err(pinned) = pin(f.source, v)
+        {
+            return Err(RangeContract(format!(
+                "source validator changed: pinned={pinned}, got={v}"
+            )));
+        }
         f.phase = FetchPhase::Streaming;
         Ok(Some(f.source))
+    }
+
+    /// Advance a block GET to an absolute file offset. Duplicate progress is idempotent.
+    pub fn advance(&mut self, id: FetchId, cursor: u64) -> Result<Advance, RangeContract> {
+        let Some(f) = self.get_mut(&id) else {
+            return Ok(Advance::default());
+        };
+        if f.is_metadata() || cursor < f.cursor || cursor > f.range.end {
+            return Err(RangeContract("invalid block response cursor".into()));
+        }
+        let received = cursor - f.cursor;
+        let foreground = match f.owner() {
+            Some(FetchOwner::SharedUntil(end)) => received.min(end.saturating_sub(f.cursor)),
+            Some(FetchOwner::Detached | FetchOwner::Draining) => 0,
+            _ => received,
+        };
+        f.cursor = cursor;
+        f.phase = FetchPhase::Streaming;
+        Ok(Advance {
+            received,
+            foreground,
+        })
     }
 
     /// Feed a chunk to a fetch: advance its cursor and compute each block's slice.
@@ -718,7 +780,7 @@ impl FetchTable {
                     ..Ingest::default()
                 })
             }
-            FetchBody::Blocks(BlocksBody { shares, owner, .. }) => {
+            FetchBody::Blocks(BlocksBody { shares, .. }) => {
                 if chunk_end > f.range.end {
                     return Err(RangeContract("body exceeds requested range".into()));
                 }
@@ -728,11 +790,10 @@ impl FetchTable {
                     }
                 }
                 let slices = demux(shares, chunk_start, chunk.len(), f.range.end, &current);
-                let live = is_live && !matches!(owner, FetchOwner::Detached | FetchOwner::Draining);
-                f.cursor = chunk_end;
+                let advance = self.advance(id, chunk_end)?;
                 Ok(Ingest {
                     slices,
-                    block_bytes: if live { chunk.len() as u64 } else { 0 },
+                    block_bytes: if is_live { advance.foreground } else { 0 },
                     metadata_bytes: 0,
                 })
             }
@@ -913,6 +974,31 @@ mod tests {
         assert_eq!(
             t.ingest(FetchId(9), &[0; 4], true, |_| None).unwrap(),
             Ingest::default()
+        );
+    }
+
+    #[test]
+    fn remote_progress_crossing_a_shared_boundary_is_idempotent() {
+        let id = FetchId(1);
+        let mut t = table_with(1, two_block_fetch(FetchOwner::SharedUntil(110)));
+        assert!(t.advance(id, 99).is_err());
+        assert!(t.advance(id, 131).is_err());
+        assert_eq!(t[&id].cursor, 100);
+        assert_eq!(
+            t.advance(id, 118).unwrap(),
+            Advance {
+                received: 18,
+                foreground: 10
+            }
+        );
+        assert!(t.release_shared_if_reached(id));
+        assert_eq!(t.advance(id, 118).unwrap(), Advance::default());
+        assert_eq!(
+            t.advance(id, 130).unwrap(),
+            Advance {
+                received: 12,
+                foreground: 0
+            }
         );
     }
 

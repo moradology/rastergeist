@@ -7,6 +7,11 @@
 //! 3. Exact agreement with `cogzilla-tiff` whole-block oracle
 //! 4. Hard bounded memory (`peak_arena <= arena_bytes`)
 
+pub mod pool;
+
+#[cfg(test)]
+mod pool_tests;
+
 use std::collections::BTreeMap;
 
 use rg_core::{FetchId, SourceId, WorkBudget};
@@ -168,6 +173,11 @@ impl SimNet {
                     // The host supplies resident texture words for analytics.
                     Action::Yield if engine.resident_analytics_request().is_some() => {
                         on_output(engine, Action::Yield)?;
+                    }
+                    Action::DecodeFetch { .. }
+                    | Action::ExternalDecode { .. }
+                    | Action::ExtendDecode { .. } => {
+                        return Err("remote action requires SimPool".into());
                     }
                     Action::Yield => continue,
                     Action::Idle => break,

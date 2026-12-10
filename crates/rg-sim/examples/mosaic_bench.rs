@@ -719,6 +719,11 @@ fn run(
                     metrics.arena = metrics.arena.max(stats.peak_arena_bytes);
                     break;
                 }
+                Action::DecodeFetch { .. }
+                | Action::ExtendDecode { .. }
+                | Action::ExternalDecode { .. } => {
+                    unreachable!("local benchmark has no decode pool")
+                }
                 Action::Idle => assert!(link.step_one(engine).unwrap(), "deadlock"),
                 Action::Yield => continue,
                 Action::Failed { err, .. } => panic!("mosaic bench: {err}"),

@@ -1246,3 +1246,126 @@ fn deflate_stop_keeps_the_ignore_trailing_policy() {
     assert_eq!(run_all(Some(2)).buf, b"ABCD");
     assert_eq!(run_all(Some(1)).rows, 1);
 }
+
+#[test]
+fn window_drains_high_expansion_input_without_overwriting_live_predictor_rows() {
+    for compression in [Compression::None, Compression::Deflate, Compression::Zstd] {
+        for (sample_type, predictor) in [
+            (SampleType::Uint16, Predictor::HorizontalInt),
+            (SampleType::Float32, Predictor::FloatingPoint),
+        ] {
+            let spec = BlockSpec {
+                predictor,
+                sample_type,
+                ..spec(compression, 23, 73)
+            };
+            let stride = spec.row_stride_bytes().unwrap();
+            let expected: Vec<u8> = (0..stride * 73).map(|i| (i % 13) as u8).collect();
+            let filtered = predict(spec, &expected);
+            let input = match compression {
+                Compression::Zstd => with_checksum(&filtered),
+                Compression::Deflate => zlib(&filtered),
+                _ => filtered,
+            };
+            for window in [1u32, 3, 11] {
+                for chunk_size in [7, input.len()] {
+                    let mut dec = StreamBlockDecoder::with_mode(
+                        spec,
+                        vec![],
+                        None,
+                        SinkMode::Window { rows: window },
+                    )
+                    .unwrap();
+                    let mut offset = 0;
+                    let mut exported = 0;
+                    while offset != input.len() || exported != spec.height {
+                        let end = input.len().min(offset + chunk_size);
+                        let consumed = dec.push_partial(&input[offset..end]).unwrap();
+                        offset += consumed;
+                        let live = dec.exportable_rows();
+                        assert_eq!(live.start, exported);
+                        assert!(live.len() <= window as usize);
+                        if dec.window_full() {
+                            assert_eq!(dec.push_partial(&input[offset..end]).unwrap(), 0);
+                        }
+                        let count = live.len().min(2);
+                        assert!(
+                            consumed != 0 || count != 0,
+                            "{compression:?} made no progress"
+                        );
+                        let next = exported + count as u32;
+                        assert_eq!(
+                            dec.rows_bytes(exported..next),
+                            &expected[exported as usize * stride..next as usize * stride]
+                        );
+                        exported = next;
+                        dec.ack_rows(exported);
+                    }
+                    dec.finish_in_place().unwrap();
+                    assert_eq!(dec.into_buffer().len(), window as usize * stride);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn window_refuses_history_codecs_and_out_of_window_reads() {
+    for codec in [Compression::Lzw, Compression::Jpeg] {
+        assert!(matches!(
+            StreamBlockDecoder::with_mode(
+                spec(codec, 2, 3),
+                vec![],
+                None,
+                SinkMode::Window { rows: 1 }
+            ),
+            Err(FormatError::InvalidWindow)
+        ));
+    }
+    let mut dec = StreamBlockDecoder::with_mode(
+        spec(Compression::None, 2, 3),
+        vec![],
+        None,
+        SinkMode::Window { rows: 1 },
+    )
+    .unwrap();
+    assert_eq!(dec.push_partial(b"aabbcc").unwrap(), 2);
+    dec.ack_rows(1);
+    assert_eq!(dec.push_partial(b"bbcc").unwrap(), 2);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dec.row_bytes(0))).is_err());
+}
+
+#[test]
+fn window_rejects_zstd_history_above_worker_limit() {
+    let spec = spec(Compression::Zstd, 64, 64);
+    let mut dec =
+        StreamBlockDecoder::with_mode(spec, vec![], None, SinkMode::Window { rows: 1 }).unwrap();
+    dec.set_zstd_window_limit(512);
+    let data = encode(Compression::Zstd, &vec![0; 4096]);
+    assert!(matches!(
+        dec.push_partial(&data),
+        Err(FormatError::ZstdDecode(_))
+    ));
+}
+
+#[test]
+fn zstd_window_cannot_extend_a_block_already_cut_beyond_its_published_rows() {
+    let spec = spec(Compression::Zstd, 16, 128);
+    let expected = vec![7; 16 * 128];
+    let input = encode(Compression::Zstd, &expected);
+    let mut dec = StreamBlockDecoder::with_mode(spec, vec![], None, SinkMode::Window { rows: 1 })
+        .unwrap()
+        .with_stop_row(Some(96));
+    let mut pos = dec.push_partial(&input).unwrap();
+    assert_eq!(dec.watermark(), 1);
+    assert!(!dec.is_stopped());
+    assert_eq!(dec.zstd_regenerated(), Some(96 * 16));
+    assert!(!dec.extend_stop_row(Some(128)));
+    while !dec.is_stopped() {
+        dec.ack_rows(dec.watermark());
+        pos += dec.push_partial(&input[pos..]).unwrap();
+    }
+    assert_eq!(dec.watermark(), 96);
+    assert_eq!(pos, input.len());
+    dec.finish_in_place().unwrap();
+}

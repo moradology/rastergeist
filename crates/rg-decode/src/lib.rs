@@ -1,0 +1,712 @@
+//! Sans-IO remote TIFF block decoding. The host supplies response headers and
+//! chunks, copies complete strips into transfer slabs, and acknowledges rows.
+//! A single 64 KiB staging buffer services every fetch on this worker, even
+//! when one highly compressed chunk requires many windows of output.
+mod descriptor;
+pub use descriptor::*;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
+
+use rg_core::{BlockKey, FetchId, SourceId};
+use rg_format::{BlockSpec, FormatError, StreamBlockDecoder, jpeg_fits_worker, splice_jpeg_tables};
+use rg_transport::{
+    BlockSlice, CoalescedBlock, DrainPolicy, Fetch, FetchOwner, FetchPhase, FetchTable,
+    RangeContract, ResponseMeta,
+};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockEnd {
+    Settled {
+        rows: u32,
+    },
+    Stopped {
+        rows: u32,
+    },
+    Failed,
+    /// A valid Zstd frame requires more window memory than this reservation.
+    NeedsLocal,
+}
+
+#[derive(Debug)]
+pub enum Event<'a> {
+    Strip {
+        fetch: FetchId,
+        key: BlockKey,
+        generation: u32,
+        rows: Range<u32>,
+        bytes: &'a [u8],
+    },
+    External {
+        fetch: FetchId,
+        key: BlockKey,
+        generation: u32,
+        spliced: Vec<u8>,
+        spec: BlockSpec,
+    },
+    Block {
+        fetch: FetchId,
+        key: BlockKey,
+        generation: u32,
+        kind: BlockEnd,
+    },
+    Progress {
+        fetch: FetchId,
+        cursor: u64,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("row or input staging credit exhausted; retry the same chunk after exporting rows")]
+    WouldOverrun,
+    #[error("input chunk exceeds the worker staging slab")]
+    ChunkTooLarge,
+    #[error("unknown or inactive remote fetch")]
+    Inactive,
+    #[error("range contract: {0}")]
+    Range(RangeContract),
+    #[error("external result does not match the pending block")]
+    External,
+    #[error(transparent)]
+    Format(#[from] FormatError),
+}
+
+enum Body {
+    Codec(Box<StreamBlockDecoder>),
+    // Compressed bytes remain available until native decode succeeds or falls back.
+    External {
+        tile: Vec<u8>,
+        ready: bool,
+        sent: bool,
+    },
+    Pixels(Vec<u8>),
+}
+
+type SlotId = (BlockKey, u32);
+struct Slot {
+    fetch: FetchId,
+    desc: BlockDescriptor,
+    body: Body,
+    exported: u32,
+    end: Option<BlockEnd>,
+    charge: usize,
+}
+
+impl Slot {
+    fn watermark(&self) -> u32 {
+        match &self.body {
+            Body::Codec(codec) => codec.watermark(),
+            Body::External { .. } => 0,
+            Body::Pixels(_) => self.desc.spec.height,
+        }
+    }
+
+    fn blocks_ingest(&self) -> bool {
+        // Queue the early-stop terminal before accepting more of this block's
+        // bytes. A withheld slab must not move the cancellation cursor.
+        matches!(self.end, Some(BlockEnd::Stopped { .. }))
+            || (self.end.is_none()
+                && matches!(&self.body, Body::Codec(codec) if codec.window_full()))
+    }
+
+    /// Return consumed input and whether this slice is drained. A codec may
+    /// still hold regenerated output even after consuming all its input.
+    fn push(&mut self, input: &[u8], last: bool) -> Result<(usize, bool), FormatError> {
+        if self.end.is_some() {
+            return Ok((input.len(), true));
+        }
+        match &mut self.body {
+            Body::Codec(codec) => {
+                let n = codec.push_partial(input)?;
+                if codec.is_stopped() {
+                    self.end = Some(BlockEnd::Stopped {
+                        rows: codec.watermark(),
+                    });
+                    return Ok((input.len(), true));
+                }
+                let done = n == input.len() && !codec.window_full();
+                if last && done {
+                    codec.finish_in_place()?;
+                    self.end = Some(BlockEnd::Settled {
+                        rows: codec.watermark(),
+                    });
+                }
+                Ok((n, done))
+            }
+            Body::External { tile, ready, .. } => {
+                tile.extend_from_slice(input);
+                *ready |= last;
+                Ok((input.len(), true))
+            }
+            Body::Pixels(_) => Ok((input.len(), true)),
+        }
+    }
+}
+
+struct Request {
+    charge: usize,
+    validator: Option<String>,
+    ended: bool,
+    progress: Option<u64>,
+}
+
+struct Staged {
+    fetch: FetchId,
+    slices: VecDeque<BlockSlice>,
+}
+
+pub struct DecodeWorker {
+    epoch: Option<u32>,
+    budget: usize,
+    reserved: usize,
+    transport: FetchTable,
+    requests: BTreeMap<FetchId, Request>,
+    slots: BTreeMap<SlotId, Slot>,
+    tables: BTreeMap<(SourceId, u16), Box<[u8]>>,
+    staging: Vec<u8>,
+    staged: Option<Staged>,
+}
+
+impl Default for DecodeWorker {
+    fn default() -> Self {
+        Self::with_budget(usize::MAX)
+    }
+}
+
+impl DecodeWorker {
+    /// The caller separately owns transfer slabs. `budget` includes compressed
+    /// input staging, stored tables and all active block reservations.
+    pub fn with_budget(budget: usize) -> Self {
+        Self {
+            epoch: None,
+            budget,
+            reserved: 0,
+            transport: FetchTable::default(),
+            requests: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            staging: Vec::new(),
+            staged: None,
+        }
+    }
+
+    pub fn register_tables(
+        &mut self,
+        source: SourceId,
+        ifd: u16,
+        bytes: Vec<u8>,
+    ) -> Result<(), DescError> {
+        let key = (source, ifd);
+        if let Some(prev) = self.tables.get(&key) {
+            return if prev.as_ref() == bytes {
+                Ok(())
+            } else {
+                Err(DescError("table changed without reset"))
+            };
+        }
+        let charge = table_overhead(bytes.len()).ok_or(DescError("worker table budget"))?;
+        if self
+            .used()
+            .checked_add(charge)
+            .is_none_or(|n| n > self.budget)
+        {
+            return Err(DescError("worker table budget"));
+        }
+        self.tables.insert(key, bytes.into_boxed_slice());
+        Ok(())
+    }
+
+    pub fn table_bytes(&self) -> usize {
+        self.tables
+            .values()
+            .map(|t| table_overhead(t.len()).expect("validated table size"))
+            .sum()
+    }
+    /// Transient block reservations plus request metadata retained through EOF.
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+    pub fn used(&self) -> usize {
+        self.reserved + self.table_bytes() + self.staging.capacity()
+    }
+    pub fn has_fetch(&self, id: FetchId) -> bool {
+        self.requests.contains_key(&id)
+    }
+
+    /// A stale reset cannot discard a newer epoch. Slab ownership lives in the host.
+    pub fn reset(&mut self, epoch: u32) {
+        if self.epoch.is_some_and(|current| epoch < current) {
+            return;
+        }
+        self.transport = FetchTable::default();
+        self.requests.clear();
+        self.slots.clear();
+        self.staged = None;
+        // Tables are immutable for a source/IFD and installed once per worker lifetime.
+        self.reserved = 0;
+        self.epoch = Some(epoch);
+    }
+
+    pub fn begin_fetch(&mut self, blob: &[u8]) -> Result<FetchId, DescError> {
+        let count = FetchDescriptor::record_count(blob)?;
+        let request_charge = fetch_overhead(count).ok_or(DescError("request size overflow"))?;
+        let available = self
+            .budget
+            .saturating_sub(self.used() - self.staging.capacity())
+            .saturating_sub(STAGING_BYTES);
+        if request_charge > available {
+            return Err(DescError("worker request budget"));
+        }
+        let desc = FetchDescriptor::decode(blob)?;
+        if self.epoch.is_some_and(|epoch| epoch != desc.epoch) || self.has_fetch(desc.fetch) {
+            return Err(DescError("epoch or repeated fetch"));
+        }
+        let mut slots = BTreeMap::new();
+        let mut blocks = Vec::with_capacity(desc.blocks.len());
+        let mut charge = request_charge;
+        for b in desc.blocks {
+            let id = (b.key, b.generation);
+            if self.slots.contains_key(&id) {
+                return Err(DescError("block already assigned"));
+            }
+            let tables = self
+                .tables
+                .get(&(b.key.source, b.key.ifd))
+                .map(AsRef::as_ref);
+            let bytes = b
+                .footprint_with_tables(tables.map_or(0, <[u8]>::len))
+                .ok_or(DescError("block size overflow"))?;
+            charge = charge
+                .checked_add(bytes)
+                .ok_or(DescError("span size overflow"))?;
+            if charge > available {
+                return Err(DescError("worker block budget"));
+            }
+            let mut end = None;
+            let body = if b.jpeg_path == JpegPath::Native {
+                let mut tile = Vec::new();
+                tile.try_reserve_exact(b.len as usize)
+                    .map_err(|_| DescError("JPEG tile allocation"))?;
+                Body::External {
+                    tile,
+                    ready: false,
+                    sent: false,
+                }
+            } else {
+                let mut d = StreamBlockDecoder::with_mode(b.spec, Vec::new(), tables, b.sink_mode)
+                    .map_err(|_| DescError("unsupported block decoder"))?
+                    .with_stop_row(b.stop_row);
+                d.bound_jpeg_scratch();
+                d.set_zstd_window_limit(b.zstd_window() as u64);
+                if d.is_stopped() {
+                    end = Some(BlockEnd::Stopped { rows: 0 });
+                }
+                Body::Codec(Box::new(d))
+            };
+            blocks.push(CoalescedBlock {
+                key: b.key,
+                offset: b.offset,
+                len: b.len,
+            });
+            slots.insert(
+                id,
+                Slot {
+                    fetch: desc.fetch,
+                    desc: b,
+                    body,
+                    exported: 0,
+                    end,
+                    charge: bytes,
+                },
+            );
+        }
+        if self.staging.capacity() == 0 {
+            self.staging
+                .try_reserve_exact(STAGING_BYTES)
+                .map_err(|_| DescError("input staging allocation"))?;
+        }
+        let fetch = Fetch::blocks(
+            desc.source,
+            desc.start..desc.end,
+            blocks,
+            FetchOwner::Foreground,
+            DrainPolicy::default(),
+        );
+        let generations: BTreeMap<_, _> = slots.keys().copied().collect();
+        self.transport.insert(
+            desc.fetch,
+            fetch.with_generations(|key| generations[key]).issued(),
+        );
+        self.requests.insert(
+            desc.fetch,
+            Request {
+                charge: request_charge,
+                validator: desc.validator,
+                ended: false,
+                progress: None,
+            },
+        );
+        self.slots.append(&mut slots);
+        self.reserved += charge;
+        self.epoch = Some(desc.epoch);
+        Ok(desc.fetch)
+    }
+
+    pub fn response_begin(
+        &mut self,
+        id: FetchId,
+        meta: &ResponseMeta,
+    ) -> Result<(), RangeContract> {
+        let r = self
+            .requests
+            .get(&id)
+            .ok_or_else(|| RangeContract("unknown remote fetch".into()))?;
+        let f = &self.transport[&id];
+        if r.ended || f.phase == FetchPhase::Streaming {
+            return Err(RangeContract("response already begun or ended".into()));
+        }
+        self.transport
+            .response_begin(id, meta, |_, v| match r.validator.as_deref() {
+                Some(pinned) if pinned != v => Err(pinned.to_owned()),
+                _ => Ok(()),
+            })?;
+        Ok(())
+    }
+
+    /// Accept the entire chunk or leave its cursor and every decoder untouched.
+    /// At most one accepted chunk may have a suffix waiting for slab credit.
+    pub fn ingest(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), DecodeError> {
+        let r = self.requests.get(&id).ok_or(DecodeError::Inactive)?;
+        let fetch = &self.transport[&id];
+        if r.ended || fetch.phase != FetchPhase::Streaming {
+            return Err(DecodeError::Inactive);
+        }
+        if chunk.len() > STAGING_BYTES {
+            return Err(DecodeError::ChunkTooLarge);
+        }
+        let end = fetch
+            .cursor
+            .checked_add(chunk.len() as u64)
+            .filter(|&n| n <= fetch.range.end)
+            .ok_or_else(|| {
+                DecodeError::Range(RangeContract("body exceeds requested range".into()))
+            })?;
+        if self.staged.is_some()
+            || fetch.pending_shares().any(|s| {
+                s.block.offset < end
+                    && fetch.cursor < s.end()
+                    && self
+                        .slots
+                        .get(&(s.block.key, s.generation))
+                        .is_some_and(Slot::blocks_ingest)
+            })
+        {
+            return Err(DecodeError::WouldOverrun);
+        }
+        // FetchTable delegates to the same demux used by local streaming.
+        let slices = self
+            .transport
+            .ingest(id, chunk, false, |_| None)
+            .map_err(DecodeError::Range)?
+            .slices;
+        self.staging.clear();
+        self.staging.extend_from_slice(chunk);
+        self.staged = Some(Staged {
+            fetch: id,
+            slices: slices.into(),
+        });
+        self.requests.get_mut(&id).unwrap().progress = Some(end);
+        self.pump();
+        Ok(())
+    }
+
+    fn pump(&mut self) {
+        let Some(p) = self.staged.as_mut() else {
+            return;
+        };
+        while let Some(s) = p.slices.front_mut() {
+            let generation = self.transport[&p.fetch].shares()[s.share].generation;
+            if let Some(slot) = self.slots.get_mut(&(s.key, generation)) {
+                match slot.push(&self.staging[s.range.clone()], s.completes_block) {
+                    Ok((_, true)) => {}
+                    Ok((n, false)) => {
+                        s.range.start += n;
+                        return;
+                    }
+                    Err(error) => {
+                        let exceeds_credit = matches!(error, FormatError::JpegNeedsLocal)
+                            || error
+                                .exceeded_zstd_window()
+                                .is_some_and(|(_, limit)| limit == slot.desc.zstd_window() as u64);
+                        slot.end = Some(if exceeds_credit {
+                            BlockEnd::NeedsLocal
+                        } else {
+                            BlockEnd::Failed
+                        });
+                    }
+                }
+            }
+            if s.finishes_share {
+                self.transport.mark_share_delivered(p.fetch, s.share);
+            }
+            p.slices.pop_front();
+        }
+        self.staged = None;
+    }
+
+    pub fn ack_rows(&mut self, key: BlockKey, generation: u32, upto: u32) {
+        if let Some(s) = self.slots.get_mut(&(key, generation))
+            && upto <= s.exported
+            && let Body::Codec(d) = &mut s.body
+        {
+            d.ack_rows(upto);
+            self.pump();
+        }
+    }
+
+    pub fn extend_stop_row(&mut self, key: BlockKey, generation: u32, stop: Option<u32>) -> bool {
+        let Some(s) = self.slots.get_mut(&(key, generation)) else {
+            return false;
+        };
+        match &mut s.body {
+            Body::Codec(d) => d.extend_stop_row(stop),
+            _ => true,
+        }
+    }
+
+    /// Called after the network reader reaches EOF. Completed blocks still
+    /// own their windows until all pending strips and terminal events are read.
+    pub fn fetch_end(&mut self, id: FetchId, ok: bool) -> Result<(), DecodeError> {
+        let r = self.requests.get_mut(&id).ok_or(DecodeError::Inactive)?;
+        r.ended = true;
+        let f = &self.transport[&id];
+        let truncated = f.cursor != f.range.end;
+        if !ok || truncated {
+            if self.staged.as_ref().is_some_and(|s| s.fetch == id) {
+                self.staged = None;
+            }
+            for slot in self
+                .slots
+                .values_mut()
+                .filter(|s| s.fetch == id && s.end.is_none())
+            {
+                slot.end = Some(BlockEnd::Failed);
+            }
+        }
+        self.reap(id);
+        if ok && truncated {
+            Err(DecodeError::Range(RangeContract(
+                "truncated 206 body".into(),
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reap(&mut self, id: FetchId) {
+        if self
+            .requests
+            .get(&id)
+            .is_some_and(|r| r.ended && r.progress.is_none())
+            && !self.slots.values().any(|s| s.fetch == id)
+            && self.staged.as_ref().is_none_or(|s| s.fetch != id)
+        {
+            self.reserved -= self.requests.remove(&id).unwrap().charge;
+            self.transport.remove(&id);
+            self.release_empty_maps();
+        }
+    }
+
+    // BTreeMap::remove may keep its final empty root node. Once a worker is
+    // idle there is no request reservation left against which to hold it.
+    fn release_empty_maps(&mut self) {
+        if self.requests.is_empty() {
+            self.requests = BTreeMap::new();
+            self.slots = BTreeMap::new();
+            self.transport = FetchTable::default();
+        }
+    }
+
+    pub fn cancel(&mut self, id: FetchId) -> usize {
+        if self.staged.as_ref().is_some_and(|s| s.fetch == id) {
+            self.staged = None;
+        }
+        let mut freed = 0;
+        self.slots.retain(|_, s| {
+            if s.fetch == id {
+                freed += s.charge;
+                false
+            } else {
+                true
+            }
+        });
+        self.transport.remove(&id);
+        if let Some(r) = self.requests.remove(&id) {
+            freed += r.charge;
+        }
+        self.release_empty_maps();
+        self.reserved -= freed;
+        freed
+    }
+
+    pub fn next_event(&mut self, slab_room: usize) -> Option<Event<'_>> {
+        if let Some((fetch, cursor)) = self
+            .requests
+            .iter_mut()
+            .find_map(|(&id, r)| r.progress.take().map(|c| (id, c)))
+        {
+            self.reap(fetch);
+            return Some(Event::Progress { fetch, cursor });
+        }
+        let id = self.slots.iter().find_map(|(&id, s)| {
+            let has_rows = s.exported < s.watermark();
+            let ready = matches!(
+                s.body,
+                Body::External {
+                    ready: true,
+                    sent: false,
+                    ..
+                }
+            );
+            let stride = s.desc.spec.row_stride_bytes().expect("validated stride");
+            ((has_rows && slab_room >= stride) || (!has_rows && s.end.is_some()) || ready)
+                .then_some(id)
+        })?;
+        let s = &self.slots[&id];
+        let fetch = s.fetch;
+        let (key, generation) = id;
+        if s.exported == s.watermark()
+            && let Some(kind) = s.end
+        {
+            let s = self.slots.remove(&id).unwrap();
+            self.reserved -= s.charge;
+            self.reap(fetch);
+            return Some(Event::Block {
+                fetch,
+                key,
+                generation,
+                kind,
+            });
+        }
+        if let Body::External { tile, .. } = &s.body {
+            let tables = self.tables.get(&(key.source, key.ifd)).map(AsRef::as_ref);
+            let spliced = splice_jpeg_tables(tables, tile, s.desc.spec.photometric).into_owned();
+            let spec = s.desc.spec;
+            // The host's JPEG decoder is only configured for grayscale/RGB.
+            if !jpeg_fits_worker(&spliced, spec)
+                || !matches!(
+                    (spec.samples_per_pixel, spec.photometric),
+                    (1, 0 | 1) | (3, 2 | 6)
+                )
+            {
+                let s = self.slots.remove(&id).unwrap();
+                self.reserved -= s.charge;
+                self.reap(fetch);
+                return Some(Event::Block {
+                    fetch,
+                    key,
+                    generation,
+                    kind: BlockEnd::NeedsLocal,
+                });
+            }
+            let Body::External { sent, .. } = &mut self.slots.get_mut(&id).unwrap().body else {
+                unreachable!()
+            };
+            *sent = true;
+            return Some(Event::External {
+                fetch,
+                key,
+                generation,
+                spliced,
+                spec,
+            });
+        }
+        let s = self.slots.get_mut(&id).unwrap();
+        let stride = s.desc.spec.row_stride_bytes().expect("validated stride");
+        let count = (slab_room / stride).min((s.watermark() - s.exported) as usize) as u32;
+        let rows = s.exported..s.exported + count;
+        s.exported = rows.end;
+        let bytes = match &s.body {
+            Body::Codec(d) => d.rows_bytes(rows.clone()),
+            Body::Pixels(v) => &v[rows.start as usize * stride..rows.end as usize * stride],
+            Body::External { .. } => unreachable!(),
+        };
+        Some(Event::Strip {
+            fetch,
+            key,
+            generation,
+            rows,
+            bytes,
+        })
+    }
+
+    pub fn complete_external(
+        &mut self,
+        key: BlockKey,
+        generation: u32,
+        pixels: Vec<u8>,
+    ) -> Result<(), DecodeError> {
+        let s = self
+            .slots
+            .get_mut(&(key, generation))
+            .ok_or(DecodeError::Inactive)?;
+        if !matches!(s.body, Body::External { sent: true, .. })
+            || s.end.is_some()
+            || pixels.len() != s.desc.spec.total_decoded_bytes()?
+        {
+            return Err(DecodeError::External);
+        }
+        s.body = Body::Pixels(pixels);
+        s.end = Some(BlockEnd::Settled {
+            rows: s.desc.spec.height,
+        });
+        Ok(())
+    }
+
+    pub fn fallback_zune(&mut self, key: BlockKey, generation: u32) -> Result<(), DecodeError> {
+        let s = self
+            .slots
+            .get_mut(&(key, generation))
+            .ok_or(DecodeError::Inactive)?;
+        let Body::External {
+            tile, sent: true, ..
+        } = &s.body
+        else {
+            return Err(DecodeError::External);
+        };
+        if s.end.is_some() {
+            return Err(DecodeError::Inactive);
+        }
+        let tables = self.tables.get(&(key.source, key.ifd)).map(AsRef::as_ref);
+        let decoded = (|| {
+            let mut d =
+                StreamBlockDecoder::with_mode(s.desc.spec, Vec::new(), tables, s.desc.sink_mode)?;
+            d.bound_jpeg_scratch();
+            d.push_bytes(tile)?;
+            d.finish_in_place()?;
+            Ok::<_, FormatError>(d)
+        })();
+        match decoded {
+            Ok(d) => {
+                s.body = Body::Codec(Box::new(d));
+                s.end = Some(BlockEnd::Settled {
+                    rows: s.desc.spec.height,
+                });
+                Ok(())
+            }
+            Err(FormatError::JpegNeedsLocal) => {
+                s.end = Some(BlockEnd::NeedsLocal);
+                Ok(())
+            }
+            Err(e) => {
+                s.end = Some(BlockEnd::Failed);
+                Err(e.into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

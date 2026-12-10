@@ -2272,8 +2272,7 @@ fn native_rgb_chunky_single_cog_three_bands() {
     }
 }
 
-#[test]
-fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
+pub(super) fn jpeg_fixture() -> Vec<u8> {
     let mut dqt = vec![0xFF, 0xDB, 0x00, 67, 0x00];
     dqt.extend_from_slice(&[1u8; 64]);
     let mut dht_dc = vec![0xFF, 0xC4, 0x00, 31, 0x00];
@@ -2427,6 +2426,12 @@ fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
     tiff.extend_from_slice(&0u32.to_le_bytes());
     tiff.extend_from_slice(&extra);
 
+    tiff
+}
+
+#[test]
+fn native_jpeg_3band_rgb_cog_with_tables_and_row_streaming_false() {
+    let tiff = jpeg_fixture();
     let cog = parse_cog(&tiff).expect("parse JPEG COG with JPEGTables");
     assert_eq!(cog.full_res().compression, Compression::Jpeg);
     assert!(cog.full_res().jpeg_tables.is_some());

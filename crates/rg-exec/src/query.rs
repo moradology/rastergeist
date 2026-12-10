@@ -629,6 +629,15 @@ impl UnitTable {
         self.eligible.range(self.low..limit).next().copied()
     }
 
+    /// Replaying a lost decoder invalidates queued work until its rows return.
+    pub(crate) fn wait_for_replay(&mut self, pos: usize) {
+        self.resident.remove(&pos);
+        if self.state[pos] == UnitState::Ready {
+            self.ready.retain(|&p| p != pos);
+            self.state[pos] = UnitState::Admitted;
+        }
+    }
+
     /// Mark an eligible unit's dependencies as resident.
     pub(crate) fn mark_resident(&mut self, pos: usize) {
         debug_assert_eq!(self.state[pos], UnitState::Eligible);

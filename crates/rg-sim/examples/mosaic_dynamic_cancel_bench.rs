@@ -742,6 +742,9 @@ fn run_scenario_with(
                 engine.release(token);
             }
             Action::Done { .. } => break,
+            Action::DecodeFetch { .. }
+            | Action::ExtendDecode { .. }
+            | Action::ExternalDecode { .. } => unreachable!("local benchmark has no decode pool"),
             Action::Idle => assert!(link.step_one(&mut engine).unwrap(), "deadlock in {name}"),
             Action::Yield => continue,
             Action::Failed { err, .. } => panic!("{name}: {err}"),

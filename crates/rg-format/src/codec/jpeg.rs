@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use cogzilla_codec::CodecError;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -13,6 +15,7 @@ const MAX_DECODED_BLOCK_BYTES: usize = 1 << 30;
 pub(super) struct JpegBlockDecoder {
     jpeg_tables: Option<Box<[u8]>>,
     compressed: Vec<u8>,
+    pub(super) bound_scratch: bool,
 }
 
 impl JpegBlockDecoder {
@@ -20,6 +23,7 @@ impl JpegBlockDecoder {
         Self {
             jpeg_tables: jpeg_tables.map(|t| t.to_vec().into_boxed_slice()),
             compressed: Vec::new(),
+            bound_scratch: false,
         }
     }
 }
@@ -28,21 +32,153 @@ fn jpeg_err(msg: impl Into<String>) -> FormatError {
     FormatError::Codec(CodecError::Jpeg(msg.into()))
 }
 
-/// Splice shared TIFF JPEGTables (tag 347) in front of an abbreviated tile bitstream.
-fn merge_tables(tables: &[u8], tile: &[u8]) -> Option<Vec<u8>> {
-    if tables.len() < 4 || tile.len() < 2 {
+/// Header fields used to select a JPEG decoder without touching entropy data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JpegInfo {
+    pub precision: u8,
+    /// Low byte of the Start Of Frame marker (for example 0xc0 for baseline).
+    pub sof: u8,
+    pub components: u8,
+    /// Horizontal and vertical sampling packed in the high and low nibbles.
+    pub sampling: [u8; 4],
+    pub width: u16,
+    pub height: u16,
+    pub adobe_transform: Option<u8>,
+}
+
+// Walk marker segments, never scanning entropy, COM or nested segment payload for markers.
+// Retain the transform byte offset so the splice can correct an explicit YCbCr hint.
+fn sniff(bytes: &[u8]) -> Option<(JpegInfo, Option<usize>)> {
+    let mut pos = 2;
+    if !bytes.starts_with(&[0xff, 0xd8]) {
         return None;
     }
-    let t_end = if tables.ends_with(&[0xFF, 0xD9]) {
-        tables.len() - 2
-    } else {
-        tables.len()
+    let mut info = None;
+    let mut transform = None;
+    loop {
+        if *bytes.get(pos)? != 0xff {
+            return None;
+        }
+        while bytes.get(pos) == Some(&0xff) {
+            pos += 1;
+        }
+        let marker = *bytes.get(pos)?;
+        pos += 1;
+        match marker {
+            0xda | 0xd9 => break,
+            0x01 | 0xd0..=0xd7 => continue,
+            0x00 | 0xd8 => return None,
+            _ => {}
+        }
+        let size = u16::from_be_bytes(*bytes.get(pos..)?.first_chunk::<2>()?) as usize;
+        let end = pos.checked_add(size)?;
+        let payload = bytes.get(pos + 2..end)?;
+        match marker {
+            0xee if payload.len() >= 12 && payload.starts_with(b"Adobe") => {
+                transform = Some(pos + 2 + 11);
+            }
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                let &[precision, h0, h1, w0, w1, components] = payload.first_chunk::<6>()?;
+                let entries = payload.get(6..)?;
+                if components == 0 || entries.len() != components as usize * 3 {
+                    return None;
+                }
+                let mut sampling = [0; 4];
+                for (sample, component) in sampling.iter_mut().zip(entries.as_chunks::<3>().0) {
+                    *sample = component[1];
+                }
+                info = Some(JpegInfo {
+                    precision,
+                    sof: marker,
+                    components,
+                    sampling,
+                    width: u16::from_be_bytes([w0, w1]),
+                    height: u16::from_be_bytes([h0, h1]),
+                    adobe_transform: None,
+                });
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+    let mut info = info?;
+    info.adobe_transform = transform.map(|i| bytes[i]);
+    Some((info, transform))
+}
+
+pub fn jpeg_sniff(bytes: &[u8]) -> Option<JpegInfo> {
+    sniff(bytes).map(|(info, _)| info)
+}
+
+/// The shape and sampling envelope charged at assignment. Unusual streams can
+/// still be retried on the local decoder with its normal TIFF compatibility rules.
+pub fn jpeg_fits_worker(bytes: &[u8], spec: crate::BlockSpec) -> bool {
+    let Some(info) = jpeg_sniff(bytes) else {
+        return false;
     };
-    let c_start = if tile.starts_with(&[0xFF, 0xD8]) { 2 } else { 0 };
-    let mut out = Vec::with_capacity(t_end + tile.len() - c_start);
-    out.extend_from_slice(&tables[..t_end]);
-    out.extend_from_slice(&tile[c_start..]);
-    Some(out)
+    spec.sample_type == cogzilla_raster::SampleType::Uint8
+        && spec.predictor == cogzilla_codec::Predictor::None
+        && matches!(info.sof, 0xc0 | 0xc2)
+        && info.precision == 8
+        && info.components as u16 == spec.samples_per_pixel
+        && matches!(info.components, 1 | 3 | 4)
+        && info.width > 0
+        && info.height > 0
+        && u32::from(info.width).div_ceil(16) <= spec.width.div_ceil(16)
+        && u32::from(info.height).div_ceil(16) <= spec.height.div_ceil(16)
+        && info.sampling[..info.components as usize]
+            .iter()
+            .all(|s| matches!(s, 0x11 | 0x21 | 0x12 | 0x22))
+}
+
+/// Form the JPEG interchange stream from TIFF tag 347 and a tile. Tile-local
+/// table definitions follow shared definitions, preserving JPEG override semantics.
+pub fn splice_jpeg_tables<'a>(
+    tables: Option<&[u8]>,
+    tile: &'a [u8],
+    photometric: u16,
+) -> Cow<'a, [u8]> {
+    const SOI: [u8; 2] = [0xff, 0xd8];
+    const EOI: [u8; 2] = [0xff, 0xd9];
+    const RGB_HINT: &[u8; 16] = b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00";
+    let mut bytes: Cow<'a, [u8]> = Cow::Borrowed(tile);
+    let mut insert_at = 2;
+    if let Some(tables) = tables.filter(|t| t.len() >= 4 && tile.len() >= 2) {
+        let prefix = tables.strip_suffix(&EOI).unwrap_or(tables);
+        let suffix = tile.strip_prefix(&SOI).unwrap_or(tile);
+        let mut merged = Vec::with_capacity(
+            prefix.len() + suffix.len() + usize::from(photometric == 2) * RGB_HINT.len(),
+        );
+        merged.extend_from_slice(prefix);
+        merged.extend_from_slice(suffix);
+        insert_at = prefix.len();
+        bytes = Cow::Owned(merged);
+    }
+    if photometric == 2
+        && let Some((info, transform)) = sniff(&bytes)
+        && info.components == 3
+        && info.precision == 8
+    {
+        match transform {
+            Some(i) if bytes[i] != 0 => bytes.to_mut()[i] = 0,
+            None => match &mut bytes {
+                Cow::Borrowed(tile) => {
+                    let (head, tail) = tile.split_at(insert_at);
+                    bytes = Cow::Owned([head, RGB_HINT.as_slice(), tail].concat());
+                }
+                Cow::Owned(merged) => {
+                    // The merge reserved room for APP14. Reuse it without allocating
+                    // another copy of the compressed image.
+                    let end = merged.len();
+                    merged.extend_from_slice(RGB_HINT);
+                    merged.copy_within(insert_at..end, insert_at + RGB_HINT.len());
+                    merged[insert_at..insert_at + RGB_HINT.len()].copy_from_slice(RGB_HINT);
+                }
+            },
+            _ => {}
+        }
+    }
+    bytes
 }
 
 impl BlockCodec for JpegBlockDecoder {
@@ -63,11 +199,15 @@ impl BlockCodec for JpegBlockDecoder {
         let tile_w = spec.width as usize;
         let tile_h = spec.height as usize;
 
-        let merged = self
-            .jpeg_tables
-            .take()
-            .and_then(|t| merge_tables(&t, &self.compressed));
-        let bytes: &[u8] = merged.as_deref().unwrap_or(&self.compressed);
+        let merged = splice_jpeg_tables(
+            self.jpeg_tables.as_deref(),
+            &self.compressed,
+            spec.photometric,
+        );
+        let bytes = merged.as_ref();
+        if self.bound_scratch && !jpeg_fits_worker(bytes, spec) {
+            return Err(FormatError::JpegNeedsLocal);
+        }
 
         let opts = DecoderOptions::default()
             .set_max_width(tile_w.next_multiple_of(16))
@@ -82,7 +222,14 @@ impl BlockCodec for JpegBlockDecoder {
             (1, _) => ColorSpace::Luma,
             // Photometric=2 (RGB): keep the stream's own colorspace so zune-jpeg does no
             // conversion (RGB with Adobe transform=0, YCbCr otherwise).
-            (3, 2) => dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr),
+            (3, 2) => match dec.get_input_colorspace() {
+                // zune parses Adobe transform 0 as CMYK during header decode and
+                // resolves it to RGB for three components at the start of scan decode.
+                Some(ColorSpace::CMYK) if dec.info().is_some_and(|i| i.components == 3) => {
+                    ColorSpace::RGB
+                }
+                other => other.unwrap_or(ColorSpace::YCbCr),
+            },
             (3, _) => ColorSpace::RGB,
             (4, _) => dec.get_input_colorspace().unwrap_or(ColorSpace::RGBA),
             _ => return Err(jpeg_err(format!("unsupported JPEG band count: {spp}"))),
@@ -97,7 +244,9 @@ impl BlockCodec for JpegBlockDecoder {
             .and_then(|px| px.checked_mul(spp))
             .filter(|&b| b > 0 && b <= MAX_DECODED_BLOCK_BYTES)
             .ok_or_else(|| {
-                jpeg_err(format!("JPEG dimensions {jw}x{jh}x{spp} exceed max decoded block size"))
+                jpeg_err(format!(
+                    "JPEG dimensions {jw}x{jh}x{spp} exceed max decoded block size"
+                ))
             })?;
         dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
 
@@ -322,6 +471,100 @@ mod jpeg_tests {
                 assert!(px[2].abs_diff(128) <= 2, "B={}", px[2]);
             }
         }
+    }
+
+    #[test]
+    fn rgb_tiff_injects_one_adobe_hint_and_preserves_components() {
+        let (standalone, tables, abbreviated) = make_dc_jpeg(16, 8, &[21, 123, 235]);
+        let spec = BlockSpec {
+            height: 8,
+            samples_per_pixel: 3,
+            photometric: 2,
+            ..gray_spec(16)
+        };
+        for (tile, common) in [
+            (standalone.as_slice(), None),
+            (&abbreviated[2..], Some(tables.as_slice())),
+        ] {
+            let bytes = splice_jpeg_tables(common, tile, 2);
+            let info = jpeg_sniff(&bytes).unwrap();
+            assert_eq!(
+                (
+                    info.sof,
+                    info.precision,
+                    info.components,
+                    info.width,
+                    info.height
+                ),
+                (0xc0, 8, 3, 16, 8)
+            );
+            assert_eq!(info.sampling, [0x11, 0x11, 0x11, 0]);
+            assert_eq!(info.adobe_transform, Some(0));
+            assert!(matches!(
+                splice_jpeg_tables(None, &bytes, 2),
+                Cow::Borrowed(_)
+            ));
+            let pixels = decode(spec, &bytes).unwrap();
+            for rgb in pixels.as_chunks::<3>().0 {
+                assert_eq!(*rgb, [21, 123, 235]);
+            }
+            let mut wrong = bytes.into_owned();
+            let marker = sniff(&wrong).unwrap().1.unwrap();
+            wrong[marker] = 1;
+            assert_eq!(
+                jpeg_sniff(&splice_jpeg_tables(None, &wrong, 2))
+                    .unwrap()
+                    .adobe_transform,
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn splice_preserves_marker_order_optional_delimiters_and_trailing_bytes() {
+        let (mut standalone, mut tables, _) = make_dc_jpeg(8, 8, &[128, 128, 200]);
+        standalone.extend_from_slice(b"after EOI");
+        tables.truncate(tables.len() - 2);
+        // DRI restart interval 0; local DQT and DHT intentionally repeat the shared tables.
+        tables.extend_from_slice(&[0xff, 0xdd, 0, 4, 0, 0]);
+        let merged = splice_jpeg_tables(Some(&tables), &standalone[2..], 6);
+        assert_eq!(&merged[..tables.len()], &tables);
+        assert_eq!(&merged[tables.len()..], &standalone[2..]);
+        assert_eq!(jpeg_sniff(&merged).unwrap().adobe_transform, None);
+        for short in [&[][..], &[0xff, 0xd8], &[0xff, 0xd8, 0xff]] {
+            assert!(matches!(
+                splice_jpeg_tables(Some(short), &standalone, 6),
+                Cow::Borrowed(_)
+            ));
+        }
+        assert!(matches!(
+            splice_jpeg_tables(Some(&tables), &[0xff], 6),
+            Cow::Borrowed(_)
+        ));
+        assert!(jpeg_sniff(&[0xff, 0xd8, 0xff, 0xc0, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn worker_gates_component_planes_and_mcu_dimensions_before_zune_allocates() {
+        let (large, _, _) = make_dc_jpeg(24, 24, &[171]);
+        let (rgb, _, _) = make_dc_jpeg(16, 16, &[171, 23, 90]);
+        let (mut sampled, _, _) = make_dc_jpeg(16, 16, &[171]);
+        let sof = sampled.windows(2).position(|p| p == [0xff, 0xc0]).unwrap();
+        sampled[sof + 11] = 0x41;
+        for bytes in [&large[..], &rgb, &sampled] {
+            let mut dec = StreamBlockDecoder::new(gray_spec(16)).unwrap();
+            dec.bound_jpeg_scratch();
+            dec.push_bytes(bytes).unwrap();
+            assert!(matches!(
+                dec.finish_in_place(),
+                Err(FormatError::JpegNeedsLocal)
+            ));
+        }
+        // JPEGs padded within the final MCU are common in edge tiles and are budgeted.
+        let mut padded = StreamBlockDecoder::new(gray_spec(17)).unwrap();
+        padded.bound_jpeg_scratch();
+        padded.push_bytes(&large).unwrap();
+        assert_eq!(padded.finish().unwrap().rows, 17);
     }
 
     fn gray_spec(side: u32) -> BlockSpec {

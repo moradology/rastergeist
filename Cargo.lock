@@ -190,6 +190,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rg-decode"
+version = "0.1.0"
+dependencies = [
+ "cogzilla-codec",
+ "flate2",
+ "rg-core",
+ "rg-format",
+ "rg-transport",
+ "thiserror",
+]
+
+[[package]]
 name = "rg-exec"
 version = "0.1.0"
 dependencies = [
@@ -198,6 +210,7 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-tiff",
  "rg-core",
+ "rg-decode",
  "rg-expr",
  "rg-format",
  "rg-georef",
@@ -316,6 +329,7 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-tiff",
  "rg-core",
+ "rg-decode",
  "rg-exec",
  "rg-expr",
  "rg-format",

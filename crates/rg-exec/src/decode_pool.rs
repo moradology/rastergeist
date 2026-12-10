@@ -1,0 +1,531 @@
+//! The planner's shadow of each worker's live memory. Cancelling a GET does
+//! not change its charge until the owner acknowledges disposal.
+use super::*;
+use rg_decode::{BlockDescriptor, FetchDescriptor};
+
+pub(super) struct WaitForCredit;
+type Tables = Vec<(SourceId, u16, Vec<u8>)>;
+type Assignment = Result<(u8, Tables), WaitForCredit>;
+
+#[derive(Debug)]
+pub struct WorkerLedger {
+    budget: usize,
+    fixed: usize,
+    reserved: usize,
+    load: u64,
+    alive: bool,
+    tables: BTreeMap<(SourceId, u16), TableRevision>,
+}
+
+impl WorkerLedger {
+    pub fn used(&self) -> usize {
+        self.fixed + self.reserved
+    }
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+}
+
+// Worker registries are immutable within a lifetime. Once an index is
+// replaced, a lane with its old DQT/DHT data cannot serve the new JPEGs.
+#[derive(Debug)]
+enum TableRevision {
+    Queued { id: FetchId, bytes: usize },
+    Current,
+    Replaced,
+}
+
+struct Lease {
+    worker: u8,
+    epoch: u32,
+    blocks: BTreeMap<(BlockKey, u32), (usize, u64)>,
+    cancelling: bool,
+    overhead: usize,
+}
+
+#[derive(Default)]
+pub struct DecodePool {
+    workers: Vec<WorkerLedger>,
+    leases: BTreeMap<FetchId, Lease>,
+    pub(super) slab_bytes: usize,
+    pub(super) window_rows: u16,
+}
+
+impl DecodePool {
+    pub fn workers(&self) -> &[WorkerLedger] {
+        &self.workers
+    }
+
+    pub(super) fn invalidate_tables(&mut self, source: SourceId) {
+        for w in &mut self.workers {
+            for (_, revision) in w.tables.range_mut((source, 0)..=(source, u16::MAX)) {
+                *revision = TableRevision::Replaced;
+            }
+        }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.workers.iter().map(WorkerLedger::budget).sum()
+    }
+
+    pub(super) fn new(n: u8, budget: usize, slab: u32, slabs: u16, rows: u16) -> Option<Self> {
+        if n == 0 {
+            return Some(Self::default());
+        }
+        let fixed = (slab as usize)
+            .checked_mul(slabs.into())?
+            .checked_add(rg_decode::STAGING_BYTES)?;
+        if fixed > budget || slab == 0 || slabs == 0 {
+            return None;
+        }
+        budget.checked_mul(n.into())?;
+        Some(Self {
+            workers: (0..n)
+                .map(|_| WorkerLedger {
+                    budget,
+                    fixed,
+                    reserved: 0,
+                    load: 0,
+                    alive: true,
+                    tables: BTreeMap::new(),
+                })
+                .collect(),
+            leases: BTreeMap::new(),
+            slab_bytes: slab as usize,
+            window_rows: rows,
+        })
+    }
+
+    // Keep a span indivisible. Account table installations before choosing a
+    // lane, including the initial copy of tables retained by its JPEG codec.
+    pub(super) fn assign(
+        &mut self,
+        desc: &FetchDescriptor,
+        tables: &BTreeMap<(SourceId, u16), &[u8]>,
+    ) -> Option<Assignment> {
+        let mut blocks = BTreeMap::new();
+        let overhead = rg_decode::fetch_overhead(desc.blocks.len())?;
+        let mut bytes = overhead;
+        let mut cost = 0u64;
+        for b in &desc.blocks {
+            let charge = b.footprint_with_tables(
+                tables
+                    .get(&(b.key.source, b.key.ifd))
+                    .map_or(0, |t| t.len()),
+            )?;
+            let weight = match b.spec.compression {
+                cogzilla_codec::Compression::None => 1,
+                cogzilla_codec::Compression::Jpeg => 5,
+                _ => 3,
+            };
+            let work = (b.spec.total_decoded_bytes().ok()? as u64).checked_mul(weight)?;
+            bytes = bytes.checked_add(charge)?;
+            cost = cost.checked_add(work)?;
+            blocks.insert((b.key, b.generation), (charge, work));
+        }
+        // A temporarily full lane waits for an ACK. A span which cannot
+        // fit even an idle lane must use the planner's local codec.
+        let candidates = self.workers.iter().enumerate().filter_map(|(i, w)| {
+            if desc.blocks.iter().any(|b| {
+                b.spec.compression == cogzilla_codec::Compression::Jpeg
+                    && matches!(
+                        w.tables.get(&(b.key.source, b.key.ifd)),
+                        Some(TableRevision::Replaced)
+                    )
+            }) {
+                return None;
+            }
+            let need = tables
+                .iter()
+                .filter(|(k, _)| !w.tables.contains_key(k))
+                .try_fold(bytes, |sum, (_, t)| {
+                    sum.checked_add(rg_decode::table_overhead(t.len())?)
+                })?;
+            (w.alive && need <= w.budget - w.fixed).then_some((
+                need > w.budget - w.used()
+                    || tables
+                        .keys()
+                        .any(|key| matches!(w.tables.get(key), Some(TableRevision::Queued { .. }))),
+                w.load,
+                i,
+            ))
+        });
+        let (wait, _, i) = candidates.min()?;
+        if wait {
+            return Some(Err(WaitForCredit));
+        }
+        let w = &mut self.workers[i];
+        let mut install = Vec::new();
+        for (&key, &t) in tables {
+            if let std::collections::btree_map::Entry::Vacant(e) = w.tables.entry(key) {
+                let charge = rg_decode::table_overhead(t.len()).expect("validated table size");
+                e.insert(TableRevision::Queued {
+                    id: desc.fetch,
+                    bytes: charge,
+                });
+                w.fixed += charge;
+                install.push((key.0, key.1, t.to_vec()));
+            }
+        }
+        w.reserved += bytes;
+        w.load += cost;
+        let worker = i as u8;
+        self.leases.insert(
+            desc.fetch,
+            Lease {
+                worker,
+                epoch: desc.epoch,
+                blocks,
+                cancelling: false,
+                overhead,
+            },
+        );
+        Some(Ok((worker, install)))
+    }
+
+    // Tables travel with the descriptor. A queued request cancelled before
+    // poll hands it to the host has installed nothing on the worker.
+    pub(super) fn issued(&mut self, id: FetchId) {
+        if let Some(l) = self.leases.get(&id) {
+            for t in self.workers[l.worker as usize].tables.values_mut() {
+                if matches!(t,TableRevision::Queued{id:i,..} if *i==id) {
+                    *t = TableRevision::Current;
+                }
+            }
+        }
+    }
+    pub(super) fn withdraw(&mut self, id: FetchId) {
+        if let Some(l) = self.leases.get(&id) {
+            let w = &mut self.workers[l.worker as usize];
+            w.tables.retain(|_, t| {
+                if let TableRevision::Queued { id: i, bytes } = t
+                    && *i == id
+                {
+                    w.fixed -= *bytes;
+                    return false;
+                }
+                true
+            });
+        }
+        self.finish(id);
+    }
+
+    pub(super) fn release_block(&mut self, id: FetchId, key: BlockKey, generation: u32) {
+        if let Some(l) = self.leases.get_mut(&id)
+            && !l.cancelling
+            && let Some((bytes, cost)) = l.blocks.remove(&(key, generation))
+        {
+            let w = &mut self.workers[l.worker as usize];
+            w.reserved -= bytes;
+            w.load -= cost;
+        }
+    }
+
+    pub(super) fn is_active(&self, id: FetchId) -> bool {
+        self.leases.get(&id).is_some_and(|l| !l.cancelling)
+    }
+    pub(super) fn cancel(&mut self, id: FetchId) {
+        if let Some(l) = self.leases.get_mut(&id) {
+            l.cancelling = true;
+        }
+    }
+    pub(super) fn unfinished(&self, id: FetchId) -> bool {
+        self.leases.get(&id).is_some_and(|l| !l.blocks.is_empty())
+    }
+    pub(super) fn outstanding(&self) -> bool {
+        !self.leases.is_empty()
+    }
+    pub(super) fn finish(&mut self, id: FetchId) {
+        if let Some(l) = self.leases.remove(&id) {
+            let w = &mut self.workers[l.worker as usize];
+            w.reserved -= l.overhead;
+            for (_, (bytes, cost)) in l.blocks {
+                w.reserved -= bytes;
+                w.load -= cost;
+            }
+        }
+    }
+    pub(super) fn acknowledge(&mut self, worker: u8, epoch: u32, id: FetchId) {
+        if self
+            .leases
+            .get(&id)
+            .is_some_and(|l| l.worker == worker && l.epoch == epoch && l.cancelling)
+        {
+            self.finish(id);
+        }
+    }
+    pub(super) fn lost(&mut self, worker: u8) -> Vec<FetchId> {
+        let ids: Vec<_> = self
+            .leases
+            .iter()
+            .filter_map(|(id, l)| (l.worker == worker).then_some(*id))
+            .collect();
+        for id in &ids {
+            self.finish(*id);
+        }
+        if let Some(w) = self.workers.get_mut(worker as usize) {
+            w.alive = false;
+            w.fixed = 0;
+            w.tables.clear();
+        }
+        ids
+    }
+}
+
+impl Engine {
+    pub fn decode_pool(&self) -> &DecodePool {
+        &self.decode_pool
+    }
+    pub fn planner_budget(&self) -> usize {
+        self.arena.budget()
+    }
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn set_decode_pool(
+        &mut self,
+        workers: u8,
+        per_worker_bytes: usize,
+        slab_bytes: u32,
+        slabs: u16,
+        window_rows: u16,
+    ) -> Result<(), ExecError> {
+        if !self.decode_pool.leases.is_empty() || self.query.is_some() {
+            return Err(ExecError::DecodeProtocol("pool reconfiguration while busy"));
+        }
+        let pool = DecodePool::new(workers, per_worker_bytes, slab_bytes, slabs, window_rows)
+            .ok_or(ExecError::DecodeProtocol(
+                "invalid worker budget or slab configuration",
+            ))?;
+        let planner = self
+            .cfg
+            .arena_bytes
+            .checked_sub(pool.capacity())
+            .filter(|&p| p >= self.arena.used())
+            .ok_or(ExecError::DecodeProtocol(
+                "worker allocation exceeds available arena",
+            ))?;
+        // The control-plane progress and headers commands name only a FetchId.
+        // Give remote-capable handles disjoint ID ranges across replacements.
+        if workers != 0 {
+            self.next_fetch_id = self.next_fetch_id.max(u64::from(self.epoch) << 32);
+        }
+        self.arena.set_budget(planner);
+        self.decode_pool = pool;
+        Ok(())
+    }
+
+    pub(super) fn remote_action(
+        &mut self,
+        id: FetchId,
+        fetch: &Fetch,
+    ) -> Option<Result<Action, WaitForCredit>> {
+        if self.decode_pool.workers.is_empty() {
+            return None;
+        }
+        let mut descriptors = Vec::new();
+        let mut tables = BTreeMap::new();
+        for s in fetch.shares() {
+            let cb = self.blocks.get(&s.block.key)?;
+            let BlockState::Decoding {
+                decoder,
+                feed: Feed::Single,
+                ..
+            } = &cb.state
+            else {
+                return None;
+            };
+            if cb.bytes_seen != 0 || s.block.offset < fetch.range.start || s.end() > fetch.range.end
+            {
+                return None;
+            }
+            let spec = decoder.spec();
+            let stride = spec.row_stride_bytes().ok()?;
+            if stride == 0 || stride > self.decode_pool.slab_bytes {
+                return None;
+            }
+            let rows = self.decode_pool.window_rows;
+            let sink_mode = if rows != 0
+                && matches!(
+                    spec.compression,
+                    cogzilla_codec::Compression::None
+                        | cogzilla_codec::Compression::Deflate
+                        | cogzilla_codec::Compression::Zstd
+                ) {
+                rg_format::SinkMode::Window { rows: rows.into() }
+            } else {
+                rg_format::SinkMode::Full
+            };
+            let key = s.block.key;
+            if spec.compression == cogzilla_codec::Compression::Jpeg
+                && let Some(table) = self
+                    .sources
+                    .index(key.source)?
+                    .ifds
+                    .get(key.ifd as usize)?
+                    .jpeg_tables
+                    .as_deref()
+            {
+                tables.insert((key.source, key.ifd), table);
+            }
+            descriptors.push(BlockDescriptor {
+                key,
+                generation: cb.generation,
+                offset: s.block.offset,
+                len: s.block.len,
+                stop_row: (decoder.stop_row() < spec.height).then_some(decoder.stop_row()),
+                spec,
+                sink_mode,
+                jpeg_path: if self.external_jpeg_enabled(key)
+                    && spec.compression == cogzilla_codec::Compression::Jpeg
+                {
+                    rg_decode::JpegPath::Native
+                } else {
+                    rg_decode::JpegPath::Zune
+                },
+            });
+        }
+        let d = FetchDescriptor {
+            epoch: self.epoch,
+            fetch: id,
+            source: fetch.source,
+            start: fetch.range.start,
+            end: fetch.range.end,
+            validator: self.sources.validator(fetch.source).map(str::to_owned),
+            blocks: descriptors,
+        };
+        let desc = d.encode().ok()?;
+        let (worker, tables) = match self.decode_pool.assign(&d, &tables)? {
+            Ok(a) => a,
+            Err(wait) => return Some(Err(wait)),
+        };
+        for b in d.blocks {
+            let mut cb = self.blocks.remove(&b.key).expect("validated above");
+            let BlockState::Decoding { decoder, .. } = cb.state else {
+                unreachable!()
+            };
+            let stop_row = decoder.stop_row();
+            let dest = DecodedBlock {
+                spec: b.spec,
+                buf: decoder.into_buffer(),
+                stride: b.spec.row_stride_bytes().unwrap(),
+                height: b.spec.height,
+                rows: 0,
+            };
+            cb.state = BlockState::Remote {
+                worker,
+                fetch: id,
+                dest,
+                stop_row,
+            };
+            self.blocks.insert(b.key, cb);
+        }
+        Some(Ok(Action::DecodeFetch {
+            id,
+            worker,
+            epoch: self.epoch,
+            desc,
+            tables,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_codec::{Compression, PlanarConfig, Predictor};
+    use rg_core::{ByteOrder, SampleType};
+    use rg_decode::JpegPath;
+    use rg_format::{BlockSpec, SinkMode};
+
+    fn descriptor(id: u64) -> FetchDescriptor {
+        let source = SourceId(1);
+        let spec = BlockSpec {
+            width: 4,
+            height: 8,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
+            photometric: 1,
+            nodata: None,
+        };
+        FetchDescriptor {
+            epoch: 7,
+            fetch: FetchId(id),
+            source,
+            start: 0,
+            end: 32,
+            validator: None,
+            blocks: vec![BlockDescriptor {
+                key: BlockKey {
+                    source,
+                    ifd: 0,
+                    block_idx: id as u32,
+                },
+                generation: 2,
+                offset: 0,
+                len: 32,
+                stop_row: None,
+                spec,
+                sink_mode: SinkMode::Window { rows: 2 },
+                jpeg_path: JpegPath::Zune,
+            }],
+        }
+    }
+
+    #[test]
+    fn cancelled_work_holds_credit_until_matching_ack() {
+        let fixed = rg_decode::STAGING_BYTES + 8;
+        let size =
+            descriptor(1).blocks[0].footprint().unwrap() + rg_decode::fetch_overhead(1).unwrap();
+        let mut pool = DecodePool::new(2, fixed + size, 8, 1, 2).unwrap();
+        let tables = BTreeMap::new();
+        let a = descriptor(1);
+        let b = descriptor(2);
+        let c = descriptor(3);
+        assert_eq!(pool.assign(&a, &tables).unwrap().ok().unwrap().0, 0);
+        assert_eq!(pool.assign(&b, &tables).unwrap().ok().unwrap().0, 1);
+        pool.cancel(a.fetch);
+        pool.release_block(a.fetch, a.blocks[0].key, 2);
+        pool.acknowledge(0, 8, a.fetch);
+        pool.acknowledge(1, 7, a.fetch);
+        assert!(pool.assign(&c, &tables).unwrap().is_err());
+        assert_eq!(pool.workers()[0].used(), fixed + size);
+        pool.acknowledge(0, 7, a.fetch);
+        pool.acknowledge(0, 7, a.fetch);
+        assert_eq!(pool.assign(&c, &tables).unwrap().ok().unwrap().0, 0);
+        assert_eq!(pool.lost(0), [c.fetch]);
+        assert_eq!(pool.workers()[0].used(), 0);
+        pool.finish(b.fetch);
+        assert!(!pool.outstanding());
+    }
+
+    #[test]
+    fn withdrawn_or_replaced_table_does_not_suppress_installation() {
+        let mut p = DecodePool::new(1, 2 << 20, 256, 1, 0).unwrap();
+        let mut d = descriptor(1);
+        d.blocks[0].spec.compression = Compression::Jpeg;
+        d.blocks[0].sink_mode = SinkMode::Full;
+        let tables = BTreeMap::from([((d.source, 0), &[1, 2, 3][..])]);
+        let base = p.workers()[0].used();
+        assert_eq!(p.assign(&d, &tables).unwrap().ok().unwrap().1.len(), 1);
+        p.withdraw(d.fetch);
+        assert_eq!(p.workers()[0].used(), base);
+        assert_eq!(p.assign(&d, &tables).unwrap().ok().unwrap().1.len(), 1);
+        p.issued(d.fetch);
+        p.finish(d.fetch);
+        assert_eq!(
+            p.workers()[0].used(),
+            base + rg_decode::table_overhead(3).unwrap()
+        );
+        p.invalidate_tables(d.source);
+        assert!(p.assign(&d, &tables).is_none());
+    }
+}

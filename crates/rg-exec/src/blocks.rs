@@ -68,6 +68,8 @@ impl Arena {
 /// `BlockState::allocated_bytes`) until the prefix has been decoded.
 pub(crate) enum Feed {
     Single,
+    /// Retry a stream whose declared codec window exceeded worker credit.
+    LocalOnly,
     Split {
         middle: u64,
         end: u64,
@@ -80,6 +82,18 @@ pub(crate) enum BlockState {
         decoder: StreamBlockDecoder,
         allocated_bytes: usize,
         feed: Feed,
+    },
+    Remote {
+        worker: u8,
+        fetch: FetchId,
+        dest: DecodedBlock,
+        stop_row: u32,
+    },
+    External {
+        dest: DecodedBlock,
+        compressed: Vec<u8>,
+        ready: bool,
+        extra: usize,
     },
     /// Settled: no more bytes will be decoded. For a [`BlockExtent::Prefix`] block, rows
     /// at or past its length are undefined and never readable, so a later query that
@@ -101,7 +115,7 @@ pub(crate) enum BlockExtent {
 }
 
 impl BlockExtent {
-    fn of(block: &DecodedBlock) -> Self {
+    pub(super) fn of(block: &DecodedBlock) -> Self {
         if block.rows < block.height {
             Self::Prefix(block.rows)
         } else {
@@ -115,6 +129,15 @@ impl BlockState {
     pub(crate) fn watermark(&self) -> u32 {
         match self {
             Self::Decoding { decoder, .. } => decoder.watermark(),
+            // JPEG decodes as a whole tile. Transferring it in several slabs
+            // must preserve the local 0 -> height publication boundary.
+            Self::Remote { dest, .. } | Self::External { dest, .. }
+                if dest.spec.compression == cogzilla_codec::Compression::Jpeg
+                    && dest.rows < dest.height =>
+            {
+                0
+            }
+            Self::Remote { dest, .. } | Self::External { dest, .. } => dest.rows,
             Self::Settled { block, .. } => block.rows,
         }
     }
@@ -125,6 +148,8 @@ impl BlockState {
     pub(crate) fn can_reach(&self, rows: u32) -> bool {
         match self {
             Self::Decoding { decoder, .. } => decoder.stop_row() >= rows || !decoder.is_stopped(),
+            Self::Remote { stop_row, .. } => rows <= *stop_row,
+            Self::External { dest, .. } => rows <= dest.height,
             Self::Settled { extent, .. } => match extent {
                 BlockExtent::Full => true,
                 BlockExtent::Prefix(have) => *have >= rows,
@@ -142,10 +167,12 @@ impl BlockState {
             } => {
                 *allocated_bytes
                     + match feed {
-                        Feed::Single => 0,
+                        Feed::Single | Feed::LocalOnly => 0,
                         Feed::Split { tail, .. } => tail.capacity(),
                     }
             }
+            Self::Remote { dest, .. } => dest.buf.len(),
+            Self::External { dest, extra, .. } => dest.buf.len() + extra,
             Self::Settled {
                 allocated_bytes, ..
             } => *allocated_bytes,
@@ -156,6 +183,7 @@ impl BlockState {
     pub(crate) fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
         match self {
             Self::Decoding { decoder, .. } => decoder.rows_bytes(rows),
+            Self::Remote { dest, .. } | Self::External { dest, .. } => dest.rows_bytes(rows),
             Self::Settled { block, .. } => block.rows_bytes(rows),
         }
     }
@@ -164,6 +192,7 @@ impl BlockState {
     pub(crate) fn spec(&self) -> rg_format::BlockSpec {
         match self {
             Self::Decoding { decoder, .. } => decoder.spec(),
+            Self::Remote { dest, .. } | Self::External { dest, .. } => dest.spec,
             Self::Settled { block, .. } => block.spec,
         }
     }
@@ -179,7 +208,7 @@ impl BlockState {
                 feed,
             } => {
                 debug_assert!(
-                    matches!(feed, Feed::Single),
+                    !matches!(feed, Feed::Split { .. }),
                     "split tail outlived its block"
                 );
                 let block = decoder.finish()?;
@@ -222,7 +251,7 @@ pub(crate) struct CachedBlock {
 impl CachedBlock {
     /// `remaining_uses` and `pins` come from the active query's [`Liveness`] ledger.
     pub(crate) fn residency(&self, remaining_uses: u32, pins: u32) -> Residency {
-        if matches!(self.state, BlockState::Decoding { .. }) {
+        if !matches!(self.state, BlockState::Settled { .. }) {
             Residency::Streaming
         } else if pins > 0 {
             Residency::Pinned
@@ -270,6 +299,9 @@ impl Engine {
             return None;
         }
         let cb = self.blocks.remove(key)?;
+        if matches!(cb.state, BlockState::External { .. }) {
+            self.pending_actions.retain(|a| !matches!(a,Action::ExternalDecode {key:k,generation,..} if k==key && *generation==cb.generation));
+        }
         self.arena.release(cb.state.allocated_bytes());
         Some(cb)
     }
@@ -289,6 +321,7 @@ impl Engine {
     /// Demux one chunk of a coalesced GET into each overlapping block decoder.
     /// Gap bytes are discarded in O(1).
     pub(crate) fn ingest_blocks(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
+        let background = self.fetches.get(&id).is_some_and(Fetch::is_background);
         let blocks = &self.blocks;
         let ingest = self
             .fetches
@@ -296,7 +329,6 @@ impl Engine {
                 blocks.get(key).map(|cb| cb.generation)
             })
             .map_err(|e| ExecError::RangeContract(id, e.0))?;
-        let background = self.fetches.get(&id).is_some_and(Fetch::is_background);
         if let Some(q) = self.query.as_mut() {
             q.stats.bytes_ingested_blocks += ingest.block_bytes;
         }
@@ -351,6 +383,34 @@ impl Engine {
             self.tick += 1;
             cb.last_ingest = self.tick;
             generation = cb.generation;
+            if let BlockState::External {
+                compressed,
+                dest,
+                ready,
+                ..
+            } = &mut cb.state
+            {
+                compressed.extend_from_slice(data);
+                if completes_now {
+                    *ready = true;
+                    let tables = self
+                        .sources
+                        .index(key.source)
+                        .and_then(|i| i.ifds.get(key.ifd as usize))
+                        .and_then(|i| i.jpeg_tables.as_deref());
+                    let bytes =
+                        rg_format::splice_jpeg_tables(tables, compressed, dest.spec.photometric)
+                            .into_owned();
+                    self.pending_actions.push_back(Action::ExternalDecode {
+                        epoch: self.epoch,
+                        key,
+                        generation,
+                        spec: dest.spec,
+                        bytes,
+                    });
+                }
+                return Ok(false);
+            }
             let prev_wm = cb.state.watermark();
             if let BlockState::Decoding { decoder, .. } = &mut cb.state {
                 wm_advanced = decoder.push_bytes(data)? > prev_wm;
@@ -371,16 +431,8 @@ impl Engine {
             cb.state = cb.state.finish_decoding().inspect_err(|_| {
                 self.arena.release(allocated_bytes);
             })?;
-            if let BlockState::Settled { block, extent, .. } = &cb.state
-                && let Some(q) = self.query.as_mut()
-                && q.plan().is_some_and(|p| p.blocks.contains_key(&key))
-            {
-                let es = &mut q.stats.early_stop;
-                es.rows_decoded += u64::from(block.rows);
-                if let BlockExtent::Prefix(rows) = *extent {
-                    es.early_stop_blocks += 1;
-                    es.rows_saved += u64::from(block.height - rows);
-                }
+            if let BlockState::Settled { block, extent, .. } = &cb.state {
+                self.record_block_extent(key, block, *extent);
             }
             self.blocks.insert(key, cb);
             if stopped {
@@ -390,6 +442,23 @@ impl Engine {
         Ok(wm_advanced || completes_now)
     }
 
+    pub(super) fn record_block_extent(
+        &mut self,
+        key: BlockKey,
+        block: &DecodedBlock,
+        extent: BlockExtent,
+    ) {
+        if let Some(q) = self.query.as_mut()
+            && q.plan().is_some_and(|p| p.blocks.contains_key(&key))
+        {
+            let es = &mut q.stats.early_stop;
+            es.rows_decoded += u64::from(block.rows);
+            if let BlockExtent::Prefix(rows) = extent {
+                es.early_stop_blocks += 1;
+                es.rows_saved += u64::from(block.height - rows);
+            }
+        }
+    }
     /// The decoder `(key, generation)` reached its row horizon: drop the rest of its bytes
     /// from every range carrying it, and cancel each range none of whose blocks still
     /// needs a byte. A coalesced range with any block still short of its horizon keeps
@@ -449,7 +518,11 @@ impl Engine {
             .fetches
             .get(&id)
             .and_then(|f| f.live_end(|key| share_is_live(run, key)));
-        self.fetches.reassign(id, live_end)
+        if self.decode_pool.is_active(id) {
+            self.fetches.reassign_remote(id, live_end)
+        } else {
+            self.fetches.reassign(id, live_end)
+        }
     }
 
     /// Replace a cached block settled short of the active plan's row horizon. No unit of
@@ -593,7 +666,7 @@ impl Engine {
         // A GET still queued for the host has no network progress to keep.
         for id in unissued {
             self.pending_actions
-                .retain(|a| !matches!(a, Action::Fetch { id: fid, .. } if *fid == id));
+                .retain(|a| !matches!(a, Action::Fetch { id: fid, .. } | Action::DecodeFetch {id:fid,..} if *fid == id));
             self.discard_fetch(id, false);
         }
         if changed {

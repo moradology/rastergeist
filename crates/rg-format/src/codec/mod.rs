@@ -6,6 +6,7 @@ mod zstd;
 
 use deflate::DeflateDecoder;
 use jpeg::JpegBlockDecoder;
+pub use jpeg::{JpegInfo, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables};
 use lzw::LzwBlockDecoder;
 use raw::UncompressedDecoder;
 use zstd::ZstdDecoder;
@@ -14,7 +15,7 @@ use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;
 
 use crate::sink::RowSink;
-use crate::{BlockSpec, DecodedBlock, FormatError};
+use crate::{BlockSpec, DecodedBlock, FormatError, SinkMode};
 
 /// What a codec does with input following the end of its compressed stream.
 ///
@@ -55,6 +56,7 @@ enum Lifecycle {
     /// ignored and no more rows are ever published. Set by `step` after each push.
     Stopped,
     Failed,
+    Finished,
 }
 
 /// Push-incremental block decoder with a **monotone row watermark**.
@@ -83,7 +85,21 @@ impl StreamBlockDecoder {
         buf: Vec<u8>,
         jpeg_tables: Option<&[u8]>,
     ) -> Result<Self, FormatError> {
-        let sink = RowSink::new(spec, buf)?;
+        Self::with_mode(spec, buf, jpeg_tables, SinkMode::Full)
+    }
+
+    pub fn with_mode(
+        spec: BlockSpec,
+        buf: Vec<u8>,
+        jpeg_tables: Option<&[u8]>,
+        mode: SinkMode,
+    ) -> Result<Self, FormatError> {
+        if matches!(mode, SinkMode::Window { .. })
+            && matches!(spec.compression, Compression::Lzw | Compression::Jpeg)
+        {
+            return Err(FormatError::InvalidWindow);
+        }
+        let sink = RowSink::new(spec, buf, mode)?;
         let unsupported = || FormatError::UnsupportedCodec {
             compression: spec.compression,
             predictor: spec.predictor,
@@ -141,7 +157,9 @@ impl StreamBlockDecoder {
         if wanted <= self.sink.stop_row() {
             return true;
         }
-        if self.state == Lifecycle::Stopped {
+        if self.state == Lifecycle::Stopped
+            || matches!(&self.codec, Codec::Zstd(c) if c.cut_at_horizon(&self.sink))
+        {
             return false;
         }
         self.sink.set_stop_row(Some(wanted));
@@ -180,6 +198,13 @@ impl StreamBlockDecoder {
     /// Push a slice of compressed (or raw) bytes from the network stream.
     /// Returns the updated monotone row watermark (`0..=stop_row()`).
     pub fn push_bytes(&mut self, input: &[u8]) -> Result<u32, FormatError> {
+        if self.sink.is_window() {
+            return if self.push_partial(input)? == input.len() {
+                Ok(self.watermark())
+            } else {
+                Err(FormatError::InvalidWindow)
+            };
+        }
         if self.state == Lifecycle::Stopped {
             return Ok(self.sink.watermark());
         }
@@ -195,14 +220,84 @@ impl StreamBlockDecoder {
         })
     }
 
+    /// Consume a prefix of input without overwriting any unacknowledged rows.
+    /// A window may fill even if the compressed prefix is tiny. Keep the suffix and
+    /// retry after acknowledging a strip. Empty input drains buffered codec output.
+    pub fn push_partial(&mut self, input: &[u8]) -> Result<usize, FormatError> {
+        if self.state == Lifecycle::Stopped {
+            return Ok(input.len());
+        }
+        self.step(|codec, sink| {
+            if sink.window_full() {
+                return Ok(0);
+            }
+            match codec {
+                Codec::Uncompressed(c) => {
+                    let n = sink.spare().len().min(input.len());
+                    c.push(&input[..n], sink)?;
+                    Ok(if sink.horizon_room() == 0 {
+                        input.len()
+                    } else {
+                        n
+                    })
+                }
+                Codec::Deflate(c) => c.push_partial(input, sink),
+                Codec::Zstd(c) => c.push_partial(input, sink),
+                Codec::Lzw(c) => c.push(input, sink).map(|()| input.len()),
+                Codec::Jpeg(c) => c.push(input, sink).map(|()| input.len()),
+            }
+        })
+    }
+
+    /// Whether a window has no more output space until a strip is acknowledged.
+    pub fn window_full(&self) -> bool {
+        self.sink.window_full()
+    }
+
+    /// Release the rows strictly before `upto` for reuse in a windowed decoder.
+    pub fn ack_rows(&mut self, upto: u32) {
+        self.sink.ack_rows(upto)
+    }
+
+    /// All complete rows currently addressable in one borrowed slice.
+    pub fn exportable_rows(&self) -> std::ops::Range<u32> {
+        self.sink.exportable_rows()
+    }
+
+    /// Gate zune coefficient and scanline allocations on the geometry reserved by
+    /// the worker. Local TIFF decoding deliberately supports a broader envelope.
+    pub fn bound_jpeg_scratch(&mut self) {
+        if let Codec::Jpeg(c) = &mut self.codec {
+            c.bound_scratch = true;
+        }
+    }
+
+    /// Constrain frame history before the worker decodes the first Zstd header.
+    pub fn set_zstd_window_limit(&mut self, bytes: u64) {
+        if let Codec::Zstd(c) = &mut self.codec {
+            c.window_limit = bytes;
+        }
+    }
+
+    /// Recover an admitted destination buffer when moving decode to another actor.
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.sink.into_buffer()
+    }
+
     /// Signal end-of-block bytes, validate all rows were decoded and take the block.
     ///
     /// Consumes the decoder, so nothing can be pushed or finished afterwards.
     ///
     /// A decoder stopped at its row horizon finishes without reading the stream's trailer.
     pub fn finish(mut self) -> Result<DecodedBlock, FormatError> {
-        if self.state == Lifecycle::Stopped {
-            return self.sink.finish();
+        self.finish_in_place()?;
+        self.sink.finish()
+    }
+
+    /// Validate end-of-input while retaining the final rows for strip export.
+    pub fn finish_in_place(&mut self) -> Result<(), FormatError> {
+        if self.state == Lifecycle::Stopped || self.state == Lifecycle::Finished {
+            return self.sink.validate();
         }
         self.step(|codec, sink| {
             match codec {
@@ -214,15 +309,20 @@ impl StreamBlockDecoder {
             }?;
             Ok(sink.watermark())
         })?;
-        self.sink.finish()
+        if let Err(e) = self.sink.validate() {
+            self.state = Lifecycle::Failed;
+            return Err(e);
+        }
+        self.state = Lifecycle::Finished;
+        Ok(())
     }
 
     // Any error is permanent: later calls report `FailedBlock`.
-    fn step(
+    fn step<T>(
         &mut self,
-        run: impl FnOnce(&mut Codec, &mut RowSink) -> Result<u32, FormatError>,
-    ) -> Result<u32, FormatError> {
-        if self.state == Lifecycle::Failed {
+        run: impl FnOnce(&mut Codec, &mut RowSink) -> Result<T, FormatError>,
+    ) -> Result<T, FormatError> {
+        if matches!(self.state, Lifecycle::Failed | Lifecycle::Finished) {
             return Err(FormatError::FailedBlock);
         }
         let result = run(&mut self.codec, &mut self.sink);

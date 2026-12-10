@@ -164,6 +164,11 @@ impl TimedSimNet {
                         return Err(format!("query failed: {err}"));
                     }
                     Action::Yield => continue,
+                    Action::DecodeFetch { .. }
+                    | Action::ExtendDecode { .. }
+                    | Action::ExternalDecode { .. } => {
+                        unreachable!("local benchmark has no decode pool")
+                    }
                     Action::Idle => break,
                 }
             }
