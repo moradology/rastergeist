@@ -51,8 +51,6 @@ for module in ["gl_native.js", "fetch_timing.mjs", "scheduler.js", "relay.js",
                "quality.js", "frame_clock.js", "patches.js", "abi.js"]:
     assert f'"./{module}"' in ws, module
     ws = ws.replace(f'"./{module}"', f'"./{module}?v={v}"')
-assert '"../geo/mercator.js"' in ws, "worker mercator import"
-ws = ws.replace('"../geo/mercator.js"', f'"../geo/mercator.js?v={v}"')
 ws = ws.replace('"../wasm/rg_wasm.wasm"', f'"../wasm/rg_wasm.wasm?v={v}"')
 w.write_text(ws)
 # Nested modules: every relative import of the shared Mercator math and the host/gl
@@ -66,9 +64,8 @@ for path, modules in [
     (Path("dist/host/gl/page_pool.js"), ["./programs.js", "./manifest_codec.js"]),
     (Path("dist/host/gl/paged_view.js"), ["../../geo/mercator.js", "./programs.js", "./manifest_codec.js",
                                           "./page_pool.js", "./scene_geometry.js", "./coverage.js"]),
-    (Path("dist/host/gl/pan_cache.js"), ["../../geo/mercator.js", "./programs.js", "./coverage.js"]),
-    (Path("dist/host/gl/coverage.js"), ["../../geo/mercator.js"]),
-    (Path("dist/maplibre/internals.js"), ["../geo/mercator.js"]),
+    (Path("dist/host/gl/pan_cache.js"), ["../../geo/mercator.js", "./programs.js"]),
+    (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js"]),
     (Path("dist/stac/mosaic.js"), ["../geo/mercator.js"]),
 ]:
     text = path.read_text()

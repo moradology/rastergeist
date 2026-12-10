@@ -4,6 +4,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PlanError {
+    #[error("native renderer disabled: enable the page pool for a GPU view")]
+    NativeRendererDisabled,
     #[error("query has no input bands")]
     NoInputs,
     #[error("source {0:?} metadata missing")]

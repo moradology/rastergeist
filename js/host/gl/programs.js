@@ -28,6 +28,7 @@ export const DF64_GLSL = `// All uniforms start at zero on link. XOR with this r
 // rounded IEEE bits observable between operations, even under fast-math on
 // drivers without GLSL 'precise'. Leave the mask at its initial value.
 uniform uint u_round_mask;
+uniform int u_copy_stride;
 vec2 rounded(vec2 v) {
   return uintBitsToFloat(floatBitsToUint(v) ^ uvec2(u_round_mask));
 }
@@ -38,6 +39,13 @@ vec2 relativePosition() {
   vec2 a = rounded(sum - b);
   vec2 error = rounded(rounded(i_origin_hi - a) + rounded(a_off_hi - b));
   vec2 low = rounded(i_origin_lo + a_off_lo);
+  if (u_copy_stride > 1) {
+    float k = float(gl_InstanceID % u_copy_stride);
+    vec2 stepHi = vec2(k * 40075016.0, 0.);
+    vec2 combined = rounded(sum + stepHi);
+    vec2 residual = rounded(sum - rounded(combined - stepHi));
+    return rounded(combined + rounded(residual + error + low + vec2(k * 0.68557849, 0.)));
+  }
   return rounded(sum + rounded(error + low));
 }`;
 const vertex = `#version 300 es
@@ -45,13 +53,16 @@ precision highp float;
 precision highp int;
 ${TILE_INPUTS_GLSL}
 uniform vec2 u_scale;
+uniform vec4 u_viewport;
 invariant gl_Position;
 out vec2 v_px;
+out vec2 v_screen;
 
 ${DF64_GLSL}
 void main() {
   v_px = a_px;
   gl_Position = vec4(relativePosition() * u_scale, 0., 1.);
+  v_screen = u_viewport.xy + (.5 * gl_Position.xy + .5) * u_viewport.zw;
 }`;
 export const COLOR_LOOKUP_GLSL = `// The highp integer fetch and XOR recover every finite binary32 bit pattern.
 // GLSL ES permits subnormal flushing once these bits enter the float pipeline.
@@ -64,191 +75,6 @@ int rampIndex(float value) {
 vec4 lutColor(int index) {
   return texelFetch(u_lut, ivec2(index, 0), 0);
 }`;
-// Scalar R32UI reconstruction: nodata/ready-aware bilinear taps and the
-// anisotropic screen-footprint integral. Needs v_px, u_tile, u_size, u_ready,
-// u_max_taps and decode() (COLOR_LOOKUP_GLSL) in scope.
-//
-// Owner band contract (rg-mosaic overlap.rs consumer_strip): a gutter texel left of
-// x = 0 contributes only while the fragment's owning texel has x < u_band.x, one
-// right of the tile only while x >= width - u_band.x, and likewise in y; a corner
-// texel needs both. Zero (the default) leaves an axis uncapped. So a donor tile's
-// gutter changes no fragment outside its neighbours' bands, at any drawable size
-// and whatever the derivatives, with or without mosaic cancellation.
-export const SCALAR_SAMPLING_GLSL = `uniform ivec2 u_band;
-bool outsideBand(ivec2 at) {
-  ivec2 size = ivec2(u_size), own = clamp(ivec2(floor(v_px)), ivec2(0), size - 1);
-  bool farX = (at.x < 0 && own.x >= u_band.x) || (at.x >= size.x && own.x < size.x - u_band.x);
-  bool farY = (at.y < 0 && own.y >= u_band.y) || (at.y >= size.y && own.y < size.y - u_band.y);
-  return (u_band.x > 0 && farX) || (u_band.y > 0 && farY);
-}
-vec2 tap(ivec2 at, float weight) {
-  uint word = texelFetch(u_tile, at + 1, 0).r;
-  // Gutter validity comes from the neighbour's own arrived strip.
-  bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
-  if (word == 0u || (interior && float(at.y) >= u_ready) || (!interior && outsideBand(at))) return vec2(0.);
-  return vec2(decode(word) * weight, weight);
-}
-vec2 bilinear(ivec2 i, vec2 f) {
-  return tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
-       + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
-}
-
-float centerValue() {
-  vec2 q = clamp(v_px, vec2(0.), u_size) - .5;
-  ivec2 i = ivec2(floor(q));
-  vec2 sum = bilinear(i, fract(q));
-  return sum.x/sum.y;
-}
-
-// Integrate the projected screen pixel in strips perpendicular to its major
-// singular axis. Clipping each strip to the screen square preserves its
-// parallelogram footprint even when the Jacobian columns are nearly parallel.
-float footprint(vec2 dx, vec2 dy, float xx, float yy, float xy, float fallback) {
-  if (u_max_taps <= 1) return centerValue();
-  if (xx < yy) {
-    vec2 tmp = dx; dx = dy; dy = tmp;
-  }
-  if (xy < 0.) dy = -dy;
-  // After swapping/reflection, the major eigenvector of J^T J is (a,b),
-  // with a >= b >= 0. Use a screen-aligned grid for numerically equal axes.
-  float gap = abs(xx - yy), spread = length(vec2(gap, 2.*xy));
-  vec2 axis = vec2(gap + spread, 2.*abs(xy));
-  axis = axis.x > 1.e-5*(xx+yy) ? normalize(axis) : vec2(1.,0.);
-  float a = axis.x, b = axis.y, span = a+b;
-  vec2 major = a*dx + b*dy, minor = -b*dx + a*dy;
-
-  // ES 3.0 permits dynamic loop bounds. Spend at most 24 bilinear samples.
-  float width = length(minor)/a;
-  float sigma = sqrt(.5*(xx+yy+spread)), extent = span*sigma;
-  // The near-magnification blend below also samples the center.
-  int budget = u_max_taps - (sigma < 1.15 ? 1 : 0);
-  int ny = min(budget, int(clamp(ceil(1.6*width), 1., 4.)));
-  // Alternate single and paired samples on long thin footprints (16 x 1.5).
-  bool alternate = ny == 2 && width < 1.2 && extent >= 8.;
-  int nx = alternate ? min(16, 2*budget/3) : int(clamp(ceil(2.*extent), 1., float(min(16, budget/ny))));
-  float ds = span/float(nx);
-  float invB = 1./max(b, 1.e-8);
-  vec2 total = vec2(0.);
-  for (int x = 0; x < nx; ++x) {
-    float s = (float(x)+.5)*ds-.5*span;
-    // Screen coordinates (a*s-b*t, b*s+a*t) must lie in [-.5,.5]^2.
-    float lo = max((a*s-.5)*invB, (-.5-b*s)/a);
-    float hi = min((a*s+.5)*invB, ( .5-b*s)/a);
-    int rows = alternate ? 1 + (x & 1) : ny;
-    float area = (hi-lo)/float(rows);
-    // Spread midpoint nodes slightly to reduce box-integration bias. In
-    // alternating strips, the pair at +/-1/sqrt(6) preserves the box variance.
-    float stepT = area * (alternate ? 1.63299316 : 1.+.32/float(rows*rows));
-    for (int y = 0; y < rows; ++y) {
-      float t = .5*(lo+hi) + (float(y)+.5-.5*float(rows))*stepT;
-      vec2 q = v_px + s*major + t*minor - .5;
-      // Only one neighbour texel is resident. Truncate wider footprints at
-      // the outside edge of the gutter and clamp both bilinear fetch corners.
-      if (any(lessThan(q, vec2(-1.5))) || any(greaterThan(q, u_size+.5))) continue;
-      q = clamp(q, vec2(-1.), u_size);
-      ivec2 i = min(ivec2(floor(q)), ivec2(u_size)-1);
-      vec2 sum = bilinear(i, q-vec2(i));
-      // Reconstruct from valid texels first, then average by strip area.
-      if (sum.y > 0.) total += vec2(sum.x/sum.y, 1.)*area;
-    }
-  }
-  float value = total.y > 0. ? total.x/total.y : fallback;
-  if (sigma < 1.15) value = mix(centerValue(), value, clamp((sigma-1.)/.15, 0., 1.));
-  return value;
-}`;
-const data = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2D;
-in vec2 v_px;
-uniform highp usampler2D u_tile;
-uniform sampler2D u_lut;
-uniform vec2 u_size, u_ramp;
-uniform vec3 u_bg;
-uniform float u_ready;
-uniform int u_max_taps;
-uniform bool u_bilinear, u_discrete;
-// Mosaic painters let a lower scene show through this scene's nodata.
-uniform bool u_reveal;
-out vec4 color;
-${COLOR_LOOKUP_GLSL}
-${SCALAR_SAMPLING_GLSL}
-void main() {
-  // Derivatives must be evaluated before the non-uniform ownership exits.
-  vec2 dx = dFdx(v_px), dy = dFdy(v_px);
-  ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
-  if (float(own.y) >= u_ready) discard;
-  uint word = texelFetch(u_tile, own+1, 0).r;
-  if (word == 0u) {
-    if (u_reveal) discard;
-    color = vec4(u_bg, 1.);
-    return;
-  }
-  float value = decode(word);
-  if (u_discrete) {
-    float r = floor(value + 0.5);
-    if (r < 0. || r > 255.) { color = vec4(u_bg, 1.); return; }
-    vec4 c = texelFetch(u_lut, ivec2(int(r), 0), 0);
-    color = vec4(mix(u_bg, c.rgb, c.a), 1.);
-    return;
-  }
-  if (u_bilinear) {
-    float xx = dot(dx,dx), yy = dot(dy,dy), xy = dot(dx,dy);
-    // I - J^T J is positive semidefinite exactly when sigma_max <= 1.
-    vec2 margin = 1. - vec2(xx,yy);
-    if (min(margin.x,margin.y) >= 0. && margin.x*margin.y >= xy*xy) value = centerValue();
-    else value = footprint(dx, dy, xx, yy, xy, value);
-  }
-  int index = rampIndex(value);
-  vec4 c = lutColor(index);
-  color = vec4(mix(u_bg,c.rgb,c.a),1.);
-}`;
-const rgbaData = `#version 300 es
-precision highp float;
-precision highp sampler2D;
-in vec2 v_px;
-uniform sampler2D u_tile;
-uniform vec2 u_size;
-uniform vec3 u_bg;
-uniform float u_ready;
-uniform bool u_bilinear;
-uniform int u_max_taps;
-out vec4 color;
-vec4 tap(ivec2 at, float weight) {
-  vec4 px = texelFetch(u_tile, at + 1, 0);
-  bool interior = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(u_size)));
-  if (px.a < 0.5 || (interior && float(at.y) >= u_ready)) return vec4(0.);
-  return vec4(px.rgb * weight, weight);
-}
-void main() {
-  ivec2 own = clamp(ivec2(floor(v_px)), ivec2(0), ivec2(u_size)-1);
-  if (float(own.y) >= u_ready) discard;
-  vec4 px = texelFetch(u_tile, own + 1, 0);
-  if (px.a < 0.5) { color = vec4(u_bg, 1.); return; }
-  vec3 rgb = px.rgb;
-  if (u_bilinear && u_max_taps > 1) {
-    vec2 q = clamp(v_px, vec2(0.), u_size) - 0.5;
-    ivec2 i = ivec2(floor(q));
-    vec2 f = fract(q);
-    vec4 sum = tap(i, (1.-f.x)*(1.-f.y)) + tap(i+ivec2(1,0), f.x*(1.-f.y))
-             + tap(i+ivec2(0,1), (1.-f.x)*f.y) + tap(i+1, f.x*f.y);
-    rgb = sum.a > 0.0 ? sum.rgb / sum.a : px.rgb;
-  }
-  color = vec4(rgb, 1.);
-}`;
-// ---- Paged sampling (Manifest v4) -------------------------------------------------------
-//
-// A paged scene draws one mesh whose vertices carry `q` (in a_px / v_px): the pixel-edge
-// coordinate at the scene's reference level relative to an integer scene anchor. A fragment
-// maps q to level l as X_l = I_l + (phi_l + s_l * q), finds the texel's page in the page
-// table (one R32UI texel per page: slot | ready rows << 15 | VALID << 24, zero = unmapped)
-// and fetches it from the pool, a TEXTURE_2D_ARRAY of 2^a x 2^a pages per layer.
-//
-// A texel is ABSENT (its page is unmapped, outside the level's window, or its row has not
-// arrived), NODATA (inside a resident row but holding no value, or outside the raster) or
-// PRESENT. Absent falls back to a coarser level; nodata is authoritative and never does.
-
-/** Levels a paged scene can sample (the wire format allows more; a scene lists finest first). */
 export const MAX_LEVELS = 16;
 // Shared by the scalar and RGBA pools. Needs nothing in scope.
 export const PAGED_ADDRESSING_GLSL = `#define MAX_LEVELS ${MAX_LEVELS}
@@ -314,9 +140,9 @@ uint entryFor(int l, ivec2 page) {
 // Level-l coordinate of q relative to the level anchor (texel centres at +.5).
 vec2 levelX(int l, vec2 q) { return u_level_map[l].xy + u_level_map[l].zw * q; }
 
-// The texel of level l under q, kept inside the raster (q on the far mesh edge).
+// Keep signed edge coordinates: rasterization can snap a triangle edge across a pixel centre.
 ivec2 ownTexel(int l, vec2 q) {
-  return clamp(u_level_anchor[l].xy + ivec2(floor(levelX(l, q))), ivec2(0), u_level_anchor[l].zw - 1);
+  return u_level_anchor[l].xy + ivec2(floor(levelX(l, q)));
 }
 
 bool insideLevel(int l, ivec2 t) {
@@ -561,6 +387,8 @@ precision highp sampler2D;
 precision highp usampler2D;
 precision highp usampler2DArray;
 in vec2 v_px;
+in vec2 v_screen;
+uniform vec4 u_viewport;
 uniform sampler2D u_lut;
 uniform vec2 u_ramp;
 uniform vec3 u_bg;
@@ -575,18 +403,22 @@ void main() {
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   int l;
   float value, blend;
+  // Fixed-point rasterization snaps vertices. Recover q at the actual fragment centre.
+  vec2 delta = u_viewport.z > 0. ? gl_FragCoord.xy - v_screen : vec2(0.);
+  if (!insideLevel(max(u_fixed_level, 0), ownTexel(max(u_fixed_level, 0), v_px + dx * delta.x + dy * delta.y))) discard;
   int state = sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, value, l, blend);
   // Nothing resident under this fragment: the cleared background stays.
-  if (state == ABSENT) discard;
-  if (state == NODATA) { color = vec4(u_bg, 1.); return; }
+  if (state != PRESENT) discard;
   if (u_discrete) {
     float r = floor(value + 0.5);
-    if (r < 0. || r > 255.) { color = vec4(u_bg, 1.); return; }
+    if (r < 0. || r > 255.) discard;
     vec4 c = texelFetch(u_lut, ivec2(int(r), 0), 0);
+    if (c.a <= 0.) discard;
     color = vec4(mix(u_bg, c.rgb, c.a), 1.);
     return;
   }
   vec4 c = lutColor(rampIndex(value));
+  if (c.a <= 0.) discard;
   color = vec4(mix(u_bg,c.rgb,c.a),1.);
 }`;
 const pagedRgbaData = `#version 300 es
@@ -596,6 +428,8 @@ precision highp sampler2D;
 precision highp usampler2D;
 precision highp sampler2DArray;
 in vec2 v_px;
+in vec2 v_screen;
+uniform vec4 u_viewport;
 uniform vec3 u_bg;
 uniform bool u_bilinear, u_discrete;
 uniform int u_max_taps;
@@ -607,9 +441,11 @@ void main() {
   int l;
   float blend;
   vec3 rgb;
+  // Fixed-point rasterization snaps vertices. Recover q at the actual fragment centre.
+  vec2 delta = u_viewport.z > 0. ? gl_FragCoord.xy - v_screen : vec2(0.);
+  if (!insideLevel(max(u_fixed_level, 0), ownTexel(max(u_fixed_level, 0), v_px + dx * delta.x + dy * delta.y))) discard;
   int state = sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, rgb, l, blend);
-  if (state == ABSENT) discard;
-  if (state == NODATA) { color = vec4(u_bg, 1.); return; }
+  if (state != PRESENT) discard;
   color = vec4(rgb, 1.);
 }`;
 
@@ -659,7 +495,7 @@ void main() {
 
 // Tile vertex, scalar (R32UI) data and RGBA8 data passes, under their module names.
 
-export { vertex as TILE_VS, data as SCALAR_FS, rgbaData as RGBA_FS, pagedData as PAGED_SCALAR_FS, pagedRgbaData as PAGED_RGBA_FS };
+export { vertex as TILE_VS, pagedData as PAGED_SCALAR_FS, pagedRgbaData as PAGED_RGBA_FS };
 
 export function linkProgram(gl, vs, fs, feedback = false) {
   const p = gl.createProgram();

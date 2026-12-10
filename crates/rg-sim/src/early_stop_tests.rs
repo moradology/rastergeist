@@ -387,7 +387,7 @@ fn histogram_only_analytics_after_a_shallow_window_reads_every_row() {
         net.drive(engine, |e, act| {
             match act {
                 Action::NativeStrip { token, .. } => e.release(token),
-                Action::NativeView(_) => {}
+                Action::PlannedGeometry(_) | Action::NativeView(_) => {}
                 a => panic!("{a:?}"),
             }
             Ok(())
@@ -527,7 +527,7 @@ impl Host {
                     self.strips.push((row_start, row_count, data.to_vec()));
                     engine.release(token);
                 }
-                Action::NativeView(_) => {}
+                Action::PlannedGeometry(_) | Action::NativeView(_) => {}
                 Action::Done { stats, .. } => self.done = Some(stats),
                 Action::Failed { err, .. } => panic!("query failed: {err}"),
                 Action::Yield => {}

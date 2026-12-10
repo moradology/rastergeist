@@ -14,13 +14,13 @@ pub use rg_mesh::{
     Camera3857, ClipMask, ClipRows, ClipRowsBuilder, DEFAULT_GPU_BYTES, GeometryKey, MeshLevel,
     MeshTopology, MeshVertex, NativeView, SceneLevel, SceneMesh, TileMesh, plan_native_view,
     plan_native_view_with_budget, plan_native_view_with_residency, plan_paged_scene,
-    plan_scene_mesh,
+    plan_paged_scene_with_masks, plan_scene_mesh,
 };
 mod native;
 mod wanted;
 mod warp;
 pub use native::NativeRowPlanner;
-pub use wanted::{GroundProjection, LOD_BIAS, PageCamera, WantedPage, wanted_pages};
+pub use wanted::{GroundProjection, LOD_BIAS, PageCamera, WantedPage, filter_reach, wanted_pages};
 // Georeferencing lives in `rg-georef`; re-exported so downstream crates keep their paths.
 use rg_georef::{GeoGrid, SourceGrids, overview_levels, source_grids};
 pub use rg_georef::{

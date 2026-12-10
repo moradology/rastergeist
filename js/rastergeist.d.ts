@@ -324,10 +324,10 @@ export interface RastergeistClientOptions {
   /** Enables `readPixels()`. Default false. */
   testHooks?: boolean;
   /**
-   * Use the GPU virtual page pool for single views (Manifest v4): one `TEXTURE_2D_ARRAY`
-   * of fixed-size pages plus a page table, drawn with one instanced call per frame. Takes
+   * Use the GPU virtual page pool for single views and mosaics (Manifest v4): one `TEXTURE_2D_ARRAY`
+   * of fixed-size pages plus a page table, drawn with one instanced draw per visible scene. Takes
    * effect where the WebGL2 capability probe verifies it (`capabilities.pagedNative`);
-   * elsewhere, and for mosaics, the per-tile path runs. Default true.
+   * other standalone views use screen patches. Default true.
    */
   pagedNative?: boolean | PagedNativeOptions;
   /** Default `scheduleRender` delay. Default 80 ms. */

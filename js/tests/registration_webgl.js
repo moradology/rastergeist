@@ -1,33 +1,17 @@
 // Embedded with the production renderer and Rust oracle in a standalone readback test.
 // RG_REGISTRATION_HTML="$PWD/target/registration.html" cargo test -p rg-sim rotated_odd_overview
-function checkRegistration({ name, width, height, bounds, manifest, texels, nodata, rasterWidth, tileSize, bilinear, reference }) {
+function checkRegistration({ name, width, height, bounds, manifest, strips, bilinear, reference }) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const gl = canvas.getContext("webgl2", { antialias: false });
   if (!gl) throw Error("WebGL2 context unavailable");
 
-  const renderer = new NativeRenderer(gl, (format, w, h) => {
-    const texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
-    return texture;
-  });
+  const renderer = new NativeRenderer(gl, (...args) => createTexture(gl, ...args));
   renderer.manifest(Uint8Array.from(manifest));
-  // R32UI strip ABI: finite f32 bits XOR 0x7f800000, 0 = nodata.
-  const bits = new Uint32Array(1), value = new Float32Array(bits.buffer);
-  for (const [id, tile] of renderer.visible.entries()) {
-    const words = new Uint32Array(tile.w * tile.h);
-    for (let y = 0; y < tile.h; y++) {
-      for (let x = 0; x < tile.w; x++) {
-        value[0] = texels[(tile.ty * tileSize + y) * rasterWidth + tile.tx * tileSize + x];
-        words[y * tile.w + x] = Number.isFinite(value[0]) && value[0] !== Math.fround(nodata) ? (bits[0] ^ 0x7f800000) >>> 0 : 0;
-      }
-    }
-    renderer.upload([0, id, tile.ifd, tile.tx, tile.ty, 0, tile.h, tile.w, tile.h, 3], words);
-  }
+  for (const [desc, values] of strips) renderer.upload(desc, Uint32Array.from(values));
+  renderer.maxTaps = 1; // Screen Patch oracle uses the bilinear centre sample.
+  renderer.fixedLevel = renderer.paged.refLevel;
   const lut = Uint8Array.from({ length: 1024 }, (_, i) => i % 4 === 3 ? 255 : i >> 2);
   renderer.style(0, 1024, bilinear, lut);
   renderer.draw(bounds, width, height, false);

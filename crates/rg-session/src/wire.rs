@@ -44,8 +44,6 @@ pub const EV_FOREGROUND_BYTES: u32 = 27;
 pub const EV_EARLY_STOP: u32 = 28;
 pub const EV_TIMELINE: u32 = 29;
 pub const EV_RESIDENT_STATS: u32 = 30;
-pub const EV_DROP_MOSAIC_TILES: u32 = 31;
-pub const EV_MOSAIC_DRAW_FLAGS: u32 = 32;
 pub const EV_MANIFEST_ACK: u32 = 33;
 pub const EV_PAGE_POOL_STATS: u32 = 34;
 
@@ -185,7 +183,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
             let palette = r.bytes()?;
             let flags = r.u32()?;
-            if flags & !7 != 0 {
+            if flags & !15 != 0 {
                 return err("unknown submit flags");
             }
             let projection = if flags & 4 != 0 {
@@ -207,6 +205,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
                 custom_palette: (!palette.is_empty()).then_some(palette),
                 nearest_filter: flags & 1 != 0,
                 resident_analytics: flags & 2 != 0,
+                lut_opaque: flags & 8 == 0,
             };
             Cmd::SubmitWith(decode_submit(r)?, options)
         }
@@ -265,11 +264,6 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             words: r.words()?,
         },
         41 => Cmd::ResidentStats(QueryId(r.u32()?)),
-        42 => Cmd::DropMosaicTiles {
-            query: QueryId(r.u32()?),
-            tiles: r.words()?,
-        },
-        43 => Cmd::MosaicDrawFlags(QueryId(r.u32()?)),
         44 => Cmd::SetNativeMaxTextureSize(r.u32()?),
         46 => Cmd::ManifestFailed { seq: r.u32()? },
         47 => Cmd::SetGpuLimits {
@@ -618,12 +612,6 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::ResidentStats(q) => {
             w.u32(41).u32(q.0);
         }
-        Cmd::DropMosaicTiles { query, tiles } => {
-            w.u32(42).u32(query.0).words(tiles);
-        }
-        Cmd::MosaicDrawFlags(q) => {
-            w.u32(43).u32(q.0);
-        }
         Cmd::SetNativeMaxTextureSize(n) => {
             w.u32(44).u32(*n);
         }
@@ -657,7 +645,8 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
     w.u32(
         u32::from(o.nearest_filter)
             | u32::from(o.resident_analytics) << 1
-            | u32::from(o.projection.is_some()) << 2,
+            | u32::from(o.projection.is_some()) << 2
+            | u32::from(!o.lut_opaque) << 3,
     );
     if let Some(p) = o.projection {
         w.u32(p.viewport[0]).u32(p.viewport[1]);
@@ -904,17 +893,11 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
             record(out, EV_ARENA, &body);
         }
         Reply::CompletedNativeTiles(ids) => record(out, EV_COMPLETED_TILES, &u32s(ids)),
-        Reply::DropMosaicTiles(ok) => record(out, EV_DROP_MOSAIC_TILES, &u32s(&[u32::from(*ok)])),
         Reply::ManifestAck(ok) => record(out, EV_MANIFEST_ACK, &u32s(&[u32::from(*ok)])),
         Reply::PagePoolStats(s) => record(
             out,
             EV_PAGE_POOL_STATS,
             &s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
-        ),
-        Reply::MosaicDrawFlags(bits) => record(
-            out,
-            EV_MOSAIC_DRAW_FLAGS,
-            &bits.map_or(vec![], |b| u32s(&[b])),
         ),
         Reply::ResidentStats(s) => record(
             out,

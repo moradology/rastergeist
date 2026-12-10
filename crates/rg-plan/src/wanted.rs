@@ -107,6 +107,47 @@ impl PageCamera {
 /// Virtual page address (level index, page y, page x).
 pub type WantedPage = (usize, u32, u32);
 
+/// Conservative texel radius of every sampling footprint in the mesh. Used in
+/// reverse: a lower page can influence owners this far beyond its boundaries.
+/// For perspective views use the entire level until a per-region bound is available.
+pub fn filter_reach(mesh: &SceneMesh, camera: PageCamera) -> Vec<f64> {
+    if camera.nearest && camera.projection.is_none() {
+        return vec![0.; mesh.levels.len()];
+    }
+    if camera.projection.is_some() {
+        return mesh
+            .levels
+            .iter()
+            .map(|l| f64::from(l.dims[0].max(l.dims[1])))
+            .collect();
+    }
+    let bounds = camera.camera.bounds;
+    let sx = (bounds[2] - bounds[0]) / f64::from(camera.camera.width);
+    let sy = (bounds[3] - bounds[1]) / f64::from(camera.camera.height);
+    let mut radius = 0_f64;
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[usize::from(i)]);
+        let [ax, ay] = a.offset();
+        let [bx, by] = b.offset();
+        let [cx, cy] = c.offset();
+        let det = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if det == 0. {
+            continue;
+        }
+        for axis in 0..2 {
+            let db = f64::from(b.px[axis]) - f64::from(a.px[axis]);
+            let dc = f64::from(c.px[axis]) - f64::from(a.px[axis]);
+            let dx = ((cy - ay) * db - (by - ay) * dc) * sx / det;
+            let dy = ((bx - ax) * dc - (cx - ax) * db) * sy / det;
+            radius = radius.max(dx.abs() + dy.abs());
+        }
+    }
+    mesh.levels
+        .iter()
+        .map(|l| 2. + radius * f64::from(l.scale[0].max(l.scale[1])))
+        .collect()
+}
+
 pub fn wanted_pages(
     mesh: &SceneMesh,
     camera: PageCamera,

@@ -636,53 +636,31 @@ fn run(
                     metrics.peak_scene_slots = metrics.peak_scene_slots.max(count);
                 }
                 Action::Cancel { id } => link.cancel(id),
-                Action::NativeView(blob) => {
-                    let word = |p: usize| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap());
-                    let (header, record) = if mosaic {
-                        assert_eq!((word(0), word(4)), (0x52474d32, 3));
-                        (32, 88)
-                    } else {
-                        (24, 80)
-                    };
-                    let count = word(header - 24) as usize;
-                    let vertex_start = header + record * count;
-                    // MeshVertex: offset hi.xy, offset lo.xy, pixel.xy.
-                    let index_start = vertex_start + 24 * word(header - 4) as usize;
-                    for i in 0..count {
-                        let p = header + record * i;
-                        let role = word(p + 72);
-                        assert!(role <= 1);
-                        let sid = if mosaic { word(p + 80) as usize } else { batch };
-                        let (ifd, tx, ty, w, h) = (
-                            word(p + 4) as u16,
-                            word(p + 8),
-                            word(p + 12),
-                            word(p + 16),
-                            word(p + 20),
-                        );
+                Action::NativeView(_) => panic!("planning-only benchmark received a GPU manifest"),
+                Action::PlannedGeometry(blob) => {
+                    for (scene, mesh) in blob {
+                        let tile = mesh.tile;
+                        let sid = if mosaic { scene } else { batch };
+                        let (ifd, tx, ty) = (tile.primary_ifd, tile.tx, tile.ty);
+                        let (w, h) = (tile.valid_rect.width(), tile.valid_rect.height());
+                        let role = mesh.level as u32;
+                        let mesh_bytes =
+                            mesh.vertices.len() as u64 * 24 + mesh.indices.len() as u64 * 2;
                         if role == 0 {
-                            let vertex = vertex_start + 24 * word(p + 40) as usize;
-                            let index = index_start + 2 * word(p + 48) as usize;
-                            let float = |offset| f64::from(f32::from_bits(word(offset)));
-                            let double = |offset| {
-                                f64::from_le_bytes(blob[offset..offset + 8].try_into().unwrap())
-                            };
                             metrics.sharp_meshes.push(PackedMesh {
-                                key: (sid, TileCoord { ifd, tx, ty }),
+                                key: (sid, tile.coord()),
                                 size: [w, h],
-                                origin: [double(p + 24), double(p + 32)],
-                                bounds: std::array::from_fn(|i| float(p + 56 + i * 4)),
-                                vertices: (0..word(p + 44) as usize)
-                                    .map(|j| {
-                                        let at = |i: usize| float(vertex + 24 * j + 4 * i);
-                                        // The df64 offset the vertex shader reconstructs.
-                                        [at(0) + at(2), at(1) + at(3), at(4), at(5)]
+                                origin: mesh.origin,
+                                bounds: mesh.bounds.map(f64::from),
+                                vertices: mesh
+                                    .vertices
+                                    .iter()
+                                    .map(|v| {
+                                        let [x, y] = v.offset();
+                                        [x, y, f64::from(v.px[0]), f64::from(v.px[1])]
                                     })
                                     .collect(),
-                                indices: blob[index..index + word(p + 52) as usize * 2]
-                                    .chunks_exact(2)
-                                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-                                    .collect(),
+                                indices: mesh.indices,
                             });
                         }
                         let m = &fixtures[sid].cog.ifds[ifd as usize];
@@ -691,12 +669,10 @@ fn run(
                             metrics.useful +=
                                 u64::from(m.tile_byte_counts[(ty * m.tiles_across + tx) as usize]);
                         }
-                        metrics.gpu += u64::from(w + 2) * u64::from(h + 2) * 4
-                            + u64::from(word(p + 44)) * 24
-                            + u64::from(word(p + 52)) * 2;
+                        metrics.gpu += u64::from(w) * u64::from(h) * 4 + mesh_bytes;
                         metrics.scenes.insert(sid);
                         tiles.insert(
-                            word(p),
+                            tile.tile_id,
                             Tile {
                                 scene: sid,
                                 ifd,
@@ -989,7 +965,7 @@ mod tests {
                     assert!(live.len() <= CAP);
                     starts.push(source);
                 }
-                Action::NativeView(_) => assert_eq!(engine.native_stats().tiles_visible, 19),
+                Action::PlannedGeometry(_) => assert_eq!(engine.native_stats().tiles_visible, 19),
                 Action::NativeStrip { token, .. } => engine.release(token),
                 Action::Idle => {
                     assert_eq!(live.len(), CAP.min(19 - finished));
@@ -1027,7 +1003,7 @@ mod tests {
             Default::default(),
         );
         assert!(
-            matches!(engine.poll(WorkBudget::UNLIMITED),Action::NativeView(b) if b[8..12] == [0;4])
+            matches!(engine.poll(WorkBudget::UNLIMITED),Action::PlannedGeometry(b) if b.is_empty())
         );
         assert!(
             matches!(engine.poll(WorkBudget::UNLIMITED),Action::Done {stats,..} if stats.bytes_ingested_metadata == 0 && stats.native.tiles_scheduled == 0)
@@ -1288,10 +1264,7 @@ mod tests {
             }
             let cost: u64 = full.view.tiles.iter().map(|m| m.gpu_bytes()).sum();
             let exact = build(cost).unwrap();
-            assert_eq!(
-                exact.view.pack_scenes(&exact.scene_ids),
-                full.view.pack_scenes(&full.scene_ids)
-            );
+            assert_eq!(exact.view, full.view);
             assert!(matches!(
                 build(cost - 1),
                 Err(rg_plan::PlanError::GpuBudget)

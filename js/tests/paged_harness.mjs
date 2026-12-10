@@ -28,17 +28,20 @@ const split = (v) => { const hi = Math.fround(v); return [hi, Math.fround(v - hi
  * `vertices` a Float32Array of 24 B records (offset hi.xy, offset lo.xy, q.xy) and `levels`
  * { ifd, dims, anchor, phase, scale, octave, window (-1: none), tile } finest first.
  */
-export function encodeV4({ seq, flags = V4.FLAG_ROW_STREAMING, commands = [], scene = null }) {
-  const levels = scene?.levels ?? [], nv = scene ? scene.vertices.length / 6 : 0, ni = scene ? scene.indices.length : 0;
-  const sceneBytes = scene ? 80 + 56 * levels.length : 0;
+export function encodeV4({ seq, flags = V4.FLAG_ROW_STREAMING, commands = [], scene = null, scenes = scene ? [scene] : [] }) {
+  const nv = scenes.reduce((n, s) => n + s.vertices.length / 6, 0);
+  const ni = scenes.reduce((n, s) => n + s.indices.length, 0);
+  const sceneBytes = scenes.reduce((n, s) => n + 80 + 56 * s.levels.length, 0);
   const bytes = new Uint8Array(32 + 20 * commands.length + sceneBytes + 24 * nv + 2 * ni);
   const dv = new DataView(bytes.buffer), u32 = (at, v) => dv.setUint32(at, v >>> 0, true), f32 = (at, v) => dv.setFloat32(at, v, true);
-  [V4.MAGIC, seq, flags, commands.length, scene ? 1 : 0, nv, ni, 0].forEach((v, i) => u32(4 * i, v));
+  [V4.MAGIC, seq, flags, commands.length, scenes.length, nv, ni, 0].forEach((v, i) => u32(4 * i, v));
   let at = 32;
   for (const command of commands) for (let j = 0; j < 5; j++, at += 4) u32(at, command[j] ?? 0);
-  if (scene) {
+  let firstVertex = 0, firstIndex = 0;
+  for (const scene of scenes) {
+    const levels = scene.levels;
     u32(at, scene.index ?? 0); u32(at + 4, scene.group ?? 0); u32(at + 8, levels.length | (scene.refLevel ?? 0) << 16);
-    u32(at + 12, 0); u32(at + 16, nv); u32(at + 20, 0); u32(at + 24, ni); u32(at + 28, scene.key);
+    u32(at + 12, firstVertex); u32(at + 16, scene.vertices.length/6); u32(at + 20, firstIndex); u32(at + 24, scene.indices.length); u32(at + 28, scene.key);
     dv.setFloat64(at + 32, scene.origin[0], true); dv.setFloat64(at + 40, scene.origin[1], true);
     scene.bounds.forEach((v, j) => f32(at + 48 + 4 * j, v));
     u32(at + 64, scene.size[0]); u32(at + 68, scene.size[1]); u32(at + 72, scene.cells ?? 1);
@@ -52,9 +55,11 @@ export function encodeV4({ seq, flags = V4.FLAG_ROW_STREAMING, commands = [], sc
       u32(at + 44, level.tile[0]); u32(at + 48, level.tile[1]);
       at += 56;
     }
-    for (let i = 0; i < scene.vertices.length; i++, at += 4) f32(at, scene.vertices[i]);
-    for (let i = 0; i < ni; i++, at += 2) dv.setUint16(at, scene.indices[i], true);
+    firstVertex += scene.vertices.length / 6;
+    firstIndex += scene.indices.length;
   }
+  for (const s of scenes) for (const v of s.vertices) { f32(at, v); at += 4; }
+  for (const s of scenes) for (const i of s.indices) { dv.setUint16(at, i, true); at += 2; }
   return bytes;
 }
 
@@ -181,7 +186,7 @@ export class PagedFixture {
     const key = level.ifd + "/" + tx + "/" + ty;
     this.prefix.set(key, Math.max(this.prefix.get(key) ?? 0, start + count));
     this.advance(l);
-    return [Uint32Array.from([qid, 0, level.ifd, tx, ty, start, count, w, h, this.rgba ? 0 : 3]), values];
+    return [Uint32Array.from([qid, 0, level.ifd, tx, ty, start, count, w, h, this.rgba ? 0 : 3, this.group]), values];
   }
 
   // Recompute every mapped page's ready rows of level l from the tile prefixes.
@@ -267,4 +272,28 @@ export class PagedFixture {
 export function rampBin(value, lo, hi) {
   const f = Math.fround, mult = f(255 / f(f(hi) - f(lo)));
   return Math.trunc(Math.min(255, Math.max(0, f(f(f(value) - f(lo)) * mult))));
+}
+
+/** Overlapping, independently identifiable scenes sharing an atlas. Every interior
+ * row exposes multiple layers and the left column has nodata in all of them. */
+export function mosaicStack(count, options = {}) {
+  const scenes = [], strips = [], windows = [], maps = [];
+  const rgba = Boolean(options.rgba);
+  for (let index = count - 1; index >= 0; index--) {
+    const f = new PagedFixture({levels: [{ifd:0, dims:[32,32], tile:[16,16],
+      value: (x,y) => {
+        if (!(x && (x+y) % count >= index)) return null;
+        if (!rgba) return index + 1;
+        const v = (index + 1) * 32;
+        return [v, v, v, 255];
+      }}], pageLog2:5, group:index, ...options});
+    const scene = f.scene();
+    scene.index = scene.levels[0].window = index;
+    scenes.push(scene);
+    windows.push([V4.WIN,index,index,0,0]);
+    maps.push([V4.MAP,index,0,0,index]);
+    for (const [tx,ty] of f.tiles(0)) strips.push(f.strip(0,tx,ty));
+  }
+  const commands = [[V4.POOL, 5 | (rgba ? 1 << 16 : 0), count, 1 | 1 << 16, Math.ceil(count/2)], ...windows, ...maps];
+  return { scenes, strips, manifest: encodeV4({seq:takeSeq(), flags: 5 | (rgba ? V4.FLAG_RGBA : 0), scenes, commands}) };
 }

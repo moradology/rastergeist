@@ -35,13 +35,12 @@ mod planning;
 mod query;
 use planning::StepOutcome;
 use query::{
-    ActiveQuery, Admission, Analytics, DropProtocol, PagedTiles, PlanStage, QueryPhase,
-    QueryProgram, RunState, StagedView, Target, UnitState, Warmup, deps_ready,
+    ActiveQuery, Admission, Analytics, PagedTiles, PlanStage, QueryPhase, QueryProgram, RunState,
+    StagedView, Target, UnitState, Warmup, deps_ready,
 };
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
-pub mod manifest_v3;
 pub mod manifest_v4;
 mod page_pool;
 mod page_residency;
@@ -129,10 +128,7 @@ pub struct Config {
     pub early_stop: bool,
     /// Cancel mosaic tiles once streamed upper data provably hides them (default: true).
     pub dynamic_coverage: bool,
-    /// Render single views from the GPU virtual page pool (Manifest v4): a
-    /// fixed `TEXTURE_2D_ARRAY` of pages behind a page table, drawn as one
-    /// instanced mesh per scene. Enabled by default for single views. Mosaics
-    /// and hosts that disable the pool use Manifest v3. See [`Engine::set_paged_native`].
+    /// Render native camera and mosaic views from the Manifest v4 virtual page pool.
     pub paged_native: bool,
     /// Page size of the pool in texels: a power of two in `8..=256`, or 0 to
     /// let the ledger choose (256, or 128 for small tiles or a low cap).
@@ -253,7 +249,10 @@ pub enum Action {
         data: Vec<u8>,
         token: FragToken,
     },
+    /// A Manifest v4 transaction for a GPU host.
     NativeView(Vec<u8>),
+    /// Geometry for a planning-only host without a residency ledger.
+    PlannedGeometry(Vec<(usize, rg_plan::TileMesh)>),
     NativeStrip {
         query: QueryId,
         tile_id: u32,
@@ -322,13 +321,10 @@ pub struct Engine {
     validity: ValidityCache,
     /// The host's native tile residency and GPU budget: every eviction decision.
     residency: ResidencyLedger,
-    /// Hosted by a GPU renderer: native views are emitted as Manifest v3 and
+    /// Hosted by a GPU renderer: native views are emitted as Manifest v4 and
     /// planned against the ledger's resident set instead of a submitted `have`.
     ledger_residency: bool,
-    /// The host can supply the R32UI words of its complete native textures,
-    /// so viewport analytics of resident tiles need no decode.
-    resident_words: bool,
-
+    page_readback: bool,
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
     warp_u_scratch: Vec<f32>,
@@ -375,7 +371,7 @@ impl Engine {
             validity: ValidityCache::default(),
             residency,
             ledger_residency: false,
-            resident_words: false,
+            page_readback: false,
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
@@ -450,8 +446,7 @@ impl Engine {
     }
 
     /// The host's device limits (`MAX_TEXTURE_SIZE`, `MAX_ARRAY_TEXTURE_LAYERS`;
-    /// 0: unknown). They shape the page pool of the paged native path, and the
-    /// texture size still bounds Manifest v3 underlays.
+    /// 0: unknown). They constrain the page pool and page table.
     pub fn set_gpu_limits(&mut self, max_texture_size: u32, max_array_layers: u32) {
         let dropped = self
             .residency
@@ -459,7 +454,7 @@ impl Engine {
         self.residency_event(dropped);
     }
 
-    /// Opt single views in to (or out of) the GPU virtual page pool
+    /// Configure GPU virtual page rendering for native views
     /// (`Config::paged_native`), with pages of `page_size` texels (0: chosen
     /// by the ledger). A change drops what the ledger believes the host
     /// holds: the host starts the new path empty.
@@ -470,7 +465,7 @@ impl Engine {
         self.residency_event(dropped);
     }
 
-    /// The host could not install Manifest v3 `seq`: roll back exactly its delta.
+    /// The host could not install Manifest v4 `seq`: roll back exactly its delta.
     /// The query planned around it is cancelled. False if `seq` is no longer the
     /// latest manifest's rollback snapshot (nothing to undo).
     pub fn manifest_failed(&mut self, seq: u32) -> bool {
@@ -479,21 +474,28 @@ impl Engine {
         undone
     }
 
-    /// Make the ledger the single source of truth for native residency. Native
-    /// views are emitted as Manifest v3 (`evict`/`alloc`/`commit` commands
-    /// ahead of the geometry), camera/mosaic submits plan against the ledger's
-    /// resident set (a submitted `have` is ignored), and a view that cannot fit
-    /// the cap fails the query. Off, the engine plans against the submitted
-    /// `have` and emits plain geometry (planning-only tests and benches).
+    /// GPU hosts receive v4 page commands and geometry. Planning-only consumers
+    /// receive typed meshes and can supply their own residency snapshot.
     pub fn set_ledger_residency(&mut self, on: bool) {
         self.ledger_residency = on;
     }
 
-    /// Whether the host keeps a CPU mirror of its complete R32UI textures and
-    /// supplies their words on request ([`Self::resident_analytics_request`]).
-    /// Applies to native submissions from now on.
-    pub fn set_resident_analytics(&mut self, on: bool) {
-        self.resident_words = on;
+    /// Enable bounded analytics readback for a host with direct access to the page pool.
+    pub fn set_page_readback(&mut self, enabled: bool) {
+        self.page_readback = enabled;
+    }
+
+    /// Whether every LUT entry has `alpha == 255` (gates opacity-witness fetch skipping).
+    pub fn set_lut_opaque(&mut self, opaque: bool) {
+        self.residency.set_lut_opaque(opaque);
+    }
+
+    /// Group, IFD and upper-left source coordinates of the requested analytics tile.
+    pub fn analytics_address(&self, id: u32) -> Option<[u32; 4]> {
+        if !self.ledger_residency || !self.page_readback {
+            return None;
+        }
+        self.residency.pages().analytics_address(id)
     }
 
     /// The host dropped every native tile (context loss, hidden page, forced replay).
@@ -511,13 +513,21 @@ impl Engine {
             return;
         }
         self.pending_actions
-            .retain(|action| !matches!(action, Action::NativeView(_)));
+            .retain(|action| !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_)));
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
             self.finish_query(QueryExit::Cancelled);
         }
     }
 
     /// What the page pool of the paged native path holds.
+    pub fn strip_group(&self, query: QueryId, id: u32) -> u32 {
+        (self.residency.view_query() == Some(query))
+            .then(|| self.residency.pages().strip_group(id))
+            .flatten()
+            .unwrap_or_default()
+            .raw()
+    }
+
     pub fn page_pool_stats(&self) -> PagePoolStats {
         self.residency.pages().stats()
     }
@@ -647,58 +657,6 @@ impl Engine {
         &self.native_stats
     }
 
-    /// The host dropped these tiles of the active query's mosaic manifest (a
-    /// coarse tile over its texture size or GPU budget): they are never drawn,
-    /// so never coverage witnesses. Hosts report drops when they receive the
-    /// manifest, before polling again; the manifest is published before its
-    /// overlap DAG, so no witness has counted yet. A report before the
-    /// frontier is built is recorded for it; a later one revokes the tiles'
-    /// evidence at once and releases the tiles waiting on them, so their units
-    /// are admitted (and fetched) on the next poll. Repeated IDs are ignored.
-    /// Any accepted call, even with no IDs, acknowledges the drop protocol:
-    /// only then, if it came before the frontier was built, may coarse tiles
-    /// witness other coarse tiles. Returns `false` (recording nothing) for
-    /// another query, a query without a published mosaic manifest, or an ID
-    /// outside it.
-    pub fn drop_mosaic_tiles(&mut self, query: QueryId, tiles: &[u32]) -> bool {
-        let visible = self.native_stats.tiles_visible;
-        let Some(q) = self.query.as_mut() else {
-            return false;
-        };
-        if q.id != query
-            || q.drops == DropProtocol::Unpublished
-            || tiles.iter().any(|&t| u64::from(t) >= visible)
-        {
-            return false;
-        }
-        let skipped = match q.phase.run_mut() {
-            // The frontier ignores repeated IDs itself.
-            Some(run) => match &mut run.frontier {
-                Some(f) => {
-                    let skipped = f.drop_tiles(tiles, &run.plan, &run.units);
-                    let released = f.take_released();
-                    self.release_units(released);
-                    skipped
-                }
-                // Planned without a frontier: nothing waits on a witness.
-                None => Vec::new(),
-            },
-            None => {
-                if let DropProtocol::Published { acked, pending } = &mut q.drops {
-                    *acked = true;
-                    pending.extend_from_slice(tiles);
-                    pending.sort_unstable();
-                    pending.dedup();
-                }
-                Vec::new()
-            }
-        };
-        if !skipped.is_empty() {
-            self.skip_units(skipped);
-        }
-        true
-    }
-
     /// Validate HTTP response headers against the strict range & validator-pinning contract.
     pub fn response_begin(&mut self, id: FetchId, meta: &ResponseMeta) -> Result<(), ExecError> {
         let sources = &mut self.sources;
@@ -786,7 +744,7 @@ impl Engine {
         if let Some(i) = self
             .pending_actions
             .iter()
-            .position(|a| matches!(a, Action::NativeView(_)))
+            .position(|a| matches!(a, Action::NativeView(_) | Action::PlannedGeometry(_)))
         {
             return self.pending_actions.remove(i).unwrap();
         }
@@ -826,8 +784,9 @@ impl Engine {
         }
         if self.query.is_none() {
             // A manifest for a cancelled query is never delivered.
-            self.pending_actions
-                .retain(|action| !matches!(action, Action::NativeView(_)));
+            self.pending_actions.retain(|action| {
+                !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_))
+            });
             self.residency.rollback();
         }
         if let Some(act) = self.pending_actions.pop_front() {
@@ -917,7 +876,7 @@ impl Engine {
                 StepOutcome::Pending {
                     manifest: Some(blob),
                     ..
-                } => return Action::NativeView(blob),
+                } => return blob,
                 StepOutcome::Pending {
                     cost,
                     manifest: None,
@@ -930,7 +889,7 @@ impl Engine {
             }
         }
         if let Some(blob) = published {
-            return Action::NativeView(blob);
+            return blob;
         }
         // The budget ran out mid-plan; the host polls again for the next step.
         if self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {

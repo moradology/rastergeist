@@ -48,15 +48,26 @@ impl PageTableGeometry {
     /// A table of [`SINGLE_VIEW_WINDOWS`] windows for pages of `2^page_log2`
     /// texels, no wider than `max_texture`.
     pub fn choose(page_log2: u8, max_texture: u32) -> Self {
-        let side_log2 = WINDOW_TEXELS_LOG2
+        Self::for_levels(page_log2, max_texture, SINGLE_VIEW_WINDOWS as usize)
+    }
+
+    pub(crate) fn for_levels(page_log2: u8, max_texture: u32, levels: usize) -> Self {
+        let mut side_log2 = WINDOW_TEXELS_LOG2
             .saturating_sub(page_log2)
             .clamp(1, MAX_SIDE_LOG2);
-        let across = (max_texture >> side_log2).clamp(1, SINGLE_VIEW_WINDOWS);
-        let cols_log2 = across.ilog2() as u8;
-        Self {
-            side_log2,
-            cols_log2,
-            rows: (SINGLE_VIEW_WINDOWS >> cols_log2) as u16,
+        let windows = levels.clamp(SINGLE_VIEW_WINDOWS as usize, u16::MAX as usize) as u32;
+        loop {
+            let across = (max_texture >> side_log2).max(1);
+            let cols_log2 = across.min(windows).ilog2() as u8;
+            let rows = windows.div_ceil(1 << cols_log2);
+            if rows <= across || side_log2 == 0 {
+                return Self {
+                    side_log2,
+                    cols_log2,
+                    rows: rows.min(across) as u16,
+                };
+            }
+            side_log2 -= 1;
         }
     }
 
@@ -238,6 +249,24 @@ mod tests {
         assert_eq!(PageTableGeometry::choose(4, 4096).side(), 64);
         // Window 33 of the two-row table starts at block (1, 1).
         assert_eq!(g.texel(33, 70, 130), [64 + 6, 64 + 2]);
+    }
+
+    #[test]
+    fn mosaic_windows_fit_the_device_and_address_every_admitted_level() {
+        for (levels, limit) in [(73, 4096), (320, 1024), (3000, 255), (1000, 7)] {
+            let geometry = PageTableGeometry::for_levels(7, limit, levels);
+            assert!(geometry.size().into_iter().all(|n| n <= limit));
+            if levels <= (limit / 2 * limit) as usize {
+                assert!(geometry.windows() as usize >= levels);
+            }
+            let mut table = PageTable::default();
+            table.reset(Some(geometry));
+            for idx in 0..levels.min(geometry.windows() as usize) {
+                let win = table.place(G, idx as u16, [0; 4], [1; 2]).unwrap().win;
+                let [x, y] = geometry.texel(win, 0, 0);
+                assert!(x < geometry.size()[0] && y < geometry.size()[1]);
+            }
+        }
     }
 
     #[test]

@@ -137,8 +137,9 @@ impl Engine {
     /// `Failed` for a query in the failed phase, otherwise `None`.
     pub(super) fn finish_query(&mut self, exit: QueryExit) -> Option<Action> {
         if exit != QueryExit::Completed {
-            self.pending_actions
-                .retain(|action| !matches!(action, Action::NativeView(_)));
+            self.pending_actions.retain(|action| {
+                !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_))
+            });
             self.residency.rollback();
         }
         self.settle_residency();

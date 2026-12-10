@@ -286,11 +286,16 @@ export function runOnce(wasm, name, { complete = true } = {}) {
       }
     }
     switch (code) {
-      case 6:
+      case 6: {
+        const manifest = abi.view(rec.query);
+        if (new DataView(manifest.buffer, manifest.byteOffset, 4).getUint32(0,true) !== 0x52474d34) {
+          throw Error("The mosaic first-paint benchmark requires Manifest v4");
+        }
         result.view = ms;
         result.total = performance.now() - t0;
         sawView = true;
         break;
+      }
       case 1: {
         const { fetchId: id, source, offset, len } = rec;
         const cog = cogs[source - 1];

@@ -37,22 +37,122 @@ fn camera_tile_mode(
 /// the host draws from; the caller turns it into `Action::NativeView`.
 pub(crate) enum StepOutcome {
     /// Planning continues on the next step. `cost` is the budget spent.
-    Pending {
-        cost: u64,
-        manifest: Option<Vec<u8>>,
-    },
+    Pending { cost: u64, manifest: Option<Action> },
     /// The plan is installed and the query is `Running`.
-    Planned { manifest: Option<Vec<u8>> },
+    Planned { manifest: Option<Action> },
     /// Planning failed; the caller moves the query to `QueryPhase::Failed`
     /// (see [`Engine::apply_step_failure`]).
     Failed(PlanError),
+}
+
+/// Fit the displayed scenes to a single allocation. Wire order is front to back.
+fn paged_mosaic(
+    ledger: &mut ResidencyLedger,
+    meshes: &[(usize, rg_plan::SceneMesh)],
+    qid: QueryId,
+    scenes: &[MosaicScene],
+    camera: rg_plan::PageCamera,
+    layout: &rg_mosaic::MosaicLayout,
+    cap: u64,
+    skip_hidden: bool,
+) -> Result<(Vec<u8>, Vec<(usize, bool, NativeTileSpec)>), PlanError> {
+    let mut geometries = Vec::new();
+    let mut records = Vec::new();
+    let mut by_group = BTreeMap::new();
+    let mut tiles = BTreeMap::<usize, Vec<PagedTile>>::new();
+    for (&id, m) in layout.scene_ids.iter().zip(&layout.view.tiles) {
+        tiles.entry(id).or_default().push(PagedTile {
+            id: m.tile.tile_id,
+            coord: m.tile.coord(),
+            rect: m.tile.valid_rect,
+            root: m.level == rg_plan::MeshLevel::Underlay,
+        });
+    }
+    for (index, mesh) in meshes.iter().rev() {
+        let index = *index;
+        let inputs = &scenes[index].inputs;
+        let group = ledger.group(inputs);
+        geometries.extend(mesh.levels.iter().map(|l| LevelGeometry {
+            dims: l.dims,
+            tile: l.tile,
+        }));
+        by_group.insert(group, index);
+        records.push((index, group, mesh));
+    }
+    let limits = ledger.paged_limits(cap);
+    let log2 = limits.page_log2(&geometries);
+    let side = crate::page_table::PageTableGeometry::for_levels(
+        log2,
+        limits.max_texture,
+        geometries.len(),
+    )
+    .side();
+    let wanted: Vec<_> = records
+        .iter()
+        .map(|(_, _, m)| rg_plan::wanted_pages(m, camera, 1 << log2, side, 0))
+        .collect();
+    let reaches: Vec<_> = records
+        .iter()
+        .map(|(_, _, m)| rg_plan::filter_reach(m, camera))
+        .collect();
+    let views: Vec<_> = records
+        .iter()
+        .zip(&wanted)
+        .zip(&reaches)
+        .map(|(((index, group, mesh), pages), reach)| {
+            (
+                *index,
+                crate::page_residency::PagedView {
+                    group: *group,
+                    tiles: tiles.get(index).map_or(&[], Vec::as_slice),
+                    mesh: (!pages.is_empty()).then_some(*mesh),
+                    filter_reach: skip_hidden.then_some(reach),
+                    footprint: Some(pages),
+                },
+            )
+        })
+        .collect();
+    let plan = ledger
+        .plan_paged_scenes(
+            qid,
+            limits,
+            &geometries,
+            &views,
+            layout.view.row_streaming,
+            true,
+        )
+        .map_err(|o| PlanError::ResidencyOverflow {
+            needed: o.needed,
+            cap: o.cap,
+        })?;
+    let extra = plan
+        .extra
+        .into_iter()
+        .map(|t| {
+            let group = ledger
+                .pages()
+                .strip_group(t.id)
+                .expect("installed page tile");
+            (
+                by_group[&group],
+                t.root,
+                NativeTileSpec {
+                    tile_id: t.id,
+                    primary_ifd: t.coord.ifd,
+                    tx: t.coord.tx,
+                    ty: t.coord.ty,
+                    valid_rect: t.rect,
+                },
+            )
+        })
+        .collect();
+    Ok((plan.manifest, extra))
 }
 
 impl Engine {
     /// Record a failed planning step in the query's phase.
     pub(crate) fn apply_step_failure(&mut self, err: PlanError) {
         if let Some(q) = self.query.as_mut() {
-            q.drops = DropProtocol::Unpublished;
             q.fail(err.into());
         }
     }
@@ -83,6 +183,12 @@ impl Engine {
         let QueryPhase::Planning(stage) = &mut q.phase else {
             return IDLE;
         };
+        if self.ledger_residency
+            && !self.residency.is_paged()
+            && matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. })
+        {
+            return StepOutcome::Failed(PlanError::NativeRendererDisabled);
+        }
         let mut native_hist: Option<NativeHistogram> = None;
         let mut frontier: Option<MosaicFrontier> = None;
         let mut underlay_units = 0usize;
@@ -103,7 +209,10 @@ impl Engine {
                 scenes,
                 have,
                 pixels,
+                projection,
             } => {
+                let paged =
+                    cfg!(target_arch = "wasm32") || (self.ledger_residency && self.residency.is_paged());
                 // Opaque occlusion is exact only when validity is the input's own.
                 let identity = matches!(
                     q.program.scalar().map(|p| p.insns()),
@@ -118,6 +227,12 @@ impl Engine {
                 let ready: Result<Option<rg_mosaic::MosaicReady>, PlanError> = 'step: {
                     let mut planner = match stage.staged.take() {
                         Some(StagedView::Mosaic(planner)) => planner,
+                        _ if paged => {
+                            match rg_mosaic::MosaicPlanner::paged(scenes, *camera, *analytics) {
+                                Ok(planner) => planner,
+                                Err(e) => break 'step Err(e),
+                            }
+                        }
                         _ => match rg_mosaic::MosaicPlanner::new(
                             scenes,
                             *camera,
@@ -130,13 +245,17 @@ impl Engine {
                             Err(e) => break 'step Err(e),
                         },
                     };
-                    let outcome = match planner.step_with_resident_pixels(
-                        self.sources.indices(),
-                        scenes,
-                        have,
-                        pixels,
-                        budget,
-                    ) {
+                    let outcome = match if paged {
+                        planner.step_paged(self.sources.indices(), scenes, budget)
+                    } else {
+                        planner.step_with_resident_pixels(
+                            self.sources.indices(),
+                            scenes,
+                            have,
+                            pixels,
+                            budget,
+                        )
+                    } {
                         Ok(outcome) => outcome,
                         Err(e) => break 'step Err(e),
                     };
@@ -150,27 +269,48 @@ impl Engine {
                             .or_else(|| planner.layout())
                             .expect("a fitted mosaic has a layout");
                         self.native_stats.observe_view(&layout.view);
-                        let blob = layout.view.pack_scenes(&layout.scene_ids);
-                        let entries: Vec<_> = layout
-                            .view
-                            .tiles
-                            .iter()
-                            .zip(&layout.scene_ids)
-                            .map(|(m, &scene)| {
-                                let group = self.residency.group(&scenes[scene].inputs);
-                                residency::ViewEntry::from_mesh(group, m)
-                            })
-                            .collect();
-                        let cap = self.residency.cap_or(self.native_gpu_bytes);
-                        let v3 = self.ledger_residency;
-                        match self.residency.plan_view(q.id, cap, &entries, v3, blob) {
-                            Ok(blob) => manifest = Some((0, Some(blob))),
-                            Err(o) => {
-                                break 'step Err(PlanError::ResidencyOverflow {
-                                    needed: o.needed,
-                                    cap: o.cap,
-                                });
+                        if paged {
+                            let cap = self.residency.cap_or(self.native_gpu_bytes);
+                            let display = rg_plan::PageCamera {
+                                camera: *camera,
+                                nearest: !pixels.bilinear,
+                                projection: *projection,
+                            };
+                            match paged_mosaic(
+                                &mut self.residency,
+                                planner.meshes(),
+                                q.id,
+                                scenes,
+                                display,
+                                layout,
+                                cap,
+                                self.cfg.dynamic_coverage,
+                            ) {
+                                Ok((bytes, extra)) => {
+                                    manifest = Some((0, Some(Action::NativeView(bytes))));
+                                    self.native_stats.mesh_verts = planner
+                                        .meshes()
+                                        .iter()
+                                        .map(|(_, m)| m.vertices.len() as u64)
+                                        .sum();
+                                    self.native_stats.mesh_tris = planner
+                                        .meshes()
+                                        .iter()
+                                        .map(|(_, m)| (m.indices.len() / 3) as u64)
+                                        .sum();
+                                    self.native_stats.tiles_visible += extra.len() as u64;
+                                    q.mosaic_extra = extra;
+                                }
+                                Err(e) => break 'step Err(e),
                             }
+                        } else {
+                            let geometry = layout
+                                .scene_ids
+                                .iter()
+                                .copied()
+                                .zip(layout.view.tiles.iter().cloned())
+                                .collect();
+                            manifest = Some((0, Some(Action::PlannedGeometry(geometry))));
                         }
                         let exact = layout
                             .view
@@ -182,10 +322,10 @@ impl Engine {
                                     .is_some_and(|keys| keys.contains(&m.tile.coord()))
                             })
                             .count();
-                        q.drops = DropProtocol::published();
                         // Until a possible overlap DAG is built, its
                         // screen-grid edges must be assumed.
-                        let dag_possible = q.output.format == PixelFormat::R32ui
+                        let dag_possible = !paged
+                            && q.output.format == PixelFormat::R32ui
                             && self.cfg.dynamic_coverage
                             && rg_mosaic::OverlapDagBuilder::applies(
                                 &layout.view.tiles,
@@ -196,15 +336,17 @@ impl Engine {
                         stats.mosaic_needs_draw_floor = layout.needs_draw_floor || dag_possible;
                         stats.mosaic_coarse_preview = layout.coarse_preview;
                         stats.filter_donors_omitted = layout.filter_donors_omitted;
-                        stats.resident_hidden_tiles = layout.resident_skipped as u64;
-                        stats.resident_tiles_skipped = (layout.resident_skipped + exact) as u64;
+                        stats.resident_hidden_tiles = if paged {
+                            self.residency.pages().hidden_tiles()
+                        } else {
+                            layout.resident_skipped
+                        } as u64;
+                        stats.resident_tiles_skipped = stats.resident_hidden_tiles + exact as u64;
                         if self.ledger_residency {
                             q.retained_rows = self.residency.resumed().collect();
-                            if q.resident_words {
-                                for id in self.residency.complete_visible() {
-                                    let t = layout.view.tiles[id as usize].tile;
-                                    q.retained_rows.insert(id, t.valid_rect.height());
-                                }
+                            if self.page_readback {
+                                q.retained_rows
+                                    .extend(self.residency.pages().readable_tiles());
                             }
                         }
                     }
@@ -223,10 +365,14 @@ impl Engine {
                         return Ok(None);
                     };
                     let program = q.program.scalar().expect("mosaics are scalar-only");
-                    if let Some(masks) = masks {
+                    if let Some(mut masks) = masks {
                         // Clipping adds its checked projections to the view's count.
                         self.native_stats.proj_points = layout.view.proj_points;
-                        let tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
+                        let mut tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
+                        tiles.extend(q.mosaic_extra.iter().map(|e| e.2));
+                        masks.resize_with(tiles.len(), || ClipMask::Empty);
+                        let mut groups = layout.scene_ids.clone();
+                        groups.extend(q.mosaic_extra.iter().map(|e| e.0));
                         let mut layers = BTreeMap::new();
                         for (mask, &id) in masks.iter().zip(&layout.scene_ids) {
                             if matches!(mask, ClipMask::Full) && !layers.contains_key(&id) {
@@ -242,20 +388,34 @@ impl Engine {
                         let mut hist = NativeHistogram::grouped(
                             masks,
                             &tiles,
-                            layout.scene_ids.clone(),
+                            groups,
                             layers,
                             &mut self.histogram_cache,
                         );
-                        hist.queue_shadows(&tiles, |t| {
-                            let id = layout.scene_ids[t.tile_id as usize];
-                            q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
-                                && have
-                                    .get(&scenes[id].inputs)
-                                    .is_some_and(|keys| keys.contains(&t.coord()))
-                        });
+                        if self.ledger_residency && self.page_readback {
+                            hist.queue_shadows(&tiles, |t| {
+                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                            });
+                        } else if !self.ledger_residency {
+                            hist.queue_shadows(&tiles, |t| {
+                                let id = layout.scene_ids[t.tile_id as usize];
+                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                    && have
+                                        .get(&scenes[id].inputs)
+                                        .is_some_and(|keys| keys.contains(&t.coord()))
+                            });
+                        }
                         native_hist = Some(hist);
                     }
+                    let settled: BTreeSet<_> = if paged {
+                        self.residency.pages().settled_ids().collect()
+                    } else {
+                        BTreeSet::new()
+                    };
                     let resident = |id: usize, t: &NativeTileSpec| {
+                        if paged {
+                            return settled.contains(&t.tile_id);
+                        }
                         have.get(&scenes[id].inputs)
                             .is_some_and(|keys| keys.contains(&t.coord()))
                     };
@@ -272,7 +432,8 @@ impl Engine {
                             (h > 1).then(|| u64::from(rows.min(h - 1)))
                         })
                         .sum();
-                    let (plan, coarse_units) = layout.schedule(
+                    let (plan, coarse_units) = layout.schedule_with_extra(
+                        &q.mosaic_extra,
                         self.sources.indices(),
                         scenes,
                         self.arena.budget(),
@@ -285,14 +446,12 @@ impl Engine {
                     underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
                     let mut dynamic_floor = false;
-                    if let Some(dag) = dag {
+                    if !paged && let Some(dag) = dag {
                         let masks = native_hist.as_ref().map(|h| &h.masks);
                         // Lookups refresh recency, from within an `Fn` callback.
                         let validity = RefCell::new(&mut self.validity);
                         let tiles = &layout.view.tiles;
                         let ids = &layout.scene_ids;
-                        // The frontier consumes the host's drop reports.
-                        let (dropped, acked) = q.drops.take_for_frontier();
                         let unprimed = rg_mosaic::UnprimedFrontier::new_with_resumed(
                             dag,
                             &plan,
@@ -318,14 +477,8 @@ impl Engine {
                                     && s.valid_rect.height() > 1
                                     && retained.get(&s.tile_id).is_some_and(|&r| r > 0)
                             },
-                            // The host reports the coarse tiles it drops when
-                            // it receives the manifest, before its next poll,
-                            // even when it drops none. A host that never
-                            // reports gets no coarse witnesses.
                             rg_mosaic::Host {
-                                dropped: &dropped,
                                 coarse_preview: layout.coarse_preview,
-                                drops_unreported: !acked,
                             },
                             coarse_units,
                         );
@@ -356,7 +509,9 @@ impl Engine {
                 // A paged single view (Manifest v4) plans against the page
                 // pool: its budget is what the pool can hold of this layer.
                 let cap = self.residency.cap_or(self.native_gpu_bytes);
-                let layer = (self.ledger_residency && self.residency.is_paged()).then(|| {
+                let paged =
+                    cfg!(target_arch = "wasm32") || (self.ledger_residency && self.residency.is_paged());
+                let layer = paged.then(|| {
                     let primary = q.inputs.first().map(|i| i.source);
                     let cog = primary.and_then(|id| self.sources.indices().get(&id));
                     cog.map_or_else(Vec::new, |cog| {
@@ -369,7 +524,7 @@ impl Engine {
                             .collect()
                     })
                 });
-                let budget = layer.as_ref().map_or(self.native_gpu_bytes, |layer| {
+                let page_budget = layer.as_ref().map_or(self.native_gpu_bytes, |layer| {
                     let rgba = q.output.format == PixelFormat::Rgba8;
                     // The pool bounds the view only when it is smaller than the layer.
                     self.residency
@@ -381,33 +536,22 @@ impl Engine {
                 let staged = match stage.staged.take() {
                     Some(StagedView::Camera(view)) => Ok(Some(view)),
                     _ => (|| {
-                        if layer.is_some() && !*analytics {
-                            return rg_plan::plan_paged_scene(
+                        if paged {
+                            return rg_plan::plan_paged_scene_with_masks(
                                 self.sources.indices(),
                                 &q.inputs,
                                 *camera,
+                                *analytics,
                             );
                         }
-                        // Exact native-resolution analytics still need the visible
-                        // reference tile masks. Display-only paged views skip them.
                         let view = rg_plan::plan_native_view_with_residency(
                             self.sources.indices(),
                             &q.inputs,
                             *camera,
-                            budget,
+                            self.native_gpu_bytes,
                             have,
                         )?;
-                        let mesh = if layer.is_some() {
-                            rg_plan::plan_scene_mesh(
-                                self.sources.indices(),
-                                &q.inputs,
-                                *camera,
-                                &view,
-                            )?
-                        } else {
-                            None
-                        };
-                        Ok((view, mesh))
+                        Ok((view, None))
                     })()
                     .and_then(|(view, mesh)| {
                         self.native_stats.observe_camera_view(&view);
@@ -435,7 +579,7 @@ impl Engine {
                                     group,
                                     &tiles,
                                     mesh.as_ref(),
-                                    Some((*display, budget)),
+                                    Some((*display, page_budget)),
                                     layer,
                                     view.row_streaming,
                                 )
@@ -450,30 +594,23 @@ impl Engine {
                                 valid_rect: t.rect,
                             });
                             q.paged = Some(PagedTiles {
+                                root_ifd: mesh.as_ref().and_then(|m| m.levels.last()).map(|l| l.ifd)
+                                    .filter(|&ifd| ifd != view.resolved_ifd),
                                 extra: extra.collect(),
                                 settled: self.residency.settled_tiles().collect(),
                             });
-                            plan.manifest
+                            Action::NativeView(plan.manifest)
                         } else {
-                            let entries: Vec<_> = view
-                                .tiles
-                                .iter()
-                                .map(|m| residency::ViewEntry::from_mesh(group, m))
-                                .collect();
-                            let v3 = self.ledger_residency;
-                            self.residency
-                                .plan_view(q.id, cap, &entries, v3, view.pack())
-                                .map_err(overflow)?
+                            Action::PlannedGeometry(
+                                view.tiles.iter().cloned().map(|m| (0, m)).collect(),
+                            )
                         };
                         manifest = Some((view.resolved_ifd, Some(blob)));
                         if self.ledger_residency {
                             q.retained_rows = self.residency.resumed().collect();
-                            // The page pool keeps no CPU mirror of its texels.
-                            if q.resident_words && layer.is_none() {
-                                for id in self.residency.complete_visible() {
-                                    let t = view.tiles[id as usize].tile;
-                                    q.retained_rows.insert(id, t.valid_rect.height());
-                                }
+                            if self.page_readback {
+                                q.retained_rows
+                                    .extend(self.residency.pages().readable_tiles());
                             }
                         }
                         Ok(if *analytics && q.program.scalar().is_some() {
@@ -516,10 +653,16 @@ impl Engine {
                         });
                         let mut hist =
                             NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
-                        hist.queue_shadows(&tiles, |t| {
-                            q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
-                                && resident.contains(&t.coord())
-                        });
+                        if self.ledger_residency && self.page_readback {
+                            hist.queue_shadows(&tiles, |t| {
+                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                            });
+                        } else if !self.ledger_residency {
+                            hist.queue_shadows(&tiles, |t| {
+                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                    && resident.contains(&t.coord())
+                            });
+                        }
                         native_hist = Some(hist);
                     }
                     self.native_stats.proj_points = view.proj_points;
@@ -533,6 +676,12 @@ impl Engine {
                             (h > 1).then(|| u64::from(rows.min(h - 1)))
                         })
                         .sum();
+                    // Histogram masks already use stable manifest tile ids. Reorder
+                    // only the decode queue so the root paints before refinement.
+                    let root_ifd = q.paged.as_ref().and_then(|p| p.root_ifd);
+                    if let Some(root) = root_ifd {
+                        tiles.sort_by_key(|tile| tile.primary_ifd != root);
+                    }
                     let plan = Plan::build_selected_native_rows(
                         self.sources.indices(),
                         &q.inputs,
@@ -553,8 +702,9 @@ impl Engine {
                         .units
                         .iter()
                         .take_while(|u| {
-                            u.native_tile()
-                                .is_some_and(|t| t.primary_ifd != view.resolved_ifd)
+                            u.native_tile().is_some_and(|t| {
+                                root_ifd.map_or(t.primary_ifd != view.resolved_ifd, |root| t.primary_ifd == root)
+                            })
                         })
                         .count();
                     manifest.get_or_insert((view.resolved_ifd, None));

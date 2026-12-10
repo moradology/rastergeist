@@ -11,6 +11,13 @@ import { RelayForwarder } from "../host/relay.js";
 
 export const GL = {
   NO_ERROR: 0, INVALID_ENUM: 0x500, INVALID_VALUE: 0x501, INVALID_OPERATION: 0x502,
+  FRONT: 0x404, BACK: 0x405, KEEP: 0x1e00, INCR: 0x1e02, EQUAL: 0x202, ALWAYS: 0x207,
+  RENDERBUFFER: 0x8d41, RENDERBUFFER_BINDING: 0x8ca7, DEPTH24_STENCIL8: 0x88f0, DEPTH_STENCIL_ATTACHMENT: 0x821a,
+  STENCIL_CLEAR_VALUE: 0xb91, STENCIL_BUFFER_BIT: 0x400,
+  STENCIL_FUNC: 0xb92, STENCIL_REF: 0xb97, STENCIL_VALUE_MASK: 0xb93, STENCIL_WRITEMASK: 0xb98,
+  STENCIL_FAIL: 0xb94, STENCIL_PASS_DEPTH_FAIL: 0xb95, STENCIL_PASS_DEPTH_PASS: 0xb96,
+  STENCIL_BACK_FUNC: 0x8800, STENCIL_BACK_REF: 0x8ca3, STENCIL_BACK_VALUE_MASK: 0x8ca4, STENCIL_BACK_WRITEMASK: 0x8ca5,
+  STENCIL_BACK_FAIL: 0x8801, STENCIL_BACK_PASS_DEPTH_FAIL: 0x8802, STENCIL_BACK_PASS_DEPTH_PASS: 0x8803,
   POINTS: 0, TRIANGLES: 4, ZERO: 0, ONE: 1, SRC_ALPHA: 0x302, ONE_MINUS_SRC_ALPHA: 0x303, DST_ALPHA: 0x304,
   ONE_MINUS_DST_ALPHA: 0x305, DST_COLOR: 0x306, FUNC_ADD: 0x8006, FUNC_SUBTRACT: 0x800a, FUNC_REVERSE_SUBTRACT: 0x800b,
   BLEND_EQUATION_RGB: 0x8009, BLEND_EQUATION_ALPHA: 0x883d, BLEND_DST_RGB: 0x80c8, BLEND_SRC_RGB: 0x80c9,
@@ -70,7 +77,7 @@ export function tileDrawFetch(attribute, elements, width, offset, count, instanc
   const indices = new (width === 4 ? Uint32Array : Uint16Array)(elements.slice(offset, offset + count * width).buffer);
   const words = (locations, element) => locations.flatMap((i) => attributeWords(attribute(i), element) ?? [null]);
   const vertices = Array.from(indices, (index) => words(VERTEX_ATTRIBUTES, index));
-  const origins = Array.from({ length: instances }, (_, i) => words(INSTANCE_ATTRIBUTES, i));
+  const origins = Array.from({ length: instances }, (_, i) => words(INSTANCE_ATTRIBUTES, Math.floor(i / attribute(INSTANCE_ATTRIBUTES[0]).divisor)));
   if (vertices.flat().includes(null)) return { error: "an index past the vertex buffer" };
   if (origins.flat().includes(null)) return { error: "an instance past the origin buffer" };
   return { vertices, origins };
@@ -147,8 +154,12 @@ export class MockWebGL2 {
       blend: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO, GL.FUNC_ADD, GL.FUNC_ADD],
       depthMask: true, colorMask: [true, true, true, true],
       viewport: [0, 0, this.drawingBufferWidth, this.drawingBufferHeight], clearColor: [0, 0, 0, 0],
+      renderbuffer:null, stencilClear:0, stencil:{},
       drawFbo: null, readFbo: null, tf: null,
     };
+    this.stencilFunc(GL.ALWAYS,0,255);
+    this.stencilMask(255);
+    this.stencilOp(GL.KEEP,GL.KEEP,GL.KEEP);
   }
 
   // ---- bookkeeping
@@ -183,7 +194,7 @@ export class MockWebGL2 {
       textures: [...s.textures], arrayTextures: [...s.arrayTextures], samplers: [...s.samplers],
       pixel: { ...s.pixel }, caps: { ...s.caps },
       blend: [...s.blend], depthMask: s.depthMask, colorMask: [...s.colorMask], viewport: [...s.viewport],
-      clearColor: [...s.clearColor], drawFbo: s.drawFbo, readFbo: s.readFbo, tf: s.tf,
+      stencil:{...s.stencil}, stencilClear:s.stencilClear, renderbuffer:s.renderbuffer, clearColor: [...s.clearColor], drawFbo: s.drawFbo, readFbo: s.readFbo, tf: s.tf,
       // Divisors of the bound vertex array: the layer may only ever set them on its own.
       divisors: Object.fromEntries([...vao.attributes].filter(([, a]) => a.divisor).map(([i, a]) => [i, a.divisor])),
     };
@@ -199,7 +210,10 @@ export class MockWebGL2 {
   getExtension() { return null; }
   getParameter(p) {
     const s = this.s, vao = s.vao ?? this.defaultVao, unit = s.activeTexture - GL.TEXTURE0;
+    if (p in s.stencil) return s.stencil[p];
     switch (p) {
+      case GL.RENDERBUFFER_BINDING:return s.renderbuffer;
+      case GL.STENCIL_CLEAR_VALUE:return s.stencilClear;
       case GL.MAX_TEXTURE_SIZE: return 8192;
       case GL.MAX_ARRAY_TEXTURE_LAYERS: return this.maxArrayTextureLayers;
       case GL.MAX_3D_TEXTURE_SIZE: return 2048;
@@ -262,6 +276,25 @@ export class MockWebGL2 {
   blendFuncSeparate(a, b, c, d) { this.log("blendFuncSeparate", [a, b, c, d]); this.s.blend.splice(0, 4, a, b, c, d); }
   blendEquation(e) { this.log("blendEquation", [e]); this.s.blend.splice(4, 2, e, e); }
   blendEquationSeparate(e, f) { this.log("blendEquationSeparate", [e, f]); this.s.blend.splice(4, 2, e, f); }
+  stencilState(face, suffix, value) {
+    this.s.stencil[GL[(face === GL.FRONT ? "STENCIL_" : "STENCIL_BACK_") + suffix]] = value;
+  }
+  stencilFuncSeparate(face, func, ref, mask) {
+    for (const [name,n] of [["FUNC",func],["REF",ref],["VALUE_MASK",mask]]) this.stencilState(face,name,n);
+  }
+  stencilFunc(...args) { for (const face of [GL.FRONT,GL.BACK]) this.stencilFuncSeparate(face,...args); }
+  stencilMaskSeparate(face,mask) { this.stencilState(face,"WRITEMASK",mask); }
+  stencilMask(mask) { for (const face of [GL.FRONT,GL.BACK]) this.stencilMaskSeparate(face,mask); }
+  stencilOpSeparate(face,fail,zfail,pass) {
+    for (const [name,n] of [["FAIL",fail],["PASS_DEPTH_FAIL",zfail],["PASS_DEPTH_PASS",pass]]) this.stencilState(face,name,n);
+  }
+  stencilOp(...args) { for (const face of [GL.FRONT,GL.BACK]) this.stencilOpSeparate(face,...args); }
+  clearStencil(n) { this.s.stencilClear = n; }
+  createRenderbuffer() { return this.make("Renderbuffer"); }
+  deleteRenderbuffer(rb) { this.deleteObject(rb,"Renderbuffer"); }
+  bindRenderbuffer(_,rb) { this.s.renderbuffer = rb; }
+  renderbufferStorage(_,fmt,w,h) { Object.assign(this.s.renderbuffer,{fmt,w,h}); }
+  framebufferRenderbuffer(_,attachment,target,rb) { this.s.drawFbo.stencil = rb; }
   depthMask(v) { this.log("depthMask", [v]); this.s.depthMask = Boolean(v); }
   colorMask(r, g, b, a) { this.log("colorMask", [r, g, b, a]); this.s.colorMask = [r, g, b, a].map(Boolean); }
   viewport(x, y, w, h) { this.log("viewport", [x, y, w, h]); this.s.viewport = [x, y, w, h]; }
@@ -582,13 +615,21 @@ export class MockWebGL2 {
     if (!this.tileAttributes("drawElementsInstanced")) return;
     const { vertices, origins, error } = tileDrawFetch((i) => this.attribute(i), s.vao.elementBuffer.store, width, offset, count, instances);
     if (error) return this.violate("drawElementsInstanced: " + error);
-    if (!s.caps.BLEND) this.violate("draw with BLEND disabled");
+    const claim = s.drawFbo?.stencil?.fmt === GL.DEPTH24_STENCIL8 && s.caps.STENCIL_TEST;
+    if (claim) {
+      for (const prefix of ["STENCIL_","STENCIL_BACK_"]) {
+        for (const [name,value] of [["FUNC",GL.EQUAL],["REF",0],["WRITEMASK",255],["PASS_DEPTH_PASS",GL.INCR]]) {
+          if (s.stencil[GL[prefix + name]] !== value) this.violate("incorrect claim " + prefix + name);
+        }
+      }
+      if (s.caps.BLEND) this.violate("blending claim fragments");
+    } else if (!s.caps.BLEND) this.violate("draw with BLEND disabled");
     if (s.blend[0] !== GL.ONE || s.blend[1] !== GL.ONE_MINUS_SRC_ALPHA || s.blend[2] !== GL.ONE ||
         s.blend[3] !== GL.ONE_MINUS_SRC_ALPHA || s.blend[4] !== GL.FUNC_ADD || s.blend[5] !== GL.FUNC_ADD) {
       this.violate("draw without premultiplied ONE, ONE_MINUS_SRC_ALPHA blending");
     }
     for (const cap of ["DEPTH_TEST", "STENCIL_TEST", "SCISSOR_TEST", "CULL_FACE", "RASTERIZER_DISCARD", "SAMPLE_ALPHA_TO_COVERAGE"]) {
-      if (s.caps[cap]) this.violate(`draw with ${cap} enabled`);
+      if (s.caps[cap] && !(claim && cap === "STENCIL_TEST")) this.violate(`draw with ${cap} enabled`);
     }
     if (s.depthMask) this.violate("draw with depth writes enabled");
     if (!s.colorMask.every(Boolean)) this.violate("draw with a partial color mask");
@@ -724,22 +765,7 @@ export class FakeWorker {
   last(type) { return this.of(type).at(-1); }
 }
 
-/** rg_exec::manifest_v3 wire: [magic, seq, n, n x [op, a, b, c, d], ...geometry blob]. */
-export function v3Wrap(seq, commands, blob) {
-  const head = new Uint32Array([0x52474d33, seq, commands.length, ...commands.flat()]);
-  const out = new Uint8Array(head.byteLength + blob.byteLength);
-  out.set(new Uint8Array(head.buffer), 0);
-  out.set(blob, head.byteLength);
-  return out;
-}
-
-/**
- * The worker side of the relay: the real RelayForwarder. Tests call `layer()/style()/manifest()/upload()`
- * and `flush(worker)` delivers the ops in order. There is no Rust here, so `manifest(geometry)` plays the
- * ledger for tests that only need tiles to exist: it wraps bare geometry in a v3 header whose commands
- * allocate every tile not yet allocated (nothing is ever evicted). Pass a ready v3 manifest to control
- * the command stream exactly.
- */
+/** The worker side of the relay delivers ordered v4 ops to the custom layer. */
 export function relayMirror(capabilities, epoch = 1) {
   const sink = {
     ops: [], bytes: 0, epoch,
@@ -747,29 +773,7 @@ export function relayMirror(capabilities, epoch = 1) {
   };
   const mirror = new RelayForwarder(sink);
   mirror.byteCap = capabilities.gpuBudgetBytes;
-  let seq = 0;
-  const allocated = new Set();
-  const isV3 = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === 0x52474d33;
-  mirror.manifest = (bytes) => {
-    // A Manifest v4 (a paged engine's single view) is forwarded as it is.
-    if (new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === 0x52474d34) {
-      for (const _ of mirror.manifestSteps(bytes));
-      return;
-    }
-    if (!isV3(bytes)) {
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const commands = [];
-      for (let i = 0; i < dv.getUint32(0, true); i++) {
-        const p = 24 + 80 * i, key = [4, 8, 12].map((o) => dv.getUint32(p + o, true)).join("/");
-        if (!allocated.has(key)) { allocated.add(key); commands.push([4, dv.getUint32(p, true), 0, 0, 0]); }
-      }
-      bytes = v3Wrap(++seq, commands, bytes);
-    } else seq = new DataView(bytes.buffer, bytes.byteOffset, 12).getUint32(4, true);
-    for (const _ of mirror.manifestSteps(bytes));
-  };
-  const clear = mirror.clear.bind(mirror), reset = mirror.resetSequence.bind(mirror);
-  mirror.clear = () => { allocated.clear(); clear(); };
-  mirror.resetSequence = () => { seq = 0; reset(); };
+  mirror.manifest = bytes => { for (const _ of mirror.manifestSteps(bytes)); };
   mirror.flush = (worker, ep = sink.epoch) => {
     const ops = sink.ops.splice(0), bytes = sink.bytes;
     sink.bytes = 0;
@@ -778,58 +782,6 @@ export function relayMirror(capabilities, epoch = 1) {
   };
   mirror.sink = sink;
   return mirror;
-}
-
-// ------------------------------------------------------------------------------------------
-// Native manifest builder (rg-wasm `rg_native_view` layout, little endian)
-// ------------------------------------------------------------------------------------------
-
-const VERTEX_FLOATS = 6;
-const split = (v) => { const hi = Math.fround(v); return [hi, Math.fround(v - hi)]; };
-
-/**
- * `tiles`: [{ id, ifd, tx, ty, w, h, origin: [x, y], extent: [left, bottom, right, top], underlay?, n? }]
- * Each tile is an n×n-cell grid (default 2) with origin-relative df64 vertices; px (0,0) is the
- * top-left corner (rows grow southwards like a north-up TIFF). Indices are tile-owned (content key).
- */
-export function buildManifest(tiles, { ifd = 0, cells = 8, rowStreaming = true } = {}) {
-  const meshes = tiles.map((t, k) => {
-    const n = t.n ?? 2, [l, b, r, top] = t.extent, verts = [], idx = [];
-    for (let j = 0; j <= n; j++) {
-      for (let i = 0; i <= n; i++) {
-        const [xh, xl] = split(l + ((r - l) * i) / n), [yh, yl] = split(top - ((top - b) * j) / n);
-        verts.push(xh, yh, xl, yl, (t.w * i) / n, (t.h * j) / n);
-      }
-    }
-    for (let y = 0; y < n; y++) {
-      for (let x = 0; x < n; x++) {
-        const a = y * (n + 1) + x, bb = a + 1, c = bb + n + 1, d = c - 1;
-        idx.push(a, bb, c, a, c, d);
-      }
-    }
-    return { verts, idx, key: (0x80000000 | (k + 1) * 131 + n) >>> 0 };
-  });
-  const nv = meshes.reduce((s, m) => s + m.verts.length / VERTEX_FLOATS, 0);
-  const ni = meshes.reduce((s, m) => s + m.idx.length, 0);
-  const vertexBase = 24 + 80 * tiles.length, indexBase = vertexBase + 24 * nv;
-  const bytes = new Uint8Array(indexBase + 2 * ni);
-  const dv = new DataView(bytes.buffer);
-  const w32 = (p, v) => dv.setUint32(p, v >>> 0, true);
-  w32(0, tiles.length); w32(4, cells); w32(12, rowStreaming ? 1 : 0); w32(16, ifd); w32(20, nv);
-  let vo = 0, io = 0;
-  tiles.forEach((t, i) => {
-    const p = 24 + 80 * i, m = meshes[i];
-    w32(p, t.id ?? i); w32(p + 4, t.ifd ?? ifd); w32(p + 8, t.tx); w32(p + 12, t.ty); w32(p + 16, t.w); w32(p + 20, t.h);
-    dv.setFloat64(p + 24, t.origin[0], true); dv.setFloat64(p + 32, t.origin[1], true);
-    w32(p + 40, vo); w32(p + 44, m.verts.length / VERTEX_FLOATS); w32(p + 48, io); w32(p + 52, m.idx.length);
-    t.extent.forEach((v, j) => dv.setFloat32(p + 56 + 4 * j, v, true));
-    w32(p + 72, t.underlay ? 1 : 0); w32(p + 76, m.key);
-    new Float32Array(bytes.buffer, vertexBase + 24 * vo, m.verts.length).set(m.verts);
-    new Uint16Array(bytes.buffer, indexBase + 2 * io, m.idx.length).set(m.idx);
-    vo += m.verts.length / VERTEX_FLOATS;
-    io += m.idx.length;
-  });
-  return bytes;
 }
 
 /** rg_core::r32ui::encode */

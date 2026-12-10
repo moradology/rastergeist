@@ -4,7 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { NativeRenderer, decodeR32ui, meshFromVertices, meshPixel } from "./gl_native.js";
+import { NativeRenderer, createTexture, decodeR32ui, meshFromVertices, meshPixel } from "./gl_native.js";
+
+import { MockWebGL2 } from "../tests/maplibre_harness.mjs";
+import { mosaicStack } from "../tests/paged_harness.mjs";
 
 // rg_core::r32ui::encode
 function encode(v) {
@@ -66,35 +69,25 @@ test("meshPixel inverts the triangle mesh", () => {
   assert.equal(meshPixel(mesh, indices, indices.length, 999, 2100), null);
 });
 
-test("lookup reads drawn R32UI words, honours the ready frontier, fine level first, and skips RGBA", () => {
-  const r = Object.create(NativeRenderer.prototype);
-  const make = (ifd, key, w, h, fill, readyRows) => {
-    const { verts, indices } = tileVerts(0, 0, 400, 400, w, h);
-    const values = new Uint32Array(w * h).fill(encode(fill));
-    return { key, ifd, tx: 0, ty: 0, w, h, tex: {}, values, mesh: meshFromVertices(verts), indices,
-      ni: indices.length, readyRows, origin: [5_000_000.5, -100.25], bbox: [0, 0, 400, 400] };
-  };
-  const fine = make(0, "0/0/0", 4, 4, 42.5, 2);
-  fine.values[0] = 0; // nodata at col 0, row 0
-  const coarse = make(1, "1/0/0", 2, 2, 7, 2);
-  r.tiles = new Map([[coarse.key, coarse], [fine.key, fine]]);
-  r.ifd = 0;
-  r.underlayIfd = 1;
-  r.isRgba = false;
-  const ox = 5_000_000.5, oy = -100.25;
-  // Row 0 of the fine tile (top 100 m).
-  let hit = r.lookup(ox + 150, oy + 350);
-  assert.deepEqual(hit, { value: 42.5, valid: true, ifd: 0, tx: 0, ty: 0, col: 1, row: 0 });
-  hit = r.lookup(ox + 50, oy + 350);
-  assert.equal(hit.valid, false);
-  assert.ok(Number.isNaN(hit.value));
-  // Fine row 3 has not arrived: the coarse underlay is what's drawn there.
-  hit = r.lookup(ox + 150, oy + 50);
-  assert.equal(hit.ifd, 1);
-  assert.equal(hit.value, 7);
-  // Periodic world copies and outside the tile.
-  assert.equal(r.lookup(ox + 150 + 2 * Math.PI * 6378137, oy + 350).value, 42.5);
-  assert.equal(r.lookup(ox - 10, oy + 350), null);
-  r.isRgba = true;
-  assert.equal(r.lookup(ox + 150, oy + 350), null);
+test("lookup reads the first valid page across holes and repeated worlds", () => {
+  const gl = new MockWebGL2();
+  const renderer = new NativeRenderer(gl, (...args) => createTexture(gl, ...args),
+    { gpuBudgetBytes: 64 << 20 }, undefined, { programs: false });
+  const stack = mosaicStack(4);
+  try {
+    renderer.manifest(stack.manifest);
+    assert.equal(renderer.lookup(2.5, -2.5), null);
+    for (const strip of stack.strips) renderer.upload(...strip);
+    for (const copy of [0, 1]) {
+      const x = copy * 2 * Math.PI * 6378137;
+      assert.equal(renderer.lookup(x + 2.5, -2.5).value, 1);
+      assert.equal(renderer.lookup(x + 1.5, -2.5).value, 4);
+      assert.equal(renderer.lookup(x + 0.5, -2.5).valid, false);
+      assert.equal(renderer.lookup(x - 10, -2.5), null);
+    }
+    renderer.isRgba = true;
+    assert.equal(renderer.lookup(2.5, -2.5), null);
+  } finally {
+    renderer.dispose();
+  }
 });

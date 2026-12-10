@@ -1,7 +1,7 @@
 //! Primitives shared by the three "upper covers lower" occlusion models
 //! (camera culling, mosaic scene views, overlap DAG): the level rule, mesh
 //! boxes, seam-edge cancellation and the 3x3 tile neighbour walk.
-pub(crate) use rg_mesh::cover::{Conservativeness, OcclusionRule, mesh_box, neighbours};
+pub(crate) use rg_mesh::cover::{Conservativeness, OcclusionRule, mesh_box};
 use std::collections::BTreeMap;
 
 /// Outcome of adding one directed edge to [`SeamEdges`].

@@ -6,7 +6,7 @@
 //   ───────────────────────────────────          ─────────────────────────
 //   WASM planner + HTTP 206 range streaming      RastergeistLayer.render(gl, …)
 //   push decoders → R32UI / RGBA8 strips    ──▶  FIFO of cache ops, drained under a
-//   Rust ledger → v4 pages or v3 tiles           per-frame byte/ms upload budget into
+//   Rust ledger → v4 page commands           per-frame byte/ms upload budget into
 //   ordered manifest and texture updates         the same NativeRenderer code on `gl`
 //                                           ◀──  acks (backpressure), resyncs (epochs)
 //
@@ -139,7 +139,7 @@ export class RastergeistLayer {
     this._hillshade = normalizeHillshade(DEFAULT_HILLSHADE, o.hillshade ?? { enabled: false });
     this._showMesh = Boolean(o.showMesh);
     this._resetRuntime();
-    if (o.url || o.urls || o.sources) this._source = normalizeSource(o);
+    if (o.url || o.urls || o.sources || o.scenes || o.mosaic) this._source = normalizeSource(o);
   }
 
   _resetRuntime() {
@@ -170,6 +170,7 @@ export class RastergeistLayer {
     this._mapHandlers = [];
     this._lastEmit = -Infinity;
     this._stats = null;
+    this._claimBudgetExceeded = false;
     this._t = {
       bytesFetched: 0, httpRequests: 0, uploadedBytes: 0, pageTableBytes: 0, uploadedOps: 0, strips: 0, frames: 0, drawFrames: 0,
       repaintsRequested: 0, plans: 0, contextLosses: 0, contextRestores: 0, resyncs: 0, errors: 0,
@@ -254,7 +255,9 @@ export class RastergeistLayer {
     this._apiVersion = extracted.version;
     if (extracted.projection !== "mercator") return; // Globe: Mercator meshes would be misplaced.
     const m = extracted.matrix;
-    const width = gl.drawingBufferWidth || 1, height = gl.drawingBufferHeight || 1;
+    const vp = gl.getParameter(gl.VIEWPORT);
+    const width = (vp?.[2] > 0 ? vp[2] : gl.drawingBufferWidth) || 1;
+    const height = (vp?.[3] > 0 ? vp[3] : gl.drawingBufferHeight) || 1;
     this._observeCamera(m, width, height);
     const renderer = this._renderer;
     const pending = this._queue.length - this._queueHead;
@@ -262,7 +265,7 @@ export class RastergeistLayer {
     const verify = this._verifyState === true || this._verifyState === "always" ||
       (this._verifyState === "sampled" && (this._guard.checks === 0 || t.drawFrames % 120 === 0));
     let flashing = false;
-    this._guard.save();
+    this._guard.save(Boolean(this._source?.scenes || renderer.mosaicClaims));
     try {
       if (pending) this._drainUploads();
       if (this._renderer && renderer.drawsData) {
@@ -334,6 +337,7 @@ export class RastergeistLayer {
     }
     // Commit.
     this._source = next;
+    this._claimBudgetExceeded = false;
     this._sourceRev++;
     if (colormap) Object.assign(this._style, colormap);
     if (resample !== null) this._style.resample = resample;
@@ -372,7 +376,7 @@ export class RastergeistLayer {
   /** Current source (normalized URLs and expression). */
   getSource() {
     const s = this._source;
-    return s && { urls: [...s.urls], formula: s.rgb ? null : s.formula, rgb: s.rgb ? [...s.rgb] : null, gamma: s.gamma };
+    return s && { ...(s.scenes ? {scenes: structuredClone(s.scenes)} : {}), urls: [...s.urls], formula: s.rgb ? null : s.formula, rgb: s.rgb ? [...s.rgb] : null, gamma: s.gamma };
   }
 
   _colormapStyle(ramp, opts = {}) {
@@ -526,11 +530,12 @@ export class RastergeistLayer {
       projection: this._projection ?? null,
       bytesFetched: t.bytesFetched + this._run.bytes,
       httpRequests: t.httpRequests + this._run.gets,
-      activeTiles: r ? r.drawTiles.length : 0,
-      residentTiles: r ? r.tiles.size : 0,
+      mappedPages: (r?.pool?.used ?? 0) - (r?.pool?.parked ?? 0),
+      residentPages: r?.pool?.used ?? 0,
       // Manifest v4 executor, page pool and page table counters (null unless `pagedNative` is active).
       paged: r?.pagedEnabled ? r.pagedStats : null,
       scenesDrawn: this._stats?.scenesDrawn ?? 0,
+      claimTarget: this._claimBudgetExceeded ? "budget-exceeded" : (this._stats?.claimTarget ?? "direct"),
       drawCalls: this._stats?.draws ?? 0,
       instances: this._stats?.instances ?? 0,
       culledCopies: this._stats?.culled ?? 0,
@@ -601,6 +606,7 @@ export class RastergeistLayer {
   }
 
   _createGpu() {
+    if (!this._pagedActive()) throw Error(this._caps.pagedReason ?? "MapLibre requires a verified GPU page pool");
     this._guard.run(() => {
       // Texture creation binds on the active unit; keep it on a guarded unit (MapLibre may leave TEXTURE3+ active).
       this._gl.activeTexture(this._gl.TEXTURE0);
@@ -767,6 +773,7 @@ export class RastergeistLayer {
     while (this._queueHead < this._queue.length) {
       if (ops > 0 && (bytes >= budget.bytes || performance.now() - start >= budget.ms)) break;
       const item = this._queue[this._queueHead];
+      if (ops > 0 && item.cost + bytes > budget.bytes) break;
       this._queue[this._queueHead++] = undefined;
       this._queuedBytes -= item.cost;
       this._pendingAck += item.wire;
@@ -867,12 +874,13 @@ export class RastergeistLayer {
     const boundsKey = this._pagedActive() ? null : plan.bounds.map(v => v.toFixed(3)).join(",") + `/${plan.width}x${plan.height}`;
     const sameBounds = boundsKey !== null && boundsKey === this._lastPlan?.boundsKey;
     this._lastPlan = { ...plannedCamera(this._matrix, width, height), boundsKey };
-    if (!force && sameBounds) return false; // Only v3 queries depend solely on the bounds.
+    if (!force && sameBounds) return false;
     this._planRev = this._sourceRev;
     this._lastPlanAt = performance.now();
     const s = this._source, st = this._style;
     const msg = {
-      type: "nativeTiles3857",
+      type: s.scenes ? "nativeMosaic3857" : "nativeTiles3857",
+      ...(s.scenes ? {scenes:s.scenes,claimSize:[width,height]} : {}),
       sources: s.urls,
       irBytes: s.irBytes,
       bounds: plan.bounds,
@@ -1030,6 +1038,7 @@ export class RastergeistLayer {
       }
       case "nativeView":
         if (!this._isCurrent(m, true)) return; // superseded plan or source
+        this._claimBudgetExceeded = false;
         t.inFlight = true;
         this._emit("view", { rowStreaming: m.rowStreaming, proof: m.proof });
         break;
@@ -1087,6 +1096,7 @@ export class RastergeistLayer {
         t.errors++;
         t.inFlight = false;
         t.lastError = m.message;
+        this._claimBudgetExceeded = m.claimTarget === "budget-exceeded";
         this._emit("error", { message: m.message, fatal: false });
         this._emitTelemetry();
         break;

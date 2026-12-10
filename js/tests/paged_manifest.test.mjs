@@ -14,7 +14,7 @@ import {
 import { readV4 } from "../host/gl/manifest_codec.js";
 import { GLStateGuard, LAYER_PAGED_DATA_SHADER, SharedTileRenderer } from "../maplibre/internals.js";
 import { gpu } from "./gl_mock.mjs";
-import { MockWebGL2, buildManifest, v3Wrap } from "./maplibre_harness.mjs";
+import { MockWebGL2 } from "./maplibre_harness.mjs";
 import { PT_VALID, PagedFixture, V4, encodeR32ui, encodeV4, takeSeq } from "./paged_harness.mjs";
 
 const CAPS = { maxTextureSize: 8192, maxArrayTextureLayers: 2048, gpuBudgetBytes: 1 << 26, tested: true, reason: null, pagedNative: true };
@@ -88,7 +88,8 @@ describe("wire codec", () => {
   test("readV4 round-trips a manifest and refuses stale, truncated or foreign blobs", () => {
     const f = fixture(), bytes = f.manifest(), plan = readV4(bytes, 0);
     assert.equal(manifestVersion(bytes), 4);
-    assert.equal(manifestVersion(v3Wrap(1, [], buildManifest([]))), 3);
+    const foreign = new Uint8Array(new Uint32Array([0x52474d33, 1, 0, 0, 0, 0, 0, 0]).buffer);
+    assert.equal(manifestVersion(foreign), 0);
     assert.equal(manifestVersion(new Uint8Array(8)), 0);
     assert.deepEqual(poolCommand(bytes), f.poolCommand());
     assert.equal(poolCommand(f.update([])), null, "a manifest that keeps the pool names none");
@@ -111,7 +112,7 @@ describe("wire codec", () => {
     assert.throws(() => readV4(bytes, plan.seq), ManifestSequenceError);
     assert.throws(() => readV4(bytes.subarray(0, bytes.length - 2), 0), /length differs/);
     assert.throws(() => readV4(bytes.subarray(0, 40), 0), /Truncated/);
-    assert.throws(() => readV4(v3Wrap(9, [], buildManifest([])), 0), /Not a Manifest v4/);
+    assert.throws(() => readV4(foreign, 0), /Not a Manifest v4/);
   });
 });
 
@@ -120,7 +121,7 @@ describe("direct executor", () => {
     const r = direct(), gl = r.gl, f = fixture();
     r.manifest(f.manifest());
     assert.equal(r.pagedView, true);
-    assert.equal(r.tiles.size, 0, "a paged view has no per-tile textures");
+    assert.equal(liveObjects(gl).filter(o => o.type === "Texture").length, 3, "pool, table and ramp");
     assertExactBytes(r, f);
     assert.deepEqual([r.pool.tex.w, r.pool.tex.h, r.pool.tex.depth], [32, 32, f.layers], "2 x 2 pages of 16 texels per layer");
     assert.equal(f.layers, Math.ceil((16 + 4) / 4));
@@ -254,18 +255,15 @@ describe("direct executor", () => {
     assert.equal(liveObjects(r.gl).filter((o) => o.type === "Texture").length, 3, "the pool, the page table and the LUT");
   });
 
-  test("leaving the paged path (a Manifest v3 CLEAR_LAYER), clear() and dispose() leave nothing paged behind", () => {
+  test("CLEAR_LAYER empties the pool and clear() and dispose() release its storage", () => {
     const r = direct(), gl = r.gl, f = fixture();
     r.manifest(f.manifest());
     stream(r, f, 1);
-    // A mosaic takes over: the ledger emits CLEAR_LAYER in a Manifest v3 and counts no pool from then on.
-    r.layer("mosaic", "b0", false);
-    r.setScenes(["a"]);
-    r.manifest(v3Wrap(takeSeq(), [[6, 0, 0, 0, 0]], Uint8Array.from(new Uint8Array(new Uint32Array([0x52474d32, 3, 0, 8, 0, 0, 0, 0]).buffer))));
-    assert.equal(r.pagedView, false);
-    assert.equal(r.gpuBytes, FIXED);
-    assert.equal(r.pagedStats.divergences, 0, "the CLEAR_LAYER, not a heal, released the pool");
-    // Back to a paged single view: the next Manifest v4 starts with POOL.
+    r.manifest(encodeV4({seq: takeSeq(), commands: [[V4.CLEAR_LAYER]]}));
+    assert.equal(r.pagedScenes.length, 0);
+    assert.equal(r.pool.used, 0);
+    assert.equal(r.gpuBytes, FIXED + f.poolBytes + f.tableBytes);
+    assert.equal(r.pagedStats.divergences, 0);
     r.setScenes(null);
     r.layer("src", "b0", false);
     const g = fixture();
@@ -358,7 +356,7 @@ describe("one draw per frame", () => {
   test("a host that did not ask for the pool runs the probe it always ran", () => {
     const asked = gpu(), plain = gpu();
     NativeRenderer.capabilities(asked.gl, {}, new GpuLedger(), PAGED);
-    const caps = NativeRenderer.capabilities(plain.gl, {}, new GpuLedger());
+    const caps = NativeRenderer.capabilities(plain.gl, {}, new GpuLedger(), { pagedNative: false });
     assert.equal(caps.pagedNative, false);
     assert.equal(caps.pagedReason, null);
     assert.equal(plain.reads, 1, "one readback: the decode and LUT probe");

@@ -95,6 +95,7 @@ pub enum TileCoverage {
 }
 
 /// Geometry for one physical TIFF tile at the selected subdivision level.
+#[derive(Debug, Clone, PartialEq)]
 pub struct TileMesh {
     pub tile: NativeTileSpec,
     pub level: MeshLevel,
@@ -111,11 +112,6 @@ pub struct TileMesh {
     /// once any positive-area face was discarded or clipped. Only `Whole`
     /// authorizes whole-tile clip shortcuts.
     pub(super) coverage: TileCoverage,
-    /// Gutter owner band per texture axis: a fragment may read a gutter texel
-    /// only while its owning texel lies within this many texels of that
-    /// gutter's edge. Zero leaves the axis uncapped. Mosaic manifests carry
-    /// it to the scalar sampler, and the overlap DAG certifies only these bands.
-    pub gutter_band: [u16; 2],
 }
 
 impl TileMesh {
@@ -157,7 +153,6 @@ impl TileMesh {
             indices,
             error: 0.,
             coverage: TileCoverage::Whole,
-            gutter_band: [0; 2],
         }
     }
 
@@ -175,9 +170,7 @@ impl TileMesh {
     // while the scene's indices are 16-bit (`rg_exec`'s residency byte model).
     pub fn gpu_bytes(&self) -> u64 {
         let r = self.tile.valid_rect;
-        (u64::from(r.width()) + 2)
-            * (u64::from(r.height()) + 2)
-            * PixelFormat::R32ui.bytes_per_pixel() as u64
+        r.area() * PixelFormat::R32ui.bytes_per_pixel() as u64
             + (self.vertices.len() * size_of::<MeshVertex>()) as u64
             + self.indices.len() as u64 * 2
     }
@@ -207,8 +200,6 @@ pub(super) struct MeshConfig<'a> {
     pub role: MeshLevel,
     /// Refine the raster outline so that paired levels share it.
     pub refine_perimeter: bool,
-    /// Only mosaic overlap proofs consume per-triangle gutter reach.
-    pub owner_bands: bool,
     pub camera: Camera3857,
     pub pieces: &'a [Bounds],
 }
@@ -228,9 +219,6 @@ struct MeshDraft {
     /// Largest visible rendered position error of any emitted triangle
     /// against the fresh projection at its packed UVs (packing + shader).
     origin_error: f64,
-    /// Largest per-axis texel reach at the draw floor, or `None` once a
-    /// triangle can become singular under vertex snapping.
-    reach: Option<[f64; 2]>,
 }
 
 struct Builder<'a, 'b> {
@@ -275,7 +263,6 @@ impl<'a, 'b> Builder<'a, 'b> {
                 refinement_error: 0.,
                 coverage: TileCoverage::Whole,
                 origin_error: 0.,
-                reach: config.owner_bands.then_some([0.; 2]),
             },
             shared_grid: domain.is_regular().then_some(config.cells),
             vertices: BTreeMap::new(),
@@ -349,11 +336,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             error,
             refinement_error,
             coverage,
-            reach,
             ..
         } = self.draft;
-        let r = tile.valid_rect;
-        let gutter_band = crate::cover::owner_band(reach, [r.width(), r.height()]);
         let topology = match self.shared_grid {
             Some(n) => MeshTopology::SharedGrid(n),
             None => MeshTopology::Explicit(GeometryKey::of(origin, &vertices, &indices)),
@@ -368,7 +352,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             indices,
             error,
             coverage,
-            gutter_band,
         };
         Some((mesh, refinement_error))
     }
@@ -776,15 +759,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         };
         self.draft.origin_error = self.draft.origin_error.max(rendered);
         self.draft.error = self.draft.error.max(error);
-        // The owner band the sampler enforces must not truncate the modelled
-        // filter footprint of any triangle, measured on the packed mesh.
-        if let Some(reach) = self.draft.reach {
-            let planned = [1, 2].map(|j| {
-                std::array::from_fn(|k| (actual[j][k] - actual[0][k]) / self.resolution[k])
-            });
-            self.draft.reach = crate::cover::gutter_reach(t.map(|s| s.uv), planned)
-                .map(|r| [reach[0].max(r[0]), reach[1].max(r[1])]);
-        }
         if !capped {
             self.draft.refinement_error = self.draft.refinement_error.max(error);
         }
@@ -1078,73 +1052,6 @@ mod tests {
     use super::*;
     use rg_core::Rect;
 
-    // `gl_native.js` caches geometry by the record's last word, so these bytes
-    // are a contract: grid dimension, or a high-bit FNV-1a key of the payload.
-    #[test]
-    fn manifest_mesh_wire_bytes_are_stable() {
-        let tile = NativeTileSpec {
-            tile_id: 7,
-            primary_ifd: 2,
-            tx: 3,
-            ty: 4,
-            valid_rect: Rect::new(0, 0, 256, 256),
-        };
-        let vertex = |off_hi, off_lo, px| MeshVertex { off_hi, off_lo, px };
-        let vertices = vec![
-            vertex([0., 0.], [0., 0.], [0., 0.]),
-            vertex([10., 0.], [0.5, 0.], [256., 0.]),
-            vertex([0., -10.], [0., -0.25], [0., 256.]),
-        ];
-        let mut mesh = TileMesh::from_parts(
-            tile,
-            MeshLevel::Underlay,
-            [1000.5, -2000.25],
-            vertices,
-            vec![0, 1, 2],
-        );
-        mesh.bounds = [0., -10.25, 10.5, 0.];
-        let key = GeometryKey::of(mesh.origin, &mesh.vertices, &mesh.indices);
-        for (topology, word) in [
-            (MeshTopology::SharedGrid(8), 8_u32),
-            (MeshTopology::SharedGrid(16), 16),
-            (MeshTopology::SharedGrid(32), 32),
-            (MeshTopology::Explicit(key), 0x9140_bbf9),
-        ] {
-            mesh.topology = topology;
-            let view = NativeView {
-                tiles: vec![mesh],
-                mesh_cells: 16,
-                max_err_micro_px: 0,
-                row_streaming: true,
-                resolved_ifd: 2,
-                proj_points: 0,
-            };
-            let bytes = view.pack();
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            let word: String = word.to_le_bytes().map(|b| format!("{b:02x}")).concat();
-            let expected = [
-                // header
-                "010000001000000000000000010000000200000003000000",
-                // record: ids and size, origin, ranges, bounds, level, topology
-                "070000000200000003000000040000000001000000010000",
-                "0000000000448f400000000000419fc0",
-                "00000000030000000000000003000000",
-                "00000000000024c10000284100000000",
-                "01000000",
-                &word,
-                // vertices
-                "000000000000000000000000000000000000000000000000",
-                "00002041000000000000003f000000000000804300000000",
-                "00000000000020c100000000000080be0000000000008043",
-                // indices
-                "000001000200",
-            ]
-            .concat();
-            assert_eq!(hex, expected);
-            mesh = view.tiles.into_iter().next().unwrap();
-        }
-    }
-
     #[test]
     fn low_word_clamp_keeps_reconstructed_cap_vertices_inside() {
         let mut moved = 0;
@@ -1234,7 +1141,6 @@ mod tests {
             cells: 8,
             role: MeshLevel::Fine,
             refine_perimeter: false,
-            owner_bands: false,
             camera,
             pieces,
         }
@@ -1520,7 +1426,6 @@ mod tests {
                 cells: 8,
                 role: MeshLevel::Fine,
                 refine_perimeter: true,
-                owner_bands: true,
                 camera,
                 pieces: &[],
             };

@@ -392,16 +392,12 @@ fn mosaic_ndvi_binds_each_scenes_red_and_nir_and_reuses_reordered_sources() {
         let mut samples = vec![0; scenes.len()];
         net.drive(&mut engine, |engine, action| {
             match action {
-                Action::NativeView(blob) => {
-                    let word = |p| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
-                    assert_eq!(
-                        (word(0), word(4), word(8)),
-                        (0x5247_4d32, 3, 4 * scenes.len())
-                    );
-                    for i in 0..word(8) {
-                        let p = 32 + 88 * i;
-                        assert_eq!((word(p), word(p + 72)), (i, 0));
-                        tile_scenes.push(word(p + 80));
+                Action::PlannedGeometry(meshes) => {
+                    assert_eq!(meshes.len(), 4 * scenes.len());
+                    for (i, (scene, m)) in meshes.iter().enumerate() {
+                        assert_eq!(m.tile.tile_id as usize, i);
+                        assert_eq!(m.level, rg_plan::MeshLevel::Fine);
+                        tile_scenes.push(*scene);
                     }
                 }
                 Action::NativeStrip {
@@ -580,9 +576,8 @@ fn cold_mosaic_caches_the_histogram_of_every_scene() {
         let mut tile_scenes = Vec::new();
         net.drive(&mut engine, |engine, action| {
             match action {
-                Action::NativeView(blob) => {
-                    let word = |p| u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
-                    tile_scenes = (0..word(8)).map(|i| word(32 + 88 * i + 80)).collect();
+                Action::PlannedGeometry(meshes) => {
+                    tile_scenes = meshes.iter().map(|(scene, _)| *scene).collect();
                 }
                 Action::NativeStrip {
                     tile_id,
@@ -671,7 +666,7 @@ fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_increment
     let view = loop {
         match engine.poll(WorkBudget(1)) {
             Action::Yield => yields += 1,
-            Action::NativeView(blob) => break blob,
+            Action::PlannedGeometry(blob) => break blob,
             other => panic!("unexpected {other:?}"),
         }
     };
@@ -693,7 +688,7 @@ fn zero_budget_poll_dispatches_without_planning_and_staged_planning_is_increment
     let mut once = Engine::new(Config::default());
     let (scenes, camera) = staged_mosaic(&mut once, &mut once_net);
     once.submit_native_mosaic_with_sketch(scenes, camera, program, Default::default(), true, None);
-    let Action::NativeView(reference) = once.poll(WorkBudget::UNLIMITED) else {
+    let Action::PlannedGeometry(reference) = once.poll(WorkBudget::UNLIMITED) else {
         panic!("an unlimited poll plans in one step");
     };
     assert_eq!(view, reference);
@@ -2560,9 +2555,9 @@ fn mosaic_planner_step_count_and_budget_parity() {
     assert_eq!((calls, fitted_at), (2, 1));
     assert_eq!(big.layout.scene_ids, ready.layout.scene_ids);
     assert_eq!(
-        big.layout.view.pack_scenes(&big.layout.scene_ids),
+        big.layout.view,
         MosaicLayout::build(&sources, &scenes, camera, gpu, false, &have)
-            .map(|l| l.view.pack_scenes(&l.scene_ids))
+            .map(|l| l.view)
             .unwrap()
     );
     // The overlap stage only adds batches; an unlimited budget still takes two calls.

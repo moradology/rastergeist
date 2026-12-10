@@ -32,6 +32,10 @@ const MIB: u64 = 1 << 20;
 
 /// A square EPSG:3857 raster of `dim` texels with overviews, one metre per texel.
 fn cog(dim: u32, tile: u32) -> Vec<u8> {
+    make_cog(dim, tile, true, |x, y| ((x * 7 + y * 13) % 4000 + 1) as u16)
+}
+
+fn make_cog(dim: u32, tile: u32, overviews: bool, value: impl Fn(u32, u32) -> u16) -> Vec<u8> {
     let spec = GeoTiffSpec {
         width: dim,
         height: dim,
@@ -48,13 +52,13 @@ fn cog(dim: u32, tile: u32) -> Vec<u8> {
     let options = GeoTiffWriteOptions {
         compression: Compression::Deflate,
         tile_size: Some(tile),
-        overviews: true,
+        overviews,
         ..Default::default()
     };
     write_geotiff_with_options(&spec, options, |buf| {
         for y in 0..dim {
             for x in 0..dim {
-                buf.extend_from_slice(&((x * 7 + y * 13) % 4000 + 1).to_le_bytes()[..2]);
+                buf.extend_from_slice(&value(x, y).to_le_bytes());
             }
         }
     })
@@ -112,12 +116,12 @@ struct Host {
     /// The page-table texture's CPU mirror.
     table: Vec<u32>,
     /// Levels of the installed scene, by IFD, and its group.
-    levels: BTreeMap<u16, HostLevel>,
+    levels: BTreeMap<(u32, u16), HostLevel>,
     group: u32,
     /// Row prefix of each tile that streamed into the installed view.
-    prefix: BTreeMap<(u16, u32, u32), u32>,
+    prefix: BTreeMap<(u32, u16, u32, u32), u32>,
     /// Vertices and indices of the scene mesh.
-    mesh: (u64, u64),
+    mesh_bytes: u64,
     /// The model `GpuLedger`.
     bytes: u64,
     peak: u64,
@@ -159,8 +163,8 @@ impl Host {
     /// The host dropped everything it holds (context loss, forced replay).
     fn clear(&mut self) {
         self.drop_pool();
-        let mesh = std::mem::take(&mut self.mesh);
-        self.account(-(scene_bytes(mesh) as i64));
+        let mesh = std::mem::take(&mut self.mesh_bytes);
+        self.account(-(mesh as i64));
         self.levels.clear();
         self.prefix.clear();
     }
@@ -240,8 +244,8 @@ impl Host {
                 OP_CLEAR_LAYER | OP_DROP_PAGES => {
                     self.free_pages();
                     if op == OP_CLEAR_LAYER {
-                        let mesh = std::mem::take(&mut self.mesh);
-                        self.account(-(scene_bytes(mesh) as i64));
+                        let mesh = std::mem::take(&mut self.mesh_bytes);
+                        self.account(-(mesh as i64));
                         self.levels.clear();
                     }
                 }
@@ -332,7 +336,7 @@ impl Host {
                     assert!(self.inside(win, b, c), "{id:?} mapped outside window {win}");
                     let at = self.texel(win, b, c);
                     assert_eq!(self.table[at], 0, "two pages share a page-table texel");
-                    let level = self.levels_of(&d.scenes, id.ifd);
+                    let level = self.levels_of(&d.scenes, id.group, id.ifd);
                     let page_size = self.geometry().0.page();
                     let rows = (level.dims[1] - c * page_size).min(page_size);
                     match self.slots[usize::from(slot)] {
@@ -368,24 +372,25 @@ impl Host {
             }
         }
         // The scene: its mesh replaces the old one, its levels route the strips.
-        let mesh = (u64::from(d.vertex_count), u64::from(d.index_count));
-        self.account(scene_bytes(mesh) as i64 - scene_bytes(self.mesh) as i64);
-        self.mesh = mesh;
-        if let Some(scene) = d.scenes.first() {
+        let bytes = d
+            .scenes
+            .iter()
+            .map(|s| scene_bytes((s.vertices.len() as u64, s.indices.len() as u64)))
+            .sum::<u64>();
+        self.account(bytes as i64 - self.mesh_bytes as i64);
+        self.mesh_bytes = bytes;
+        self.levels.clear();
+        for scene in &d.scenes {
             self.group = scene.group;
-            self.levels = scene
-                .levels
-                .iter()
-                .map(|l| {
-                    (
-                        l.ifd,
-                        HostLevel {
-                            dims: l.dims,
-                            tile: l.tile,
-                        },
-                    )
-                })
-                .collect();
+            for l in &scene.levels {
+                self.levels.insert(
+                    (scene.group, l.ifd),
+                    HostLevel {
+                        dims: l.dims,
+                        tile: l.tile,
+                    },
+                );
+            }
             // Each level names the window the commands gave it.
             for level in &scene.levels {
                 let held = (0..self.windows.len() as u16).find(|&w| {
@@ -412,16 +417,17 @@ impl Host {
         }
     }
 
-    fn levels_of(&self, scenes: &[DecodedScene], ifd: u16) -> HostLevel {
+    fn levels_of(&self, scenes: &[DecodedScene], group: u32, ifd: u16) -> HostLevel {
         scenes
             .iter()
+            .filter(|s| s.group == group)
             .flat_map(|s| &s.levels)
             .find(|l| l.ifd == ifd)
             .map(|l| HostLevel {
                 dims: l.dims,
                 tile: l.tile,
             })
-            .or_else(|| self.levels.get(&ifd).copied())
+            .or_else(|| self.levels.get(&(group, ifd)).copied())
             .expect("a mapped level is a level of the scene")
     }
 
@@ -471,7 +477,7 @@ impl Host {
     }
 
     fn tile_prefix(&self, level: HostLevel, ifd: u16, tx: u32, ty: u32) -> u32 {
-        match self.prefix.get(&(ifd, tx, ty)) {
+        match self.prefix.get(&(self.group, ifd, tx, ty)) {
             Some(&rows) => rows,
             None => self.tile_rows(ifd, Self::tile_rect(level, tx, ty)),
         }
@@ -509,7 +515,7 @@ impl Host {
     fn upload(&mut self, ifd: u16, tx: u32, ty: u32, start: u32, count: u32, w: u32, h: u32) {
         let level = *self
             .levels
-            .get(&ifd)
+            .get(&(self.group, ifd))
             .expect("a strip of a level of the scene");
         let rect = Self::tile_rect(level, tx, ty);
         assert_eq!(
@@ -526,7 +532,7 @@ impl Host {
         if end <= prefix {
             return;
         }
-        self.prefix.insert((ifd, tx, ty), end);
+        self.prefix.insert((self.group, ifd, tx, ty), end);
         let log2 = self.geometry().0.page_log2;
         for py in rect[1] >> log2..=(rect[3] - 1) >> log2 {
             for px in rect[0] >> log2..=(rect[2] - 1) >> log2 {
@@ -939,41 +945,6 @@ fn a_warm_view_streams_nothing_and_a_pan_streams_only_new_pages() {
 }
 
 #[test]
-fn an_opted_out_engine_emits_manifest_v3() {
-    let file = cog(512, 256);
-    let mut engine = Engine::new(Config {
-        paged_native: false,
-        ..Config::default()
-    });
-    engine.set_ledger_residency(true);
-    engine.register_source_index(SourceId(1), parse_cog(&file).unwrap());
-    let mut net = SimNet::new(3, 64, 4096);
-    net.add_source(SourceId(1), file, "v3");
-    engine.submit_native_camera(
-        vec![InputBinding::auto(SourceId(1), 0)],
-        camera(256., 256., 200, 1.),
-        Program::compile(&Expr::band(0)).unwrap(),
-        vec![],
-    );
-    let mut manifests = 0;
-    net.drive(&mut engine, |e, action| {
-        match action {
-            Action::NativeView(blob) => {
-                assert!(rg_exec::manifest_v3::decode(&blob).is_some());
-                assert!(manifest_v4::decode(&blob).is_none());
-                manifests += 1;
-            }
-            Action::NativeStrip { token, .. } => e.release(token),
-            a => panic!("{a:?}"),
-        }
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(manifests, 1);
-    assert_eq!(engine.page_pool_stats(), rg_exec::PagePoolStats::default());
-}
-
-#[test]
 fn a_pool_sized_to_its_layer_maps_every_wanted_page() {
     // A 64-texel raster in 16-texel pages: 16 fine pages and 4 root pages. The pool is capped
     // by that demand (20 slots with one page per layer), far below any limit or budget.
@@ -993,5 +964,192 @@ fn a_pool_sized_to_its_layer_maps_every_wanted_page() {
             "16 fine pages over 4 root pages"
         );
         assert_eq!(sim.host.cold_maps, 20);
+    }
+}
+
+/// Invariant 9. Warm a randomized upper scene, then insert a new lower
+/// scene. Render from the words actually streamed to mapped slots.
+#[test]
+fn invariant_9_frontier_matches_all_fetch_and_preserves_bytes() {
+    const DIM: u32 = 96;
+    for seed in 1..=8 {
+        let mut rng = Rng::new(seed);
+        let hole = [rng.range(10, 80) as u32, rng.range(10, 80) as u32];
+        let file = |upper| {
+            make_cog(DIM, 16, false, |x, y| {
+                if upper && x.abs_diff(hole[0]) <= 3 && y.abs_diff(hole[1]) <= 3 {
+                    u16::MAX
+                } else {
+                    (if upper { 1000 } else { 2000 }) + ((x + 3 * y + seed as u32) % 511) as u16
+                }
+            })
+        };
+        let render = |skip| {
+            let mut net = SimNet::new(seed, 64, 8192);
+            let mut engine = Engine::new(Config {
+                dynamic_coverage: skip,
+                page_size: 16,
+                ..Default::default()
+            });
+            engine.set_ledger_residency(true);
+            engine.set_gpu_limits(4096, 256);
+            engine.set_native_residency_cap(32 * MIB);
+            let mut host = Host::new();
+            let ring = u64::from(DIM * DIM * 8);
+            engine.set_native_fixed_gpu_bytes(FIXED + ring);
+            host.account(ring as i64);
+            let scenes: Vec<_> = [false, false, true]
+                .into_iter()
+                .enumerate()
+                .map(|(i, upper)| {
+                    let id = SourceId(i as u32 + 1);
+                    let bytes = file(upper);
+                    engine.register_source_index(id, parse_cog(&bytes).unwrap());
+                    net.add_source(id, bytes, "mosaic");
+                    rg_exec::MosaicScene {
+                        inputs: vec![InputBinding::auto(id, 0)],
+                        bounds: None,
+                    }
+                })
+                .collect();
+            let program = Program::compile(&Expr::band(0)).unwrap();
+            let mut frames = Vec::new();
+            let mut samples = 0;
+            let mut cold_samples = 0;
+            let mut fetched_blocks = 0;
+            for restore in 0..2 {
+                if restore > 0 {
+                    engine.clear_native_residency();
+                    host.clear();
+                    host.check(&engine, "context restore");
+                }
+                let mut words = BTreeMap::new();
+                for full in [false, true] {
+                    let camera = camera(48., 48., DIM, 1.);
+                    engine.submit_native_mosaic(
+                        vec![
+                            scenes[2].clone(),
+                            scenes[usize::from(full)].clone(),
+                            scenes[2].clone(),
+                        ],
+                        camera,
+                        program.clone(),
+                        Default::default(),
+                    );
+                    let mut groups = Vec::new();
+                    let stats = net
+                        .drive(&mut engine, |e, action| {
+                            match action {
+                                Action::NativeView(blob) => {
+                                    let manifest = decode(&blob).unwrap();
+                                    if !full {
+                                        assert_eq!(manifest.commands[0][0], OP_POOL);
+                                    }
+                                    groups = manifest.scenes.iter().map(|s| s.group).collect();
+                                    host.execute(&blob);
+                                }
+                                Action::NativeStrip {
+                                    query,
+                                    tile_id,
+                                    ifd,
+                                    tx,
+                                    ty,
+                                    row_start,
+                                    row_count,
+                                    tile_w,
+                                    tile_h,
+                                    token,
+                                    data,
+                                    ..
+                                } => {
+                                    let group = e.strip_group(query, tile_id);
+                                    host.group = group;
+                                    host.upload(ifd, tx, ty, row_start, row_count, tile_w, tile_h);
+                                    for (i, w) in data.chunks_exact(4).enumerate() {
+                                        let x = tx * 16 + i as u32 % tile_w;
+                                        let y = ty * 16 + row_start + i as u32 / tile_w;
+                                        let id = PageId {
+                                            group,
+                                            ifd,
+                                            px: x / 16,
+                                            py: y / 16,
+                                        };
+                                        if host.by_page.get(&id).is_some_and(|s| {
+                                            host.slots[*s as usize].unwrap().win.is_some()
+                                        }) {
+                                            words.insert(
+                                                (group, x, y),
+                                                u32::from_le_bytes(w.try_into().unwrap()),
+                                            );
+                                        }
+                                    }
+                                    samples += data.len() / 4;
+                                    if !full {
+                                        cold_samples += data.len() / 4;
+                                    }
+                                    e.release(token);
+                                }
+                                a => panic!("{a:?}"),
+                            }
+                            host.check(e, "mosaic command or strip");
+                            Ok(())
+                        })
+                        .unwrap();
+                    fetched_blocks += stats.blocks_fetched;
+                    if full {
+                        let mut frame = vec![0; (DIM * DIM) as usize];
+                        assert_eq!(
+                            groups.len(),
+                            2,
+                            "the planner coalesces the repeated binding"
+                        );
+                        for y in 0..DIM {
+                            for x in 0..DIM {
+                                frame[(y * DIM + x) as usize] = groups
+                                    .iter()
+                                    .find_map(|g| {
+                                        let id = PageId {
+                                            group: *g,
+                                            ifd: 0,
+                                            px: x / 16,
+                                            py: y / 16,
+                                        };
+                                        let slot = *host.by_page.get(&id)?;
+                                        let page = host.slots[slot as usize]?;
+                                        page.win?;
+                                        if y % 16 >= page.ready {
+                                            return None;
+                                        }
+                                        words.get(&(*g, x, y)).copied().filter(|&w| w != 0)
+                                    })
+                                    .unwrap_or(0);
+                            }
+                        }
+                        frames.push(frame);
+                    }
+                }
+            }
+            assert_eq!(frames[0], frames[1], "restoring changed the visible mosaic");
+            (frames.pop().unwrap(), samples, cold_samples, fetched_blocks)
+        };
+        let (all, reference_count, cold_reference, all_blocks) = render(false);
+        let (skipped, count, cold_count, blocks) = render(true);
+        assert!(
+            cold_count < cold_reference,
+            "cold admission must skip witnessed pages"
+        );
+        assert!(
+            blocks < all_blocks,
+            "the frontier must save physical block fetches"
+        );
+        eprintln!(
+            "seed {seed}: {blocks}/{all_blocks} blocks, {cold_count}/{cold_reference} cold samples"
+        );
+        assert_eq!(skipped, all, "seed {seed}");
+        assert!(all.iter().all(|&w| w != 0));
+        assert!(
+            count < reference_count,
+            "the witness must skip real lower-scene samples"
+        );
     }
 }

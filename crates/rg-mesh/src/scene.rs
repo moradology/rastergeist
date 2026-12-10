@@ -244,6 +244,16 @@ pub fn plan_paged_scene(
     inputs: &[InputBinding],
     camera: Camera3857,
 ) -> Result<(NativeView, Option<SceneMesh>), PlanError> {
+    plan_paged_scene_with_masks(sources, inputs, camera, false)
+}
+
+/// Build fine-level tile geometry only when the CPU needs exact viewport masks.
+pub fn plan_paged_scene_with_masks(
+    sources: &BTreeMap<SourceId, CogIndex>,
+    inputs: &[InputBinding],
+    camera: Camera3857,
+    analytics: bool,
+) -> Result<(NativeView, Option<SceneMesh>), PlanError> {
     let pieces = camera.pieces()?;
     let primary = inputs.first().ok_or(PlanError::NoInputs)?.source;
     let grids = source_grids(sources, inputs)?;
@@ -292,6 +302,24 @@ pub fn plan_paged_scene(
         Some(rect) => build_scene(sources, inputs, camera, rect, ifd)?,
         None => None,
     };
+    if analytics && mesh.is_some() {
+        let level = crate::level_meshes(
+            &proj,
+            ifd,
+            camera,
+            &pieces,
+            (ifd == 0).then_some(footprints.as_slice()),
+            MeshLevel::Fine,
+            false,
+            u64::MAX,
+            None,
+        )?;
+        let (tiles, cells, _) = level.fit().ok_or(PlanError::GeometryLimit)?;
+        view.tiles = tiles;
+        view.assign_tile_ids();
+        view.mesh_cells = cells;
+        view.proj_points = points.get();
+    }
     Ok((view, mesh))
 }
 
@@ -331,7 +359,6 @@ fn build_scene(
             cells,
             role: MeshLevel::Fine,
             refine_perimeter: false,
-            owner_bands: false,
             camera,
             pieces: &pieces,
         };

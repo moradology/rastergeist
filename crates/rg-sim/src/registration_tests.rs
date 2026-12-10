@@ -237,36 +237,20 @@ fn measure_native_mesh_outer_edge_error(
 
     let mut max_err_m = 0.0f64;
     let mut underlay_ifd = None;
-    let packed = view.pack();
-    let vertex_base = 24 + 80 * view.tiles.len();
     let mut checked = 0;
     let mut coarse = BTreeMap::new();
     let mut shared = 0;
-    for (tile_idx, m) in view.tiles.iter().enumerate() {
-        let record = 24 + 80 * tile_idx;
-        let start =
-            u32::from_le_bytes(packed[record + 40..record + 44].try_into().unwrap()) as usize;
-        let data = &packed[vertex_base + 24 * start..][..24 * m.vertices.len()];
-        let origin: [f64; 2] = std::array::from_fn(|axis| {
-            f64::from_le_bytes(
-                packed[record + 24 + 8 * axis..record + 32 + 8 * axis]
-                    .try_into()
-                    .unwrap(),
-            )
-        });
+    for m in &view.tiles {
+        let origin = m.origin;
         if m.level == MeshLevel::Underlay {
             underlay_ifd = Some(m.tile.primary_ifd);
         }
         let ifd = &cog.ifds[usize::from(m.tile.primary_ifd)];
         let r = m.tile.valid_rect;
-        for vertex in data.chunks_exact(24) {
-            // MeshVertex wire layout: offset hi.xy, offset lo.xy, pixel.xy.
-            let w: [f32; 6] = std::array::from_fn(|i| {
-                f32::from_le_bytes(vertex[i * 4..i * 4 + 4].try_into().unwrap())
-            });
-            let (hi, lo) = ([w[0], w[1]], [w[2], w[3]]);
-            let u_global = f64::from(r.x0) + f64::from(w[4]);
-            let v_global = f64::from(r.y0) + f64::from(w[5]);
+        for vertex in &m.vertices {
+            let (hi, lo) = (vertex.off_hi, vertex.off_lo);
+            let u_global = f64::from(r.x0) + f64::from(vertex.px[0]);
+            let v_global = f64::from(r.y0) + f64::from(vertex.px[1]);
             let fraction = [
                 (u_global / f64::from(ifd.width)).to_bits(),
                 (v_global / f64::from(ifd.height)).to_bits(),
@@ -839,7 +823,6 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
             camera,
         )
         .unwrap();
-        let manifest = view.pack();
         let mut net = SimNet::new(8, 512, 4096);
         net.add_source(SourceId(1), bytes, "v1");
         for mode in [ResampleMode::Nearest, ResampleMode::Bilinear] {
@@ -868,7 +851,7 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
                 )
                 .unwrap();
             shader::compare(
-                &manifest,
+                &view.tiles,
                 camera,
                 ifd.tile_width,
                 &texture,
@@ -883,13 +866,68 @@ fn rotated_odd_overview_screen_matches_native_shader_sampling() {
                     .chunks_exact(4)
                     .flat_map(|v| <[f32; 2]>::from(texel(v)))
                     .collect();
-                cases.push(format!("{{name:'{registration} {mode:?}',width:{width},height:{height},bounds:{bounds:?},manifest:{manifest:?},texels:{texture:?},nodata:{nodata:?},rasterWidth:{w},tileSize:{tile_size},bilinear:{bilinear},reference:{reference:?}}}",
-                    registration=if point {"Point"} else {"Area"},  tile_size=ifd.tile_width, bilinear=mode==ResampleMode::Bilinear));
+                let mut native = Engine::new(Config::default());
+                native.set_ledger_residency(true);
+                native.register_source_index(SourceId(1), cog.clone());
+                native.submit_native_camera(
+                    vec![InputBinding::fixed(SourceId(1), 1, 0)],
+                    camera,
+                    Program::compile(&Expr::band(0)).unwrap(),
+                    vec![],
+                );
+                let mut manifest = Vec::new();
+                let mut strips = Vec::new();
+                net.drive(&mut native, |engine, action| {
+                    match action {
+                        Action::NativeView(bytes) => manifest = bytes,
+                        Action::NativeStrip {
+                            query,
+                            tile_id,
+                            ifd,
+                            tx,
+                            ty,
+                            row_start,
+                            row_count,
+                            tile_w,
+                            tile_h,
+                            data,
+                            token,
+                            ..
+                        } => {
+                            let desc = [
+                                query.0,
+                                tile_id,
+                                u32::from(ifd),
+                                tx,
+                                ty,
+                                row_start,
+                                row_count,
+                                tile_w,
+                                tile_h,
+                                3,
+                                engine.strip_group(query, tile_id),
+                            ];
+                            let values: Vec<_> = data
+                                .chunks_exact(4)
+                                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                                .collect();
+                            strips.push(format!("[{desc:?},{values:?}]"));
+                            engine.release(token);
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let strips = strips.join(",");
+                cases.push(format!("{{name:'{registration} {mode:?}',width:{width},height:{height},bounds:{bounds:?},manifest:{manifest:?},strips:[{strips}],bilinear:{bilinear},reference:{reference:?}}}",
+                    registration=if point {"Point"} else {"Area"}, bilinear=mode==ResampleMode::Bilinear));
             }
         }
     }
     if let Some(path) = readback_file {
-        let renderer = include_str!("../../../js/host/gl_native.js");
+        let renderer =
+            r#"import { NativeRenderer, createTexture } from "../js/host/gl_native.js";"#;
         let oracle = include_str!("../../../js/tests/registration_webgl.js");
         let cases = cases.join(",\n");
         std::fs::write(path, format!(r#"<!doctype html><meta charset="utf-8"><title>Registration readback</title><pre id="result"></pre>

@@ -145,7 +145,7 @@ impl TimedSimNet {
                         }
                         engine.release(token);
                     }
-                    Action::NativeView(_) => {}
+                    Action::NativeView(_) | Action::PlannedGeometry(_) => {}
                     Action::Done { stats, .. } => {
                         let wasted = stats
                             .bytes_ingested_blocks

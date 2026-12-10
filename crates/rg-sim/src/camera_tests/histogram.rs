@@ -63,7 +63,7 @@ impl Scene {
                     assert!(!have.contains(&TileCoord { ifd, tx, ty }), "resident strip");
                     e.release(token);
                 }
-                Action::NativeView(_) => (),
+                Action::PlannedGeometry(_) => (),
                 a => panic!("{a:?}"),
             }
             Ok(())
@@ -727,7 +727,7 @@ fn histogram_only_runs_at_exact_block_budget_and_finishes_on_last_unit() {
         have,
         Some(scene.bins),
     );
-    assert!(matches!(e.poll(WorkBudget(1)), Action::NativeView(_)));
+    assert!(matches!(e.poll(WorkBudget(1)), Action::PlannedGeometry(_)));
     let Action::Done { stats, .. } = e.poll(WorkBudget(1)) else {
         panic!("last warm histogram unit did not finish")
     };
@@ -830,7 +830,7 @@ fn drive_manually(
             }
             Action::Cancel { id } => inflight.retain(|f| f.0 != id),
             Action::NativeStrip { token, .. } => engine.release(token),
-            Action::NativeView(_) | Action::Yield => {}
+            Action::PlannedGeometry(_) | Action::Yield => {}
             Action::Done { stats, .. } => return stats,
             Action::Idle => {
                 // Feed the newest GET first so arrival order differs from issue order.
@@ -936,10 +936,10 @@ fn first_paint_splits_and_reattached_ranges_keep_histograms_bit_exact() {
                 let mut inflight = Vec::new();
                 loop {
                     match e.poll(WorkBudget::UNLIMITED) {
-                        Action::Fetch { id, offset, len, .. } => {
-                            inflight.push((id, offset as usize, (offset + len) as usize))
-                        }
-                        Action::NativeView(_) => {}
+                        Action::Fetch {
+                            id, offset, len, ..
+                        } => inflight.push((id, offset as usize, (offset + len) as usize)),
+                        Action::PlannedGeometry(_) => {}
                         Action::Idle => break,
                         other => panic!("{other:?}"),
                     }

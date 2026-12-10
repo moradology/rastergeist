@@ -409,13 +409,13 @@ fn fitted_native_camera_streams_whole_footprint_and_inspects_finest_resident_ifd
         let mut fine_tiles = 0;
         net.drive(&mut engine, |e, action| {
             match action {
-                Action::NativeView(blob) => {
-                    let word = |i: usize| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
-                    let resolved = word(16);
-                    view_ifd = Some(resolved as usize);
-                    fine_tiles = (0..word(0) as usize)
-                        .filter(|i| word(24 + i * 80 + 4) == resolved)
-                        .count() as u32;
+                Action::PlannedGeometry(blob) => {
+                    let fine: Vec<_> = blob
+                        .iter()
+                        .filter(|(_, m)| m.level == rg_plan::MeshLevel::Fine)
+                        .collect();
+                    view_ifd = fine.first().map(|(_, m)| m.tile.primary_ifd as usize);
+                    fine_tiles = fine.len() as u32;
                 }
                 Action::NativeStrip { token, .. } => e.release(token),
                 a => panic!("{a:?}"),
@@ -580,7 +580,7 @@ fn inspect_point_3857_reports_rgb_channels_and_displayed_texel() {
     );
     net.drive(&mut engine, |e, action| {
         match action {
-            Action::NativeView(_) => {}
+            Action::PlannedGeometry(_) => {}
             Action::NativeStrip { token, format, .. } => {
                 assert_eq!(format, PixelFormat::Rgba8);
                 e.release(token);

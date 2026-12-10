@@ -67,8 +67,6 @@ export declare function normalizeColormap(colormap: Colormap, options?: { discre
   { rampKind?: number; paletteBytes: Uint8Array | null; discrete: boolean; name: ColormapName | "custom" };
 export declare function lightVector(azimuth: number, altitude: number): [number, number, number];
 export declare const LAYER_VERTEX_SHADER: string;
-export declare const LAYER_DATA_SHADER: string;
-export declare const LAYER_RGBA_SHADER: string;
 /** Data passes of paged views (Manifest v4): one fragment resolves the fine level, its row frontier and the root fallback. */
 export declare const LAYER_PAGED_DATA_SHADER: string;
 export declare const LAYER_PAGED_RGBA_SHADER: string;
@@ -82,8 +80,6 @@ export declare class SharedTileRenderer {
   static cost(op: { op: string; [key: string]: unknown }): number;
   apply(op: { op: string; [key: string]: unknown }): void;
   dispose(): void;
-  readonly tiles: Map<string, unknown>;
-  readonly drawTiles: unknown[];
   readonly gpuBytes: number;
   /** Whether the installed view is a paged one (Manifest v4). */
   readonly pagedView: boolean;
