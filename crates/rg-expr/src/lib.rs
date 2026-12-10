@@ -8,6 +8,9 @@
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+pub mod gpu;
+pub mod gpu_ref;
+
 pub const MAX_REGS: usize = 16;
 
 #[derive(Debug, Error)]
@@ -417,12 +420,30 @@ impl Dag {
     /// Compile the reachable subgraph rooted at `root` into register-allocated SIMD bytecode.
     /// Automatically reuses registers via liveness analysis (`last_use`).
     pub fn compile(&self, root: NodeId) -> Result<Program, CompileError> {
+        self.compile_roots([root])
+    }
+
+    /// Allocate a single segment, keeping every channel live to the end. Identical
+    /// roots can name the same output register. See [`gpu::compile_multi`] for
+    /// automatic segmentation when the combined live set exceeds MAX_REGS.
+    pub fn compile_multi(&self, roots: &[NodeId]) -> Result<Program, CompileError> {
+        match roots {
+            [r] => self.compile(*r),
+            [r, g, b] => self.compile_roots([*r, *g, *b]),
+            _ => Err(CompileError::InvalidProgram("expected one or three outputs")),
+        }
+    }
+
+    fn compile_roots<const N: usize>(&self, roots: [NodeId; N]) -> Result<Program, CompileError> {
         // 1. Collect reachable nodes in topological order (since NodeIds are monotonically ordered,
         //    sorting reachable NodeIds is already a valid topological schedule!).
         let mut reachable = vec![false; self.nodes.len()];
-        let mut stack = vec![root];
+        let mut stack = roots.to_vec();
         while let Some(id) = stack.pop() {
             let idx = id.0 as usize;
+            if idx >= reachable.len() {
+                return Err(CompileError::InvalidProgram("node out of range"));
+            }
             if reachable[idx] {
                 continue;
             }
@@ -442,7 +463,9 @@ impl Dag {
                 last_use.insert(child, pos);
             }
         }
-        last_use.insert(root, order.len());
+        for root in roots {
+            last_use.insert(root, order.len());
+        }
 
         // 3. Linear-scan register allocation over `order` (at most MAX_REGS = 16 live registers).
         let mut node_reg: BTreeMap<NodeId, u8> = BTreeMap::new();
@@ -480,10 +503,14 @@ impl Dag {
         }
 
         // Recognize while SSA ids exist; register reuse discards the DAG.
-        let linear_form = LinearForm::recognize(&self.nodes, root);
+        let linear_form = if N == 1 { LinearForm::recognize(&self.nodes, roots[0]) } else { None };
+        let mut outputs = [u8::MAX; 3];
+        for (out, root) in outputs.iter_mut().zip(roots) {
+            *out = node_reg[&root];
+        }
         let program = Program {
             insns,
-            output_reg: node_reg[&root],
+            outputs,
             num_regs: max_reg,
             num_inputs,
             linear_form,
@@ -607,7 +634,7 @@ pub struct Insn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     insns: Vec<Insn>,
-    output_reg: u8,
+    outputs: [u8; 3],
     num_regs: u8,
     num_inputs: u16,
     linear_form: Option<LinearForm>,
@@ -720,7 +747,7 @@ impl Program {
     pub fn new(insns: Vec<Insn>, output_reg: u8, num_regs: u8, num_inputs: u16) -> Result<Self, CompileError> {
         let mut program = Self {
             insns,
-            output_reg,
+            outputs: [output_reg, u8::MAX, u8::MAX],
             num_regs,
             num_inputs,
             linear_form: None,
@@ -748,7 +775,16 @@ impl Program {
     }
 
     pub fn output_reg(&self) -> u8 {
-        self.output_reg
+        self.outputs[0]
+    }
+
+    /// Channel order. All registers remain live at segment end.
+    pub fn outputs(&self) -> &[u8] {
+        if self.outputs[1] == u8::MAX {
+            &self.outputs[..1]
+        } else {
+            &self.outputs
+        }
     }
 
     pub fn num_regs(&self) -> u8 {
@@ -788,7 +824,7 @@ impl Program {
             }
             defined[usize::from(insn.dst)] = true;
         }
-        if self.output_reg >= self.num_regs || !defined[usize::from(self.output_reg)] {
+        if self.outputs().iter().any(|&r| r >= self.num_regs || !defined[usize::from(r)]) {
             return Err(InvalidProgram("output register is never defined"));
         }
         Ok(())
@@ -1020,6 +1056,10 @@ mod tests {
             let (dag, root) = Dag::decode_ir(&ir).unwrap_or_else(|e| panic!("{name}={tag}: {e}"));
             let node = dag.nodes()[root.0 as usize];
             assert!(want(node), "{name}={tag} decoded as {node:?}");
+            let program = dag.compile(root).unwrap();
+            let gpu = gpu::encode_gpu(&program).unwrap();
+            let last = gpu::GPU_HEADER_WORDS + (program.insns().len() - 1) * gpu::GPU_INSN_WORDS;
+            assert_eq!(gpu.words()[last] as u8, tag, "{name} GPU wire tag");
         }
 
         let mut numbers: Vec<u8> = tags.iter().map(|&(_, tag)| tag).collect();

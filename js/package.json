@@ -50,6 +50,7 @@
     "host/expr.d.ts",
     "host/gl_native.js",
     "host/gl/programs.js",
+    "host/gl/expr_glsl.js",
     "host/gl/pan_cache.js",
     "host/gl/coverage.js",
     "host/gl/manifest_codec.js",

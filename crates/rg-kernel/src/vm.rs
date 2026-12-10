@@ -452,6 +452,8 @@ mod tests {
 
     /// Active-lane values: signed zeros, domain edges and nonfinites.
     const PALETTE: [f32; 10] = [-2.0, -0.0, 0.0, 1.0, 4.0, 100.0, 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    mod gpu;
+
     const LENS: [usize; 7] = [1, 3, 4, 5, 13, 255, 256];
     const STATES: [Summary; 3] = [Summary::AllValid, Summary::NoneValid, Summary::Mixed];
     type Lane = Option<f32>;
