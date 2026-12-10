@@ -1,7 +1,7 @@
 //! Typed commands in, typed events out.
 
 use cogzilla_tiff::CogIndex;
-use rg_core::{FetchId, FragToken, QueryId, SourceId};
+use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId};
 
 /// What a run table entry is. A probe loads TIFF headers only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +282,13 @@ pub enum Cmd {
         arena_bytes: usize,
         streaming_band_rows: u32,
     },
+    SetDecodePool {
+        workers: u8,
+        per_worker_bytes: usize,
+        slab_bytes: u32,
+        slabs: u16,
+        window_rows: u16,
+    },
     SetNativeGpuBudget(u64),
     SetGpuExpr(bool),
     /// GPU bytes the host renderer holds outside tiles (ramp LUT, drawable, ...).
@@ -407,6 +414,43 @@ pub enum Cmd {
     },
 
     // ---- host I/O ------------------------------------------------------------------
+    DecoderLost {
+        worker: u8,
+    },
+    RemoteResponse {
+        fetch: FetchId,
+        meta: rg_exec::ResponseMeta,
+    },
+    RemoteProgress {
+        fetch: FetchId,
+        cursor: u64,
+    },
+    RemoteBlock {
+        worker: u8,
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        end: rg_exec::BlockEnd,
+    },
+    RemoteCancelled {
+        worker: u8,
+        epoch: u32,
+        fetch: FetchId,
+        freed: u64,
+    },
+    ExternalFailed {
+        key: BlockKey,
+        generation: u32,
+    },
+    /// Bulk decoded rows supplied by a Rust host.
+    IngestRows {
+        worker: u8,
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        row_start: u32,
+        bytes: Vec<u8>,
+    },
     ResponseBegin {
         fetch: FetchId,
         status: u32,

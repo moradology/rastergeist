@@ -1,0 +1,16 @@
+[package]
+name = "rg-decode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rg-core.workspace = true
+rg-format.workspace = true
+rg-transport.workspace = true
+cogzilla-codec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true

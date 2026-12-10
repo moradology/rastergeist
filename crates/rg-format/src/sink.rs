@@ -3,6 +3,15 @@ use cogzilla_codec::Predictor;
 use crate::predictor::{undo_float_predictor, undo_horizontal_predictor};
 use crate::{BlockSpec, FormatError};
 
+/// Storage retained for decoded, predictor-reversed rows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SinkMode {
+    #[default]
+    Full,
+    /// At most this many rows can be outstanding before the producer must pause.
+    Window { rows: u32 },
+}
+
 /// Predictor reversal applied to each row as it completes.
 pub(crate) enum PredictorState {
     None,
@@ -43,6 +52,10 @@ impl DecodedBlock {
 /// through the monotone watermark.
 pub(crate) struct RowSink {
     buf: Vec<u8>,
+    mode: SinkMode,
+    /// Absolute byte offset represented by buf[0]. Reclaimed only when writing needs it.
+    base: usize,
+    acked: u32,
     stride: usize,
     height: u32,
     written: usize,
@@ -56,12 +69,24 @@ pub(crate) struct RowSink {
 }
 
 impl RowSink {
-    pub(crate) fn new(spec: BlockSpec, mut buf: Vec<u8>) -> Result<Self, FormatError> {
+    pub(crate) fn new(
+        spec: BlockSpec,
+        mut buf: Vec<u8>,
+        mode: SinkMode,
+    ) -> Result<Self, FormatError> {
         let total = spec.total_decoded_bytes()?;
         let stride = spec.row_stride_bytes()?;
-        buf.try_reserve_exact(total.saturating_sub(buf.len()))
+        let retained = match mode {
+            SinkMode::Full => total,
+            SinkMode::Window { rows: 0 } => return Err(FormatError::InvalidWindow),
+            SinkMode::Window { rows } => (rows.min(spec.height) as usize) * stride,
+        };
+        if matches!(mode, SinkMode::Window { .. }) && buf.capacity() > retained {
+            buf = Vec::new();
+        }
+        buf.try_reserve_exact(retained.saturating_sub(buf.len()))
             .map_err(|_| FormatError::BlockTooLarge)?;
-        buf.resize(total, 0);
+        buf.resize(retained, 0);
         let predictor = match spec.predictor {
             Predictor::None => PredictorState::None,
             Predictor::HorizontalInt => PredictorState::Horizontal,
@@ -80,6 +105,9 @@ impl RowSink {
         };
         Ok(Self {
             buf,
+            mode,
+            base: 0,
+            acked: 0,
             stride,
             height: spec.height,
             written: 0,
@@ -91,13 +119,17 @@ impl RowSink {
         })
     }
 
+    pub(crate) fn into_buffer(self) -> Vec<u8> {
+        self.buf
+    }
+
     pub(crate) fn spec(&self) -> BlockSpec {
         self.spec
     }
 
     /// Size of the whole decoded block in bytes.
     pub(crate) fn capacity(&self) -> usize {
-        self.buf.len()
+        self.height as usize * self.stride
     }
 
     pub(crate) fn written(&self) -> usize {
@@ -143,9 +175,41 @@ impl RowSink {
         self.limit - self.written
     }
 
-    /// The not yet written tail up to the horizon.
+    pub(crate) fn is_window(&self) -> bool {
+        matches!(self.mode, SinkMode::Window { .. })
+    }
+
+    pub(crate) fn exportable_rows(&self) -> std::ops::Range<u32> {
+        self.acked..self.watermark
+    }
+
+    pub(crate) fn ack_rows(&mut self, upto: u32) {
+        assert!(upto <= self.watermark, "acknowledged unpublished rows");
+        if self.is_window() {
+            self.acked = self.acked.max(upto);
+        }
+    }
+
+    /// At the final horizon codecs may still consume trailers without more output room.
+    pub(crate) fn window_full(&self) -> bool {
+        self.is_window()
+            && self.written < self.limit
+            && self.written - self.acked as usize * self.stride == self.buf.len()
+    }
+
+    /// Keep the addressable arc of the ring contiguous for the borrowed strip API.
+    /// A whole-window acknowledgement lets us rebase without moving any bytes.
+    /// Partial acknowledgements move the live suffix only when the writer reaches the end.
     pub(crate) fn spare(&mut self) -> &mut [u8] {
-        &mut self.buf[self.written..self.limit]
+        let mut pos = self.written - self.base;
+        let acked = self.acked as usize * self.stride;
+        if pos == self.buf.len() && acked > self.base {
+            self.buf.copy_within(acked - self.base..pos, 0);
+            self.base = acked;
+            pos = self.written - acked;
+        }
+        let end = self.buf.len().min(self.limit - self.base);
+        &mut self.buf[pos..end]
     }
 
     /// Move past `n` bytes written to `spare()` without publishing rows yet.
@@ -172,7 +236,8 @@ impl RowSink {
             let spec = self.spec;
             let spp = spec.samples_per_pixel as usize;
             let rows = self.watermark as usize * self.stride..completed as usize * self.stride;
-            let rows = self.buf[rows].chunks_exact_mut(self.stride);
+            let rows = self.buf[rows.start - self.base..rows.end - self.base]
+                .chunks_exact_mut(self.stride);
             match &mut self.predictor {
                 PredictorState::None => {}
                 PredictorState::Horizontal => {
@@ -207,7 +272,8 @@ impl RowSink {
     /// Everything written so far, if it is still exactly what the codec wrote.
     /// `None` when a predictor rewrites completed rows in place.
     pub(crate) fn raw_history(&self) -> Option<&[u8]> {
-        matches!(self.predictor, PredictorState::None).then(|| &self.buf[..self.written])
+        (!self.is_window() && matches!(self.predictor, PredictorState::None))
+            .then(|| &self.buf[..self.written])
     }
 
     /// LZ77-style copy within `raw_history`: repeat its last `len` bytes and
@@ -236,12 +302,20 @@ impl RowSink {
     }
 
     /// Validate that every row up to the horizon was decoded and hand it over.
-    pub(crate) fn finish(self) -> Result<DecodedBlock, FormatError> {
+    pub(crate) fn validate(&self) -> Result<(), FormatError> {
         if self.watermark < self.stop_row {
             return Err(FormatError::TruncatedBlock {
                 decoded_rows: self.watermark,
                 expected_rows: self.stop_row,
             });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<DecodedBlock, FormatError> {
+        self.validate()?;
+        if self.is_window() {
+            return Err(FormatError::InvalidWindow);
         }
         Ok(DecodedBlock {
             spec: self.spec,
@@ -254,7 +328,11 @@ impl RowSink {
 
     /// Borrow consecutive published rows.
     pub(crate) fn rows(&self, rows: std::ops::Range<u32>) -> &[u8] {
-        assert!(rows.end <= self.watermark);
-        &self.buf[rows.start as usize * self.stride..rows.end as usize * self.stride]
+        assert!(
+            rows.start >= self.acked && rows.start <= rows.end && rows.end <= self.watermark,
+            "rows outside the live decoded window"
+        );
+        &self.buf[rows.start as usize * self.stride - self.base
+            ..rows.end as usize * self.stride - self.base]
     }
 }

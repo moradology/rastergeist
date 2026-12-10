@@ -25,10 +25,13 @@ use rg_plan::{
 use thiserror::Error;
 
 mod blocks;
-use blocks::{
-    Arena, BlockExtent, BlockRows, BlockState, BlockStore, CachedBlock, Feed, Residency,
-    share_is_live,
-};
+pub mod decode_pool;
+mod remote;
+#[cfg(test)]
+mod remote_tests;
+use blocks::{Arena, BlockExtent, BlockRows, BlockState, BlockStore, CachedBlock, Feed, Residency};
+use decode_pool::DecodePool;
+pub use rg_decode::BlockEnd;
 mod cache;
 mod eval;
 mod planning;
@@ -83,6 +86,8 @@ use rg_transport::{
 
 #[derive(Debug, Error)]
 pub enum ExecError {
+    #[error("decode protocol: {0}")]
+    DecodeProtocol(&'static str),
     #[error("expression input count does not match the supplied bindings")]
     InvalidInputs,
     #[error("source {0:?} was replaced during the query")]
@@ -188,6 +193,8 @@ pub struct QueryStats {
     pub native: NativeStats,
     pub bytes_ingested_metadata: u64,
     pub bytes_ingested_blocks: u64,
+    /// Late or duplicate row transfers ignored during this query.
+    pub stale_strips: u64,
     pub total_planned_block_bytes: u64,
     /// Block bytes ingested when the *first* output fragment was emitted.
     pub first_emit_at_block_bytes: Option<u64>,
@@ -240,6 +247,27 @@ pub struct Timeline {
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
 #[derive(Debug)]
 pub enum Action {
+    DecodeFetch {
+        id: FetchId,
+        worker: u8,
+        epoch: u32,
+        desc: Vec<u8>,
+        tables: Vec<(SourceId, u16, Vec<u8>)>,
+    },
+    ExtendDecode {
+        worker: u8,
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        stop_row: u32,
+    },
+    ExternalDecode {
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        spec: rg_format::BlockSpec,
+        bytes: Vec<u8>,
+    },
     Fetch {
         id: FetchId,
         source: SourceId,
@@ -302,6 +330,10 @@ pub use rg_transport::ResponseMeta;
 
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
+    decode_pool: DecodePool,
+    epoch: u32,
+    external_jpeg: bool,
+    jpeg_fallback: BTreeSet<(SourceId, u16)>,
     cfg: Config,
     network: rg_transport::Network,
     link: LinkPolicy,
@@ -363,6 +395,10 @@ impl Engine {
         let mut residency = ResidencyLedger::default();
         residency.set_paged(cfg.paged_native, cfg.page_size);
         Self {
+            decode_pool: DecodePool::default(),
+            epoch: remote::next_epoch(),
+            external_jpeg: false,
+            jpeg_fallback: BTreeSet::new(),
             cfg,
             network: rg_transport::Network::default(),
             link: LinkPolicy::Adaptive,
@@ -408,8 +444,36 @@ impl Engine {
     }
 
     pub fn set_budget(&mut self, arena_bytes: usize, streaming_band_rows: u32) {
+        let _ = self.try_set_budget(arena_bytes, streaming_band_rows);
+    }
+
+    /// A pool resize is atomic: reject a total below the current worker
+    /// partition and pinned planner bytes without changing either ledger.
+    pub fn try_set_budget(
+        &mut self,
+        arena_bytes: usize,
+        streaming_band_rows: u32,
+    ) -> Result<(), ExecError> {
+        let capacity = self.decode_pool.capacity();
+        let planner = arena_bytes
+            .checked_sub(capacity)
+            .ok_or(ExecError::DecodeProtocol(
+                "budget smaller than worker partition",
+            ))?;
+        if capacity != 0
+            && planner < self.arena.used()
+            && !self.evict_for(
+                self.arena.budget().saturating_sub(planner),
+                usize::MAX,
+                &BTreeSet::new(),
+            )
+        {
+            return Err(ExecError::DecodeProtocol(
+                "budget smaller than live reservations",
+            ));
+        }
         self.cfg.arena_bytes = arena_bytes;
-        self.arena.set_budget(arena_bytes);
+        self.arena.set_budget(planner);
         self.cfg.streaming_band_rows = streaming_band_rows.max(1);
         let empty = BTreeSet::new();
         if !self.evict_for(0, usize::MAX, &empty) {
@@ -423,6 +487,7 @@ impl Engine {
                 );
             }
         }
+        Ok(())
     }
 
     /// Host monotonic clock in milliseconds. Stamps `QueryStats::timeline`; the engine
@@ -717,6 +782,11 @@ impl Engine {
     /// block's `StreamBlockDecoder::push_bytes` and gap bytes are discarded in O(1).
     /// Blocks complete and advance row watermarks *mid-response* while later blocks are still in flight.
     pub fn ingest_bytes(&mut self, id: FetchId, chunk: &[u8]) -> Result<(), ExecError> {
+        if self.decode_pool.is_active(id) {
+            return Err(ExecError::DecodeProtocol(
+                "compressed bytes sent to remote destination",
+            ));
+        }
         self.network.ingest(id, chunk.len());
         if self.fetches.get(&id).is_some_and(Fetch::is_metadata) {
             let ingest = self
@@ -748,6 +818,9 @@ impl Engine {
             return;
         };
         let error = match result {
+            Ok(()) if self.decode_pool.unfinished(id) => Some(ExecError::DecodeProtocol(
+                "remote end before block completion",
+            )),
             Err(msg) => Some(ExecError::FetchFailed(id, msg)),
             Ok(()) => fetch
                 .end_error()
@@ -759,10 +832,12 @@ impl Engine {
             {
                 q.fail(err);
             }
-            // Also retires the network sample as unsuccessful.
-            self.discard_fetch(id, false);
+            // An error EOF need not mean the worker disposed its decoders.
+            // Keep their credit until a cancellation acknowledgement arrives.
+            self.discard_fetch(id, self.decode_pool.is_active(id));
             return;
         }
+        self.decode_pool.finish(id);
         // Only complete bodies feed the per-origin bandwidth estimate.
         self.network.end(id, true);
         // ingest_bytes finalized each decoder exactly at its block boundary.
@@ -827,8 +902,9 @@ impl Engine {
     /// band strip must be acknowledged when the host consumes the record.
     pub fn poll_held(&mut self, budget: WorkBudget) -> Action {
         let action = self.poll_inner(budget);
-        if let Action::Fetch { id, .. } = &action {
+        if let Action::Fetch { id, .. } | Action::DecodeFetch { id, .. } = &action {
             self.fetches.mark_issued(*id);
+            self.decode_pool.issued(*id);
         }
         action
     }
@@ -1035,6 +1111,7 @@ impl Engine {
             .and_then(|q| q.phase.run())
             .is_some_and(RunState::is_done);
         if is_done
+            && !self.decode_pool.outstanding()
             && self.planned_ranges.is_empty()
             && self.fetches.values().all(Fetch::is_background)
         {
@@ -1154,10 +1231,7 @@ impl Engine {
         }
         self.preempt_drain_for(span.source);
         let drain_policy = self.initial_drain_policy(span.source);
-        let id = self.alloc_fetch_id();
-        let q = self.query.as_mut().unwrap();
-        q.stats.http_block_fetches += 1;
-        q.warmup = Warmup::Warm;
+        let id = FetchId(self.next_fetch_id);
         let blocks = &self.blocks;
         let mut fetch = Fetch::blocks(
             span.source,
@@ -1167,19 +1241,41 @@ impl Engine {
             drain_policy,
         )
         .with_generations(|key| blocks.get(key).map_or(0, |cb| cb.generation));
+        let remote = match self.remote_action(id, &fetch) {
+            Some(Err(_)) => {
+                self.planned_ranges.insert(
+                    index,
+                    CoalescedRange {
+                        source: fetch.source,
+                        start: fetch.range.start,
+                        end: fetch.range.end,
+                        blocks: fetch.shares().iter().map(|s| s.block).collect(),
+                    },
+                );
+                return None;
+            }
+            action => action.and_then(Result::ok),
+        };
+        self.next_fetch_id += 1;
+        let q = self.query.as_mut().unwrap();
+        q.stats.http_block_fetches += 1;
+        q.warmup = Warmup::Warm;
         if head_start.is_some() {
             self.fetches.clear_head_start();
             fetch.phase = FetchPhase::AwaitingHeaders { head_start };
         } else {
             self.fetches.spend_head_start();
         }
+        if remote.is_none() {
+            self.prepare_external(&fetch);
+        }
         self.fetches.insert(id, fetch);
-        Some(Action::Fetch {
+        remote.or(Some(Action::Fetch {
             id,
             source: span.source,
             offset: span.start,
             len,
-        })
+        }))
     }
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {

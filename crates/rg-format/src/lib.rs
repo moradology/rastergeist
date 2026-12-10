@@ -6,10 +6,10 @@ mod cog;
 mod predictor;
 mod sink;
 
-pub use codec::StreamBlockDecoder;
+pub use codec::{JpegInfo, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables};
 pub use cog::{BlockSpec, SparseCogParser, block_byte_range, tile_block_index};
 pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
-pub use sink::DecodedBlock;
+pub use sink::{DecodedBlock, SinkMode};
 
 use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;
@@ -32,6 +32,10 @@ pub enum FormatError {
     Deflate(#[from] flate2::DecompressError),
     #[error("TIFF block dimensions exceed available memory")]
     BlockTooLarge,
+    #[error("invalid row window for this codec or operation")]
+    InvalidWindow,
+    #[error("JPEG exceeds the decode worker scratch reservation")]
+    JpegNeedsLocal,
     #[error("decoder cannot continue after an invalid block")]
     FailedBlock,
     #[error("invalid TIFF LZW stream: {0}")]
@@ -53,6 +57,20 @@ pub enum FormatError {
         decoded_rows: u32,
         expected_rows: u32,
     },
+}
+
+impl FormatError {
+    /// The frame's history requirement and the configured ceiling, when admission
+    /// must be retried on a decoder with a larger memory budget.
+    pub fn exceeded_zstd_window(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::ZstdDecode(ruzstd::decoding::errors::FrameDecoderError::WindowSizeTooBig {
+                requested,
+                max,
+            }) => Some((*requested, *max)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

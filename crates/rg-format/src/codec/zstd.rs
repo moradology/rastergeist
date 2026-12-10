@@ -25,7 +25,16 @@ struct FrameState {
 #[derive(Clone, Copy)]
 enum Unit {
     BlockHeader,
-    Raw { remaining: usize, last: bool },
+    Raw {
+        remaining: usize,
+        last: bool,
+    },
+    // Unpublished output still lives in ruzstd's history, independent of the row sink.
+    Drain {
+        offset: usize,
+        remaining: usize,
+        last: bool,
+    },
     Checksum,
 }
 
@@ -209,18 +218,52 @@ impl FrameState {
         }
         // Store only up to the row horizon: bytes past it are never copied or un-predicted.
         let keep = new_len.min(sink.horizon_room());
-        let dst = &mut sink.spare()[..keep];
-        // The retained history may end in either half of the ring.
-        let right = &right[retained.saturating_sub(left.len())..];
-        let left = &left[retained.min(left.len())..];
-        let (head, tail) = dst.split_at_mut(left.len().min(keep));
-        head.copy_from_slice(&left[..head.len()]);
-        tail.copy_from_slice(&right[..tail.len()]);
-        if let Some(checksum) = &mut self.checksum {
-            checksum.write(dst);
+        self.unit = Unit::Drain {
+            offset: retained,
+            remaining: keep,
+            last: header.last,
+        };
+        self.drain(decoder, sink)
+    }
+
+    fn drain(
+        &mut self,
+        decoder: &mut FrameDecoder,
+        sink: &mut RowSink,
+    ) -> Result<bool, FormatError> {
+        let Unit::Drain {
+            mut offset,
+            mut remaining,
+            last,
+        } = self.unit
+        else {
+            unreachable!()
+        };
+        let (left, right) = decoder.buffered_output();
+        while remaining != 0 {
+            let dst = sink.spare();
+            if dst.is_empty() {
+                self.unit = Unit::Drain {
+                    offset,
+                    remaining,
+                    last,
+                };
+                return Ok(false);
+            }
+            let n = remaining.min(dst.len());
+            let dst = &mut dst[..n];
+            let suffix = &left[offset.min(left.len())..];
+            let (head, tail) = dst.split_at_mut(n.min(suffix.len()));
+            head.copy_from_slice(&suffix[..head.len()]);
+            let start = offset.saturating_sub(left.len());
+            tail.copy_from_slice(&right[start..start + tail.len()]);
+            if let Some(checksum) = &mut self.checksum {
+                checksum.write(dst);
+            }
+            sink.commit(n)?;
+            offset += n;
+            remaining -= n;
         }
-        // ruzstd matches against its own history, so rows may now be reversed in place.
-        sink.commit(keep)?;
         decoder
             .collect_to_writer(std::io::sink())
             .map_err(|_| FormatError::Zstd("failed to discard published output"))?;
@@ -229,7 +272,7 @@ impl FrameState {
         if sink.past_horizon() {
             return Ok(false);
         }
-        if !header.last {
+        if !last {
             self.unit = Unit::BlockHeader;
             return Ok(false);
         }
@@ -247,6 +290,7 @@ pub(super) struct ZstdDecoder {
     // Only a split header, block, or checksum is staged. Whole units are borrowed.
     pending: Vec<u8>,
     saw_frame: bool,
+    pub(super) window_limit: u64,
     /// Bytes ruzstd regenerated (raw, RLE and executed sequences). With a short row
     /// horizon this stops at the horizon, even inside a single block.
     pub(super) regenerated: usize,
@@ -259,8 +303,19 @@ impl ZstdDecoder {
             phase: Phase::Header,
             pending: Vec::new(),
             saw_frame: false,
+            window_limit: DEFAULT_MAX_WINDOW_SIZE,
             regenerated: 0,
         }
+    }
+
+    /// A compressed block may already have been cut at the short horizon by ruzstd
+    /// while a small output ring is still draining the preceding rows. Extending it
+    /// now would skip the discarded suffix, exactly as for an already stopped sink.
+    pub(super) fn cut_at_horizon(&self, sink: &RowSink) -> bool {
+        sink.is_short()
+            && matches!(&self.phase, Phase::Frame(FrameState {
+            unit: Unit::Drain { remaining, .. }, ..
+        }) if *remaining == sink.horizon_room())
     }
 
     // Parse the next item, or report the prefix needed to make progress. This
@@ -277,7 +332,9 @@ impl ZstdDecoder {
                     Some(&bytes) => Parsed::Done(Item::Checksum(u32::from_le_bytes(bytes)), 4),
                     None => Parsed::Need(4),
                 }),
-                Unit::Raw { .. } => Err(FormatError::Zstd("unexpected payload")),
+                Unit::Raw { .. } | Unit::Drain { .. } => {
+                    Err(FormatError::Zstd("unexpected payload"))
+                }
             },
             Phase::Skip(_) => Err(FormatError::Zstd("unexpected payload")),
         }
@@ -337,9 +394,13 @@ impl ZstdDecoder {
         } else {
             DEFAULT_MAX_WINDOW_SIZE
         };
-        self.frame.set_max_window_size(limit);
-        self.frame
-            .reset_with_reserve(bytes, remaining.min(1024 * 1024))?;
+        self.frame.set_max_window_size(limit.min(self.window_limit));
+        self.frame.reset_with_reserve(
+            bytes,
+            remaining
+                .min(1024 * 1024)
+                .min(usize::try_from(self.window_limit).unwrap_or(usize::MAX)),
+        )?;
         let end = if has_content_size {
             let size = self.frame.content_size();
             if size > remaining as u64 {
@@ -392,13 +453,31 @@ impl ZstdDecoder {
     }
 }
 
-impl BlockCodec for ZstdDecoder {
-    // Only further frames, skippable ones included, may follow a frame.
-    const TRAILING: Trailing = Trailing::Reject;
-
-    fn push(&mut self, mut input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
-        // A short horizon ends decoding at the first byte past it.
-        while !input.is_empty() && !sink.past_horizon() {
+impl ZstdDecoder {
+    pub(super) fn push_partial(
+        &mut self,
+        mut input: &[u8],
+        sink: &mut RowSink,
+    ) -> Result<usize, FormatError> {
+        let len = input.len();
+        loop {
+            if sink.past_horizon() {
+                return Ok(len);
+            }
+            if sink.window_full() {
+                break;
+            }
+            if let Phase::Frame(state) = &mut self.phase
+                && matches!(state.unit, Unit::Drain { .. })
+            {
+                if state.drain(&mut self.frame, sink)? {
+                    self.phase = Phase::Header;
+                }
+                continue;
+            }
+            if input.is_empty() {
+                break;
+            }
             let used = match &mut self.phase {
                 Phase::Skip(remaining) => {
                     let skip = (*remaining).min(input.len());
@@ -411,7 +490,7 @@ impl BlockCodec for ZstdDecoder {
                 Phase::Frame(state) => match state.unit {
                     Unit::Raw { remaining, last } => {
                         // Copy raw payload only up to the row horizon.
-                        let n = remaining.min(input.len()).min(sink.horizon_room());
+                        let n = remaining.min(input.len()).min(sink.spare().len());
                         let header = BlockHeader {
                             kind: BlockKind::Raw,
                             size: n,
@@ -434,11 +513,22 @@ impl BlockCodec for ZstdDecoder {
                         }
                         n
                     }
+                    Unit::Drain { .. } => unreachable!(),
                     Unit::BlockHeader | Unit::Checksum => self.push_item(input, sink)?,
                 },
                 Phase::Header => self.push_item(input, sink)?,
             };
             input = &input[used..];
+        }
+        Ok(len - input.len())
+    }
+}
+
+impl BlockCodec for ZstdDecoder {
+    const TRAILING: Trailing = Trailing::Reject;
+    fn push(&mut self, input: &[u8], sink: &mut RowSink) -> Result<(), FormatError> {
+        if self.push_partial(input, sink)? != input.len() {
+            return Err(FormatError::InvalidWindow);
         }
         Ok(())
     }

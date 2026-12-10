@@ -1,7 +1,7 @@
 //! Physical range ownership across query generations.
 use super::{
     Action, ActiveQuery, Analytics, BlockKey, Engine, ExecError, FetchId, Histogram, QueryId,
-    QueryPhase, Residency, TileAnalytics, share_is_live,
+    QueryPhase, Residency, TileAnalytics,
 };
 use rg_transport::FetchOwner;
 use std::collections::BTreeSet;
@@ -264,6 +264,7 @@ impl Engine {
 
     /// Hard cancel, including detached streams still draining after query completion.
     pub fn cancel_active(&mut self) {
+        self.epoch = crate::remote::next_epoch();
         self.finish_query(QueryExit::Cancelled);
     }
 
@@ -292,7 +293,7 @@ impl Engine {
         // These GETs have no network progress and no host controller to cancel.
         let mut queued = Vec::new();
         self.pending_actions.retain(|action| match action {
-            Action::Fetch { id, .. } => {
+            Action::Fetch { id, .. } | Action::DecodeFetch { id, .. } => {
                 queued.push(*id);
                 false
             }
@@ -305,8 +306,22 @@ impl Engine {
 
     pub(super) fn discard_fetch(&mut self, id: FetchId, cancel: bool) {
         self.network.end(id, false);
+        let queued = self
+            .pending_actions
+            .iter()
+            .any(|a| matches!(a,Action::DecodeFetch{id:i,..} if *i==id));
+        if queued {
+            self.pending_actions
+                .retain(|a| !matches!(a,Action::DecodeFetch{id:i,..} if *i==id));
+        }
+        let cancel = cancel && !queued;
         // Removing the fetch also drops its drain election and dispatch gate.
         if let Some(fetch) = self.fetches.remove(&id) {
+            if cancel {
+                self.decode_pool.cancel(id);
+            } else {
+                self.decode_pool.withdraw(id);
+            }
             for share in fetch.pending_shares() {
                 // A finished key may already have been evicted and fetched again.
                 self.forget_block(share.block.key);
@@ -338,16 +353,16 @@ impl Engine {
     }
 
     pub(super) fn reconcile_ranges(&mut self) {
-        if let Some(run) = self.query.as_ref().and_then(|q| q.phase.run()) {
+        if self.query.as_ref().and_then(|q| q.phase.run()).is_some() {
             // Background tails a block of this plan still needs are reclaimed.
             let claims: Vec<_> = self
                 .fetches
                 .iter()
                 .filter(|(_, f)| f.is_background())
-                .map(|(&id, f)| (id, f.live_end(|key| share_is_live(Some(run), key))))
+                .map(|(&id, _)| id)
                 .collect();
-            for (id, end) in claims {
-                self.fetches.reassign(id, end);
+            for id in claims {
+                self.reassign_fetch(id);
             }
         }
         self.limit_detached();

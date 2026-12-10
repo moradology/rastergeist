@@ -1537,3 +1537,267 @@ fn rejected_held_native_view_preserves_delivered_mailboxes() {
     assert_eq!(s.eval_lane(first, &[7]), Some(lane));
     assert_eq!(s.poll(WorkBudget::UNLIMITED), PollRecord::idle());
 }
+
+#[test]
+fn decode_protocol_round_trips_records_and_strictly_frames_commands() {
+    use rg_core::BlockKey;
+    use rg_exec::{BlockEnd, ResponseMeta};
+    let key = BlockKey {
+        source: SourceId(0x1234),
+        ifd: 513,
+        block_idx: 9999,
+    };
+    let id = FetchId((1 << 48) + 23);
+    let meta = ResponseMeta {
+        status: 206,
+        content_range_start: Some(0),
+        content_range_end_inclusive: Some(u64::MAX),
+        content_length: None,
+        validator: Some("é-tag".into()),
+    };
+    let commands = [
+        (
+            51,
+            Cmd::SetDecodePool {
+                workers: 4,
+                per_worker_bytes: 1234567,
+                slab_bytes: 65536,
+                slabs: 1,
+                window_rows: 17,
+            },
+        ),
+        (52, Cmd::DecoderLost { worker: 2 }),
+        (53, Cmd::RemoteResponse { fetch: id, meta }),
+        (
+            54,
+            Cmd::RemoteProgress {
+                fetch: id,
+                cursor: 1 << 52,
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::Stopped { rows: 55 },
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::Settled { rows: 0 },
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::Failed,
+            },
+        ),
+        (
+            55,
+            Cmd::RemoteBlock {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                end: BlockEnd::NeedsLocal,
+            },
+        ),
+        (
+            56,
+            Cmd::RemoteCancelled {
+                worker: 2,
+                epoch: 3,
+                fetch: id,
+                freed: 1 << 40,
+            },
+        ),
+        (57, Cmd::ExternalFailed { key, generation: 9 }),
+    ];
+    for (tag, cmd) in commands {
+        let bytes = encode_cmd(&cmd);
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), tag);
+        let decoded = decode_cmd(&bytes).unwrap();
+        assert_eq!(format!("{decoded:?}"), format!("{cmd:?}"));
+        for n in 0..bytes.len() {
+            assert!(decode_cmd(&bytes[..n]).is_err());
+        }
+        assert!(decode_cmd(&[bytes.as_slice(), &[0]].concat()).is_err());
+    }
+    let bad_worker = [52u32.to_le_bytes(), 256u32.to_le_bytes()].concat();
+    assert!(decode_cmd(&bad_worker).is_err());
+
+    for (tag, payload) in [
+        (
+            PollTag::DecodeFetch,
+            Payload::DecodeFetch {
+                worker: 1,
+                epoch: 6,
+                id: id.0,
+                len: 93,
+            },
+        ),
+        (
+            PollTag::ExtendDecode,
+            Payload::ExtendDecode {
+                worker: 2,
+                epoch: 3,
+                key,
+                generation: 9,
+                stop_row: 777,
+            },
+        ),
+        (
+            PollTag::ExternalDecode,
+            Payload::ExternalDecode {
+                epoch: 3,
+                key,
+                generation: 9,
+                len: 1 << 40,
+            },
+        ),
+    ] {
+        let record = PollRecord {
+            tag,
+            query: 19,
+            payload,
+        };
+        let bytes = record.encode();
+        assert_eq!(PollRecord::decode(&bytes).unwrap(), (record, bytes.len()));
+    }
+}
+
+#[test]
+fn session_decode_attachment_survives_peeks_and_worker_loss_replays_to_done() {
+    let file = cog_bytes();
+    let mut s = session();
+    register(&mut s, 1, &file);
+    let configure = Cmd::SetDecodePool {
+        workers: 1,
+        per_worker_bytes: 2 << 20,
+        slab_bytes: 65536,
+        slabs: 1,
+        window_rows: 2,
+    };
+    assert!(
+        s.command(decode_cmd(&encode_cmd(&configure)).unwrap())
+            .is_empty()
+    );
+    let (q, events) = submit(&mut s, viewport(&[1]));
+    let mut ledger = Ledger::default();
+    ledger.events(&events);
+    let mut host = Host::new(file);
+    let mut rng = Rng(12345);
+    let mut dispatched = false;
+    for _ in 0..10_000 {
+        let len = s.peek_len(WorkBudget::UNLIMITED);
+        assert_eq!(s.peek_len(WorkBudget(0)), len);
+        assert!(s.take_decode_attachment().is_none());
+        let rec = host.step(&mut s, &mut ledger, &mut rng, u64::MAX);
+        if let Payload::DecodeFetch { worker, len, .. } = rec.payload {
+            assert!(!dispatched);
+            let Some(DecodeAttachment::Descriptor { bytes, tables }) = s.take_decode_attachment()
+            else {
+                panic!("missing descriptor")
+            };
+            assert_eq!(&bytes[..4], b"RGFD");
+            assert_eq!(bytes.len() as u64, len);
+            assert!(tables.is_empty());
+            assert!(s.take_decode_attachment().is_none());
+            assert!(s.command(Cmd::DecoderLost { worker }).is_empty());
+            dispatched = true;
+        }
+        if rec.tag == PollTag::Done {
+            break;
+        }
+    }
+    assert!(dispatched);
+    assert_eq!(s.outcome(q), Some(Outcome::Done));
+}
+
+#[test]
+fn cancelled_held_external_decode_discards_its_spliced_attachment() {
+    let file = cog_bytes();
+    for cancelled in [false, true] {
+        let mut index = parse_cog(&file).unwrap();
+        let ifd = &mut std::sync::Arc::make_mut(&mut index.ifds)[0];
+        ifd.compression = TiffCompression::Jpeg;
+        ifd.predictor = rg_format::TiffPredictor::None;
+        ifd.sample_type = rg_core::SampleType::Uint8;
+        let mut s = session();
+        s.set_external_jpeg(true);
+        s.command(Cmd::RegisterSource {
+            source: SourceId(1),
+            index: Box::new(index),
+        });
+        submit(
+            &mut s,
+            Submit::SingleBand {
+                source: 1,
+                ifd: 0,
+                band: 0,
+                window: [0, 0, 16, 16],
+                vmin: 0.,
+                vmax: 255.,
+                ramp: 0,
+            },
+        );
+        // The fake JPEG need only reach the compressed-data mailbox. Cancel it
+        // before either the external decoder or its fallback consumes the bytes.
+        let mut dispatched = false;
+        for _ in 0..100 {
+            s.peek_len(WorkBudget::UNLIMITED);
+            if dispatched {
+                if cancelled {
+                    s.command(Cmd::CancelActive);
+                    assert_ne!(s.poll(WorkBudget::UNLIMITED).tag, PollTag::ExternalDecode);
+                    assert!(s.take_decode_attachment().is_none());
+                } else {
+                    assert_eq!(s.poll(WorkBudget::UNLIMITED).tag, PollTag::ExternalDecode);
+                    assert!(matches!(
+                        s.take_decode_attachment(),
+                        Some(DecodeAttachment::Jpeg { .. })
+                    ));
+                }
+                break;
+            }
+            let r = s.poll(WorkBudget::UNLIMITED);
+            if let Payload::Fetch {
+                id, offset, len, ..
+            } = r.payload
+            {
+                let fetch = FetchId(id);
+                assert!(
+                    s.command(Cmd::ResponseBegin {
+                        fetch,
+                        status: 206,
+                        range_start: Some(offset)
+                    })
+                    .is_empty()
+                );
+                assert!(
+                    s.command(Cmd::IngestBytes {
+                        fetch,
+                        bytes: file[offset as usize..(offset + len) as usize].to_vec()
+                    })
+                    .is_empty()
+                );
+                assert!(s.command(Cmd::FetchEnd { fetch, ok: true }).is_empty());
+                dispatched = true;
+            }
+        }
+        assert!(dispatched);
+    }
+}

@@ -1055,6 +1055,30 @@ impl Engine {
             // max(existing, new) rows. One that already stopped short is replaced at
             // admission.
             for (key, pb) in &run.plan.blocks {
+                if let Some(cb) = self.blocks.get_mut(key)
+                    && let BlockState::Remote {
+                        worker,
+                        stop_row,
+                        dest,
+                        ..
+                    } = &mut cb.state
+                {
+                    let wanted = if self.cfg.early_stop {
+                        pb.needed_rows
+                    } else {
+                        dest.height
+                    };
+                    if wanted > *stop_row {
+                        *stop_row = wanted;
+                        self.pending_actions.push_back(Action::ExtendDecode {
+                            worker: *worker,
+                            epoch: self.epoch,
+                            key: *key,
+                            generation: cb.generation,
+                            stop_row: wanted,
+                        });
+                    }
+                }
                 if let Some(BlockState::Decoding { decoder, .. }) =
                     self.blocks.get_mut(key).map(|cb| &mut cb.state)
                     && !decoder.extend_stop_row(self.cfg.early_stop.then_some(pb.needed_rows))

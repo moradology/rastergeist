@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rg_core::{FetchId, FragToken, QueryId, SourceId, WorkBudget};
+use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId, WorkBudget};
 use rg_exec::{
     Action, Config, DrainPolicy, Engine, NetworkCost, QueryStats, ResponseMeta, StripData,
     Transport,
@@ -115,9 +115,26 @@ impl Frag {
     }
 }
 
+/// Owned bulk data transferred alongside a decode poll record.
+#[derive(Debug)]
+pub enum DecodeAttachment {
+    Descriptor {
+        bytes: Vec<u8>,
+        tables: Vec<(SourceId, u16, Vec<u8>)>,
+    },
+    Jpeg {
+        epoch: u32,
+        key: BlockKey,
+        generation: u32,
+        bytes: Vec<u8>,
+        spec: rg_format::BlockSpec,
+    },
+}
+
 /// The pure-Rust driver of an [`Engine`].
 pub struct Session {
     engine: Engine,
+    decode_attachment: Option<DecodeAttachment>,
     runs: BTreeMap<QueryId, RunRecord>,
     /// The one `Running` run, if any. It is always the engine's active query.
     active: Option<QueryId>,
@@ -165,6 +182,7 @@ impl Session {
                 engine.set_first_query_id(first_query);
                 engine
             },
+            decode_attachment: None,
             runs: BTreeMap::new(),
             active: None,
             frags: BTreeMap::new(),
@@ -336,14 +354,50 @@ impl Session {
 
     // ---- commands --------------------------------------------------------------------
 
+    /// Enable external JPEG jobs for a Rust host that can consume decode attachments.
+    pub fn set_external_jpeg(&mut self, enabled: bool) {
+        self.engine.set_external_jpeg(enabled);
+    }
+
     /// Apply one command and return the events it caused.
     pub fn command(&mut self, cmd: Cmd) -> Vec<Event> {
+        let events = self.apply_command(cmd);
+        // A command can cancel an external job while peek_len still owns its blob.
+        if let Some(DecodeAttachment::Jpeg {
+            epoch,
+            key,
+            generation,
+            ..
+        }) = self.decode_attachment
+            && !self.engine.external_pending(key, generation, epoch)
+        {
+            self.discard_external_attachment();
+        }
+        events
+    }
+
+    fn discard_external_attachment(&mut self) {
+        self.decode_attachment = None;
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|r| r.tag == PollTag::ExternalDecode)
+        {
+            self.held = None;
+        }
+    }
+
+    fn apply_command(&mut self, cmd: Cmd) -> Vec<Event> {
         let rejected = |error: String| vec![Event::Rejected { error }];
         match cmd {
             Cmd::SetBudget {
                 arena_bytes,
                 streaming_band_rows,
-            } => self.engine.set_budget(arena_bytes, streaming_band_rows),
+            } => {
+                if let Err(e) = self.engine.try_set_budget(arena_bytes, streaming_band_rows) {
+                    return rejected(e.to_string());
+                }
+            }
             Cmd::SetNativeGpuBudget(bytes) => self.engine.set_native_gpu_budget(bytes),
             Cmd::SetNativeFixedGpuBytes(bytes) => self.engine.set_native_fixed_gpu_bytes(bytes),
             Cmd::SetNativeResidencyCap(bytes) => self.engine.set_native_residency_cap(bytes),
@@ -560,6 +614,84 @@ impl Session {
                     return rejected(e.to_string());
                 }
             }
+            Cmd::SetDecodePool {
+                workers,
+                per_worker_bytes,
+                slab_bytes,
+                slabs,
+                window_rows,
+            } => {
+                if let Err(e) = self.engine.set_decode_pool(
+                    workers,
+                    per_worker_bytes,
+                    slab_bytes,
+                    slabs,
+                    window_rows,
+                ) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::DecoderLost { worker } => {
+                self.engine.decoder_lost(worker);
+                if self.held.as_ref().is_some_and(|r| matches!(r.payload, Payload::DecodeFetch { worker: w, .. } | Payload::ExtendDecode {worker: w, ..} if w == worker)) {
+                    self.held = None;
+                    self.decode_attachment = None;
+                }
+            }
+            Cmd::RemoteResponse { fetch, meta } => {
+                if let Err(e) = self.engine.remote_response(fetch, &meta) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::RemoteProgress { fetch, cursor } => {
+                if let Err(e) = self.engine.remote_progress(fetch, cursor) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::RemoteBlock {
+                worker,
+                epoch,
+                key,
+                generation,
+                end,
+            } => {
+                if let Err(e) = self
+                    .engine
+                    .remote_block_event(worker, epoch, key, generation, end)
+                {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::RemoteCancelled {
+                worker,
+                epoch,
+                fetch,
+                freed,
+            } => self.engine.remote_cancelled(worker, epoch, fetch, freed),
+            Cmd::ExternalFailed { key, generation } => {
+                if matches!(self.decode_attachment, Some(DecodeAttachment::Jpeg { key: k, generation: g, .. }) if key == k && generation == g)
+                {
+                    self.discard_external_attachment();
+                }
+                if let Err(e) = self.engine.external_failed(key, generation) {
+                    return rejected(e.to_string());
+                }
+            }
+            Cmd::IngestRows {
+                worker,
+                epoch,
+                key,
+                generation,
+                row_start,
+                bytes,
+            } => {
+                if let Err(e) = self
+                    .engine
+                    .ingest_rows(worker, epoch, key, generation, row_start, &bytes)
+                {
+                    return rejected(e.to_string());
+                }
+            }
             Cmd::IngestBytes { fetch, bytes } => {
                 if let Err(e) = self.engine.ingest_bytes(fetch, &bytes) {
                     return rejected(e.to_string());
@@ -682,6 +814,7 @@ impl Session {
     /// is dropped here so that no query ever reports two terminals. The drop spends this
     /// poll: a `Yield` is returned instead of polling again with a fresh full budget.
     fn advance(&mut self, budget: WorkBudget) -> PollRecord {
+        self.decode_attachment = None;
         let action = self.engine.poll_held(budget);
         let gpu_layer = matches!(action, Action::GpuLayer(_));
         match action {
@@ -706,6 +839,72 @@ impl Session {
                 tag: PollTag::Yield,
                 query: self.query_hint(),
                 payload: Payload::None,
+            },
+            Action::DecodeFetch {
+                id,
+                worker,
+                epoch,
+                desc,
+                tables,
+            } => {
+                let len = desc.len() as u64;
+                self.decode_attachment = Some(DecodeAttachment::Descriptor {
+                    bytes: desc,
+                    tables,
+                });
+                PollRecord {
+                    tag: PollTag::DecodeFetch,
+                    query: self.query_hint(),
+                    payload: Payload::DecodeFetch {
+                        worker,
+                        epoch,
+                        id: id.0,
+                        len,
+                    },
+                }
+            }
+            Action::ExternalDecode {
+                epoch,
+                key,
+                generation,
+                spec,
+                bytes,
+            } => {
+                let len = bytes.len() as u64;
+                self.decode_attachment = Some(DecodeAttachment::Jpeg {
+                    epoch,
+                    key,
+                    generation,
+                    bytes,
+                    spec,
+                });
+                PollRecord {
+                    tag: PollTag::ExternalDecode,
+                    query: self.query_hint(),
+                    payload: Payload::ExternalDecode {
+                        epoch,
+                        key,
+                        generation,
+                        len,
+                    },
+                }
+            }
+            Action::ExtendDecode {
+                worker,
+                epoch,
+                key,
+                generation,
+                stop_row,
+            } => PollRecord {
+                tag: PollTag::ExtendDecode,
+                query: self.query_hint(),
+                payload: Payload::ExtendDecode {
+                    worker,
+                    epoch,
+                    key,
+                    generation,
+                    stop_row,
+                },
             },
             Action::Fetch {
                 id,
@@ -880,6 +1079,15 @@ impl Session {
     }
 
     // ---- buffers owned by the session -----------------------------------------------
+
+    /// Take the attachment of the last delivered decode record before polling or peeking
+    /// another record. A peek alone does not transfer ownership.
+    pub fn take_decode_attachment(&mut self) -> Option<DecodeAttachment> {
+        if self.held.is_some() {
+            return None;
+        }
+        self.decode_attachment.take()
+    }
 
     /// Bytes of an emitted fragment or strip until `Cmd::ReleaseFrag`.
     pub fn fragment(&self, token: FragToken) -> Option<&[u8]> {

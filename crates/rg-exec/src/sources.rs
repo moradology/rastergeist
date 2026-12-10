@@ -247,6 +247,14 @@ impl SourceTable {
         None
     }
 
+    pub(crate) fn validator(&self, id: SourceId) -> Option<&str> {
+        match self.entries.get(&id)? {
+            SourceEntry::Parsing { validator, .. } | SourceEntry::Ready { validator, .. } => {
+                validator.as_deref()
+            }
+        }
+    }
+
     /// Pin the response validator; `Err(pinned)` when it differs from the pinned one.
     pub(crate) fn pin_validator(&mut self, id: SourceId, v: &str) -> Result<(), String> {
         let slot = match self.entries.get_mut(&id) {
@@ -326,6 +334,8 @@ impl Engine {
             let failed = self.fail_query(ExecError::SourceReplaced(source));
             self.pending_actions.push_back(failed);
         }
+        self.decode_pool.invalidate_tables(source);
+        self.jpeg_fallback.retain(|(s, _)| *s != source);
         self.histogram_cache.invalidate(source);
         self.validity.invalidate(source);
         // Evictions for the replaced tiles ride the next manifest. A manifest

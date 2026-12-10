@@ -7,7 +7,7 @@
 //!
 //! `op:u32` followed by the op's fields. `str`/`bytes` are `len:u32` + data; lists are
 //! `count:u32` + items; `bool` is a `u32`. [`Cmd::RegisterSource`] (a parsed index) and
-//! [`Cmd::IngestBytes`] (bulk data plane: `rg_ingest_bytes`) have no wire form.
+//! bulk commands [`Cmd::IngestBytes`] and [`Cmd::IngestRows`] have no wire form.
 //!
 //! `Submit` (op 16): `hist_bins:u32 hist_min:f32 hist_max:f32 | palette:bytes | flags:u32 |
 //! [drawable projection] | kind:u32 | variant fields`, where the first three are the per-query [`SubmitOptions`]
@@ -22,7 +22,9 @@
 //! A concatenation of `tag:u32 | len:u32 | body[len]` records, one per [`Event`]; the
 //! tag numbers are the `EV_*` constants.
 
-use rg_core::{FetchId, FragToken, QueryId, SourceId};
+use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId};
+
+use rg_exec::{BlockEnd, ResponseMeta};
 
 use crate::cmd::{Cmd, Event, Outcome, Reply, RunKind, Submit, SubmitOptions};
 
@@ -79,6 +81,30 @@ impl<'a> Rd<'a> {
     }
     fn u64(&mut self) -> R<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn worker(&mut self) -> R<u8> {
+        self.u32()?
+            .try_into()
+            .map_err(|_| WireCmdError("worker id out of range".into()))
+    }
+    fn short(&mut self) -> R<u16> {
+        self.u32()?
+            .try_into()
+            .map_err(|_| WireCmdError("integer exceeds u16".into()))
+    }
+    fn key(&mut self) -> R<BlockKey> {
+        Ok(BlockKey {
+            source: SourceId(self.u32()?),
+            ifd: self.short()?,
+            block_idx: self.u32()?,
+        })
+    }
+    fn opt_u64(&mut self) -> R<Option<u64>> {
+        if self.bool()? {
+            Ok(Some(self.u64()?))
+        } else {
+            Ok(None)
+        }
     }
     fn f32(&mut self) -> R<f32> {
         Ok(f32::from_bits(self.u32()?))
@@ -276,6 +302,56 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         },
         49 => Cmd::PagePoolStats,
         50 => Cmd::SetGpuExpr(r.bool()?),
+        51 => Cmd::SetDecodePool {
+            workers: r.worker()?,
+            per_worker_bytes: r
+                .u64()?
+                .try_into()
+                .map_err(|_| WireCmdError("worker budget exceeds address space".into()))?,
+            slab_bytes: r.u32()?,
+            slabs: r.short()?,
+            window_rows: r.short()?,
+        },
+        52 => Cmd::DecoderLost {
+            worker: r.worker()?,
+        },
+        53 => Cmd::RemoteResponse {
+            fetch: FetchId(r.u64()?),
+            meta: ResponseMeta {
+                status: r.short()?,
+                content_range_start: r.opt_u64()?,
+                content_range_end_inclusive: r.opt_u64()?,
+                content_length: r.opt_u64()?,
+                validator: if r.bool()? { Some(r.str()?) } else { None },
+            },
+        },
+        54 => Cmd::RemoteProgress {
+            fetch: FetchId(r.u64()?),
+            cursor: r.u64()?,
+        },
+        55 => Cmd::RemoteBlock {
+            worker: r.worker()?,
+            epoch: r.u32()?,
+            key: r.key()?,
+            generation: r.u32()?,
+            end: match r.u32()? {
+                0 => BlockEnd::Settled { rows: r.u32()? },
+                1 => BlockEnd::Stopped { rows: r.u32()? },
+                2 => BlockEnd::Failed,
+                3 => BlockEnd::NeedsLocal,
+                _ => return err("unknown block end"),
+            },
+        },
+        56 => Cmd::RemoteCancelled {
+            worker: r.worker()?,
+            epoch: r.u32()?,
+            fetch: FetchId(r.u64()?),
+            freed: r.u64()?,
+        },
+        57 => Cmd::ExternalFailed {
+            key: r.key()?,
+            generation: r.u32()?,
+        },
         op => return Err(WireCmdError(format!("unknown command op {op}"))),
     })
 }
@@ -423,6 +499,18 @@ impl Wr {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    fn key(&mut self, key: BlockKey) -> &mut Self {
+        self.u32(key.source.0)
+            .u32(key.ifd.into())
+            .u32(key.block_idx)
+    }
+    fn opt_u64(&mut self, value: Option<u64>) -> &mut Self {
+        self.u32(u32::from(value.is_some()));
+        if let Some(value) = value {
+            self.u64(value);
+        }
+        self
+    }
     fn f32(&mut self, v: f32) -> &mut Self {
         self.u32(v.to_bits())
     }
@@ -474,7 +562,7 @@ impl Wr {
     }
 }
 
-/// Encode `cmd`. Panics for [`Cmd::RegisterSource`] / [`Cmd::IngestBytes`], which have no
+/// Encode `cmd`. Panics for [`Cmd::RegisterSource`], [`Cmd::IngestBytes`] and [`Cmd::IngestRows`], which have no
 /// wire form.
 pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
     let mut w = Wr::default();
@@ -653,7 +741,73 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::SetPagedNative { on, page_size } => {
             w.u32(48).u32(u32::from(*on)).u32(*page_size);
         }
-        Cmd::RegisterSource { .. } | Cmd::IngestBytes { .. } => {
+        Cmd::SetDecodePool {
+            workers,
+            per_worker_bytes,
+            slab_bytes,
+            slabs,
+            window_rows,
+        } => {
+            w.u32(51)
+                .u32((*workers).into())
+                .u64(*per_worker_bytes as u64)
+                .u32(*slab_bytes)
+                .u32((*slabs).into())
+                .u32((*window_rows).into());
+        }
+        Cmd::DecoderLost { worker } => {
+            w.u32(52).u32((*worker).into());
+        }
+        Cmd::RemoteResponse { fetch, meta } => {
+            w.u32(53)
+                .u64(fetch.0)
+                .u32(meta.status.into())
+                .opt_u64(meta.content_range_start)
+                .opt_u64(meta.content_range_end_inclusive)
+                .opt_u64(meta.content_length)
+                .u32(u32::from(meta.validator.is_some()));
+            if let Some(v) = &meta.validator {
+                w.bytes(v.as_bytes());
+            }
+        }
+        Cmd::RemoteProgress { fetch, cursor } => {
+            w.u32(54).u64(fetch.0).u64(*cursor);
+        }
+        Cmd::RemoteBlock {
+            worker,
+            epoch,
+            key,
+            generation,
+            end,
+        } => {
+            w.u32(55)
+                .u32((*worker).into())
+                .u32(*epoch)
+                .key(*key)
+                .u32(*generation);
+            match end {
+                BlockEnd::Settled { rows } => w.u32(0).u32(*rows),
+                BlockEnd::Stopped { rows } => w.u32(1).u32(*rows),
+                BlockEnd::Failed => w.u32(2),
+                BlockEnd::NeedsLocal => w.u32(3),
+            };
+        }
+        Cmd::RemoteCancelled {
+            worker,
+            epoch,
+            fetch,
+            freed,
+        } => {
+            w.u32(56)
+                .u32((*worker).into())
+                .u32(*epoch)
+                .u64(fetch.0)
+                .u64(*freed);
+        }
+        Cmd::ExternalFailed { key, generation } => {
+            w.u32(57).key(*key).u32(*generation);
+        }
+        Cmd::RegisterSource { .. } | Cmd::IngestBytes { .. } | Cmd::IngestRows { .. } => {
             panic!("command has no wire encoding")
         }
     }

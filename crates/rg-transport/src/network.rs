@@ -180,8 +180,14 @@ impl Network {
     }
 
     pub fn ingest(&mut self, id: FetchId, bytes: usize) {
+        self.ingest_count(id, bytes as u64);
+    }
+
+    /// Compressed bytes acknowledged by a remote worker. Absolute cursor
+    /// deltas can exceed the planner WASM instance's pointer width.
+    pub fn ingest_count(&mut self, id: FetchId, bytes: u64) {
         if let Some(body) = self.bodies.get_mut(&id) {
-            body.bytes += bytes as u64;
+            body.bytes += bytes;
         }
     }
 

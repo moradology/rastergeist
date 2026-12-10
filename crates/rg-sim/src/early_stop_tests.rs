@@ -20,7 +20,7 @@ fn pixel(x: u32, y: u32) -> u16 {
     smooth as u16 + ((h >> 27) as u16) + ((x + 3 * y) % 7) as u16
 }
 
-fn cog_file(
+pub(super) fn cog_file(
     width: u32,
     height: u32,
     tile: u32,
@@ -76,7 +76,7 @@ fn lzw_literals(bytes: &[u8]) -> Vec<u8> {
 
 /// Re-encode every tile of an uncompressed COG as LZW, optionally with horizontal
 /// differencing, and return the patched file and index.
-fn lzw_cog(width: u32, height: u32, tile: u32, predictor: bool) -> (Vec<u8>, CogIndex) {
+pub(super) fn lzw_cog(width: u32, height: u32, tile: u32, predictor: bool) -> (Vec<u8>, CogIndex) {
     let mut file = cog_file(width, height, tile, Compression::None, Predictor::None);
     let mut cog = parse_cog(&file).unwrap();
     let ifd = &mut Arc::make_mut(&mut cog.ifds)[0];
@@ -533,6 +533,11 @@ impl Host {
                 Action::Failed { err, .. } => panic!("query failed: {err}"),
                 Action::Yield => {}
                 Action::Idle => break,
+                Action::DecodeFetch { .. }
+                | Action::ExtendDecode { .. }
+                | Action::ExternalDecode { .. } => {
+                    panic!("unexpected remote action on local engine")
+                }
             }
         }
     }
