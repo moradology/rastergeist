@@ -506,6 +506,7 @@ export class RastergeistClient {
     // Pass false for per-tile rendering, or { pageSize, maxArrayTextureLayers,
     // maxTextureSize } to override pool sizing. Mosaics use per-tile rendering.
     this._pagedNative = options.pagedNative ?? true;
+    this._gpuExpr = options.gpuExpr ?? false;
     this._debounceMs = options.debounceMs ?? 80;
     this._dedupe = options.dedupe !== false;
     this._worker = null;
@@ -610,6 +611,8 @@ export class RastergeistClient {
     if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
     const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
     init.pagedNative = this._pagedNative;
+    if (opts.gpuExpr !== undefined) this._gpuExpr = opts.gpuExpr;
+    if (this._gpuExpr) init.gpuExpr = true;
     if (globalThis.document) {
       init.deviceProfile = { coarse: globalThis.matchMedia?.("(pointer: coarse)").matches,
         mobile: navigator.userAgentData?.mobile, deviceMemory: navigator.deviceMemory };

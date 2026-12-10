@@ -41,13 +41,15 @@ use query::{
 mod coverage;
 mod sources;
 use coverage::ValidityCache;
+mod band_pool;
+mod gpu_layer;
 pub mod manifest_v4;
 mod page_pool;
 mod page_residency;
 mod page_table;
 mod pending;
 mod residency;
-pub use page_pool::{PageKey, PoolGeometry, Slot};
+pub use page_pool::{PageKey, PoolFormat, PoolGeometry, Slot};
 pub use page_residency::PagePoolStats;
 use page_residency::{LevelGeometry, PagedTile};
 pub use page_table::{ENTRY_READY_SHIFT, ENTRY_VALID, PageTableGeometry};
@@ -130,6 +132,8 @@ pub struct Config {
     pub dynamic_coverage: bool,
     /// Render native camera and mosaic views from the Manifest v4 virtual page pool.
     pub paged_native: bool,
+    /// Host accepts native band pools and GPU expression layer records.
+    pub gpu_expr: bool,
     /// Page size of the pool in texels: a power of two in `8..=256`, or 0 to
     /// let the ledger choose (256, or 128 for small tiles or a low cap).
     pub page_size: u32,
@@ -149,6 +153,7 @@ impl Default for Config {
             early_stop: true,
             dynamic_coverage: true,
             paged_native: true,
+            gpu_expr: false,
             page_size: 0,
         }
     }
@@ -251,6 +256,18 @@ pub enum Action {
     },
     /// A Manifest v4 transaction for a GPU host.
     NativeView(Vec<u8>),
+    /// A typed v4 transaction including the new layer's expression segments.
+    GpuLayer(Vec<u8>),
+    NativeBandStrip {
+        query: QueryId,
+        pool: u32,
+        tile: NativeTileSpec,
+        row_start: u32,
+        row_count: u32,
+        dtype: rg_expr::gpu::GpuDtype,
+        data: StripData,
+        token: FragToken,
+    },
     /// Geometry for a planning-only host without a residency ledger.
     PlannedGeometry(Vec<(usize, rg_plan::TileMesh)>),
     NativeStrip {
@@ -370,7 +387,7 @@ impl Engine {
             histogram_cache: HistogramCache::default(),
             validity: ValidityCache::default(),
             residency,
-            ledger_residency: false,
+            ledger_residency: cfg.gpu_expr,
             page_readback: false,
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
@@ -512,8 +529,12 @@ impl Engine {
         if !manifest_dropped {
             return;
         }
-        self.pending_actions
-            .retain(|action| !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_)));
+        self.pending_actions.retain(|action| {
+            !matches!(
+                action,
+                Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+            )
+        });
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
             self.finish_query(QueryExit::Cancelled);
         }
@@ -528,26 +549,44 @@ impl Engine {
             .raw()
     }
 
+    pub fn eval_lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
+        self.residency.eval_lane(query, samples)
+    }
+    pub fn set_gpu_expr(&mut self, on: bool) {
+        self.cfg.gpu_expr = on;
+        if on {
+            self.ledger_residency = true;
+        }
+    }
+    pub fn band_pool_stats(&self) -> impl Iterator<Item = PagePoolStats> + '_ {
+        self.residency.band_stats()
+    }
+
     pub fn page_pool_stats(&self) -> PagePoolStats {
-        self.residency.pages().stats()
+        self.residency.host_pools().0.stats()
     }
 
     /// The page-table entry of every mapped page, by `(window, page x, page y)`:
     /// what a host's page-table mirror must hold, entry for entry.
     pub fn page_table_projection(&self) -> BTreeMap<(u16, u32, u32), u32> {
-        self.residency.pages().projection()
+        self.residency.host_pools().0.projection()
     }
 
     /// Check the page pool's structural invariants (unique slots, `free + owned`
     /// is the pool, mapped pages inside their windows, bounded frontiers).
     pub fn check_page_pool(&self) -> Result<(), String> {
-        self.residency.pages().check()
+        self.residency.pages().check()?;
+        self.residency.bands().check()
     }
 
     /// The page pool's whole state, for exact rollback comparisons in tests.
     #[doc(hidden)]
     pub fn page_pool_fingerprint(&self) -> String {
-        format!("{:?}", self.residency.pages())
+        format!(
+            "{:?} {}",
+            self.residency.pages(),
+            self.residency.bands().fingerprint()
+        )
     }
 
     /// Manifests the ledger could not fit under the GPU budget.
@@ -741,11 +780,12 @@ impl Engine {
     /// planning steps, admission, decoding) is deferred to a budgeted poll.
     fn dispatch_only(&mut self) -> Action {
         // A manifest already built is delivered first.
-        if let Some(i) = self
-            .pending_actions
-            .iter()
-            .position(|a| matches!(a, Action::NativeView(_) | Action::PlannedGeometry(_)))
-        {
+        if let Some(i) = self.pending_actions.iter().position(|a| {
+            matches!(
+                a,
+                Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+            )
+        }) {
             return self.pending_actions.remove(i).unwrap();
         }
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
@@ -764,16 +804,58 @@ impl Engine {
     /// Planning is incremental: while a query's plan is staged, each poll
     /// performs one bounded planning step and returns `Yield` (or `NativeView`).
     pub fn poll(&mut self, budget: WorkBudget) -> Action {
-        let action = self.poll_inner(budget);
+        let action = self.poll_held(budget);
         match &action {
-            // The host receives the manifest: commit optimistically while
-            // keeping a rollback snapshot for `manifest_failed(seq)`.
-            Action::NativeView(_) => self.residency.delivered(),
-            // The request now belongs to the host: it is no longer `Unissued`.
-            Action::Fetch { id, .. } => self.fetches.mark_issued(*id),
+            Action::NativeView(_) | Action::GpuLayer(_) => self.ack_manifest(),
+            Action::NativeBandStrip {
+                query,
+                pool,
+                tile,
+                row_start,
+                row_count,
+                data,
+                ..
+            } => self.ack_band_strip(*query, *pool, tile.tile_id, *row_start, *row_count, data),
             _ => {}
         }
         action
+    }
+
+    /// Stage a record for a host which may resize its poll buffer. A manifest or
+    /// band strip must be acknowledged when the host consumes the record.
+    pub fn poll_held(&mut self, budget: WorkBudget) -> Action {
+        let action = self.poll_inner(budget);
+        if let Action::Fetch { id, .. } = &action {
+            self.fetches.mark_issued(*id);
+        }
+        action
+    }
+
+    /// Whether a staged manifest for this query is still deliverable.
+    pub fn queued_manifest(&self, q: QueryId) -> bool {
+        self.residency.queued_view(q)
+    }
+    /// Commit delivery while keeping the undo snapshot for an install failure.
+    pub fn ack_manifest(&mut self) {
+        self.residency.delivered();
+    }
+    pub fn queued_gpu_layer(&self, q: QueryId) -> bool {
+        self.queued_manifest(q)
+    }
+    pub fn ack_gpu_layer(&mut self) {
+        self.ack_manifest();
+    }
+    pub fn ack_band_strip(
+        &mut self,
+        q: QueryId,
+        pool: u32,
+        id: u32,
+        start: u32,
+        count: u32,
+        data: &[u8],
+    ) {
+        self.residency
+            .observe_band(q, pool, id, start, start + count, data);
     }
 
     fn poll_inner(&mut self, budget: WorkBudget) -> Action {
@@ -785,7 +867,10 @@ impl Engine {
         if self.query.is_none() {
             // A manifest for a cancelled query is never delivered.
             self.pending_actions.retain(|action| {
-                !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_))
+                !matches!(
+                    action,
+                    Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+                )
             });
             self.residency.rollback();
         }

@@ -226,6 +226,7 @@ let testHooks = false;
 // maxTextureSize }` to force the page side (a power of two, 8..256) or to lower the device
 // limits the ledger shapes the pool's atlas for (tests and diagnostics).
 let pagedOption = null;
+let gpuExprOption = false;
 function setPagedOption(value = true) {
   pagedOption = value ? { pageSize: 0, ...(typeof value === "object" ? value : {}) } : null;
 }
@@ -1218,6 +1219,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "init" && msg.relay) {
     testHooks = !!msg.testHooks;
     setPagedOption(msg.pagedNative);
+    gpuExprOption = msg.gpuExpr === true;
     try {
       initRelay(msg);
       await ensureWasm();
@@ -1276,6 +1278,7 @@ self.onmessage = async (ev) => {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
     setPagedOption(msg.pagedNative);
+    gpuExprOption = msg.gpuExpr === true;
     try {
       deviceProfile = msg.deviceProfile;
       openContext();
@@ -1718,6 +1721,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // Single views go through the page pool (Manifest v4) when the renderer can execute it.
     // A change empties the ledger; the renderer is empty too (a new renderer or engine).
     abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
+    if (gpuExprOption) abi.setGpuExpr(paged && capabilities.gpuExpr === true);
     if (relay) native.claimBytes = claimBytes;
     nativeConfigured = true;
     reportedFixed = null; // a replacement engine's ledger starts at zero: always report here

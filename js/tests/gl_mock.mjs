@@ -129,7 +129,7 @@ export function gpu(fault = {}) {
       (target === "TEXTURE_2D_ARRAY" ? arrays : bindings).set(unit, valid(t));
       state.log?.push({ op: "bindTexture", unit, tex: t });
     },
-    // The page pool: `depth` layers, four bytes per texel (R32UI or RGBA8).
+    // Immutable array storage, including the native sample widths of band pools.
     texStorage3D(target, levels, fmt, w, h, depth) {
       assert.equal(target, "TEXTURE_2D_ARRAY");
       const tex = valid(arrays.get(unit));
@@ -138,9 +138,11 @@ export function gpu(fault = {}) {
       // `state.failPool`: the driver refuses the allocation.
       if (state.failPool) {state.errors=0x505; return;}
       state.textures = (state.textures ?? 0) + 1;
-      allocate(tex, w * h * depth * 4);
+      const Type = { R8UI: Uint8Array, R16UI: Uint16Array, R16I: Int16Array, R32UI: Uint32Array, R32F: Float32Array, RGBA8: Uint8Array }[fmt];
+      const elements = w * h * depth * (fmt === "RGBA8" ? 4 : 1);
+      allocate(tex, elements * Type.BYTES_PER_ELEMENT);
       Object.assign(tex, { w, h, depth, fmt });
-      if (w * h * depth <= 1 << 22) tex.image = fmt === "R32UI" ? new Uint32Array(w * h * depth) : new Uint8Array(w * h * depth * 4);
+      if (w * h * depth <= 1 << 22) tex.image = new Type(elements);
     },
     // One strip segment into one pool layer, cut from the strip by the unpack state.
     texSubImage3D(target, lvl, x, y, z, w, h, depth, fmt, type, src) {

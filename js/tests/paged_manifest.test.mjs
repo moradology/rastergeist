@@ -545,3 +545,15 @@ describe("MapLibre renderer", () => {
     assert.equal(gl.s.textures[2], table);
   });
 });
+
+test("scoped POOL words preserve native format and exact slot bytes", () => {
+  for (const [tag, format, bytes] of [[0,"R32UI",4],[2,"R8UI",1],[3,"R16UI",2],[4,"R16I",2],[5,"R32F",4]]) {
+    const f = fixture();
+    const blob = f.manifest();
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    dv.setUint32(32, (17 << 8) | 1, true);
+    dv.setUint32(36, (tag << 16) | (1 << 8) | 4, true);
+    const g = poolGeometry(readV4(blob, 0).commands[0]);
+    assert.deepEqual([g.poolId, g.format, poolBytes(g)], [17, format, g.layers * 32 * 32 * bytes]);
+  }
+});

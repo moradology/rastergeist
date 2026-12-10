@@ -251,6 +251,45 @@ pub extern "C" fn rg_ingest_error(handle: *const EngineHandle, out: *mut u8, cap
     n as i32
 }
 
+/// Evaluate raw sample words for the installed layer. Writes one packed R32UI
+/// word per output and returns the channel count. Buffers may be unaligned.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_eval_lane(
+    handle: *const EngineHandle,
+    query: u32,
+    samples: *const u8,
+    count: usize,
+    out: *mut u8,
+    cap: usize,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return ERR_BAD_ARGS;
+    };
+    if count > 256 {
+        return ERR_BAD_ARGS;
+    }
+    let Ok(bytes) = (unsafe { ffi_bytes(samples, count * 4) }) else {
+        return ERR_BAD_ARGS;
+    };
+    let words: Vec<_> = bytes
+        .chunks_exact(4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+        .collect();
+    let Some(values) = h.session.eval_lane(QueryId(query), &words) else {
+        return ERR_REJECTED;
+    };
+    if cap < values.len() * 4 {
+        return ERR_OUT_TOO_SMALL;
+    }
+    let Some(dst) = out_slice(out, values.len() * 4) else {
+        return ERR_BAD_ARGS;
+    };
+    for (word, chunk) in values.iter().zip(dst.chunks_exact_mut(4)) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    values.len() as i32
+}
+
 /// Release an emitted fragment buffer after the host has consumed it (exactly once per
 /// `Emit` / `NativeStrip` record).
 #[unsafe(no_mangle)]
@@ -277,8 +316,8 @@ pub extern "C" fn rg_fragment_len(handle: *const EngineHandle, token: u64) -> us
         .map_or(0, <[u8]>::len)
 }
 
-/// The latest `NativeView` manifest of `query`; valid until the next `NativeView` record.
-/// Empty (length 0) for any other query.
+/// Manifest bytes for a delivered record or a still-queued proposal of `query`.
+/// A peek preserves the delivered bytes until the replacement record is consumed.
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_view_ptr(handle: *const EngineHandle, query: u32) -> *const u8 {
     unsafe { handle.as_ref() }.map_or(core::ptr::null(), |h| {

@@ -15,7 +15,7 @@
 // Every sample is a manual texelFetch (NEAREST; integer textures cannot filter), so atlas
 // cells need no padding and pages need no gutters.
 import { GpuAllocationError, createTexture } from "./programs.js";
-import { V4_COMMIT, V4_EVICT, V4_MAP, V4_UNMAP, V4_WIN, V4_WIN_FREE } from "./manifest_codec.js";
+import { V4_FORMATS, V4_COMMIT, V4_EVICT, V4_MAP, V4_UNMAP, V4_WIN, V4_WIN_FREE } from "./manifest_codec.js";
 
 /** Page-table entry: slot in bits 0..14, ready rows in bits 15..23, VALID in bit 24. */
 export const PT_READY_SHIFT = 15, PT_VALID = 1 << 24;
@@ -23,14 +23,22 @@ export const PT_READY_SHIFT = 15, PT_VALID = 1 << 24;
 export const POOL_UNIT = 0, LUT_UNIT = 1, PAGE_TABLE_UNIT = 2;
 
 /** Decode a POOL command's words into the pool and page-table geometry. */
-export function poolGeometry([, a, layers, c, rows]) {
-  return { pageLog2: a & 0xff, atlasLog2: (a >>> 8) & 0xff, rgba: Boolean((a >>> 16) & 1), layers,
+export function poolGeometry([op, a, layers, c, rows]) {
+  const format = V4_FORMATS[a >>> 16];
+  if (!format) throw Error("Invalid POOL format");
+  return { pageLog2: a & 0xff, atlasLog2: (a >>> 8) & 0xff, rgba: format === "RGBA8", layers,
+    ...(op >>> 8 || a >>> 16 > 1 ? {poolId: op >>> 8, format} : {}),
     sideLog2: c & 0xffff, colsLog2: c >>> 16, rows };
 }
 /** `texStorage3D` bytes of the pool: R32UI and RGBA8 are both four bytes per texel. */
 export function poolBytes(g) {
   const side = 1 << (g.pageLog2 + g.atlasLog2);
-  return g.layers * side * side * 4;
+  return g.layers * side * side * texelBytes(g.format);
+}
+function texelBytes(format) {
+  if (format === "R8UI") return 1;
+  if (format === "R16UI" || format === "R16I") return 2;
+  return 4;
 }
 /** Size in texels of the page table: `rows` rows of 2^colsLog2 windows of 2^sideLog2 pages. */
 export function pageTableSize(g) {
@@ -106,7 +114,7 @@ export class PagePool {
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, geometry.rgba ? gl.RGBA8 : gl.R32UI, side, side, geometry.layers);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl[geometry.format ?? (geometry.rgba ? "RGBA8" : "R32UI")], side, side, geometry.layers);
       if (gl.OUT_OF_MEMORY !== undefined && gl.getError?.() === gl.OUT_OF_MEMORY) {
         throw new GpuAllocationError(`GL out of memory allocating a ${side}x${side}x${geometry.layers} page pool`);
       }
@@ -393,7 +401,11 @@ export class PagePool {
     if (end <= prefix) return false;
     this.prefix.set(group + "/" + ifd + "/" + tx + "/" + ty, end);
     const log2 = g.pageLog2, size = 1 << log2, stats = this.stats;
-    const format = g.rgba ? gl.RGBA : gl.RED_INTEGER, type = g.rgba ? gl.UNSIGNED_BYTE : gl.UNSIGNED_INT;
+    const format = g.rgba ? gl.RGBA : g.format === "R32F" ? gl.RED : gl.RED_INTEGER;
+    const type = g.rgba || g.format === "R8UI" ? gl.UNSIGNED_BYTE : g.format === "R16UI" ? gl.UNSIGNED_SHORT :
+      g.format === "R16I" ? gl.SHORT : g.format === "R32F" ? gl.FLOAT : gl.UNSIGNED_INT;
+    const alignment = texelBytes(g.format);
+    const priorAlignment = alignment < 4 ? gl.getParameter(gl.UNPACK_ALIGNMENT) : null;
     const comps = g.rgba ? 4 : 1;
     let wrote = false;
     for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
@@ -415,6 +427,7 @@ export class PagePool {
             // The segment's rows are `w` texels apart in the strip. Its first texel is the
             // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
             // image height, so no skip state is used at all.
+            if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
             gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
             wrote = true;
           }
@@ -429,6 +442,7 @@ export class PagePool {
       }
     }
     if (wrote) {
+      if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, priorAlignment);
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
     }

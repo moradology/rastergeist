@@ -166,3 +166,74 @@ test("engine QueryIds are disjoint across engines and mailboxes are query-scoped
   assert.deepEqual(a.completedTiles(qb, 8), []);
   assert.equal(a.view(qb).length, 0);
 });
+
+test("typed native strips and scalar/RGB cursor evaluation through WASM", async (t) => {
+  const {readV4} = await import("../host/gl/manifest_codec.js");
+  const {poolGeometry, poolBytes} = await import("../host/gl/page_pool.js");
+  const abi = engine(t);
+  abi.setGpuExpr(true);
+  const source = abi.resolveSource("https://t/raw-seam.tif");
+  const camera = {bindings: [source, 0], bounds: [1016, 1952, 1048, 1984], width: 192, height: 192};
+  const scratch = wasm.rg_alloc(tiff.length);
+  t.after(() => wasm.rg_free(scratch, tiff.length));
+  let seq = 0;
+  for (const rgb of [false, true]) {
+    const channels = ["b0", "b0 + 1", "b0 * 2"].map(f => compileFormula(f, {b0: 0}));
+    const q = abi.submit(rgb ? "nativeCameraRgb" : "nativeCamera",
+      {...camera, ir: rgb ? channels : ir, vmin: 0, vmax: 255, gamma: 1});
+    let layers = 0, uploads = 0, done = false, gets = 0;
+    for (let i = 0; i < 10000 && !done; i++) {
+      const r = abi.poll(1000000);
+      switch (r.code) {
+        case POLL.fetch: {
+          gets++;
+          const part = tiff.subarray(Number(r.offset), Number(r.offset + r.len));
+          abi.responseBegin(r.fetchId, 206, r.offset);
+          new Uint8Array(wasm.memory.buffer, scratch, part.length).set(part);
+          assert.equal(wasm.rg_ingest_bytes(abi.handle, r.fetchId, scratch, part.length), 0);
+          abi.fetchEnd(r.fetchId, true);
+          break;
+        }
+        case POLL.gpuLayer: {
+          layers++;
+          const plan = readV4(abi.view(q), seq);
+          seq = plan.seq;
+          const {bindings, segments, stretch} = plan.gpuLayer;
+          assert.equal(bindings[0].source, source);
+          assert.equal(bindings[0].windows.length, plan.scenes[0].levels.length);
+          assert.equal(segments.length, rgb ? 3 : 1);
+          assert.equal(segments[0].outputs.length, 1);
+          assert.equal(segments[0].words.length % 4, 0);
+          if (rgb) assert.deepEqual(stretch, {min:[0,0,0], max:[255,255,255], gamma:1});
+          else {
+            const geometry = poolGeometry(plan.commands.find(c => (c[0] & 255) === 1));
+            assert.equal(geometry.poolId, bindings[0].poolId);
+            assert.equal(poolBytes(geometry), abi.pagePoolStats().poolBytes);
+          }
+          const dtype = bindings[0].dtype;
+          const raw = dtype === 6 ? new Uint32Array(new Float32Array([7]).buffer)[0] : 7;
+          const result = abi.evalLane(q, [raw]);
+          const values = new Float32Array(Uint32Array.from(result, w => w ^ 0x7f800000).buffer);
+          assert.deepEqual([...values], rgb ? [7,8,14] : [7]);
+          assert.throws(() => abi.evalLane(q, []), AbiError);
+          break;
+        }
+        case POLL.nativeBandStrip: {
+          uploads++;
+          const strip = abi.bandStrip(r);
+          assert.equal(strip.byteOffset % 4, 0);
+          assert.equal(strip.length, r.tileWidth * r.rowCount);
+          abi.releaseFrag(r.token);
+          break;
+        }
+        case POLL.done: done = true; break;
+        case POLL.idle: case POLL.yield: break;
+        default: assert.fail(JSON.stringify(r));
+      }
+    }
+    assert.ok(done);
+    assert.equal(layers, 1);
+    if (rgb) { assert.equal(uploads, 0); assert.equal(gets, 0); }
+    else assert.ok(uploads > 0 && gets > 0);
+  }
+});

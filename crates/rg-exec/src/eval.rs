@@ -23,6 +23,13 @@ impl Engine {
         let unit = &run.plan.units[unit_id.0 as usize];
         let tile = unit.native_tile();
         let histogram_only = unit.histogram_only();
+        let raw_band = match unit.kind {
+            UnitKind::Native {
+                output: rg_plan::NativeOutput::Band { pool, sample_type },
+                ..
+            } => Some((pool, sample_type)),
+            _ => None,
+        };
         let mut strip = tile
             .filter(|_| !histogram_only)
             .map(|_| StripData::new(out_size));
@@ -45,19 +52,22 @@ impl Engine {
             let h = unit.output_rect.height() as usize;
             let bpp = q.output.format.bytes_per_pixel();
 
-            debug_assert_eq!(out.len(), if histogram_only { 0 } else { h * w * bpp });
+            debug_assert_eq!(out.len(), unit.output_bytes(q.output.format));
             let ramp = (q.output.format == PixelFormat::Rgba8).then(|| {
                 q.output
                     .ramp
                     .unwrap_or_else(|| ColorRamp::grayscale(0.0, 1.0))
             });
-            let clip = tile.and_then(|t| analytics.native().map(|h| &h.masks[t.tile_id as usize]));
+            let clip = tile
+                .filter(|_| raw_band.is_none())
+                .and_then(|t| analytics.native().map(|h| &h.masks[t.tile_id as usize]));
             let mut unit_sketch = clip
                 .filter(|m| !matches!(m, ClipMask::Empty))
                 .map(|_| DdSketch::new());
             let mut unit_hist = q
                 .output
                 .histogram
+                .filter(|_| raw_band.is_none())
                 .filter(|_| !matches!(clip, Some(ClipMask::Empty)))
                 .map(|(lo, hi, bins)| Histogram::new(lo, hi, bins));
 
@@ -125,7 +135,31 @@ impl Engine {
                 }
             };
 
-            if let (PlanKind::Reprojected(meta), UnitKind::Warped(warps)) = (&plan.kind, &unit.kind)
+            if let Some((_, sample)) = raw_band {
+                let dep = &unit.deps[0];
+                let spec = BlockRows::spec(&self.blocks, &dep.block);
+                let bytes = sample.bytes_per_sample();
+                let stride = usize::from(spec.samples_per_pixel) * bytes;
+                let offset =
+                    dep.tile_x_off as usize * stride + usize::from(dep.band_offset) * bytes;
+                for (y, dst) in out.chunks_exact_mut(w * bytes).enumerate() {
+                    let row = self.blocks.row_bytes(&dep.block, dep.row_start + y as u32);
+                    if stride == bytes
+                        && (bytes == 1 || spec.byte_order == rg_core::ByteOrder::Little)
+                    {
+                        dst.copy_from_slice(&row[offset..offset + w * bytes]);
+                    } else {
+                        for (x, pixel) in dst.chunks_exact_mut(bytes).enumerate() {
+                            let start = offset + x * stride;
+                            pixel.copy_from_slice(&row[start..start + bytes]);
+                            if spec.byte_order == rg_core::ByteOrder::Big {
+                                pixel.reverse();
+                            }
+                        }
+                    }
+                }
+            } else if let (PlanKind::Reprojected(meta), UnitKind::Warped(warps)) =
+                (&plan.kind, &unit.kind)
             {
                 // Reprojected path: assemble halo-padded SourceWindow per input, compute
                 // on-the-fly adaptive (u, v) coordinates into reusable patch scratch (zero
@@ -255,7 +289,7 @@ impl Engine {
                     .max()
                     .unwrap_or(0)
                     .max(q.inputs.len());
-                let mut row_views = vec![RowView::Invalid; slots];
+                let mut physical = vec![RowView::Invalid; slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
                     let mut spans = match clip {
@@ -269,7 +303,7 @@ impl Engine {
                     for dep in &unit.deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let row = dep.row_start + local_y as u32;
-                        row_views[dep.input_idx as usize] = RowView::Raw {
+                        physical[dep.input_idx as usize] = RowView::Raw {
                             bytes: self.blocks.row_bytes(&dep.block, row),
                             sample_type: spec.sample_type,
                             byte_order: spec.byte_order,
@@ -278,6 +312,33 @@ impl Engine {
                             nodata: spec.nodata,
                         };
                     }
+                    let mirrored = if histogram_only && unit.deps.len() < slots {
+                        self.residency.bands().analytics_rows(
+                            q.id,
+                            tile.unwrap(),
+                            unit.output_rect.y0 + local_y as u32,
+                            &unit.deps,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let mut combined;
+                    let row_views = if mirrored.is_empty() {
+                        &physical
+                    } else {
+                        combined = physical.clone();
+                        for (slot, sample_type, nodata, bytes) in &mirrored {
+                            combined[*slot] = RowView::Raw {
+                                bytes,
+                                sample_type: *sample_type,
+                                nodata: *nodata,
+                                byte_order: rg_core::ByteOrder::Little,
+                                samples_per_pixel: 1,
+                                band_offset: 0,
+                            };
+                        }
+                        &combined
+                    };
                     let row_out_base = local_y * w * bpp;
                     let mut x = 0usize;
                     while x < w {
@@ -294,7 +355,7 @@ impl Engine {
                             .program
                             .scalar()
                             .expect("camera histograms are scalar-only");
-                        let reg = self.frame.eval_chunk(program, &row_views, tile_x + x, len);
+                        let reg = self.frame.eval_chunk(program, row_views, tile_x + x, len);
                         let ranges =
                             spans
                                 .iter()
@@ -453,6 +514,20 @@ impl Engine {
         let token = self.alloc_frag_token();
         self.unreleased_frags.insert(token, out_size);
         if let (Some(tile), Some(data)) = (tile, strip) {
+            if let Some((pool, sample)) = raw_band {
+                self.native_stats.strips += 1;
+                self.native_stats.rows += u64::from(out_rect.height());
+                return Some(Action::NativeBandStrip {
+                    query: qid,
+                    pool,
+                    tile,
+                    row_start: out_rect.y0,
+                    row_count: out_rect.height(),
+                    dtype: crate::gpu_layer::native_type(sample).unwrap().0,
+                    data,
+                    token,
+                });
+            }
             let q = self.query.as_mut()?;
             if let Some(run) = q.phase.run_mut()
                 && let (Some(f), plan) = (&mut run.frontier, &run.plan)

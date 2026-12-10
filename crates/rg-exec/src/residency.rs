@@ -61,6 +61,7 @@ struct ViewState {
     view_query: Option<rg_core::QueryId>,
     /// The page pool, slot allocator, page table and row frontiers (Manifest v4).
     pages: PageState,
+    bands: crate::band_pool::BandPools,
 }
 
 /// What a manifest changed: its rollback snapshot ([`Pending`]).
@@ -108,6 +109,7 @@ pub(crate) struct ResidencyLedger {
     max_array_layers: Option<u32>,
     /// The host's page pool: residency of paged single views.
     pages: PageState,
+    bands: crate::band_pool::BandPools,
     /// Host-event page evictions (`invalidate`) awaiting the next Manifest v4.
     page_outbox: Vec<PageCmd>,
     /// Counts host events; a queued view is always based on the current epoch.
@@ -249,6 +251,7 @@ impl ResidencyLedger {
 
     pub(crate) fn paged_limits(&self, cap: u64) -> PagedLimits {
         PagedLimits {
+            band: false,
             mosaic: self.mode == Some(Mode::Mosaic),
             cap,
             fixed: self.fixed_bytes,
@@ -269,12 +272,14 @@ impl ResidencyLedger {
         ViewState {
             view_query: self.view_query,
             pages: self.pages.clone(),
+            bands: self.bands.clone(),
         }
     }
 
     fn restore_view(&mut self, v: ViewState) {
         self.view_query = v.view_query;
         self.pages = v.pages;
+        self.bands = v.bands;
     }
 
     /// Plan a single view on the page pool and emit it as Manifest v4. The view stays *pending* until delivered, and a
@@ -401,10 +406,103 @@ impl ResidencyLedger {
                 })
             })
             .collect();
-        Ok(PagedPlan {
-            manifest: manifest_v4::encode(self.seq, flags, &commands, &scenes),
-            extra,
-        })
+        let mut releases = self.bands.free_all();
+        let manifest = if releases.is_empty() {
+            manifest_v4::encode(self.seq, flags, &commands, &scenes)
+        } else {
+            releases.extend(commands.iter().map(PageCmd::words));
+            manifest_v4::encode_view(self.seq, flags, &releases, &scenes, &[])
+        };
+        Ok(PagedPlan { manifest, extra })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_bands(
+        &mut self,
+        query: rg_core::QueryId,
+        expr: crate::gpu_layer::Expression,
+        cap: u64,
+        layer: &[LevelGeometry],
+        mesh: Option<&SceneMesh>,
+        tiles: &[PagedTile],
+        display: rg_plan::PageCamera,
+        budget: u64,
+        row_streaming: bool,
+    ) -> Result<crate::band_pool::BandPlan, Overflow> {
+        if let Some(s) = self.pending.supersede() {
+            self.restore_pending(s.state);
+        }
+        let before = self.take_view();
+        let limits = self.paged_limits(cap);
+        let mut commands = Vec::new();
+        if self.pages.holds_layer() {
+            commands.push(crate::band_pool::free_pool(0));
+            self.pages.clear();
+        }
+        let seq = self.seq + 1;
+        match self.bands.plan(
+            seq,
+            query,
+            expr,
+            limits,
+            layer,
+            mesh,
+            tiles,
+            display,
+            budget,
+            row_streaming,
+            commands,
+        ) {
+            Ok(plan) => {
+                self.seq = seq;
+                self.view_query = Some(query);
+                self.pending.queue(Snapshot {
+                    seq,
+                    base_epoch: self.epoch,
+                    state: Undo {
+                        view: before,
+                        page_outbox: std::mem::take(&mut self.page_outbox),
+                    },
+                });
+                Ok(plan)
+            }
+            Err(e) => {
+                self.restore_view(before);
+                self.overflows += 1;
+                Err(e)
+            }
+        }
+    }
+    /// Cursor reads and host telemetry follow delivery, even if the next view is held.
+    pub fn host_pools(&self) -> (&PageState, &crate::band_pool::BandPools) {
+        match self.pending.queued_state() {
+            Some(before) => (&before.view.pages, &before.view.bands),
+            None => (&self.pages, &self.bands),
+        }
+    }
+
+    pub fn band_stats(&self) -> impl Iterator<Item = crate::PagePoolStats> + '_ {
+        self.host_pools().1.stats()
+    }
+    pub fn eval_lane(&self, query: rg_core::QueryId, samples: &[u32]) -> Option<Vec<u32>> {
+        self.host_pools().1.lane(query, samples)
+    }
+    pub fn bands(&self) -> &crate::band_pool::BandPools {
+        &self.bands
+    }
+    pub fn observe_band(
+        &mut self,
+        query: rg_core::QueryId,
+        pool: u32,
+        tile: u32,
+        y0: u32,
+        y1: u32,
+        data: &[u8],
+    ) {
+        if self.view_query == Some(query) {
+            self.pending.retire_delivered();
+            self.bands.observe(pool, tile, y0, y1, data);
+        }
     }
 
     /// The page pool half of the ledger (tests and invariant checks).
@@ -423,6 +521,10 @@ impl ResidencyLedger {
         self.restore_pending(undone.state);
         self.generation.0 += 1;
         true
+    }
+
+    pub fn queued_view(&self, query: rg_core::QueryId) -> bool {
+        self.view_query == Some(query) && self.pending.is_queued()
     }
 
     /// The host received the latest manifest: commit it optimistically while
@@ -447,6 +549,13 @@ impl ResidencyLedger {
     pub fn group(&mut self, inputs: &[InputBinding]) -> GroupId {
         let next = GroupId(self.groups.len() as u32);
         *self.groups.entry(inputs.to_vec()).or_insert(next)
+    }
+
+    /// Await source metadata before selecting the evaluated or band port.
+    /// Preserve the installed pool until the replacement transaction is built.
+    pub fn prepare_band_camera(&mut self) {
+        self.tile_event();
+        self.mode.get_or_insert(Mode::Single);
     }
 
     /// `layer()` + `setScenes()`: bring the ledger to the submitted layer.
@@ -519,6 +628,7 @@ impl ResidencyLedger {
         // The host's pool is gone with everything else: no command names it,
         // and the next paged view starts with POOL.
         self.pages.clear();
+        self.bands = Default::default();
         self.page_outbox.clear();
         dropped
     }
@@ -545,7 +655,7 @@ impl ResidencyLedger {
             .map(|(_, &g)| g)
             .collect();
         let slots = self.pages.invalidate(&dead);
-        if !slots.is_empty() {
+        if self.bands.invalidate(source) || !slots.is_empty() {
             self.generation.0 += 1;
         }
         self.page_outbox
@@ -556,7 +666,8 @@ impl ResidencyLedger {
     /// Total bytes the model says the host holds: fixed, textures and each
     /// scene's merged geometry.
     pub fn gpu_bytes(&self) -> u64 {
-        self.fixed_bytes + self.pages.bytes()
+        let (pages, bands) = self.host_pools();
+        self.fixed_bytes + pages.bytes() + bands.bytes()
     }
 
     pub fn view_query(&self) -> Option<rg_core::QueryId> {

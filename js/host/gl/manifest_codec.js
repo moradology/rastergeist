@@ -6,8 +6,9 @@ const COMMAND_WORDS = 5;
 // Manifest v4 (rg_exec::manifest_v4): the page-pool command stream and the scenes that sample
 // it. The sequence number increases across single and multi-scene views.
 //
-//   header (32 B)  [magic, seq, flags, n_cmd, n_scene, n_vertex, n_index, 0]
+//   header (32 B)  [magic, seq, flags, n_cmd, n_scene, n_vertex, n_index, layerWords]
 //   commands       n_cmd x [op, a, b, c, d]
+//   layer          layerWords little-endian words for a negotiated raw layer
 //   scenes         80 B + 56 B per level each
 //   vertices       24 B each (offset hi.xy, offset lo.xy, q.xy)
 //   indices        u16 (u32 with V4_FLAG_U32_INDICES), scene-local
@@ -17,6 +18,53 @@ export const V4_FLAG_MOSAIC = 1, V4_FLAG_RGBA = 2, V4_FLAG_ROW_STREAMING = 4, V4
 // Applied in this order: (CLEAR_LAYER | DROP_PAGES)? POOL? COMMIT* EVICT* UNMAP* WIN_FREE* WIN* MAP*.
 export const V4_POOL = 1, V4_CLEAR_LAYER = 2, V4_DROP_PAGES = 3, V4_COMMIT = 4, V4_EVICT = 5;
 export const V4_UNMAP = 6, V4_WIN_FREE = 7, V4_WIN = 8, V4_MAP = 9;
+export const V4_FLAG_GPU_EXPR = 16, V4_FREE_POOL = 10;
+export const V4_FORMATS = Object.freeze(["R32UI", "RGBA8", "R8UI", "R16UI", "R16I", "R32F"]);
+
+// Optional word-counted v4 section between commands and scenes. Binding levels
+// map scene levels to physical IFD/window pairs. Each segment is the PR 1 UBO
+// (including its parameter table), followed by one interval proof per output.
+function readLayer(dv, start, end) {
+  let at = start;
+  function word() {
+    if (at + 4 > end) throw Error("Truncated GPU layer");
+    at += 4;
+    return dv.getUint32(at - 4, true);
+  }
+  function float() { word(); return dv.getFloat32(at - 4, true); }
+  const inputCount = word(), segmentCount = word(), bindings = [], segments = [];
+  if (!inputCount || inputCount > 256 || ![1, 3].includes(segmentCount)) throw Error("Invalid GPU layer counts");
+  for (let i = 0; i < inputCount; i++) {
+    const poolId = word(), source = word(), band = word(), dtype = word(), flags = word();
+    if (!poolId || band > 65535 || flags > 3 || ![0, 2, 3, 4, 6].includes(dtype)) throw Error("Invalid GPU binding");
+    word(); word();
+    const nodata = flags & 2 ? dv.getFloat64(at - 8, true) : null;
+    const scale = float(), addOffset = float(), levels = word(), windows = [];
+    for (let l = 0; l < levels; l++) {
+      const ifd = word(), win = word();
+      windows.push({ifd, window: win === V4_NO_WINDOW ? -1 : win});
+    }
+    bindings.push({poolId, source, band, dtype, nearest: Boolean(flags & 1), nodata, scale, addOffset, windows});
+  }
+  for (let i = 0; i < segmentCount; i++) {
+    const count = word(), channels = word();
+    if (count < 4 || count % 4 || count * 4 > end - at || ![1, 3].includes(channels)) throw Error("Invalid GPU segment");
+    const words = Uint32Array.from({length: count}, word), outputs = [];
+    if (words[2] !== channels || (words[3] >>> 8) > inputCount) throw Error("Invalid GPU segment header");
+    for (let c = 0; c < channels; c++) {
+      const lo = float(), hi = float(), flags = word();
+      outputs.push({lo, hi, mayNan: Boolean(flags & 1), finite: Boolean(flags & 2), validity: flags >>> 2});
+    }
+    segments.push({words, outputs});
+  }
+  let stretch = null;
+  if (segments.reduce((n, s) => n + s.outputs.length, 0) === 3) {
+    stretch = {min: [float(), float(), float()], max: [float(), float(), float()], gamma: float()};
+  }
+  if (at !== end) throw Error("Trailing GPU layer words");
+  return {bindings, segments, stretch};
+}
+
 export const V4_NO_WINDOW = 0xffffffff;
 
 /** Version of a supported manifest, or zero. */
@@ -27,14 +75,13 @@ export function manifestVersion(bytes) {
 }
 
 /** The POOL command of a Manifest v4 blob (the one that allocates the pool and its page table), or null. */
-export function poolCommand(bytes) {
+export function poolCommand(bytes, poolId = 0) {
   if (manifestVersion(bytes) !== 4 || bytes.byteLength < V4_HEADER_BYTES) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  // POOL follows at most one layer command.
-  const n = Math.min(dv.getUint32(12, true), 2, Math.floor((bytes.byteLength - V4_HEADER_BYTES) / (4 * COMMAND_WORDS)));
+  const n = Math.min(dv.getUint32(12, true), Math.floor((bytes.byteLength - V4_HEADER_BYTES) / (4 * COMMAND_WORDS)));
   for (let i = 0; i < n; i++) {
     const at = V4_HEADER_BYTES + 4 * COMMAND_WORDS * i;
-    if (dv.getUint32(at, true) === V4_POOL) return Array.from({ length: COMMAND_WORDS }, (_, j) => dv.getUint32(at + 4 * j, true));
+    if (dv.getUint32(at, true) === (poolId * 256 + V4_POOL)) return Array.from({ length: COMMAND_WORDS }, (_, j) => dv.getUint32(at + 4 * j, true));
   }
   return null;
 }
@@ -53,6 +100,10 @@ export function readV4(bytes, lastSeq) {
   for (let i = 0; i < nCmd; i++, at += 4 * COMMAND_WORDS) {
     commands.push([u32(at), u32(at + 4), u32(at + 8), u32(at + 12), u32(at + 16)]);
   }
+  const layerWords = u32(28), layerEnd = at + 4 * layerWords;
+  if (Boolean(layerWords) !== Boolean(flags & V4_FLAG_GPU_EXPR) || layerEnd > bytes.byteLength) throw Error("Invalid GPU layer length");
+  const gpuLayer = layerWords ? readLayer(dv, at, layerEnd) : null;
+  at = layerEnd;
   const records = [];
   for (let i = 0; i < nScene; i++) {
     if (at + V4_SCENE_BYTES > bytes.byteLength) throw Error("Truncated Manifest v4 scene record");
@@ -96,6 +147,6 @@ export function readV4(bytes, lastSeq) {
     }
     return { ...s, vertices, indices };
   });
-  return { seq, flags, rgba: Boolean(flags & V4_FLAG_RGBA), rowStreaming: Boolean(flags & V4_FLAG_ROW_STREAMING),
+  return { seq, flags, ...(gpuLayer && {gpuLayer}), rgba: Boolean(flags & V4_FLAG_RGBA), rowStreaming: Boolean(flags & V4_FLAG_ROW_STREAMING),
     mosaic: Boolean(flags & V4_FLAG_MOSAIC), commands, scenes };
 }

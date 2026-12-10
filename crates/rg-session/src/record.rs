@@ -39,6 +39,8 @@ pub enum PollTag {
     CancelFetch,
     NativeView,
     NativeStrip,
+    NativeBandStrip,
+    GpuLayer,
     /// Supply rows of a committed texture for viewport analytics
     /// ([`crate::Cmd::SupplyResidentAnalytics`]).
     ResidentAnalytics,
@@ -58,6 +60,8 @@ impl PollTag {
             Self::CancelFetch => 5,
             Self::NativeView => 6,
             Self::NativeStrip => 7,
+            Self::GpuLayer => 9,
+            Self::NativeBandStrip => 10,
             Self::ResidentAnalytics => 8,
             Self::Failed => -1,
             Self::GridMismatch => -2,
@@ -74,6 +78,8 @@ impl PollTag {
             5 => Self::CancelFetch,
             6 => Self::NativeView,
             7 => Self::NativeStrip,
+            9 => Self::GpuLayer,
+            10 => Self::NativeBandStrip,
             8 => Self::ResidentAnalytics,
             -1 => Self::Failed,
             -2 => Self::GridMismatch,
@@ -369,7 +375,7 @@ impl PollRecord {
                 }
             }
             PollTag::CancelFetch => Payload::CancelFetch { id: r.u64()? },
-            PollTag::NativeView => Payload::NativeView { len: r.u64()? },
+            PollTag::NativeView | PollTag::GpuLayer => Payload::NativeView { len: r.u64()? },
             PollTag::ResidentAnalytics => {
                 let request = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
                 if body.len() == 32 {
@@ -392,7 +398,7 @@ impl PollRecord {
                     len: r.u64()?,
                 }
             }
-            PollTag::NativeStrip => {
+            PollTag::NativeStrip | PollTag::NativeBandStrip => {
                 let f: [u32; 9] = std::array::from_fn(|_| r.u32().unwrap_or(0));
                 let group = r.u32()?;
                 Payload::NativeStrip {

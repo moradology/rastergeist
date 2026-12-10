@@ -745,7 +745,7 @@ fn run_scenario_with(
             Action::Idle => assert!(link.step_one(&mut engine).unwrap(), "deadlock in {name}"),
             Action::Yield => continue,
             Action::Failed { err, .. } => panic!("{name}: {err}"),
-            Action::Emit { .. } => unreachable!(),
+            Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => unreachable!(),
         }
     }
     let scenes: BTreeSet<_> = tiles.values().map(|t| t.scene).collect();

@@ -138,7 +138,10 @@ impl Engine {
     pub(super) fn finish_query(&mut self, exit: QueryExit) -> Option<Action> {
         if exit != QueryExit::Completed {
             self.pending_actions.retain(|action| {
-                !matches!(action, Action::NativeView(_) | Action::PlannedGeometry(_))
+                !matches!(
+                    action,
+                    Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
+                )
             });
             self.residency.rollback();
         }

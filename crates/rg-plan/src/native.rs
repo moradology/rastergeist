@@ -48,6 +48,17 @@ impl<'a> NativeRowPlanner<'a> {
         tile: NativeTileSpec,
         mode: NativeTileMode,
     ) -> Result<(), PlanError> {
+        self.push_output(inputs, tile, mode, NativeOutput::Display, &[])
+    }
+
+    pub fn push_output(
+        &mut self,
+        inputs: &'a [InputBinding],
+        tile: NativeTileSpec,
+        mode: NativeTileMode,
+        display: NativeOutput,
+        resident: &[bool],
+    ) -> Result<(), PlanError> {
         if mode == NativeTileMode::Skip {
             return Ok(());
         }
@@ -95,11 +106,12 @@ impl<'a> NativeRowPlanner<'a> {
                     format,
                     arena,
                     unit_kind(output, tile),
+                    resident,
                 )
             };
             match mode {
                 NativeTileMode::Skip => Ok(()),
-                NativeTileMode::Display => append(rect.y0, rect.y1, NativeOutput::Display),
+                NativeTileMode::Display => append(rect.y0, rect.y1, display),
                 NativeTileMode::HistogramOnly => {
                     append(rect.y0, rect.y1, NativeOutput::HistogramOnly)
                 }
@@ -112,13 +124,13 @@ impl<'a> NativeRowPlanner<'a> {
                     // keeps at least its last row, and hence a physical dependency.
                     let height = rect.height();
                     if rows == 0 || height <= 1 {
-                        return append(rect.y0, rect.y1, NativeOutput::Display);
+                        return append(rect.y0, rect.y1, display);
                     }
                     let split = rect.y0 + rows.min(height - 1);
                     if histogram_prefix {
                         append(rect.y0, split, NativeOutput::HistogramOnly)?;
                     }
-                    append(split, rect.y1, NativeOutput::Display)
+                    append(split, rect.y1, display)
                 }
             }
         })();

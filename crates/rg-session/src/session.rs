@@ -26,6 +26,7 @@ pub struct SessionConfig {
     pub arena_bytes: usize,
     pub streaming_band_rows: u32,
     pub max_inflight_fetches: usize,
+    pub gpu_expr: bool,
 }
 
 impl Default for SessionConfig {
@@ -35,6 +36,7 @@ impl Default for SessionConfig {
             streaming_band_rows: 16,
             // Multiplexed origins can use more streams than an HTTP/1.1 pool.
             max_inflight_fetches: 8,
+            gpu_expr: false,
         }
     }
 }
@@ -122,6 +124,8 @@ pub struct Session {
     frags: BTreeMap<u64, Frag>,
     /// The latest `NativeView` manifest and the query it belongs to.
     view: Option<(QueryId, Vec<u8>)>,
+    /// Manifest bytes awaiting consumption, query-scoped like the poll record.
+    held_view: Option<(QueryId, Vec<u8>)>,
     /// The most recently submitted query (any kind). The engine's live `NativeStats` and
     /// manifest flags describe exactly this query and reset at its successor's submission.
     latest: Option<QueryId>,
@@ -144,6 +148,7 @@ pub fn ramp_lut(kind: u32) -> Option<[u8; 1024]> {
 impl Session {
     pub fn new(config: SessionConfig) -> Self {
         let cfg = Config {
+            gpu_expr: config.gpu_expr,
             arena_bytes: config.arena_bytes,
             max_inflight_fetches: config.max_inflight_fetches,
             streaming_band_rows: config.streaming_band_rows.max(1),
@@ -164,6 +169,7 @@ impl Session {
             active: None,
             frags: BTreeMap::new(),
             view: None,
+            held_view: None,
             latest: None,
             held: None,
             registry: Registry::default(),
@@ -348,6 +354,7 @@ impl Session {
             } => self
                 .engine
                 .set_gpu_limits(max_texture_size, max_array_layers),
+            Cmd::SetGpuExpr(on) => self.engine.set_gpu_expr(on),
             Cmd::SetPagedNative { on, page_size } => self.engine.set_paged_native(on, page_size),
             Cmd::ManifestFailed { seq } => {
                 let ok = self.engine.manifest_failed(seq);
@@ -443,11 +450,22 @@ impl Session {
                 return vec![Event::Reply(Reply::ResidentStats(stats))];
             }
             Cmd::PagePoolStats => {
-                let s = self.engine.page_pool_stats();
+                let mut s = self.engine.page_pool_stats();
+                let mut pool_bytes = s.pool.map_or(0, |p| p.bytes());
+                let mut table_bytes = s.table.map_or(0, |p| p.bytes());
+                for b in self.engine.band_pool_stats() {
+                    pool_bytes += b.pool.map_or(0, |p| p.bytes());
+                    table_bytes += b.table.map_or(0, |p| p.bytes());
+                    s.resident += b.resident;
+                    s.complete += b.complete;
+                    s.mapped += b.mapped;
+                    s.streaming += b.streaming;
+                    s.truncated += b.truncated;
+                }
                 return vec![Event::Reply(Reply::PagePoolStats([
                     self.engine.residency_gpu_bytes(),
-                    s.pool.map_or(0, |p| p.bytes()),
-                    s.table.map_or(0, |t| t.bytes()),
+                    pool_bytes,
+                    table_bytes,
                     u64::from(s.resident),
                     u64::from(s.mapped),
                     u64::from(s.complete),
@@ -588,9 +606,60 @@ impl Session {
     /// Return the next record, advancing the engine by up to `budget` work units unless a
     /// record is already held by [`Session::peek_len`].
     pub fn poll(&mut self, budget: WorkBudget) -> PollRecord {
-        match self.held.take() {
-            Some(record) => record,
-            None => self.advance(budget),
+        self.discard_stale_held();
+        let record = self.held.take().unwrap_or_else(|| self.advance(budget));
+        match (&record.tag, &record.payload) {
+            (PollTag::NativeView | PollTag::GpuLayer, _) => {
+                self.engine.ack_manifest();
+                self.view = self.held_view.take();
+            }
+            (
+                PollTag::NativeBandStrip,
+                Payload::NativeStrip {
+                    group,
+                    tile_id,
+                    row_start,
+                    row_count,
+                    token,
+                    ..
+                },
+            ) => {
+                if let Some(Frag::Strip(bytes)) = self.frags.get(token) {
+                    self.engine.ack_band_strip(
+                        QueryId(record.query),
+                        *group,
+                        *tile_id,
+                        *row_start,
+                        *row_count,
+                        bytes,
+                    );
+                }
+            }
+            _ => {}
+        }
+        record
+    }
+
+    fn discard_stale_held(&mut self) {
+        let Some(r) = &self.held else {
+            return;
+        };
+        let q = QueryId(r.query);
+        let stale = match r.tag {
+            PollTag::NativeView | PollTag::GpuLayer => !self.engine.queued_manifest(q),
+            PollTag::NativeBandStrip => self.engine.active_query_id() != Some(q),
+            _ => false,
+        };
+        if stale {
+            self.held_view = None;
+            if let Some(PollRecord {
+                payload: Payload::NativeStrip { token, .. },
+                ..
+            }) = self.held.take()
+            {
+                self.frags.remove(&token);
+                self.engine.release(FragToken(token));
+            }
         }
     }
 
@@ -599,6 +668,7 @@ impl Session {
     /// until `poll` consumes it, so a host whose buffer is too small can grow it and retry
     /// without losing, replaying or skipping a record.
     pub fn peek_len(&mut self, budget: WorkBudget) -> usize {
+        self.discard_stale_held();
         if self.held.is_none() {
             self.held = Some(self.advance(budget));
         }
@@ -612,7 +682,8 @@ impl Session {
     /// is dropped here so that no query ever reports two terminals. The drop spends this
     /// poll: a `Yield` is returned instead of polling again with a fresh full budget.
     fn advance(&mut self, budget: WorkBudget) -> PollRecord {
-        let action = self.engine.poll(budget);
+        let action = self.engine.poll_held(budget);
+        let gpu_layer = matches!(action, Action::GpuLayer(_));
         match action {
             Action::Idle => PollRecord::idle(),
             // A dispatch-only poll never asks the host for analytics work.
@@ -657,12 +728,47 @@ impl Session {
                 payload: Payload::CancelFetch { id: id.0 },
             },
             Action::PlannedGeometry(_) => unreachable!("sessions enable the GPU residency ledger"),
-            Action::NativeView(blob) => {
+            Action::NativeBandStrip {
+                query,
+                pool,
+                tile,
+                row_start,
+                row_count,
+                dtype,
+                data,
+                token,
+            } => {
+                let len = data.len() as u64;
+                self.frags.insert(token.0, Frag::Strip(data));
+                PollRecord {
+                    tag: PollTag::NativeBandStrip,
+                    query: query.0,
+                    payload: Payload::NativeStrip {
+                        group: pool,
+                        tile_id: tile.tile_id,
+                        ifd: u32::from(tile.primary_ifd),
+                        tx: tile.tx,
+                        ty: tile.ty,
+                        row_start,
+                        row_count,
+                        tile_w: tile.valid_rect.width(),
+                        tile_h: tile.valid_rect.height(),
+                        format: dtype as u32,
+                        token: token.0,
+                        len,
+                    },
+                }
+            }
+            Action::GpuLayer(blob) | Action::NativeView(blob) => {
                 let len = blob.len() as u64;
                 let query = self.query_hint();
-                self.view = Some((QueryId(query), blob));
+                self.held_view = Some((QueryId(query), blob));
                 PollRecord {
-                    tag: PollTag::NativeView,
+                    tag: if gpu_layer {
+                        PollTag::GpuLayer
+                    } else {
+                        PollTag::NativeView
+                    },
                     query,
                     payload: Payload::NativeView { len },
                 }
@@ -780,9 +886,23 @@ impl Session {
         self.frags.get(&token.0).map(Frag::bytes)
     }
 
-    /// The latest native view manifest of `query` (valid until the next `NativeView`); empty
-    /// for any other query.
+    /// Evaluate the installed GPU layer on one raw texel per binding. Word
+    /// samples use native low bits. Results are packed R32UI per channel.
+    pub fn eval_lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
+        self.engine.eval_lane(query, samples)
+    }
+
+    /// The delivered manifest, or the still-queued proposal for the requested query.
+    /// An unconsumed proposal never replaces the delivered mailbox.
     pub fn view(&self, query: QueryId) -> &[u8] {
+        // A peek may inspect the proposed manifest (e.g. to reject its sequence).
+        // Keep the last delivered blob valid and hide a proposal immediately on rollback.
+        if let Some((owner, blob)) = &self.held_view
+            && *owner == query
+            && self.engine.queued_manifest(query)
+        {
+            return blob;
+        }
         match &self.view {
             Some((owner, blob)) if *owner == query => blob,
             _ => &[],
