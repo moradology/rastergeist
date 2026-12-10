@@ -53,6 +53,9 @@ flowchart LR
 ## 3. Deep-Dive Decisions
 
 ### 3.1 Expression Compilation & WASM SIMD128
+
+Native WebGL2 views execute eligible expressions over resident band pages. Tier 1 interprets the packed register program in an aligned uniform-buffer ring. Tier 2 specializes the same instructions into GLSL and reads literals, calibration and band slots from that buffer. With `KHR_parallel_shader_compile`, the renderer polls completion and switches programs at a draw boundary. The cache holds up to 16 shapes per context. Slider updates reuse a shape when only parameters change.
+
 - **Executor:** **Vectorized SSA bytecode VM** over `LANES = 256` (1 KiB per `f32` register, ~20 KiB total L1 working set — fits 32 KiB L1d on x86 and 128 KiB on Apple Silicon).
 - **Why not runtime WASM emission (`wasm-encoder`) in v1?** Saves ~5–10% wall-clock at best (decode dominates), breaks native/WASM test parity, adds async compile latency + CSP risk + indirect table glue. Revisit *only* if a real workload spends >25% of wall-clock in VM compute (e.g., user-defined per-pixel functions).
 - **Edge superinstructions (day one):**
@@ -63,6 +66,11 @@ flowchart LR
 - **Coverage masks the sink, never the sources:** A 3×3 slope on a polygon boundary must read pixels *outside* the polygon.
 
 ### 3.2 Numeric & Validity Semantics
+
+The native shader first reconstructs each input at the fragment. The owning texel gates validity. Continuous inputs use normalized positive-weight neighbours or the footprint filter. Categorical inputs use nearest. Only absent pages can fall through to a coarser level. The program then applies calibration and arithmetic. RGB mosaic fragments claim stencil coverage only when all three outputs are displayable.
+
+Class E covers binary32 add, subtract, multiply, comparisons, selection and validity operations on normal inputs. It requires exact bits, including signed zero. Both GPU tiers use bit classification, explicit NaN propagation and rounding barriers. Division, square root and logarithm have the bounded-error Class B contract. The CPU VM supplies cursor values, histograms and exports.
+
 - **Explicit validity algebra (never NaN-as-nodata internally):**
   - Inside kernels: per-lane `u8` mask (`0x00`/`0xFF`) + per-chunk `Summary { AllValid, NoneValid, Mixed }`. `AllValid` skips all mask ops; `NoneValid` skips all value ops.
   - At boundaries (cache, export): 1-bit bitmaps.
@@ -93,7 +101,7 @@ flowchart LR
   - Verify `Content-Range` (or `Content-Length`) and delivered byte count; retry truncated `206` for the remainder.
   - Pin `ETag` (or `Last-Modified` / URL `versionId`) on the first metadata response; abort/restart on `SOURCE_CHANGED`.
 - **Multi-worker scaling (no `SharedArrayBuffer` / COOP+COEP required):** Shared-nothing N workers running the same plan over disjoint Hilbert partitions + a JS fetch hub deduplicating ranges.
-- **Output ports:** Single kernel pass can feed `Rgba8` (M0/M1 universal display — avoids WebGL2 float-texture quirks), `Scalar{dtype} + mask` (export / M2 GPU shader restyling via `R32F` + `R8UI`), and `Accumulate` (histograms/stats).
+- **Native output ports.** An atomic Manifest v4 assigns physical bands to typed array textures and carries their expression, parameters and physical level windows. Rust owns capacity, slots and eviction. The WebGL host executes the commands and uploads native strips. A successful typed-texture and UBO probe enables this path by default. Evaluated scalar and RGBA tiles serve fallback devices and expressions. The WASM accumulation port supplies numeric analytics.
 
 ---
 

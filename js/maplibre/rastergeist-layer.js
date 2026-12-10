@@ -19,6 +19,7 @@
 // Zero runtime dependencies. MapLibre GL JS v4 (`render(gl, matrix)`) and v5
 // (`render(gl, { defaultProjectionData: { mainMatrix } })`) are both supported.
 
+import { Abi } from "../host/abi.js";
 import { lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import {
@@ -118,6 +119,7 @@ export class RastergeistLayer {
     this._restoreOnContextLoss = o.restoreOnContextLoss ?? true;
     // Single views use the Manifest v4 page pool after the WebGL2 probe succeeds.
     // An explicit false or an unavailable pool selects the per-tile renderer.
+    this._gpuExpr = o.gpuExpr ?? true;
     this._pagedNative = o.pagedNative ?? true;
     this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
     this._listeners = new Map();
@@ -143,6 +145,7 @@ export class RastergeistLayer {
   }
 
   _resetRuntime() {
+    this._cursor = this._cursorModule = null;
     this._state = "detached"; // see LAYER_TRANSITIONS; afterwards written only by _transition()
     this.map = null;
     this._gl = null;
@@ -271,6 +274,9 @@ export class RastergeistLayer {
       if (this._renderer && renderer.drawsData) {
         flashing = this._draw(m, width, height);
         this._noteHealthy();
+      } else {
+        renderer.releaseClaimTarget();
+        this._stats = null;
       }
     } catch (error) {
       this._onRenderError(error);
@@ -286,6 +292,13 @@ export class RastergeistLayer {
   }
 
   onRemove(map, gl) {
+    if (this._cursor) {
+      const a=this._cursor;
+      a.x.rg_engine_free(a.handle);
+      a.x.rg_free(a.inPtr,a.inCap);
+      a.x.rg_free(a.outPtr,a.outCap);
+      this._cursor=this._cursorModule=null;
+    }
     const lost = Boolean(gl?.isContextLost?.() ?? this._gl?.isContextLost?.());
     const beforeId = lost && this._restoreOnContextLoss ? this._layerAbove(map) : undefined;
     clearTimeout(this._planTimer);
@@ -335,7 +348,11 @@ export class RastergeistLayer {
       else if (next.rgb) range = normalizeRange(RGB_DEFAULT_RANGE);
       else if (wasRgb || this._range.kind === "awaitingSketch") range = normalizeRange("auto");
     }
-    // Commit.
+    // The relay FIFO includes Rust's page-table commits. Keep it in order when only
+    // the formula or stretch changes over the same physical inputs.
+    const old = this._source;
+    const reuseBands = this._renderer?.gpuLayer && old &&
+      JSON.stringify(old.scenes ?? old.urls) === JSON.stringify(next.scenes ?? next.urls);
     this._source = next;
     this._claimBudgetExceeded = false;
     this._sourceRev++;
@@ -348,7 +365,7 @@ export class RastergeistLayer {
     // Queued ops of the old source are obsolete: start a fresh relay epoch (the worker resets its
     // byte window and residency ledger), drop the host cache, then stream the new source.
     // A lost context has no cache or queue, and a resync would wake the suspended worker.
-    if (this._worker && this._state === "ready") this._resync("source changed", false);
+    if (!reuseBands && this._worker && this._state === "ready") this._resync("source changed", false);
     this._plan(true);
     this._requestRepaint();
     return this;
@@ -408,7 +425,7 @@ export class RastergeistLayer {
       return this;
     }
     this._setRange({ kind: "manual" }, range);
-    if (this._source?.rgb) this._plan(true); // RGB stretch is baked into RGBA8 strips by the worker.
+    if (this._source?.rgb) this._plan(true); // The manifest carries the RGB stretch.
     else this._sendStyle({ vmin: range.vmin, vmax: range.vmax });
     return this;
   }
@@ -487,7 +504,8 @@ export class RastergeistLayer {
     const ll = toLngLat(lngLat);
     if (!ll || Math.abs(ll[1]) > MAX_LAT) return null;
     const [x, y] = lonLatTo3857(ll[0], ll[1]);
-    return composeInspection(ll[0], ll[1], x, y, this._lookup(x, y), null);
+    const gpu = this._lookup(x, y);
+    return composeInspection(ll[0], ll[1], x, y, gpu, null);
   }
 
   /**
@@ -611,6 +629,10 @@ export class RastergeistLayer {
       // Texture creation binds on the active unit; keep it on a guarded unit (MapLibre may leave TEXTURE3+ active).
       this._gl.activeTexture(this._gl.TEXTURE0);
       this._renderer = new SharedTileRenderer(this._gl, this._caps, new GpuLedger(), { pagedNative: this._pagedActive() });
+      if (this._gpuExpr && this._caps.gpuExpr) {
+        this._renderer.enableRaw();
+        this._renderer.evalLane = (samples,scene) => this._cursorLane(samples,scene.rawLayer);
+      }
       this._renderer.byteCap = this._caps.gpuBudgetBytes;
     }, { verify: true });
   }
@@ -624,8 +646,26 @@ export class RastergeistLayer {
     const out = { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
       df64Verified: caps.df64Verified ?? false };
     // A successful probe supplies the limits for the page pool.
-    if (this._pagedActive()) Object.assign(out, { pagedNative: true, maxArrayTextureLayers: caps.maxArrayTextureLayers ?? 0 });
+    if (this._pagedActive()) Object.assign(out, { pagedNative: true, gpuExpr: this._gpuExpr && caps.gpuExpr, rawFixedBytes:this._renderer?.rawPass?.ring.size, maxArrayTextureLayers: caps.maxArrayTextureLayers ?? 0 });
     return out;
+  }
+
+  _cursorLane(samples, layer) {
+    if (!this._cursor) {
+      const wasm = new WebAssembly.Instance(this._cursorModule).exports;
+      this._cursor = new Abi(wasm, wasm.rg_engine_new(0,1));
+    }
+    const abi = this._cursor;
+    if (abi.layer !== layer) {
+      const bytes = layer.wire;
+      const ptr = abi.x.rg_alloc(bytes.length);
+      try {
+        new Uint8Array(abi.memory.buffer,ptr,bytes.length).set(bytes);
+        if (abi.x.rg_cursor_layer(abi.handle,1,ptr,bytes.length)<0) throw Error("Invalid cursor expression");
+        abi.layer = layer;
+      } finally { abi.x.rg_free(ptr,bytes.length); }
+    }
+    return abi.evalLane(1,samples);
   }
 
   _disposeGpu() {
@@ -830,15 +870,15 @@ export class RastergeistLayer {
     this._stats = stats;
     this._t.drawFrames++;
     this._t.lastDrawMs = performance.now() - start;
-    return stats.flashing;
+    return stats.flashing || (this._renderer.drawsPaged && this._renderer.gpuLayer && this._renderer.rawPass.pending);
   }
 
   _lookup(x, y) {
     const r = this._renderer;
     if (!r || this._lost) return null;
     if (!r.pagedView) return r.lookup(x, y);
-    // A paged view keeps no CPU copy of its texels: the value is read back from the pool,
-    // which touches the read framebuffer and needs clean pack state on MapLibre's context.
+    if (r.gpuLayer) return r.lookup(x, y);
+    // The evaluated scalar path reads the texture through the read framebuffer.
     return this._guard.run(() => {
       this._guard.prepareReadback();
       return r.lookup(x, y);
@@ -958,6 +998,7 @@ export class RastergeistLayer {
     };
     const init = { type: "init", relay: true, epoch: this._epoch, relayWindow: this._relayWindow,
       capabilities: this._relayCapabilities() };
+    init.gpuExpr = this._gpuExpr;
     init.pagedNative = this._pagedNative;
     worker.postMessage(init);
   }
@@ -1018,6 +1059,7 @@ export class RastergeistLayer {
     const t = this._t;
     switch (m.type) {
       case "ready":
+        this._cursorModule = m.cursorModule;
         if (this._state === "starting") this._transition("ready");
         else if (this._state === "starting-lost") this._transition("ready-lost");
         this._emit("ready", { renderer: m.renderer, capabilities: this._caps });
@@ -1136,11 +1178,11 @@ function composeInspection(lng, lat, x, y, gpu, exact) {
   return {
     lng, lat, x, y,
     source: gpu ? "gpu" : "engine",
-    kind: gpu ? "scalar" : exact.kind,
+    kind: gpu ? (gpu.rgb ? "rgb" : "scalar") : exact.kind,
     valid: Boolean(primary.valid),
     value: primary.valid ? primary.value : NaN,
-    rgb: exact?.rgb ?? null,
-    rgba: exact?.rgba ?? null,
+    rgb: gpu?.rgb ?? exact?.rgb ?? null,
+    rgba: gpu?.rgba ?? exact?.rgba ?? null,
     ifd: primary.ifd ?? null,
     tile: gpu ? { tx: gpu.tx, ty: gpu.ty, col: gpu.col, row: gpu.row } : null,
     gpu: gpu ?? null,

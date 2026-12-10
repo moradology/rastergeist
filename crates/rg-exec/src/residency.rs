@@ -26,7 +26,6 @@ pub(crate) fn scene_geometry_bytes(vertices: u64, indices: u64) -> u64 {
 pub(crate) struct GroupId(u32);
 
 impl GroupId {
-    #[cfg(test)]
     pub(crate) const ZERO: Self = Self(0);
 
     pub(crate) fn raw(self) -> u32 {
@@ -420,11 +419,9 @@ impl ResidencyLedger {
     pub fn plan_bands(
         &mut self,
         query: rg_core::QueryId,
-        expr: crate::gpu_layer::Expression,
+        views: Vec<crate::band_pool::BandScene>,
+        mosaic: bool,
         cap: u64,
-        layer: &[LevelGeometry],
-        mesh: Option<&SceneMesh>,
-        tiles: &[PagedTile],
         display: rg_plan::PageCamera,
         budget: u64,
         row_streaming: bool,
@@ -443,11 +440,9 @@ impl ResidencyLedger {
         match self.bands.plan(
             seq,
             query,
-            expr,
+            views,
+            mosaic,
             limits,
-            layer,
-            mesh,
-            tiles,
             display,
             budget,
             row_streaming,

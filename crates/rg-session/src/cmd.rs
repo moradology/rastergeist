@@ -248,6 +248,19 @@ pub enum Submit {
         height: u32,
         ir: Vec<u8>,
     },
+    NativeMosaicRgb {
+        bindings: Vec<(u32, u32)>,
+        counts: Option<Vec<u32>>,
+        n_scenes: u32,
+        envelopes: Option<Vec<[f64; 4]>>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        ir: [Vec<u8>; 3],
+        vmin: f32,
+        vmax: f32,
+        gamma: f32,
+    },
     /// Header-only probe of `1..=256` sources.
     Probe { sources: Vec<u32> },
 }

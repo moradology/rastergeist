@@ -550,9 +550,7 @@ impl Engine {
             self.native_stats.rows += u64::from(out_rect.height());
             // The host uploads every strip it receives: the ledger tracks each
             // texture's row prefix and whether it holds any nodata word.
-            let invalid = (format == PixelFormat::R32ui)
-                .then(|| invalid_bounds(out_rect, &data))
-                .flatten();
+            let invalid = invalid_bounds(out_rect, &data, format);
             self.residency
                 .observe_strip(qid, tile.tile_id, out_rect.y0, out_rect.y1, invalid);
             return Some(Action::NativeStrip {
@@ -583,14 +581,18 @@ impl Engine {
 /// Bounding box, in tile coordinates, of the nodata words of an R32UI strip
 /// covering `r`: the evidence of opacity a strip leaves (the frontier derives
 /// the same box from the same words).
-fn invalid_bounds(r: Rect, data: &[u8]) -> Option<Rect> {
+fn invalid_bounds(r: Rect, data: &[u8], format: PixelFormat) -> Option<Rect> {
     let width = r.width() as usize;
     let mut invalid: Option<Rect> = None;
     for (dy, row) in data.chunks_exact(width * 4).enumerate() {
         let mut bad = row
             .chunks_exact(4)
             .enumerate()
-            .filter(|(_, p)| **p == rg_core::r32ui::NODATA.to_le_bytes());
+            .filter(|(_, p)| match format {
+                PixelFormat::R32ui => **p == rg_core::r32ui::NODATA.to_le_bytes(),
+                PixelFormat::Rgba8 => p[3] == 0,
+                PixelFormat::F32 => false,
+            });
         let Some((first, _)) = bad.next() else {
             continue;
         };

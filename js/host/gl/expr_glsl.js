@@ -95,3 +95,102 @@ export function decodeGpuInsn(word) {
     b: reg(GPU_ABI.B_SHIFT), c: reg(GPU_ABI.C_SHIFT), facts, paramWords: paramCount[op] ?? 0,
   };
 }
+
+// Three independently register-allocated RGB segments fit in the WebGL2 minimum
+// 16 KiB block. Each segment has a header and at most 256 (opcode + 3 parameters).
+export const EXPR_BLOCK_BYTES = 3 * (4 + GPU_ABI.MAX_INSNS * 4) * 4;
+export const MAX_RAW_INPUTS = 7; // two samplers per input plus a colour ramp
+
+const operations = [
+  "band(p)", "literal(word(p))", "plus(a,b)", "minus(a,b)", "times(a,b)", "divide(a,b)",
+  "Lane(uintBitsToFloat(mag(a.x)),a.ok,a.nan)", "root(a)", "logarithm(a)", "clip(a,p)",
+  "compare(a,b,true)", "compare(a,b,false)", "choose(a,b,c)", "coalesce(a,b)",
+  "Lane(float(a.ok),true,false)",
+];
+
+export function expressionShape(segments) {
+  return segments.map(({words}) => {
+    const h = decodeGpuHeader(words);
+    // Data-flow, opcodes and outputs alone affect specialization. Proofs in the
+    // high byte describe current parameters and can change on a slider tick.
+    return [h.outputs.join(","), ...words.subarray(4,4+h.count).map(w => w & 0xffffff)].join("/");
+  }).join("|");
+}
+
+export function expressionGLSL(inputCount, segments = null) {
+  const common = `
+layout(std140) uniform Expression { uvec4 code[${EXPR_BLOCK_BYTES / 16}]; };
+uniform uint u_round_mask;
+uniform ivec3 u_segments;
+uint word(int i) { return code[i >> 2][i & 3]; }
+float rounded(float x) { return uintBitsToFloat(floatBitsToUint(x) ^ u_round_mask); }
+uint mag(float x) { return floatBitsToUint(x) & 0x7fffffffu; }
+struct Lane { float x; bool ok; bool nan; };
+Lane inputs[${inputCount}];
+Lane literal(uint bits) { return Lane(uintBitsToFloat(bits),true,(bits & 0x7fffffffu)>0x7f800000u); }
+Lane missing() { return Lane(0.,false,false); }
+bool zero(Lane a) { return !a.nan && mag(a.x)==0u; }
+bool infinite(Lane a) { return !a.nan && mag(a.x)==0x7f800000u; }
+Lane arith(Lane a,Lane b,float x,bool n) { return Lane(rounded(x),a.ok && b.ok,a.nan || b.nan || n); }
+Lane plus(Lane a,Lane b) { return arith(a,b,a.x+b.x,infinite(a)&&infinite(b)&&floatBitsToUint(a.x)!=floatBitsToUint(b.x)); }
+Lane minus(Lane a,Lane b) { return arith(a,b,a.x-b.x,infinite(a)&&infinite(b)&&floatBitsToUint(a.x)==floatBitsToUint(b.x)); }
+Lane times(Lane a,Lane b) { return arith(a,b,a.x*b.x,(infinite(a)&&zero(b))||(infinite(b)&&zero(a))); }
+Lane divide(Lane a,Lane b) { if(zero(b)) return missing(); return arith(a,b,a.x/b.x,infinite(a)&&infinite(b)); }
+Lane band(int p) {
+  Lane a=inputs[int(word(p))], s=literal(word(p+1)), off=literal(word(p+2));
+  if(word(p+1)==0x3f800000u && zero(off)) return a; return times(plus(a,off),s);
+}
+Lane root(Lane a) { if(a.nan || zero(a)) return a; if(a.x<0.) return missing(); return Lane(sqrt(a.x),a.ok,false); }
+Lane logarithm(Lane a) { if(a.nan) return a; if(a.x<=0.) return missing(); return Lane(log2(a.x)*0.301029995664,a.ok,false); }
+Lane clip(Lane a,int p) {
+  Lane lo=literal(word(p)), hi=literal(word(p+1));
+  a.x=!a.nan && !lo.nan && a.x<lo.x ? lo.x : !a.nan && !hi.nan && a.x>hi.x ? hi.x : a.x;
+  return a;
+}
+Lane compare(Lane a,Lane b,bool gt) { return Lane(float(!a.nan&&!b.nan&&(gt?a.x>b.x:a.x<b.x)),a.ok&&b.ok,false); }
+Lane choose(Lane a,Lane b,Lane c) { Lane r=b; if(zero(a)) r=c; r.ok=r.ok&&a.ok; return r; }
+Lane coalesce(Lane a,Lane b) { if(a.ok) return a; return b; }
+uint packedWord(Lane a) { return a.ok && !a.nan && mag(a.x)<0x7f800000u ? floatBitsToUint(a.x)^0x7f800000u : 0u; }`;
+  if (!segments) return common + `
+uvec3 interpret(int base) {
+  Lane regs[16];
+  for (int j=0;j<16;j++) regs[j]=missing();
+  int count=int(word(base)), p=base+4+((count+3)&~3);
+  for (int i=0;i<count;i++) {
+    uint w=word(base+4+i);
+    Lane a=regs[(w>>12)&15u], b=regs[(w>>16)&15u], c=regs[(w>>20)&15u], r;
+    switch (int(w&255u)) {
+      ${operations.map((expr,i)=>`case ${i}: r=${expr}; ${paramCount[i] ? "p+="+paramCount[i]+";" : ""} break;`).join("\n")}
+      default: r=missing(); break;
+    }
+    regs[(w>>8)&15u]=r;
+  }
+  uint indices=word(base+1);
+  uvec3 values=uvec3(0);
+  for(int j=0;j<int(word(base+2));j++) values[j]=packedWord(regs[(indices>>(8*j))&255u]);
+  return values;
+}
+uvec3 evaluate() {
+  uvec3 result=interpret(u_segments.x);
+  for(int i=1;i<3;i++) if(u_segments[i]>=0) result[i]=interpret(u_segments[i]).x;
+  return result;
+}`;
+  const lines = ["uvec3 evaluate() {", "uvec3 result=uvec3(0);"];
+  let base = 0;
+  segments.forEach(({words}, channel) => {
+    const hdr = decodeGpuHeader(words), names = [];
+    let param = base + hdr.paramsOffset;
+    for (let i=0; i<hdr.count; i++) {
+      const {op,dst,a,b,c,paramWords} = decodeGpuInsn(words[4+i]);
+      const vars = {a:names[a], b:names[b], c:names[c], p:String(param)};
+      const expr = operations[op].replace(/\b[abcp]\b/g, k=>vars[k]);
+      const name = `v${channel}_${i}`;
+      lines.push(`Lane ${name}=${expr};`);
+      names[dst] = name;
+      param += paramWords;
+    }
+    hdr.outputs.forEach((reg,j)=>lines.push(`result[${channel+j}]=packedWord(${names[reg]});`));
+    base += words.length;
+  });
+  return common + lines.join("\n") + "\nreturn result; }";
+}

@@ -31,7 +31,6 @@ function mosaicScenes(msg) {
   if (!Array.isArray(scenes) || !scenes.length || scenes.length > limits.maxScenes) {
     throw Error(`nativeMosaic3857 needs 1..${limits.maxScenes} scenes`);
   }
-  if (msg.rgbIrBytes) throw Error("RGB mosaics are not supported; use a scalar expression");
   const inputs = [], counts = [], envelopes = [];
   for (const scene of scenes) {
     const group = scene?.inputs ?? [scene];
@@ -226,7 +225,7 @@ let testHooks = false;
 // maxTextureSize }` to force the page side (a power of two, 8..256) or to lower the device
 // limits the ledger shapes the pool's atlas for (tests and diagnostics).
 let pagedOption = null;
-let gpuExprOption = false;
+let gpuExprOption = true;
 function setPagedOption(value = true) {
   pagedOption = value ? { pageSize: 0, ...(typeof value === "object" ? value : {}) } : null;
 }
@@ -562,7 +561,7 @@ function drawFrame(epoch, requested) {
   } else if (!flashing && meshOverlay) {
     clock.deferLabels(start, () => { if (generation === epoch) requestDraw(); });
   }
-  if (flashing) requestDraw();
+  if (flashing || (native.drawsPaged && native.gpuLayer && native.rawPass.pending)) requestDraw();
   // Idle: restore full quality (see the "idle" quality event).
   clock.armIdle(governor.level && !flashing ? () => {
     if (generation === epoch && nativeMode && native && !clock.pending) govern({ type: "idle" });
@@ -756,13 +755,14 @@ function uploadFragment(x, y, w, h, ptr, len) {
   }
 }
 
-let wasmPromise = null;
+let wasmPromise = null, compiledModule = null;
 function ensureWasm() {
   if (!wasmPromise) {
     wasmPromise = (async () => {
       const wasmUrl = new URL("../wasm/rg_wasm.wasm", import.meta.url);
       const resp = await fetch(wasmUrl);
-      const { instance } = await WebAssembly.instantiateStreaming(resp, {});
+      const { instance, module } = await WebAssembly.instantiateStreaming(resp, {});
+      compiledModule = module;
       const ex = instance.exports;
       if (typeof ex.rg_abi_version === "function" && ex.rg_abi_version() !== 3) {
         throw new Error(`WASM ABI mismatch: expected 3, got ${ex.rg_abi_version()}`);
@@ -1164,6 +1164,7 @@ function restoreContext(restoring) {
 
 function reportReady(type) {
   self.postMessage({ type, renderer: relay ? "relay" : gl ? "webgl2" : "2d", capabilities,
+    ...(relay && gpuExprOption ? {cursorModule:compiledModule} : {}),
     tier: capabilities.tier, gpuBudgetBytes: capabilities.gpuBudgetBytes, generation });
 }
 
@@ -1206,6 +1207,8 @@ function initRelay(msg) {
     tier: caps.tier ?? "relay",
     df64Verified: caps.df64Verified ?? false,
     // The host's probe decides whether its context can hold the page pool.
+    gpuExpr: caps.gpuExpr === true,
+    rawFixedBytes: caps.rawFixedBytes ?? 0,
     pagedNative: caps.pagedNative === true,
     maxArrayTextureLayers: Number(caps.maxArrayTextureLayers) || 0,
   };
@@ -1219,7 +1222,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "init" && msg.relay) {
     testHooks = !!msg.testHooks;
     setPagedOption(msg.pagedNative);
-    gpuExprOption = msg.gpuExpr === true;
+    gpuExprOption = msg.gpuExpr !== false;
     try {
       initRelay(msg);
       await ensureWasm();
@@ -1257,6 +1260,8 @@ self.onmessage = async (ev) => {
       const caps = msg.capabilities;
       capabilities.maxTextureSize = Number(caps.maxTextureSize) || capabilities.maxTextureSize;
       capabilities.maxArrayTextureLayers = Number(caps.maxArrayTextureLayers) || 0;
+      capabilities.gpuExpr = caps.gpuExpr === true;
+      capabilities.rawFixedBytes = caps.rawFixedBytes ?? 0;
       capabilities.pagedNative = caps.pagedNative === true;
     }
     relay.ops = [];
@@ -1278,7 +1283,7 @@ self.onmessage = async (ev) => {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
     setPagedOption(msg.pagedNative);
-    gpuExprOption = msg.gpuExpr === true;
+    gpuExprOption = msg.gpuExpr !== false;
     try {
       deviceProfile = msg.deviceProfile;
       openContext();
@@ -1675,7 +1680,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     if (mosaic) {
       // Mosaic tiles are keyed by their scene's bindings, so scene edits keep residency.
       display.touch();
-      native.layer("mosaic", exprKey, false);
+      native.layer("mosaic", exprKey, isRgb);
       let at = 0;
       native.setScenes(mosaic.counts.map(n => bindings.slice(2 * at, 2 * (at += n)).join(",")));
     } else {
@@ -1702,10 +1707,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // executes. The planner's budget is that same cap less the fixed bytes: no safety factor,
     // no retry. A mosaic also reserves its coverage floor at the planned camera, so its tiles
     // always leave room to draw them at that floor.
-    const claimBytes = relay && mosaic && msg.claimSize ? msg.claimSize[0] * msg.claimSize[1] * 8 : 0;
+    const claimBytes = relay && mosaic?.counts.length >= 2 && msg.claimSize ? msg.claimSize[0] * msg.claimSize[1] * 8 : 0;
     if (claimBytes + RENDERER_BYTES >= byteCap) return fallback(msg, "GPU budget cannot fit the private mosaic claim target", { camera, claimTarget: "budget-exceeded" });
     abi.setNativeGpuBudget(Math.max(1, byteCap - RENDERER_BYTES - Math.max(8, claimBytes)));
-    abi.setNativeResidencyCap(native.byteCap);
+    // Leave room for the next target during planning. The current target is
+    // already in fixedGpuBytes; the manifest determines the actual replacement.
+    abi.setNativeResidencyCap(native.byteCap - claimBytes + (native.claimBytes ?? 0));
     // The ledger skips coarse tiles the GL cannot allocate itself: no phantom textures.
     const maxTexture = Number(capabilities.maxTextureSize);
     const textureLimit = Number.isFinite(maxTexture) && maxTexture > 0 ? Math.floor(maxTexture) : 0;
@@ -1721,8 +1728,13 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // Single views go through the page pool (Manifest v4) when the renderer can execute it.
     // A change empties the ledger; the renderer is empty too (a new renderer or engine).
     abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
-    if (gpuExprOption) abi.setGpuExpr(paged && capabilities.gpuExpr === true);
-    if (relay) native.claimBytes = claimBytes;
+    const raw = gpuExprOption && paged && capabilities.gpuExpr === true;
+    abi.setGpuExpr(raw);
+    if (raw) {
+      if (relay) native.rawFixedBytes = capabilities.rawFixedBytes;
+      else native.enableRaw();
+    }
+    if (relay) native.plannedClaimBytes = claimBytes;
     nativeConfigured = true;
     reportedFixed = null; // a replacement engine's ledger starts at zero: always report here
     syncFixedGpuBytes();
@@ -1748,7 +1760,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const projection = pagedActive() ? msg.projection : null;
   let qid = 0;
   if (isRgb) {
-    qid = nativeMode
+    qid = mosaic ? abi.submit("nativeMosaicRgb", {
+      bindings, counts:mosaic.counts, nScenes:mosaic.counts.length, envelopes:mosaic.envelopes,
+      bounds,width,height,ir:rgbIrBytes,vmin,vmax,gamma,
+    }, {projection,nearestFilter:!native.bilinear}) : nativeMode
       ? abi.submit("nativeCameraRgb", {
         bindings, bounds, width, height, ir: rgbIrBytes, vmin, vmax, gamma,
       }, { projection, nearestFilter: !native.bilinear })
@@ -1880,6 +1895,10 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       }
       if (step.done) {
         if (run.live) run.to("streaming", { job: null }); else run.job = null;
+        if (relay) {
+          abi.setNativeResidencyCap(native.byteCap);
+          syncFixedGpuBytes();
+        }
         clock.expireLabels();
         requestDraw();
         self.postMessage({ type: "nativeView", qid: run.view, viewportId: msg.viewportId, rowStreaming: native.rowStreaming, proof: liveCounters() });
@@ -1970,25 +1989,28 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
             arenaPeak: abi.arena().peak,
           });
         }
-      } else if (code === 6) {
+      } else if (code === 6 || code === 9) {
         // Own the bytes: installation may span turns while readers ingest
         // (which can grow and detach WASM memory).
         const bytes = abi.view(rec.query);
+        native.rawQuery = rec.query;
+        if (code === 9 && !relay) native.evalLane = (samples,scene) => abi.evalLane(rec.query, native.mosaicClaims ? [scene.index,...samples] : samples);
         const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
         run.to("installing", { view: rec.query, job: installJob(native.manifestSteps(bytes), seq) });
         if (!installManifest()) {
           dispatchOnly();
           break;
         }
-      } else if (code === 7) {
+      } else if (code === 7 || code === 10) {
         const token = rec.token;
         try {
-          const desc = rec.desc;
+          const desc = code === 7 ? rec.desc : [rec.query,rec.tileId,rec.ifd,rec.tx,rec.ty,rec.rowStart,
+            rec.rowCount,rec.tileWidth,rec.tileHeight,rec.dtype,rec.poolId];
           if (desc[0] !== qid) throw Error("Strip belongs to a different query");
           const len = rec.len;
           const format = desc[9];
           const ptr = abi.fragmentPtr(token);
-          const pixels = format === 0
+          const pixels = code === 10 ? abi.bandStrip(rec) : format === 0
             ? new Uint8Array(memory.buffer, ptr, len)
             : new Uint32Array(memory.buffer, ptr, len / 4);
           const start = performance.now();

@@ -22,12 +22,13 @@ struct BandPool {
 
 #[derive(Clone, Default)]
 pub(crate) struct BandPools {
-    pools: BTreeMap<BandKey, BandPool>,
-    installed: Option<(QueryId, Expression)>,
+    pools: BTreeMap<(GroupId, BandKey), BandPool>,
+    installed: Option<(QueryId, BTreeMap<u32, Expression>)>,
     mesh_bytes: u64,
 }
 
 pub(crate) struct BandWork {
+    pub scene: usize,
     slot: usize,
     pool: u32,
     sample: SampleType,
@@ -61,6 +62,15 @@ impl BandWork {
     }
 }
 
+pub(crate) struct BandScene<'a> {
+    pub index: u32,
+    pub group: GroupId,
+    pub expr: Expression,
+    pub mesh: Option<&'a SceneMesh>,
+    pub tiles: Vec<PagedTile>,
+    pub levels: Vec<LevelGeometry>,
+}
+
 pub(crate) struct BandPlan {
     pub manifest: Vec<u8>,
     pub work: Vec<BandWork>,
@@ -90,7 +100,7 @@ impl BandPools {
     }
     pub fn invalidate(&mut self, source: SourceId) -> bool {
         let mut changed = false;
-        for (&(s, _), p) in &mut self.pools {
+        for (&(_, (s, _)), p) in &mut self.pools {
             if s == source {
                 p.stale = true;
                 changed = true
@@ -107,8 +117,17 @@ impl BandPools {
         cmds
     }
     pub fn lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
-        let (q, expr) = self.installed.as_ref()?;
-        (*q == query).then(|| expr.lane(samples)).flatten()
+        let (q, scenes) = self.installed.as_ref()?;
+        if *q != query {
+            return None;
+        }
+        if let Some(expr) = scenes.get(&0)
+            && samples.len() == expr.inputs.len()
+        {
+            return expr.lane(samples);
+        }
+        let (&scene, samples) = samples.split_first()?;
+        scenes.get(&scene)?.lane(samples)
     }
     pub fn observe(&mut self, pool: u32, id: u32, y0: u32, y1: u32, data: &[u8]) {
         let p = self
@@ -148,6 +167,7 @@ impl BandPools {
         if *q != query {
             return None;
         }
+        let expr = expr.get(&0)?;
         let level = expr.inputs[0]
             .levels
             .iter()
@@ -155,7 +175,7 @@ impl BandPools {
         Some(
             expr.inputs
                 .iter()
-                .map(move |b| (b, &self.pools[&b.key], b.levels[level])),
+                .map(move |b| (b, &self.pools[&(GroupId::ZERO, b.key)], b.levels[level])),
         )
     }
 
@@ -201,16 +221,69 @@ impl BandPools {
         rows
     }
 
+    // A certificate is valid only for the current formula and currently mapped, fully
+    // ready pages. For nearest sampling the VM can recertify a whole page from mirrors.
+    // Interpolated values require the continuous-domain proof.
+    fn opaque_page(
+        &self,
+        group: GroupId,
+        expr: &Expression,
+        level: usize,
+        dims: [u32; 2],
+        page: u32,
+        px: u32,
+        py: u32,
+    ) -> bool {
+        let rect = Rect::new(
+            px * page,
+            py * page,
+            ((px + 1) * page).min(dims[0]),
+            ((py + 1) * page).min(dims[1]),
+        );
+        let by_domain = expr.opaque_by_domain();
+        if !by_domain && !expr.nearest_only() {
+            return false;
+        }
+        let mut sources = Vec::with_capacity(expr.inputs.len());
+        for input in &expr.inputs {
+            let pool = &self.pools[&(group, input.key)];
+            let ifd = input.levels[level];
+            let Some((slot, true)) = pool.pages.band_slot(ifd, rect.x0, rect.y0) else {
+                return false;
+            };
+            if pool.pages.tile_rows(GroupId::ZERO, ifd, rect) != rect.height() {
+                return false;
+            }
+            if !by_domain {
+                let Some(bytes) = pool.mirror.get(&slot) else {
+                    return false;
+                };
+                sources.push((input.sample.bytes_per_sample(), bytes));
+            }
+        }
+        by_domain
+            || (0..rect.height()).all(|y| {
+                (0..rect.width()).all(|x| {
+                    let at = (y * page + x) as usize;
+                    let mut samples = [0u32; 7];
+                    for (sample, &(bpp, bytes)) in samples.iter_mut().zip(&sources) {
+                        let mut word = [0; 4];
+                        word[..bpp].copy_from_slice(&bytes[at * bpp..(at + 1) * bpp]);
+                        *sample = u32::from_le_bytes(word);
+                    }
+                    expr.opaque_sample(&samples)
+                })
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &mut self,
         seq: u32,
         query: QueryId,
-        expr: Expression,
+        views: Vec<BandScene>,
+        mosaic: bool,
         limits: PagedLimits,
-        layer: &[LevelGeometry],
-        mesh: Option<&SceneMesh>,
-        tiles: &[PagedTile],
         camera: PageCamera,
         budget: u64,
         row_streaming: bool,
@@ -221,17 +294,24 @@ impl BandPools {
             mosaic: false,
             ..limits
         };
-        let unique: BTreeMap<_, _> = expr.inputs.iter().map(|b| (b.key, b.format)).collect();
-        let weight: u64 = unique.values().map(|f| f.bytes_per_texel()).sum();
-        let log2 = limits.page_log2(layer);
-        let table = limits.table_geometry(layer);
         let fixed = limits.fixed;
-        self.mesh_bytes = mesh.map_or(0, |m| {
-            crate::residency::scene_geometry_bytes(m.vertices.len() as u64, m.indices.len() as u64)
-        });
-        let group = GroupId::default();
+        self.mesh_bytes = views
+            .iter()
+            .filter_map(|v| v.mesh)
+            .map(|m| {
+                crate::residency::scene_geometry_bytes(
+                    m.vertices.len() as u64,
+                    m.indices.len() as u64,
+                )
+            })
+            .sum();
         let mut work = Vec::new();
-        let mut windows = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut payload = Vec::new();
+        let mut installed = BTreeMap::new();
+        let mut upper_scenes: Vec<(u32, GroupId, &SceneMesh, u8)> = Vec::new();
+        let mut certificate = BTreeMap::new();
+        let scene_count = views.len().max(1) as u64;
         self.pools.retain(|_, pool| {
             if pool.stale {
                 commands.push(free_pool(pool.id));
@@ -240,139 +320,226 @@ impl BandPools {
                 true
             }
         });
-        // Every band uses the same fitted footprint. Planning budgets in #68
-        // count four-byte pages, so convert total native texels to that unit.
-        let mut shares = BTreeMap::new();
-        let mut common_budget = budget.saturating_mul(4) / weight;
-        for (&key, &format) in &unique {
-            let bytes = format.bytes_per_texel();
-            let share = PagedLimits {
-                fixed: 0,
-                cap: limits
-                    .cap
-                    .saturating_sub(fixed + self.mesh_bytes)
-                    .saturating_mul(bytes)
-                    / weight,
-                page_size: 1 << log2,
-                ..limits
-            };
-            let pool = self.pools.get(&key);
-            let cap = pool
-                .map(|p| &p.pages)
-                .unwrap_or(&PageState::default())
-                .capacity(share, layer, format);
-            if let Some(cap) = cap {
-                common_budget = common_budget.min(cap * 4 / bytes);
-            }
-            shares.insert(key, share);
-        }
-        let footprint = mesh
-            .map(|m| {
-                PageState::default().fit_camera_pages(
-                    m,
-                    camera,
-                    group,
-                    log2,
-                    table.side(),
-                    common_budget,
+        for BandScene {
+            index,
+            group,
+            expr,
+            mesh,
+            tiles,
+            levels,
+        } in views
+        {
+            let unique: BTreeMap<_, _> = expr.inputs.iter().map(|b| (b.key, b.format)).collect();
+            let weight: u64 = unique.values().map(|f| f.bytes_per_texel()).sum();
+            let layer = &levels;
+            let log2 = limits.page_log2(layer);
+            let table = limits.table_geometry(layer);
+            let geometry_bytes = mesh.map_or(0, |m| {
+                crate::residency::scene_geometry_bytes(
+                    m.vertices.len() as u64,
+                    m.indices.len() as u64,
                 )
-            })
-            .transpose()?;
-        let mesh = mesh.filter(|_| footprint.as_ref().is_some_and(|p| !p.is_empty()));
-        if mesh.is_none() {
-            self.mesh_bytes = 0;
-        }
-        for (slot, b) in expr.inputs.iter().enumerate() {
-            if windows.contains_key(&b.key) {
-                continue;
-            }
-            let mut id = 1;
-            if !self.pools.contains_key(&b.key) {
-                let used: BTreeSet<_> = self.pools.values().map(|p| p.id).collect();
-                while used.contains(&id) {
-                    id += 1;
-                }
-            }
-            let pool = self.pools.entry(b.key).or_insert_with(|| BandPool {
-                id,
-                ..Default::default()
             });
-            pool.last_view = seq;
-            let mut physical = mesh.cloned();
-            let mut ifds = BTreeMap::new();
-            if let Some(m) = &mut physical {
-                for (level, &ifd) in m.levels.iter_mut().zip(&b.levels) {
-                    ifds.insert(level.ifd, ifd);
-                    level.ifd = ifd;
+            let mut windows = BTreeMap::new();
+            // Every band uses the same fitted footprint. Planning budgets in #68
+            // count four-byte pages, so convert total native texels to that unit.
+            let mut shares = BTreeMap::new();
+            let mut common_budget = budget.saturating_mul(4) / weight / scene_count;
+            for (&key, &format) in &unique {
+                let bytes = format.bytes_per_texel();
+                let share = PagedLimits {
+                    fixed: 0,
+                    cap: limits
+                        .cap
+                        .saturating_sub(fixed + self.mesh_bytes)
+                        .saturating_mul(bytes)
+                        / weight
+                        / scene_count,
+                    page_size: 1 << log2,
+                    ..limits
+                };
+                let pool = self.pools.get(&(group, key));
+                let cap = pool
+                    .map(|p| &p.pages)
+                    .unwrap_or(&PageState::default())
+                    .capacity(share, layer, format);
+                if let Some(cap) = cap {
+                    common_budget = common_budget.min(cap * 4 / bytes);
                 }
+                shares.insert(key, share);
             }
-            let mut band_tiles: Vec<_> = tiles
-                .iter()
-                .filter_map(|t| {
-                    let mut t = *t;
-                    t.coord.ifd = *ifds.get(&t.coord.ifd)?;
-                    Some(t)
+            let mut footprint = mesh
+                .map(|m| {
+                    PageState::default().fit_camera_pages(
+                        m,
+                        camera,
+                        GroupId::ZERO,
+                        log2,
+                        table.side(),
+                        common_budget,
+                    )
                 })
-                .collect();
-            let view = PagedView {
-                group,
-                tiles: &band_tiles,
-                mesh: physical.as_ref(),
-                filter_reach: None,
-                footprint: footprint.as_ref(),
-            };
-            let (decisions, extra) =
-                pool.pages
-                    .begin_views(&[view], shares[&b.key], layer, b.format)?;
-            let mut batch: Vec<_> = pool
-                .pages
-                .take_commits()
-                .into_iter()
-                .map(PageCmd::Commit)
-                .collect();
-            if matches!(decisions.first(), Some(PageCmd::Pool(..))) {
-                batch.clear();
-            }
-            for cmd in &decisions {
-                match cmd {
-                    PageCmd::Pool(..) => pool.mirror.clear(),
-                    PageCmd::Evict(slot) => {
-                        pool.mirror.remove(slot);
+                .transpose()?;
+            if let (Some(lower), Some(wanted)) = (mesh, footprint.as_mut()) {
+                for &(upper_id, upper_group, upper, upper_log2) in &upper_scenes {
+                    if log2 != upper_log2 {
+                        continue;
                     }
-                    _ => {}
+                    let Some(shift) = rg_mosaic::registered_offset(lower, upper) else {
+                        continue;
+                    };
+                    let reach = rg_plan::filter_reach(lower, camera);
+                    let page = 1 << log2;
+                    wanted.retain(|&(level, py, px), _| {
+                        !upper.levels.iter().enumerate().all(|(i, l)| {
+                            let Some([x0, y0, x1, y1]) = rg_mosaic::witness_box(
+                                lower,
+                                level,
+                                upper,
+                                l,
+                                shift,
+                                [px, py],
+                                page,
+                                reach[level],
+                            ) else {
+                                return false;
+                            };
+                            (y0..=y1).all(|y| {
+                                (x0..=x1).all(|x| {
+                                    *certificate.entry((upper_id, i, x, y)).or_insert_with(|| {
+                                        self.opaque_page(
+                                            upper_group,
+                                            &installed[&upper_id],
+                                            i,
+                                            l.dims,
+                                            page,
+                                            x,
+                                            y,
+                                        )
+                                    })
+                                })
+                            })
+                        })
+                    });
                 }
             }
-            batch.extend(decisions);
-            batch.sort_by_key(PageCmd::rank);
-            for cmd in batch {
-                let mut w = cmd.words();
-                w[0] |= pool.id << 8;
-                commands.push(w);
+            let mesh = mesh.filter(|_| footprint.as_ref().is_some_and(|p| !p.is_empty()));
+            if mesh.is_none() {
+                self.mesh_bytes -= geometry_bytes;
             }
-            band_tiles.extend(extra);
-            let settled: BTreeSet<_> = pool.pages.settled_ids().collect();
-            let resumed: BTreeMap<_, _> = pool.pages.resumed().collect();
-            for t in band_tiles.into_iter().filter(|t| !settled.contains(&t.id)) {
-                work.push(BandWork {
-                    slot,
-                    pool: pool.id,
-                    sample: b.sample,
-                    rows: *resumed.get(&t.id).unwrap_or(&0),
-                    tile: NativeTileSpec {
-                        tile_id: t.id,
-                        primary_ifd: t.coord.ifd,
-                        tx: t.coord.tx,
-                        ty: t.coord.ty,
-                        valid_rect: t.rect,
-                    },
+            for (slot, b) in expr.inputs.iter().enumerate() {
+                if windows.contains_key(&b.key) {
+                    continue;
+                }
+                let mut id = 1;
+                if !self.pools.contains_key(&(group, b.key)) {
+                    let used: BTreeSet<_> = self.pools.values().map(|p| p.id).collect();
+                    while used.contains(&id) {
+                        id += 1;
+                    }
+                }
+                let pool = self
+                    .pools
+                    .entry((group, b.key))
+                    .or_insert_with(|| BandPool {
+                        id,
+                        ..Default::default()
+                    });
+                pool.last_view = seq;
+                let mut physical = mesh.cloned();
+                let mut ifds = BTreeMap::new();
+                if let Some(m) = &mut physical {
+                    for (level, &ifd) in m.levels.iter_mut().zip(&b.levels) {
+                        ifds.insert(level.ifd, ifd);
+                        level.ifd = ifd;
+                    }
+                }
+                let mut band_tiles: Vec<_> = tiles
+                    .iter()
+                    .filter_map(|t| {
+                        let mut t = *t;
+                        t.coord.ifd = *ifds.get(&t.coord.ifd)?;
+                        Some(t)
+                    })
+                    .collect();
+                let view = PagedView {
+                    group: GroupId::ZERO,
+                    tiles: &band_tiles,
+                    mesh: physical.as_ref(),
+                    filter_reach: None,
+                    footprint: footprint.as_ref(),
+                };
+                let (decisions, extra) =
+                    pool.pages
+                        .begin_views(&[view], shares[&b.key], layer, b.format)?;
+                let mut batch: Vec<_> = pool
+                    .pages
+                    .take_commits()
+                    .into_iter()
+                    .map(PageCmd::Commit)
+                    .collect();
+                if matches!(decisions.first(), Some(PageCmd::Pool(..))) {
+                    batch.clear();
+                }
+                for cmd in &decisions {
+                    match cmd {
+                        PageCmd::Pool(..) => pool.mirror.clear(),
+                        PageCmd::Evict(slot) => {
+                            pool.mirror.remove(slot);
+                        }
+                        _ => {}
+                    }
+                }
+                batch.extend(decisions);
+                batch.sort_by_key(PageCmd::rank);
+                for cmd in batch {
+                    let mut w = cmd.words();
+                    w[0] |= pool.id << 8;
+                    commands.push(w);
+                }
+                band_tiles.extend(extra);
+                let settled: BTreeSet<_> = pool.pages.settled_ids().collect();
+                let resumed: BTreeMap<_, _> = pool.pages.resumed().collect();
+                for t in band_tiles.into_iter().filter(|t| !settled.contains(&t.id)) {
+                    work.push(BandWork {
+                        scene: index as usize,
+                        slot,
+                        pool: pool.id,
+                        sample: b.sample,
+                        rows: *resumed.get(&t.id).unwrap_or(&0),
+                        tile: NativeTileSpec {
+                            tile_id: t.id,
+                            primary_ifd: t.coord.ifd,
+                            tx: t.coord.tx,
+                            ty: t.coord.ty,
+                            valid_rect: t.rect,
+                        },
+                    });
+                }
+                windows.insert(
+                    b.key,
+                    physical
+                        .as_ref()
+                        .map_or_else(Vec::new, |m| pool.pages.windows(GroupId::ZERO, m)),
+                );
+            }
+            let words = expr.words(|key| (self.pools[&(group, key)].id, &windows[&key]));
+            if mosaic {
+                payload.extend([index, words.len() as u32]);
+            }
+            payload.extend(words);
+            if let Some(mesh) = mesh {
+                if limits.lut_opaque || expr.rgb() {
+                    upper_scenes.push((index, group, mesh, log2));
+                }
+                records.push(v4::Scene {
+                    index,
+                    group,
+                    mesh,
+                    windows: windows[&expr.inputs[0].key].clone(),
                 });
             }
-            windows.insert(
-                b.key,
-                physical
-                    .as_ref()
-                    .map_or_else(Vec::new, |m| pool.pages.windows(group, m)),
-            );
+            installed.insert(index, expr);
         }
         // Release oldest unused arrays before installing any new texture storage.
         let mut warm: Vec<_> = self
@@ -398,25 +565,16 @@ impl BandPools {
             });
         }
         commands.sort_by_key(|w| if w[0] & 255 == v4::OP_FREE_POOL { 0 } else { 1 });
-        let scenes: Vec<_> = mesh
-            .map(|mesh| v4::Scene {
-                index: 0,
-                group,
-                mesh,
-                windows: windows[&expr.inputs[0].key].clone(),
-            })
-            .into_iter()
-            .collect();
-        let payload = expr.words(|key| (self.pools[&key].id, &windows[&key]));
         let flags = v4::FLAG_GPU_EXPR
+            | if mosaic { v4::FLAG_MOSAIC } else { 0 }
             | if row_streaming {
                 v4::FLAG_ROW_STREAMING
             } else {
                 0
             };
-        self.installed = Some((query, expr));
+        self.installed = Some((query, installed));
         Ok(BandPlan {
-            manifest: v4::encode_view(seq, flags, &commands, &scenes, &payload),
+            manifest: v4::encode_view(seq, flags, &commands, &records, &payload),
             work,
         })
     }

@@ -598,10 +598,8 @@ test("a mosaic survives mid-stream context loss and its resubmission stays resid
   assert.equal(warm.httpGets, 0);
   assert.equal(warm.fragsEmitted, 0);
   assert.deepEqual(pool.image, image);
-  // A scene rejected by the client is rejected by the worker too.
-  await h.send({ ...mosaic, rgbIrBytes: [query.irBytes, query.irBytes, query.irBytes] });
-  assert.match(h.events.at(-1).message, /RGB mosaics are not supported/);
-  h.events.pop();
+  await h.run({ ...mosaic, rgbIrBytes: [query.irBytes, query.irBytes, query.irBytes] });
+  assert.ok(h.events.filter(e => e.type === "done").at(-1).fragsEmitted > 0);
   h.lose();
   assert.equal(h.g.live.size, 0);
 });

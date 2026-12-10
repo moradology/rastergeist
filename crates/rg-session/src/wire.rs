@@ -363,7 +363,7 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             vmax: r.f32()?,
             gamma: r.f32()?,
         },
-        8 => {
+        k @ (8 | 10) => {
             let bindings = r.pairs()?;
             let counts = r.opt_words()?;
             let n_scenes = r.u32()?;
@@ -372,15 +372,34 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             } else {
                 None
             };
-            Submit::NativeMosaic {
-                bindings,
-                counts,
-                n_scenes,
-                envelopes,
-                bounds: r.bounds()?,
-                width: r.u32()?,
-                height: r.u32()?,
-                ir: r.bytes()?,
+            let bounds = r.bounds()?;
+            let width = r.u32()?;
+            let height = r.u32()?;
+            if k == 8 {
+                Submit::NativeMosaic {
+                    bindings,
+                    counts,
+                    n_scenes,
+                    envelopes,
+                    bounds,
+                    width,
+                    height,
+                    ir: r.bytes()?,
+                }
+            } else {
+                Submit::NativeMosaicRgb {
+                    bindings,
+                    counts,
+                    n_scenes,
+                    envelopes,
+                    bounds,
+                    width,
+                    height,
+                    ir: r.rgb_ir()?,
+                    vmin: r.f32()?,
+                    vmax: r.f32()?,
+                    gamma: r.f32()?,
+                }
             }
         }
         9 => Submit::Probe {
@@ -787,9 +806,26 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             bounds,
             width,
             height,
-            ir,
+            ..
+        }
+        | Submit::NativeMosaicRgb {
+            bindings,
+            counts,
+            n_scenes,
+            envelopes,
+            bounds,
+            width,
+            height,
+            ..
         } => {
-            w.u32(8).pairs(bindings).opt_words(counts).u32(*n_scenes);
+            w.u32(if matches!(s, Submit::NativeMosaicRgb { .. }) {
+                10
+            } else {
+                8
+            })
+            .pairs(bindings)
+            .opt_words(counts)
+            .u32(*n_scenes);
             match envelopes {
                 Some(e) => {
                     w.u32(1).u32(e.len() as u32);
@@ -801,7 +837,22 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
                     w.u32(0);
                 }
             }
-            w.bounds(*bounds).u32(*width).u32(*height).bytes(ir);
+            w.bounds(*bounds).u32(*width).u32(*height);
+            match s {
+                Submit::NativeMosaic { ir, .. } => {
+                    w.bytes(ir);
+                }
+                Submit::NativeMosaicRgb {
+                    ir,
+                    vmin,
+                    vmax,
+                    gamma,
+                    ..
+                } => {
+                    w.rgb_ir(ir).f32(*vmin).f32(*vmax).f32(*gamma);
+                }
+                _ => unreachable!(),
+            }
         }
         Submit::Probe { sources } => {
             w.u32(9).words(sources);

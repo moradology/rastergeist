@@ -737,6 +737,15 @@ describe("inspection", () => {
     assert.equal(r.exact.ifd, 1);
   });
 
+  test("resident RGB cursor channels survive the public inspect API", async () => {
+    const { client, worker } = await readyClient();
+    const read = client.inspect(1, 2);
+    const gpu = {value: NaN, valid: true, rgb: [12, 34, 56], rgba: [12, 34, 56, 255], scene: 1};
+    worker.emit({type: "inspected", seq: worker.last("inspect").seq, x: 1, y: 2, gpu});
+    const hit = await read;
+    assert.deepEqual([hit.kind, hit.rgb, hit.rgba, hit.scene], ["rgb", gpu.rgb, gpu.rgba, 1]);
+  });
+
   test("engine readouts: nodata, RGB triples, and nothing resident", async () => {
     const { client, worker } = await readyClient();
     const a = client.inspect(1, 2), b = client.inspect(3, 4), c = client.inspect(5, 6);
@@ -806,17 +815,18 @@ describe("native mosaic", () => {
     assert.equal(worker.last("nativeMosaic3857").coldReload, true);
   });
 
-  test("mosaic rejects RGB, patches mode, other types and malformed scenes synchronously", async () => {
+  test("mosaic accepts RGB and rejects patches mode, other types and malformed scenes synchronously", async () => {
     const { client, worker } = await readyClient();
     const mosaic = ["https://example.com/a.tif"];
-    assert.throws(() => client.render({ ...scalar, mosaic, rgb: ["b0", "b0", "b0"] }), /RGB is not supported for mosaics/);
+    client.render({ ...scalar, mosaic, rgb: ["b0", "b0", "b0"], env: {b0:0} });
+    assert.equal(worker.last("nativeMosaic3857").rgbIrBytes.length, 3);
     assert.throws(() => client.render({ ...scalar, mosaic, mode: "patches" }), /native mode/);
     assert.throws(() => client.render({ ...scalar, mosaic, type: "viewport3857" }), /requires render type/);
     assert.throws(() => client.render({ ...BASE, type: "nativeMosaic3857" }), /requires `mosaic`/);
     assert.throws(() => client.render({ ...scalar, mosaic: [] }), /1\.\.256 scenes/);
     assert.throws(() => client.render({ ...scalar, mosaic: [{ inputs: [] }] }), /scene 0/);
     assert.throws(() => client.render({ ...scalar, mosaic: [{ url: "a", bounds3857: [1, 0, 0, 1] }] }), /bounds3857/);
-    assert.equal(worker.count("nativeMosaic3857"), 0);
+    assert.equal(worker.count("nativeMosaic3857"), 1);
     assert.equal(MAX_MOSAIC_SCENES, 256);
     assert.throws(() => normalizeMosaic(Array(257).fill("https://example.com/a.tif")), /1\.\.256/);
   });

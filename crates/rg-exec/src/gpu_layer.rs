@@ -30,16 +30,66 @@ pub(super) struct Input {
     pub levels: Vec<u16>,
 }
 
-impl Input {
-    fn raw(&self, bits: u32) -> f64 {
-        match self.dtype {
-            GpuDtype::U8 => f64::from(bits as u8),
-            GpuDtype::U16 => f64::from(bits as u16),
-            GpuDtype::I16 => f64::from(bits as i16),
-            GpuDtype::U32 => f64::from(bits),
-            GpuDtype::F32 => f64::from(f32::from_bits(bits)),
-            _ => unreachable!(),
+fn native_lane(dtype: GpuDtype, nodata: Option<f64>, bits: u32) -> Lane {
+    let raw = match dtype {
+        GpuDtype::U8 => f64::from(bits as u8),
+        GpuDtype::U16 => f64::from(bits as u16),
+        GpuDtype::I16 => f64::from(bits as i16),
+        GpuDtype::U32 => f64::from(bits),
+        GpuDtype::F32 => f64::from(f32::from_bits(bits)),
+        _ => unreachable!(),
+    };
+    let valid = !nodata.is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan());
+    Lane::new(raw as f32, valid)
+}
+
+fn output_words(segments: &[GpuProgram], lanes: &[Lane]) -> Vec<u32> {
+    segments
+        .iter()
+        .flat_map(|p| gpu_ref::eval_lane(p, lanes))
+        .map(|v| {
+            if v.displayable() {
+                rg_core::r32ui::encode(v.value())
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// An independent MapLibre context needs only the expression and binding metadata
+/// to inspect its installed tiles, even after the worker advances to another query.
+pub struct CursorExpression {
+    inputs: Vec<(GpuDtype, Option<f64>)>,
+    segments: Vec<GpuProgram>,
+}
+
+impl CursorExpression {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let layer = v4::decode_layer(bytes)?;
+        let inputs = layer
+            .bindings
+            .into_iter()
+            .map(|b| (b.dtype, b.nodata))
+            .collect();
+        let segments = layer
+            .segments
+            .into_iter()
+            .map(|s| GpuProgram::from_words(s.words).ok())
+            .collect::<Option<_>>()?;
+        Some(Self { inputs, segments })
+    }
+    pub fn lane(&self, samples: &[u32]) -> Option<Vec<u32>> {
+        if samples.len() != self.inputs.len() {
+            return None;
         }
+        let lanes: Vec<_> = self
+            .inputs
+            .iter()
+            .zip(samples)
+            .map(|(&(dtype, nd), &bits)| native_lane(dtype, nd, bits))
+            .collect();
+        Some(output_words(&self.segments, &lanes))
     }
 }
 
@@ -61,6 +111,10 @@ impl Expression {
         mesh: Option<&SceneMesh>,
         nearest: bool,
     ) -> Option<Self> {
+        // Two texture units per binding (data + page table), plus the ramp.
+        if bindings.is_empty() || bindings.len() > 7 {
+            return None;
+        }
         let sources = source_table.indices();
         let levels = mesh.map_or(&[][..], |m| m.levels.as_slice());
         let grids: Vec<_> = levels
@@ -88,7 +142,9 @@ impl Expression {
             // sources until a separate validity plane is negotiated.
             if levels.iter().any(|&l| {
                 let ifd = &cog.ifds[l as usize];
-                ifd.sample_type != sample || !source_table.dense_level(b.source, l)
+                ifd.sample_type != sample
+                    || ifd.mask_ifd.is_some()
+                    || !source_table.dense_level(b.source, l)
             }) {
                 return None;
             }
@@ -103,14 +159,23 @@ impl Expression {
                     GpuDtype::F32 => nd.is_nan() || nd == f64::from(nd as f32),
                     _ => false,
                 });
-            let nearest = nearest
-                || cog.ifds[usize::from(levels.first().copied().unwrap_or(0))].photometric == 3;
-            domains.push(BandInterval::from_sig(GpuInputSig {
+            let ifd = &cog.ifds[usize::from(levels.first().copied().unwrap_or(0))];
+            let extra = usize::from(ifd.samples_per_pixel).saturating_sub(ifd.extra_samples.len());
+            let alpha = usize::from(b.band)
+                .checked_sub(extra)
+                .and_then(|i| ifd.extra_samples.get(i));
+            let nearest =
+                nearest || matches!(ifd.photometric, 3 | 4) || matches!(alpha, Some(1 | 2));
+            let mut domain = BandInterval::from_sig(GpuInputSig {
                 dtype,
                 nearest,
                 has_nodata: nodata.is_some(),
                 nodata_nan: nodata.is_some_and(f64::is_nan),
-            }));
+            });
+            if nodata.is_none() {
+                domain.validity = gpu::ValidityFact::AllValid;
+            }
+            domains.push(domain);
             inputs.push(Input {
                 key: (b.source, b.band),
                 sample,
@@ -124,7 +189,14 @@ impl Expression {
         let mut segments = Vec::new();
         let mut facts = Vec::new();
         let mut calibration = vec![[1f32.to_bits(), 0]; bindings.len()];
-        for p in program.programs() {
+        let shared = match program {
+            QueryProgram::Rgb { programs, .. } => gpu::join_rgb(programs),
+            QueryProgram::Scalar(_) => None,
+        };
+        for p in shared
+            .as_ref()
+            .map_or_else(|| program.programs(), std::slice::from_ref)
+        {
             for insn in p.insns() {
                 if let rg_expr::Op::Band {
                     input_idx,
@@ -152,6 +224,31 @@ impl Expression {
         })
     }
 
+    pub fn rgb(&self) -> bool {
+        self.stretch.is_some()
+    }
+
+    pub fn opaque_by_domain(&self) -> bool {
+        self.facts
+            .iter()
+            .flatten()
+            .all(|f| f.validity == gpu::ValidityFact::AllValid && f.finite)
+    }
+
+    pub fn nearest_only(&self) -> bool {
+        self.inputs.iter().all(|b| b.nearest)
+    }
+
+    pub fn opaque_sample(&self, samples: &[u32]) -> bool {
+        let mut lanes = [Lane::new(0., false); 7];
+        for ((lane, b), &bits) in lanes.iter_mut().zip(&self.inputs).zip(samples) {
+            *lane = native_lane(b.dtype, b.nodata, bits);
+        }
+        self.segments
+            .iter()
+            .all(|p| gpu_ref::eval_lane(p, &lanes).all(|v| v.displayable()))
+    }
+
     pub fn lane(&self, samples: &[u32]) -> Option<Vec<u32>> {
         if samples.len() != self.inputs.len() {
             return None;
@@ -160,27 +257,9 @@ impl Expression {
             .inputs
             .iter()
             .zip(samples)
-            .map(|(b, &bits)| {
-                let raw = b.raw(bits);
-                let valid = !b
-                    .nodata
-                    .is_some_and(|nd| nd == raw || nd.is_nan() && raw.is_nan());
-                Lane::new(raw as f32, valid)
-            })
+            .map(|(b, &bits)| native_lane(b.dtype, b.nodata, bits))
             .collect();
-        Some(
-            self.segments
-                .iter()
-                .flat_map(|p| gpu_ref::eval_lane(p, &lanes))
-                .map(|v| {
-                    if v.displayable() {
-                        rg_core::r32ui::encode(v.value())
-                    } else {
-                        0
-                    }
-                })
-                .collect(),
-        )
+        Some(output_words(&self.segments, &lanes))
     }
     /// Binding records then PR 1 bytecode/parameter segments and channel facts.
     pub fn words<'a>(&self, binding: impl Fn(BandKey) -> (u32, &'a [Option<u16>])) -> Vec<u32> {

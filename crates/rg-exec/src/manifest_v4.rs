@@ -419,7 +419,7 @@ pub struct GpuLayer {
     pub stretch: Option<rg_kernel::RgbStretch>,
 }
 
-fn decode_layer(bytes: &[u8]) -> Option<GpuLayer> {
+pub(crate) fn decode_layer(bytes: &[u8]) -> Option<GpuLayer> {
     use rg_expr::gpu::{Facts, GpuDtype, Interval, ValidityFact, decode_gpu};
     let mut words = bytes
         .chunks_exact(4)
@@ -536,6 +536,7 @@ pub struct Decoded {
     pub commands: Vec<[u32; COMMAND_WORDS]>,
     pub scenes: Vec<DecodedScene>,
     pub gpu_layer: Option<GpuLayer>,
+    pub scene_layers: std::collections::BTreeMap<u32, GpuLayer>,
     pub vertex_count: u32,
     pub index_count: u32,
 }
@@ -573,7 +574,24 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         return None;
     }
     let end = at.checked_add(layer_words.checked_mul(4)?)?;
-    let gpu_layer = if layer_words != 0 {
+    let mut scene_layers = std::collections::BTreeMap::new();
+    let gpu_layer = if layer_words != 0 && flags & FLAG_MOSAIC != 0 {
+        while at < end {
+            let index = u32_at(at)?;
+            let len = u32_at(at + 4)? as usize;
+            at += 8;
+            let next = at.checked_add(len.checked_mul(4)?)?;
+            if next > end
+                || scene_layers
+                    .insert(index, decode_layer(bytes.get(at..next)?)?)
+                    .is_some()
+            {
+                return None;
+            }
+            at = next;
+        }
+        None
+    } else if layer_words != 0 {
         Some(decode_layer(bytes.get(at..end)?)?)
     } else {
         None
@@ -634,6 +652,7 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         vertex_count,
         index_count,
         gpu_layer,
+        scene_layers,
     })
 }
 

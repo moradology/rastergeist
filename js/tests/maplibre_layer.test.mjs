@@ -610,6 +610,18 @@ describe("3. Bounded upload budget and zero-leak onRemove()", () => {
     assert.deepEqual(h.gl.live(h.firstId), {});
   });
 
+  test("changing the formula over installed raw bands preserves the relay epoch", t => {
+    const h = setup(t);
+    h.layer.render(h.gl, h.cam.matrix);
+    const {urls} = h.layer.getSource();
+    h.layer._renderer.gpuLayer = {bindings: []};
+    const before = h.worker.posted.length;
+    h.layer.setSource({urls, formula: "b0+1"});
+    const posts = h.worker.posted.slice(before);
+    assert.deepEqual(posts.map(m => m.type), ["nativeTiles3857"]);
+    assert.deepEqual(posts[0].irBytes, compileFormula("b0+1", {b0:0}));
+  });
+
   test("setSource() mid-stream drops the old source's queued ops and starts a fresh relay epoch", (t) => {
     const h = setup(t, { layer: { uploadBudget: { bytes: 16 * 1024, ms: 1e9 } } });
     h.layer.render(h.gl, h.cam.matrix);
@@ -2258,5 +2270,183 @@ test("SwiftShader MapLibre mosaic uses a private stencil and composites scalar+R
     assert.equal(run.error, 0);
     assert.deepEqual([run.wrongPixels,run.foreignMutations,run.composites,run.draws,run.claimTarget,run.leaks],
       [0,0,1,4,"private",0]);
+  }
+});
+
+// Drive actual WASM-generated manifests/strips through SharedTileRenderer under
+// the same save/prepare/restore boundary as a custom layer.
+async function rawMapOracle(root) {
+  const mod=p=>import(new URL(p,root));
+  const {NativeSession}=await mod("./raw_expr_harness.mjs");
+  const {buildRegisteredTiff128}=await mod("./registered_tiff.mjs");
+  const {SharedTileRenderer,GLStateGuard}=await mod("../maplibre/internals.js");
+  const {NativeRenderer,GpuLedger}=await mod("../host/gl_native.js");
+  const {program,PAN_COPY_VS}=await mod("../host/gl/programs.js");
+  const {instance,module}=await WebAssembly.instantiate(await(await fetch(new URL("../../dist/wasm/rg_wasm.wasm",root))).arrayBuffer());
+  const {RastergeistLayer}=await mod("../maplibre/rastergeist-layer.js");
+  const wasm=instance.exports;
+  const canvas=Object.assign(document.createElement("canvas"),{width:128,height:128});
+  const gl=canvas.getContext("webgl2",{antialias:false,stencil:true,preserveDrawingBuffer:true});
+  const guard=new GLStateGuard(gl);
+  const caps=guard.run(()=>NativeRenderer.capabilities(gl),{full:true,verify:true});
+  if(!caps.gpuExpr) throw Error("raw probe failed");
+  const foreign=gl.createBuffer(), texture=gl.createTexture();
+  const align=gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
+  gl.bindBuffer(gl.UNIFORM_BUFFER,foreign);
+  gl.bufferData(gl.UNIFORM_BUFFER,2*align,gl.STATIC_DRAW);
+  const point=Math.min(gl.getParameter(gl.MAX_UNIFORM_BUFFER_BINDINGS)-2,22);
+  gl.bindBufferRange(gl.UNIFORM_BUFFER,point,foreign,align,align);
+  gl.bindBuffer(gl.UNIFORM_BUFFER,null);
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY,texture);
+  guard.save();
+  gl.bindBufferBase(gl.UNIFORM_BUFFER,point,null);
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY,null);
+  const caught=GLStateGuard.diff(gl,guard.saved);
+  guard.restore(true);
+  const files=Array.from({length:6},(_,i)=>buildRegisteredTiff128((x,y)=>{
+    if(i===5 && (x+y)%5===0) return 0;
+    return 1+((x+2*y+19*i)%180);
+  },"u16"));
+  const mat=new Float64Array(16);
+  mat[0]=mat[5]=1/64;mat[10]=mat[15]=1;
+  const frame={u64:mat,u32:Float32Array.from(mat),center:[64,64],x0:0,x1:128,opacity:1,
+    hillshade:{enabled:false,strength:0,exaggeration:1},light:[0,0,1],showMesh:false,maxCopies:0};
+  const out={caught,rgb:[],maxWrites:0,ndvi:0,channels:[],inspect:0,specialized:0};
+  async function render(raw,formula,slots,options) {
+    const stacked=Boolean(options.counts);
+    const session=new NativeSession(wasm,files,raw), ledger=new GpuLedger();
+    const r=guard.run(()=>new SharedTileRenderer(gl,caps,ledger),{full:true,verify:true});
+    const wrap=(fn,uploads=false)=>guard.run(()=>{
+      if(uploads) guard.prepareUploads();
+      return fn();
+    },{full:true,verify:true});
+    // Each relay operation is independently guarded. No guard spans a fetch.
+    const cursor=Object.create(RastergeistLayer.prototype);
+    cursor._cursorModule=module;
+    const sink={
+      layer:(...a)=>wrap(()=>r.layer(...a)),setScenes:(...a)=>wrap(()=>r.setScenes(...a)),
+      manifest:b=>wrap(()=>r.manifest(b),true),upload:(...a)=>wrap(()=>r.upload(...a),true),
+      set evalLane(fn){r.evalLane=raw?(samples,scene)=>cursor._cursorLane(samples,scene.rawLayer):fn;},
+    };
+    try {
+      const lut=Uint8Array.from({length:1024},(_,i)=>i%4===3?255:i>>2);
+      wrap(()=>r.style(-1,1,false,lut),true);
+      await session.run(formula,slots,sink,options);
+      if(Boolean(r.gpuLayer)!==raw) throw Error("Unexpected mosaic negotiation "+raw);
+      const pixels=new Uint8Array(128*128*4);
+      const stats=wrap(()=>{
+        guard.prepareDraw();
+        gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
+        const s=r.drawLayer(frame);
+        gl.readPixels(0,0,128,128,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        return s;
+      });
+      if(stats.scenesDrawn!==(stacked?2:1)) throw Error("scene count "+stats.scenesDrawn);
+      if(raw) {
+        r.rawPass.cache.ext ??= {COMPLETION_STATUS_KHR:gl.LINK_STATUS};
+        const tier1=r.rawPass.tiers.get(r.rawPass.signature);
+        let ready=false;
+        for(let i=0;i<300;i++) {
+          ready=wrap(()=>r.rawPass.pass()!==tier1);
+          if(ready) break;
+          await new Promise(resolve=>setTimeout(resolve,5));
+        }
+        if(!ready) throw Error("MapLibre specialization did not complete");
+        wrap(()=>{
+          guard.prepareDraw();
+          gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
+          r.drawLayer(frame);
+          const specialized=new Uint8Array(pixels.length);
+          gl.readPixels(0,0,128,128,gl.RGBA,gl.UNSIGNED_BYTE,specialized);
+          if(!pixels.every((v,i)=>v===specialized[i])) throw Error("MapLibre tier mismatch");
+        });
+        out.specialized++;
+      }
+      if(raw && stacked) {
+        // Stencil is incremented on each passing fragment. Paint magenta
+        // wherever its final value differs from one (the lower scene is dense).
+        wrap(()=>{
+          const p=program(gl,`#version 300 es
+precision highp float;out vec4 color;void main(){color=vec4(1,0,1,1);}`,PAN_COPY_VS);
+          try {
+            gl.bindFramebuffer(gl.FRAMEBUFFER,r.claim.fbo);
+            gl.enable(gl.STENCIL_TEST);
+            gl.stencilFunc(gl.NOTEQUAL,1,255);
+            gl.stencilOp(gl.KEEP,gl.KEEP,gl.KEEP);
+            gl.disable(gl.BLEND);
+            gl.useProgram(p.p);
+            gl.drawArrays(gl.TRIANGLES,0,3);
+            const check=new Uint8Array(pixels.length);
+            gl.readPixels(0,0,128,128,gl.RGBA,gl.UNSIGNED_BYTE,check);
+            for(let i=0;i<check.length;i+=4) if(check[i]===255 && check[i+1]===0 && check[i+2]===255) throw Error("invalid stencil count");
+            out.maxWrites=1;
+          } finally {gl.deleteProgram(p.p);}
+        });
+        for(let x=0;x<64;x++) {
+          const y=x%7, hit=r.lookup(x+.5,127.5-y);
+          const scene=(x+y)%5===0?0:1;
+          if(hit?.scene!==scene||!hit.valid||hit.rgb.length!==3) throw Error("RGB inspection "+JSON.stringify(hit));
+          const engine=session.abi.inspect(x+.5,127.5-y);
+          if(!engine || !hit.rgb.every((v,i)=>v===engine.values[6+i])) throw Error("RGB VM cursor disagreement");
+          if(!hit.rgba.every((v,i)=>Math.abs(v-((engine.values[9]>>>(8*i))&255))<=(options.gamma===1?0:1))) throw Error("RGB cursor stretch mismatch");
+          out.inspect++;
+        }
+      }
+      if(raw && stacked && options.gamma===1) {
+        const before=session.fetches;
+        // z contains zeros. Adding one proves opacity only after inspecting the
+        // resident denominator. Reinstalling the original formula must reveal the lower scene.
+        await session.run(["x","y","120/(z+1)"],slots,sink,options);
+        out.certifiedScenes=r.pagedScenes.length;
+        await session.run(formula,slots,sink,options);
+        out.revealedScenes=r.pagedScenes.length;
+        out.certificationFetches=session.fetches-before;
+      }
+      if(raw) out.channels.push(r.gpuLayer.bindings.length);
+      return pixels;
+    } finally {
+      wrap(()=>r.dispose());session.dispose();
+      if(cursor._cursor){ const a=cursor._cursor; a.x.rg_free(a.inPtr,a.inCap); a.x.rg_free(a.outPtr,a.outCap); a.x.rg_engine_free(a.handle); }
+      if(ledger.bytes!==0) throw Error("renderer ledger after dispose "+ledger.bytes);
+    }
+  }
+  const scalar="(y-x)/(y+x)";
+  const scalarRef=await render(false,scalar,[0,1],{}), scalarRaw=await render(true,scalar,[0,1],{});
+  for(let i=0;i<scalarRef.length;i++) if(scalarRef[i]!==scalarRaw[i]) out.ndvi++;
+  for(const gamma of [1,2.2]) {
+    const args=[["x","y","120/z"],[0,1,2,3,4,5],{counts:[3,3],gamma}];
+    const cpu=await render(false,...args), gpu=await render(true,...args);
+    let max=0, opaque=0;
+    for(let i=0;i<gpu.length;i++) max=Math.max(max,Math.abs(gpu[i]-cpu[i]));
+    for(let i=3;i<gpu.length;i+=4) opaque+=gpu[i]===255;
+    out.rgb.push({gamma,max,opaque});
+  }
+  out.leaks=guard.leaks; out.checks=guard.checks; out.error=gl.getError();
+  gl.deleteTexture(texture);gl.deleteBuffer(foreign);
+  return out;
+}
+
+test("SwiftShader MapLibre raw NDVI and RGB mosaics, independent CPU colour and stencil oracles", async t=>{
+  const {sandbox,runInChrome}=await import("./swiftshader.mjs");
+  const browser=await sandbox(t);
+  if(!browser) return t.skip("Chromium unavailable");
+  const file=join(browser.dir,"raw-map.html");
+  await writeFile(file,`<script type=module>try{console.log("RAWMAP "+JSON.stringify(await (${rawMapOracle})(${JSON.stringify(new URL("./",import.meta.url).href)})))}
+    catch(e){console.log("RAWMAP "+JSON.stringify({error:e.stack}))}</script>`);
+  const out=await runInChrome(t,browser.chrome,browser.dir,file,"RAWMAP");
+  t.diagnostic(JSON.stringify(out));
+  assert.equal(out?.error,0,out?.error);
+  assert.equal(out.ndvi,0);
+  assert.deepEqual(out.channels,[2,3,3]);
+  assert.equal(out.maxWrites,1);
+  assert.equal(out.inspect,128);
+  assert.equal(out.specialized,3);
+  assert.deepEqual([out.certifiedScenes,out.revealedScenes,out.certificationFetches],[1,2,0]);
+  assert.equal(out.leaks,0);
+  assert.ok(out.caught.includes("indexedUbo")&&out.caught.includes("arrayTextures[3]"));
+  for(const {max,opaque,gamma} of out.rgb) {
+    assert.ok(max <= (gamma===1?0:1));
+    assert.equal(opaque,128*128);
   }
 });

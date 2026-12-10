@@ -105,6 +105,22 @@ pub fn compile_multi(channels: &[Expr]) -> Result<Vec<Program>, CompileError> {
     }
 }
 
+/// Reconstruct shared SSA from already-allocated scalar channel programs.
+pub fn join_rgb(channels: &[Program; 3]) -> Option<Program> {
+    let mut dag = Dag::new();
+    let roots = channels.each_ref().map(|p| {
+        let mut defs = [crate::NodeId(0); crate::MAX_REGS];
+        for insn in p.insns() {
+            let op = insn.op.map(|r| defs[usize::from(r)]);
+            defs[usize::from(insn.dst)] = dag.insert(op);
+        }
+        defs[usize::from(p.output_reg())]
+    });
+    dag.compile_multi(&roots)
+        .ok()
+        .filter(|p| p.insns().len() <= GPU_MAX_INSNS)
+}
+
 fn instruction(Insn { dst, op }: Insn) -> u32 {
     use opcode::*;
     let tag = match op {
@@ -152,6 +168,11 @@ pub struct GpuProgram {
 }
 
 impl GpuProgram {
+    pub fn from_words(words: Vec<u32>) -> Result<Self, CompileError> {
+        decode_gpu(&words)?;
+        Ok(Self { words })
+    }
+
     pub fn words(&self) -> &[u32] {
         &self.words
     }

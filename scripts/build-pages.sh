@@ -17,7 +17,7 @@ cp js/host/worker.js dist/host/worker.js
 cp js/rastergeist.js js/rastergeist.d.ts dist/
 cp js/geo/mercator.js js/geo/mercator.d.ts dist/geo/
 cp js/host/wheel.js js/host/expr.js js/host/gl_native.js js/host/fetch_timing.mjs js/host/scheduler.js js/host/relay.js js/host/quality.js js/host/frame_clock.js js/host/patches.js js/host/abi.js dist/host/
-cp js/host/gl/programs.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js dist/host/gl/
+cp js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/shader_cache.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js dist/host/gl/
 cp js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
 cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
@@ -61,11 +61,14 @@ for path, modules in [
                                       "./gl/paged_view.js", "./gl/page_pool.js"]),
     (Path("dist/host/relay.js"), ["./gl_native.js", "./gl/manifest_codec.js"]),
     (Path("dist/host/gl/scene_geometry.js"), ["./programs.js", "./manifest_codec.js"]),
+    (Path("dist/host/gl/raw_pass.js"), ["./programs.js", "./expr_glsl.js", "./shader_cache.js"]),
+    (Path("dist/host/gl/programs.js"), ["./expr_glsl.js"]),
     (Path("dist/host/gl/page_pool.js"), ["./programs.js", "./manifest_codec.js"]),
     (Path("dist/host/gl/paged_view.js"), ["../../geo/mercator.js", "./programs.js", "./manifest_codec.js",
-                                          "./page_pool.js", "./scene_geometry.js", "./coverage.js"]),
+                                          "./page_pool.js", "./scene_geometry.js", "./coverage.js", "./raw_pass.js"]),
     (Path("dist/host/gl/pan_cache.js"), ["../../geo/mercator.js", "./programs.js"]),
-    (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js"]),
+    (Path("dist/maplibre/internals.js"), ["../geo/mercator.js", "../host/gl/programs.js", "../host/gl_native.js", "../rastergeist.js"]),
+    (Path("dist/maplibre/rastergeist-layer.js"), ["../host/abi.js", "../host/gl_native.js", "../rastergeist.js", "./internals.js"]),
     (Path("dist/stac/mosaic.js"), ["../geo/mercator.js"]),
 ]:
     text = path.read_text()

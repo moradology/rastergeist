@@ -8,13 +8,13 @@
 import {
   COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, PAGED_ADDRESSING_GLSL,
   PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, TILE_INPUTS_GLSL,
-  createTexture, initPagedPass, pageTableBytes, poolBytes, poolCommand, poolGeometry, program as linkPass,
+  createTexture, initPagedPass, pageTableBytes, poolBytes, poolCommands, poolGeometry, program as linkPass,
 } from "../host/gl_native.js";
 import {
   RAMP, normalizeMosaic, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
   normalizeResample, parseSourceUrls, splitChannelFormulas,
 } from "../rastergeist.js";
-import { PAN_COPY_VS } from "../host/gl/programs.js";
+import { PAN_COPY_VS, expressionBinding } from "../host/gl/programs.js";
 import { CAP, MAX_LAT, WORLD, worldCopyRange } from "../geo/mercator.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -30,8 +30,8 @@ export const COLORMAPS = Object.freeze(Object.keys(RAMP));
 export const DEFAULT_UPLOAD_BUDGET = Object.freeze({ bytes: 4 * 1024 * 1024, ms: 4 });
 /** Default hillshade parameters. */
 export const DEFAULT_HILLSHADE = Object.freeze({ enabled: false, azimuth: 315, altitude: 45, strength: 0.65, exaggeration: 1 });
-// The tile (or page pool) unit, the colour ramp and the page table.
-const TEXTURE_UNITS = [0, 1, 2];
+// Seven native inputs use a data and a page-table unit each. Unit 14 holds the colour ramp.
+const TEXTURE_UNITS = Array.from({length: 15}, (_, i) => i);
 export const TELEMETRY_INTERVAL_MS = 250;
 
 // ---------------------------------------------------------------------------------------------
@@ -83,6 +83,7 @@ export class GLStateGuard {
   constructor(gl, { units = TEXTURE_UNITS } = {}) {
     this.gl = gl;
     this.units = units;
+    this.uboPoint = gl.getIndexedParameter ? expressionBinding(gl) : undefined;
     this.saved = null;
     this.depth = 0;
     this.checks = 0;
@@ -90,7 +91,7 @@ export class GLStateGuard {
     this.lastLeak = null;
   }
 
-  static snapshot(gl, units = TEXTURE_UNITS, full = false) {
+  static snapshot(gl, units = TEXTURE_UNITS, full = false, uboPoint) {
     const get = (name) => gl.getParameter(gl[name]);
     const s = {
       program: get("CURRENT_PROGRAM"),
@@ -109,6 +110,13 @@ export class GLStateGuard {
       colorMask: Array.from(get("COLOR_WRITEMASK") ?? []),
       full,
     };
+    if (gl.getIndexedParameter && typeof gl.UNIFORM_BUFFER === "number") {
+      s.uboPoint = uboPoint ?? expressionBinding(gl);
+      s.ubo = get("UNIFORM_BUFFER_BINDING");
+      s.indexedUbo = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, s.uboPoint);
+      s.uboStart = gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, s.uboPoint);
+      s.uboSize = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, s.uboPoint);
+    }
     for (const unit of units) {
       gl.activeTexture(gl.TEXTURE0 + unit);
       s.textures.push(get("TEXTURE_BINDING_2D"));
@@ -142,6 +150,11 @@ export class GLStateGuard {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, s.elementBuffer);
     gl.bindBuffer(gl.ARRAY_BUFFER, s.arrayBuffer);
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, s.unpackBuffer);
+    if ("ubo" in s) {
+      if (s.indexedUbo && s.uboSize) gl.bindBufferRange(gl.UNIFORM_BUFFER, s.uboPoint, s.indexedUbo, s.uboStart, s.uboSize);
+      else gl.bindBufferBase(gl.UNIFORM_BUFFER, s.uboPoint, s.indexedUbo);
+      gl.bindBuffer(gl.UNIFORM_BUFFER, s.ubo);
+    }
     gl.useProgram(s.program);
     units.forEach((unit, i) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
@@ -177,7 +190,7 @@ export class GLStateGuard {
 
   /** Keys whose current value differs from snapshot `s` (empty = no leak). */
   static diff(gl, s, units = TEXTURE_UNITS) {
-    const now = GLStateGuard.snapshot(gl, units, s.full);
+    const now = GLStateGuard.snapshot(gl, units, s.full, s.uboPoint);
     const out = [];
     for (const key of Object.keys(s)) {
       const a = s[key], b = now[key];
@@ -196,7 +209,7 @@ export class GLStateGuard {
 
   /** Snapshot now. Nested saves are counted; only the outermost one restores. */
   save(full = false) {
-    if (this.depth++ === 0) this.saved = GLStateGuard.snapshot(this.gl, this.units, full);
+    if (this.depth++ === 0) this.saved = GLStateGuard.snapshot(this.gl, this.units, full, this.uboPoint);
   }
 
   /** Restore the outermost snapshot; with `verify`, re-read and count any leaked state. */
@@ -631,6 +644,7 @@ export class SharedTileRenderer extends NativeRenderer {
     super(gl, (format, w, h) => createTexture(gl, format, w, h), caps, ledger,
       { programs: false, pagedNative: options.pagedNative !== false });
     // Assigned one at a time so a failed link frees every program linked before it.
+    this.rawSources = [LAYER_VERTEX_SHADER, LAYER_PAGED_DATA_SHADER, LAYER_PAGED_RGBA_SHADER];
     this.passes = {};
     try {
       this.passes.mesh = linkPass(gl, MESH_OVERLAY_FS, LAYER_VERTEX_SHADER);
@@ -660,8 +674,12 @@ export class SharedTileRenderer extends NativeRenderer {
   static cost(op) {
     const wire = SharedTileRenderer.wireBytes(op);
     if (op.op !== "manifest") return wire;
-    const pool = poolCommand(op.bytes), geometry = pool && poolGeometry(pool);
-    return wire + (geometry ? poolBytes(geometry) + pageTableBytes(geometry) : 0);
+    let bytes = wire;
+    for (const command of poolCommands(op.bytes)) {
+      const geometry = poolGeometry(command);
+      bytes += poolBytes(geometry) + pageTableBytes(geometry);
+    }
+    return bytes;
   }
 
   /** Execute one relayed op: the worker's layer/style/strip calls and Rust's Manifest v4 command streams. */
@@ -671,7 +689,7 @@ export class SharedTileRenderer extends NativeRenderer {
       case "layer": this.layer(op.sources, op.expr, op.rgba); return;
       case "style": this.style(op.min, op.max, op.bilinear, op.lut, op.discrete); return;
       // The manifest header's sequence number is checked before anything is applied (strict order).
-      case "manifest": this.manifest(op.bytes); return;
+      case "manifest": this.rawQuery = op.query; this.manifest(op.bytes); return;
       case "strip": this.upload(op.desc, op.values); return;
       case "clear": this.clear(); return;
       case "resetSequence": this.resetSequence(); return;
@@ -684,7 +702,7 @@ export class SharedTileRenderer extends NativeRenderer {
    * Mosaics claim pixels in a private target before one premultiplied composite.
    */
   drawLayer(frame) {
-    if (!(this.pagedView && this.mosaicClaims)) {
+    if (!(this.mosaicClaims && this.pagedScenes.length >= 2)) {
       this.releaseClaimTarget();
       return this.drawScenes(frame);
     }
@@ -780,7 +798,7 @@ void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u
   drawScenes(frame) {
     const gl = this.gl, now = performance.now(), origins = this.origins, runs = this.runs;
     const { u64, u32, center, x0, x1, opacity, hillshade, light, showMesh, maxCopies } = frame;
-    const pass = this.isRgba ? this.passes.pagedRgba : this.passes.pagedData;
+    const pass = this.gpuLayer && this.drawsPaged ? this.rawPass.pass() : this.isRgba ? this.passes.pagedRgba : this.passes.pagedData;
     const stats = { draws: 0, instances: 0, culled: 0, copies: new Set(), flashing: false };
     // Cull every world copy in doubles and stage the survivors' camera-relative df64
     // origins once: both passes draw the same instances.
@@ -936,7 +954,6 @@ export function normalizeSource(source) {
   if (typeof source === "string" || Array.isArray(source)) source = { url: source };
   if (!source || typeof source !== "object") throw new TypeError("A source needs `url` (string or array of band URLs)");
   if (source.scenes || source.mosaic) {
-    if (source.rgb) throw new TypeError("Mosaics require a scalar expression");
     const scenes = normalizeMosaic(source.scenes ?? source.mosaic);
     const normalized = normalizeSource({...source, mosaic: undefined, scenes: undefined,
       urls: scenes[0].inputs.map(input => input.url)});

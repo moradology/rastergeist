@@ -98,14 +98,18 @@ export const SUBMIT = {
     .bytes(a.ir),
   nativeCameraRgb: (w, a) => w.u32(7).pairs(a.bindings).f64s(a.bounds).u32(a.width).u32(a.height)
     .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma),
-  nativeMosaic: (w, a) => {
-    w.u32(8).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
-    if (a.envelopes) w.bool(true).u32(a.envelopes.length / 4).f64s(a.envelopes);
-    else w.bool(false);
-    return w.f64s(a.bounds).u32(a.width).u32(a.height).bytes(a.ir);
-  },
+  nativeMosaic: (w, a) => mosaicSubmit(w,a,false),
+  nativeMosaicRgb: (w, a) => mosaicSubmit(w,a,true),
   probe: (w, a) => w.u32(9).words(a.sources),
 };
+
+function mosaicSubmit(w,a,rgb) {
+    w.u32(rgb ? 10 : 8).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
+    if (a.envelopes) w.bool(true).u32(a.envelopes.length / 4).f64s(a.envelopes);
+    else w.bool(false);
+    w.f64s(a.bounds).u32(a.width).u32(a.height);
+    return rgb ? w.bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma) : w.bytes(a.ir);
+}
 
 /** Event records `{ tag, view }` from a reply buffer (`view` is a DataView over the body). */
 function parseEvents(u8) {

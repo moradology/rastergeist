@@ -3,22 +3,24 @@ const samples = {
   u32: [4, 1, "setUint32"], f32: [4, 3, "setFloat32"],
 };
 
-/** An uncompressed tiled 128x128 EPSG:3857 GeoTIFF (64x64 tiles, no nodata). */
-export function buildRegisteredTiff128(pixelFn, sample = "u8") {
+/** An uncompressed tiled 128x128 EPSG:3857 GeoTIFF (64x64 tiles, optional GDAL_NODATA). */
+export function buildRegisteredTiff128(pixelFn, sample = "u8", nodata = null) {
   const [bytesPerSample, sampleFormat, writeSample] = samples[sample];
   const W = 128, H = 128, TW = 64, TH = 64;
   const tilesX = W / TW, tilesY = H / TH, nTiles = tilesX * tilesY;
   const tileBytes = TW * TH * bytesPerSample;
   // IFD at offset 8: 15 tags * 12 + 2 + 4 = 186 bytes -> ends at 194, align to 200.
-  const ifdOff = 8, nTags = 15;
-  const extraOff = 200;
+  const sentinel = nodata === null ? null : new TextEncoder().encode(String(nodata) + "\0");
+  const ifdOff = 8, nTags = sentinel ? 16 : 15;
+  const extraOff = sentinel ? 216 : 200;
   // Extra data: tileOffsets (4*4=16), tileByteCounts (4*4=16), pixelScale (3*8=24), tiepoint (6*8=48), geoKeyDir (16*2=32)
   const offTileOff = extraOff;
   const offTileCnt = offTileOff + 16;
   const offScale = offTileCnt + 16;
   const offTie = offScale + 24;
   const offGeoKey = offTie + 48;
-  const dataOff = offGeoKey + 40;
+  const offNodata = offGeoKey + 40;
+  const dataOff = offNodata + (sentinel?.length > 4 ? Math.ceil(sentinel.length / 8) * 8 : 0);
   const total = dataOff + nTiles * tileBytes;
   const buf = new ArrayBuffer(total);
   const dv = new DataView(buf);
@@ -53,6 +55,10 @@ export function buildRegisteredTiff128(pixelFn, sample = "u8") {
   tag(33550, 12, 3, offScale);     // ModelPixelScaleTag
   tag(33922, 12, 6, offTie);       // ModelTiepointTag
   tag(34735, 3, 16, offGeoKey);    // GeoKeyDirectoryTag
+  if (sentinel) {
+    tag(42113, 2, sentinel.length, offNodata);
+    u8.set(sentinel, sentinel.length <= 4 ? p - 4 : offNodata);
+  }
   dv.setUint32(p, 0, true);   // next IFD = 0
 
   for (let ty = 0; ty < tilesY; ty++) {

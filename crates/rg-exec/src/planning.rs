@@ -210,7 +210,7 @@ impl Engine {
                 have,
                 pixels,
                 projection,
-            } => {
+            } => 'mosaic: {
                 let paged = cfg!(target_arch = "wasm32")
                     || (self.ledger_residency && self.residency.is_paged());
                 // Opaque occlusion is exact only when validity is the input's own.
@@ -276,6 +276,100 @@ impl Engine {
                                 nearest: !pixels.bilinear,
                                 projection: *projection,
                             };
+                            // The same shader signature serves the whole instanced scene pass.
+                            // Per-scene nodata, physical windows and textures are rebound for each draw.
+                            if self.cfg.gpu_expr
+                                && (q.program.scalar().is_none() || !*analytics)
+                                && !planner.meshes().is_empty()
+                            {
+                                let views: Option<Vec<_>> = planner
+                                    .meshes()
+                                    .iter()
+                                    .rev()
+                                    .map(|(id, mesh)| {
+                                        let inputs = &scenes[*id].inputs;
+                                        let expr = crate::gpu_layer::Expression::resolve(
+                                            &self.sources,
+                                            inputs,
+                                            &q.program,
+                                            Some(mesh),
+                                            display.nearest,
+                                        )?;
+                                        let group = self.residency.group(inputs);
+                                        let tiles = layout
+                                            .scene_ids
+                                            .iter()
+                                            .zip(&layout.view.tiles)
+                                            .filter(|(i, _)| **i == *id)
+                                            .map(|(_, m)| PagedTile {
+                                                id: m.tile.tile_id,
+                                                coord: m.tile.coord(),
+                                                rect: m.tile.valid_rect,
+                                                root: m.level == rg_plan::MeshLevel::Underlay,
+                                            })
+                                            .collect();
+                                        let levels = mesh
+                                            .levels
+                                            .iter()
+                                            .map(|l| LevelGeometry {
+                                                dims: l.dims,
+                                                tile: l.tile,
+                                            })
+                                            .collect();
+                                        Some(crate::band_pool::BandScene {
+                                            index: *id as u32,
+                                            group,
+                                            mesh: Some(mesh),
+                                            expr,
+                                            tiles,
+                                            levels,
+                                        })
+                                    })
+                                    .collect();
+                                if let Some(views) = views
+                                    && views.iter().all(|v| {
+                                        v.expr.inputs.iter().map(|b| b.dtype).eq(views[0]
+                                            .expr
+                                            .inputs
+                                            .iter()
+                                            .map(|b| b.dtype))
+                                    })
+                                    && views.iter().map(|v| v.group).collect::<BTreeSet<_>>().len()
+                                        == views.len()
+                                {
+                                    let raw = match self.residency.plan_bands(
+                                        q.id,
+                                        views,
+                                        true,
+                                        cap,
+                                        display,
+                                        self.native_gpu_bytes,
+                                        layout.view.row_streaming,
+                                    ) {
+                                        Ok(raw) => raw,
+                                        Err(e) => {
+                                            break 'step Err(PlanError::ResidencyOverflow {
+                                                needed: e.needed,
+                                                cap: e.cap,
+                                            });
+                                        }
+                                    };
+                                    let mut rows = rg_plan::NativeRowPlanner::new(
+                                        self.sources.indices(),
+                                        self.cfg.streaming_band_rows,
+                                        q.output.format,
+                                        self.arena.budget(),
+                                    );
+                                    for w in raw.work {
+                                        if let Err(e) = w.append(&mut rows, &scenes[w.scene].inputs)
+                                        {
+                                            break 'step Err(e);
+                                        }
+                                    }
+                                    manifest = Some((0, Some(Action::GpuLayer(raw.manifest))));
+                                    break 'mosaic Ok(Some(rows.finish()));
+                                }
+                            }
                             match paged_mosaic(
                                 &mut self.residency,
                                 planner.meshes(),
@@ -364,8 +458,7 @@ impl Engine {
                     else {
                         return Ok(None);
                     };
-                    let program = q.program.scalar().expect("mosaics are scalar-only");
-                    if let Some(mut masks) = masks {
+                    if let (Some(mut masks), Some(program)) = (masks, q.program.scalar()) {
                         // Clipping adds its checked projections to the view's count.
                         self.native_stats.proj_points = layout.view.proj_points;
                         let mut tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
@@ -446,7 +539,7 @@ impl Engine {
                     underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
                     let mut dynamic_floor = false;
-                    if !paged && let Some(dag) = dag {
+                    if !paged && let (Some(dag), Some(program)) = (dag, q.program.scalar()) {
                         let masks = native_hist.as_ref().map(|h| &h.masks);
                         // Lookups refresh recency, from within an `Fn` callback.
                         let validity = RefCell::new(&mut self.validity);
@@ -589,11 +682,16 @@ impl Engine {
                                     .residency
                                     .plan_bands(
                                         q.id,
-                                        expr,
+                                        vec![crate::band_pool::BandScene {
+                                            index: 0,
+                                            group: crate::residency::GroupId::ZERO,
+                                            expr,
+                                            levels: layer.clone(),
+                                            mesh: mesh.as_ref(),
+                                            tiles,
+                                        }],
+                                        false,
                                         cap,
-                                        layer,
-                                        mesh.as_ref(),
-                                        &tiles,
                                         *display,
                                         self.native_gpu_bytes,
                                         view.row_streaming,
