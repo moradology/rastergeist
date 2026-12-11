@@ -1,5 +1,6 @@
 // Run against js/demo/server.mjs with: node js/tests/native_raster.mjs
 import { runBrowser } from "./native_stage3.mjs";
+import { encodeV4, V4 } from "./paged_harness.mjs";
 
 export function checkRaster(gl, NativeRenderer) {
   const tex = (format, w, h) => {
@@ -26,48 +27,38 @@ export function checkRaster(gl, NativeRenderer) {
   // everything else, and the absence of cracks, is asserted exactly.
   const band = 2 ** -gl.getParameter(gl.SUBPIXEL_BITS);
   const indices = [0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4];
-  let v3Seq = 1;
+  let seq = 1;
   function manifest(records) {
-    const header = 32, stride = 88;
-    const vertexBase = header + records.length * stride;
-    const nv = records.reduce((n, r) => n + r.vertices.length / 4, 0);
-    const ni = records.reduce((n, r) => n + r.indices.length, 0);
-    // 24 B df64 vertices: [off_hi.xy, off_lo.xy, px.uv].
-    const indexBase = vertexBase + 24 * nv;
-    const bytes = new Uint8Array(indexBase + ni * 2);
-    const view = new DataView(bytes.buffer);
-    const word = (offset, value) => view.setUint32(offset, value, true);
-    [0x52474d32, 3, records.length, 1, 0, 1, 0, nv]
-      .forEach((x, i) => word(i * 4, x));
-    let vp = 0, ip = 0;
-    records.forEach(({ scene, ifd, w, h, vertices, indices, origin = [0, 0], tx = 0 }, id) => {
-      const p = header + id * stride;
-      [id, ifd, tx, 0, w, h].forEach((x, i) => word(p + i * 4, x));
-      origin.forEach((x, i) => view.setFloat64(p + 24 + i * 8, x, true));
-      [vp, vertices.length / 4, ip, indices.length]
-        .forEach((x, i) => word(p + 40 + i * 4, x));
-      const xs = vertices.filter((_, i) => i % 4 === 0);
-      const ys = vertices.filter((_, i) => i % 4 === 1);
-      [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
-        .forEach((x, i) => view.setFloat32(p + 56 + i * 4, x, true));
-      // High bit: an irregular mesh with its own indices.
-      [ifd, 0x80000001, scene].forEach((x, i) => word(p + 72 + i * 4, x));
-      const out = new Float32Array(bytes.buffer, vertexBase + 24 * vp, 1.5 * vertices.length);
-      for (let v = 0; v < vertices.length / 4; v++) {
-        const [x, y, u, t] = vertices.slice(4 * v, 4 * v + 4), hx = Math.fround(x), hy = Math.fround(y);
-        out.set([hx, hy, x - hx, y - hy, u, t], 6 * v);
+    const commands = [], scenes = [];
+    let window = 0, slot = 0;
+    // The manifest lists upper scenes first and each scene's levels finest first.
+    for (const group of [...new Set(records.map(r => r.scene))].reverse()) {
+      const members = records.filter(r => r.scene === group), levels = [];
+      for (const ifd of [...new Set(members.map(r => r.ifd))].sort((a, b) => a - b)) {
+        const tiles = members.filter(r => r.ifd === ifd), {w, h} = tiles[0];
+        const width = Math.max(...tiles.map(r => (1 + (r.tx ?? 0)) * w));
+        levels.push({ ifd, dims: [width, h], tile: [w, h], anchor: [0, 0], phase: [0, 0],
+          scale: [1, 1], octave: ifd, window });
+        commands.push([V4.WIN, window | ifd << 16, group, 0, 0]);
+        for (let x = 0; x < Math.ceil(width / 16); x++) commands.push([V4.MAP, window, x, 0, slot++]);
+        window++;
       }
-      new Uint16Array(bytes.buffer, indexBase + 2 * ip, indices.length).set(indices);
-      vp += vertices.length / 4;
-      ip += indices.length;
-    });
-    const v3 = new Uint8Array(12 + bytes.byteLength);
-    const v3dv = new DataView(v3.buffer);
-    v3dv.setUint32(0, 0x52474d33, true);
-    v3dv.setUint32(4, v3Seq++, true);
-    v3dv.setUint32(8, 0, true);
-    v3.set(bytes, 12);
-    renderer.manifest(v3);
+      const vertices = [], indices = [], xs = [], ys = [];
+      for (const tile of members.filter(r => r.ifd === 0)) {
+        const first = vertices.length / 6, [ox, oy] = tile.origin ?? [0, 0];
+        for (let v = 0; v < tile.vertices.length; v += 4) {
+          const [dx, dy, u, t] = tile.vertices.slice(v, v + 4);
+          const x = dx + ox, y = dy + oy, hiX = Math.fround(x), hiY = Math.fround(y);
+          vertices.push(hiX, hiY, x - hiX, y - hiY, u + (tile.tx ?? 0) * tile.w, t);
+          xs.push(x); ys.push(y);
+        }
+        indices.push(...tile.indices.map(i => i + first));
+      }
+      scenes.push({ index: group, group, key: seq, origin: [0, 0], size: levels[0].dims, cells: 1, levels,
+        bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], vertices, indices });
+    }
+    commands.unshift([V4.POOL, 4, slot, 5 | 1 << 16, Math.ceil(window / 2)]);
+    renderer.manifest(encodeV4({seq: seq++, flags: 1 | V4.FLAG_ROW_STREAMING, commands, scenes}));
   }
 
   // Scene 0 is offscreen. Scene 1 must paint its fine nodata over its overview.
@@ -97,7 +88,7 @@ export function checkRaster(gl, NativeRenderer) {
           values[y * w + x] = valid ? encode(ifd ? 42 : scene === 1 ? 95 : 160 + y) : 0;
         }
       }
-      renderer.upload([0, id, ifd, 0, 0, 0, 8, w, 8, 3], values);
+      renderer.upload([0, id, ifd, 0, 0, 0, 8, w, 8, 3, scene], values);
     });
     renderer.commit();
     renderer.draw([0, 0, 8, 8], 8, 8, false);
@@ -149,7 +140,7 @@ export function checkRaster(gl, NativeRenderer) {
     manifest(subset);
     subset.forEach(({ scene, tx, w }, id) => {
       const values = new Uint32Array(w).fill(encode(scene ? 160 + tx : 95));
-      renderer.upload([0, id, 0, tx, 0, 0, 1, w, 1, 3], values);
+      renderer.upload([0, id, 0, tx, 0, 0, 1, w, 1, 3, scene], values);
     });
     renderer.commit();
   }
@@ -194,5 +185,5 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
     canvas.height = 8;
     const gl = canvas.getContext("webgl2", { antialias: false });
     return window.checkRaster(gl, NativeRenderer);
-  }, [checkRaster]);
+  }, [checkRaster, encodeV4], { V4 });
 }

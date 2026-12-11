@@ -21,7 +21,7 @@
 //!   ResidentAnalytics : tile,first_row,rows,width:u32
 //!   SeriesSample: 1:u32 flags:u32 fields:[f64;8]
 //!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n]
-//!                 | decode_paths:[u32;3] | optional series | pad
+//!                 | decode_paths:[u32;3] | optional series | optional key_first:[u64;2] | pad
 //!   series      : count:u32 flags:u32 records:[[f64;8];count]
 //!   Failed / GridMismatch : msg_len:u32 msg:[u8] (+pad)
 //! ```
@@ -116,6 +116,9 @@ pub struct DoneSummary {
     /// IEEE 754 words of each eight-field sample, in submitted scene order.
     pub series: Option<Vec<[u64; 8]>>,
     pub counters: [u64; 8],
+    /// Skipped value blocks and their compressed bytes. A nonzero extension
+    /// follows the series payload (an empty series header for composites).
+    pub key_first: [u64; 2],
     pub decode_paths: [u32; 3],
     pub resolved_ifd: u32,
     /// Histogram bins saturated to `u32`; empty when the query had no histogram.
@@ -333,7 +336,12 @@ impl PollRecord {
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
             Payload::Done(d) => {
-                84 + 4 * d.histogram.len() + d.series.as_ref().map_or(0, |v| 8 + 64 * v.len())
+                let extension = d.key_first != [0; 2];
+                let series = d
+                    .series
+                    .as_ref()
+                    .map_or(if extension { 8 } else { 0 }, |v| 8 + 64 * v.len());
+                84 + 4 * d.histogram.len() + series + if extension { 16 } else { 0 }
             }
             Payload::Failed { message } => 4 + message.len(),
         })
@@ -484,13 +492,19 @@ impl PollRecord {
                 for count in d.decode_paths {
                     w.u32(count);
                 }
-                if let Some(samples) = &d.series {
+                if d.series.is_some() || d.key_first != [0; 2] {
+                    let samples = d.series.as_deref().unwrap_or_default();
                     w.u32(samples.len() as u32);
                     w.u32(0);
                     for sample in samples {
                         for word in sample {
                             w.u64(*word);
                         }
+                    }
+                }
+                if d.key_first != [0; 2] {
+                    for counter in d.key_first {
+                        w.u64(counter);
                     }
                 }
             }
@@ -648,7 +662,14 @@ impl PollRecord {
                 } else {
                     None
                 };
+                let key_first = if body.len() - r.at >= 16 {
+                    [r.u64()?, r.u64()?]
+                } else {
+                    [0; 2]
+                };
+                let series = series.filter(|s| !s.is_empty() || key_first == [0; 2]);
                 Payload::Done(DoneSummary {
+                    key_first,
                     series,
                     counters,
                     resolved_ifd,

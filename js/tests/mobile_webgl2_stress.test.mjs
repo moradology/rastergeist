@@ -1308,7 +1308,10 @@ async function exerciseMobile(makeWorker, compileFormula, fixture) {
 
 // Exercise actual shader output and WEBGL_lose_context in a browser as well as
 // the deterministic allocation/abort oracle above. CI's Ubuntu image has Chrome.
-test("Chrome SwiftShader preserves pixels over five interrupted restores and accelerates 3x DPR motion", { timeout: 90000 }, async t => {
+// Five software-GPU context recreations and the shared browser lock can exceed
+// 90 s on macOS. Each response and the measured frame-time ratio have their own gates.
+test("Chrome SwiftShader preserves pixels over five interrupted restores and accelerates 3x DPR motion",
+  { timeout: process.platform === "darwin" ? 300000 : 90000 }, async t => {
   const shells = process.platform === "darwin" ? await Array.fromAsync(glob(join(homedir(),
     "Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"))) : [];
   const chrome = process.env.CHROME_BIN ?? [...shells.sort().reverse(),"/usr/bin/google-chrome", "/usr/bin/chromium",

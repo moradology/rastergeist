@@ -82,7 +82,9 @@ export async function verifyMosaic(worker, canvas, compileFormula, base) {
   if (back.httpGets || back.fragsEmitted) throw Error("Existing sources lost residency after insertion");
   const gpuBytes = 8 << 20;
   const limited = await request("done", { ...message, gpuBytes });
-  if (limited.proof.gpuBytes > gpuBytes || limited.proof.visible >= resident.proof.visible) {
+  // The paged planner can retain every visible tile by truncating fine page requests.
+  if (limited.proof.gpuBytes > gpuBytes || limited.proof.gpuBytes !== limited.proof.pagedLedger.gpuBytes ||
+      limited.proof.pagedLedger.truncated <= resident.proof.pagedLedger.truncated) {
     throw Error("Shared GPU budget failed to downgrade the visible mosaic");
   }
   // Each scene binds two distinct URLs on the same physical grid. Equal bands

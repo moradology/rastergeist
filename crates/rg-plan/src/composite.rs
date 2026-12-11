@@ -4,6 +4,28 @@ use rg_core::{Algebra, CompositeKind, SceneIndex};
 
 pub type AccId = usize;
 
+/// Raw interval for a key-first value input at its physical sample plane.
+/// Readout shares this proof because a warm cursor may lie outside the last render.
+pub fn key_first_input_bound(
+    ty: rg_core::SampleType,
+    nodata: Option<f64>,
+    key: BlockKey,
+    plane: u16,
+    stats: Option<&dyn BlockStats>,
+) -> Option<rg_expr::AbsVal> {
+    use rg_core::SampleType::*;
+    if nodata.is_none() && matches!(ty, Uint8 | Int8 | Uint16 | Int16 | Uint32 | Int32) {
+        Some(rg_expr::AbsVal {
+            validity: rg_expr::Validity3::AllValid,
+            nan: false,
+            lo: i32::MIN as f32,
+            hi: u32::MAX as f32,
+        })
+    } else {
+        stats?.abs(key, plane.into(), nodata)
+    }
+}
+
 // The adaptive projector processes independent 16 × 16 cells. Keeping these
 // boundaries preserves its exact interpolation, including partially covered edges.
 const CELL_EDGE: u32 = 16;
@@ -117,6 +139,8 @@ pub struct AccumulatorSpec {
     /// State, permitted out-of-order words and the largest warped read’s cell scratch.
     pub bytes: usize,
     pub contributors: u16,
+    /// The first contributor sweep ranks scenes from their key blocks alone.
+    pub key_first: bool,
     pub fold: FoldOrder,
     pub first_use: usize,
     pub last_use: usize,
@@ -638,7 +662,11 @@ impl Plan {
                 } else {
                     graph.finish_unit(
                         rect,
-                        UnitKind::Accumulate { acc, read },
+                        UnitKind::Accumulate {
+                            acc,
+                            read,
+                            key_only: false,
+                        },
                         PixelFormat::R32ui,
                         usize::MAX,
                     )?;
@@ -662,6 +690,7 @@ impl Plan {
                 tile,
                 bytes: reserved as usize,
                 contributors: count,
+                key_first: false,
                 fold: if ordered {
                     FoldOrder::Canonical {
                         window: window_size,
@@ -692,6 +721,263 @@ impl Plan {
         }
         plan.simulate_min(arena)?;
         Ok(plan)
+    }
+
+    /// Split each region into key reads, gated value reads and a final emission.
+    /// A scene may be discarded on key alone only if its value is finite and
+    /// valid everywhere within its primary footprint. In particular the next
+    /// best scene might otherwise win a hole in the provisional winner.
+    pub fn enable_key_first(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        value: &rg_expr::Program,
+        key: &rg_expr::Program,
+        calibrated_values: &[rg_expr::Program],
+        calibrated_keys: &[rg_expr::Program],
+        dense: &dyn Fn(SourceId, u16) -> bool,
+        budget: usize,
+    ) -> bool {
+        self.enable_key_first_with_stats(
+            sources,
+            value,
+            key,
+            calibrated_values,
+            calibrated_keys,
+            dense,
+            None,
+            true,
+            budget,
+        )
+    }
+
+    /// Also accept verified value intervals and account for the caller's warm-readout policy.
+    pub fn enable_key_first_with_stats(
+        &mut self,
+        sources: &BTreeMap<SourceId, CogIndex>,
+        value: &rg_expr::Program,
+        key: &rg_expr::Program,
+        calibrated_values: &[rg_expr::Program],
+        calibrated_keys: &[rg_expr::Program],
+        dense: &dyn Fn(SourceId, u16) -> bool,
+        stats: Option<&dyn BlockStats>,
+        retain_warm: bool,
+        budget: usize,
+    ) -> bool {
+        let PlanKind::Composite { resolved, warps } = &self.kind else {
+            return false;
+        };
+        let slots = |p: &rg_expr::Program| {
+            p.insns()
+                .iter()
+                .filter_map(|i| match i.op {
+                    rg_expr::Op::Band { input_idx, .. } => Some(input_idx),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let keys = slots(key);
+        let values = slots(value);
+        if keys.is_empty()
+            || values.is_empty()
+            || !keys.is_disjoint(&values)
+            || calibrated_values.iter().any(|p| slots(p) != values)
+            || calibrated_keys.iter().any(|p| slots(p) != keys)
+            || resolved.len() < 2
+            || self.accumulators.is_empty()
+            || self
+                .blocks
+                .values()
+                .any(|b| b.storage != BlockStorage::Whole)
+        {
+            return false;
+        }
+        // Prove physical dependencies once, including levels used only by
+        // native underlays. Aggregate intervals over the planned footprint.
+        let mut physical = BTreeSet::new();
+        let mut intervals = BTreeMap::new();
+        for dep in self.units.iter().flat_map(|u| &u.deps) {
+            if !values.contains(&dep.input_idx)
+                || !physical.insert((dep.block, dep.band_offset, dep.input_idx))
+            {
+                continue;
+            }
+            let b = &self.blocks[&dep.block];
+            let interval = key_first_input_bound(
+                b.spec.sample_type,
+                b.spec.nodata,
+                dep.block,
+                dep.band_offset,
+                stats,
+            )
+            .unwrap_or(rg_expr::AbsVal::UNKNOWN);
+            intervals
+                .entry((dep.block.source, dep.input_idx))
+                .and_modify(|v: &mut rg_expr::AbsVal| *v = v.join(interval))
+                .or_insert(interval);
+        }
+        let mut inspected = BTreeSet::new();
+        let mut key_only = Vec::with_capacity(resolved.len());
+        for (t, scene) in resolved.iter().enumerate() {
+            if scene.len() != keys.len() + values.len()
+                || keys
+                    .iter()
+                    .chain(&values)
+                    .any(|&slot| usize::from(slot) >= scene.len())
+            {
+                return false;
+            }
+            let program = calibrated_values.get(t).unwrap_or(value);
+            let mut bounds = vec![rg_expr::AbsVal::INVALID; scene.len()];
+            for &slot in &values {
+                let binding = scene[usize::from(slot)];
+                if !warps.is_empty()
+                    && (binding.source, binding.ifd) != (scene[0].source, scene[0].ifd)
+                    && (values.len() != 1
+                        || program.eval_interval_refined(&bounds).validity
+                            != rg_expr::Validity3::NoneValid)
+                {
+                    // For a separately warped value, the key sweep also intersects
+                    // its projected footprint. Outside it the expression must be invalid.
+                    return false;
+                }
+                let cog = &sources[&binding.source];
+                if inspected.insert(binding.source)
+                    && cog.ifds.iter().enumerate().any(|(ifd, d)| {
+                        let planes = if d.planar_config == PlanarConfig::Planar {
+                            d.samples_per_pixel
+                        } else {
+                            1
+                        };
+                        let expected = u128::from(d.tiles_across)
+                            * u128::from(d.tiles_down)
+                            * u128::from(planes);
+                        d.mask_ifd.is_some()
+                            || d.tile_byte_counts.len() as u128 != expected
+                            || d.tile_offsets.len() as u128 != expected
+                            || !u16::try_from(ifd)
+                                .ok()
+                                .is_some_and(|i| dense(binding.source, i))
+                    })
+                {
+                    return false;
+                }
+                let Some(&bound) = intervals.get(&(binding.source, slot)) else {
+                    return false;
+                };
+                bounds[usize::from(slot)] = bound;
+            }
+            let proof = program.eval_interval_refined(&bounds);
+            key_only.push(
+                proof.validity == rg_expr::Validity3::AllValid
+                    && !proof.nan
+                    && proof.lo.is_finite()
+                    && proof.hi.is_finite()
+                    && proof.lo <= proof.hi,
+            );
+        }
+        if !key_only.iter().any(|&proven| proven) {
+            return false;
+        }
+
+        let mut key_blocks = BTreeSet::new();
+        let mut value_blocks = BTreeSet::new();
+        for unit in &self.units {
+            for d in &unit.deps {
+                if keys.contains(&d.input_idx) {
+                    key_blocks.insert(d.block);
+                }
+                if values.contains(&d.input_idx) {
+                    value_blocks.insert(d.block);
+                }
+            }
+        }
+        let bytes = |set: &BTreeSet<BlockKey>| {
+            set.iter()
+                .map(|k| u64::from(self.blocks[k].compressed_len))
+                .sum::<u64>()
+        };
+        if key_blocks.is_empty()
+            || !key_blocks.is_disjoint(&value_blocks)
+            || bytes(&key_blocks) >= bytes(&value_blocks)
+        {
+            return false;
+        }
+
+        let mut graph = PlanBuilder::default();
+        let mut specs = self.accumulators.clone();
+        for spec in &mut specs {
+            let mut reads = Vec::with_capacity(usize::from(spec.contributors));
+            for u in &self.units[spec.first_use..=spec.last_use] {
+                match &u.kind {
+                    UnitKind::Fused { reads: fused, .. } => {
+                        reads.extend(
+                            fused
+                                .iter()
+                                .map(|(s, r, range)| (*s, r, &u.deps[range.clone()])),
+                        );
+                    }
+                    UnitKind::Accumulate { read, .. } => reads.push((u.scene, read, &u.deps)),
+                    UnitKind::Finalize { .. } => {}
+                    _ => return false,
+                }
+            }
+            spec.first_use = graph.units.len();
+            spec.key_first = true;
+            let Some(bytes) = spec.bytes.checked_add(usize::from(spec.contributors)) else {
+                return false;
+            };
+            spec.bytes = bytes;
+            for scan in [true, false] {
+                for &(scene, read, deps) in &reads {
+                    let key_only = scan && key_only[usize::from(scene.0)];
+                    for &d in deps {
+                        if key_only && !keys.contains(&d.input_idx) {
+                            continue;
+                        }
+                        let b = &self.blocks[&d.block];
+                        graph.register(d, b.offset, b.compressed_len, b.spec, false);
+                    }
+                    graph.close_unit(
+                        spec.rect,
+                        UnitKind::Accumulate {
+                            acc: spec.id,
+                            key_only,
+                            read: read.clone(),
+                        },
+                    );
+                    graph.units.last_mut().unwrap().scene = scene;
+                }
+            }
+            spec.last_use = graph.units.len();
+            graph.close_unit(spec.rect, UnitKind::Finalize { acc: spec.id });
+        }
+        let mut candidate = graph.finish(self.window, self.kind.clone());
+        candidate.accumulators = specs;
+        candidate.order = LoopOrder::TimeMajor;
+        // Split execution changes eviction order. D7 needs every key and each
+        // winning value after the final emission. In the worst case every scene
+        // wins somewhere, so reserve room for all distinct physical blocks.
+        if retain_warm {
+            let decoded: u128 = candidate
+                .blocks
+                .values()
+                .map(|b| b.storage_bytes() as u128)
+                .sum();
+            let mut held = 0;
+            let mut working = 0;
+            for acc in &candidate.accumulators {
+                held += u128::from(acc.rect.area()) * 4;
+                working = working.max(held + acc.bytes as u128);
+            }
+            if decoded + working > budget as u128 {
+                return false;
+            }
+        }
+        if candidate.simulate_min(budget).is_err() {
+            return false;
+        }
+        *self = candidate;
+        true
     }
 
     /// Work backwards so each block knows the earliest row that any later

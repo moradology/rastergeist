@@ -84,6 +84,7 @@ pub(crate) struct PagedPlan {
 #[derive(Default)]
 pub(crate) struct ResidencyLedger {
     mode: Option<Mode>,
+    pub(super) priority: Option<crate::cache::TilePriority>,
     /// Identity of the layer the resident textures were generated for.
     programs: Vec<Program>,
     stretch: Option<[u32; 7]>,
@@ -344,7 +345,23 @@ impl ResidencyLedger {
         }
         let before = self.take_view();
         let views: Vec<_> = indexed.iter().map(|(_, v)| *v).collect();
-        let (decisions, extra) = match self.pages.begin_views(&views, limits, layer, self.rgba) {
+        let rank = self.priority.as_ref().map(|priority| {
+            let sources: BTreeMap<_, _> = self
+                .groups
+                .iter()
+                .filter_map(|(inputs, group)| inputs.first().map(|i| (*group, i.source)))
+                .collect();
+            move |group: GroupId, coord: TileCoord| {
+                sources.get(&group).map_or(i8::MIN, |s| priority(*s, coord))
+            }
+        });
+        let (decisions, extra) = match self.pages.begin_views(
+            &views,
+            limits,
+            layer,
+            self.rgba,
+            rank.as_ref().map(|f| f as _),
+        ) {
             Ok(planned) => planned,
             Err(overflow) => {
                 self.restore_view(before);
@@ -448,6 +465,7 @@ impl ResidencyLedger {
             budget,
             row_streaming,
             commands,
+            self.priority.as_ref(),
         ) {
             Ok(plan) => {
                 self.seq = seq;

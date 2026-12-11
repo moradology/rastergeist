@@ -2,7 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-./scripts/build-wasm.sh
+WASM=target/wasm32-unknown-unknown/release/rg_wasm.wasm
+./scripts/build-wasm.sh "$WASM"
 
 rm -rf dist
 mkdir -p dist/host/gl dist/geo dist/stac dist/maplibre dist/wasm dist/fixtures
@@ -20,7 +21,7 @@ cp js/host/prefetch.js js/host/wheel.js js/host/expr.js js/host/gl_native.js js/
 cp js/host/gl/stack.js js/host/gl/programs.js js/host/gl/raw_pass.js js/host/gl/shader_cache.js js/host/gl/expr_glsl.js js/host/gl/pan_cache.js js/host/gl/coverage.js js/host/gl/manifest_codec.js js/host/gl/scene_geometry.js js/host/gl/page_pool.js js/host/gl/paged_view.js dist/host/gl/
 cp js/stac/geoparquet.js js/stac/geoparquet.d.ts js/stac/header-pack.js js/stac/header-pack.d.ts js/stac/mosaic.js js/stac/mosaic.d.ts js/stac/viewport-controller.js js/stac/viewport-controller.d.ts dist/stac/
 cp js/demo/fixtures/svalbard_deflate_3413.tif js/demo/fixtures/landcover_nlcd_5070.tif js/demo/fixtures/seam_3857.tif dist/fixtures/
-cp target/wasm32-unknown-unknown/release/rg_wasm.wasm dist/wasm/rg_wasm.wasm
+cp "$WASM" dist/wasm/rg_wasm.wasm
 
 VER=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
 python3 - "$VER" <<'PY'

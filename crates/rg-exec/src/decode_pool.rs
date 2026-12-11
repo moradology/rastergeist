@@ -55,6 +55,10 @@ pub struct DecodePool {
 }
 
 impl DecodePool {
+    pub(super) fn live_lanes(&self) -> usize {
+        self.workers.iter().filter(|w| w.alive).count()
+    }
+
     pub fn workers(&self) -> &[WorkerLedger] {
         &self.workers
     }
@@ -478,6 +482,20 @@ impl Engine {
                 rg_format::SinkMode::Full
             };
             let key = s.block.key;
+            if self.bitmap_upload
+                && self.external_jpeg_enabled(key)
+                && self.query.as_ref().is_some_and(|q| {
+                    q.phase.run().is_some_and(|run| {
+                        run.frontier.is_none()
+                            && run.scenes.is_empty()
+                            && matches!(run.analytics, Analytics::None)
+                            && matches!(run.plan.kind, PlanKind::Native)
+                    }) && crate::remote::bitmap_layer(&q.program, &q.inputs, &self.sources, key.ifd)
+                })
+            {
+                // The local renderer owns the GL context. Keep this span on its planner.
+                return None;
+            }
             if spec.compression == cogzilla_codec::Compression::Jpeg
                 && let Some(table) = self
                     .sources
@@ -497,6 +515,7 @@ impl Engine {
                 stop_row: (decoder.stop_row() < spec.height).then_some(decoder.stop_row()),
                 spec,
                 sink_mode,
+                tee: false,
                 jpeg_path: if self.external_jpeg_enabled(key)
                     && spec.compression == cogzilla_codec::Compression::Jpeg
                 {
@@ -506,7 +525,7 @@ impl Engine {
                 },
             });
         }
-        let d = FetchDescriptor {
+        let mut d = FetchDescriptor {
             epoch: self.epoch,
             fetch: id,
             source: fetch.source,
@@ -515,10 +534,26 @@ impl Engine {
             validator: self.sources.validator(fetch.source).map(str::to_owned),
             blocks: descriptors,
         };
-        let desc = d.encode().ok()?;
         let (worker, tables) = match self.decode_pool.assign(&d, &tables)? {
             Ok(a) => a,
             Err(wait) => return Some(Err(wait)),
+        };
+        self.reserve_foreground_tees(id, fetch);
+        for b in &mut d.blocks {
+            b.tee = self
+                .prefetch
+                .store
+                .entries
+                .get(&b.key)
+                .is_some_and(|e| e.origin == CompressedOrigin::Tee && e.producer == Some(id));
+        }
+        let desc = match d.encode() {
+            Ok(desc) => desc,
+            Err(_) => {
+                self.decode_pool.withdraw(id);
+                self.producer_ended(id, fetch, false);
+                return None;
+            }
         };
         for b in d.blocks {
             let mut cb = self.blocks.remove(&b.key).expect("validated above");
@@ -595,6 +630,7 @@ mod tests {
                 stop_row: None,
                 spec,
                 sink_mode: SinkMode::Window { rows: 2 },
+                tee: false,
                 jpeg_path: JpegPath::Zune,
             }],
         }

@@ -353,7 +353,9 @@ export interface RastergeistClientOptions {
   decodeWorkers?: "auto" | number;
   decodeWorkerUrl?: string | URL;
   decodeWorkerFactory?: (url: string | URL) => Worker;
-  decoders?: { jpeg?: "auto" | "native" | "wasm"; deflate?: "wasm" | "native" };
+  /** jpegBitmap opts identity RGB JPEG camera views into display-only GPU decode
+   * when the planner handles the JPEG and a local WebGL2 renderer is available. */
+  decoders?: { jpegBitmap?: boolean; jpeg?: "auto" | "native" | "wasm"; deflate?: "wasm" | "native" };
   /** Enables `readPixels()`. Default false. */
   testHooks?: boolean;
   /**
@@ -523,6 +525,8 @@ export interface RunStats {
   resolvedIfd: number;
   httpBlockFetches: number;
   blocksFetched: number;
+  keyFirstValueBlocksSkipped: number;
+  keyFirstBytesSaved: number;
   bytesBlocks: number;
   unitsEmitted: number;
   peakArenaBytes: number;

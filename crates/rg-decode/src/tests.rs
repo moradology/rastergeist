@@ -32,6 +32,7 @@ fn block(idx: u32, offset: u64, len: u32) -> BlockDescriptor {
             nodata: Some(-1.0),
         },
         sink_mode: SinkMode::Window { rows: 2 },
+        tee: false,
         jpeg_path: JpegPath::Zune,
     }
 }

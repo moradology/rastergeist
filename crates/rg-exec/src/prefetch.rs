@@ -103,6 +103,7 @@ impl Engine {
             return;
         }
         self.prefetch.policy = policy;
+        self.install_tile_priority(None);
         self.prefetch.ranges.clear();
         self.prefetch.predicted.clear();
         if !self.prefetch.policy.enabled {
@@ -126,6 +127,7 @@ impl Engine {
             self.prefetch.ranges.clear();
             self.prefetch.predicted.clear();
             self.prefetch.planning_ratio = scale;
+            self.install_tile_priority(None);
         }
     }
 
@@ -133,6 +135,7 @@ impl Engine {
         let forecast = forecast.filter(|_| self.prefetch.policy.enabled && self.draining_enabled);
         if self.prefetch.forecast != forecast || forecast.is_none() {
             self.prefetch.forecast = forecast;
+            self.install_tile_priority(None);
             self.prefetch.predicted.clear();
             self.prefetch.ranges.clear();
         }
@@ -391,6 +394,7 @@ impl Engine {
             });
             self.prefetch.ranges.extend(spans);
         }
+        self.refresh_tile_priority();
     }
 
     fn prefetch_throttled(&self) -> bool {
@@ -492,9 +496,14 @@ impl Engine {
         for b in &span.blocks {
             let p = self.prefetch.predicted[&b.key];
             self.tick += 1;
-            self.prefetch
-                .store
-                .reserve(*b, id, p, self.clock_ms.unwrap_or(0.0), self.tick);
+            self.prefetch.store.reserve(
+                *b,
+                id,
+                CompressedOrigin::Speculative,
+                p,
+                self.clock_ms.unwrap_or(0.0),
+                self.tick,
+            );
             self.prefetch.governor.issue(u64::from(b.len), p);
         }
         self.prefetch
@@ -518,6 +527,62 @@ impl Engine {
             offset: span.start,
             len: span.end - span.start,
         })
+    }
+
+    /// Only whole foreground shares can be replayed. Speculative entries
+    /// keep their reservations so tee pressure never resolves a prediction.
+    pub(super) fn reserve_foreground_tees(&mut self, id: FetchId, fetch: &Fetch) {
+        if !self.cfg.demotion_tee
+            || self.prefetch.forecast.is_none()
+            || !self.prefetch_allowed(fetch.source)
+            || self.zarr.contains(fetch.source)
+        {
+            return;
+        }
+        let budget = self.cfg.compressed_bytes as u64;
+        for share in fetch.shares() {
+            let b = share.block;
+            let len = u64::from(b.len);
+            if len == 0
+                || len > budget
+                || b.offset < fetch.range.start
+                || share.end() > fetch.range.end
+                || self.prefetch.store.entries.contains_key(&b.key)
+                || !self.blocks.get(&b.key).is_some_and(|cb| {
+                    matches!(cb.state, BlockState::Decoding { .. })
+                        && !(cb.state.spec().compression == cogzilla_codec::Compression::Jpeg
+                            && self.external_jpeg_enabled(b.key))
+                })
+            {
+                continue;
+            }
+            while self.prefetch.store.reserved > budget - len {
+                let oldest = self
+                    .prefetch
+                    .store
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| {
+                        e.origin == CompressedOrigin::Tee
+                            && e.producer.is_none()
+                            && e.replay.is_none()
+                    })
+                    .min_by_key(|(key, e)| (e.touched, **key))
+                    .map(|(&k, _)| k);
+                let Some(key) = oldest else { break };
+                self.remove_compressed(key);
+            }
+            if self.prefetch.store.reserved <= budget - len {
+                self.prefetch.store.reserve(
+                    b,
+                    id,
+                    CompressedOrigin::Tee,
+                    0.,
+                    self.clock_ms.unwrap_or_default(),
+                    self.tick,
+                );
+            }
+        }
     }
 
     fn resolve_compressed(&mut self, key: BlockKey, hit: bool) {
@@ -609,6 +674,9 @@ impl Engine {
         let Some(e) = store.entries.get(&b.key) else {
             return false;
         };
+        if !e.can_subscribe(self.prefetch.forecast.is_some()) {
+            return false;
+        }
         if e.block.offset != b.offset
             || e.block.len != b.len
             || e.block.object != b.object
@@ -651,10 +719,11 @@ impl Engine {
         };
         debug_assert_eq!(slice.offset, e.block.offset + e.bytes.len() as u64);
         e.bytes.extend_from_slice(&chunk[slice.range.clone()]);
-        true
+        // A tee also feeds the original foreground decoder on this callback.
+        e.origin == CompressedOrigin::Speculative
     }
 
-    pub(super) fn producer_ended(&mut self, id: FetchId, fetch: &Fetch) {
+    pub(super) fn producer_ended(&mut self, id: FetchId, fetch: &Fetch, accepted_eof: bool) {
         for share in fetch.shares() {
             let k = share.block.key;
             if let Some(e) = self.prefetch.store.entries.get_mut(&k)
@@ -663,7 +732,9 @@ impl Engine {
                 e.producer = None;
                 // A cancelled tail may follow a complete share whose foreground
                 // decoder still owes replay work. Its bytes remain valid.
-                if e.bytes.len() != e.block.len as usize {
+                if e.bytes.len() != e.block.len as usize
+                    || e.origin == CompressedOrigin::Tee && !accepted_eof
+                {
                     self.remove_compressed(k);
                 }
             }
@@ -790,7 +861,23 @@ impl Engine {
         }
     }
 
+    /// Drop foreground copies on a validator mismatch. If the active query
+    /// was still decoding one, invalidate all of its partial output and retry.
+    pub(super) fn invalidate_stale_tees(&mut self, source: SourceId) -> bool {
+        let mut replaying = false;
+        self.prefetch.store.entries.retain(|k, e| {
+            if k.source != source || e.origin != CompressedOrigin::Tee {
+                return true;
+            }
+            replaying |= e.replay.is_some();
+            self.prefetch.store.reserved -= u64::from(e.block.len);
+            false
+        });
+        replaying
+    }
+
     pub(super) fn clear_source_prefetch(&mut self, source: SourceId) {
+        self.install_tile_priority(None);
         let keys: Vec<_> = self
             .prefetch
             .store

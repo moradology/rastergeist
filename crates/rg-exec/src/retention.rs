@@ -382,7 +382,7 @@ impl Engine {
         let cancel = cancel && !queued;
         // Removing the fetch also drops its drain election and dispatch gate.
         if let Some(fetch) = self.fetches.remove(&id) {
-            self.producer_ended(id, &fetch);
+            self.producer_ended(id, &fetch, false);
             if cancel {
                 self.decode_pool.cancel(id);
             } else {

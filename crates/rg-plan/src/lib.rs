@@ -20,7 +20,7 @@ pub use rg_mesh::{
 mod composite;
 pub use composite::{
     AccId, AccRead, AccumulatorSpec, CompositeGrid, FoldOrder, LoopOrder, composite_cell_pixels,
-    composite_cells, count_mask_block, mask_block_key,
+    composite_cells, count_mask_block, key_first_input_bound, mask_block_key,
 };
 mod native;
 mod point_series;
@@ -137,6 +137,8 @@ pub enum UnitKind {
     /// Reprojected: resample one source window per input.
     Warped(Vec<UnitInputWarp>),
     Accumulate {
+        /// A ranking pass may use the key as a proxy for a proven finite value.
+        key_only: bool,
         acc: AccId,
         read: AccRead,
     },

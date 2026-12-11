@@ -10,6 +10,67 @@ pub(super) fn next_epoch() -> u32 {
         .expect("engine epoch exhausted")
 }
 
+/// Physical RGB channels must already be the displayed channels.
+pub(super) fn bitmap_slots(program: &QueryProgram) -> Option<[u8; 3]> {
+    let QueryProgram::Rgb { programs, stretch } = program else {
+        return None;
+    };
+    if *stretch != RgbStretch::uniform(0., 255., 1.) {
+        return None;
+    }
+    let mut slots = [0; 3];
+    for (slot, p) in slots.iter_mut().zip(programs) {
+        let [instruction] = p.insns() else {
+            return None;
+        };
+        let rg_expr::Op::Band {
+            input_idx,
+            scale,
+            add_offset,
+        } = instruction.op
+        else {
+            return None;
+        };
+        if scale.get() != 1. || add_offset.get() != 0. {
+            return None;
+        }
+        *slot = input_idx;
+    }
+    Some(slots)
+}
+
+pub(super) fn bitmap_layer(
+    program: &QueryProgram,
+    inputs: &[InputBinding],
+    sources: &crate::sources::SourceTable,
+    level: u16,
+) -> bool {
+    let Some(slots) = bitmap_slots(program) else {
+        return false;
+    };
+    let Some(first) = inputs.first() else {
+        return false;
+    };
+    let Some(cog) = sources.index(first.source) else {
+        return false;
+    };
+    let Some(ifd) = cog.ifds.get(usize::from(level)) else {
+        return false;
+    };
+    ifd.compression == cogzilla_codec::Compression::Jpeg
+        && ifd.samples_per_pixel == 3
+        && ifd.sample_type == cogzilla_raster::SampleType::Uint8
+        && ifd.planar_config == cogzilla_codec::PlanarConfig::Chunky
+        && ifd.mask_ifd.is_none()
+        && cog.nodata.is_none()
+        && cog.nodata_f64.is_none()
+        && slots.iter().enumerate().all(|(channel, &slot)| {
+            inputs
+                .get(usize::from(slot))
+                .is_some_and(|b| b.source == first.source && usize::from(b.band) == channel)
+        })
+}
+
 impl Engine {
     pub(super) fn external_jpeg_enabled(&self, key: BlockKey) -> bool {
         self.external_jpeg && !self.jpeg_fallback.contains(&(key.source, key.ifd))
@@ -20,6 +81,10 @@ impl Engine {
         self.external_jpeg = enabled;
     }
 
+    pub fn set_bitmap_upload(&mut self, enabled: bool) {
+        self.bitmap_upload = enabled;
+    }
+
     pub fn external_pending(&self, key: BlockKey, generation: u32, epoch: u32) -> bool {
         epoch == self.epoch
             && self.blocks.get(&key).is_some_and(|cb| {
@@ -28,12 +93,165 @@ impl Engine {
             })
     }
 
+    /// A display-only, identity RGB tile that the host can write straight into its
+    /// normalized page pool. Every use of the block must be a strip of that tile.
+    /// Rechecked after the asynchronous bitmap decode, including the query identity.
+    pub fn bitmap_tile(
+        &self,
+        query: QueryId,
+        key: BlockKey,
+        generation: u32,
+        epoch: u32,
+    ) -> Option<NativeTileSpec> {
+        if !self.bitmap_upload
+            || !self.external_pending(key, generation, epoch)
+            || !self.residency.is_paged()
+        {
+            return None;
+        }
+        let q = self.query.as_ref().filter(|q| q.id == query)?;
+        let run = q.phase.run()?;
+        let slots = bitmap_slots(&q.program)?;
+        if q.output.format != PixelFormat::Rgba8
+            || q.output.histogram.is_some()
+            || !matches!(run.analytics, Analytics::None)
+            || run.frontier.is_some()
+            || !run.scenes.is_empty()
+        {
+            return None;
+        }
+        let spec = self.blocks.get(&key)?.state.spec();
+        let ifd = self
+            .sources
+            .index(key.source)?
+            .ifds
+            .get(usize::from(key.ifd))?;
+        if spec.nodata.is_some()
+            || ifd.mask_ifd.is_some()
+            || spec.samples_per_pixel != 3
+            || spec.sample_type != cogzilla_raster::SampleType::Uint8
+            || spec.compression != cogzilla_codec::Compression::Jpeg
+        {
+            return None;
+        }
+        let uses = run.plan.block_to_units.get(&key)?;
+        let tile = run.plan.units[uses.first()?.0 as usize].native_tile()?;
+        let mut row = 0;
+        for id in uses {
+            let pos = id.0 as usize;
+            let unit = &run.plan.units[pos];
+            let r = unit.output_rect;
+            if !matches!(unit.kind, UnitKind::Native { tile: t, output: rg_plan::NativeOutput::Display } if t == tile)
+                || !matches!(
+                    run.units.state(pos),
+                    UnitState::Admitted | UnitState::Eligible
+                )
+                || r.y0 != row
+                || r.x0 != 0
+                || r.x1 != tile.valid_rect.width()
+                || unit.deps.len() != 3
+                || !slots.iter().enumerate().all(|(channel, slot)| {
+                    unit.deps.iter().any(|d| {
+                        d.input_idx == *slot
+                            && usize::from(d.band_offset) == channel
+                            && d.block == key
+                            && d.tile_x_off == 0
+                            && d.row_start == r.y0
+                            && d.row_end == r.y1
+                    })
+                })
+            {
+                return None;
+            }
+            row = r.y1;
+        }
+        (row == tile.valid_rect.height()
+            && tile.valid_rect.width() <= spec.width
+            && row <= spec.height)
+            .then_some(tile)
+    }
+
+    /// Commit only after a synchronous successful GPU write. No decoded block is
+    /// published to CPU consumers. A later CPU query can re-admit the source.
+    pub fn finish_bitmap(
+        &mut self,
+        query: QueryId,
+        key: BlockKey,
+        generation: u32,
+        epoch: u32,
+    ) -> bool {
+        let Some(tile) = self.bitmap_tile(query, key, generation, epoch) else {
+            return false;
+        };
+        let q = self.query.as_mut().unwrap();
+        let run = q.phase.run_mut().unwrap();
+        for id in &run.plan.block_to_units[&key] {
+            let pos = id.0 as usize;
+            if run.units.state(pos) == UnitState::Eligible {
+                run.units.transition(pos, UnitState::Admitted);
+            }
+            run.units.transition(pos, UnitState::Done);
+            q.stats.units_emitted += 1;
+        }
+        if run.units.none_live() {
+            q.largest_admitted_output = 0;
+        }
+        if q.stats.first_emit_at_block_bytes.is_none() {
+            q.stats.first_emit_at_block_bytes = Some(q.stats.bytes_ingested_blocks);
+            q.stats.timeline.first_emit_ms = Self::since(self.clock_ms, q.submitted_ms);
+        }
+        q.stats.decode_paths.native_jpeg += 1;
+        self.native_stats.strips += 1;
+        self.native_stats.rows += u64::from(tile.valid_rect.height());
+        self.residency
+            .observe_strip(query, tile.tile_id, 0, tile.valid_rect.height(), None);
+        self.stamp_coarse_coverage();
+        self.drop_if(&key, |_| true);
+        true
+    }
+
     pub fn remote_response(&mut self, id: FetchId, meta: &ResponseMeta) -> Result<(), ExecError> {
         if self.decode_pool.is_active(id) {
             self.response_begin(id, meta)?;
         }
         Ok(())
     }
+    /// Accept an ordered slice from a remote worker's credited transfer slab.
+    /// Only a validated response and its original live generation can fill a reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remote_tee(
+        &mut self,
+        worker: u8,
+        epoch: u32,
+        fetch: FetchId,
+        key: BlockKey,
+        generation: u32,
+        at: usize,
+        bytes: &[u8],
+    ) -> bool {
+        if epoch != self.epoch || bytes.len() > self.decode_pool.slab_bytes
+            || !self.fetches.get(&fetch).is_some_and(|f| f.phase == rg_transport::FetchPhase::Streaming)
+            || !self.blocks.get(&key).is_some_and(|b| b.generation == generation
+                && matches!(b.state, BlockState::Remote { worker: w, fetch: f, .. } if w == worker && f == fetch)) {
+            return false;
+        }
+        let store = &mut self.prefetch.store;
+        let revision = store.epoch(key.source);
+        let Some(e) = store.entries.get_mut(&key) else {
+            return false;
+        };
+        if e.origin != CompressedOrigin::Tee
+            || e.producer != Some(fetch)
+            || e.validator_epoch != revision
+            || at != e.bytes.len()
+            || bytes.len() > (e.block.len as usize).saturating_sub(at)
+        {
+            return false;
+        }
+        e.bytes.extend_from_slice(bytes);
+        true
+    }
+
     pub fn remote_progress(&mut self, id: FetchId, cursor: u64) -> Result<(), ExecError> {
         if !self.decode_pool.is_active(id) {
             return Ok(());
@@ -266,7 +484,9 @@ impl Engine {
         self.arena.set_budget(self.arena.budget() + released);
         for id in ids {
             self.network.end(id, false);
-            self.fetches.remove(&id);
+            if let Some(fetch) = self.fetches.remove(&id) {
+                self.producer_ended(id, &fetch, false);
+            }
             self.pending_actions
                 .retain(|a| !matches!(a,Action::DecodeFetch{id:i,..} if *i==id));
             let keys: Vec<_> = self
@@ -384,6 +604,7 @@ impl Engine {
                 stop_row: None,
                 spec,
                 sink_mode: rg_format::SinkMode::Full,
+                tee: false,
                 jpeg_path: rg_decode::JpegPath::Native,
             };
             let Some(extra) = descriptor

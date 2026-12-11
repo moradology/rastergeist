@@ -332,6 +332,7 @@ fn poll_record_wire_round_trips_every_payload() {
             query: 7,
             payload: Payload::Done(DoneSummary {
                 counters: [1, 2, 3, 4, 5, 6, 7, 8],
+                key_first: [4, 2048],
                 series: Some(vec![[1, 0, 0, 0, 0, 0, 0, 0]; 2]),
                 decode_paths: [2, 3, 1],
                 resolved_ifd: 2,

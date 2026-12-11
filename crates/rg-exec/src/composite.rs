@@ -76,6 +76,7 @@ pub(super) fn reuse_whole_blocks(plan: &mut Plan, blocks: &BlockStore, budget: u
 }
 
 struct LiveAcc {
+    scanning_keys: bool,
     state: Reduction,
     folded: u16,
     next: u16,
@@ -102,7 +103,10 @@ impl AccPool {
         let Some((live_id, acc)) = &self.active else {
             return Some(spec.bytes);
         };
-        if *live_id != id {
+        if *live_id != id
+            || (acc.scanning_keys
+                && unit.order_idx >= spec.first_use + usize::from(spec.contributors))
+        {
             return None;
         }
         match (&unit.kind, spec.fold) {
@@ -129,6 +133,7 @@ impl AccPool {
         self.active = Some((
             id,
             LiveAcc {
+                scanning_keys: spec.key_first,
                 state: Reduction::with_scenes(kind, spec.rect.area() as usize, spec.contributors)
                     .expect("validated composite"),
                 folded: 0,
@@ -136,14 +141,6 @@ impl AccPool {
                 pending: BTreeMap::new(),
             },
         ));
-    }
-}
-
-fn present(frame: &Frame, reg: usize, i: usize) -> bool {
-    match frame.s[reg] {
-        Summary::AllValid => true,
-        Summary::Mixed => frame.m[reg].0[i] != 0,
-        Summary::NoneValid => false,
     }
 }
 
@@ -157,6 +154,7 @@ fn warped_cells(
     warps: &[rg_plan::UnitInputWarp],
     rect: Rect,
     stats: &mut NativeStats,
+    value_footprint: Option<u8>,
     mut visit: impl FnMut(Rect, &[RowView<'_>], &[u8]),
 ) {
     let capacity = rg_plan::composite_cell_pixels(rect);
@@ -172,7 +170,11 @@ fn warped_cells(
             let start = slot * capacity;
             let valid = &mut masks[start..start + len];
             valid.fill(0);
+            let check_value = value_footprint == Some(warp.input_idx);
             if warp.src_rect.is_empty() {
+                if check_value {
+                    footprint[..len].fill(0);
+                }
                 continue;
             }
             let src = warp.src_rect;
@@ -186,6 +188,9 @@ fn warped_cells(
             let mut tile = None;
             for i in 0..len {
                 if !u[i].is_finite() || !v[i].is_finite() {
+                    if check_value {
+                        footprint[i] = 0;
+                    }
                     continue;
                 }
                 if slot == 0 {
@@ -258,11 +263,25 @@ fn contribute(
     rect: Rect,
     deps: &[rg_plan::BlockDep],
     read: &AccRead,
+    key_only: bool,
     value: &Program,
     key: Option<&Program>,
     op: &CompositeOp,
     acc: &mut LiveAcc,
 ) {
+    let value_footprint = if key_only && matches!(read, AccRead::Warped(_)) {
+        value.insns().iter().find_map(|i| match i.op {
+            rg_expr::Op::Band { input_idx, .. } => Some(input_idx),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let value = if key_only {
+        key.expect("key sweep")
+    } else {
+        value
+    };
     let w = rect.width() as usize;
     let delayed = matches!(op, CompositeOp::Mean) && scene.0 != acc.next;
     let mut buffer = delayed.then(|| vec![r32ui::NODATA; rect.area() as usize]);
@@ -274,28 +293,48 @@ fn contribute(
                 return;
             }
             let values = frame.f[reg];
-            let valid = frame.m[reg];
-            let summary = frame.s[reg];
-            let k = key.map(|key| frame.eval_chunk(key, views, offset, len));
-            for (i, (x, y)) in (chunk.y0..chunk.y1)
-                .flat_map(|y| (chunk.x0..chunk.x1).map(move |x| (x, y)))
-                .enumerate()
-            {
-                if coverage.is_some_and(|mask| mask[i] == 0)
-                    || (summary == Summary::Mixed && valid.0[i] == 0)
-                {
-                    continue;
-                }
-                let key = match k {
-                    Some(r) if present(frame, r, i) => frame.f[r].0[i],
-                    Some(_) => continue,
-                    None => 0.,
-                };
-                let pixel = (y - rect.y0) as usize * w + (x - rect.x0) as usize;
-                if let Some(words) = &mut buffer {
-                    words[pixel] = r32ui::encode(values.0[i]);
+            let mut valid = frame.m[reg];
+            let mut summary = frame.s[reg];
+            let k = key.map(|key| {
+                if std::ptr::eq(value, key) {
+                    reg
                 } else {
-                    acc.state.fold(pixel, scene, values.0[i], key);
+                    frame.eval_chunk(key, views, offset, len)
+                }
+            });
+            if k.is_some_and(|r| frame.s[r] == Summary::NoneValid) {
+                return;
+            }
+            let key_mask = k.filter(|&r| frame.s[r] == Summary::Mixed);
+            if coverage.is_some() || key_mask.is_some() {
+                for (i, bit) in valid.0[..len].iter_mut().enumerate() {
+                    let present = (summary == Summary::AllValid || *bit != 0)
+                        && key_mask.is_none_or(|r| frame.m[r].0[i] != 0)
+                        && coverage.is_none_or(|c| c[i] != 0);
+                    *bit = if present { 0xff } else { 0 };
+                }
+                summary = Summary::from_mask(&valid, len);
+            }
+            let row_len = chunk.width() as usize;
+            for row in 0..chunk.height() as usize {
+                let dst = ((chunk.y0 - rect.y0) as usize + row) * w + (chunk.x0 - rect.x0) as usize;
+                let lanes = row * row_len..(row + 1) * row_len;
+                if let Some(words) = &mut buffer {
+                    for (word, i) in words[dst..dst + row_len].iter_mut().zip(lanes) {
+                        if summary == Summary::AllValid || valid.0[i] != 0 {
+                            *word = r32ui::encode(values.0[i]);
+                        }
+                    }
+                } else {
+                    acc.state.fold_chunk(
+                        dst,
+                        scene,
+                        &values,
+                        &valid,
+                        summary,
+                        k.map(|r| &frame.f[r]),
+                        lanes,
+                    );
                 }
             }
         };
@@ -336,6 +375,7 @@ fn contribute(
             warps,
             rect,
             stats,
+            value_footprint,
             |chunk, views, coverage| evaluate(chunk, views, 0, Some(coverage)),
         ),
     }
@@ -475,7 +515,7 @@ impl Engine {
             unreachable!()
         };
         let (_, acc) = q.accumulators.active.as_mut()?;
-        let mut fold = |scene: SceneIndex, read, deps: &[rg_plan::BlockDep]| {
+        let mut fold = |scene: SceneIndex, read, key_only, deps: &[rg_plan::BlockDep]| {
             contribute(
                 &self.blocks,
                 &mut self.frame,
@@ -485,6 +525,7 @@ impl Engine {
                 unit.output_rect,
                 deps,
                 read,
+                key_only,
                 self.scene_programs
                     .get(usize::from(scene.0))
                     .unwrap_or(value),
@@ -494,14 +535,54 @@ impl Engine {
             )
         };
         match &unit.kind {
-            UnitKind::Accumulate { read, .. } => fold(unit.scene, read, &unit.deps),
+            UnitKind::Accumulate { read, key_only, .. } => {
+                fold(unit.scene, read, *key_only, &unit.deps)
+            }
             UnitKind::Fused { reads, .. } => {
                 for (t, read, range) in reads {
-                    fold(*t, read, &unit.deps[range.clone()]);
+                    fold(*t, read, false, &unit.deps[range.clone()]);
                 }
             }
             UnitKind::Finalize { .. } => {}
             _ => unreachable!(),
+        }
+        let mut cancelled_inflight = BTreeSet::new();
+        if acc.scanning_keys && acc.folded == spec.contributors {
+            let Reduction::Best { ranks, words, .. } = &mut acc.state else {
+                unreachable!()
+            };
+            let mut winners = vec![false; usize::from(spec.contributors)];
+            for &rank in ranks.iter().filter(|&&r| r != 0) {
+                winners[usize::from(rank as u16)] = true;
+            }
+            // Reuse the already-charged rank and output planes in the value sweep.
+            ranks.fill(0);
+            words.fill(r32ui::NODATA);
+            acc.scanning_keys = false;
+            acc.folded = 0;
+            let first_value = spec.first_use + usize::from(spec.contributors);
+            for (t, won) in winners.into_iter().enumerate() {
+                if won {
+                    continue;
+                }
+                let skip = first_value + t;
+                run.units.transition(skip, UnitState::Skipped);
+                acc.folded += 1;
+                for key in run.plan.units[skip].block_keys() {
+                    // A shared source block counts once, when its final outstanding
+                    // consumer was skipped and no consumer executed or was resident.
+                    if run.units.liveness().cancelled(&key) {
+                        if self.blocks.contains_key(&key) {
+                            // The block may belong to a GET adopted from a previous view.
+                            cancelled_inflight.insert(key);
+                        } else if !self.prefetch.store.entries.contains_key(&key) {
+                            q.stats.key_first_value_blocks_skipped += 1;
+                            q.stats.key_first_bytes_saved +=
+                                u64::from(run.plan.blocks[&key].compressed_len);
+                        }
+                    }
+                }
+            }
         }
         let rect = unit.output_rect;
         let deps = unit.block_keys();
@@ -581,6 +662,7 @@ impl Engine {
         if run.units.none_live() {
             q.largest_admitted_output = 0;
         }
+        self.release_dead_blocks(&cancelled_inflight);
         for key in deps {
             if let Err(e) = self.release_ring_rows(key) {
                 if emit {
@@ -650,6 +732,170 @@ pub(super) fn patch_tile(id: usize, rect: Rect) -> NativeTileSpec {
 }
 
 impl Engine {
+    /// Reconstruct contributors from warm keys and value validity at this cursor.
+    /// A proof for the local block can replace reading that scene's value. The
+    /// winner still needs its raw sample to produce the inspection record.
+    fn inspect_key_first(&mut self, x: f64, y: f64, op: CompositeOp) -> Option<PointInspection> {
+        let (_, value) = self.last_rendered_layers.as_ref()?;
+        let key = op.key()?;
+        let uses_key = |slot: usize| {
+            key.insns().iter().any(|i| {
+                matches!(
+                    i.op, rg_expr::Op::Band { input_idx, .. } if usize::from(input_idx) == slot
+                )
+            })
+        };
+
+        let mut ranking = Reduction::new(op.kind(), 1)?;
+        let mut covering = None;
+        let mut contributors = 0;
+        for (t, inputs) in self.last_rendered_levels.iter().enumerate() {
+            let locs = match rg_plan::SeriesSlot::locate(
+                self.sources.indices(),
+                inputs,
+                x,
+                y,
+                SeriesLevel::Render,
+            ) {
+                rg_plan::SeriesSlot::Covered(locs) => locs,
+                rg_plan::SeriesSlot::Outside => continue,
+                _ => return None,
+            };
+            let primary = locs[0]?;
+            covering.get_or_insert(primary);
+            if locs
+                .iter()
+                .enumerate()
+                .any(|(i, loc)| !uses_key(i) && loc.is_none())
+            {
+                continue;
+            }
+            let mut key_locs = locs.clone();
+            for (slot, loc) in key_locs.iter_mut().enumerate() {
+                if !uses_key(slot) {
+                    *loc = None;
+                }
+            }
+            if !key_locs
+                .iter()
+                .flatten()
+                .all(|l| inspect::resident(&self.blocks, l))
+            {
+                return None;
+            }
+            let key_program = QueryProgram::Scalar(self.scene_keys.get(t).unwrap_or(key).clone());
+            let sample = inspect::evaluate_point(
+                &self.blocks,
+                &mut self.frame,
+                &key_locs,
+                primary,
+                &key_program,
+            );
+            if !sample.valid {
+                continue;
+            }
+            // The value proof covers the planned blocks. A native cursor can
+            // also address warm samples beyond that view. Confirm those at
+            // their actual block and fall back to their pixels when necessary.
+            {
+                let program = self.scene_programs.get(t).unwrap_or(value.scalar()?);
+                let stats = crate::block_stats::StatsInputs {
+                    sources: &self.sources,
+                    external_jpeg: self.external_jpeg,
+                };
+                let mut bounds = vec![rg_expr::AbsVal::INVALID; inputs.len()];
+                for (i, loc) in locs.iter().enumerate().filter(|(i, _)| !uses_key(*i)) {
+                    if let Some(read) = loc.and_then(|p| p.block) {
+                        let cog = self.sources.index(read.key.source)?;
+                        bounds[i] = rg_plan::key_first_input_bound(
+                            cog.ifds[usize::from(read.key.ifd)].sample_type,
+                            cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
+                            read.key,
+                            read.band_offset,
+                            Some(&stats),
+                        )
+                        .unwrap_or(rg_expr::AbsVal::UNKNOWN);
+                    }
+                }
+                let proof = program.eval_interval_refined(&bounds);
+                if proof.validity != rg_expr::Validity3::AllValid
+                    || proof.nan
+                    || !proof.lo.is_finite()
+                    || !proof.hi.is_finite()
+                    || proof.lo > proof.hi
+                {
+                    if !locs
+                        .iter()
+                        .flatten()
+                        .all(|l| inspect::resident(&self.blocks, l))
+                    {
+                        return None;
+                    }
+                    if !inspect::evaluate_point(
+                        &self.blocks,
+                        &mut self.frame,
+                        &locs,
+                        primary,
+                        &QueryProgram::Scalar(program.clone()),
+                    )
+                    .valid
+                    {
+                        continue;
+                    }
+                }
+            }
+            contributors += 1;
+            ranking.fold(0, SceneIndex(t as u16), 0., sample.value as f32);
+        }
+        if let Some(scene) = ranking.winner(0) {
+            let inputs = &self.last_rendered_levels[usize::from(scene.0)];
+            let rg_plan::SeriesSlot::Covered(locs) = rg_plan::SeriesSlot::locate(
+                self.sources.indices(),
+                inputs,
+                x,
+                y,
+                SeriesLevel::Render,
+            ) else {
+                return None;
+            };
+            if !locs
+                .iter()
+                .flatten()
+                .all(|l| inspect::resident(&self.blocks, l))
+            {
+                return None;
+            }
+            let calibrated = self
+                .scene_programs
+                .get(usize::from(scene.0))
+                .map(|p| QueryProgram::Scalar(p.clone()));
+            let mut hit = inspect::evaluate_point(
+                &self.blocks,
+                &mut self.frame,
+                &locs,
+                locs[0]?,
+                calibrated.as_ref().unwrap_or(value),
+            );
+            hit.scene = u32::from(scene.0);
+            hit.contributors = contributors;
+            Some(hit)
+        } else {
+            let p = covering?;
+            Some(PointInspection {
+                valid: false,
+                value: f64::NAN,
+                raw: f64::NAN,
+                src_x: p.px,
+                src_y: p.py,
+                ifd: p.ifd,
+                contributors: 0,
+                scene: u32::MAX,
+                rgb: None,
+                rgba: None,
+            })
+        }
+    }
+
     pub(super) fn inspect_composite(
         &mut self,
         mut x: f64,
@@ -679,6 +925,9 @@ impl Engine {
             viewport_pixel = Some((col as u32, row as u32));
             x = left + (col + 0.5) * dx;
             y = top - (row + 0.5) * dy;
+        }
+        if self.composite_key_first {
+            return self.inspect_key_first(x, y, op);
         }
         if self.readout_cache.bytes != 0 {
             for inputs in &self.last_rendered_levels {

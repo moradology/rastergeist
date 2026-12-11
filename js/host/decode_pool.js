@@ -92,7 +92,7 @@ export class DecodePool {
           this.drop(lane);
           return;
         }
-        if (data.type === "strip" && !data.jumbo) lane.held++;
+        if ((data.type === "strip" || data.type === "tee") && !data.jumbo) lane.held++;
         lane.queue = lane.queue.then(() => this.receive(lane, data)).catch(() => this.drop(lane));
       };
       port.start?.();
@@ -149,7 +149,7 @@ export class DecodePool {
       }
     } finally {
       if (current() && (m.type === "end" || m.type === "cancelled")) this.armIdle();
-      if (m.type === "strip" && !m.jumbo) this.returnSlab(lane, m.slab);
+      if ((m.type === "strip" || m.type === "tee") && !m.jumbo) this.returnSlab(lane, m.slab);
     }
   }
   counters(plannerBudget, peakPlanner) {

@@ -66,6 +66,7 @@ fn measure(codec: Compression, input: &[u8], width: u32, height: u32, window_row
             nodata: None,
         },
         sink_mode,
+        tee: false,
         jpeg_path: JpegPath::Zune,
     };
     let d = FetchDescriptor {

@@ -1,6 +1,6 @@
 // Build WASM, start js/demo/server.mjs, then run:
 // node js/tests/deep_zoom_precision.mjs http://127.0.0.1:8787
-// The renderer executes Rust's Manifest v3 command stream (there is no v2 path).
+// The renderer executes the paged Manifest v4 from Rust.
 // Re-georeference the existing gradient in memory. Its compressed tiles stay intact.
 function coarseFixture(fixture, scale, x, y) {
   const bytes = fixture.slice(), tiff = new DataView(bytes.buffer);
@@ -143,18 +143,18 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
           const px = 85.173 - step * 0.5, py = 91.731 + step * 0.5;
           const camera = bounds(px, py), before = uploads;
           const { gets, strips } = submit(wasm, abi, scratch, bytes, ir, renderer, camera, w, h);
-          const [tile] = renderer.visible;
-          assert(renderer.visible.length === 1 && tile.key === "0/0/0", "corner fixture selection changed");
+          const [tile] = renderer.pagedScenes;
+          assert(renderer.pagedScenes.length === 1 && tile.levels[0].ifd === 0, "corner fixture selection changed");
           if (resident) {
-            assert(tile.tex === resident.tex && tile.geometry.vbo === resident.vbo, "resident GL object replaced");
+            assert(renderer.pool.tex === resident.tex && tile.geometry.vbo === resident.vbo, "resident GL object replaced");
             row.panGets += gets;
             row.panStrips += strips;
             row.panBufferUploads += uploads - before;
           } else {
             assert(gets && strips && uploads > before, "cold query did no work");
-            resident = { tex: tile.tex, vbo: tile.geometry.vbo };
+            resident = { tex: renderer.pool.tex, vbo: tile.geometry.vbo };
           }
-          assert(renderer.draw(camera, w, h, false).labels.length === 1, "corner culled");
+          assert(renderer.draw(camera, w, h, false).scenesDrawn === 1, "corner culled");
           const p = screenVertex(tile, 0);
           row.screenErrorPx = Math.max(row.screenErrorPx, Math.hypot(p[0] - px, p[1] - py));
           if (prev) {
@@ -169,21 +169,22 @@ export function verifyDeepZoom(gl, NativeRenderer, wasm, fixture, ir, Abi) {
           const camera = bounds(85.173 - 20 - 6000, 91.731 + 20);
           const before = uploads;
           const { gets, strips } = submit(wasm, abi, scratch, bytes, ir, renderer, camera, w, h);
-          const [tile] = renderer.visible;
-          assert(renderer.visible.length === 1 && tile.tex === resident.tex && tile.geometry.vbo === resident.vbo &&
-            renderer.draw(camera, w, h, false).labels.length === 1, "6,000 px pan lost the resident tile");
+          const [tile] = renderer.pagedScenes;
+          assert(renderer.pagedScenes.length === 1 && renderer.pool.tex === resident.tex && tile.geometry.vbo === resident.vbo &&
+            renderer.draw(camera, w, h, false).scenesDrawn === 1, "6,000 px pan lost the resident tile");
           assert(!gets && !strips && uploads === before, "6,000 px pan fetched or uploaded resident data");
         }
         // For each row-major mesh vertex, aim the camera at its independent
         // GeoTIFF position. Odd rows exercise the adjoining Mercator world copy.
-        const tile = renderer.visible[0], n = tile.cells;
+        const tile = renderer.pagedScenes[0], n = tile.cells;
         for (let j = 0; j <= n; j++) {
           for (let i = 0; i <= n; i++) {
-            const vx = x + i / n * tile.w * scale[0] + (j % 2) * 2 * cap;
-            const vy = y - j / n * tile.h * scale[1];
+            const v = 6 * (j * (n + 1) + i);
+            const vx = x + tile.vertices[v + 4] * scale[0] + (j % 2) * 2 * cap;
+            const vy = y - tile.vertices[v + 5] * scale[1];
             const px = 17.123 + i / n * 151, py = 12.987 + j / n * 133;
             const draw = renderer.draw(bounds(px, py, vx, vy), w, h, false);
-            assert(draw.labels.length === 1, "resident mesh vertex culled");
+            assert(draw.scenesDrawn === 1, "resident mesh vertex culled");
             const p = screenVertex(tile, j * (n + 1) + i);
             row.screenErrorPx = Math.max(row.screenErrorPx, Math.hypot(p[0] - px, p[1] - py));
           }

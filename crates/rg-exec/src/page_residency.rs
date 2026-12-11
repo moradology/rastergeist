@@ -911,6 +911,58 @@ impl PageState {
         }
     }
 
+    /// Resolve already funded page witnesses from confirmed full-tile output.
+    /// This only cancels reads after the manifest has been installed. A page
+    /// that itself has a pending witness cannot donate evidence.
+    pub fn predecode_hidden(&self, confirmed: &BTreeSet<u32>) -> BTreeSet<u32> {
+        if confirmed.is_empty() || self.pending_witnesses.is_empty() {
+            return BTreeSet::new();
+        }
+        let donors: BTreeSet<_> = confirmed
+            .iter()
+            .filter_map(|&id| self.view.get(id as usize)?.as_ref().map(|(key, _)| *key))
+            .collect();
+        let log = self.page_log2();
+        let certain: BTreeSet<_> = self
+            .pending_witnesses
+            .iter()
+            .filter(|(_, witness)| {
+                witness.covers(|key| {
+                    self.pages.get(&key).is_some_and(|page| {
+                        page.mapped
+                            && !page.has_nodata
+                            && (page.complete()
+                                || (!self.pending_witnesses.contains_key(&key)
+                                    && self.levels[&(key.group, key.ifd)]
+                                        .tile_coords(key, log)
+                                        .all(|coord| donors.contains(&(key.group, coord)))))
+                    })
+                })
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        self.view
+            .iter()
+            .enumerate()
+            .filter_map(|(id, tile)| {
+                let ((group, coord), rect) = tile.as_ref()?;
+                let [x0, y0, x1, y1] = page_box(*rect, log);
+                (y0..=y1)
+                    .all(|py| {
+                        (x0..=x1).all(|px| {
+                            certain.contains(&PageKey {
+                                group: *group,
+                                ifd: coord.ifd,
+                                px,
+                                py,
+                            })
+                        })
+                    })
+                    .then_some(id as u32)
+            })
+            .collect()
+    }
+
     pub fn hidden_tiles(&self) -> usize {
         self.hidden_tiles
     }
@@ -959,6 +1011,7 @@ impl PageState {
         limits: PagedLimits,
         layer: &[LevelGeometry],
         format: impl Into<PoolFormat> + Copy,
+        priority: Option<&dyn Fn(GroupId, TileCoord) -> i8>,
     ) -> Result<(Vec<PageCmd>, Vec<PagedTile>), Overflow> {
         let page_log2 = limits.page_log2(layer);
         let mut wanted = Vec::new();
@@ -1226,16 +1279,28 @@ impl PageState {
             .filter(|key| !self.pages.contains_key(key))
             .count();
         let mut evicts = Vec::new();
-        let oldest: Vec<PageKey> = self.lru.values().copied().collect();
-        for key in oldest {
-            if need <= self.slots.free() {
-                break;
+        let shortfall = need.saturating_sub(self.slots.free());
+        if shortfall > 0 {
+            let mut oldest: Vec<_> = self
+                .lru
+                .values()
+                .copied()
+                .filter(|k| !keep.contains(k))
+                .collect();
+            if let Some(score) = priority {
+                oldest.sort_by_cached_key(|&key| {
+                    let bucket = self.levels[&(key.group, key.ifd)]
+                        .tile_coords(key, page_log2)
+                        .map(|coord| score(key.group, coord))
+                        .max()
+                        .unwrap_or(i8::MIN);
+                    (bucket, self.pages[&key].tick, key)
+                });
             }
-            if keep.contains(&key) {
-                continue;
+            for key in oldest.into_iter().take(shortfall) {
+                unmaps.retain(|(k, _)| *k != key);
+                evicts.push(PageCmd::Evict(self.evict(key)));
             }
-            unmaps.retain(|(k, _)| *k != key);
-            evicts.push(PageCmd::Evict(self.evict(key)));
         }
         debug_assert!(need <= self.slots.free());
 
@@ -1578,7 +1643,7 @@ mod tests {
             };
             let planned = self
                 .state
-                .begin_views(&[view], self.limits, &self.layer, false);
+                .begin_views(&[view], self.limits, &self.layer, false, None);
             match &planned {
                 Ok((commands, _)) => {
                     assert!(
@@ -1830,7 +1895,7 @@ mod tests {
             };
             let (commands, _) = f
                 .state
-                .begin_views(&[view], f.limits, &f.layer, false)
+                .begin_views(&[view], f.limits, &f.layer, false, None)
                 .unwrap();
             assert_eq!(commands.iter().filter(|c| matches!(c, Evict(_))).count(), 1);
             assert_eq!(
@@ -1989,7 +2054,7 @@ mod tests {
             mesh: None,
         };
         let (commands, extra) = state
-            .begin_views(&[view], limits(64 * MIB, 0), &layer(&levels), false)
+            .begin_views(&[view], limits(64 * MIB, 0), &layer(&levels), false, None)
             .unwrap();
         assert!(commands.is_empty() && extra.is_empty());
         assert_eq!((state.bytes(), state.holds_layer()), (0, false));
@@ -2005,7 +2070,7 @@ mod tests {
         };
         assert!(
             state
-                .begin_views(&[view], limits(MIB, 0), &layer(&levels), false)
+                .begin_views(&[view], limits(MIB, 0), &layer(&levels), false, None)
                 .is_err()
         );
     }

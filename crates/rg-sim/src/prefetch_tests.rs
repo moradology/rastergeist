@@ -197,6 +197,7 @@ fn trial_with_budget(
         c
     };
     let mut e = Engine::new(Config {
+        demotion_tee: matches!(mode, Mode::Off | Mode::Excluded | Mode::Paced),
         // A second zoom-in competes with the coarser query for a fixed decoded arena.
         arena_bytes: if t4 { t4_arena } else { 8 << 20 },
         streaming_band_rows: TILE,
@@ -1341,4 +1342,281 @@ fn h1_preemption_tiny_tail_boundaries() {
             "tail={tail_bytes}: preemption count"
         );
     }
+}
+
+#[test]
+fn demotion_replays_after_arena_pressure_without_speculative_accounting() {
+    let fx = fixture();
+    let first_len = fx.index.ifds[0].tile_byte_counts[0];
+    let budget = (first_len + fx.index.ifds[0].tile_byte_counts[1]) as usize;
+    let run = |tee, enabled, moving, capacity| {
+        let mut e = Engine::new(Config {
+            demotion_tee: tee,
+            compressed_bytes: capacity,
+            arena_bytes: (TILE * TILE * 6) as usize,
+            streaming_band_rows: TILE,
+            ..Config::default()
+        });
+        let mut net = TimedNet::new(31);
+        net.action_digest = Some(0xcbf29ce484222325);
+        net.add_source(
+            &mut e,
+            SOURCE,
+            1,
+            Profile::P1,
+            Arc::clone(&fx.file),
+            "\"v1\"",
+        );
+        e.register_source_index(SOURCE, fx.index.clone());
+        e.set_prefetch(PrefetchPolicy {
+            enabled,
+            ..Default::default()
+        });
+        if moving {
+            e.set_forecast(Some(rg_plan::predict::CameraForecast {
+                bounds: [0., 0., 64., 64.],
+                viewport_px: [64, 64],
+                v: [128., 0.],
+                vz: 0.,
+                sigma: 0.,
+                sigma_z: 0.,
+                tau_d: None,
+                anchor: None,
+                reversal_rate: 0.,
+                intent: None,
+            }));
+        }
+        let mut frames = Frames::default();
+        let mut bytes = vec![];
+        let mut fetches = vec![];
+        for (i, tx) in [0, 1, 0].into_iter().enumerate() {
+            let start = net.requests.len();
+            frames.begin(i);
+            e.submit_native(rg_exec::NativeQuerySpec {
+                tiles: vec![rg_plan::NativeTileSpec {
+                    tile_id: 0,
+                    primary_ifd: 0,
+                    tx,
+                    ty: 0,
+                    valid_rect: rg_plan::NativeTileSpec::physical(&fx.index.ifds[0], tx, 0),
+                }],
+                inputs: vec![InputBinding::fixed(SOURCE, 0, 0)],
+                program: Program::compile(&Expr::band(0)).unwrap(),
+                output_format: rg_core::PixelFormat::R32ui,
+                have: vec![],
+                band_rows: TILE,
+            });
+            net.run_until(&mut e, (i + 1) as f64 * 1500., |e, a| {
+                assert!(e.prefetch_stats().compressed_bytes <= capacity as u64);
+                frames.record(e, a)
+            });
+            assert!(frames.completed.contains_key(&i));
+            fetches.push(net.requests.len() - start);
+            bytes.push(net.requests[start..].iter().map(|r| r.len).sum::<u64>());
+        }
+        let stats = e.prefetch_stats();
+        assert_eq!(
+            (
+                stats.issued_blocks,
+                stats.hit_blocks,
+                stats.hit_bytes,
+                stats.miss_bytes,
+                stats.pending_bytes
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        (fetches, bytes, frames.pixels, net.action_digest)
+    };
+    let baseline = run(false, true, true, budget);
+    let active = run(true, true, true, budget);
+    assert_eq!(baseline.0, [1, 1, 1]);
+    assert_eq!(active.0, [1, 1, 0]);
+    assert_eq!(active.1[2], 0);
+    assert_eq!(baseline.1[2], u64::from(first_len));
+    assert_eq!(baseline.2, active.2);
+    assert_eq!(run(true, true, true, first_len as usize - 1), baseline);
+    assert_eq!(
+        run(true, true, false, budget),
+        run(false, true, false, budget)
+    );
+    assert_eq!(
+        run(true, false, true, budget),
+        run(false, false, true, budget)
+    );
+    eprintln!(
+        "demotion tee saved 1 GET and {first_len} bytes with a {budget}-byte compressed budget"
+    );
+}
+
+#[test]
+fn offscreen_page_eviction_retains_the_zoom_reversal_anchor() {
+    use rg_exec::manifest_v4::{OP_EVICT, OP_MAP, OP_WIN, decode};
+    let fx = fixture();
+    let pair = |enabled, motion| {
+        let mut e = Engine::new(Config {
+            page_size: TILE,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let table = rg_exec::PageTableGeometry::choose(TILE.ilog2() as u8, 2048);
+        let slots = 16u64;
+        let cap =
+            (1 << 20) + table.bytes() + ((u64::from(TILE * TILE * 4) * slots) * 16).div_ceil(15);
+        e.set_native_residency_cap(cap);
+        e.set_gpu_limits(2048, 256);
+        let mut net = TimedNet::new(13);
+        net.add_source(
+            &mut e,
+            SOURCE,
+            1,
+            Profile::P1,
+            Arc::clone(&fx.file),
+            "\"v1\"",
+        );
+        e.register_source_index(SOURCE, fx.index.clone());
+        e.set_prefetch(PrefetchPolicy {
+            enabled,
+            ..Default::default()
+        });
+        let mut installed = BTreeMap::new();
+        let mut manifests = vec![];
+        let mut evicted = vec![];
+        let mut windows = BTreeMap::new();
+        for (i, x) in [512., 2048.].into_iter().enumerate() {
+            let camera = rg_plan::Camera3857 {
+                bounds: [x - 160., 0., x + 160., 128.],
+                width: 320,
+                height: 128,
+            };
+            if i == 1 && motion {
+                e.set_forecast(Some(rg_plan::predict::CameraForecast {
+                    bounds: camera.bounds,
+                    viewport_px: [320, 128],
+                    v: [0., 0.],
+                    vz: 1.,
+                    sigma: 0.,
+                    sigma_z: 0.,
+                    tau_d: None,
+                    anchor: Some([544., 96.]),
+                    reversal_rate: 4.,
+                    intent: None,
+                }));
+            }
+            e.submit_native_camera(
+                vec![InputBinding::auto(SOURCE, 0)],
+                camera,
+                Program::compile(&Expr::band(0)).unwrap(),
+                vec![],
+            );
+            net.run_until(&mut e, 1500. * (i + 1) as f64, |e, a| match a {
+                Action::NativeView(blob) => {
+                    for [op, a, b, c, d] in decode(&blob).unwrap().commands {
+                        match op {
+                            OP_WIN => {
+                                windows.insert(a & 65535, a >> 16);
+                            }
+                            OP_MAP => {
+                                installed.insert(d & 65535, (windows[&a], b, c));
+                            }
+                            OP_EVICT => evicted.push(installed.remove(&a).unwrap()),
+                            _ => {}
+                        }
+                    }
+                    manifests.push(blob);
+                }
+                Action::NativeStrip { token, .. } => e.release(token),
+                Action::Done { .. } => {}
+                other => panic!("unexpected page view event {other:?}"),
+            });
+            assert_eq!(manifests.len(), i + 1);
+            e.check_page_pool().unwrap();
+        }
+        (evicted, manifests)
+    };
+    let idle = pair(true, false);
+    let off = pair(false, true);
+    let active = pair(true, true);
+    assert_eq!(off, idle);
+    assert!(idle.0.contains(&(0, 8, 0)));
+    assert!(!active.0.contains(&(0, 8, 0)));
+    assert_eq!(idle.0.len(), active.0.len());
+}
+
+#[test]
+fn predicted_histogram_survives_pressure_and_idle_keeps_lru() {
+    let fx = fixture();
+    let run = |enabled, motion| {
+        let mut e = Engine::new(Config {
+            retain_warm: false,
+            streaming_band_rows: TILE,
+            ..Default::default()
+        });
+        let mut net = TimedNet::new(19);
+        net.add_source(
+            &mut e,
+            SOURCE,
+            1,
+            Profile::P1,
+            Arc::clone(&fx.file),
+            "\"v1\"",
+        );
+        e.register_source_index(SOURCE, fx.index.clone());
+        e.set_prefetch(PrefetchPolicy {
+            enabled,
+            ..Default::default()
+        });
+        let mut frames = Frames::default();
+        for (i, (tx, width)) in [(8, 1), (12, 2), (8, 1)].into_iter().enumerate() {
+            let camera = rg_plan::Camera3857 {
+                bounds: [
+                    f64::from(tx * TILE),
+                    64.,
+                    f64::from((tx + width) * TILE),
+                    128.,
+                ],
+                width: width * TILE,
+                height: TILE,
+            };
+            if i == 1 && motion {
+                e.set_forecast(Some(rg_plan::predict::CameraForecast {
+                    bounds: camera.bounds,
+                    viewport_px: [camera.width, camera.height],
+                    v: [0., 0.],
+                    vz: 1.,
+                    sigma: 0.,
+                    sigma_z: 0.,
+                    tau_d: None,
+                    anchor: Some([544., 96.]),
+                    reversal_rate: 4.,
+                    intent: None,
+                }));
+            }
+            frames.begin(i);
+            let have = if i == 2 {
+                frames.pixels.keys().copied().collect()
+            } else {
+                vec![]
+            };
+            e.submit_native_camera_with_histogram(
+                vec![InputBinding::auto(SOURCE, 0)],
+                camera,
+                Program::compile(&Expr::band(0)).unwrap(),
+                have,
+                Some((0., 65536., 180_000)),
+            );
+            net.run_until(&mut e, 1500. * (i + 1) as f64, |e, a| frames.record(e, a));
+            assert!(frames.completed.contains_key(&i));
+        }
+        let last = &frames.completed[&2];
+        (
+            last.blocks_fetched,
+            last.histogram.as_ref().unwrap().bins.clone(),
+        )
+    };
+    let idle = run(true, false);
+    let active = run(true, true);
+    assert_eq!(idle, run(false, true));
+    assert_eq!(active.1, idle.1);
+    assert_eq!(idle.0, 1);
+    assert_eq!(active.0, 0);
 }

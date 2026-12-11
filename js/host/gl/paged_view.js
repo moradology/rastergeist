@@ -131,7 +131,8 @@ export class PagedView {
           if (!id && geometry.rgba !== this.isRgba) throw Error("Manifest v4 pool format differs from the layer");
           if (!pool) {
             const changed = id ? () => this.invalidatePan("page") : this.pagedPanChange.bind(this);
-            pool = new PagePool(this.gl, delta => this.accountTiles(delta), changed, delta => { this.cpuBytes += delta; });
+            pool = new PagePool(this.gl, delta => this.accountTiles(delta), changed, delta => { this.cpuBytes += delta; },
+              delta => this.account(delta));
             this.pools.set(id, pool);
           }
           this.fitPanBeforeAllocation(poolBytes(geometry) + pageTableBytes(geometry) - pool.bytes);

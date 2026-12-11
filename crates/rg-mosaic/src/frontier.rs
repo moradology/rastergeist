@@ -1,9 +1,9 @@
 //! Per-query mosaic frontier: which lower tiles may skip or start, from the
 //! strips an execution engine reports back.
+use crate::{OverlapDag, ScreenMask};
 use rg_core::{BlockKey, Rect, SourceId, r32ui};
 use rg_mesh::MeshLevel;
 use rg_plan::{NativeTileSpec, Plan};
-use crate::{OverlapDag, ScreenMask};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -50,7 +50,6 @@ impl CoverageLayer {
         }
     }
 }
-
 
 /// What the host and the static planner tell a new [`MosaicFrontier`].
 #[derive(Default)]
@@ -120,6 +119,8 @@ pub struct MosaicFrontier {
     resumed: Vec<bool>,
     /// Tiles this frontier cancelled.
     cancelled: Vec<bool>,
+    /// Committed streamed witnesses. Their strips still execute for display.
+    witnessed: BTreeSet<usize>,
     /// Every painter scene in the view.
     scenes: BTreeSet<usize>,
     /// Streamed coarse evidence of scenes whose every coarse tile streams.
@@ -172,6 +173,19 @@ impl UnprimedFrontier {
         coarse_units: usize,
     ) -> Option<Self> {
         MosaicFrontier::build(dag, plan, pinned, known, is_resumed, host, coarse_units).map(Self)
+    }
+
+    /// Only an unconditionally scheduled, non-resumed upper tile may be a
+    /// witness. In particular a tile that may itself be skipped cannot donate.
+    pub fn seed_all_valid(&mut self, confirmed: &BTreeSet<u32>) {
+        let f = &mut self.0;
+        for &id in confirmed {
+            let t = id as usize;
+            if t < f.units.len() && !f.units[t].is_empty() && !f.resumed[t] && !f.counts.waiting(t)
+            {
+                f.witnessed.insert(t);
+            }
+        }
     }
 
     /// See [`MosaicFrontier::needs_draw_floor`].
@@ -380,6 +394,7 @@ impl MosaicFrontier {
             known,
             resumed,
             cancelled: vec![false; n],
+            witnessed: BTreeSet::new(),
             scenes,
             overviews,
         })
@@ -445,6 +460,21 @@ impl MosaicFrontier {
         for t in 0..self.known.len() {
             if self.resumed[t] {
                 events.push((t, true, false));
+                continue;
+            }
+            if self.witnessed.contains(&t) {
+                let tile = &self.dag.tiles()[t];
+                if let Some(layer) = self.layers.get_mut(&(tile.scene, tile.level)) {
+                    let interior = self.dag.interior(tile.scene, tile.level).unwrap();
+                    for i in self.units[t].clone() {
+                        layer.arrive(
+                            interior,
+                            &tile.invalid_cells(plan.units[i].output_rect),
+                            &ScreenMask::default(),
+                        );
+                    }
+                }
+                events.push((t, true, true));
                 continue;
             }
             let Some(invalid) = self.known[t] else {
@@ -526,7 +556,8 @@ impl MosaicFrontier {
             if viable.peek().is_none() {
                 return Some(false);
             }
-            pending |= !viable.any(|u| self.strips_left(u, table) == 0);
+            pending |=
+                !viable.any(|u| self.witnessed.contains(&u) || self.strips_left(u, table) == 0);
         }
         (!pending).then_some(true)
     }
@@ -544,6 +575,19 @@ impl MosaicFrontier {
         table: &impl StripProgress,
     ) -> Vec<Range<usize>> {
         let complete = self.strips_left(t, table) == 0;
+        if self.witnessed.contains(&t) {
+            let tile = &self.dag.tiles()[t];
+            if complete
+                && tile.level == MeshLevel::Underlay
+                && let Some(o) = self.overviews.get_mut(&tile.scene)
+            {
+                o.left -= 1;
+                if o.left == 0 {
+                    self.release_predicted_failures(plan);
+                }
+            }
+            return Vec::new();
+        }
         if self.resumed[t] {
             // The prefix was never observed in this query: this tile can
             // neither certify coverage nor contribute valid cells to its layer.

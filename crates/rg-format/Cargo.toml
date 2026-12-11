@@ -6,13 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["zarr"]
-zarr = []
+default = ["metadata", "zarr"]
+metadata = ["dep:cogzilla-tiff"]
+zarr = ["metadata"]
 
 [dependencies]
 rg-core.workspace = true
 cogzilla-raster.workspace = true
-cogzilla-tiff.workspace = true
+cogzilla-tiff = { workspace = true, optional = true }
 cogzilla-codec.workspace = true
 zune-jpeg.workspace = true
 flate2.workspace = true

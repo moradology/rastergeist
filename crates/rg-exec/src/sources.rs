@@ -345,6 +345,16 @@ impl SourceTable {
             .is_some_and(|i| matches!(i.origin, IndexOrigin::Pack { .. }))
     }
 
+    /// Geometry from a pack can authorize a skipped read only after a live
+    /// response matched the packed validator and object length.
+    pub(super) fn geometry_confirmed(&self, id: SourceId) -> bool {
+        !self.packed(id)
+            || self
+                .identities
+                .get(&id)
+                .is_some_and(|i| i.trust == PackTrust::Verified && i.confirmed_validator.is_some())
+    }
+
     pub(super) fn needs_identity(&self, id: SourceId) -> bool {
         self.identities.get(&id).is_some_and(|i| {
             matches!(i.origin, IndexOrigin::Pack { .. })
@@ -706,6 +716,8 @@ impl Engine {
             .any(|b| b.source == source)
         {
             self.readout_cache.trim(&mut self.arena, 0);
+            // Readout used the previous revision to prove losing values valid.
+            self.composite_key_first = false;
         }
         self.decode_pool.invalidate_tables(source);
         self.jpeg_fallback.retain(|(s, _)| *s != source);

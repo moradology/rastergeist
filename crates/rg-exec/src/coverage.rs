@@ -26,6 +26,10 @@ impl Default for ValidityCache {
 }
 
 impl ValidityCache {
+    pub(super) fn set_priority(&mut self, priority: Option<crate::cache::TilePriority>) {
+        self.0.priority = priority;
+    }
+
     pub fn get(
         &mut self,
         inputs: &[InputBinding],

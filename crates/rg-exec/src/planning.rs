@@ -9,6 +9,7 @@ fn apply_stats(
     program: &QueryProgram,
     resample: ResampleMode,
     inputs: StatsInputs<'_>,
+    witnesses: Option<&mut BTreeSet<u32>>,
 ) -> (PruneReport, Option<ProvisionalStretch>) {
     let Some(program) = program.scalar().filter(|_| inputs.sources.has_stats()) else {
         return (PruneReport::default(), None);
@@ -23,7 +24,10 @@ fn apply_stats(
                 ..Default::default()
             })
     });
-    (plan.prune(program, &inputs, resample), stretch)
+    (
+        plan.prune_with_witnesses(program, &inputs, resample, witnesses),
+        stretch,
+    )
 }
 
 /// Work for one camera or mosaic tile: `complete` textures are skipped (or
@@ -584,6 +588,15 @@ impl Engine {
                             camera_tile_mode(t, resident(id, t), retained, native_hist.as_ref())
                         },
                     )?;
+                    let mut confirmed = BTreeSet::new();
+                    let witness = self.cfg.predecode_occlusion
+                        && scenes
+                            .iter()
+                            .flat_map(|s| &s.inputs)
+                            .all(|b| self.sources.geometry_confirmed(b.source))
+                        && self.cfg.dynamic_coverage
+                        && layout.kind == rg_core::CompositeKind::FirstValid
+                        && q.output.format == PixelFormat::R32ui;
                     acceleration = Some(apply_stats(
                         &mut plan,
                         &q.program,
@@ -592,7 +605,29 @@ impl Engine {
                             sources: &self.sources,
                             external_jpeg: self.external_jpeg,
                         },
+                        witness.then_some(&mut confirmed),
                     ));
+                    if paged && !confirmed.is_empty() {
+                        let hidden = self.residency.pages().predecode_hidden(&confirmed);
+                        // The cold admission barrier streams the underlay before
+                        // fine donors can complete. Its actual rows are observable
+                        // as COMMITs and parked pages in the next manifest.
+                        let protected = if coarse_units < plan.units.len() {
+                            coarse_units
+                        } else {
+                            0
+                        };
+                        for (i, unit) in plan.units.iter().enumerate().skip(protected) {
+                            if let Some(tile) = unit.native_tile()
+                                && hidden.contains(&tile.tile_id)
+                                && native_hist.as_ref().is_none_or(|h| {
+                                    matches!(h.masks[tile.tile_id as usize], ClipMask::Empty)
+                                })
+                            {
+                                preloaded.push(i..i + 1);
+                            }
+                        }
+                    }
                     underlay_units = coarse_units;
                     // Strip validity is read from the R32UI nodata word.
                     let mut dynamic_floor = false;
@@ -632,7 +667,8 @@ impl Engine {
                             },
                             coarse_units,
                         );
-                        if let Some(u) = unprimed {
+                        if let Some(mut u) = unprimed {
+                            u.seed_all_valid(&confirmed);
                             dynamic_floor = u.needs_draw_floor();
                             // No strip has executed yet: every tile's count is its full size.
                             let (f, released) = u.preload(
@@ -646,6 +682,7 @@ impl Engine {
                     // The DAG is final: keep the floor only for padded proofs.
                     self.native_stats.mosaic_needs_draw_floor =
                         layout.needs_draw_floor || dynamic_floor;
+                    q.stats.initial_hidden_units = preloaded.iter().map(|r| r.len() as u64).sum();
                     manifest.get_or_insert((0, None));
                     Ok(Some(plan))
                 })
@@ -721,9 +758,16 @@ impl Engine {
                                     root: m.level == rg_plan::MeshLevel::Underlay,
                                 })
                                 .collect();
-                            if let Some(expr) = self
-                                .cfg
-                                .gpu_expr
+                            let bitmap = self.bitmap_upload
+                                && self.external_jpeg
+                                && !*analytics
+                                && crate::remote::bitmap_layer(
+                                    &q.program,
+                                    &q.inputs,
+                                    &self.sources,
+                                    view.resolved_ifd,
+                                );
+                            if let Some(expr) = (self.cfg.gpu_expr && !bitmap)
                                 .then(|| {
                                     crate::gpu_layer::Expression::resolve(
                                         &self.sources,
@@ -1235,6 +1279,30 @@ impl Engine {
                     mask_only,
                     &q.codec_headers.windows,
                 )?;
+                if self.cfg.key_first
+                    && !combined.iter().any(|b| {
+                        self.zarr.contains(b.source) || !self.sources.geometry_confirmed(b.source)
+                    })
+                    && let QueryProgram::Composite {
+                        value,
+                        op: CompositeOp::BestByKey { key_expr, .. },
+                    } = &q.program
+                {
+                    self.composite_key_first = plan.enable_key_first_with_stats(
+                        sources,
+                        value,
+                        key_expr,
+                        &self.scene_programs,
+                        &self.scene_keys,
+                        &|source, ifd| self.sources.dense_level(source, ifd),
+                        Some(&StatsInputs {
+                            sources: &self.sources,
+                            external_jpeg: self.external_jpeg,
+                        }),
+                        self.cfg.retain_warm,
+                        self.arena.budget().saturating_sub(q.codec_headers.charged),
+                    );
+                }
                 composite::reuse_whole_blocks(
                     &mut plan,
                     &self.blocks,
@@ -1332,6 +1400,7 @@ impl Engine {
                             sources: &self.sources,
                             external_jpeg: self.external_jpeg,
                         },
+                        None,
                     )
                 });
                 self.zarr.bind_geometry(

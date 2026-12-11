@@ -290,6 +290,7 @@ impl BandPools {
         budget: u64,
         row_streaming: bool,
         mut commands: Vec<[u32; 5]>,
+        priority: Option<&crate::cache::TilePriority>,
     ) -> Result<BandPlan, Overflow> {
         let limits = PagedLimits {
             band: true,
@@ -471,9 +472,14 @@ impl BandPools {
                     filter_reach: None,
                     footprint: footprint.as_ref(),
                 };
-                let (decisions, extra) =
-                    pool.pages
-                        .begin_views(&[view], shares[&b.key], layer, b.format)?;
+                let rank = priority.map(|score| move |_: GroupId, coord| score(b.key.0, coord));
+                let (decisions, extra) = pool.pages.begin_views(
+                    &[view],
+                    shares[&b.key],
+                    layer,
+                    b.format,
+                    rank.as_ref().map(|f| f as _),
+                )?;
                 let mut batch: Vec<_> = pool
                     .pages
                     .take_commits()

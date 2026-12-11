@@ -75,6 +75,15 @@ pub(super) struct Entry {
     pub issued_ms: f64,
 }
 
+impl Entry {
+    /// A speculative range supports promotion while its producer runs. A tee
+    /// is private to its foreground decoder until the entire GET passed EOF.
+    pub fn can_subscribe(&self, moving: bool) -> bool {
+        self.origin == CompressedOrigin::Speculative
+            || moving && self.producer.is_none() && self.bytes.len() == self.block.len as usize
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CompressedStore {
     pub entries: BTreeMap<BlockKey, Entry>,
@@ -90,6 +99,7 @@ impl CompressedStore {
         &mut self,
         block: CoalescedBlock,
         producer: FetchId,
+        origin: CompressedOrigin,
         p_use: f64,
         now: f64,
         tick: u64,
@@ -101,9 +111,9 @@ impl CompressedStore {
                 bytes: Vec::with_capacity(block.len as usize),
                 block,
                 validator_epoch: epoch,
-                origin: CompressedOrigin::Speculative,
+                origin,
                 p_use,
-                resolved: false,
+                resolved: origin == CompressedOrigin::Tee,
                 producer: Some(producer),
                 replay: None,
                 touched: tick,

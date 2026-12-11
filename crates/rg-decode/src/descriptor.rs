@@ -1,10 +1,10 @@
 //! Version 1 has a 40-byte fixed header, a length-prefixed UTF-8 validator,
 //! and exactly 52 bytes per block. The two otherwise unused key padding bytes
-//! hold the row window (zero means full). The last record byte selects JPEG.
+//! hold the row window (zero means full). The last record byte selects native JPEG (bit 0) and compressed tee transport (bit 1).
 //! Integer fields are little endian. No native layout or enum discriminants
 //! cross this boundary.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use cogzilla_codec::{Compression, PlanarConfig, Predictor};
 use rg_core::{BlockKey, ByteOrder, FetchId, SampleType, SourceId};
@@ -56,6 +56,7 @@ pub struct BlockDescriptor {
     pub spec: BlockSpec,
     pub sink_mode: SinkMode,
     pub jpeg_path: JpegPath,
+    pub tee: bool,
 }
 
 impl BlockDescriptor {
@@ -188,11 +189,11 @@ impl FetchDescriptor {
         {
             return Err(DescError("invalid range, count or validator"));
         }
-        let mut keys = BTreeMap::new();
+        let mut keys = BTreeSet::new();
         for b in &self.blocks {
             b.validate()?;
             if b.key.source != self.source
-                || keys.insert(b.key, ()).is_some()
+                || (self.blocks.len() > 1 && !keys.insert(b.key))
                 || b.offset < self.start
                 || b.offset
                     .checked_add(u64::from(b.len))
@@ -255,7 +256,7 @@ impl FetchDescriptor {
             put!(s.predictor.tiff_code());
             out.push(u8::from(s.byte_order == ByteOrder::Big));
             put!(s.photometric);
-            out.push(u8::from(b.jpeg_path == JpegPath::Native));
+            out.push(u8::from(b.jpeg_path == JpegPath::Native) | (u8::from(b.tee) << 1));
         }
         Ok(out)
     }
@@ -334,7 +335,8 @@ impl FetchDescriptor {
                 _ => return Err(DescError("byte order")),
             };
             let photometric = get!(u16);
-            let jpeg_path = match get!(u8) {
+            let flags = get!(u8);
+            let jpeg_path = match flags & !2 {
                 0 => JpegPath::Zune,
                 1 => JpegPath::Native,
                 _ => return Err(DescError("JPEG path")),
@@ -368,6 +370,7 @@ impl FetchDescriptor {
                     SinkMode::Window { rows: rows.into() }
                 },
                 jpeg_path,
+                tee: flags & 2 != 0,
             });
         }
         let desc = Self {

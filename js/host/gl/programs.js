@@ -384,6 +384,32 @@ vec4 bilinear(int l, vec2 x) {
 
 ${pagedFilter(true)}`;
 
+// Shared by the standalone scalar and RGBA passes. Raster coverage comes from the mesh.
+const fragmentPosition = `bool fragmentPosition(vec2 pixel, vec2 screen, vec2 dx, vec2 dy, out vec2 q) {
+  int l = max(u_fixed_level, 0);
+  q = pixel;
+  // WebGL2 rasterizes with at least four fractional bits. Vertex snapping can
+  // move an edge by at most half a subpixel. Larger discrepancies in v_screen
+  // come from interpolation of long, thin triangles.
+  vec2 delta = u_viewport.z > 0. ?
+      clamp(gl_FragCoord.xy - screen, vec2(-1./32.), vec2(1./32.)) : vec2(0.);
+  ivec2 own = ownTexel(l, q);
+  if (insideLevel(l, ownTexel(l, q + dx * delta.x + dy * delta.y)) && insideLevel(l, own)) return true;
+
+  // At extreme magnification several display pixels fit within interpolation
+  // roundoff at a mesh corner. Let the rasterized edge own the fragment when
+  // its footprint and its distance outside the raster both fit that roundoff.
+  vec2 scale = u_level_map[l].zw;
+  vec2 span = vec2(u_level_anchor[l].zw);
+  vec2 tolerance = min(vec2(1./1024.), 8. * 1.1920929e-7 * span);
+  if (any(greaterThanEqual((abs(dx) + abs(dy)) * scale, tolerance))) return false;
+  vec2 lo = -vec2(u_level_anchor[l].xy), hi = lo + span;
+  vec2 at = levelX(l, q);
+  if (any(lessThan(at, lo - tolerance)) || any(greaterThan(at, hi + tolerance))) return false;
+  q += (clamp(at, lo + .5, hi - .5) - at) / scale;
+  return true;
+}`;
+
 // Paged data passes of the standalone renderer: one fragment resolves the fine level, its
 // row frontier and the root fallback, so the scene is one draw and each pixel one write.
 const pagedData = (stack) => `#version 300 es
@@ -404,15 +430,15 @@ out vec4 color;
 ${COLOR_LOOKUP_GLSL}
 ${PAGED_ADDRESSING_GLSL}
 ${pagedScalarSampling(stack)}
+${fragmentPosition}
 void main() {
   // Derivatives must be evaluated before the non-uniform level walk.
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   int l;
   float value, blend;
-  // Fixed-point rasterization snaps vertices. Recover q at the actual fragment centre.
-  vec2 delta = u_viewport.z > 0. ? gl_FragCoord.xy - v_screen : vec2(0.);
-  if (!insideLevel(max(u_fixed_level, 0), ownTexel(max(u_fixed_level, 0), v_px + dx * delta.x + dy * delta.y))) discard;
-  int state = sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, value, l, blend);
+  vec2 q;
+  if (!fragmentPosition(v_px, v_screen, dx, dy, q)) discard;
+  int state = sampleLevels(q, dx, dy, u_bilinear && !u_discrete, value, l, blend);
   // Nothing resident under this fragment: the cleared background stays.
   if (state != PRESENT) discard;
   if (u_discrete) {
@@ -442,15 +468,15 @@ uniform int u_max_taps;
 out vec4 color;
 ${PAGED_ADDRESSING_GLSL}
 ${PAGED_RGBA_SAMPLING_GLSL}
+${fragmentPosition}
 void main() {
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
   int l;
   float blend;
   vec3 rgb;
-  // Fixed-point rasterization snaps vertices. Recover q at the actual fragment centre.
-  vec2 delta = u_viewport.z > 0. ? gl_FragCoord.xy - v_screen : vec2(0.);
-  if (!insideLevel(max(u_fixed_level, 0), ownTexel(max(u_fixed_level, 0), v_px + dx * delta.x + dy * delta.y))) discard;
-  int state = sampleLevels(v_px, dx, dy, u_bilinear && !u_discrete, rgb, l, blend);
+  vec2 q;
+  if (!fragmentPosition(v_px, v_screen, dx, dy, q)) discard;
+  int state = sampleLevels(q, dx, dy, u_bilinear && !u_discrete, rgb, l, blend);
   if (state != PRESENT) discard;
   color = vec4(rgb, 1.);
 }`;
