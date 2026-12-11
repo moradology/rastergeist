@@ -1458,9 +1458,6 @@ fn demotion_replays_after_arena_pressure_without_speculative_accounting() {
         run(true, false, true, budget),
         run(false, false, true, budget)
     );
-    eprintln!(
-        "demotion tee saved 1 GET and {first_len} bytes with a {budget}-byte compressed budget"
-    );
 }
 
 #[test]

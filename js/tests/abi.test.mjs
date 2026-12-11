@@ -290,3 +290,43 @@ test("Done decodes key-first counters after the compatible empty series header",
   assert.equal(rec.stats.keyFirstBytesSaved, 2048);
   assert.equal(rec.series, undefined);
 });
+
+test("Done validates payload length before decoding series and key-first fields", () => {
+  const makeDone = (payloadLen, bufLen = 16 + payloadLen) => {
+    const bytes = new Uint8Array(bufLen);
+    const view = new DataView(bytes.buffer);
+    view.setInt32(0, POLL.done, true);
+    view.setUint32(8, payloadLen, true);
+    return bytes;
+  };
+  // Header claims more bytes than buffer holds.
+  assert.throws(() => decodePoll(makeDone(112, 16 + 84)), RangeError);
+  // Payload shorter than base Done record.
+  assert.throws(() => decodePoll(makeDone(64)), RangeError);
+  // 8-byte aligned base Done record (tail=84 padded to 88) succeeds without series or key-first.
+  const base = decodePoll(makeDone(88));
+  assert.equal(base.series, undefined);
+  assert.equal(base.stats.keyFirstValueBlocksSkipped, 0);
+  // Truncated series count exceeding end throws even if buffer has trailing bytes.
+  const badSeries = makeDone(92, 16 + 200);
+  new DataView(badSeries.buffer).setUint32(16 + 84, 1, true);
+  assert.throws(() => decodePoll(badSeries), RangeError);
+  // Truncated key_first (< ext + 16) is not read out of bounds.
+  const shortKeyFirst = makeDone(100);
+  const rec = decodePoll(shortKeyFirst);
+  assert.equal(rec.stats.keyFirstValueBlocksSkipped, 0);
+  assert.equal(rec.stats.keyFirstBytesSaved, 0);
+});
+
+test("bitmapTile degrades when WASM export is absent and throws AbiError on negative status", (t) => {
+  const abi = engine(t);
+  const rec = { key: [1, 0, 0], gen: 1, epoch: 1 };
+  // Absent export degrades gracefully.
+  const withoutExport = new Abi({ ...wasm, rg_bitmap_tile: undefined }, abi.handle);
+  assert.equal(withoutExport.bitmapTile(1, rec, false), null);
+  assert.equal(withoutExport.bitmapTile(1, rec, true), false);
+  // Negative status throws AbiError with code.
+  const failing = new Abi({ ...wasm, rg_bitmap_tile: () => -4 }, abi.handle);
+  assert.throws(() => failing.bitmapTile(1, rec, false), e => e instanceof AbiError && e.code === -4);
+  assert.throws(() => failing.bitmapTile(1, rec, true), e => e instanceof AbiError && e.code === -4);
+});

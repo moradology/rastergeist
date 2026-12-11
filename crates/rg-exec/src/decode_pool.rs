@@ -482,15 +482,15 @@ impl Engine {
                 rg_format::SinkMode::Full
             };
             let key = s.block.key;
-            if self.bitmap_upload
-                && self.external_jpeg_enabled(key)
+            if self.external_jpeg_enabled(key)
                 && self.query.as_ref().is_some_and(|q| {
-                    q.phase.run().is_some_and(|run| {
-                        run.frontier.is_none()
-                            && run.scenes.is_empty()
-                            && matches!(run.analytics, Analytics::None)
-                            && matches!(run.plan.kind, PlanKind::Native)
-                    }) && crate::remote::bitmap_layer(&q.program, &q.inputs, &self.sources, key.ifd)
+                    self.bitmap_query_slots(q).is_some()
+                        && crate::remote::bitmap_layer(
+                            &q.program,
+                            &q.inputs,
+                            &self.sources,
+                            key.ifd,
+                        )
                 })
             {
                 // The local renderer owns the GL context. Keep this span on its planner.

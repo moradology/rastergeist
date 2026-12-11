@@ -143,7 +143,7 @@ export class PagedView {
           if (!pool) {
             const changed = id ? () => this.invalidatePan("page") : this.pagedPanChange.bind(this);
             pool = new PagePool(this.gl, delta => this.accountTiles(delta), changed, delta => { this.cpuBytes += delta; },
-              delta => this.account(delta));
+              delta => { if (delta) { this.account(delta); this.fixedChanged?.(); } });
             this.pools.set(id, pool);
           }
           this.fitPanBeforeAllocation(poolBytes(geometry) + pageTableBytes(geometry) - pool.bytes);

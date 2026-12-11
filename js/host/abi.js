@@ -222,7 +222,11 @@ export function decodePoll(u8) {
       if (dv.getUint32(8, true) === 32) rec.address = [u32(16), u32(20), u32(24), u32(28)];
       break;
     case POLL.done: {
+      const end = dv.getUint32(8, true);
+      if (16 + end > dv.byteLength || end < 72) throw new RangeError("Truncated Done record");
       const n = u32(68);
+      const tail = 84 + n * 4;
+      if (end < tail) throw new RangeError("Truncated Done record");
       rec.stats = {
         bytesMeta: Number(u64(0)), bytesBlocks: Number(u64(8)), totalPlannedBytes: Number(u64(16)),
         firstEmitBlockBytes: Number(u64(24)), unitsEmitted: Number(u64(32)),
@@ -232,10 +236,8 @@ export function decodePoll(u8) {
       rec.stats.decodePaths = { nativeJpeg:u32(72+n*4), zuneJpeg:u32(76+n*4), nativeFallbacks:u32(80+n*4) };
       rec.stats.keyFirstValueBlocksSkipped = 0;
       rec.stats.keyFirstBytesSaved = 0;
-      const tail = 84 + n * 4;
-      const end = dv.getUint32(8, true);
       if (end >= tail + 8) {
-        const samples = decodeSeries(dv, 16 + tail);
+        const samples = decodeSeries(new DataView(dv.buffer, dv.byteOffset + 16 + tail, end - tail), 0);
         const ext = tail + 8 + samples.length * 64;
         if (end >= ext + 16) {
           rec.stats.keyFirstValueBlocksSkipped = Number(u64(ext));
@@ -357,8 +359,10 @@ export class Abi {
   }
   externalFailed({key, gen}) { this.run(cmd(57).u32s(key).u32(gen)); }
   bitmapTile(query, {key, gen, epoch}, commit = false) {
+    if (typeof this.x.rg_bitmap_tile !== "function") return commit ? false : null;
     new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
     const ok = this.x.rg_bitmap_tile(this.handle, query, this.inPtr, gen, epoch, this.outPtr, Number(commit));
+    if (ok < 0) throw new AbiError(`rg_bitmap_tile failed (${ok})`, ok);
     if (commit) return ok === 1;
     return ok === 1 ? Array.from(new Uint32Array(this.memory.buffer, this.outPtr, 11)) : null;
   }

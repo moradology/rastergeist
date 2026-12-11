@@ -727,6 +727,7 @@ impl Plan {
     /// A scene may be discarded on key alone only if its value is finite and
     /// valid everywhere within its primary footprint. In particular the next
     /// best scene might otherwise win a hole in the provisional winner.
+    #[allow(clippy::too_many_arguments)]
     pub fn enable_key_first(
         &mut self,
         sources: &BTreeMap<SourceId, CogIndex>,
@@ -751,6 +752,7 @@ impl Plan {
     }
 
     /// Also accept verified value intervals and account for the caller's warm-readout policy.
+    #[allow(clippy::too_many_arguments)]
     pub fn enable_key_first_with_stats(
         &mut self,
         sources: &BTreeMap<SourceId, CogIndex>,
@@ -766,6 +768,12 @@ impl Plan {
         let PlanKind::Composite { resolved, warps } = &self.kind else {
             return false;
         };
+        if !self.accumulators.is_empty() && self.accumulators.iter().all(|spec| spec.key_first) {
+            return true;
+        }
+        if self.accumulators.iter().any(|spec| spec.key_first) {
+            return false;
+        }
         let slots = |p: &rg_expr::Program| {
             p.insns()
                 .iter()
@@ -814,6 +822,39 @@ impl Plan {
                 .entry((dep.block.source, dep.input_idx))
                 .and_modify(|v: &mut rg_expr::AbsVal| *v = v.join(interval))
                 .or_insert(interval);
+        }
+        if warps.is_empty() {
+            let exact_grid = |binding: ResolvedBinding| {
+                let cog = sources.get(&binding.source)?;
+                let g = rg_georef::GeoGrid::new(cog, usize::from(binding.ifd)).ok()?;
+                let a = g.pixel_to_crs;
+                Some((
+                    g.width,
+                    g.height,
+                    [
+                        a.a.to_bits(),
+                        a.b.to_bits(),
+                        a.c.to_bits(),
+                        a.d.to_bits(),
+                        a.e.to_bits(),
+                        a.f.to_bits(),
+                    ],
+                ))
+            };
+            let Some(reference) = resolved
+                .first()
+                .and_then(|s| s.first())
+                .and_then(|&b| exact_grid(b))
+            else {
+                return false;
+            };
+            if resolved
+                .iter()
+                .flatten()
+                .any(|&b| exact_grid(b) != Some(reference))
+            {
+                return false;
+            }
         }
         let mut inspected = BTreeSet::new();
         let mut key_only = Vec::with_capacity(resolved.len());
@@ -867,13 +908,7 @@ impl Plan {
                 bounds[usize::from(slot)] = bound;
             }
             let proof = program.eval_interval_refined(&bounds);
-            key_only.push(
-                proof.validity == rg_expr::Validity3::AllValid
-                    && !proof.nan
-                    && proof.lo.is_finite()
-                    && proof.hi.is_finite()
-                    && proof.lo <= proof.hi,
-            );
+            key_only.push(proof.is_all_valid_finite());
         }
         if !key_only.iter().any(|&proven| proven) {
             return false;
@@ -920,6 +955,9 @@ impl Plan {
                     UnitKind::Finalize { .. } => {}
                     _ => return false,
                 }
+            }
+            if reads.len() != usize::from(spec.contributors) {
+                return false;
             }
             spec.first_use = graph.units.len();
             spec.key_first = true;

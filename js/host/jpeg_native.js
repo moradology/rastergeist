@@ -45,8 +45,9 @@ async function copyFrame(frame, { width, height, spp, photometric }, wasm) {
     await frame.copyTo(bytes, { rect, layout: [{ offset: 0, stride: width * 4 }] });
     return unpack(bytes, format[0] === "B", spp);
   }
+  const yuv = typeof format === "string" && (format.startsWith("I4") || format.startsWith("NV"));
+  if (yuv && photometric === 2) throw new FallbackError("RGB TIFF yielded YUV frame");
   const planar = ["I420", "I422", "I444"].includes(format);
-  if (planar && photometric === 2) throw new FallbackError("RGB TIFF yielded planar YUV frame");
   if (!planar || frame.colorSpace?.fullRange === false)
     throw new Error("unsupported native JPEG frame format");
   const codedCw = format === "I444" ? codedWidth : Math.ceil(codedWidth / 2);

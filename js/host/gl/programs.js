@@ -403,7 +403,7 @@ const fragmentPosition = `bool fragmentPosition(vec2 pixel, vec2 screen, vec2 dx
   vec2 span = vec2(u_level_anchor[l].zw);
   vec2 tolerance = min(vec2(1./1024.), 8. * 1.1920929e-7 * span);
   if (any(greaterThanEqual((abs(dx) + abs(dy)) * scale, tolerance))) return false;
-  vec2 lo = -vec2(u_level_anchor[l].xy), hi = lo + span;
+  vec2 lo = vec2(-u_level_anchor[l].xy), hi = vec2(u_level_anchor[l].zw - u_level_anchor[l].xy);
   vec2 at = levelX(l, q);
   if (any(lessThan(at, lo - tolerance)) || any(greaterThan(at, hi + tolerance))) return false;
   q += (clamp(at, lo + .5, hi - .5) - at) / scale;

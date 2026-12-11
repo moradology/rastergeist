@@ -123,11 +123,7 @@ impl Plan {
                     tile,
                     output: NativeOutput::Display,
                 } = unit.kind
-                && output.validity == Validity3::AllValid
-                && !output.nan
-                && output.lo.is_finite()
-                && output.hi.is_finite()
-                && output.lo <= output.hi
+                && output.is_all_valid_finite()
             {
                 let r = unit.output_rect;
                 if r.x0 == 0

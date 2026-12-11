@@ -56,6 +56,7 @@ fn rank_pair(dst: &mut [u64; 2], keys: v128, scene: SceneIndex, ok: v128) -> v12
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fold(
     state: &mut Reduction,
     pixel: usize,

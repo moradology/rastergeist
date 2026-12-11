@@ -924,8 +924,8 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
                             for (dy, row) in data.chunks_exact(tile_w as usize * 4).enumerate() {
                                 let at = ((ty * tile_w + row_start + dy as u32) * DIM + tx * tile_w)
                                     as usize;
-                                for (i, p) in row.chunks_exact(4).enumerate() {
-                                    target[at + i] = u32::from_le_bytes(p.try_into().unwrap());
+                                for (i, &p) in row.as_chunks::<4>().0.iter().enumerate() {
+                                    target[at + i] = u32::from_le_bytes(p);
                                 }
                             }
                         }
@@ -991,7 +991,6 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
             c.update(data);
             c.sum()
         };
-        println!("repeat-view manifest: {len} bytes, CRC32 {:08x}", crc(a));
         assert_eq!(a.len(), len);
         assert_eq!(crc(a), expected_crc);
         assert_eq!(crc(b), expected_crc);
@@ -1022,14 +1021,6 @@ fn predecode_mosaic_witness_requires_confirmed_finite_output() {
                 && !holes
                 && (fixture == Live || fixture == CoarseHoles && !paged)
             {
-                println!(
-                    "predecode (analytics={analytics}): {} -> {} blocks, {} -> {} bytes, {} strips hidden",
-                    control.blocks_fetched,
-                    stats.blocks_fetched,
-                    control.issued_block_bytes,
-                    stats.issued_block_bytes,
-                    stats.initial_hidden_units
-                );
                 assert!(stats.initial_hidden_units > 0);
                 assert!(stats.issued_block_bytes <= control.issued_block_bytes);
                 if fixture == CoarseHoles {

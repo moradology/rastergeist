@@ -365,3 +365,35 @@ test("bitmap opt-in preserves nonuniform I422 chroma reconstruction and RGB phot
   assert.deepEqual([decoded, attempts], [4, 0]);
   idle();
 });
+
+test("photometric=2 with NV12 (fullRange=false) throws FallbackError with zero Blob attempts", async () => {
+  let blobAttempts = 0;
+  const env = {
+    ImageDecoder: class {
+      async decode() {
+        return {
+          image: {
+            format: "NV12",
+            codedWidth: 16,
+            codedHeight: 16,
+            colorSpace: { fullRange: false },
+            async copyTo() {},
+            close() {},
+          },
+        };
+      }
+      close() {}
+    },
+    async createImageBitmap() {
+      blobAttempts++;
+      return { width: 16, height: 16, close() {} };
+    },
+    OffscreenCanvas: class {},
+  };
+  await assert.rejects(
+    decodeJpegNative(jpeg, { width: 16, height: 16, spp: 3, photometric: 2, nativeEligible: true }, { env, wasm, uploadBitmap: () => true }),
+    FallbackError
+  );
+  assert.equal(blobAttempts, 0);
+  idle();
+});

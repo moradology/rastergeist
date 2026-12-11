@@ -294,7 +294,10 @@ impl std::fmt::Debug for QueryStats {
             record.field("initial_hidden_units", &self.initial_hidden_units);
         }
         if self.key_first_value_blocks_skipped != 0 {
-            record.field("key_first_value_blocks_skipped", &self.key_first_value_blocks_skipped);
+            record.field(
+                "key_first_value_blocks_skipped",
+                &self.key_first_value_blocks_skipped,
+            );
         }
         if self.key_first_bytes_saved != 0 {
             record.field("key_first_bytes_saved", &self.key_first_bytes_saved);
@@ -493,6 +496,7 @@ pub struct Engine {
     composite_viewport: Option<Camera3857>,
     composite_mask_only: bool,
     composite_key_first: bool,
+    composite_key_first_skipped: BTreeSet<BlockKey>,
     readout_cache: composite::ReadoutCache,
     scene_programs: Vec<Program>,
     scene_keys: Vec<Program>,
@@ -550,6 +554,7 @@ impl Engine {
             composite_viewport: None,
             composite_mask_only: false,
             composite_key_first: false,
+            composite_key_first_skipped: BTreeSet::new(),
             readout_cache: Default::default(),
             scene_keys: Vec::new(),
             scene_programs: Vec::new(),
@@ -1923,17 +1928,7 @@ impl Engine {
                     && cost.transport == Transport::Multiplexed
                     && let Some(plan) = self.query.as_ref().and_then(|q| q.plan())
                 {
-                    // Weight the expansion ratio by the exact compressed lengths in this batch.
-                    let mut encoded = 0u128;
-                    let mut decoded = 0u128;
-                    for block in &blocks {
-                        let planned = &plan.blocks[&block.key];
-                        encoded += u128::from(block.len);
-                        decoded += planned.spec.total_decoded_bytes().unwrap_or(usize::MAX) as u128;
-                    }
-                    cost.decode_bps = (u128::from(self.cfg.worker_decode_bytes_per_sec) * encoded
-                        / decoded.max(1))
-                    .min(u128::from(u64::MAX)) as u64;
+                    cost.decode_bps = self.batch_decode_bps(plan, &blocks);
                 }
                 optimize_block_ranges(blocks, cost, count, bytes, cap, |source, start, end| {
                     let planned = &self.query.as_ref().unwrap().physical_offsets;
@@ -1960,5 +1955,21 @@ impl Engine {
             });
         }
         spans
+    }
+
+    fn batch_decode_bps(&self, plan: &rg_plan::Plan, blocks: &[CoalescedBlock]) -> u64 {
+        // Weight the expansion ratio by the exact compressed lengths in this batch.
+        let mut encoded = 0u128;
+        let mut decoded = 0u128;
+        for block in blocks {
+            let planned = &plan.blocks[&block.key];
+            encoded += u128::from(block.len);
+            decoded += planned.spec.total_decoded_bytes().unwrap_or(usize::MAX) as u128;
+        }
+        if encoded == 0 {
+            return 0;
+        }
+        (u128::from(self.cfg.worker_decode_bytes_per_sec) * encoded / decoded.max(1))
+            .clamp(1, u128::from(u64::MAX)) as u64
     }
 }

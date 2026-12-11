@@ -1028,6 +1028,7 @@ impl Engine {
             self.scene_keys.clear();
             self.composite_mask_only = false;
             self.composite_key_first = false;
+            self.composite_key_first_skipped.clear();
             self.composite_viewport = None;
             self.last_rendered_layers = Some((groups, program.clone()));
         }
