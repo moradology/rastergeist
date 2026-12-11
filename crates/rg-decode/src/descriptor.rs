@@ -88,19 +88,7 @@ impl BlockDescriptor {
             Compression::Deflate => 48 << 10,
             Compression::Lzw => 4096 * 8,
             Compression::Zstd => {
-                let window = self.zstd_window();
-                let block = window.min(128 << 10);
-                let compressed = (self.len as usize).min((128 << 10) + 3);
-                // Ring growth holds old and new allocations concurrently.
-                // The literal Vec can grow to 2 blocks and the sequence Vec to
-                // 8 blocks (12 bytes per sequence, at least 3 output bytes).
-                // Also retain the pending compressed unit and its parser copy,
-                // each with amortized Vec growth, and Huffman/FSE tables.
-                (window + block + 1)
-                    .checked_mul(3)?
-                    .checked_add(block.checked_mul(10)?)?
-                    .checked_add(compressed.checked_mul(4)?)?
-                    .checked_add(64 << 10)?
+                rg_format::zstd_scratch_bytes(self.zstd_window(), self.len as usize)?
             }
             Compression::Jpeg => {
                 // jpeg_fits_worker enforces <= 2x2 sampling and dimensions within

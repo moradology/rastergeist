@@ -8,6 +8,58 @@ use super::{BlockCodec, Trailing};
 use crate::FormatError;
 use crate::sink::RowSink;
 
+/// Worst-case retained and transient decoder allocations at an enforced frame
+/// window. Does not include the row sink, predictor or input relay.
+pub fn zstd_scratch_bytes(window: usize, compressed_len: usize) -> Option<usize> {
+    let block = window.min(128 << 10);
+    let compressed = compressed_len.min((128 << 10) + 3);
+    // Ring growth holds old and new allocations concurrently.
+    // The literal Vec can grow to 2 blocks and the sequence Vec to
+    // 8 blocks (12 bytes per sequence, at least 3 output bytes).
+    // Also retain the pending compressed unit and its parser copy,
+    // each with amortized Vec growth, and Huffman/FSE tables.
+    window
+        .checked_add(block)?
+        .checked_add(1)?
+        .checked_mul(3)?
+        .checked_add(block.checked_mul(10)?)?
+        .checked_add(compressed.checked_mul(4)?)?
+        .checked_add(64 << 10)
+}
+
+/// Decode the first frame's Window_Descriptor (or single-segment content
+/// size). Eighteen bytes cover every standard Zstandard frame header.
+pub fn zstd_frame_window(prefix: &[u8], decoded_len: usize, _compressed_len: u32) -> Option<u32> {
+    let Parsed::Done(
+        FrameHeader::Standard {
+            bytes,
+            single_segment,
+            ..
+        },
+        _,
+    ) = FrameHeader::parse(prefix).ok()?
+    else {
+        return None;
+    };
+    let len = [usize::from(single_segment), 2, 4, 8][usize::from(bytes[4] >> 6)];
+    let mut word = [0u8; 8];
+    word[..len].copy_from_slice(&bytes[bytes.len() - len..]);
+    let content_size = u64::from_le_bytes(word) + if len == 2 { 256 } else { 0 };
+    if len != 0 && content_size != decoded_len as u64 {
+        // Explicit content size that does not match the block implies
+        // concatenated frames whose later frames may declare a larger window.
+        return None;
+    }
+    let window = if single_segment {
+        content_size
+    } else {
+        let descriptor = bytes[5];
+        let base = 1u64 << (10 + (descriptor >> 3));
+        base + (base / 8) * u64::from(descriptor & 7)
+    };
+    u32::try_from(window).ok()
+}
+
 enum Phase {
     Header,
     Skip(usize),

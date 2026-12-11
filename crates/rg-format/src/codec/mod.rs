@@ -11,6 +11,7 @@ pub use jpeg::{JpegInfo, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables};
 use lzw::LzwBlockDecoder;
 use raw::UncompressedDecoder;
 use zstd::ZstdDecoder;
+pub use zstd::{zstd_frame_window, zstd_scratch_bytes};
 
 use cogzilla_codec::{Compression, Predictor};
 use cogzilla_raster::SampleType;

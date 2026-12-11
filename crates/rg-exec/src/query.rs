@@ -166,6 +166,7 @@ impl Analytics {
 pub(crate) struct RunState {
     pub(crate) series_slots: Vec<rg_plan::SeriesSlot>,
     pub(crate) plan: Plan,
+    pub(crate) peak_band_streams: usize,
     pub(crate) units: UnitTable,
     pub(crate) analytics: Analytics,
     /// Partial-order mosaic admission with dynamic coverage early-cancellation.
@@ -262,8 +263,29 @@ impl RunState {
                 }
             }
         }
+        let mut peak_band_streams = 0;
+        if !units.liveness.ring_starts.is_empty() {
+            // A full GET parks between bands. Only lifetimes spanning the
+            // same unit demand simultaneous transport slots; a tall export
+            // can recycle those slots for each disjoint set of tiles.
+            let mut changes = BTreeMap::<usize, isize>::new();
+            for block in plan.blocks.values() {
+                if let (Some(first), Some(last)) =
+                    (block.use_positions.first(), block.use_positions.last())
+                {
+                    *changes.entry(*first).or_default() += 1;
+                    *changes.entry(last + 1).or_default() -= 1;
+                }
+            }
+            let mut live = 0;
+            for delta in changes.into_values() {
+                live += delta;
+                peak_band_streams = peak_band_streams.max(live as usize);
+            }
+        }
         Self {
             series_slots: Vec::new(),
+            peak_band_streams,
             plan,
             units,
             analytics,
@@ -340,6 +362,7 @@ impl QueryPhase {
 pub(crate) struct ActiveQuery {
     pub(crate) accumulators: composite::AccPool,
     pub(crate) shard_pages: zarr::ShardPages,
+    pub(crate) codec_headers: crate::codec_headers::CodecHeaders,
     pub(crate) id: QueryId,
     pub(crate) inputs: Vec<InputBinding>,
     pub(crate) program: QueryProgram,
@@ -472,11 +495,39 @@ struct Uses {
 pub(crate) struct Liveness {
     unit_keys: Vec<BTreeSet<BlockKey>>,
     uses: BTreeMap<BlockKey, Uses>,
+    /// Ordered multiset of outstanding row starts for each ring.
+    ring_starts: BTreeMap<BlockKey, BTreeMap<u32, usize>>,
+    unit_rows: BTreeMap<usize, Vec<(BlockKey, u32)>>,
 }
 
 impl Liveness {
     fn new(plan: &Plan) -> Self {
+        let mut ring_starts = BTreeMap::<_, BTreeMap<u32, usize>>::new();
+        let mut unit_rows = BTreeMap::<_, Vec<_>>::new();
+        for b in plan
+            .blocks
+            .values()
+            .filter(|b| b.storage != rg_plan::BlockStorage::Whole)
+        {
+            for &pos in &b.use_positions {
+                let start = plan.units[pos]
+                    .deps
+                    .iter()
+                    .filter(|d| d.block == b.key)
+                    .map(|d| d.row_start)
+                    .min()
+                    .expect("planned use");
+                *ring_starts
+                    .entry(b.key)
+                    .or_default()
+                    .entry(start)
+                    .or_default() += 1;
+                unit_rows.entry(pos).or_default().push((b.key, start));
+            }
+        }
         Self {
+            ring_starts,
+            unit_rows,
             unit_keys: plan.units.iter().map(|u| u.block_keys()).collect(),
             uses: plan
                 .blocks
@@ -492,6 +543,10 @@ impl Liveness {
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn row_floor(&self, key: &BlockKey) -> Option<u32> {
+        self.ring_starts.get(key)?.keys().next().copied()
     }
 
     /// Unexecuted, uncancelled uses of `key`.
@@ -521,6 +576,16 @@ impl Liveness {
     }
 
     fn consume(&mut self, pos: usize, executed: bool) {
+        if let Some(rows) = self.unit_rows.remove(&pos) {
+            for (key, row) in rows {
+                let starts = self.ring_starts.get_mut(&key).unwrap();
+                let n = starts.get_mut(&row).unwrap();
+                *n -= 1;
+                if *n == 0 {
+                    starts.remove(&row);
+                }
+            }
+        }
         let Some(keys) = self.unit_keys.get(pos) else {
             return;
         };
@@ -777,9 +842,10 @@ pub(crate) fn deps_ready(
     unit: &rg_plan::PlannedUnit,
 ) -> bool {
     unit.deps.iter().all(|dep| {
-        blocks
-            .get(&dep.block)
-            .is_some_and(|cb| cb.state.watermark() >= dep.row_end)
+        blocks.get(&dep.block).is_some_and(|cb| {
+            let rows = cb.state.retained_rows();
+            rows.start <= dep.row_start && rows.end >= dep.row_end
+        })
     })
 }
 
@@ -932,6 +998,8 @@ impl Engine {
                 }
                 _ => vec![inputs.clone()],
             };
+            self.readout_cache.trim(&mut self.arena, 0);
+            self.readout_cache.enabled = false;
             self.last_rendered_levels = Vec::new();
             self.scene_programs.clear();
             self.scene_keys.clear();
@@ -965,7 +1033,11 @@ impl Engine {
                 Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
             )
         });
-        let phase = if invalid {
+        let invalid_quantile = matches!(&program, QueryProgram::Composite {
+            op: CompositeOp::Percentile(q), .. } if !(0.0..=1.0).contains(q));
+        let phase = if invalid_quantile {
+            QueryPhase::Failed(PlanError::InvalidComposite("percentile must be in [0, 1]").into())
+        } else if invalid {
             QueryPhase::Failed(ExecError::InvalidInputs)
         } else {
             QueryPhase::Discovering(target)
@@ -973,6 +1045,7 @@ impl Engine {
         self.query = Some(ActiveQuery {
             accumulators: Default::default(),
             shard_pages: BTreeMap::new(),
+            codec_headers: Default::default(),
             id,
             inputs,
             program,
@@ -1166,26 +1239,18 @@ impl Engine {
                 let usable = |key: &BlockKey| {
                     self.blocks.get(key).is_some_and(|cb| {
                         run.units.liveness().pins(key) > 0
-                            || cb.state.can_reach(plan.blocks[key].needed_rows)
+                            || (cb.state.can_reach(plan.blocks[key].needed_rows)
+                                && (plan.blocks[key].storage == rg_plan::BlockStorage::Whole
+                                    || cb.state.row_window().is_some()))
                     })
                 };
                 for key in all_deps.iter().filter(|key| !usable(key)) {
-                    if block_count >= max_blocks_this_wave {
+                    if block_count >= max_blocks_this_wave
+                        && plan.blocks[key].storage == rg_plan::BlockStorage::Whole
+                    {
                         break 'admit;
                     }
-                    let pb = &plan.blocks[key];
-                    missing.push((
-                        CoalescedBlock {
-                            object: pb.object,
-                            key: *key,
-                            offset: pb.offset,
-                            len: pb.compressed_len,
-                        },
-                        pb.spec,
-                        (self.cfg.early_stop && pb.spec.zarr_codec.is_none())
-                            .then_some(pb.needed_rows),
-                        pb.fill,
-                    ));
+                    missing.push(*key);
                 }
                 let frag_bytes = unit.output_bytes(q.output.format);
                 (
@@ -1201,8 +1266,9 @@ impl Engine {
                 )
             };
 
-            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, (_, spec, _, _)| {
-                sum.checked_add(spec.total_decoded_bytes()?)
+            let plan = self.query.as_ref().unwrap().plan().unwrap();
+            let needed_block_bytes = missing.iter().try_fold(0usize, |sum, key| {
+                sum.checked_add(plan.blocks[key].storage_bytes())
                     .ok_or(FormatError::BlockTooLarge)
             })?;
             let total_needed = needed_block_bytes
@@ -1211,7 +1277,7 @@ impl Engine {
             // Stale partial blocks among `missing` are replaced, so their bytes come back.
             let reclaimed: usize = missing
                 .iter()
-                .filter_map(|(block, ..)| self.blocks.get(&block.key))
+                .filter_map(|key| self.blocks.get(key))
                 .map(|cb| cb.state.allocated_bytes())
                 .sum();
             let net_needed = total_needed.saturating_sub(reclaimed);
@@ -1221,15 +1287,46 @@ impl Engine {
             if net_needed > self.arena.free() && !self.evict_for(net_needed, order_idx, &all_deps) {
                 break;
             }
-            for (block, ..) in &missing {
-                if self.blocks.contains_key(&block.key) {
-                    self.drop_partial_block(block.key);
+            for &key in &missing {
+                if self.blocks.contains_key(&key) {
+                    self.drop_partial_block(key);
                 }
             }
 
-            for (block, pb_spec, stop_row, fill) in missing {
-                let alloc_bytes = pb_spec.total_decoded_bytes()?;
-                let buf = self.take_block_buf(alloc_bytes);
+            if reclaimed != 0 {
+                self.trim_pools_for(total_needed);
+            }
+            for key in missing {
+                let run = self.query.as_ref().unwrap().phase.run().unwrap();
+                let pb = &run.plan.blocks[&key];
+                let block = CoalescedBlock {
+                    object: pb.object,
+                    key,
+                    offset: pb.offset,
+                    len: pb.compressed_len,
+                };
+                let pb_spec = pb.spec;
+                let stop_row =
+                    (self.cfg.early_stop && pb_spec.zarr_codec.is_none()).then_some(pb.needed_rows);
+                let fill = pb.fill;
+                let alloc_bytes = pb.storage_bytes();
+                let zstd_window = pb.zstd_window;
+                let storage = pb.storage;
+                let floor = run.units.liveness().row_floor(&key).unwrap_or(0);
+                let (buf, mode, feed) = match storage {
+                    rg_plan::BlockStorage::Whole => (
+                        self.take_block_buf(alloc_bytes),
+                        rg_format::SinkMode::Full,
+                        Feed::Single,
+                    ),
+                    rg_plan::BlockStorage::RowRing {
+                        rows, lookahead, ..
+                    } => (
+                        Vec::new(),
+                        rg_format::SinkMode::Window { rows },
+                        Feed::Window(crate::blocks::RowFeed::new(lookahead, floor)),
+                    ),
+                };
                 if let Some(sample) = fill {
                     let dest = zarr::filled_block(pb_spec, buf, sample)?;
                     self.tick += 1;
@@ -1256,9 +1353,11 @@ impl Engine {
                     .index(block.key.source)
                     .and_then(|cog| cog.ifds.get(block.key.ifd as usize))
                     .and_then(|ifd| ifd.jpeg_tables.as_deref());
-                let decoder =
-                    StreamBlockDecoder::with_buffer_and_jpeg_tables(pb_spec, buf, jpeg_tables)?
-                        .with_stop_row(stop_row);
+                let mut decoder = StreamBlockDecoder::with_mode(pb_spec, buf, jpeg_tables, mode)?
+                    .with_stop_row(stop_row);
+                if let Some(limit) = zstd_window {
+                    decoder.set_zstd_window_limit(u64::from(limit));
+                }
                 self.tick += 1;
                 self.decoder_generation += 1;
                 let generation = self.decoder_generation;
@@ -1270,14 +1369,34 @@ impl Engine {
                         state: BlockState::Decoding {
                             decoder,
                             allocated_bytes: alloc_bytes,
-                            feed: Feed::Single,
+                            feed,
                         },
                         generation,
                         last_touch: self.tick,
                     },
                 );
                 self.arena.charge(alloc_bytes);
-                if let Some((_, batch)) = batches.last_mut().filter(|(class, _)| *class == level) {
+                if let Some(prefix) = self
+                    .query
+                    .as_mut()
+                    .and_then(|q| q.codec_headers.prefixes.remove(&block.key))
+                {
+                    let complete = prefix.len() == block.len as usize;
+                    self.query.as_mut().unwrap().codec_headers.charged -= prefix.capacity();
+                    self.arena.release(prefix.capacity());
+                    self.decode_block_chunk(block.key, &prefix, complete)?;
+                    if !complete {
+                        self.planned_ranges.push_back(CoalescedRange {
+                            source: block.key.source,
+                            object: block.object,
+                            start: block.offset + prefix.len() as u64,
+                            end: block.offset + u64::from(block.len),
+                            blocks: vec![block],
+                        });
+                    }
+                } else if let Some((_, batch)) =
+                    batches.last_mut().filter(|(class, _)| *class == level)
+                {
                     batch.push(block);
                 } else {
                     batches.push((level, vec![block]));

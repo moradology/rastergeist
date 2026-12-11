@@ -52,6 +52,7 @@ pub const EV_TIMELINE: u32 = 29;
 pub const EV_RESIDENT_STATS: u32 = 30;
 pub const EV_MANIFEST_ACK: u32 = 33;
 pub const EV_PAGE_POOL_STATS: u32 = 34;
+pub const EV_READ_CREDIT: u32 = 35;
 
 /// A malformed or unsupported command encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,6 +280,10 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             bins: r.u32()?,
         },
         27 => Cmd::RampLut(r.u32()?),
+        69 => Cmd::ReadCredit {
+            fetch: FetchId(r.u64()?),
+            limit: r.u32()?,
+        },
         28 => Cmd::ForegroundBytes {
             fetch: FetchId(r.u64()?),
             len: r.u64()?,
@@ -321,6 +326,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             page_size: r.u32()?,
         },
         49 => Cmd::PagePoolStats,
+        63 => Cmd::SetStackLimit(r.u32()?),
         50 => Cmd::SetGpuExpr(r.bool()?),
         51 => Cmd::SetDecodePool {
             workers: r.worker()?,
@@ -499,6 +505,9 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             let width = r.u32()?;
             let height = r.u32()?;
             if k == 12 {
+                let ir = r.bytes()?;
+                let op = r.u32()?;
+                let q = if op == 7 { r.f32()? } else { 0. };
                 Submit::Composite {
                     bindings,
                     counts,
@@ -507,8 +516,9 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
                     bounds,
                     width,
                     height,
-                    ir: r.bytes()?,
-                    op: r.u32()?,
+                    ir,
+                    op,
+                    q,
                     key_ir: if r.bool()? { Some(r.bytes()?) } else { None },
                     maximize: r.bool()?,
                     grid: r.u32()?,
@@ -765,6 +775,9 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         Cmd::RampLut(k) => {
             w.u32(27).u32(*k);
         }
+        Cmd::ReadCredit { fetch, limit } => {
+            w.u32(69).u64(fetch.0).u32(*limit);
+        }
         Cmd::ForegroundBytes { fetch, len } => {
             w.u32(28).u64(fetch.0).u64(*len);
         }
@@ -813,6 +826,9 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
             max_array_layers,
         } => {
             w.u32(47).u32(*max_texture_size).u32(*max_array_layers);
+        }
+        Cmd::SetStackLimit(k) => {
+            w.u32(63).u32(*k);
         }
         Cmd::SetGpuExpr(on) => {
             w.u32(50).u32(u32::from(*on));
@@ -1112,12 +1128,17 @@ fn encode_submit_body(w: &mut Wr, s: &Submit) {
                 Submit::Composite {
                     ir,
                     op,
+                    q,
                     key_ir,
                     maximize,
                     grid,
                     ..
                 } => {
-                    w.bytes(ir).u32(*op).u32(u32::from(key_ir.is_some()));
+                    w.bytes(ir).u32(*op);
+                    if *op == 7 {
+                        w.f32(*q);
+                    }
+                    w.u32(u32::from(key_ir.is_some()));
                     if let Some(key) = key_ir {
                         w.bytes(key);
                     }
@@ -1295,6 +1316,7 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
             record(out, EV_SKETCH_REBIN, &bins.as_deref().map_or(vec![], u32s))
         }
         Reply::RampLut(lut) => record(out, EV_RAMP_LUT, lut.as_deref().map_or(&[][..], |l| &l[..])),
+        Reply::ReadCredit(n) => record(out, EV_READ_CREDIT, &n.to_le_bytes()),
         Reply::ForegroundBytes(n) => record(out, EV_FOREGROUND_BYTES, &n.to_le_bytes()),
     }
 }

@@ -762,6 +762,8 @@ mod tests {
         use cogzilla_codec::{Compression, PlanarConfig, Predictor};
         use rg_core::ByteOrder;
         rg_plan::PlannedBlock {
+            storage: rg_plan::BlockStorage::Whole,
+            zstd_window: None,
             object: rg_core::ObjectId::ROOT,
             fill: None,
             key,

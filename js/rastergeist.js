@@ -332,6 +332,13 @@ export function compositeOptions(spec, env = {}) {
   const kinds = ["first-valid", "min", "max", "mean", "count"];
   const op = kinds.indexOf(spec ?? "first-valid");
   if (op >= 0) return {op};
+  if (spec === "median") return {op:6};
+  if (spec?.op === "percentile") {
+    if (!Number.isFinite(spec.q) || spec.q < 0 || spec.q > 1) {
+      throw new RangeError("Percentile q must be a finite number in [0, 1]");
+    }
+    return {op:7, q:Math.fround(spec.q)};
+  }
   if (spec?.op === "best" && typeof spec.key === "string") {
     return { op:5, keyIr:compileFormula(spec.key, spec.env ?? env), maximize:spec.maximize ?? true };
   }

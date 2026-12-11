@@ -629,6 +629,106 @@ impl ResidencyLedger {
         dropped
     }
 
+    /// A warm stack may borrow only evaluated pages produced by this value expression.
+    /// Trial planning is transactional: a changed pool shape or an unmapped tile rolls
+    /// back before the ordinary CPU-derived layer is planned.
+    pub(super) fn stack_manifest(
+        &mut self,
+        query: rg_core::QueryId,
+        stack: &[Vec<InputBinding>],
+        levels: &[Vec<InputBinding>],
+        mesh: &SceneMesh,
+        tiles: &[rg_plan::NativeTileSpec],
+        value: &Program,
+        cap: u64,
+        op: u32,
+        q: f32,
+    ) -> Option<Vec<u8>> {
+        if self.mode != Some(Mode::Mosaic)
+            || self.rgba
+            || self.programs.len() != 1
+            || !self.programs[0].same_bytecode(value)
+            || tiles.is_empty()
+        {
+            return None;
+        }
+        let groups: Vec<_> = stack
+            .iter()
+            .map(|s| self.groups.get(s).copied())
+            .collect::<Option<_>>()?;
+        let reference = mesh.levels[usize::from(mesh.ref_level)];
+        let mut meshes = Vec::new();
+        let mut pages = Vec::new();
+        for (i, (&group, resolved)) in groups.iter().zip(levels).enumerate() {
+            let ifd = resolved[0].resolved().ok()?.ifd;
+            let complete: BTreeSet<_> = self.have_single(group).into_iter().collect();
+            let mut scene_pages = Vec::with_capacity(tiles.len());
+            for (j, t) in tiles.iter().enumerate() {
+                let coord = TileCoord { ifd, ..t.coord() };
+                if !complete.contains(&coord) {
+                    return None;
+                }
+                scene_pages.push(PagedTile {
+                    id: (i * tiles.len() + j).try_into().ok()?,
+                    coord,
+                    rect: t.valid_rect,
+                    root: false,
+                });
+            }
+            let mut m = mesh.clone();
+            m.levels = vec![rg_plan::SceneLevel { ifd, ..reference }];
+            m.ref_level = 0;
+            meshes.push(m);
+            pages.push(scene_pages);
+        }
+        let geometry = LevelGeometry {
+            dims: reference.dims,
+            tile: reference.tile,
+        };
+        let views: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, &group)| {
+                (
+                    i,
+                    PagedView {
+                        group,
+                        mesh: Some(&meshes[i]),
+                        tiles: &pages[i],
+                        footprint: None,
+                        filter_reach: None,
+                    },
+                )
+            })
+            .collect();
+        let limits = self.paged_limits(cap);
+        let mut plan = self
+            .plan_paged_scenes(
+                query,
+                limits,
+                &vec![geometry; groups.len()],
+                &views,
+                false,
+                true,
+            )
+            .ok()?;
+        if !plan.extra.is_empty()
+            || self.pages.readable_tiles().count() != tiles.len() * stack.len()
+        {
+            self.rollback();
+            return None;
+        }
+        let m = &mut plan.manifest;
+        m[8] |= manifest_v4::FLAG_STACK as u8 | manifest_v4::FLAG_COMPOSITE as u8;
+        let cmds = u32::from_le_bytes(m[12..16].try_into().unwrap()) as usize;
+        let offset = manifest_v4::HEADER_BYTES + cmds * manifest_v4::COMMAND_WORDS * 4;
+        m.splice(
+            offset..offset,
+            op.to_le_bytes().into_iter().chain(q.to_le_bytes()),
+        );
+        Some(plan.manifest)
+    }
+
     pub(super) fn reset_derived_layer(&mut self, inputs: &[InputBinding], value: &[Program]) {
         self.clear_layer();
         self.select_layer(false, inputs, value, None, false);

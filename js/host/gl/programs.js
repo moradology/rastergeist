@@ -1,3 +1,4 @@
+import { STACK_LIMIT, STACK_TEXEL_STATE } from "./stack.js";
 import { EXPR_BLOCK_BYTES } from "./expr_glsl.js";
 // GLSL programs and GL resource helpers of the native renderer (js/host/gl_native.js):
 // shader sources, program linking, the WebGL2 capability probe and texture/buffer
@@ -295,16 +296,17 @@ int sampleLevels(vec2 q, vec2 dx, vec2 dy, bool filtered,
 // Scalar R32UI reconstruction over the pool: renormalised bilinear taps and the anisotropic
 // screen-footprint integral, with no gutters and no truncation (a tap resolves whatever page
 // holds it). Needs PAGED_ADDRESSING_GLSL, decode() (COLOR_LOOKUP_GLSL) and u_max_taps in scope.
-export const PAGED_SAMPLING_GLSL = `uniform highp usampler2DArray u_pool;
+export function pagedScalarSampling(stack) {
+  return `uniform highp usampler2DArray u_pool;
 
-int texelState(int l, ivec2 t, out uint word) {
+${stack ? STACK_TEXEL_STATE : `int texelState(int l, ivec2 t, out uint word) {
   word = 0u;
   if (!insideLevel(l, t)) return NODATA;
   ivec3 at;
   if (!resident(l, t, at)) return ABSENT;
   word = texelFetch(u_pool, at, 0).r;
   return word == 0u ? NODATA : PRESENT;
-}
+}`}
 
 // decode(0u) is +inf: a tap is selected, never multiplied by a zero weight.
 vec2 tap(int l, ivec2 t, float w) {
@@ -317,7 +319,7 @@ vec2 bilinear(int l, vec2 x) {
   vec2 b = floor(x - .5), f = x - .5 - b;
   ivec2 i = u_level_anchor[l].xy + ivec2(b), local = i & pageMask();
   vec4 wt = vec4((1.-f.x)*(1.-f.y), f.x*(1.-f.y), (1.-f.x)*f.y, f.x*f.y);
-  if (all(lessThan(local, ivec2(pageMask()))) && insideLevel(l, i) && insideLevel(l, i + 1)) {
+  ${stack ? "" : `if (all(lessThan(local, ivec2(pageMask()))) && insideLevel(l, i) && insideLevel(l, i + 1)) {
     uint e = entryFor(l, i >> u_pool_geometry.x);
     ivec3 p;
     if (rowReady(e, local.y + 1) && poolTexel(e, local, p)) {
@@ -330,6 +332,7 @@ vec2 bilinear(int l, vec2 x) {
       return vec2(dot(v, wt), wt.x + wt.y + wt.z + wt.w);
     }
   }
+  `}
   // Page boundary, raster edge or row frontier: each tap resolves its own page.
   vec2 sum = vec2(0.);
   for (int k = 0; k < 4; ++k) sum += tap(l, i + ivec2(k & 1, k >> 1), wt[k]);
@@ -342,6 +345,8 @@ float centerValue(int l, vec2 x, float fallback) {
 }
 
 ${pagedFilter(false)}`;
+}
+export const PAGED_SAMPLING_GLSL = pagedScalarSampling(false);
 
 // The RGBA8 pool: alpha below one half is nodata. Needs PAGED_ADDRESSING_GLSL in scope.
 export const PAGED_RGBA_SAMPLING_GLSL = `uniform highp sampler2DArray u_pool;
@@ -381,7 +386,7 @@ ${pagedFilter(true)}`;
 
 // Paged data passes of the standalone renderer: one fragment resolves the fine level, its
 // row frontier and the root fallback, so the scene is one draw and each pixel one write.
-const pagedData = `#version 300 es
+const pagedData = (stack) => `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -398,7 +403,7 @@ uniform bool u_bilinear, u_discrete;
 out vec4 color;
 ${COLOR_LOOKUP_GLSL}
 ${PAGED_ADDRESSING_GLSL}
-${PAGED_SAMPLING_GLSL}
+${pagedScalarSampling(stack)}
 void main() {
   // Derivatives must be evaluated before the non-uniform level walk.
   vec2 dx = dFdx(v_px), dy = dFdy(v_px);
@@ -496,7 +501,9 @@ void main() {
 
 // Tile vertex, scalar (R32UI) data and RGBA8 data passes, under their module names.
 
-export { vertex as TILE_VS, pagedData as PAGED_SCALAR_FS, pagedRgbaData as PAGED_RGBA_FS };
+export const PAGED_SCALAR_FS = pagedData(false);
+export const PAGED_STACK_FS = pagedData(true);
+export { vertex as TILE_VS, pagedRgbaData as PAGED_RGBA_FS };
 
 export function linkProgram(gl, vs, fs, feedback = false) {
   const p = gl.createProgram();
@@ -699,6 +706,14 @@ export function probe(gl, ledger, { paged = false } = {}) {
       try {
         verifyPagedAddressing(gl, caps, ledger);
         caps.pagedNative = true;
+        caps.stackLimit = 0;
+        if (gl.MAX_FRAGMENT_UNIFORM_VECTORS !== undefined && gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS) >= 128) {
+          try {
+            const pass = program(gl, PAGED_STACK_FS);
+            gl.deleteProgram(pass.p);
+            caps.stackLimit = STACK_LIMIT;
+          } catch { /* Use the engine reduction sink. */ }
+        }
         try { caps.gpuExpr = verifyRawInputs(gl); }
         catch { caps.gpuExpr = false; }
       } catch (error) {

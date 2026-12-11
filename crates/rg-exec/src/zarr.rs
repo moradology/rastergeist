@@ -118,6 +118,8 @@ impl ZarrSources {
                 let pb = plan.blocks.entry(dep.block).or_insert_with(|| {
                     let block = &geometry_blocks[&k];
                     rg_plan::PlannedBlock {
+                        storage: block.storage,
+                        zstd_window: block.zstd_window,
                         key: dep.block,
                         object: block.object,
                         offset: block.offset,
@@ -144,6 +146,8 @@ impl ZarrSources {
                 continue;
             };
             let physical = key.block_idx;
+            pb.storage = rg_plan::BlockStorage::Whole;
+            pb.zstd_window = None;
             pb.spec = index
                 .block_spec(key.ifd, physical, None)
                 .ok_or(PlanError::InvalidNativeTile("invalid Zarr chunk spec"))?;
@@ -168,11 +172,7 @@ impl ZarrSources {
                 .block_keys()
                 .iter()
                 .try_fold(unit.output_bytes(format), |n, k| {
-                    plan.blocks[k]
-                        .spec
-                        .total_decoded_bytes()
-                        .ok()
-                        .and_then(|size| n.checked_add(size))
+                    n.checked_add(plan.blocks[k].storage_bytes())
                 });
             if needed.is_none_or(|size| size > budget) {
                 return Err(PlanError::BudgetInfeasible {

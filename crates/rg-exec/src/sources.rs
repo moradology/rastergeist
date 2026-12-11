@@ -698,6 +698,14 @@ impl Engine {
     }
 
     pub(super) fn invalidate_source_state(&mut self, source: SourceId) {
+        if self
+            .last_rendered_levels
+            .iter()
+            .flatten()
+            .any(|b| b.source == source)
+        {
+            self.readout_cache.trim(&mut self.arena, 0);
+        }
         self.decode_pool.invalidate_tables(source);
         self.jpeg_fallback.retain(|(s, _)| *s != source);
         self.histogram_cache.invalidate(source);

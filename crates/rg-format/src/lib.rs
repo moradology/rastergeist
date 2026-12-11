@@ -11,7 +11,10 @@ pub use source::{BlockLocation, ObjectId, PlaneSel, SourceIndex};
 #[cfg(feature = "zarr")]
 pub use zarr::ZarrIndex;
 
-pub use codec::{JpegInfo, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables};
+pub use codec::{
+    JpegInfo, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables,
+    zstd_frame_window, zstd_scratch_bytes,
+};
 pub use cog::{BlockSpec, SampleLayout, SparseCogParser, block_byte_range, tile_block_index};
 pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
 pub use sink::{DecodedBlock, SinkMode};

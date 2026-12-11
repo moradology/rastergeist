@@ -130,6 +130,7 @@ pub enum Reply {
     SketchRebin(Option<Vec<u32>>),
     RampLut(Option<Box<[u8; 1024]>>),
     ForegroundBytes(u64),
+    ReadCredit(u32),
 }
 
 /// Result of applying a [`Cmd`].
@@ -300,6 +301,7 @@ pub enum Submit {
         height: u32,
         ir: Vec<u8>,
         op: u32,
+        q: f32,
         key_ir: Option<Vec<u8>>,
         maximize: bool,
         grid: u32,
@@ -342,6 +344,8 @@ pub enum Cmd {
     },
     SetNativeGpuBudget(u64),
     SetGpuExpr(bool),
+    /// Maximum evaluated scenes supported by the verified integer fragment reducer.
+    SetStackLimit(u32),
     /// GPU bytes the host renderer holds outside tiles (ramp LUT, drawable, ...).
     SetNativeFixedGpuBytes(u64),
     /// The host renderer's real GPU budget; Manifest v4 decisions are made against it.
@@ -470,6 +474,10 @@ pub enum Cmd {
     /// 1024-byte RGBA8 LUT of a built-in ramp (0..=5).
     RampLut(u32),
     /// Bytes at the current fetch cursor attributable to the active query.
+    ReadCredit {
+        fetch: FetchId,
+        limit: u32,
+    },
     ForegroundBytes {
         fetch: FetchId,
         len: u64,

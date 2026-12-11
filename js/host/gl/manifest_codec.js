@@ -18,7 +18,7 @@ export const V4_FLAG_MOSAIC = 1, V4_FLAG_RGBA = 2, V4_FLAG_ROW_STREAMING = 4, V4
 // Applied in this order: (CLEAR_LAYER | DROP_PAGES)? POOL? COMMIT* EVICT* UNMAP* WIN_FREE* WIN* MAP*.
 export const V4_POOL = 1, V4_CLEAR_LAYER = 2, V4_DROP_PAGES = 3, V4_COMMIT = 4, V4_EVICT = 5;
 export const V4_UNMAP = 6, V4_WIN_FREE = 7, V4_WIN = 8, V4_MAP = 9;
-export const V4_FLAG_COMPOSITE = 32;
+export const V4_FLAG_COMPOSITE = 32, V4_FLAG_STACK = 64;
 export const V4_FLAG_GPU_EXPR = 16, V4_FREE_POOL = 10;
 export const V4_FORMATS = Object.freeze(["R32UI", "RGBA8", "R8UI", "R16UI", "R16I", "R32F"]);
 
@@ -105,6 +105,15 @@ export function readV4(bytes, lastSeq) {
   for (let i = 0; i < nCmd; i++, at += 4 * COMMAND_WORDS) {
     commands.push([u32(at), u32(at + 4), u32(at + 8), u32(at + 12), u32(at + 16)]);
   }
+  let stack = null;
+  if (flags & V4_FLAG_STACK) {
+    if (at + 8 > bytes.byteLength || nScene < 1 || nScene > 16 || !(flags & V4_FLAG_MOSAIC) ||
+        (flags & (V4_FLAG_RGBA | V4_FLAG_GPU_EXPR))) throw Error("Invalid stack manifest");
+    const op = u32(at), q = f32(at+4);
+    if (![1,2,4,6,7].includes(op) || !(q >= 0 && q <= 1)) throw Error("Invalid stack reduction");
+    stack = {op,q};
+    at += 8;
+  }
   const layerWords = u32(28), layerEnd = at + 4 * layerWords;
   if (Boolean(layerWords) !== Boolean(flags & V4_FLAG_GPU_EXPR) || layerEnd > bytes.byteLength) throw Error("Invalid GPU layer length");
   let gpuLayer = null, sceneLayers = null;
@@ -163,6 +172,6 @@ export function readV4(bytes, lastSeq) {
     }
     return { ...s, vertices, indices };
   });
-  return { seq, flags, ...(gpuLayer && {gpuLayer}), ...(sceneLayers && {sceneLayers}), rgba: Boolean(flags & V4_FLAG_RGBA), rowStreaming: Boolean(flags & V4_FLAG_ROW_STREAMING),
+  return { seq, flags, ...(stack && {stack}), ...(gpuLayer && {gpuLayer}), ...(sceneLayers && {sceneLayers}), rgba: Boolean(flags & V4_FLAG_RGBA), rowStreaming: Boolean(flags & V4_FLAG_ROW_STREAMING),
     mosaic: Boolean(flags & V4_FLAG_MOSAIC), commands, scenes };
 }

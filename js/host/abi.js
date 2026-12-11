@@ -17,7 +17,7 @@
 export const ABI_VERSION = 4;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
-  seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
+  readCredit: 21, seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
   residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
@@ -106,7 +106,9 @@ export const SUBMIT = {
     .f64(a.x).f64(a.y).u32(a.level).bytes(a.ir),
   composite: (w,a) => {
     mosaicSubmit(w,a,false,12);
-    w.u32(a.op).bool(!!a.keyIr);
+    w.u32(a.op);
+    if (a.op === 7) w.f32(a.q);
+    w.bool(!!a.keyIr);
     if (a.keyIr) w.bytes(a.keyIr);
     w.bool(a.maximize ?? true).u32(a.grid ?? 0);
   },
@@ -137,7 +139,7 @@ const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
-  residentStats: 30, manifestAck: 33, pagePoolStats: 34,
+  residentStats: 30, manifestAck: 33, pagePoolStats: 34, readCredit: 35,
 };
 
 const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
@@ -170,6 +172,9 @@ export function decodePoll(u8) {
   const u32 = (o) => dv.getUint32(16 + o, true);
   const u64 = (o) => dv.getBigUint64(16 + o, true);
   switch (code) {
+    case POLL.readCredit:
+      Object.assign(rec, {fetchId: u64(0), bytes: u32(8)});
+      break;
     case POLL.seriesSample:
       [rec.sample] = decodeSeries(dv,16);
       break;
@@ -367,6 +372,7 @@ export class Abi {
    * page side, 0: chosen by the ledger). A change empties the ledger like
    * `clearNativeResidency()`: the renderer must hold nothing when it is sent.
    */
+  setStackLimit(k) { this.run(cmd(63).u32(k)); }
   setGpuExpr(on) { this.run(cmd(50).bool(on)); }
   /** Raw native bit patterns in binding order; packed R32UI words per output channel. */
   evalLane(query, samples) {
@@ -504,6 +510,9 @@ export class Abi {
   rampLut(kind) {
     const { view, len } = this.one(cmd(27).u32(kind), EV.rampLut);
     return len ? new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + len)) : null;
+  }
+  readCredit(fetchId, limit) {
+    return this.one(cmd(69).u64(fetchId).u32(limit), EV.readCredit).view.getUint32(0, true);
   }
   foregroundBytes(fetchId, len) {
     return Number(this.one(cmd(28).u64(fetchId).u64(len), EV.foregroundBytes).view.getBigUint64(0, true));

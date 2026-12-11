@@ -145,6 +145,16 @@ fn resolution(meta: &ReprojPlanMeta, (x, y): (f64, f64)) -> Option<f64> {
     (scale.is_finite() && scale > 0.).then_some(scale)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schedule<'a> {
+    /// Existing monoid policy, including its canonical reorder window.
+    Adaptive,
+    /// A complete output region survives a sweep of every scene.
+    SceneSweep,
+    /// Fuse all scene reads for one bounded band.
+    Band(&'a BTreeMap<BlockKey, u32>),
+}
+
 impl Plan {
     pub fn build_composite(
         sources: &BTreeMap<SourceId, CogIndex>,
@@ -167,6 +177,79 @@ impl Plan {
         rows: u32,
         identity_validity: bool,
     ) -> Result<Plan, PlanError> {
+        Self::build_composite_with_windows(
+            sources,
+            stack,
+            grid,
+            kind,
+            arena,
+            rows,
+            identity_validity,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// `windows` bounds Zstd frame history in bytes for the current source
+    /// revision. An unknown window is conservatively costed as a whole block.
+    pub fn build_composite_with_windows(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        stack: &[Vec<InputBinding>],
+        grid: CompositeGrid,
+        kind: CompositeKind,
+        arena: usize,
+        rows: u32,
+        identity_validity: bool,
+        windows: &BTreeMap<BlockKey, u32>,
+    ) -> Result<Plan, PlanError> {
+        if matches!(kind.algebra(), Algebra::OrderStatistic) {
+            if let CompositeKind::Percentile { q_bits } = kind
+                && !(0.0..=1.0).contains(&f32::from_bits(q_bits))
+            {
+                return Err(PlanError::InvalidComposite("percentile must be in [0, 1]"));
+            }
+            return Self::plan_banded_composite(
+                sources,
+                stack,
+                &grid,
+                kind,
+                arena,
+                rows,
+                identity_validity,
+                windows,
+            );
+        }
+        match Self::plan_monoid(
+            sources,
+            stack,
+            grid.clone(),
+            kind,
+            arena,
+            rows,
+            identity_validity,
+        ) {
+            Err(PlanError::BudgetInfeasible { .. }) => Self::plan_banded_composite(
+                sources,
+                stack,
+                &grid,
+                kind,
+                arena,
+                rows,
+                identity_validity,
+                windows,
+            ),
+            result => result,
+        }
+    }
+
+    fn plan_monoid(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        stack: &[Vec<InputBinding>],
+        grid: CompositeGrid,
+        kind: CompositeKind,
+        arena: usize,
+        rows: u32,
+        identity_validity: bool,
+    ) -> Result<Self, PlanError> {
         // Keep complete tiles together when possible. Under a tighter cap, try
         // smaller strips / destination patches and verify physical block liveness again.
         let mut grid = grid;
@@ -182,6 +265,7 @@ impl Plan {
                 arena,
                 native_rows,
                 identity_validity,
+                Schedule::Adaptive,
             ) {
                 Err(PlanError::BudgetInfeasible { needed, .. }) => {
                     min_needed = min_needed.min(needed);
@@ -220,6 +304,7 @@ impl Plan {
                                     arena,
                                     native_rows,
                                     identity_validity,
+                                    Schedule::Adaptive,
                                 ) {
                                     Ok(plan) => return Ok(plan),
                                     Err(PlanError::BudgetInfeasible { needed, .. }) => {
@@ -252,6 +337,88 @@ impl Plan {
         }
     }
 
+    fn plan_banded_composite(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        stack: &[Vec<InputBinding>],
+        grid: &CompositeGrid,
+        kind: CompositeKind,
+        arena: usize,
+        rows: u32,
+        identity_validity: bool,
+        windows: &BTreeMap<BlockKey, u32>,
+    ) -> Result<Self, PlanError> {
+        // Compare the scene sweep with the whole/ring band alternatives at the
+        // requested h. Only shrink h when none fits. A native output region is
+        // a physical tile; viewport outputs can sweep the entire viewport.
+        let mut sweep = grid.clone();
+        let max_area = match &mut sweep {
+            CompositeGrid::Native { tiles } => {
+                tiles.iter().map(|t| t.valid_rect.area()).max().unwrap_or(0)
+            }
+            CompositeGrid::Viewport(target) => {
+                target.patch_size = target.width.max(target.height);
+                u64::from(target.width) * u64::from(target.height)
+            }
+        };
+        let scenes = u16::try_from(stack.len())
+            .map_err(|_| PlanError::InvalidComposite("scene index exceeds u16"))?;
+        let sweep_state = u128::from(max_area) * kind.state_bytes(scenes) as u128;
+        let mut min_needed = usize::MAX;
+        let mut best = None;
+        if sweep_state <= arena as u128 {
+            match Self::try_composite(
+                sources,
+                stack,
+                &sweep,
+                kind,
+                arena,
+                u32::MAX,
+                identity_validity,
+                Schedule::SceneSweep,
+            ) {
+                Ok(plan) => best = Some(plan),
+                Err(PlanError::BudgetInfeasible { needed, .. }) => min_needed = needed,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut band_rows = rows.max(1);
+        loop {
+            match Self::try_composite(
+                sources,
+                stack,
+                grid,
+                kind,
+                arena,
+                band_rows,
+                identity_validity,
+                Schedule::Band(windows),
+            ) {
+                Ok(plan) => {
+                    if let Some(sweep) = best
+                        && sweep.composite_peaks().0 < plan.composite_peaks().0
+                    {
+                        return Ok(sweep);
+                    }
+                    return Ok(plan);
+                }
+                Err(PlanError::BudgetInfeasible { needed, .. }) => {
+                    min_needed = min_needed.min(needed)
+                }
+                Err(e) => return Err(e),
+            }
+            if let Some(sweep) = best {
+                return Ok(sweep);
+            }
+            if band_rows == 1 {
+                return Err(PlanError::BudgetInfeasible {
+                    needed: min_needed,
+                    budget: arena,
+                });
+            }
+            band_rows = (band_rows / 2).max(1);
+        }
+    }
+
     fn try_composite(
         sources: &BTreeMap<SourceId, CogIndex>,
         stack: &[Vec<InputBinding>],
@@ -260,6 +427,7 @@ impl Plan {
         arena: usize,
         rows: u32,
         identity_validity: bool,
+        schedule: Schedule<'_>,
     ) -> Result<Self, PlanError> {
         if stack.is_empty() || stack.iter().any(Vec::is_empty) {
             return Err(PlanError::NoInputs);
@@ -268,11 +436,6 @@ impl Plan {
             .map_err(|_| PlanError::InvalidComposite("scene index exceeds u16"))?;
         if stack.iter().any(|inputs| inputs.len() > 256) {
             return Err(PlanError::InvalidComposite("input slot exceeds u8"));
-        }
-        if matches!(kind.algebra(), Algebra::OrderStatistic) {
-            return Err(PlanError::InvalidComposite(
-                "order statistics require a row-ring plan",
-            ));
         }
         let mut reads = Vec::with_capacity(stack.len());
         let mut warps = Vec::new();
@@ -348,7 +511,7 @@ impl Plan {
                         target,
                         PixelFormat::R32ui,
                         usize::MAX,
-                        true,
+                        Some(rows),
                     )?;
                     let PlanKind::Reprojected(meta) = &plan.kind else {
                         unreachable!()
@@ -429,7 +592,11 @@ impl Plan {
                 }
                 largest = largest.max(bytes);
             }
-            let fused = state + out + all <= arena as u128;
+            let fused = match schedule {
+                Schedule::Adaptive => state + out + all <= arena as u128,
+                Schedule::SceneSweep => false,
+                Schedule::Band(_) => true,
+            };
             let ordered = matches!(kind, CompositeKind::Mean | CompositeKind::FirstValid);
             let window_size = if !fused
                 && matches!(kind, CompositeKind::Mean)
@@ -442,7 +609,11 @@ impl Plan {
             };
             let reserved = state + u128::from(window_size - 1u16) * out;
             let needed = reserved + if fused { all + out } else { largest.max(out) };
-            if needed > arena as u128 {
+            // The final liveness walk costs band blocks after their row spans
+            // are known. An individual scene sweep still needs its full block.
+            if (!matches!(schedule, Schedule::Band(_)) && needed > arena as u128)
+                || reserved > usize::MAX as u128
+            {
                 return Err(PlanError::BudgetInfeasible {
                     needed: usize::try_from(needed).unwrap_or(usize::MAX),
                     budget: arena,
@@ -482,7 +653,9 @@ impl Plan {
             } else {
                 UnitKind::Finalize { acc }
             };
-            graph.finish_unit(rect, output, PixelFormat::R32ui, arena)?;
+            // No full-block sum here: on wasm32 the sum alone can exceed
+            // address space even when every admitted ring and the band fit.
+            graph.close_unit(rect, output);
             accumulators.push(AccumulatorSpec {
                 id: acc,
                 rect,
@@ -514,8 +687,82 @@ impl Plan {
                 LoopOrder::TimeMajor
             };
         plan.accumulators = accumulators;
+        if let Schedule::Band(windows) = schedule {
+            plan.select_band_storage(windows);
+        }
         plan.simulate_min(arena)?;
         Ok(plan)
+    }
+
+    /// Work backwards so each block knows the earliest row that any later
+    /// read could still need. A backwards warp may require retaining most of
+    /// a tile. A monotone warp only retains the current footprint with halos.
+    fn select_band_storage(&mut self, windows: &BTreeMap<BlockKey, u32>) {
+        let mut spans: BTreeMap<BlockKey, (u32, u32)> = BTreeMap::new();
+        for unit in self.units.iter().rev() {
+            for dep in &unit.deps {
+                let (earliest, _) = spans.entry(dep.block).or_insert((u32::MAX, 0));
+                *earliest = (*earliest).min(dep.row_start);
+            }
+            for dep in &unit.deps {
+                let (earliest, rows) = spans.get_mut(&dep.block).unwrap();
+                *rows = (*rows).max(dep.row_end - *earliest);
+            }
+        }
+        for (key, (_, rows)) in spans {
+            let block = self.blocks.get_mut(&key).unwrap();
+            let spec = block.spec;
+            if spec.zarr_codec.is_some()
+                || spec.packed_mask()
+                || !matches!(spec.layout, rg_format::SampleLayout::Interleaved { .. })
+                || block.fill.is_some()
+                || rows == 0
+                || rows >= spec.height
+            {
+                continue;
+            }
+            let zstd_window = windows
+                .get(&key)
+                .copied()
+                .filter(|n| (1..=1 << 20).contains(n));
+            let state = match spec.compression {
+                cogzilla_codec::Compression::None => 0usize,
+                cogzilla_codec::Compression::Deflate => 64 << 10,
+                cogzilla_codec::Compression::Zstd => {
+                    let Some(window) = zstd_window else { continue };
+                    let Some(state) = rg_format::zstd_scratch_bytes(
+                        window as usize,
+                        block.compressed_len as usize,
+                    ) else {
+                        continue;
+                    };
+                    state + (2 << 10)
+                }
+                _ => continue,
+            };
+            let predictor = if spec.predictor == cogzilla_codec::Predictor::FloatingPoint {
+                spec.row_stride_bytes().unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            let Some(inflate_state) = state
+                .checked_add(predictor)
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                continue;
+            };
+            let whole = block.storage_bytes();
+            block.storage = BlockStorage::RowRing {
+                rows,
+                inflate_state,
+                lookahead: block.compressed_len.min(16 << 10),
+            };
+            if block.storage_bytes() >= whole {
+                block.storage = BlockStorage::Whole;
+            } else if spec.compression == cogzilla_codec::Compression::Zstd {
+                block.zstd_window = zstd_window;
+            }
+        }
     }
 
     fn use_internal_masks(&mut self, sources: &BTreeMap<SourceId, CogIndex>) {
@@ -578,7 +825,7 @@ impl Plan {
     /// Exact peak required for zero refetches: each unique block is pinned between its
     /// first and last use. Accumulators retain their charge through emission. Contiguous
     /// contributor groups make the static admission order satisfy invariant 7.
-    pub(super) fn simulate_composite(&self, budget: usize) -> Result<MinSimReport, PlanError> {
+    fn composite_peaks(&self) -> (u128, u128, usize) {
         let mut decoded = 0u128;
         let mut peak_decoded = 0u128;
         let mut peak_acc = 0usize;
@@ -590,7 +837,7 @@ impl Plan {
                 for key in &keys {
                     let b = &self.blocks[key];
                     if b.use_positions.first() == Some(&unit.order_idx) {
-                        decoded += decoded_bytes(b.spec);
+                        decoded += b.storage_bytes() as u128;
                     }
                 }
                 peak_decoded = peak_decoded.max(decoded);
@@ -606,11 +853,16 @@ impl Plan {
                 for key in keys {
                     let b = &self.blocks[&key];
                     if b.use_positions.last() == Some(&unit.order_idx) {
-                        decoded -= decoded_bytes(b.spec);
+                        decoded -= b.storage_bytes() as u128;
                     }
                 }
             }
         }
+        (peak, peak_decoded, peak_acc)
+    }
+
+    pub(super) fn simulate_composite(&self, budget: usize) -> Result<MinSimReport, PlanError> {
+        let (peak, peak_decoded, peak_acc) = self.composite_peaks();
         if peak > budget as u128 {
             return Err(PlanError::BudgetInfeasible {
                 needed: usize::try_from(peak).unwrap_or(usize::MAX),
@@ -655,6 +907,109 @@ mod tests {
                 vec![77; n.div_ceil(16).pow(2) as usize],
             )
             .build()
+    }
+
+    #[test]
+    fn band_height_shrinks_until_the_complete_reservation_fits() {
+        let side = 1024;
+        let mut ifd = IfdMetaBuilder::new(side, side)
+            .tile_size(side, side)
+            .offsets_and_counts(vec![4096], vec![5000])
+            .build();
+        ifd.compression = cogzilla_codec::Compression::Deflate;
+        ifd.sample_type = rg_core::SampleType::Uint16;
+        let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
+        let sources: BTreeMap<_, _> = (0..4).map(|t| (SourceId(t), cog.clone())).collect();
+        let stack: Vec<_> = sources
+            .keys()
+            .map(|&s| vec![InputBinding::auto(s, 0)])
+            .collect();
+        let grid = CompositeGrid::Native {
+            tiles: vec![NativeTileSpec {
+                tile_id: 0,
+                primary_ifd: 0,
+                tx: 0,
+                ty: 0,
+                valid_rect: Rect::new(0, 0, side, side),
+            }],
+        };
+        // Exactly eight rows fit, including four inflaters, four staged suffixes,
+        // decoded source rows, the four-scene stack and the output fragment.
+        let expected = 4 * ((64 << 10) + 5000 + 2 * 1024 * 8)
+            + 1024 * 8 * (CompositeKind::Median.state_bytes(4) + 4);
+        let plan =
+            Plan::build_composite(&sources, &stack, grid, CompositeKind::Median, expected, 64)
+                .unwrap();
+        assert_eq!(plan.order, LoopOrder::SpaceMajor { band_rows: 8 });
+        assert_eq!(plan.simulate_min(expected).unwrap().predicted_refetches, 0);
+        assert!(
+            matches!(plan.simulate_min(expected-1), Err(PlanError::BudgetInfeasible{needed,..}) if needed == expected)
+        );
+    }
+
+    #[test]
+    fn only_verified_bounded_zstd_windows_receive_ring_storage() {
+        let side = 1024;
+        let mut ifd = IfdMetaBuilder::new(side, side)
+            .tile_size(side, side)
+            .offsets_and_counts(vec![4096], vec![5000])
+            .build();
+        ifd.compression = cogzilla_codec::Compression::Zstd;
+        let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
+        let sources: BTreeMap<_, _> = (0..12).map(|t| (SourceId(t), cog.clone())).collect();
+        let stack: Vec<_> = sources
+            .keys()
+            .map(|&s| vec![InputBinding::auto(s, 0)])
+            .collect();
+        let grid = CompositeGrid::Native {
+            tiles: vec![NativeTileSpec {
+                tile_id: 0,
+                primary_ifd: 0,
+                tx: 0,
+                ty: 0,
+                valid_rect: Rect::new(0, 0, side, side),
+            }],
+        };
+        let budget = 8 << 20;
+        for cap in [None, Some(8 << 20), Some(16 << 10)] {
+            let windows = sources
+                .keys()
+                .filter_map(|&source| {
+                    cap.map(|window| {
+                        (
+                            BlockKey {
+                                source,
+                                ifd: 0,
+                                block_idx: 0,
+                            },
+                            window,
+                        )
+                    })
+                })
+                .collect();
+            let result = Plan::build_composite_with_windows(
+                &sources,
+                &stack,
+                grid.clone(),
+                CompositeKind::Median,
+                budget,
+                16,
+                true,
+                &windows,
+            );
+            if cap == Some(16 << 10) {
+                let plan = result.unwrap();
+                assert!(
+                    plan.blocks
+                        .values()
+                        .all(|b| matches!(b.storage, BlockStorage::RowRing { .. })
+                            && b.zstd_window == cap)
+                );
+                assert_eq!(plan.simulate_min(budget).unwrap().predicted_refetches, 0);
+            } else {
+                assert!(matches!(result, Err(PlanError::BudgetInfeasible { .. })));
+            }
+        }
     }
 
     #[test]

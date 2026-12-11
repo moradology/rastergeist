@@ -141,6 +141,7 @@ impl DecodeAttachment {
 pub struct Session {
     engine: Engine,
     decode_attachment: Option<DecodeAttachment>,
+    parked_reads: BTreeMap<FetchId, u32>,
     runs: BTreeMap<QueryId, RunRecord>,
     /// The one `Running` run, if any. It is always the engine's active query.
     active: Option<QueryId>,
@@ -189,6 +190,7 @@ impl Session {
                 engine
             },
             decode_attachment: None,
+            parked_reads: BTreeMap::new(),
             runs: BTreeMap::new(),
             active: None,
             frags: BTreeMap::new(),
@@ -598,6 +600,7 @@ impl Session {
             } => self
                 .engine
                 .set_gpu_limits(max_texture_size, max_array_layers),
+            Cmd::SetStackLimit(k) => self.engine.set_stack_limit(k),
             Cmd::SetGpuExpr(on) => self.engine.set_gpu_expr(on),
             Cmd::SetPagedNative { on, page_size } => self.engine.set_paged_native(on, page_size),
             Cmd::ManifestFailed { seq } => {
@@ -776,6 +779,13 @@ impl Session {
             Cmd::RampLut(kind) => {
                 let lut = ramp_lut(kind).map(Box::new);
                 return vec![Event::Reply(Reply::RampLut(lut))];
+            }
+            Cmd::ReadCredit { fetch, limit } => {
+                let credit = self.engine.read_credit(fetch, limit as usize);
+                if credit == 0 && limit != 0 {
+                    self.parked_reads.insert(fetch, limit);
+                }
+                return vec![Event::Reply(Reply::ReadCredit(credit as u32))];
             }
             Cmd::ForegroundBytes { fetch, len } => {
                 let n = self.foreground_bytes(fetch, len as usize) as u64;
@@ -1079,6 +1089,17 @@ impl Session {
     /// is dropped here so that no query ever reports two terminals. The drop spends this
     /// poll: a `Yield` is returned instead of polling again with a fresh full budget.
     fn advance(&mut self, budget: WorkBudget) -> PollRecord {
+        if let Some((id, bytes)) = self.parked_reads.iter().find_map(|(&id, &limit)| {
+            let bytes = self.engine.read_credit(id, limit as usize) as u32;
+            (bytes != 0).then_some((id, bytes))
+        }) {
+            self.parked_reads.remove(&id);
+            return PollRecord {
+                tag: PollTag::ReadCredit,
+                query: self.query_hint(),
+                payload: Payload::ReadCredit { id: id.0, bytes },
+            };
+        }
         self.decode_attachment = None;
         let action = self.engine.poll_held(budget);
         let gpu_layer = matches!(action, Action::GpuLayer(_));

@@ -1201,3 +1201,20 @@ test("composite options compile the key and participate in render deduplication"
   assert.deepEqual(composite,{op:5,keyIr:compileFormula("b0",opts.env),maximize:false});
   client.dispose();
 });
+
+test("order statistic renders preserve q through canonicalization and deduplication", async () => {
+  const {client, worker} = await readyClient();
+  const opts = {mosaic:["https://t/a","https://t/b"],formula:"b0",env:{b0:0},
+    bounds:[0,0,2,2],width:2,height:2};
+  client.requestRender({...opts,composite:"median"});
+  assert.deepEqual(worker.last("nativeMosaic3857").composite, {op:6});
+  for (const q of [0, 0.25, 0.9, 1]) {
+    const composite = {op:"percentile", q};
+    assert.equal(client.requestRender({...opts, composite}).status, "submitted");
+    assert.deepEqual(worker.last("nativeMosaic3857").composite, {op:7,q:Math.fround(q)});
+  }
+  for (const q of [NaN, -0.01, Infinity, 1.01, "0.5"]) {
+    assert.throws(() => client.requestRender({...opts, composite:{op:"percentile", q}}), /Percentile q/);
+  }
+  client.dispose();
+});

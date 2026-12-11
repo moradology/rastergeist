@@ -260,6 +260,14 @@ fn poll_record_wire_round_trips_every_payload() {
     let records = [
         PollRecord::idle(),
         PollRecord {
+            tag: PollTag::ReadCredit,
+            query: 4,
+            payload: Payload::ReadCredit {
+                id: 42,
+                bytes: 16384,
+            },
+        },
+        PollRecord {
             tag: PollTag::Yield,
             query: 3,
             payload: Payload::None,

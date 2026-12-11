@@ -78,8 +78,145 @@ pub fn finalize_best(word: u32) -> u32 {
     word
 }
 
+/// Up to this size the slots are scene-major, so a comparator operates on two
+/// contiguous planes. Larger stacks are pixel-major for in-place selection.
+const NETWORK_LIMIT: usize = 32;
+/// L1-resident lane chunk for the branchless SoA Batcher sorting network.
+const NETWORK_CHUNK: usize = 256;
+
+pub struct OrderStack {
+    slots: Vec<u32>,
+    counts: Vec<u16>,
+    scenes: usize,
+    quantile: Option<f32>,
+}
+
+fn finalize_median(a: f32, b: f32, odd: bool) -> f32 {
+    if odd {
+        a
+    } else {
+        ((f64::from(a) + f64::from(b)) / 2.0) as f32
+    }
+}
+
+fn finalize_percentile(a: f32, b: f32, fraction: f64) -> f32 {
+    let a = f64::from(a);
+    (a + fraction * (f64::from(b) - a)) as f32
+}
+
+fn statistic(count: u16, q: Option<f32>, pair: impl FnOnce(usize, usize) -> (f32, f32)) -> u32 {
+    if count == 0 {
+        return r32ui::NODATA;
+    }
+    let n = usize::from(count);
+    r32ui::encode(if let Some(q) = q {
+        let h = (n - 1) as f64 * f64::from(q);
+        let (a, b) = pair(h.floor() as usize, h.ceil() as usize);
+        finalize_percentile(a, b, h - h.floor())
+    } else {
+        let (a, b) = pair((n - 1) / 2, n / 2);
+        finalize_median(a, b, n % 2 == 1)
+    })
+}
+
+fn select_word(slots: &mut [u32], count: u16, q: Option<f32>) -> u32 {
+    statistic(count, q, |lo, hi| {
+        let (left, pivot, _) = slots.select_nth_unstable(hi);
+        let b = *pivot;
+        let a = if lo == hi {
+            b
+        } else {
+            *left.iter().max().unwrap()
+        };
+        (unord_f32(a), unord_f32(b))
+    })
+}
+
+// Batcher odd-even mergesort. Missing trailing wires contain u32::MAX, so
+// ascending comparators involving an absent wire are identities.
+fn odd_even_merge(start: usize, n: usize, stride: usize, compare: &mut impl FnMut(usize, usize)) {
+    let step = stride * 2;
+    if step < n {
+        odd_even_merge(start, n, step, compare);
+        odd_even_merge(start + stride, n, step, compare);
+        for i in (start + stride..start + n - stride).step_by(step) {
+            compare(i, i + stride);
+        }
+    } else {
+        compare(start, start + stride);
+    }
+}
+
+impl OrderStack {
+    fn stack_write(&mut self, pixel: usize, scene: SceneIndex, value: f32) {
+        let t = usize::from(scene.0);
+        let idx = if self.scenes <= NETWORK_LIMIT {
+            t * self.counts.len() + pixel
+        } else {
+            pixel * self.scenes + t
+        };
+        if value.is_finite() {
+            self.slots[idx] = ord_f32(value);
+            self.counts[pixel] += 1;
+        }
+    }
+
+    fn write_words(&mut self, dst: &mut [u8]) {
+        let pixels = self.counts.len();
+        if self.scenes > NETWORK_LIMIT {
+            for ((lane, &count), out) in self
+                .slots
+                .chunks_exact_mut(self.scenes)
+                .zip(&self.counts)
+                .zip(dst.chunks_exact_mut(4))
+            {
+                out.copy_from_slice(&select_word(lane, count, self.quantile).to_le_bytes());
+            }
+            return;
+        }
+        let wires = self.scenes.next_power_of_two();
+        for base in (0..pixels).step_by(NETWORK_CHUNK) {
+            let len = (pixels - base).min(NETWORK_CHUNK);
+            let mut width = 2;
+            while width <= wires {
+                for start in (0..wires).step_by(width) {
+                    odd_even_merge(start, width, 1, &mut |a, b| {
+                        if b >= self.scenes {
+                            return;
+                        }
+                        let (left, right) = self.slots.split_at_mut(b * pixels);
+                        for (x, y) in left[a * pixels + base..][..len]
+                            .iter_mut()
+                            .zip(&mut right[base..][..len])
+                        {
+                            let (lo, hi) = (*x, *y);
+                            *x = lo.min(hi);
+                            *y = lo.max(hi);
+                        }
+                    });
+                }
+                width *= 2;
+            }
+            for (offset, out) in dst[4 * base..4 * (base + len)]
+                .chunks_exact_mut(4)
+                .enumerate()
+            {
+                let i = base + offset;
+                let word = statistic(self.counts[i], self.quantile, |lo, hi| {
+                    (
+                        unord_f32(self.slots[lo * pixels + i]),
+                        unord_f32(self.slots[hi * pixels + i]),
+                    )
+                });
+                out.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Separate arrays keep the winning rank and value at exactly twelve bytes per lane.
 pub enum Reduction {
+    Order(OrderStack),
     Min(Vec<u32>),
     Max(Vec<u32>),
     Count(Vec<u16>),
@@ -96,7 +233,29 @@ pub enum Reduction {
 
 impl Reduction {
     pub fn new(kind: CompositeKind, pixels: usize) -> Option<Self> {
+        Self::with_scenes(kind, pixels, 1)
+    }
+
+    pub fn with_scenes(kind: CompositeKind, pixels: usize, scenes: u16) -> Option<Self> {
         Some(match kind {
+            CompositeKind::Median | CompositeKind::Percentile { .. } => {
+                let quantile = if let CompositeKind::Percentile { q_bits } = kind {
+                    let q = f32::from_bits(q_bits);
+                    if !(0.0..=1.0).contains(&q) {
+                        return None;
+                    }
+                    Some(q)
+                } else {
+                    None
+                };
+                let scenes = usize::from(scenes);
+                Self::Order(OrderStack {
+                    slots: vec![u32::MAX; pixels.checked_mul(scenes)?],
+                    counts: vec![0; pixels],
+                    scenes,
+                    quantile,
+                })
+            }
             CompositeKind::Min => Self::Min(vec![u32::MAX; pixels]),
             CompositeKind::Max => Self::Max(vec![0; pixels]),
             CompositeKind::Count => Self::Count(vec![0; pixels]),
@@ -118,6 +277,7 @@ impl Reduction {
             return;
         }
         match self {
+            Self::Order(stack) => stack.stack_write(pixel, t, value),
             Self::Min(s) => fold_min(&mut s[pixel], value),
             Self::Max(s) => fold_max(&mut s[pixel], value),
             Self::Count(c) => fold_count(&mut c[pixel]),
@@ -146,8 +306,37 @@ impl Reduction {
             _ => None,
         }
     }
+    pub fn order_counts(&self) -> Option<&[u16]> {
+        match self {
+            Self::Order(stack) => Some(&stack.counts),
+            _ => None,
+        }
+    }
+
+    pub fn write_words(&mut self, dst: &mut [u8]) {
+        if let Self::Order(stack) = self {
+            stack.write_words(dst);
+        } else {
+            for (pixel, out) in dst.chunks_exact_mut(4).enumerate() {
+                out.copy_from_slice(&self.word(pixel).to_le_bytes());
+            }
+        }
+    }
+
     pub fn word(&self, pixel: usize) -> u32 {
         match self {
+            Self::Order(stack) => {
+                let mut lane = if stack.scenes <= NETWORK_LIMIT {
+                    stack
+                        .slots
+                        .chunks_exact(stack.counts.len())
+                        .map(|plane| plane[pixel])
+                        .collect()
+                } else {
+                    stack.slots[pixel * stack.scenes..][..stack.scenes].to_vec()
+                };
+                select_word(&mut lane, stack.counts[pixel], stack.quantile)
+            }
             Self::Min(s) => finalize_min(s[pixel]),
             Self::Max(s) => finalize_max(s[pixel]),
             Self::Count(c) => finalize_count(c[pixel]),
@@ -160,6 +349,77 @@ impl Reduction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_and_selection_match_sorted_binary64_formulas() {
+        // Non-powers of two exercise the missing wires in the sorting network.
+        // Subnormals and both zeros distinguish total order from f32::min/max.
+        let palette = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -f32::MAX,
+            -0.,
+            0.,
+            f32::from_bits(1),
+            16_777_216.,
+            -1.,
+            f32::MAX,
+        ];
+        for pixels in [23usize, 279] {
+            for scenes in [1u16, 2, 3, 5, 8, 15, 16, 31, 32, 33, 50, 64, 255] {
+                for q in [None, Some(0.), Some(0.25), Some(0.5), Some(0.9), Some(1.)] {
+                    let kind = q.map_or(CompositeKind::Median, |q: f32| CompositeKind::Percentile {
+                        q_bits: q.to_bits(),
+                    });
+                    let mut acc = Reduction::with_scenes(kind, pixels, scenes).unwrap();
+                    let mut expected = Vec::new();
+                    for pixel in 0..pixels {
+                        let mut values = Vec::new();
+                        for t in (0..scenes).rev() {
+                            let value = if pixel == 0 {
+                                f32::NAN
+                            } else if pixel == 1 {
+                                -0.
+                            } else {
+                                palette[(usize::from(t) * (pixel + 3) + pixel) % palette.len()]
+                            };
+                            acc.fold(pixel, SceneIndex(t), value, 0.);
+                            if value.is_finite() {
+                                values.push(value);
+                            }
+                        }
+                        values.sort_by(f32::total_cmp);
+                        let n = values.len();
+                        let word = if n == 0 {
+                            r32ui::NODATA
+                        } else if let Some(q) = q {
+                            let h = (n - 1) as f64 * f64::from(q);
+                            let (lo, hi) = (
+                                values[h.floor() as usize] as f64,
+                                values[h.ceil() as usize] as f64,
+                            );
+                            r32ui::encode((lo + h.fract() * (hi - lo)) as f32)
+                        } else if n % 2 == 0 {
+                            r32ui::encode(
+                                ((f64::from(values[n / 2 - 1]) + f64::from(values[n / 2])) / 2.)
+                                    as f32,
+                            )
+                        } else {
+                            r32ui::encode(values[n / 2])
+                        };
+                        if pixels == 23 {
+                            assert_eq!(acc.word(pixel), word);
+                        }
+                        expected.extend_from_slice(&word.to_le_bytes());
+                    }
+                    let mut actual = vec![0; expected.len()];
+                    acc.write_words(&mut actual);
+                    assert_eq!(actual, expected, "{pixels} pixels, {scenes} scenes, q={q:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn contraction_free() {
         assert!(!include_str!("composite.rs").contains(concat!("mul", "_add")));

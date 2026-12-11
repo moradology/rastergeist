@@ -1,6 +1,6 @@
 // Forward ordered Manifest v4 commands, strips and styles to the MapLibre context.
 import { PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
-import { V4_FLAG_MOSAIC, V4_FLAG_ROW_STREAMING, manifestVersion } from "./gl/manifest_codec.js";
+import { V4_FLAG_MOSAIC, V4_FLAG_ROW_STREAMING, V4_FLAG_STACK, manifestVersion } from "./gl/manifest_codec.js";
 
 const copy = (view) => view.slice();
 
@@ -49,7 +49,7 @@ export class RelayForwarder {
     this.viewportBytes = 0;
     this.streaming = true;
     const blob = copy(bytes);
-    const needsClaim = Boolean(flags & V4_FLAG_MOSAIC) && dv.getUint32(16, true) >= 2;
+    const needsClaim = Boolean(flags & V4_FLAG_MOSAIC) && !(flags & V4_FLAG_STACK) && dv.getUint32(16, true) >= 2;
     this.sink.op({ op: "manifest", bytes: blob, query: this.rawQuery }, [blob.buffer], blob.byteLength);
     this.claimBytes = needsClaim ? this.plannedClaimBytes : 0;
   }

@@ -70,8 +70,11 @@ impl PointInspection {
 }
 
 pub(super) fn resident(blocks: &impl BlockRows, loc: &PointBlock) -> bool {
-    loc.block
-        .is_none_or(|read| blocks.watermark(&read.key).is_some_and(|w| w > read.row))
+    loc.block.is_none_or(|read| {
+        blocks
+            .retained_rows(&read.key)
+            .is_some_and(|rows| rows.contains(&read.row))
+    })
 }
 
 /// One lane of an evaluated register: `Some(value)` when valid and finite.

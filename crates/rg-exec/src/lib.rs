@@ -27,6 +27,7 @@ use thiserror::Error;
 pub mod composite;
 pub use composite::{AnalyticsScope, CompositeOp};
 mod blocks;
+mod codec_headers;
 pub mod decode_pool;
 mod remote;
 #[cfg(test)]
@@ -409,6 +410,7 @@ pub struct Engine {
     /// Hosted by a GPU renderer: native views are emitted as Manifest v4 and
     /// planned against the ledger's resident set instead of a submitted `have`.
     ledger_residency: bool,
+    stack_limit: usize,
     page_readback: bool,
     /// Reusable L1-resident SIMD VM frame + on-the-fly reprojection coordinate scratch.
     frame: Frame,
@@ -421,6 +423,7 @@ pub struct Engine {
     /// the rendered texel from resident blocks.
     composite_viewport: Option<Camera3857>,
     composite_mask_only: bool,
+    readout_cache: composite::ReadoutCache,
     scene_programs: Vec<Program>,
     scene_keys: Vec<Program>,
     last_rendered_levels: Vec<Vec<InputBinding>>,
@@ -467,12 +470,14 @@ impl Engine {
             validity: ValidityCache::default(),
             residency,
             ledger_residency: cfg.gpu_expr,
+            stack_limit: 0,
             page_readback: false,
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
             composite_viewport: None,
             composite_mask_only: false,
+            readout_cache: Default::default(),
             scene_keys: Vec::new(),
             scene_programs: Vec::new(),
             last_rendered_levels: Vec::new(),
@@ -676,6 +681,10 @@ impl Engine {
     pub fn eval_lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
         self.residency.eval_lane(query, samples)
     }
+    pub fn set_stack_limit(&mut self, k: u32) {
+        self.stack_limit = k.min(16) as usize;
+    }
+
     pub fn set_gpu_expr(&mut self, on: bool) {
         self.cfg.gpu_expr = on;
         if on {
@@ -931,6 +940,25 @@ impl Engine {
                 ));
             }
         }
+        if chunk.len() > self.read_credit(id, chunk.len()) {
+            return Err(ExecError::DecodeProtocol(
+                "compressed input exceeds read credit",
+            ));
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|q| q.codec_headers.inflight.contains_key(&id))
+            && self
+                .fetches
+                .get(&id)
+                .is_some_and(|f| chunk.len() as u64 > f.remaining_bytes())
+        {
+            return Err(ExecError::RangeContract(
+                id,
+                "oversized codec header".into(),
+            ));
+        }
         self.network.ingest(id, chunk.len());
         if self.fetches.get(&id).is_some_and(Fetch::is_metadata) {
             let ingest = self
@@ -938,7 +966,11 @@ impl Engine {
                 .ingest(id, chunk, self.query.is_some(), |_| None)
                 .map_err(|e| ExecError::RangeContract(id, e.0))?;
             if let Some(q) = self.query.as_mut() {
-                q.stats.bytes_ingested_metadata += ingest.metadata_bytes;
+                if q.codec_headers.inflight.contains_key(&id) {
+                    q.stats.bytes_ingested_blocks += ingest.metadata_bytes;
+                } else {
+                    q.stats.bytes_ingested_metadata += ingest.metadata_bytes;
+                }
             }
             return Ok(());
         }
@@ -981,6 +1013,26 @@ impl Engine {
             self.discard_fetch(id, self.decode_pool.is_active(id));
             return;
         }
+        // The next slice shares the same decoder. Queue it only after the preceding
+        // response has passed its EOF and range checks.
+        if let [share] = fetch.shares() {
+            let b = share.block;
+            let end = b.offset + u64::from(b.len);
+            if fetch.range.end < end
+                && self
+                    .blocks
+                    .get(&b.key)
+                    .is_some_and(|cb| cb.state.row_window().is_some())
+            {
+                self.planned_ranges.push_back(CoalescedRange {
+                    object: b.object,
+                    source: b.key.source,
+                    start: fetch.range.end,
+                    end,
+                    blocks: vec![b],
+                });
+            }
+        }
         self.decode_pool.finish(id);
         // Only complete bodies feed the per-origin bandwidth estimate.
         self.network.end(id, true);
@@ -993,7 +1045,23 @@ impl Engine {
             ..
         }) = self.fetches.remove(&id)
         {
-            if self.zarr.contains(source) {
+            if let Some(q) = self.query.as_mut()
+                && let Some(probe) = q.codec_headers.inflight.remove(&id)
+            {
+                if buf.len() as u64 != range.end - range.start {
+                    q.fail(ExecError::RangeContract(
+                        id,
+                        "truncated codec header".into(),
+                    ));
+                } else {
+                    if let Some(window) =
+                        rg_format::zstd_frame_window(&buf, probe.decoded_len, probe.compressed_len)
+                    {
+                        q.codec_headers.windows.insert(probe.key, window);
+                    }
+                    q.codec_headers.prefixes.insert(probe.key, buf);
+                }
+            } else if self.zarr.contains(source) {
                 if let Err(e) = self.finish_zarr_metadata(source, object, range, buf)
                     && let Some(q) = &mut self.query
                 {
@@ -1124,6 +1192,9 @@ impl Engine {
             return self.dispatch_only();
         }
 
+        if let Some(action) = self.poll_codec_headers() {
+            return action;
+        }
         let waiting_for_zarr = match self.poll_zarr_metadata() {
             Some(Action::Idle) => true,
             Some(action) => return action,
@@ -1211,6 +1282,7 @@ impl Engine {
         let mut published = None;
         while self.query.as_ref().is_some_and(|q| q.phase.is_planning()) {
             match self.prepare_plan(remaining) {
+                StepOutcome::CodecHeaders => return Action::Yield,
                 StepOutcome::Failed(err) => {
                     let q = self.query.as_mut().unwrap();
                     let mut queued = false;
@@ -1457,9 +1529,42 @@ impl Engine {
         if self.fetches.dispatch_gated() {
             return None;
         }
-        let index = self.fair_position(self.planned_ranges.iter().map(|s| s.source).collect())?;
+        // A segment for a parked ring must not monopolize a connection needed
+        // by the other contributors. Resume it after its unread suffix drains.
+        let eligible: Vec<_> = self
+            .planned_ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| {
+                span.blocks
+                    .first()
+                    .and_then(|b| self.blocks.get(&b.key))
+                    .and_then(|cb| cb.state.row_window())
+                    .is_none_or(|(ring, decoder)| ring.pending.is_empty() && !decoder.window_full())
+            })
+            .map(|(index, span)| (index, span.source))
+            .collect();
+        let index = eligible[self.fair_position(eligible.iter().map(|s| s.1).collect())?].0;
         let q = self.query.as_ref()?;
-        let span = self.planned_ranges.remove(index)?;
+        let mut span = self.planned_ranges.remove(index)?;
+        if let [b] = span.blocks.as_slice()
+            && let Some((ring, _)) = self.blocks.get(&b.key).and_then(|cb| cb.state.row_window())
+        {
+            // One stream per physical tile on a sufficiently wide multiplexed
+            // transport. On narrow/unknown links use disjoint, lookahead-sized
+            // byte ranges so every open request can finish even when all of
+            // its decoded rows are pinned. A decoder survives segment boundaries.
+            let multiplexed = self
+                .network_estimate(span.source)
+                .is_some_and(|net| net.transport == Transport::Multiplexed);
+            if !multiplexed
+                || q.phase.run().is_some_and(|run| {
+                    run.peak_band_streams > self.link.capacity(self.cfg.max_inflight_fetches)
+                })
+            {
+                span.end = span.end.min(span.start + ring.pending.capacity() as u64);
+            }
+        }
         let len = span.end - span.start;
         let count = self.planned_ranges.len() + 1;
         let mut head_start = None;
@@ -1520,7 +1625,11 @@ impl Engine {
         q.stats.issued_block_bytes += fetch
             .shares()
             .iter()
-            .map(|s| u64::from(s.block.len))
+            .map(|s| {
+                s.end()
+                    .min(fetch.range.end)
+                    .saturating_sub(s.block.offset.max(fetch.range.start))
+            })
             .sum::<u64>();
         q.warmup = Warmup::Warm;
         if head_start.is_some() {
@@ -1543,6 +1652,24 @@ impl Engine {
     }
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
+        if blocks.iter().any(|b| {
+            self.blocks
+                .get(&b.key)
+                .is_some_and(|cb| cb.state.row_window().is_some())
+        }) {
+            // Coalescing two ring tiles could leave the second tile's first
+            // band behind the first tile's back-pressured tail.
+            return blocks
+                .into_iter()
+                .map(|b| CoalescedRange {
+                    source: b.key.source,
+                    object: b.object,
+                    start: b.offset,
+                    end: b.offset + u64::from(b.len),
+                    blocks: vec![b],
+                })
+                .collect();
+        }
         let cap = self.link.max_span_bytes(self.cfg.coalesce_max_span_bytes);
         // On a resident delta a gap between blocks of newly exposed tiles can be
         // exactly the columns already painted. Merge only contiguous ranges.
