@@ -2,23 +2,27 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-cargo build -p rg-wasm --target wasm32-unknown-unknown --release
+cargo build --locked -p rg-wasm --target wasm32-unknown-unknown --profile wasm-release
 
-WASM="target/wasm32-unknown-unknown/release/rg_wasm.wasm"
+WASM="target/wasm32-unknown-unknown/wasm-release/rg_wasm.wasm"
+OUT="${1:-target/wasm32-unknown-unknown/release/rg_wasm.wasm}"
+mkdir -p "$(dirname "$OUT")"
 RAW_BEFORE=$(wc -c < "$WASM")
 GZ_BEFORE=$(gzip -9nc "$WASM" | wc -c)
 
 if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -O3 \
+  wasm-opt -O3 --one-caller-inline-max-function-size=256 --merge-similar-functions --code-folding --duplicate-function-elimination \
     --enable-simd \
     --enable-bulk-memory \
     --enable-nontrapping-float-to-int \
     --enable-sign-ext \
     --enable-mutable-globals \
-    "$WASM" -o "${WASM}.opt"
-  mv "${WASM}.opt" "$WASM"
+    "$WASM" -o "${OUT}.opt"
+  mv "${OUT}.opt" "$OUT"
+elif [[ "$OUT" != "$WASM" ]]; then
+  cp "$WASM" "$OUT"
 fi
 
-RAW_AFTER=$(wc -c < "$WASM")
-GZ_AFTER=$(gzip -9nc "$WASM" | wc -c)
+RAW_AFTER=$(wc -c < "$OUT")
+GZ_AFTER=$(gzip -9nc "$OUT" | wc -c)
 echo "rg_wasm.wasm: raw ${RAW_BEFORE} -> ${RAW_AFTER} bytes | gzip-9 ${GZ_BEFORE} -> ${GZ_AFTER} bytes"

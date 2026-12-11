@@ -97,7 +97,7 @@ function wire(port, ledger, side) {
   };
 }
 
-async function render(file, size, k, { crash = false, native = false } = {}) {
+async function render(file, size, k, { crash = false, native = false, tee = false } = {}) {
   const wasm = (await WebAssembly.instantiate(compiled, {})).exports;
   const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 16));
   const stage = wasm.rg_alloc(65536),
@@ -110,7 +110,7 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
     crashes = 0,
     fallback = 0,
     done = null,
-    emits = 0;
+    emits = 0, teeBytes = 0, getCount = 0, firstGets = 0, firstOutput;
   const slabBytes = size === 16 ? 96 : 4096;
   const pool = new DecodePool({
     module: compiled,
@@ -168,6 +168,12 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
           case "headers":
             abi.remoteResponse(m);
             break;
+          case "tee":
+            assert.ok(tee && m.byteLen > 0 && m.byteLen <= slabBytes);
+            new Uint8Array(wasm.memory.buffer, stage, m.byteLen).set(new Uint8Array(m.slab, 0, m.byteLen));
+            assert.ok(abi.remoteTee(m, stage, m.byteLen));
+            teeBytes += m.byteLen;
+            break;
           case "strip": {
             if (crash && !crashes) {
               pool.lanes.get(m.worker).port.onerror();
@@ -210,15 +216,25 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
     }
     const source = abi.resolveSource("https://fixture.test/a.tif");
     const opts = { ifd: 0, window: [0, 0, size, size], vmin: 0, vmax: size === 16 ? 255 : 65535, ramp: 0 };
-    if (file === deflate) {
-      const second = abi.resolveSource("https://second.test/b.tif");
-      abi.submit("ir", {
-        ...opts,
-        sources: [source, second],
-        numInputs: 2,
-        ir: compileFormula("b0 + b1 * 0.125", { b0: 0, b1: 1 }),
-      });
-    } else abi.submit("singleBand", { ...opts, source, band: 0 });
+    if (tee) {
+      abi.setPrefetch({enabled: true});
+      abi.cameraSample({t: 1, width: 64, height: 64, bounds: [0,0,64,64],
+        motion: "program", intent: { bounds: [128,0,192,64], etaMs: 1000 }});
+      abi.forecastTick(1);
+      assert.equal(abi.prefetchStats().forecast.idle, false);
+    }
+    const submit = () => {
+      if (file === deflate) {
+        const second = abi.resolveSource("https://second.test/b.tif");
+        abi.submit("ir", {
+          ...opts,
+          sources: [source, second],
+          numInputs: 2,
+          ir: compileFormula("b0 + b1 * 0.125", { b0: 0, b1: 1 }),
+        });
+      } else abi.submit("singleBand", { ...opts, source, band: 0 });
+    };
+    submit();
     while (!done || pool.routes.size) {
       if (failure) throw failure;
       assert.ok(performance.now() < timeout, "planner timed out: " + JSON.stringify(observed.slice(-12)));
@@ -226,6 +242,7 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
       if (r.code !== POLL.idle) observed.push(r.code);
       switch (r.code) {
         case POLL.fetch: {
+          getCount++;
           abi.responseBegin(r.fetchId, 206, r.offset);
           const b = file.subarray(Number(r.offset), Number(r.offset + r.len));
           for (let off = 0; off < b.length; off += 65536) {
@@ -237,6 +254,7 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
           break;
         }
         case POLL.decodeFetch:
+          getCount++;
           assignments.add(r.worker);
           pool.dispatch(r, { url: abi.sourceUrl(r.source) });
           break;
@@ -272,6 +290,20 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
         default:
           assert.fail("unexpected poll " + r.code + " " + r.message);
       }
+      if (tee && done && !pool.routes.size && !firstOutput) {
+        firstOutput = output.slice();
+        output.fill(0);
+        firstGets = getCount;
+        const stats = abi.prefetchStats();
+        assert.ok(teeBytes > 0 && teeBytes === stats.compressedBytes);
+        assert.ok(stats.compressedBytes <= stats.compressedBudget);
+        assert.equal(stats.issuedBytes + stats.hitBytes + stats.missBytes, 0);
+        // Drop every decoded tile while keeping the worker partitions intact.
+        abi.setBudget(k * pool.budget, 16);
+        abi.setBudget(48 << 20, 16);
+        done = null;
+        submit();
+      }
     }
     assert.ok(emits > 0);
     assert.ok(output.some((x) => x !== 0));
@@ -288,7 +320,7 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
     }
     if (k && !crash) {
       assert.ok(terminals.length);
-      if (file === deflate)
+      if (file === deflate && !tee)
         assert.ok(
           terminals.some((m) => m.overruns > 0),
           "retry a refused input without losing bytes"
@@ -298,7 +330,12 @@ async function render(file, size, k, { crash = false, native = false } = {}) {
     }
     if (crash) assert.equal(crashes, 1);
     assert.equal(pool.routes.size, 0);
-    return { output, stats: done.stats, assignments: assignments.size, fallback };
+    if (tee) {
+      assert.deepEqual(output, firstOutput);
+      assert.equal(getCount - firstGets, 0);
+      assert.ok(firstGets > 0);
+    }
+    return { output, stats: done.stats, assignments: assignments.size, fallback, teeBytes };
   } finally {
     pool.shrink();
     wasm.rg_free(stage, 65536);
@@ -568,4 +605,79 @@ test("decode_worker jumbo-row JPEG emission completes without spinning and conse
     wasm.rg_free(abi.outPtr, abi.outCap);
     wasm.rg_engine_free(abi.handle);
   }
+});
+
+for (const inverted of [false, true]) test(inverted ?
+  "inverted RGB renders evaluated strips with direct bitmap enabled" :
+  "identity RGB commits once and is reusable by the next camera", async (t) => {
+
+  const wasm = (await WebAssembly.instantiate(compiled, {})).exports;
+  const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 4)), stage = wasm.rg_alloc(Math.max(jpeg.length, 768));
+  t.after(() => {
+    wasm.rg_free(stage, Math.max(jpeg.length, 768));
+    wasm.rg_free(abi.inPtr, abi.inCap);
+    wasm.rg_free(abi.outPtr, abi.outCap);
+    wasm.rg_engine_free(abi.handle);
+  });
+  wasm.rg_set_external_jpeg(abi.handle, 1);
+  abi.setPagedNative(true, 8);
+  abi.setGpuExpr(!inverted);
+  wasm.rg_set_bitmap_upload(abi.handle, 1);
+  const source = abi.resolveSource("https://fixture.test/display-jpeg.tif");
+  const ir = [0, 1, 2].map(i => compileFormula((inverted ? "255-b" : "b") + i, { ["b" + i]: i }));
+  const opts = {bindings: [source, 0, source, 1, source, 2], bounds: [0, 0, 16, 16],
+    width: 16, height: 16, ir, vmin: 0, vmax: 255, gamma: 1};
+  for (let view = 0; view < (inverted ? 1 : 2); view++) {
+    const q = abi.submit("nativeCameraRgb", opts);
+    let offers = 0, stripBytes = 0, finished = false;
+    for (let i = 0; i < 512 && !finished; i++) {
+      const rec = abi.poll(1000000);
+      if (rec.code === POLL.fetch) {
+        assert.equal(view, 0);
+        const portion = jpeg.subarray(Number(rec.offset), Number(rec.offset + rec.len));
+        abi.responseBegin(rec.fetchId, 206, rec.offset);
+        new Uint8Array(wasm.memory.buffer, stage, portion.length).set(portion);
+        assert.equal(wasm.rg_ingest_bytes(abi.handle, rec.fetchId, stage, portion.length), 0);
+        abi.fetchEnd(rec.fetchId, true);
+      } else if (rec.code === POLL.externalDecode) {
+        offers++;
+        assert.equal(abi.bitmapTile(q+1, rec), null);
+        assert.equal(abi.bitmapTile(q, {...rec, gen: rec.gen+1}), null);
+        assert.equal(abi.bitmapTile(q, {...rec, epoch: rec.epoch+1}), null);
+        const target = abi.bitmapTile(q, rec);
+        if (inverted) {
+          assert.equal(target, null);
+          new Uint8Array(wasm.memory.buffer, stage, 768).fill(113);
+          assert.ok(abi.ingestRows({...rec, worker: 255, rowStart: 0}, stage, 768));
+          abi.remoteBlock({...rec, worker: 255, end: 0, rows: 16});
+          continue;
+        }
+        assert.ok(target);
+        assert.deepEqual(target.slice(0,10), [q,0,0,0,0,0,16,16,16,0]);
+        assert.equal(abi.bitmapTile(q, rec, true), true);
+        assert.equal(abi.bitmapTile(q, rec, true), false);
+      } else if (rec.code === POLL.strip) {
+        const bytes = new Uint8Array(wasm.memory.buffer, abi.fragmentPtr(rec.token), rec.len);
+        assert.ok(bytes.every((v, i) => v === (i % 4 === 3 ? 255 : 142)));
+        stripBytes += rec.len;
+        abi.releaseFrag(rec.token);
+      } else if (rec.code === POLL.done) {
+        finished = true;
+      } else {
+        assert.ok([POLL.view, POLL.idle, POLL.yield].includes(rec.code), "unexpected action " + JSON.stringify(rec, (_,v) => typeof v === "bigint" ? String(v) : v));
+      }
+    }
+    assert.ok(finished);
+    assert.equal(stripBytes, inverted ? 1024 : 0);
+    assert.equal(offers, view === 0 ? 1 : 0);
+  }
+});
+
+test("remote compressed tee replays after complete planner eviction on a single shared slab per lane", async (t) => {
+  trackAllocations(t);
+  const baseline = await render(deflate, 1024, 0);
+  const active = await render(deflate, 1024, 2, {tee: true});
+  assert.deepEqual(active.output, baseline.output);
+  assert.ok(active.teeBytes > 0);
+  t.diagnostic(`Replayed ${active.teeBytes} compressed bytes after eviction with 0 additional GETs`);
 });

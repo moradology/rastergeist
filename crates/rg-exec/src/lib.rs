@@ -131,8 +131,12 @@ impl ExecError {
 /// Engine-wide static configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// Evaluate smaller, disjoint quality inputs before admitting value blocks.
+    pub key_first: bool,
     /// Separate ceiling for retained and in-flight compressed block data.
     pub compressed_bytes: usize,
+    /// Retain foreground block bytes during active forecasts for local re-decode.
+    pub demotion_tee: bool,
     /// Hard memory ceiling for decoded block storage + active fragments (bytes).
     pub arena_bytes: usize,
     /// Maximum concurrent fetches in flight.
@@ -145,6 +149,8 @@ pub struct Config {
     pub coalesce_max_gap_bytes: u64,
     /// Maximum span of a merged block GET. An indivisible larger block may also serve contained ranges.
     pub coalesce_max_span_bytes: u64,
+    /// Single worker decoded bytes/s prior. Only multi-worker adaptive H2/H3 uses it.
+    pub worker_decode_bytes_per_sec: u64,
     /// Retain completed blocks in the engine-wide warm LRU cache across queries (default: true).
     pub retain_warm: bool,
     /// Default tail budget for a GET until its transport policy is known.
@@ -155,6 +161,8 @@ pub struct Config {
     pub early_stop: bool,
     /// Cancel mosaic tiles once streamed upper data provably hides them (default: true).
     pub dynamic_coverage: bool,
+    /// Accept live block-statistics proofs of fully valid mosaic output.
+    pub predecode_occlusion: bool,
     /// Render native camera and mosaic views from the Manifest v4 virtual page pool.
     pub paged_native: bool,
     /// Host accepts native band pools and GPU expression layer records.
@@ -167,17 +175,21 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            key_first: true,
             compressed_bytes: 16 << 20,
+            demotion_tee: false,
             arena_bytes: 16 * 1024 * 1024, // 16 MiB default cap
             max_inflight_fetches: 6,
             streaming_band_rows: 16,
             header_probe_bytes: 64 * 1024,
             coalesce_max_gap_bytes: 64 * 1024,
             coalesce_max_span_bytes: 2 * 1024 * 1024,
+            worker_decode_bytes_per_sec: 100_000_000,
             retain_warm: true,
             drain_policy: DrainPolicy::default(),
             early_stop: true,
             dynamic_coverage: true,
+            predecode_occlusion: true,
             paged_native: true,
             gpu_expr: false,
             page_size: 0,
@@ -214,13 +226,16 @@ pub struct DecodePaths {
 }
 
 /// Telemetry counters proving overlap, coalescing efficiency, and bounded memory.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct QueryStats {
     pub analytics_scope: Option<AnalyticsScope>,
     /// Canonically ordered terminal records of a point-series query.
     pub series: Option<Vec<SeriesSample>>,
     pub native: NativeStats,
     pub decode_paths: DecodePaths,
+    pub initial_hidden_units: u64,
+    pub key_first_value_blocks_skipped: u64,
+    pub key_first_bytes_saved: u64,
     pub issued_block_bytes: u64,
     pub missing_shards: u64,
     pub bytes_ingested_metadata: u64,
@@ -245,6 +260,47 @@ pub struct QueryStats {
     /// Milliseconds from submission, on the host clock set by [`Engine::set_clock_ms`].
     /// Every milestone is `None` when the host never set a clock or it does not apply.
     pub timeline: Timeline,
+}
+
+// The foreground action trace includes Debug output. Preserve its stable field
+// order and append counters only when their optimization contributed work.
+impl std::fmt::Debug for QueryStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut record = f.debug_struct("QueryStats");
+        record
+            .field("analytics_scope", &self.analytics_scope)
+            .field("series", &self.series)
+            .field("native", &self.native)
+            .field("decode_paths", &self.decode_paths)
+            .field("issued_block_bytes", &self.issued_block_bytes)
+            .field("missing_shards", &self.missing_shards)
+            .field("bytes_ingested_metadata", &self.bytes_ingested_metadata)
+            .field("bytes_ingested_blocks", &self.bytes_ingested_blocks)
+            .field("stale_strips", &self.stale_strips)
+            .field("total_planned_block_bytes", &self.total_planned_block_bytes)
+            .field("first_emit_at_block_bytes", &self.first_emit_at_block_bytes)
+            .field("units_emitted", &self.units_emitted)
+            .field("blocks_fetched", &self.blocks_fetched)
+            .field("http_block_fetches", &self.http_block_fetches)
+            .field("blocks_evicted", &self.blocks_evicted)
+            .field("peak_arena_bytes", &self.peak_arena_bytes)
+            .field("resolved_ifd", &self.resolved_ifd)
+            .field("min_sim", &self.min_sim)
+            .field("histogram", &self.histogram)
+            .field("sketch", &self.sketch)
+            .field("early_stop", &self.early_stop)
+            .field("timeline", &self.timeline);
+        if self.initial_hidden_units != 0 {
+            record.field("initial_hidden_units", &self.initial_hidden_units);
+        }
+        if self.key_first_value_blocks_skipped != 0 {
+            record.field("key_first_value_blocks_skipped", &self.key_first_value_blocks_skipped);
+        }
+        if self.key_first_bytes_saved != 0 {
+            record.field("key_first_bytes_saved", &self.key_first_bytes_saved);
+        }
+        record.finish()
+    }
 }
 
 /// Decode work and network bytes saved by stopping blocks at their row horizon.
@@ -379,6 +435,7 @@ pub struct Engine {
     decoder_host_scratch: usize,
     epoch: u32,
     external_jpeg: bool,
+    bitmap_upload: bool,
     jpeg_fallback: BTreeSet<(SourceId, u16)>,
     cfg: Config,
     network: rg_transport::Network,
@@ -435,6 +492,7 @@ pub struct Engine {
     /// the rendered texel from resident blocks.
     composite_viewport: Option<Camera3857>,
     composite_mask_only: bool,
+    composite_key_first: bool,
     readout_cache: composite::ReadoutCache,
     scene_programs: Vec<Program>,
     scene_keys: Vec<Program>,
@@ -454,6 +512,7 @@ impl Engine {
             decoder_host_scratch: 0,
             epoch: remote::next_epoch(),
             external_jpeg: false,
+            bitmap_upload: false,
             jpeg_fallback: BTreeSet::new(),
             cfg,
             network: rg_transport::Network::default(),
@@ -490,6 +549,7 @@ impl Engine {
             warp_v_scratch: Vec::new(),
             composite_viewport: None,
             composite_mask_only: false,
+            composite_key_first: false,
             readout_cache: Default::default(),
             scene_keys: Vec::new(),
             scene_programs: Vec::new(),
@@ -863,6 +923,10 @@ impl Engine {
                 return Ok(());
             }
             sources::PinOutcome::Changed(old) => {
+                if self.invalidate_stale_tees(source) {
+                    self.restart_after_speculation(source, true);
+                    return Ok(());
+                }
                 return Err(ExecError::RangeContract(
                     id,
                     format!(
@@ -1070,7 +1134,7 @@ impl Engine {
         // ingest_bytes finalized each decoder exactly at its block boundary.
         let ended = self.fetches.remove(&id);
         if let Some(f) = &ended {
-            self.producer_ended(id, f);
+            self.producer_ended(id, f, true);
         }
         if let Some(Fetch {
             source,
@@ -1743,6 +1807,7 @@ impl Engine {
         }
         if remote.is_none() {
             self.prepare_external(&fetch);
+            self.reserve_foreground_tees(id, &fetch);
         }
         self.fetches.insert(id, fetch);
         remote.or(Some(Action::Fetch {
@@ -1805,7 +1870,12 @@ impl Engine {
                             .is_some_and(|p| p.spec.photometric == 4)
                     })
                 });
-        if self.native_stats.resident_tiles_skipped != 0 || mask_ranges {
+        let contiguous_only = self.native_stats.resident_tiles_skipped != 0 || mask_ranges;
+        if contiguous_only
+            && (!self.link.is_adaptive()
+                || self.decode_pool.live_lanes() <= 1
+                || self.cfg.worker_decode_bytes_per_sec == 0)
+        {
             return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
         }
         // Never bridge bytes of a tile whose coverage is undecided: they may be
@@ -1815,8 +1885,17 @@ impl Engine {
             .as_ref()
             .and_then(|q| q.phase.run())
             .and_then(|run| run.frontier.as_ref());
-        let fenced =
-            |source, start, end| frontier.is_some_and(|f| !f.allows_gap(source, start, end));
+        // A planar TIFF may interleave losing value blocks between quality blocks.
+        let key_first = self.composite_key_first
+            && self
+                .query
+                .as_ref()
+                .and_then(|q| q.plan())
+                .is_some_and(|plan| !plan.accumulators.is_empty());
+        let fenced = |source, start, end| {
+            ((key_first || contiguous_only) && start < end)
+                || frontier.is_some_and(|f| !f.allows_gap(source, start, end))
+        };
         let fixed = |blocks, gap| {
             let max_gap = if frontier.is_some() { gap } else { u64::MAX };
             coalesce_block_ranges_where(blocks, gap, cap, max_gap, |source, start, end| {
@@ -1837,33 +1916,45 @@ impl Engine {
         for (origin, blocks) in pools {
             spans.extend(if let Some(origin) = origin {
                 let (count, bytes) = self.foreground_pending(origin);
-                optimize_block_ranges(
-                    blocks,
-                    self.network.estimate(origin),
-                    count,
-                    bytes,
-                    cap,
-                    |source, start, end| {
-                        let planned = &self.query.as_ref().unwrap().physical_offsets;
-                        self.fetches.values().any(|f| {
-                            f.source == source
-                                && f.shares().iter().any(|s| {
-                                    s.sink == rg_transport::ShareSink::Compressed
-                                        && s.block.offset < end
-                                        && s.end() > start
-                                })
-                        }) || fenced(source, start, end)
-                            || planned
-                                .range((source, start)..(source, end))
-                                .next()
-                                .is_some()
-                            || self.sources.level_boundaries(source).is_some_and(|bounds| {
-                                bounds
-                                    .get(bounds.partition_point(|&off| off < start))
-                                    .is_some_and(|&off| off < end)
+                let mut cost = self.network.estimate(origin);
+                cost.decode_lanes = self.decode_pool.live_lanes().max(1);
+                if cost.decode_lanes > 1
+                    && self.cfg.worker_decode_bytes_per_sec != 0
+                    && cost.transport == Transport::Multiplexed
+                    && let Some(plan) = self.query.as_ref().and_then(|q| q.plan())
+                {
+                    // Weight the expansion ratio by the exact compressed lengths in this batch.
+                    let mut encoded = 0u128;
+                    let mut decoded = 0u128;
+                    for block in &blocks {
+                        let planned = &plan.blocks[&block.key];
+                        encoded += u128::from(block.len);
+                        decoded += planned.spec.total_decoded_bytes().unwrap_or(usize::MAX) as u128;
+                    }
+                    cost.decode_bps = (u128::from(self.cfg.worker_decode_bytes_per_sec) * encoded
+                        / decoded.max(1))
+                    .min(u128::from(u64::MAX)) as u64;
+                }
+                optimize_block_ranges(blocks, cost, count, bytes, cap, |source, start, end| {
+                    let planned = &self.query.as_ref().unwrap().physical_offsets;
+                    self.fetches.values().any(|f| {
+                        f.source == source
+                            && f.shares().iter().any(|s| {
+                                s.sink == rg_transport::ShareSink::Compressed
+                                    && s.block.offset < end
+                                    && s.end() > start
                             })
-                    },
-                )
+                    }) || fenced(source, start, end)
+                        || planned
+                            .range((source, start)..(source, end))
+                            .next()
+                            .is_some()
+                        || self.sources.level_boundaries(source).is_some_and(|bounds| {
+                            bounds
+                                .get(bounds.partition_point(|&off| off < start))
+                                .is_some_and(|&off| off < end)
+                        })
+                })
             } else {
                 fixed(blocks, self.cfg.coalesce_max_gap_bytes)
             });

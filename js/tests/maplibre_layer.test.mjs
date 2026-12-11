@@ -796,7 +796,7 @@ describe("4. Idleness guarantee (no rAF spin)", () => {
 
 describe("5. webglcontextlost / webglcontextrestored", () => {
   test("in-place recovery (MapLibre v4): GPU cache rebuilt, worker resynced, tiles re-uploaded, 0 leaks", (t) => {
-    const h = setup(t, { dirty: true });
+    const h = setup(t, { dirty: true, layer: { uploadBudget: { ms: 0 } } });
     const tiles = tilesAround(h.cx, h.cy, { res: resAt(VIEW.zoom) });
     feed(h.mirror, tiles);
     h.mirror.flush(h.worker);
@@ -831,7 +831,13 @@ describe("5. webglcontextlost / webglcontextrestored", () => {
     h.gl.draws.length = 0;
     drain(h);
     assert.ok(h.gl.draws.length >= 1, "tiles drawn again after restore");
-    assert.ok(h.gl.draws.every((d) => h.gl.alive(d.texture) && h.gl.alive(d.lut)), "only new-context objects are used");
+    // The paged shader samples the array pool, the page table and the LUT.
+    // The 2D binding on the pool's unit can be empty between upload frames.
+    for (const draw of h.gl.draws) {
+      for (const texture of [draw.pool, draw.pageTable, draw.lut]) {
+        assert.ok(h.gl.alive(texture) && texture.id >= sinceRestore, "sampled texture belongs to the restored context");
+      }
+    }
     assert.deepEqual(h.gl.violations, []);
     assertSameState(h.gl.state(), restoredState);
     const tel = h.layer.getTelemetry();

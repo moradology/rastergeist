@@ -230,7 +230,19 @@ export function decodePoll(u8) {
         peakArenaBytes: Number(u64(56)), resolvedIfd: u32(64),
       };
       rec.stats.decodePaths = { nativeJpeg:u32(72+n*4), zuneJpeg:u32(76+n*4), nativeFallbacks:u32(80+n*4) };
-      if (dv.byteLength >= 16 + 84 + n*4 + 8) rec.series = decodeSeries(dv,16 + 84 + n*4);
+      rec.stats.keyFirstValueBlocksSkipped = 0;
+      rec.stats.keyFirstBytesSaved = 0;
+      const tail = 84 + n * 4;
+      const end = dv.getUint32(8, true);
+      if (end >= tail + 8) {
+        const samples = decodeSeries(dv, 16 + tail);
+        const ext = tail + 8 + samples.length * 64;
+        if (end >= ext + 16) {
+          rec.stats.keyFirstValueBlocksSkipped = Number(u64(ext));
+          rec.stats.keyFirstBytesSaved = Number(u64(ext + 8));
+        }
+        if (samples.length || end < ext + 16) rec.series = samples;
+      }
       rec.histogram = Array.from({ length: n }, (_, i) => u32(72 + 4 * i));
       break;
     }
@@ -344,6 +356,16 @@ export class Abi {
     this.run(cmd(56).u32(worker).u32(epoch).u64(fetchId).u64(freed));
   }
   externalFailed({key, gen}) { this.run(cmd(57).u32s(key).u32(gen)); }
+  bitmapTile(query, {key, gen, epoch}, commit = false) {
+    new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
+    const ok = this.x.rg_bitmap_tile(this.handle, query, this.inPtr, gen, epoch, this.outPtr, Number(commit));
+    if (commit) return ok === 1;
+    return ok === 1 ? Array.from(new Uint32Array(this.memory.buffer, this.outPtr, 11)) : null;
+  }
+  remoteTee({worker, epoch, fetchId, key, gen, at}, ptr, len) {
+    new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
+    return this.x.rg_remote_tee(this.handle, worker, epoch, fetchId, this.inPtr, gen, at, ptr, len) === 1;
+  }
   ingestRows({worker, epoch, key, gen, rowStart}, ptr, len) {
     new Uint32Array(this.memory.buffer, this.inPtr, 3).set(key);
     const rc = this.x.rg_ingest_rows(this.handle, worker, epoch, this.inPtr, gen, rowStart, ptr, len);

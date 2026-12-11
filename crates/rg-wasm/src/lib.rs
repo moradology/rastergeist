@@ -363,6 +363,34 @@ fn key_at(ptr: *const u8) -> Option<rg_core::BlockKey> {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rg_remote_tee(
+    handle: *mut EngineHandle,
+    worker: u8,
+    epoch: u32,
+    fetch: u64,
+    key: *const u8,
+    generation: u32,
+    at: usize,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let (Some(h), Some(key), Ok(bytes)) =
+        (hnd(handle), key_at(key), unsafe { ffi_bytes(ptr, len) })
+    else {
+        return ERR_BAD_ARGS;
+    };
+    i32::from(h.session.remote_tee(
+        worker,
+        epoch,
+        rg_core::FetchId(fetch),
+        key,
+        generation,
+        at,
+        bytes,
+    ))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rg_ingest_rows(
     handle: *mut EngineHandle,
     worker: u8,
@@ -386,6 +414,49 @@ pub extern "C" fn rg_ingest_rows(
         Err(_) => ERR_REJECTED,
     }
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_set_bitmap_upload(h: *mut EngineHandle, on: i32) {
+    if let Some(h) = hnd(h) {
+        h.session.set_bitmap_upload(on != 0);
+    }
+}
+
+/// Describe the eligible physical tile, or acknowledge a synchronous upload with
+/// commit=1. Epoch, query and decoder generation are validated in both calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_bitmap_tile(
+    h: *mut EngineHandle,
+    query: u32,
+    key: *const u8,
+    generation: u32,
+    epoch: u32,
+    out: *mut u8,
+    commit: u32,
+) -> i32 {
+    let (Some(h), Some(key)) = (hnd(h), key_at(key)) else {
+        return ERR_BAD_ARGS;
+    };
+    if commit == 1 {
+        return i32::from(
+            h.session
+                .finish_bitmap(QueryId(query), key, generation, epoch),
+        );
+    }
+    let Some(out) = out_slice(out, 44) else {
+        return ERR_BAD_ARGS;
+    };
+    let Some(target) = h
+        .session
+        .bitmap_target(QueryId(query), key, generation, epoch)
+    else {
+        return 0;
+    };
+    for (dst, word) in out.chunks_exact_mut(4).zip(target) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    1
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_set_external_jpeg(h: *mut EngineHandle, on: i32) {
     if let Some(h) = hnd(h) {

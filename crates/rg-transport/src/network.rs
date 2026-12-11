@@ -89,10 +89,11 @@ struct Pool {
 
 impl Pool {
     fn new(transport: Transport) -> Self {
+        let prior = NetworkCost::default();
         Self {
             transport,
-            rtt_us: Estimate::Prior(60_000),
-            throughput_bps: Estimate::Prior(40_000_000),
+            rtt_us: Estimate::Prior(prior.rtt_us),
+            throughput_bps: Estimate::Prior(prior.throughput_bps),
             epoch: Epoch::default(),
         }
     }
@@ -102,6 +103,7 @@ impl Pool {
             transport: self.transport,
             rtt_us: self.rtt_us.value(),
             throughput_bps: self.throughput_bps.value(),
+            ..NetworkCost::default()
         }
     }
 

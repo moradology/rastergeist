@@ -593,3 +593,54 @@ fn pool_failing_jpeg_oracle_recovers_on_both_lanes() {
         }
     }
 }
+
+#[test]
+fn decode_cap_dispatches_parallel_multiplexed_ranges_only() {
+    let file = Fixture::new(
+        "raw",
+        cog_file(128, 16, 16, Compression::None, Predictor::None),
+    );
+    let source = SourceId(0);
+    let query = window(&file, Rect::new(0, 0, 128, 16));
+    let mut control = None;
+    for (transport, lanes, rate, expected) in [
+        (rg_exec::Transport::Multiplexed, 1, 18_000, 2),
+        (rg_exec::Transport::Multiplexed, 4, 18_000, 5),
+        (rg_exec::Transport::Multiplexed, 4, 0, 2),
+        (rg_exec::Transport::Http1 { connections: 6 }, 4, 18_000, 1),
+        (rg_exec::Transport::Http1 { connections: 6 }, 1, 18_000, 1),
+    ] {
+        let mut engine = Engine::new(Config {
+            arena_bytes: 24 << 20,
+            worker_decode_bytes_per_sec: rate,
+            ..Default::default()
+        });
+        engine.register_source_index(source, file.index.clone());
+        engine.set_transport(source, 0, transport);
+        engine.use_adaptive_coalescing();
+        let mut net = SimNet::new(701, 31, 211);
+        net.add_source(source, file.bytes.clone(), "v1");
+        let mut pool = SimPool::new(
+            &mut engine,
+            net,
+            701,
+            PoolConfig {
+                workers: lanes,
+                ..Default::default()
+            },
+            Fault::None,
+        )
+        .unwrap();
+        let result = render_window(&mut engine, &mut pool, &query, None);
+        assert_eq!(
+            pool.stats.remote_fetches, expected,
+            "{transport:?} lanes={lanes} rate={rate}"
+        );
+        assert_eq!(result.1.issued_block_bytes, 4096);
+        if let Some(reference) = &control {
+            assert_identical(reference, &result);
+        } else {
+            control = Some(result);
+        }
+    }
+}

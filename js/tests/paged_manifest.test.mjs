@@ -672,3 +672,68 @@ test("PagePool.read, PagePool.readRect and NativeRenderer.lookup return null on 
   gl.isContextLost = () => false;
   r.dispose();
 });
+
+test("bitmap upload uses mapped RGBA layers, commits atomically and releases GL staging", () => {
+  const gl = new MockWebGL2(), r = direct(gl), f = fixture({ rgba: true });
+  r.layer("src", "RGB", true);
+  r.manifest(f.manifest());
+  const before = liveObjects(gl), bytes = r.gpuBytes;
+  const desc = [1, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0];
+  const bitmap = { width: 48, height: 48 };
+  // Unavailable GL API asks for a byte fallback without advancing.
+  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  const pixels = new Uint8Array(bitmap.width * bitmap.height * 4).map((_, i) => i * 7 + (i >> 7));
+  gl.texImage2D = (target, level, internal, format, type, source) => {
+    assert.equal(source, bitmap);
+    for (const [param, val] of [[gl.UNPACK_FLIP_Y_WEBGL, false], [gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
+      [gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE]]) assert.equal(gl.getParameter(param), val);
+  };
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  const priorColor = gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL);
+  let error = gl.NO_ERROR, copies = 0, fail = true;
+  gl.getError = () => { const e = error; error = gl.NO_ERROR; return e; };
+  gl.copyTexSubImage3D = (target, level, x, y, z, sx, sy, w, h) => {
+    copies++;
+    if (fail && copies === 2) error = 0x0502;
+    const tex = r.pool.tex;
+    assert.equal(target, gl.TEXTURE_2D_ARRAY);
+    assert.deepEqual([w, h], [16, 16]);
+    for (let dy = 0; dy < h; dy++) {
+      tex.image.set(pixels.subarray(((sy + dy) * bitmap.width + sx) * 4, ((sy + dy) * bitmap.width + sx + w) * 4),
+        ((z * tex.h + y + dy) * tex.w + x) * 4);
+    }
+  };
+  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
+  assert.deepEqual(liveObjects(gl), before);
+  fail = false;
+  error = 0x0502; // Left by another caller before staging.
+  assert.equal(r.uploadBitmap(desc, bitmap), true);
+  assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 32);
+  for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+    const [sx, sy, layer] = r.pool.locate(0, x, y);
+    const off = ((layer * r.pool.tex.h + sy) * r.pool.tex.w + sx) * 4;
+    assert.deepEqual([...r.pool.tex.image.subarray(off, off + 4)], [...pixels.subarray((y*bitmap.width+x)*4, (y*bitmap.width+x+1)*4)]);
+  }
+  assert.equal(gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), true);
+  assert.equal(gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL), true);
+  assert.equal(gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL), priorColor);
+  assert.equal(copies, 8);
+  assert.equal(r.gpuBytes, bytes + bitmap.width * bitmap.height * 4);
+  const scratch = [r.pool._bitmapTex, r.pool._bitmapFbo];
+  assert.ok(scratch.every(Boolean));
+  let reusedStorage = 0;
+  gl.texSubImage2D = (_target, _level, _x, _y, _format, _type, source) => {
+    assert.equal(source, bitmap);
+    reusedStorage++;
+  };
+  const adjacent = [...desc];
+  adjacent[3] = 1;
+  assert.equal(r.uploadBitmap(adjacent, bitmap), true);
+  assert.equal(reusedStorage, 1);
+  assert.equal(r.pool._bitmapTex, scratch[0]);
+  assert.equal(r.pool._bitmapFbo, scratch[1]);
+  r.dispose();
+  assert.deepEqual(liveObjects(gl), []);
+});

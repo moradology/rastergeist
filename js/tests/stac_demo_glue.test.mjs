@@ -320,7 +320,7 @@ describe("stac-mosaic.html glue (real page script)", () => {
     for (let i = 0; i < 2; i++) {
       const before = p.client.lastRenderOpts.bounds;
       wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 650, clientY: 270 });
-      wrap.dispatch("pointermove", { pointerId: 1, clientX: 647, clientY: 270 });
+      wrap.dispatch("pointermove", { pointerId: 1, clientX: 646, clientY: 270 });
       wrap.dispatch("pointerup", { pointerId: 1 });
       p.frame();
       await new Promise(resolve => setTimeout(resolve, 5));

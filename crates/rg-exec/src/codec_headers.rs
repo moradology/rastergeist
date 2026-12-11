@@ -85,6 +85,7 @@ impl Engine {
             let store = &self.prefetch.store;
             let entry = store.entries.get(&key).filter(|e| {
                 self.prefetch_allowed(key.source)
+                    && e.can_subscribe(self.prefetch.forecast.is_some())
                     && e.validator_epoch == store.epoch(key.source)
                     && e.block.offset == probe.offset
                     && e.block.len == probe.compressed_len

@@ -731,3 +731,314 @@ fn cold_packed_stats_emit_provisional_stretch_before_fetch_and_never_prune_stale
         );
     }
 }
+
+#[test]
+fn predecode_mosaic_witness_requires_confirmed_finite_output() {
+    const DIM: u32 = 64;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fixture {
+        Live,
+        ColdPacks,
+        ColdLower,
+        RepeatView,
+        NanOutput,
+        CoarseHoles,
+    }
+    use Fixture::*;
+    let render = |enabled, sidecar, holes: bool, fixture: Fixture, analytics: bool, paged: bool| {
+        let repeat = fixture == RepeatView;
+        let mut e = Engine::new(Config {
+            predecode_occlusion: enabled,
+            page_size: TILE,
+            streaming_band_rows: 8,
+            ..Config::default()
+        });
+        e.set_ledger_residency(paged);
+        e.set_lut_opaque(true);
+        let mut net = SimNet::new(701, 41, 173);
+        for n in 0..2 {
+            let id = SourceId(n);
+            let wide = repeat && n == 0;
+            let mut f = write_geotiff_with_options(
+                &GeoTiffSpec {
+                    width: DIM,
+                    height: DIM,
+                    bands: 1,
+                    sample: if wide {
+                        GeoTiffSample::F64
+                    } else {
+                        GeoTiffSample::U16
+                    },
+                    layout: GeoTiffLayout::Chunky,
+                    photometric: GeoTiffPhotometric::MinIsBlack,
+                    extra_samples: &[],
+                    sample_format_tag: true,
+                    nodata: Some("65535"),
+                    bbox: [0., 0., DIM.into(), DIM.into()],
+                    epsg: 3857,
+                },
+                GeoTiffWriteOptions {
+                    tile_size: Some(if wide {
+                        32
+                    } else if repeat {
+                        DIM
+                    } else {
+                        TILE
+                    }),
+                    compression: if repeat || fixture == CoarseHoles {
+                        rg_format::TiffCompression::None
+                    } else {
+                        rg_format::TiffCompression::Deflate
+                    },
+                    overviews: n == 0 || fixture == CoarseHoles,
+                    ..Default::default()
+                },
+                |buf| {
+                    for y in 0..DIM {
+                        for x in 0..DIM {
+                            let value = if fixture == NanOutput {
+                                (x % TILE + 3 * (y % TILE)) as u16
+                            } else if holes && x % TILE == 1 && y % TILE == 2 {
+                                u16::MAX
+                            } else {
+                                (n * 4096 + y * DIM + x) as u16
+                            };
+                            if wide {
+                                buf.extend_from_slice(&f64::from(value).to_le_bytes())
+                            } else {
+                                buf.extend_from_slice(&value.to_le_bytes())
+                            }
+                        }
+                    }
+                },
+            )
+            .to_vec();
+            if fixture == ColdPacks || fixture == ColdLower && n == 0 {
+                let (_, chunks) = rg_index::snapshot(&mut &f[..]).unwrap();
+                e.install_pack_snapshot(
+                    id,
+                    chunks,
+                    Some(TAG.into()),
+                    f.len() as u64,
+                    rg_exec::IndexOrigin::Pack { pack_rev: [3; 16] },
+                    None,
+                    rg_exec::PackTrust::Verified,
+                );
+            }
+            if fixture == CoarseHoles && n == 1 {
+                for level in cogzilla_tiff::parse_cog(&f).unwrap().ifds.iter().skip(1) {
+                    for (&offset, &len) in level.tile_offsets.iter().zip(&level.tile_byte_counts) {
+                        f[offset as usize..(offset + u64::from(len)) as usize].fill(255);
+                    }
+                }
+            }
+            net.add_source(id, f, TAG);
+        }
+        if fixture != ColdPacks {
+            e.submit_probe(if fixture == ColdLower {
+                &[SourceId(1)]
+            } else {
+                &[SourceId(0), SourceId(1)]
+            });
+            net.drive(&mut e, |_, a| panic!("{a:?}")).unwrap();
+        }
+        let src = SourceId(1);
+        assert_eq!(
+            e.attach_stats(src, table(&net.files[&src], sidecar)),
+            sidecar != Sidecar::Stale
+        );
+        let camera = Camera3857 {
+            bounds: [0., 0., DIM.into(), DIM.into()],
+            width: DIM,
+            height: DIM,
+        };
+        let submit = |e: &mut Engine| {
+            e.submit_native_mosaic_with_pixels(
+                (0..2)
+                    .map(|n| MosaicScene {
+                        inputs: vec![InputBinding::auto(SourceId(n), 0)],
+                        bounds: None,
+                    })
+                    .collect(),
+                rg_plan::PageCamera {
+                    camera,
+                    projection: None,
+                    nearest: repeat,
+                },
+                Program::compile(&if fixture == NanOutput {
+                    Expr::sqrt(Expr::sub(Expr::band(0), Expr::constant(32.)))
+                } else {
+                    Expr::band(0)
+                })
+                .unwrap(),
+                Default::default(),
+                rg_mosaic::ResidentPixels {
+                    bilinear: !repeat,
+                    ..Default::default()
+                },
+                analytics,
+                Some((0., 9000., 64)),
+            )
+        };
+        submit(&mut e);
+        let mut frames = [
+            vec![0u32; (DIM * DIM) as usize],
+            vec![0u32; (DIM * DIM) as usize],
+        ];
+        let mut legacy_ids = BTreeMap::new();
+        let mut groups = BTreeMap::new();
+        let mut manifest = Vec::new();
+        let stats = net
+            .drive(&mut e, |e, a| {
+                match a {
+                    Action::PlannedGeometry(tiles) => {
+                        for (scene, mesh) in tiles {
+                            legacy_ids.insert(mesh.tile.tile_id, scene);
+                        }
+                    }
+                    Action::NativeView(bytes) => {
+                        for s in rg_exec::manifest_v4::decode(&bytes).unwrap().scenes {
+                            groups.insert(s.group, s.index as usize);
+                        }
+                        manifest = bytes;
+                    }
+                    Action::NativeStrip {
+                        query,
+                        tile_id,
+                        ifd,
+                        tx,
+                        ty,
+                        row_start,
+                        tile_w,
+                        data,
+                        token,
+                        ..
+                    } => {
+                        if ifd == 0 {
+                            let scene = if paged {
+                                groups[&e.strip_group(query, tile_id)]
+                            } else {
+                                legacy_ids[&tile_id]
+                            };
+                            let target = &mut frames[scene];
+                            for (dy, row) in data.chunks_exact(tile_w as usize * 4).enumerate() {
+                                let at = ((ty * tile_w + row_start + dy as u32) * DIM + tx * tile_w)
+                                    as usize;
+                                for (i, p) in row.chunks_exact(4).enumerate() {
+                                    target[at + i] = u32::from_le_bytes(p.try_into().unwrap());
+                                }
+                            }
+                        }
+                        e.release(token);
+                    }
+                    _ => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+        let [lower, upper] = frames;
+        let pixels: Vec<_> = lower
+            .into_iter()
+            .zip(upper)
+            .map(|(lo, hi)| if hi != 0 { hi } else { lo })
+            .collect();
+        for (i, &word) in pixels.iter().enumerate() {
+            let (x, y) = (i as u32 % DIM, i as u32 / DIM);
+            let expected = if fixture == NanOutput {
+                rg_core::r32ui::encode(((x % TILE + 3 * (y % TILE)) as f32 - 32.).sqrt())
+            } else if holes && x % TILE == 1 && y % TILE == 2 {
+                0
+            } else {
+                rg_core::r32ui::encode((4096 + i) as f32)
+            };
+            assert_eq!(word, expected);
+        }
+        let mut manifests = vec![manifest];
+        if repeat {
+            submit(&mut e);
+            let warm = net
+                .drive(&mut e, |e, a| {
+                    match a {
+                        Action::NativeView(bytes) => manifests.push(bytes),
+                        Action::NativeStrip { token, .. } => e.release(token),
+                        _ => panic!("{a:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(warm.blocks_fetched, 0);
+            assert_eq!(manifests.len(), 2);
+        }
+        (pixels, (manifests, legacy_ids), stats)
+    };
+    // Capture both command streams on the same engine. COMMITs are emitted
+    // one view after the strips that completed their slots.
+    let run = |witness| render(witness, Sidecar::Good, false, RepeatView, false, true);
+    let (_, (control, _), baseline) = run(false);
+    let (_, (witnessed, _), optimized) = run(true);
+    // The control fetches the 8192-byte lower overview and commits its four
+    // pages. Its bytes must survive for a future view that exposes it.
+    assert_eq!(baseline.blocks_fetched, 2);
+    assert_eq!(baseline.issued_block_bytes, 2 * 8192);
+    assert_eq!(optimized.issued_block_bytes, baseline.issued_block_bytes);
+    for ((a, b), (len, expected_crc)) in control
+        .iter()
+        .zip(&witnessed)
+        .zip([(1376, 0x595647c8), (1296, 0x239ce646)])
+    {
+        let crc = |data: &[u8]| {
+            let mut c = flate2::Crc::new();
+            c.update(data);
+            c.sum()
+        };
+        println!("repeat-view manifest: {len} bytes, CRC32 {:08x}", crc(a));
+        assert_eq!(a.len(), len);
+        assert_eq!(crc(a), expected_crc);
+        assert_eq!(crc(b), expected_crc);
+        assert_eq!(a, b);
+    }
+    for paged in [true, false] {
+        let (_, _, mixed) = render(true, Sidecar::Good, false, ColdLower, false, paged);
+        assert_eq!(mixed.initial_hidden_units, 0, "unconfirmed lower geometry");
+
+        for (variant, holes, fixture, analytics) in [
+            (Sidecar::Good, false, Live, false),
+            (Sidecar::Good, false, Live, true),
+            (Sidecar::Good, false, CoarseHoles, false),
+            (Sidecar::Good, false, NanOutput, false),
+            (Sidecar::Stale, false, Live, false),
+            (Sidecar::ForeignLossy, false, Live, false),
+            (Sidecar::Good, true, Live, false),
+            (Sidecar::Good, false, ColdPacks, false),
+        ] {
+            let (pixels, manifest, control) =
+                render(false, variant, holes, fixture, analytics, paged);
+            let (actual, m, stats) = render(true, variant, holes, fixture, analytics, paged);
+            assert_eq!(actual, pixels);
+            assert_eq!(m, manifest);
+            assert_eq!(stats.histogram, control.histogram);
+            assert_eq!(stats.sketch, control.sketch);
+            if variant == Sidecar::Good
+                && !holes
+                && (fixture == Live || fixture == CoarseHoles && !paged)
+            {
+                println!(
+                    "predecode (analytics={analytics}): {} -> {} blocks, {} -> {} bytes, {} strips hidden",
+                    control.blocks_fetched,
+                    stats.blocks_fetched,
+                    control.issued_block_bytes,
+                    stats.issued_block_bytes,
+                    stats.initial_hidden_units
+                );
+                assert!(stats.initial_hidden_units > 0);
+                assert!(stats.issued_block_bytes <= control.issued_block_bytes);
+                if fixture == CoarseHoles {
+                    assert_eq!(control.issued_block_bytes - stats.issued_block_bytes, 8192);
+                }
+            } else {
+                assert_eq!(stats.initial_hidden_units, 0);
+                assert_eq!(stats.blocks_fetched, control.blocks_fetched);
+            }
+        }
+    }
+}

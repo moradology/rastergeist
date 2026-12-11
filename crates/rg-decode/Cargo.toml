@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 rg-core.workspace = true
-rg-format.workspace = true
+rg-format = { path = "../rg-format", default-features = false }
 rg-transport.workspace = true
 cogzilla-codec.workspace = true
 thiserror.workspace = true

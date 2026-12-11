@@ -242,6 +242,12 @@ impl StreamBlockDecoder {
     /// A window may fill even if the compressed prefix is tiny. Keep the suffix and
     /// retry after acknowledging a strip. Empty input drains buffered codec output.
     pub fn push_partial(&mut self, input: &[u8]) -> Result<usize, FormatError> {
+        self.push_partial_chunk(input, false)
+    }
+
+    /// A known final compressed chunk lets a full Deflate sink finish without
+    /// saving its output as history for another network chunk.
+    pub fn push_partial_chunk(&mut self, input: &[u8], last: bool) -> Result<usize, FormatError> {
         if self.state == Lifecycle::Stopped {
             return Ok(input.len());
         }
@@ -260,7 +266,7 @@ impl StreamBlockDecoder {
                         n
                     })
                 }
-                Codec::Deflate(c) => c.push_partial(input, sink),
+                Codec::Deflate(c) => c.push_partial(input, sink, last),
                 Codec::Zstd(c) => c.push_partial(input, sink),
                 Codec::Lzw(c) => c.push(input, sink).map(|()| input.len()),
                 Codec::Jpeg(c) => c.push(input, sink).map(|()| input.len()),

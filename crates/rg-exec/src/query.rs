@@ -782,6 +782,7 @@ impl UnitTable {
                     | (Eligible, Gated)
                     | (Eligible, Admitted)
                     | (Admitted, Ready)
+                    | (Admitted, Done) // direct bitmap upload needs no CPU ready queue
                     | (Ready, Done)
             ),
             "illegal unit transition {from:?} -> {to:?} at {pos}"
@@ -995,12 +996,15 @@ impl Engine {
             }
         }
         if !matches!(target, Target::Probe | Target::PointSeries { .. }) {
-            self.prefetch.reset_scene_predictions();
             self.prefetch.previous_complete = std::mem::take(&mut self.prefetch.current_complete);
             self.prefetch.previous_view = std::mem::take(&mut self.prefetch.recent);
             if !self.prefetch.previous_complete {
                 self.prefetch.previous_view.clear();
             }
+            if self.prefetch.forecast.is_some() {
+                self.refresh_tile_priority();
+            }
+            self.prefetch.reset_scene_predictions();
             self.prefetch.native = matches!(
                 target,
                 Target::Camera { .. } | Target::Mosaic { .. } | Target::Native { .. }
@@ -1023,6 +1027,7 @@ impl Engine {
             self.scene_programs.clear();
             self.scene_keys.clear();
             self.composite_mask_only = false;
+            self.composite_key_first = false;
             self.composite_viewport = None;
             self.last_rendered_layers = Some((groups, program.clone()));
         }
@@ -1271,7 +1276,12 @@ impl Engine {
                             && self.draining_enabled
                             && self.link.is_adaptive()
                             && !self.prefetch.policy.source_opt_out.contains(&key.source)
-                            && self.prefetch.store.entries.contains_key(key))
+                            && self
+                                .prefetch
+                                .store
+                                .entries
+                                .get(key)
+                                .is_some_and(|e| e.can_subscribe(self.prefetch.forecast.is_some())))
                         && plan.blocks[key].storage == rg_plan::BlockStorage::Whole
                     {
                         break 'admit;

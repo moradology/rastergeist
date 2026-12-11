@@ -45,10 +45,10 @@ async function copyFrame(frame, { width, height, spp, photometric }, wasm) {
     await frame.copyTo(bytes, { rect, layout: [{ offset: 0, stride: width * 4 }] });
     return unpack(bytes, format[0] === "B", spp);
   }
-  if (!["I420", "I422", "I444"].includes(format) || frame.colorSpace?.fullRange === false)
+  const planar = ["I420", "I422", "I444"].includes(format);
+  if (planar && photometric === 2) throw new FallbackError("RGB TIFF yielded planar YUV frame");
+  if (!planar || frame.colorSpace?.fullRange === false)
     throw new Error("unsupported native JPEG frame format");
-  if (photometric === 2)
-    throw new FallbackError("RGB TIFF yielded planar YUV frame");
   const codedCw = format === "I444" ? codedWidth : Math.ceil(codedWidth / 2);
   const codedCh = format === "I420" ? Math.ceil(codedHeight / 2) : codedHeight;
   const codedN = codedWidth * codedHeight;
@@ -92,10 +92,41 @@ async function copyFrame(frame, { width, height, spp, photometric }, wasm) {
   }
 }
 
-export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm } = {}) {
+const bitmapOptions = {
+  colorSpaceConversion: "none", premultiplyAlpha: "none", imageOrientation: "from-image",
+};
+
+// The byte fallback draws into an sRGB canvas. Keep pictures with possible
+// orientation, ICC, or vendor colour metadata on their existing decode path.
+// JPEG entropy escapes FF as FF00, so this also sees markers after a scan.
+function plainJpeg(bytes) {
+  for (let i = bytes.indexOf(255); i >= 0; i = bytes.indexOf(255, i + 1)) {
+    const marker = bytes[i + 1];
+    if (marker >= 0xe1 && marker <= 0xef && marker !== 0xee) return false;
+  }
+  return true;
+}
+
+function identityRgbFrame(frame, {width, height}) {
+  const cs = frame.colorSpace, rect = frame.visibleRect;
+  return ["RGBA", "RGBX", "BGRA", "BGRX"].includes(frame.format) &&
+    frame.codedWidth >= width && frame.codedHeight >= height &&
+    frame.displayWidth === frame.codedWidth && frame.displayHeight === frame.codedHeight &&
+    rect?.x === 0 && rect.y === 0 && rect.width === frame.codedWidth && rect.height === frame.codedHeight &&
+    frame.rotation === 0 && frame.flip === false &&
+    cs?.matrix === "rgb" && cs.fullRange === true && cs.primaries === "bt709" &&
+    cs.transfer === "iec61966-2-1";
+}
+
+// Return null only after the host synchronously accepted the same image that
+// the byte path would have copied. Failing to upload leaves that image open
+// for copyFrame or canvas readback without a second JPEG decode.
+export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm, uploadBitmap } = {}) {
   const { width, height, spp } = spec;
   if (spec.nativeEligible === false || !(width > 0 && height > 0 && (spp === 1 || spp === 3)))
     throw new FallbackError("unsupported JPEG block layout");
+  const direct = typeof uploadBitmap === "function" && spec.nativeEligible && spp === 3 &&
+    typeof env.createImageBitmap === "function" && plainJpeg(spliced);
   let reason;
   if (typeof env.ImageDecoder === "function") {
     let decoder, image;
@@ -106,6 +137,17 @@ export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm }
       decoders++;
       ({ image } = await decoder.decode({ frameIndex: 0, completeFramesOnly: true }));
       frames++;
+      if (direct && identityRgbFrame(image, spec)) {
+        let bitmap;
+        try {
+          bitmap = await env.createImageBitmap(image, bitmapOptions);
+          if (bitmap.width >= width && bitmap.height >= height && uploadBitmap(bitmap)) return null;
+        } catch {
+          // Drivers can reject VideoFrame sources even when Blob sources work.
+        } finally {
+          bitmap?.close();
+        }
+      }
       return await copyFrame(image, spec, wasm);
     } catch (e) {
       if (e instanceof FallbackError) throw e;
@@ -127,13 +169,10 @@ export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm }
   if (typeof env.createImageBitmap === "function" && typeof env.OffscreenCanvas === "function") {
     let bitmap;
     try {
-      bitmap = await env.createImageBitmap(new Blob([spliced], { type: "image/jpeg" }), {
-        colorSpaceConversion: "none",
-        premultiplyAlpha: "none",
-        imageOrientation: "from-image",
-      });
+      bitmap = await env.createImageBitmap(new Blob([spliced], { type: "image/jpeg" }), bitmapOptions);
       if (bitmap.width < width || bitmap.height < height)
         throw new Error("JPEG bitmap dimensions smaller than TIFF");
+      if (direct && uploadBitmap(bitmap)) return null;
       const ctx = new env.OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
       ctx.drawImage(bitmap, 0, 0, width, height, 0, 0, width, height);
       return unpack(ctx.getImageData(0, 0, width, height).data, false, spp);

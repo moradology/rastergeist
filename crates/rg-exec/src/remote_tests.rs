@@ -269,3 +269,63 @@ fn external_failure_reuses_charged_destination_and_settles_zune_pixels() {
     e.release(token);
     assert!(matches!(next(&mut e), Action::Done { .. }));
 }
+
+#[test]
+fn remote_tee_requires_validated_generation_and_discards_unsettled_bytes_on_loss() {
+    let mut e = setup(Compression::None, 4, &[16, 16], 1);
+    e.cfg.demotion_tee = true;
+    e.cfg.compressed_bytes = 16;
+    e.use_adaptive_coalescing();
+    e.set_prefetch(PrefetchPolicy {
+        enabled: true,
+        ..Default::default()
+    });
+    e.set_forecast(Some(rg_plan::predict::CameraForecast {
+        bounds: [0., 0., 8., 4.],
+        viewport_px: [8, 4],
+        v: [50., 0.],
+        vz: 0.,
+        sigma: 0.,
+        sigma_z: 0.,
+        tau_d: None,
+        anchor: None,
+        reversal_rate: 0.,
+        intent: None,
+    }));
+    let Action::DecodeFetch {
+        id,
+        epoch,
+        worker,
+        desc,
+        ..
+    } = next(&mut e)
+    else {
+        panic!("remote decoder expected")
+    };
+    let d = FetchDescriptor::decode(&desc).unwrap();
+    assert_eq!(d.blocks.iter().filter(|b| b.tee).count(), 1);
+    let b = d.blocks.iter().find(|b| b.tee).unwrap();
+    assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation, 0, &[0; 8]));
+    e.remote_response(id, &meta(d.start, d.end)).unwrap();
+    assert!(!e.remote_tee(worker, epoch + 1, id, b.key, b.generation, 0, &[0; 8]));
+    assert!(!e.remote_tee(worker + 1, epoch, id, b.key, b.generation, 0, &[0; 8]));
+    assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation + 1, 0, &[0; 8]));
+    assert!(e.remote_tee(worker, epoch, id, b.key, b.generation, 0, &[0; 8]));
+    assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation, 0, &[0; 8]));
+    assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation, 8, &[0; 9]));
+    assert!(e.remote_tee(worker, epoch, id, b.key, b.generation, 8, &[0; 8]));
+    assert!(e.prefetch.store.entries[&b.key].producer.is_some());
+    assert_eq!(e.prefetch_stats().compressed_bytes, 16);
+    e.decoder_lost(worker);
+    let s = e.prefetch_stats();
+    assert_eq!(
+        (
+            s.compressed_bytes,
+            s.issued_bytes,
+            s.hit_bytes,
+            s.miss_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(!e.remote_tee(worker, epoch, id, b.key, b.generation, 0, &[0; 8]));
+}

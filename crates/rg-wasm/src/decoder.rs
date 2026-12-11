@@ -182,9 +182,7 @@ pub extern "C" fn rg_dec_next(d: *mut DecHandle, room: usize, out: *mut u8) -> i
     d.view_fetch = (kind <= 2).then_some(fetch);
     words[0] = fetch.0 as u32;
     words[1] = (fetch.0 >> 32) as u32;
-    for (dst, v) in dst.chunks_exact_mut(4).zip(words) {
-        dst.copy_from_slice(&v.to_le_bytes())
-    }
+    dst.copy_from_slice(words.map(u32::to_le_bytes).as_flattened());
     kind
 }
 #[unsafe(no_mangle)]

@@ -46,6 +46,20 @@ impl Plan {
         stats: &dyn BlockStats,
         resample: ResampleMode,
     ) -> PruneReport {
+        self.prune_with_witnesses(program, stats, resample, None)
+    }
+
+    /// Also collect native tiles proven to pack a finite word for every texel.
+    pub fn prune_with_witnesses(
+        &mut self,
+        program: &Program,
+        stats: &dyn BlockStats,
+        resample: ResampleMode,
+        mut confirmed: Option<&mut BTreeSet<u32>>,
+    ) -> PruneReport {
+        // NativeRowPlanner appends each tile's complete-width strips in row order.
+        // A gap (including a retained prefix) cannot complete a certificate.
+        let mut valid_prefix = None;
         let mut report = PruneReport::default();
         if matches!(self.kind, crate::PlanKind::Composite { .. }) {
             return report;
@@ -103,7 +117,30 @@ impl Plan {
                     v
                 })
                 .collect();
-            let fill = decide(program.eval_interval_refined(&bounds));
+            let output = program.eval_interval_refined(&bounds);
+            if let Some(tiles) = confirmed.as_deref_mut()
+                && let UnitKind::Native {
+                    tile,
+                    output: NativeOutput::Display,
+                } = unit.kind
+                && output.validity == Validity3::AllValid
+                && !output.nan
+                && output.lo.is_finite()
+                && output.hi.is_finite()
+                && output.lo <= output.hi
+            {
+                let r = unit.output_rect;
+                if r.x0 == 0
+                    && r.width() == tile.valid_rect.width()
+                    && (r.y0 == 0 || valid_prefix == Some((tile.tile_id, r.y0)))
+                {
+                    valid_prefix = Some((tile.tile_id, r.y1));
+                    if r.y1 == tile.valid_rect.height() {
+                        tiles.insert(tile.tile_id);
+                    }
+                }
+            }
+            let fill = decide(output);
             match fill {
                 Prune::Fetch => continue,
                 Prune::Const(_) => report.units_const += 1,

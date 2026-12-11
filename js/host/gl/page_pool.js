@@ -58,11 +58,14 @@ const pageKey = (group, ifd, px, py) => group + "/" + ifd + "/" + px + "/" + py;
 
 export class PagePool {
   /** `account(delta)` hears every GPU byte the pool and the page table hold. */
-  constructor(gl, account, pageChanged = null, accountCpu = null) {
+  constructor(gl, account, pageChanged = null, accountCpu = null, accountStaging = account) {
     this.pageChanged = pageChanged;
     this.gl = gl;
     this.account = account;
     this.accountCpu = accountCpu;
+    this.accountStaging = accountStaging;
+    this._bitmapTex = this._bitmapFbo = null;
+    this.bitmapWidth = this.bitmapHeight = this.bitmapBytes = 0;
     this.sampleBytes = 0;
     this.geometry = null;
     this.tex = this.table = this.readFbo = null;
@@ -159,6 +162,7 @@ export class PagePool {
       gl.deleteTexture(this.table);
       this.account(-pageTableBytes(this.geometry));
     }
+    this.releaseBitmap();
     if (this.readFbo) gl.deleteFramebuffer(this.readFbo);
     this.tex = this.table = this.readFbo = this.mirror = this.scratch = this.geometry = null;
     this.accountCpu?.(-this.sampleBytes);
@@ -393,12 +397,80 @@ export class PagePool {
     return ready;
   }
 
+  releaseBitmap() {
+    if (this._bitmapFbo) this.gl.deleteFramebuffer(this._bitmapFbo);
+    if (this._bitmapTex) this.gl.deleteTexture(this._bitmapTex);
+    this._bitmapTex = this._bitmapFbo = null;
+    this.accountStaging(-this.bitmapBytes);
+    this.bitmapWidth = this.bitmapHeight = this.bitmapBytes = 0;
+  }
+
+  uploadBitmap(ifd, tx, ty, w, h, bitmap, group, available) {
+    const gl = this.gl;
+    while (gl.getError() !== gl.NO_ERROR) {}
+    const active = gl.getParameter(gl.ACTIVE_TEXTURE);
+    gl.activeTexture(gl.TEXTURE0);
+    const bound = gl.getParameter(gl.TEXTURE_BINDING_2D);
+    const array = gl.getParameter(gl.TEXTURE_BINDING_2D_ARRAY);
+    const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    const params = [gl.UNPACK_FLIP_Y_WEBGL, gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,
+      gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_SKIP_ROWS,
+      gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_IMAGES];
+    const prior = params.map(p => gl.getParameter(p));
+    let staged = false;
+    try {
+      const unpack = [false, false, gl.NONE, 0, 0, 0, 0, 0];
+      params.forEach((p, i) => gl.pixelStorei(p, unpack[i]));
+      return this.upload(ifd, tx, ty, 0, h, w, h, null, group, (dx, dy, layer, sx, sy, width, height) => {
+        if (!sx && !sy && width === bitmap.width && height === bitmap.height) {
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, width, height, 1, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+          return;
+        }
+        if (!staged) {
+          const bytes = bitmap.width * bitmap.height * 4;
+          if (bytes - this.bitmapBytes > available || typeof gl.copyTexSubImage3D !== "function") {
+            throw Error("Bitmap staging unavailable");
+          }
+          this._bitmapTex ??= gl.createTexture();
+          this._bitmapFbo ??= gl.createFramebuffer();
+          if (!this._bitmapTex || !this._bitmapFbo) throw Error("Cannot allocate bitmap staging");
+          gl.bindTexture(gl.TEXTURE_2D, this._bitmapTex);
+          if (bitmap.width === this.bitmapWidth && bitmap.height === this.bitmapHeight) {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+          } else {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+          }
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this._bitmapFbo);
+          gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this._bitmapTex, 0);
+          if (gl.getError() !== gl.NO_ERROR || gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+            throw Error("Incomplete bitmap staging framebuffer");
+          }
+          this.accountStaging(bytes - this.bitmapBytes);
+          this.bitmapWidth = bitmap.width;
+          this.bitmapHeight = bitmap.height;
+          this.bitmapBytes = bytes;
+          staged = true;
+        }
+        gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, sx, sy, width, height);
+      });
+    } catch {
+      this.releaseBitmap();
+      return null;
+    } finally {
+      params.forEach((p, i) => gl.pixelStorei(p, prior[i]));
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+      gl.bindTexture(gl.TEXTURE_2D, bound);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, array);
+      gl.activeTexture(active);
+    }
+  }
+
   // Route rows [start, start + count) of tile (tx, ty) of `ifd` (w × h texels, `values`
   // tightly packed) into the pool: cut the strip at page boundaries, write each segment into
   // the slot its page is mapped to, and advance the row frontier of every page the tile
   // overlaps. Segments of unmapped or complete pages are skipped. Returns whether any
   // texel was written.
-  upload(ifd, tx, ty, start, count, w, h, values, group = this.group) {
+  upload(ifd, tx, ty, start, count, w, h, values, group = this.group, copy = null) {
     const gl = this.gl, g = this.geometry, level = this.sceneLevels.get(group)?.get(ifd);
     if (!g || !level) throw Error("Native strip differs from manifest: no such level");
     const [tw, th] = level.tile, x0 = tx * tw, y0 = ty * th;
@@ -409,7 +481,18 @@ export class PagePool {
     if (start > prefix) throw Error("Native strip differs from manifest or row sequence");
     // A replayed strip: every row is already counted.
     if (end <= prefix) return false;
-    this.prefix.set(group + "/" + ifd + "/" + tx + "/" + ty, end);
+    const tileKey = group + "/" + ifd + "/" + tx + "/" + ty;
+    // An unsupported bitmap transfer may fail after writing only some segments.
+    // Publish no ready rows in that case, so the byte fallback rewrites them all.
+    const pending = copy ? [] : null;
+    if (!copy) this.prefix.set(tileKey, end);
+    const advance = (page, slot) => {
+      const ready = Math.max(page.ready, this.pageReady(level, page));
+      if (ready !== page.ready) {
+        page.ready = ready;
+        this.write(page.win, page.px, page.py, (slot | (ready << PT_READY_SHIFT) | PT_VALID) >>> 0);
+      }
+    };
     const log2 = g.pageLog2, size = 1 << log2, stats = this.stats;
     const format = g.rgba ? gl.RGBA : g.format === "R32F" ? gl.RED : gl.RED_INTEGER;
     const type = g.rgba || g.format === "R8UI" ? gl.UNSIGNED_BYTE : g.format === "R16UI" ? gl.UNSIGNED_SHORT :
@@ -440,7 +523,7 @@ export class PagePool {
               // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
               // image height, so no skip state is used at all.
               if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
-              gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
+              if (!copy) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
               wrote = true;
             }
             if (g.poolId) {
@@ -455,22 +538,27 @@ export class PagePool {
                   ((y0 + r) & (size - 1)) * size + (c0 & (size - 1)));
               }
             }
-            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, cellX + c0 - (px << log2), cellY + y0 + r0 - (py << log2), layer,
+            const dx = cellX + c0 - (px << log2), dy = cellY + y0 + r0 - (py << log2);
+            if (copy) {
+              copy(dx, dy, layer, c0 - x0, r0, c1 - c0, r1 - r0);
+            } else gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer,
               c1 - c0, r1 - r0, 1, format, type, values.subarray(comps * ((r0 - start) * w + c0 - x0)));
           }
-          const ready = Math.max(page.ready, this.pageReady(level, page));
-          if (ready !== page.ready) {
-            page.ready = ready;
-            this.write(page.win, px, py, (slot | (ready << PT_READY_SHIFT) | PT_VALID) >>> 0);
-          }
+          if (pending) pending.push([page, slot]);
+          else advance(page, slot);
         }
       }
     } finally {
       if (wrote) {
         if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, priorAlignment);
-        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, priorRowLength);
+        if (!copy) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, priorRowLength);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       }
+    }
+    if (pending) {
+      if (gl.getError() !== gl.NO_ERROR) throw Error("RGBA bitmap page copy failed");
+      this.prefix.set(tileKey, end);
+      for (const [page, slot] of pending) advance(page, slot);
     }
     return wrote;
   }

@@ -173,6 +173,8 @@ pub fn ramp_lut(kind: u32) -> Option<[u8; 1024]> {
 impl Session {
     pub fn new(config: SessionConfig) -> Self {
         let cfg = Config {
+            // Foreground retention is gated by active motion and the host prefetch policy.
+            demotion_tee: true,
             gpu_expr: config.gpu_expr,
             arena_bytes: config.arena_bytes,
             max_inflight_fetches: config.max_inflight_fetches,
@@ -504,6 +506,21 @@ impl Session {
         self.engine.ingest_bytes(fetch, bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn remote_tee(
+        &mut self,
+        worker: u8,
+        epoch: u32,
+        fetch: FetchId,
+        key: BlockKey,
+        generation: u32,
+        at: usize,
+        bytes: &[u8],
+    ) -> bool {
+        self.engine
+            .remote_tee(worker, epoch, fetch, key, generation, at, bytes)
+    }
+
     pub fn ingest_rows(
         &mut self,
         worker: u8,
@@ -546,6 +563,43 @@ impl Session {
         self.decode_attachment
             .as_ref()
             .filter(|_| self.held.is_none())
+    }
+
+    pub fn set_bitmap_upload(&mut self, enabled: bool) {
+        self.engine.set_bitmap_upload(enabled);
+    }
+
+    pub fn bitmap_target(
+        &self,
+        query: QueryId,
+        key: BlockKey,
+        gen_id: u32,
+        epoch: u32,
+    ) -> Option<[u32; 11]> {
+        let tile = self.engine.bitmap_tile(query, key, gen_id, epoch)?;
+        Some([
+            query.0,
+            tile.tile_id,
+            u32::from(tile.primary_ifd),
+            tile.tx,
+            tile.ty,
+            0,
+            tile.valid_rect.height(),
+            tile.valid_rect.width(),
+            tile.valid_rect.height(),
+            rg_core::PixelFormat::Rgba8 as u32,
+            self.engine.strip_group(query, tile.tile_id),
+        ])
+    }
+
+    pub fn finish_bitmap(
+        &mut self,
+        query: QueryId,
+        key: BlockKey,
+        gen_id: u32,
+        epoch: u32,
+    ) -> bool {
+        self.engine.finish_bitmap(query, key, gen_id, epoch)
     }
 
     /// Enable external JPEG jobs for a Rust host that can consume decode attachments.
@@ -1634,6 +1688,7 @@ impl Session {
 
 fn summarize(s: &QueryStats) -> DoneSummary {
     DoneSummary {
+        key_first: [s.key_first_value_blocks_skipped, s.key_first_bytes_saved],
         series: s
             .series
             .as_ref()

@@ -899,7 +899,7 @@ function stageRows(m, bytes) {
     stagePtr = ptr; stageCap = cap;
   }
   new Uint8Array(memory.buffer, stagePtr, bytes.length).set(bytes);
-  return abi.ingestRows(m, stagePtr, bytes.length);
+  return m.type === "tee" ? abi.remoteTee(m, stagePtr, bytes.length) : abi.ingestRows(m, stagePtr, bytes.length);
 }
 
 async function drainStrips(m, bytes, fresh) {
@@ -907,7 +907,7 @@ async function drainStrips(m, bytes, fresh) {
   if (!fresh()) return false;
   const start = performance.now();
   const accepted = slice.measure(() => stageRows(m, bytes));
-  decodePool.charge(performance.now()-start, () => wasm.rg_decode_backlog(abi.handle));
+  if (m.type === "strip") decodePool.charge(performance.now()-start, () => wasm.rg_decode_backlog(abi.handle));
   return accepted;
 }
 
@@ -915,7 +915,7 @@ function configureDecoders() {
   const o = decodeOptions;
   const hw = decodeWorkerCap(o.deviceProfile ?? globalThis.navigator ?? {});
   const cap = Number.isInteger(o.decodeWorkers) ? Math.max(0, o.decodeWorkers) : hw;
-  const jpeg = o.decoders?.jpeg ?? (o.decodeWorkers === 0 ? "wasm" : "auto");
+  const jpeg = o.decoders?.jpeg ?? (o.decodeWorkers === 0 && !o.decoders?.jpegBitmap ? "wasm" : "auto");
   const native = jpeg === "native" || (jpeg === "auto" &&
     (typeof globalThis.ImageDecoder === "function" || typeof globalThis.createImageBitmap === "function"));
   wasm.rg_set_external_jpeg(abi.handle, native ? 1 : 0);
@@ -942,6 +942,7 @@ function configureDecoders() {
         case "headers":
           try { abi.remoteResponse(m); } catch (e) { abi.fetchFail(id,e.message); }
           break;
+        case "tee":
         case "strip":
           await drainStrips(m, new Uint8Array(m.slab,0,m.byteLen), fresh);
           break;
@@ -968,7 +969,27 @@ async function externalDecode(rec) {
   const owner = abi.handle, {spec} = rec;
   const fresh = () => abi.handle === owner && wasm.rg_decode_epoch(owner) === rec.epoch;
   try {
-    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm});
+    const run = current;
+    const canUpload = () => fresh() && run === current && run.active && run.state === "streaming" &&
+      !run.gated && isLocal() && native?.isRgba && !native.installing;
+    const uploadBitmap = decodeOptions.decoders?.jpegBitmap && canUpload() && abi.bitmapTile(run.qid, rec)
+      ? bitmap => {
+        if (!canUpload()) return false;
+        const desc = abi.bitmapTile(run.qid, rec);
+        if (!desc) return false;
+        const start = performance.now();
+        const wrote = native.uploadBitmap(desc, bitmap);
+        if (wrote === null) return false;
+        if (!abi.bitmapTile(run.qid, rec, true)) throw Error("Bitmap target changed during upload");
+        if (wrote) {
+          const work = performance.now() - start;
+          slice.charge(work);
+          run.bitmapUploaded(desc, work);
+        }
+        return true;
+      } : undefined;
+    const pixels = await localJpeg.decode(rec.key, rec.blob, spec, {wasm, uploadBitmap});
+    if (pixels === null || !fresh()) return;
     const stride = spec.width * spec.spp, rows = Math.max(1, Math.floor((128 << 10) / stride));
     for (let rowStart = 0; rowStart < spec.height; rowStart += rows) {
       if (!await drainStrips({...rec, worker:255, rowStart},
@@ -2110,6 +2131,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
     const raw = gpuExprOption && paged && capabilities.gpuExpr === true;
     abi.setGpuExpr(raw);
+    wasm.rg_set_bitmap_upload(abi.handle, Number(Boolean(decodeOptions.decoders?.jpegBitmap &&
+      !relay && typeof globalThis.createImageBitmap === "function" && typeof gl?.copyTexSubImage3D === "function")));
     abi.setStackLimit(paged ? capabilities.stackLimit ?? 0 : 0);
     if (raw) {
       if (relay) native.rawFixedBytes = capabilities.rawFixedBytes;
@@ -2218,6 +2241,16 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   let lastProgressPost = 0;
 
   let stripBytes = 0;
+  run.bitmapUploaded = (desc, work) => {
+    display.touch();
+    uploadMs += work;
+    frameUploads++;
+    totals.stripUploads++;
+    totals.rows += desc[6];
+    fragsEmitted++;
+    firstEmitMs ??= performance.now() - t0;
+    requestDraw();
+  };
   // Upload backpressure: closed when a frame's upload budget is spent, opened
   // by the next display frame or, if frames stall, by the watchdog.
   const gate = new PaceGate({

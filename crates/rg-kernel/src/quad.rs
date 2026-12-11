@@ -503,3 +503,6 @@ fn write_f32_blocks(rows: &[[u8; 32]], blocks: &mut [[u8; 32]], evaluate: impl F
         }
     }
 }
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) mod composite;

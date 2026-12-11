@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { Abi, AbiError, POLL } from "../host/abi.js";
+import { Abi, AbiError, POLL, decodePoll } from "../host/abi.js";
 import { compileFormula } from "../../dist/host/expr.js";
 
 const bytes = await readFile(new URL("../../dist/wasm/rg_wasm.wasm", import.meta.url));
@@ -276,4 +276,17 @@ test("ABI 4 series streams calibrated acquisitions and returns the same eight fi
   assert.equal(a.raw,b.raw);
   assert.equal(b.value,(a.value+1)*2);
   assert.deepEqual(abi.inspectSeries(args.x,args.y,0,{...args,sceneValues}),done.series);
+});
+
+test("Done decodes key-first counters after the compatible empty series header", () => {
+  const bytes = new Uint8Array(16 + 112);
+  const view = new DataView(bytes.buffer);
+  view.setInt32(0, POLL.done, true);
+  view.setUint32(8, 112, true);
+  view.setBigUint64(16 + 92, 4n, true);
+  view.setBigUint64(16 + 100, 2048n, true);
+  const rec = decodePoll(bytes);
+  assert.equal(rec.stats.keyFirstValueBlocksSkipped, 4);
+  assert.equal(rec.stats.keyFirstBytesSaved, 2048);
+  assert.equal(rec.series, undefined);
 });

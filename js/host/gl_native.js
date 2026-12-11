@@ -408,6 +408,15 @@ void main() {
     return {ifd:0,tx:0,ty:0,col,row,valid:out[0] !== 0,value:decodeR32ui(out[0])};
   }
 
+  // V4 samples across neighbouring virtual pages directly; there are no gutter
+  // texels. The same FBO transfer copies each intersection into its array layer.
+  // null requests byte fallback; false means the mapped pages were already ready.
+  uploadBitmap(desc, bitmap) {
+    const [, , ifd, tx, ty, start, count, w, h, format, group] = desc;
+    if (!this.isRgba || this.gpuLayer || !this.pool?.geometry?.rgba || format !== 0 ||
+        start !== 0 || count !== h || bitmap.width < w || bitmap.height < h) return null;
+    return this.pool.uploadBitmap(ifd, tx, ty, w, h, bitmap, group, this.byteCap - this.gpuBytes);
+  }
   upload(desc, values) { return this._uploadPaged(desc, values); }
 
   draw(bounds, width, height, showMesh, options = false) {

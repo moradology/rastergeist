@@ -345,8 +345,13 @@ test("buildRastergeistMosaic output passes normalizeMosaic unchanged in meaning"
     built.scenes.map((s) => s.inputs.map((i) => i.url)));
   assert.deepEqual(normalized.map((s) => s.bounds3857), built.scenes.map((s) => s.bounds3857));
   assert.ok(normalized.every((s) => s.inputs.every((i) => i.band === 0)));
-  // The metadata-rich `scenes` are accepted too; every extra field is ignored.
-  assert.deepEqual(normalizeMosaic(built.scenes), normalized);
+  // Rich scenes also carry the identity and radiometry consumed by the worker.
+  assert.deepEqual(normalizeMosaic(built.scenes), normalized.map((scene, i) => ({
+    ...scene,
+    id: built.scenes[i].id,
+    datetime: built.scenes[i].datetime,
+    inputs: scene.inputs.map(input => ({ ...input, scale: 0.0001, addOffset: -1000 })),
+  })));
 
   // End to end through the client: the worker receives exactly these scenes.
   const posted = [];

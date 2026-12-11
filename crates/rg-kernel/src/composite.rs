@@ -1,14 +1,10 @@
 //! Exact finite-float reductions. Sentinels lie outside the finite ordered-key range.
-use rg_core::{CompositeKind, SceneIndex, r32ui};
+use rg_core::{CompositeKind, F32Reg, Mask, SceneIndex, Summary, r32ui};
 
 #[inline]
 pub fn ord_f32(value: f32) -> u32 {
     let bits = value.to_bits();
-    if bits >> 31 == 0 {
-        bits ^ 0x8000_0000
-    } else {
-        !bits
-    }
+    bits ^ (((bits as i32 >> 31) as u32) | 0x8000_0000)
 }
 
 #[inline]
@@ -38,6 +34,12 @@ pub fn fold_mean_ordered(sum: &mut f64, count: &mut u16, value: f32) {
     *count += 1;
 }
 #[inline]
+fn best_rank(key: f32, scene: SceneIndex, maximize: bool) -> u64 {
+    let key = ord_f32(key);
+    (u64::from(if maximize { key } else { !key }) << 16) | u64::from(scene.0)
+}
+
+#[inline]
 pub fn fold_best(
     best: &mut u64,
     word: &mut u32,
@@ -46,8 +48,7 @@ pub fn fold_best(
     t: SceneIndex,
     maximize: bool,
 ) {
-    let key = ord_f32(key);
-    let rank = (u64::from(if maximize { key } else { !key }) << 16) | u64::from(t.0);
+    let rank = best_rank(key, t, maximize);
     if rank > *best {
         *best = rank;
         *word = r32ui::encode(value);
@@ -299,6 +300,98 @@ impl Reduction {
             Self::Best { .. } => {}
         }
     }
+    /// Reduce consecutive output pixels from a VM register. A warped cell can
+    /// occupy a subrange of a register when its output rows are strided.
+    pub fn fold_chunk(
+        &mut self,
+        dst: usize,
+        scene: SceneIndex,
+        values: &F32Reg,
+        mask: &Mask,
+        summary: Summary,
+        keys: Option<&F32Reg>,
+        lanes: std::ops::Range<usize>,
+    ) {
+        if summary == Summary::NoneValid {
+            return;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if !matches!(self, Self::Order(_)) {
+            crate::quad::composite::fold(self, dst, scene, values, mask, summary, keys, lanes);
+            return;
+        }
+        if summary == Summary::Mixed {
+            for (i, lane) in lanes.enumerate() {
+                if mask.0[lane] != 0 {
+                    self.fold(
+                        dst + i,
+                        scene,
+                        values.0[lane],
+                        keys.map_or(0., |k| k.0[lane]),
+                    );
+                }
+            }
+            return;
+        }
+        // VM validity and finite R32UI representability are independent.
+        let output = dst..dst + lanes.len();
+        let v = &values.0[lanes.clone()];
+        match self {
+            Self::Min(s) => {
+                for (word, &x) in s[output].iter_mut().zip(v) {
+                    *word = (*word).min(if x.is_finite() { ord_f32(x) } else { u32::MAX });
+                }
+            }
+            Self::Max(s) => {
+                for (word, &x) in s[output].iter_mut().zip(v) {
+                    *word = (*word).max(if x.is_finite() { ord_f32(x) } else { 0 });
+                }
+            }
+            Self::Count(s) => {
+                for (count, &x) in s[output].iter_mut().zip(v) {
+                    *count += u16::from(x.is_finite());
+                }
+            }
+            Self::Mean { sums, counts } => {
+                for ((sum, count), &x) in sums[output.clone()]
+                    .iter_mut()
+                    .zip(&mut counts[output])
+                    .zip(v)
+                {
+                    *sum += if x.is_finite() { f64::from(x) } else { 0. };
+                    *count += u16::from(x.is_finite());
+                }
+            }
+            Self::Best {
+                ranks,
+                words,
+                maximize,
+            } => {
+                let keys = &keys.expect("keyed reduction").0[lanes];
+                for (((rank, word), &x), &key) in ranks[output.clone()]
+                    .iter_mut()
+                    .zip(&mut words[output])
+                    .zip(v)
+                    .zip(keys)
+                {
+                    let candidate = best_rank(key, scene, *maximize);
+                    let wins = x.is_finite() & key.is_finite() & (candidate > *rank);
+                    *rank = if wins { candidate } else { *rank };
+                    *word = if wins {
+                        x.to_bits() ^ r32ui::XOR_MASK
+                    } else {
+                        *word
+                    };
+                }
+            }
+            Self::Order(stack) => {
+                for (i, &x) in v.iter().enumerate() {
+                    stack.stack_write(dst + i, scene, x);
+                }
+            }
+        }
+    }
+
     /// Canonical winning scene of a keyed pixel, if any valid key was folded.
     pub fn winner(&self, pixel: usize) -> Option<SceneIndex> {
         match self {
@@ -420,6 +513,66 @@ mod tests {
                         "{pixels} pixels, {scenes} scenes, q={q:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_fold_matches_scalar_for_masks_tails_and_nonfinite_lanes() {
+        for kind in [
+            CompositeKind::Min,
+            CompositeKind::Max,
+            CompositeKind::Mean,
+            CompositeKind::Count,
+            CompositeKind::BestByKey { maximize: false },
+            CompositeKind::BestByKey { maximize: true },
+        ] {
+            let mut scalar = Reduction::with_scenes(kind, 270, 4).unwrap();
+            let mut chunk = Reduction::with_scenes(kind, 270, 4).unwrap();
+            for (t, summary) in [
+                Summary::AllValid,
+                Summary::NoneValid,
+                Summary::Mixed,
+                Summary::AllValid,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let palette = [
+                    0.,
+                    -0.,
+                    -1.5,
+                    43.,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::from_bits(1),
+                    f32::NAN,
+                    f32::MAX,
+                ];
+                let values = F32Reg(std::array::from_fn(|i| palette[(i + t) % palette.len()]));
+                let keys = F32Reg(std::array::from_fn(|i| palette[(i * 2) % palette.len()]));
+                let valid = Mask(std::array::from_fn(|i| if i % 4 == 0 { 0 } else { 255 }));
+                let lanes = if t == 0 { 0..rg_core::LANES } else { 5..248 };
+                chunk.fold_chunk(
+                    7,
+                    SceneIndex(t as u16),
+                    &values,
+                    &valid,
+                    summary,
+                    Some(&keys),
+                    lanes.clone(),
+                );
+                for (i, lane) in lanes.enumerate() {
+                    if summary == Summary::AllValid
+                        || summary == Summary::Mixed && valid.0[lane] != 0
+                    {
+                        scalar.fold(7 + i, SceneIndex(t as u16), values.0[lane], keys.0[lane]);
+                    }
+                }
+            }
+            for i in 0..270 {
+                assert_eq!(chunk.word(i), scalar.word(i));
+                assert_eq!(chunk.winner(i), scalar.winner(i));
             }
         }
     }

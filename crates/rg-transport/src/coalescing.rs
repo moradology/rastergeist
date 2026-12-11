@@ -13,6 +13,21 @@ pub struct NetworkCost {
     pub transport: Transport,
     pub rtt_us: u64,
     pub throughput_bps: u64,
+    pub decode_lanes: usize,
+    /// Effective compressed input bytes decoded per second by one lane (D / rho).
+    pub decode_bps: u64,
+}
+
+impl Default for NetworkCost {
+    fn default() -> Self {
+        Self {
+            transport: Transport::Multiplexed,
+            rtt_us: 60_000,
+            throughput_bps: 40_000_000,
+            decode_lanes: 1,
+            decode_bps: 0,
+        }
+    }
 }
 
 impl NetworkCost {
@@ -64,7 +79,16 @@ pub fn optimize_block_ranges(
     max_span_bytes: u64,
     crosses_priority: impl Fn(SourceId, u64, u64) -> bool,
 ) -> Vec<CoalescedRange> {
-    let cap = max_span_bytes;
+    let cap = if network.transport == Transport::Multiplexed
+        && network.decode_lanes > 1
+        && network.decode_bps != 0
+    {
+        let largest = blocks.iter().map(|b| u64::from(b.len)).max().unwrap_or(0);
+        let per_rtt = u128::from(network.decode_bps) * u128::from(network.rtt_us) / 1_000_000;
+        max_span_bytes.min(largest.max(u64::try_from(per_rtt).unwrap_or(u64::MAX)))
+    } else {
+        max_span_bytes
+    };
     // Fold contained aliases into their outer range before pricing optional joins,
     // including when that indivisible outer block already exceeds the span cap.
     let runs = coalesce_block_ranges(blocks, 0, cap);

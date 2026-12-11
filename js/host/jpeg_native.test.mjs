@@ -292,3 +292,76 @@ test("photometric=2 with planar YUV throws FallbackError, triggers sticky fallba
   assert.equal(opens, 1);
   idle();
 });
+
+test("display-only Blob bitmap uses its byte-backend image once and closes it after upload or fallback", async () => {
+  let opens = 0, closes = 0, reads = 0, attempts = 0;
+  const env = {
+    async createImageBitmap(blob, options) {
+      opens++;
+      assert.equal(blob.type, "image/jpeg");
+      assert.deepEqual(options, {premultiplyAlpha: "none", colorSpaceConversion: "none", imageOrientation: "from-image"});
+      return {width: 8, height: 8, close() {closes++;}};
+    },
+    OffscreenCanvas: class {
+      getContext() { return { drawImage() {}, getImageData() { reads++; return {data: [9, 17, 13, 255]}; } }; }
+    }
+  };
+  const spec = {width: 1, height: 1, spp: 3, nativeEligible: true};
+  const uploadBitmap = () => ++attempts === 1;
+  for (const [bytes, expected] of [[jpeg, null], [jpeg, [9,17,13]], [Uint8Array.of(255,216,255,225), [9,17,13]],
+    [Uint8Array.of(255,216,255,226), [9,17,13]]]) {
+    const pixels = await decodeJpegNative(bytes, spec, {env, uploadBitmap});
+    assert.deepEqual(pixels && [...pixels], expected);
+  }
+  assert.deepEqual([opens, closes, reads, attempts], [4,4,3,2]);
+});
+
+test("only full-frame identity packed sRGB is uploaded from ImageDecoder", async () => {
+  const spec = {width: 2, height: 1, spp: 3, nativeEligible: true, photometric: 2};
+  const frame = {format: "BGRX", codedWidth: 2, codedHeight: 1, displayWidth: 2, displayHeight: 1,
+    visibleRect: {x: 0, y: 0, width: 2, height: 1}, rotation: 0, flip: false,
+    colorSpace: {primaries: "bt709", matrix: "rgb", fullRange: true, transfer: "iec61966-2-1"},
+    async copyTo(dst) {dst.set([11,7,3,255, 9,4,1,255]);}, close() {}};
+  let current, bitmaps = 0, closed = 0;
+  const env = {
+    ImageDecoder: class {async decode() {return {image: current};} close() {}},
+    async createImageBitmap(source) {
+      assert.equal(source,current);
+      bitmaps++;
+      return {width: source.displayWidth, height: source.displayHeight, close() {closed++;}};
+    }
+  };
+  const opts = {env, wasm, uploadBitmap: () => true};
+  current = frame;
+  assert.equal(await decodeJpegNative(jpeg, spec, opts), null);
+  current = {...frame, codedWidth: 8, codedHeight: 8, displayWidth: 8, displayHeight: 8,
+    visibleRect: {x: 0, y: 0, width: 8, height: 8}};
+  assert.equal(await decodeJpegNative(jpeg, spec, opts), null);
+  for (const patch of [{rotation: 90}, {flip: true}, {visibleRect: {...frame.visibleRect, x: 1}},
+    {displayWidth: 4}, {colorSpace: {...frame.colorSpace, primaries: "bt2020"}}, {colorSpace: null}]) {
+    current = {...frame, ...patch};
+    assert.deepEqual([...(await decodeJpegNative(jpeg, spec, opts))], [3,7,11,1,4,9]);
+  }
+  assert.deepEqual([bitmaps, closed], [2, 2]);
+  idle();
+});
+
+test("bitmap opt-in preserves nonuniform I422 chroma reconstruction and RGB photometric rejection", async () => {
+  const frame = {format: "I422", codedWidth: 4, codedHeight: 1, close() {},
+    async copyTo(dst) {dst.set([128,128,128,128, 35,210, 218,50]);}};
+  let decoded = 0, attempts = 0;
+  const env = {ImageDecoder: class {async decode() {decoded++; return {image:frame};} close() {}},
+    async createImageBitmap() {attempts++; throw Error("planar frame passed to bitmap conversion");}};
+  const spec = {width: 4, height: 1, spp: 3, nativeEligible: true, photometric: 6};
+  const control = await decodeJpegNative(jpeg, spec, {env, wasm});
+  const opts = {env, wasm, uploadBitmap: () => true};
+  assert.deepEqual(await decodeJpegNative(jpeg, spec, opts), control);
+  assert.deepEqual([...control], [254,96,0, 195,111,41, 78,141,195, 19,155,255]);
+  env.OffscreenCanvas = class {};
+  for (const fullRange of [false, true]) {
+    frame.colorSpace = {fullRange};
+    await assert.rejects(decodeJpegNative(jpeg, {...spec, photometric: 2}, opts), FallbackError);
+  }
+  assert.deepEqual([decoded, attempts], [4, 0]);
+  idle();
+});

@@ -5,6 +5,23 @@ import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 const CHUNK = 65536;
 const text = new TextEncoder();
 
+// Read only the transport instructions selected by the planner. Off-mode
+// descriptors have no flagged records and produce no tee messages.
+function teeBlocks(view) {
+  const blocks = [];
+  const count = view.getUint16(6, true);
+  for (let i = 0, at = 41 + view.getUint8(40); i < count; i++, at += 52) {
+    if (!(view.getUint8(at + 51) & 2)) continue;
+    const start = view.getBigUint64(at + 16, true);
+    blocks.push({
+      start, end: start + BigInt(view.getUint32(at + 24, true)),
+      key: [view.getUint32(at, true), view.getUint16(at + 4, true), view.getUint32(at + 8, true)],
+      gen: view.getUint32(at + 12, true),
+    });
+  }
+  return blocks.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+}
+
 // copyTo exists on engines which reject requesting a packed RGB output.
 async function decoderCaps(env) {
   let frame,
@@ -193,19 +210,40 @@ export function serveDecoder(port, env = globalThis) {
         ) < 0
       )
         throw new Error("range response rejected (" + response.status + ")");
+      const tees = teeBlocks(b);
+      let firstTee = 0, wire = start;
       const reader = response.body.getReader();
       for (;;) {
         const { done, value } = await deadline(reader.read(), m.idleMs, "body", href.href, expire);
         if (requests.get(fetchId) !== r) return;
         if (done) break;
-        let lastFlush = performance.now();
+        let lastFlush = performance.now(), copied = -1;
         for (let offset = 0; offset < value.length;) {
           await yieldIfSpent();
           if (requests.get(fetchId) !== r) return;
           const part = value.subarray(offset, offset + Math.min(CHUNK, slabBytes));
+          if (firstTee < tees.length && copied !== offset) {
+            const limit = wire + BigInt(part.length);
+            while (firstTee < tees.length && tees[firstTee].end <= wire) firstTee++;
+            for (let j = firstTee; j < tees.length && tees[j].start < limit; j++) {
+              const t = tees[j];
+              const lo = wire > t.start ? wire : t.start;
+              const hi = limit < t.end ? limit : t.end;
+              if (hi <= lo) continue;
+              while (!credits.size && requests.get(fetchId) === r) await credits.wait();
+              if (requests.get(fetchId) !== r) return;
+              const byteLen = Number(hi - lo), slab = credits.take();
+              new Uint8Array(slab, 0, byteLen).set(part.subarray(Number(lo - wire), Number(hi - wire)));
+              post({ type: "tee", fetchId, key: t.key, gen: t.gen, at: Number(lo - t.start), byteLen, slab }, [slab]);
+            }
+            copied = offset;
+          }
           const rc = withBytes(part, (p, n) => x.rg_dec_ingest(dec, fetchId, p, n));
           if (rc < 0) throw new Error("range ingest rejected");
-          if (rc === 0) offset += part.length;
+          if (rc === 0) {
+            offset += part.length;
+            if (tees.length) wire += BigInt(part.length);
+          }
           else overruns++;
           // An accepted chunk may have a staged compressed suffix. The
           // actor refuses the next input without consuming a byte until

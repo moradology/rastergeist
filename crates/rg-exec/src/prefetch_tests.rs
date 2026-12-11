@@ -69,7 +69,9 @@ fn response(start: u64, size: usize, etag: &str) -> ResponseMeta {
 fn issued(e: &mut Engine, blocks: &[CoalescedBlock]) -> FetchId {
     let id = e.alloc_fetch_id();
     for &b in blocks {
-        e.prefetch.store.reserve(b, id, 0.8, 0., 0);
+        e.prefetch
+            .store
+            .reserve(b, id, CompressedOrigin::Speculative, 0.8, 0., 0);
         e.prefetch.governor.issue(u64::from(b.len), 0.8);
     }
     let last = blocks.last().unwrap();
@@ -529,4 +531,238 @@ fn wide_native_group_finishes_common_grid_before_projecting_its_members() {
         seen.extend(tick);
     }
     assert_eq!(seen.len(), 40);
+}
+
+fn tee_engine() -> Engine {
+    let mut e = engine();
+    index(&mut e, 4, 2, 16, Compression::None);
+    e.cfg.demotion_tee = true;
+    e.cfg.retain_warm = false;
+    e.cfg.compressed_bytes = 16;
+    e.set_forecast(Some(moving()));
+    e
+}
+
+fn demand_share(e: &mut Engine, x: u32) -> (QueryId, FetchId) {
+    let q = submit(e, Rect::new(x, 0, x + 4, 4));
+    for _ in 0..40 {
+        match e.poll(WorkBudget::UNLIMITED) {
+            Action::Fetch {
+                id,
+                class: FetchClass::Foreground,
+                ..
+            } => return (q, id),
+            Action::Yield | Action::Idle | Action::Cancel { .. } => {}
+            other => panic!("expected foreground GET: {other:?}"),
+        }
+    }
+    panic!("no foreground GET");
+}
+
+#[test]
+fn tee_requires_successful_eof_and_drops_both_truncated_and_rejected_bodies() {
+    let b = block(0, 16);
+    for (length, reject) in [(6, false), (16, true)] {
+        let mut e = tee_engine();
+        let (_, id) = demand_share(&mut e, 0);
+        e.response_begin(id, &response(b.offset, 16, "v1")).unwrap();
+        e.ingest_bytes(id, &[29; 16][..length]).unwrap();
+        assert!(!e.prefetch.store.entries[&b.key].can_subscribe(true));
+        assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), None);
+        e.fetch_end(
+            id,
+            if reject {
+                Err("rejected EOF".into())
+            } else {
+                Ok(())
+            },
+        );
+        assert_eq!(e.prefetch.store.reserved, 0);
+        assert!(!e.prefetch.store.entries.contains_key(&b.key));
+        assert_eq!(e.prefetch_stats().miss_bytes, 0);
+    }
+}
+
+#[test]
+fn tee_replay_is_pinned_until_cancel_and_can_restart_from_offset_zero() {
+    let mut e = tee_engine();
+    let b = block(0, 16);
+    let (q, id) = demand_share(&mut e, 0);
+    e.response_begin(id, &response(b.offset, 16, "v1")).unwrap();
+    e.ingest_bytes(id, &[55; 16]).unwrap();
+    e.fetch_end(id, Ok(()));
+    assert_eq!(
+        drain(&mut e, q, |_, _, _, _| panic!("duplicate GET")),
+        vec![55.; 16]
+    );
+
+    let _ = submit(&mut e, Rect::new(0, 0, 4, 4));
+    for _ in 0..100 {
+        if e.prefetch.store.entries[&b.key]
+            .replay
+            .is_some_and(|(_, offset)| offset > 0)
+        {
+            break;
+        }
+        assert!(matches!(
+            e.poll(WorkBudget(1)),
+            Action::Yield | Action::Idle
+        ));
+    }
+    let (_, offset) = e.prefetch.store.entries[&b.key]
+        .replay
+        .expect("partial replay");
+    assert!((1..16).contains(&offset));
+    assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), None);
+    e.cancel_active();
+    assert!(e.prefetch.store.entries[&b.key].replay.is_none());
+    assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), Some(b.key));
+    e.set_forecast(Some(moving()));
+    let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+    assert_eq!(
+        drain(&mut e, q, |_, _, _, _| panic!(
+            "refetched after cancellation"
+        )),
+        vec![55.; 16]
+    );
+    assert_eq!(e.prefetch_stats().hit_bytes, 0);
+}
+
+#[test]
+fn tee_invalidates_completed_bytes_on_changed_foreground_validator() {
+    let mut e = tee_engine();
+    e.cfg.compressed_bytes = 32;
+    let b = block(0, 16);
+    let (q, id) = demand_share(&mut e, 0);
+    e.response_begin(id, &response(b.offset, 16, "v1")).unwrap();
+    e.ingest_bytes(id, &[33; 16]).unwrap();
+    e.fetch_end(id, Ok(()));
+    assert_eq!(
+        drain(&mut e, q, |_, _, _, _| panic!("duplicate GET")),
+        vec![33.; 16]
+    );
+    assert_eq!(e.prefetch.store.reserved, 16);
+    let (_, id) = demand_share(&mut e, 4);
+    assert!(
+        e.response_begin(id, &response(block(1, 16).offset, 16, "v2"))
+            .is_err()
+    );
+    assert_eq!(e.prefetch.store.reserved, 0);
+    assert!(!e.prefetch.store.entries.contains_key(&b.key));
+}
+
+#[test]
+fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
+    let mut e = tee_engine();
+    let (q, id) = demand_share(&mut e, 0);
+    let a = block(0, 16);
+    e.response_begin(id, &response(a.offset, 16, "v1")).unwrap();
+    e.ingest_bytes(id, &[33; 16]).unwrap();
+    e.fetch_end(id, Ok(()));
+    drain(&mut e, q, |_, _, _, _| panic!("duplicate GET"));
+    let q = submit(&mut e, Rect::new(0, 0, 8, 4));
+    let mut inflight = None;
+    for _ in 0..100 {
+        match e.poll(WorkBudget(1)) {
+            Action::Fetch {
+                id, offset, len, ..
+            } => {
+                inflight = Some((id, offset, len));
+                break;
+            }
+            Action::Yield | Action::Idle => {}
+            other => panic!("unexpected foreground action {other:?}"),
+        }
+    }
+    let (id, off, len) = inflight.expect("overlapping foreground GET");
+    assert!(e.prefetch.store.entries[&a.key].replay.is_some());
+    assert_eq!(off, block(1, 16).offset);
+    e.response_begin(id, &response(off, len as usize, "v2"))
+        .unwrap();
+    assert_eq!(e.active_query_id(), Some(q));
+    assert!(e.prefetch.store.entries.is_empty());
+    assert!(!e.blocks.contains_key(&a.key));
+    assert!(!e.has_fetch(id));
+    assert!(!e.sources.is_ready(SOURCE));
+}
+
+#[test]
+fn demotion_tee_replays_local_and_worker_owned_bodies_without_a_second_get() {
+    for workers in [0, 1] {
+        let mut e = tee_engine();
+        e.set_decode_pool(workers, 3 << 20, 64, 1, 2).unwrap();
+        let b = block(0, 16);
+        let mut gets = 0;
+        for visit in 0..2 {
+            let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+            if visit == 0 {
+                let action = loop {
+                    match e.poll(WorkBudget::UNLIMITED) {
+                        Action::Yield => continue,
+                        action => break action,
+                    }
+                };
+                gets += 1;
+                let meta = response(b.offset, 16, "v1");
+                let id = match action {
+                    Action::Fetch {
+                        class: FetchClass::Foreground,
+                        id,
+                        ..
+                    } => {
+                        assert_eq!(workers, 0);
+                        e.response_begin(id, &meta).unwrap();
+                        e.ingest_bytes(id, &[31; 16]).unwrap();
+                        id
+                    }
+                    Action::DecodeFetch {
+                        id,
+                        worker,
+                        epoch,
+                        desc,
+                        ..
+                    } => {
+                        assert_eq!(workers, 1);
+                        let share = rg_decode::FetchDescriptor::decode(&desc).unwrap().blocks[0];
+                        e.remote_response(id, &meta).unwrap();
+                        assert!(share.tee);
+                        assert!(e.remote_tee(
+                            worker,
+                            epoch,
+                            id,
+                            share.key,
+                            share.generation,
+                            0,
+                            &[31; 16]
+                        ));
+                        e.remote_progress(id, b.offset + 16).unwrap();
+                        assert!(
+                            e.ingest_rows(worker, epoch, share.key, share.generation, 0, &[31; 16])
+                                .unwrap()
+                        );
+                        assert!(
+                            e.remote_block_event(
+                                worker,
+                                epoch,
+                                share.key,
+                                share.generation,
+                                BlockEnd::Settled { rows: 4 }
+                            )
+                            .unwrap()
+                        );
+                        id
+                    }
+                    a => panic!("unexpected dispatch {a:?}"),
+                };
+                e.fetch_end(id, Ok(()));
+            }
+            assert_eq!(
+                drain(&mut e, q, |_, _, _, _| panic!("duplicate GET")),
+                [31.; 16]
+            );
+            assert_eq!(e.prefetch.store.reserved, 16);
+            assert!(e.prefetch.store.entries.contains_key(&b.key));
+        }
+        assert_eq!(gets, 1);
+    }
 }

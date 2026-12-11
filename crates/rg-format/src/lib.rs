@@ -1,21 +1,27 @@
 //! Sans-IO COG/TIFF metadata parsing (via `cogzilla-tiff`) and push-incremental
 //! `BlockDecoder` implementations with monotone row watermarks.
 
+mod block;
 mod codec;
+#[cfg(feature = "metadata")]
 mod cog;
 mod predictor;
 mod sink;
+#[cfg(feature = "metadata")]
 pub mod source;
 pub mod zarr;
+#[cfg(feature = "metadata")]
 pub use source::{BlockLocation, ObjectId, PlaneSel, SourceIndex};
 #[cfg(feature = "zarr")]
 pub use zarr::ZarrIndex;
 
+pub use block::{BlockSpec, SampleLayout};
 pub use codec::{
     JpegInfo, StreamBlockDecoder, jpeg_fits_worker, jpeg_sniff, splice_jpeg_tables,
     zstd_frame_window, zstd_scratch_bytes,
 };
-pub use cog::{BlockSpec, SampleLayout, SparseCogParser, block_byte_range, tile_block_index};
+#[cfg(feature = "metadata")]
+pub use cog::{SparseCogParser, block_byte_range, tile_block_index};
 pub use predictor::{undo_float_predictor, undo_horizontal_predictor};
 pub use sink::{DecodedBlock, SinkMode};
 
@@ -26,6 +32,7 @@ use thiserror::Error;
 pub use cogzilla_codec::{
     ByteOrder as TiffByteOrder, Compression as TiffCompression, Predictor as TiffPredictor,
 };
+#[cfg(feature = "metadata")]
 pub use cogzilla_tiff::{
     CogIndex as TiffIndex, IfdMeta as TiffIfdMeta, TileLocation as TiffTileLocation,
 };
@@ -34,6 +41,7 @@ pub use cogzilla_tiff::{
 pub enum FormatError {
     #[error("Zarr format error: {0}")]
     Zarr(&'static str),
+    #[cfg(feature = "metadata")]
     #[error("TIFF metadata error: {0}")]
     Tiff(#[from] cogzilla_tiff::TiffError),
     #[error("codec error: {0}")]

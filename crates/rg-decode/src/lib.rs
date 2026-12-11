@@ -90,6 +90,7 @@ struct Slot {
     desc: BlockDescriptor,
     body: Body,
     exported: u32,
+    stride: usize,
     end: Option<BlockEnd>,
     charge: usize,
 }
@@ -119,7 +120,7 @@ impl Slot {
         }
         match &mut self.body {
             Body::Codec(codec) => {
-                let n = codec.push_partial(input)?;
+                let n = codec.push_partial_chunk(input, last)?;
                 if codec.is_stopped() {
                     self.end = Some(BlockEnd::Stopped {
                         rows: codec.watermark(),
@@ -330,6 +331,7 @@ impl DecodeWorker {
                     desc: b,
                     body,
                     exported: 0,
+                    stride: b.spec.row_stride_bytes().expect("validated stride"),
                     end,
                     charge: bytes,
                 },
@@ -347,11 +349,10 @@ impl DecodeWorker {
             FetchOwner::Foreground,
             DrainPolicy::default(),
         );
-        let generations: BTreeMap<_, _> = slots.keys().copied().collect();
-        self.transport.insert(
-            desc.fetch,
-            fetch.with_generations(|key| generations[key]).issued(),
-        );
+        // Descriptor validation guarantees one slot generation for each block key.
+        let fetch = fetch
+            .with_generations(|&key| slots.range((key, 0)..=(key, u32::MAX)).next().unwrap().0.1);
+        self.transport.insert(desc.fetch, fetch.issued());
         self.requests.insert(
             desc.fetch,
             Request {
@@ -582,7 +583,7 @@ impl DecodeWorker {
                     ..
                 }
             );
-            let stride = s.desc.spec.row_stride_bytes().expect("validated stride");
+            let stride = s.stride;
             ((has_rows && slab_room >= stride) || (!has_rows && s.end.is_some()) || ready)
                 .then_some(id)
         })?;
@@ -636,7 +637,7 @@ impl DecodeWorker {
             });
         }
         let s = self.slots.get_mut(&id).unwrap();
-        let stride = s.desc.spec.row_stride_bytes().expect("validated stride");
+        let stride = s.stride;
         let count = (slab_room / stride).min((s.watermark() - s.exported) as usize) as u32;
         let rows = s.exported..s.exported + count;
         s.exported = rows.end;

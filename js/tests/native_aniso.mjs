@@ -29,49 +29,31 @@ export async function verifyAniso(base) {
     return [c * major, -s * minor, s * major, c * minor];
   };
 
-  // A regular manifest with four vertices and six indices per tile.
-  // Every quad uses the same global affine map, including its corner gutters.
-  // Vertices are 24 B: offset high.xy, offset low.xy, pixel.xy (rg_plan::MeshVertex).
-  const VERTEX_BYTES = 24, VERTEX_FLOATS = VERTEX_BYTES / 4;
+  // The affine scene spans the source. Each physical page occupies one pool layer.
   function manifest([a, b, c, d], side, [u, v]) {
-    const det = a * d - b * c, cols = size / side, count = cols * cols;
-    const vertexBase = 24 + 80 * count, indexBase = vertexBase + 4 * VERTEX_BYTES * count;
-    const bytes = new Uint8Array(indexBase + 12 * count), view = new DataView(bytes.buffer);
-    const word = (offset, value) => view.setUint32(offset, value, true);
-    word(0, count);
-    word(4, 1);
-    word(12, 1);
-    word(20, 4 * count);
-    for (let id = 0; id < count; id++) {
-      const p = 24 + id * 80, tx = id % cols, ty = Math.floor(id / cols);
-      word(p, id);
-      word(p + 8, tx);
-      word(p + 12, ty);
-      word(p + 16, side);
-      word(p + 20, side);
-      word(p + 40, id * 4);
-      word(p + 44, 4);
-      word(p + 48, id * 6);
-      word(p + 52, 6);
-      word(p + 76, 1);
-      const verts = new Float32Array(bytes.buffer, vertexBase + id * 4 * VERTEX_BYTES, 4 * VERTEX_FLOATS);
-      const xs = [], ys = [];
-      for (let k = 0; k < 4; k++) {
-        const x = (k % 2) * side, y = (k >> 1) * side;
-        const du = tx * side + x - u, dv = ty * side + y - v;
-        const wx = (d * du - b * dv) / det, wy = (a * dv - c * du) / det;
-        xs.push(wx);
-        ys.push(wy);
-        const hx = Math.fround(wx), hy = Math.fround(wy);
-        verts.set([hx, hy, wx - hx, wy - hy, x, y], k * VERTEX_FLOATS);
-      }
-      const box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-      box.forEach((n, i) => view.setFloat32(p + 56 + 4 * i, n, true));
-      new Uint16Array(bytes.buffer, indexBase + id * 12, 6).set([0, 1, 3, 0, 3, 2]);
+    const det = a * d - b * c, across = size / side, vertices = [], xs = [], ys = [];
+    for (let k = 0; k < 4; k++) {
+      const x = (k % 2) * size, y = (k >> 1) * size;
+      const dx = x - u, dy = y - v;
+      const wx = (d * dx - b * dy) / det, wy = (a * dy - c * dx) / det;
+      const hiX = Math.fround(wx), hiY = Math.fround(wy);
+      vertices.push(hiX, hiY, wx - hiX, wy - hiY, x, y);
+      xs.push(wx);
+      ys.push(wy);
     }
-    return bytes;
+    const commands = [[V4.POOL, Math.log2(side), across ** 2, 1, 1], [V4.WIN, 0, 0, 0, 0]];
+    for (let y = 0; y < across; y++) {
+      for (let x = 0; x < across; x++) commands.push([V4.MAP, 0, x, y, y * across + x]);
+    }
+    const scene = {
+      index: 0, group: 0, key: 1, size: [size, size], cells: 1, origin: [0, 0],
+      bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
+      vertices, indices: [0, 1, 3, 0, 3, 2],
+      levels: [{ ifd: 0, dims: [size, size], tile: [side, side], scale: [1, 1],
+        phase: [0, 0], anchor: [0, 0], window: 0 }],
+    };
+    return encodeV4({ seq: 1, flags: V4.FLAG_ROW_STREAMING, commands, scene });
   }
-
   // The five competition fixtures use the same 12x12 screen-space midpoint
   // reference and 10-source-texel exterior margin as anisotropy_bench.mjs.
   const tau = 2 * Math.PI;
@@ -131,17 +113,16 @@ export async function verifyAniso(base) {
     // RGBA8 cannot represent NaN. For stress cases, flag a non-finite scalar
     // before the production shader turns it into an integer palette index.
     const shaderSource = gl.shaderSource;
-    let probes = 0, textureBytes = 0, renderer;
+    let textureBytes = 0, renderer;
     try {
       if (finiteProbe) {
         gl.shaderSource = function (shader, source) {
-          const marker = "int index =";
+          const marker = "vec4 c = lutColor(rampIndex(value));";
           if (source.includes(marker)) {
-            source = source.replace(
+            source = source.replace("out vec4 color;", "uniform bool u_testNonFinite;\nout vec4 color;").replace(
               marker,
-              "if (isnan(value) || isinf(value)) { color = vec4(1,0,1,1); return; }\n  " + marker,
+              "if (u_testNonFinite || isnan(value) || isinf(value)) { color = vec4(1,0,1,1); return; }\n  " + marker,
             );
-            probes++;
           }
           shaderSource.call(gl, shader, source);
         };
@@ -151,50 +132,38 @@ export async function verifyAniso(base) {
         textureBytes += w * h * 4;
         return texture(format, w, h);
       });
-    } finally {
-      if (finiteProbe) gl.shaderSource = shaderSource;
-    }
-    try {
-      assert(!finiteProbe || probes === 1, "finite-value probe was not installed");
+
       renderer.layer("test", "b0");
       renderer.style(0, 255, filtered, lut);
-      const raw = manifest(J, side, focus);
-      const v3 = new Uint8Array(12 + raw.byteLength);
-      const v3dv = new DataView(v3.buffer);
-      v3dv.setUint32(0, 0x52474d33, true);
-      v3dv.setUint32(4, 1, true);
-      v3dv.setUint32(8, 0, true);
-      v3.set(raw, 12);
-      renderer.manifest(v3);
-      for (const t of renderer.visible) {
-        const rows = Math.max(0, Math.min(side, ready - t.ty * side));
+      renderer.manifest(manifest(J, side, focus));
+      const across = size / side;
+      for (let id = 0; id < across * across; id++) {
+        const tx = id % across, ty = Math.floor(id / across);
+        const rows = Math.max(0, Math.min(side, ready - ty * side));
         if (!rows) continue;
         const strip = new Uint32Array(rows * side);
         for (let y = 0; y < rows; y++) {
           for (let x = 0; x < side; x++) {
-            const i = 2 * ((y + t.ty * side) * size + t.tx * side + x);
+            const i = 2 * ((y + ty * side) * size + tx * side + x);
             strip[y * side + x] = word(data[i], data[i + 1]);
           }
         }
-        const id = t.ty * (size / side) + t.tx;
-        renderer.upload([0, id, 0, t.tx, t.ty, 0, rows, side, side, 3], strip);
+        renderer.upload([0, id, 0, tx, ty, 0, rows, side, side, 3], strip);
         if (poison !== undefined && rows < side) {
           const tail = new Uint32Array(side * (side - rows)).fill(word(poison, true));
-          gl.bindTexture(gl.TEXTURE_2D, t.tex);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, rows + 1, side, side - rows, gl.RED_INTEGER, gl.UNSIGNED_INT, tail);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, renderer.pool.tex);
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, rows, id, side, side - rows, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, tail);
         }
       }
       if (ready === size) renderer.commit();
-      const tileBytes = renderer.visible.length * 4 * (side + 2) ** 2;
-      const overheadPct = 100 * (textureBytes - lut.byteLength - tileBytes) / tileBytes;
-      // The scene's merged geometry: every tile's four vertices and six 16-bit indices.
-      assert(
-        overheadPct === 0 && renderer.bytes === tileBytes + (4 * VERTEX_BYTES + 6 * 2) * renderer.visible.length,
-        `unexpected allocation: ${textureBytes} texture bytes, ${renderer.bytes} resident bytes`,
-      );
+      const texelBytes = 4 * size * size, tableBytes = 16, meshBytes = 4 * 24 + 6 * 2;
+      const overheadPct = 100 * (renderer.bytes - tableBytes - meshBytes - texelBytes) / texelBytes;
+      assert(textureBytes === lut.byteLength && overheadPct === 0, "paged storage mismatch " + renderer.bytes);
       const bounds = [offset - half, offset - half, offset + half, offset + half];
       const draw = () => renderer.draw(bounds, size, size, false);
       draw();
+      assert(!finiteProbe || gl.getUniformLocation(renderer.dataPass().p, "u_testNonFinite") !== null,
+        "active scalar program is missing the finite-value probe");
       const pixels = new Uint8Array(4 * size * size);
       gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       if (finiteProbe) {
@@ -219,7 +188,8 @@ export async function verifyAniso(base) {
       }
       return { pixels, overheadPct, drawMs };
     } finally {
-      renderer.dispose();
+      if (finiteProbe) gl.shaderSource = shaderSource;
+      renderer?.dispose();
       checkGL("render/readback/dispose");
     }
   }
@@ -296,7 +266,7 @@ export async function verifyAniso(base) {
       }
     }
     assert(samples > 0, "empty valid-pixel control");
-    assert(!dilation && !erosion, `nodata dilation=${dilation}, erosion=${erosion}`);
+    assert(!dilation && !erosion, `J=${J} nodata dilation=${dilation}, erosion=${erosion}`);
     const rmse = Math.sqrt(sq / samples), baseRMSE = Math.sqrt(baseSq / samples);
     const db = (error) => error ? 20 * Math.log10(255 / error) : null; // null = exact
     return {
@@ -439,6 +409,9 @@ if (typeof process !== "undefined" && import.meta.url === new URL("file://" + pr
     });
     const page = await browser.newPage();
     await page.goto(base + "/host/expr.js");
+    const { V4, encodeV4 } = await import("./paged_harness.mjs");
+    await page.evaluate((constants) => { window.V4 = constants; }, V4);
+    await page.addScriptTag({ content: "window.encodeV4 = " + encodeV4.toString() });
     console.log(JSON.stringify(await page.evaluate(verifyAniso, base), null, 2));
   } catch (e) {
     console.error(JSON.stringify({ error: e.message }));

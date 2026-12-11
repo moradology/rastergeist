@@ -8,13 +8,13 @@ for tool in wasm-opt twiggy; do
   command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool (cargo install twiggy; brew install binaryen)" >&2; exit 1; }
 done
 
-CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build -p rg-wasm --target wasm32-unknown-unknown --release \
+CARGO_PROFILE_WASM_RELEASE_STRIP=none \
+  cargo build --locked -p rg-wasm --target wasm32-unknown-unknown --profile wasm-release \
   --target-dir "${RG_SIZE_TARGET_DIR:-target/wasm-size}"
 
-SRC="${RG_SIZE_TARGET_DIR:-target/wasm-size}/wasm32-unknown-unknown/release/rg_wasm.wasm"
+SRC="${RG_SIZE_TARGET_DIR:-target/wasm-size}/wasm32-unknown-unknown/wasm-release/rg_wasm.wasm"
 OUT="${SRC%.wasm}.opt.wasm"
-wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int \
+wasm-opt -O3 --one-caller-inline-max-function-size=256 --merge-similar-functions --code-folding --duplicate-function-elimination --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int \
   --enable-sign-ext --enable-mutable-globals -g "$SRC" -o "$OUT"
 
 echo "rg_wasm.wasm (opt, with names): raw $(wc -c < "$OUT") bytes | gzip-9 $(gzip -9nc "$OUT" | wc -c) bytes"
