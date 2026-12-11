@@ -21,6 +21,13 @@ import { V4_FORMATS, V4_COMMIT, V4_EVICT, V4_MAP, V4_UNMAP, V4_WIN, V4_WIN_FREE 
 export const PT_READY_SHIFT = 15, PT_VALID = 1 << 24;
 /** Texture units of the paged passes (gl.TEXTURE0..2): the pool, the colour ramp and the page table. */
 export const POOL_UNIT = 0, LUT_UNIT = 1, PAGE_TABLE_UNIT = 2;
+/** Outcome of a direct bitmap upload into the RGBA8 page pool. */
+export const UPLOAD_STATUS = Object.freeze({
+  WRITTEN: "written",
+  SKIPPED: "skipped",
+  FALLBACK: "fallback",
+  CONTEXT_LOST: "context_lost",
+});
 
 /** Decode a POOL command's words into the pool and page-table geometry. */
 export function poolGeometry([op, a, layers, c, rows]) {
@@ -464,12 +471,12 @@ export class PagePool {
 
   uploadBitmap(ifd, tx, ty, w, h, bitmap, group, available) {
     const gl = this.gl;
-    if (gl.isContextLost?.()) return null;
+    if (gl.isContextLost?.()) return UPLOAD_STATUS.CONTEXT_LOST;
     for (let i = 0; i < 16 && gl.getError() !== gl.NO_ERROR; i++) {}
     const saved = this._saveBitmapState();
     let staged = false;
     try {
-      return this.upload(ifd, tx, ty, 0, h, w, h, null, group, (dx, dy, layer, sx, sy, width, height) => {
+      const result = this.upload(ifd, tx, ty, 0, h, w, h, null, group, (dx, dy, layer, sx, sy, width, height) => {
         if (!sx && !sy && width === bitmap.width && height === bitmap.height) {
           gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, width, height, 1, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
           return;
@@ -480,9 +487,11 @@ export class PagePool {
         }
         gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, sx, sy, width, height);
       });
+      if (result === UPLOAD_STATUS.CONTEXT_LOST) return UPLOAD_STATUS.CONTEXT_LOST;
+      return result ? UPLOAD_STATUS.WRITTEN : UPLOAD_STATUS.SKIPPED;
     } catch {
       this.releaseBitmap();
-      return null;
+      return gl.isContextLost?.() ? UPLOAD_STATUS.CONTEXT_LOST : UPLOAD_STATUS.FALLBACK;
     } finally {
       this._restoreBitmapState(saved);
     }
@@ -538,7 +547,7 @@ export class PagePool {
             const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
             const [cellX, cellY, layer] = slotOrigin(g, slot);
             if (!wrote) {
-              priorAlignment = g.poolId || alignment < 4 ? gl.getParameter(gl.UNPACK_ALIGNMENT) : null;
+              priorAlignment = gl.getParameter(gl.UNPACK_ALIGNMENT);
               if (!copy) {
                 priorRowLength = gl.getParameter(gl.UNPACK_ROW_LENGTH) ?? 0;
                 prevUnpackBuf = gl.PIXEL_UNPACK_BUFFER !== undefined ? gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) : null;
@@ -548,7 +557,7 @@ export class PagePool {
               // The segment's rows are `w` texels apart in the strip. Its first texel is the
               // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
               // image height, so no skip state is used at all.
-              if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
+              if (priorAlignment != null && priorAlignment !== alignment) gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
               if (!copy) {
                 if (prevUnpackBuf) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
                 gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
@@ -579,7 +588,7 @@ export class PagePool {
       }
     } finally {
       if (wrote) {
-        if (priorAlignment !== null) gl.pixelStorei(gl.UNPACK_ALIGNMENT, priorAlignment);
+        if (priorAlignment != null && priorAlignment !== alignment) gl.pixelStorei(gl.UNPACK_ALIGNMENT, priorAlignment);
         if (!copy) {
           gl.pixelStorei(gl.UNPACK_ROW_LENGTH, priorRowLength);
           if (prevUnpackBuf) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, prevUnpackBuf);
@@ -588,7 +597,7 @@ export class PagePool {
       }
     }
     if (pending) {
-      if (gl.isContextLost?.()) return null;
+      if (gl.isContextLost?.()) return UPLOAD_STATUS.CONTEXT_LOST;
       if (gl.getError() !== gl.NO_ERROR) throw Error("RGBA bitmap page copy failed");
       this.prefix.set(tileKey, end);
       for (const [page, slot] of pending) advance(page, slot);

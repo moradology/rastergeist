@@ -5,7 +5,7 @@
 
 import { NativeRenderer } from "./gl_native.js";
 import { networkSample, timingTracker, responseHeaders } from "./fetch_timing.mjs";
-import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES } from "./gl_native.js";
+import { createTexture, GpuAllocationError, linkProgram, GpuLedger, PAN_TELEMETRY_IDLE, RENDERER_BYTES, UPLOAD_STATUS } from "./gl_native.js";
 import { RelayForwarder } from "./relay.js";
 import {
   DEFAULT_HEADER_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SLICE_MS, DEFAULT_WATCHDOG_MS,
@@ -26,6 +26,12 @@ const INGEST_SLAB_BYTES = 65536;
 // keeps no copy, so it can never disagree with what the engine accepts.
 let limits = null;
 const NATIVE_TYPES = ["nativeTiles3857", "nativeMosaic3857"];
+
+function queryKind(msg) {
+  if (!NATIVE_TYPES.includes(msg.type)) return "patches";
+  if (msg.type === "nativeMosaic3857") return msg.composite != null ? "composite" : "mosaic";
+  return "single";
+}
 
 // Normalize `scenes` (bottom first): each is { url, band?, revision?, bounds3857? } or
 // { inputs: [{ url, band?, revision? }], bounds3857? }. Scalar expressions only.
@@ -280,13 +286,23 @@ function setRenderer(next) {
   rendererMode = next === null ? "none" : relay ? "relay" : "local";
 }
 // What a replay (visibility, context restore, relay resync, filter refresh, planner fallback)
-// re-submits: an immutable `{ msg, epoch }`. `epoch` numbers the host's submit (a replay or a
-// restyle keeps it); every change of `msg` (a restyle, a fallback's patch query) makes a new
-// token, so a stale async continuation compares epochs and can never act on a newer submit.
+// re-submits: an immutable `{ msg, epoch, kind, planned }`. `epoch` numbers the host's submit
+// (a replay or a restyle keeps it); `planned` snapshots `{ kind, bilinear, lutOpaque }` at the
+// moment Rust plans the query so `needsReplan` compares against the planned state idempotently.
 let replayToken = null;
 let submitEpoch = 0;
+let replanTimer = null;
+function clearReplanTimer() {
+  if (replanTimer !== null) {
+    clearTimeout(replanTimer);
+    replanTimer = null;
+  }
+}
 function amendReplay(patch) {
-  if (replayToken) replayToken = Object.freeze({ msg: { ...replayToken.msg, ...patch }, epoch: replayToken.epoch });
+  if (replayToken) {
+    const msg = { ...replayToken.msg, ...patch };
+    replayToken = Object.freeze({ ...replayToken, msg, kind: queryKind(msg) });
+  }
 }
 // Run `fn` on a later macrotask: never start a run (and its synchronous first pump) inside the
 // pump of the run it replaces.
@@ -978,10 +994,10 @@ async function externalDecode(rec) {
         const desc = abi.bitmapTile(run.qid, rec);
         if (!desc) return false;
         const start = performance.now();
-        const wrote = native.uploadBitmap(desc, bitmap);
-        if (wrote === null || gl?.isContextLost?.()) return false;
+        const status = native.uploadBitmap(desc, bitmap);
+        if ((status !== UPLOAD_STATUS.WRITTEN && status !== UPLOAD_STATUS.SKIPPED) || gl?.isContextLost?.()) return false;
         if (!abi.bitmapTile(run.qid, rec, true)) throw Error("Bitmap target changed during upload");
-        if (wrote) {
+        if (status === UPLOAD_STATUS.WRITTEN) {
           const work = performance.now() - start;
           slice.charge(work);
           run.bitmapUploaded(desc, work);
@@ -1078,45 +1094,92 @@ function isLutOpaque(lut) {
   return true;
 }
 
-function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
-  {
-    if (rgbIrBytes) {
-      native.lutAlphaOpaque = true;
-      native.lutOpaque = true;
-      native.style(vmin, vmax, resample === 1, null, false);
-      requestDraw();
-      return;
+function resolveStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
+  if (rgbIrBytes) {
+    return {
+      rgb: true,
+      vmin,
+      vmax,
+      bilinear: resample === 1,
+      discrete: false,
+      lut: null,
+      rampKind: undefined,
+      lutOpaque: true,
+    };
+  }
+  if (paletteBytes !== null && paletteBytes !== undefined) {
+    if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
+      throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
     }
-    if (paletteBytes !== null && paletteBytes !== undefined) {
-      if (!(paletteBytes instanceof Uint8Array) || paletteBytes.byteLength !== 1024) {
-        throw Error("Custom paletteBytes must be a 1024-byte Uint8Array");
-      }
-    }
-    const hasCustom = paletteBytes instanceof Uint8Array;
-    const isDiscrete = discrete !== null && discrete !== undefined
-      ? Boolean(discrete)
-      : (hasCustom || rampKind === 4 || rampKind === 5 || rampKind === 6);
-    let lut = null;
-    if (hasCustom) {
-      lut = paletteBytes;
-      native.rampKind = -1;
-    } else if (rampKind !== native.rampKind) {
+  }
+  const hasCustom = paletteBytes instanceof Uint8Array;
+  const isDiscrete = discrete !== null && discrete !== undefined
+    ? Boolean(discrete)
+    : (hasCustom || rampKind === 4 || rampKind === 5 || rampKind === 6);
+  let lut = null;
+  let nextRampKind = native?.rampKind;
+  if (hasCustom) {
+    lut = paletteBytes;
+    nextRampKind = -1;
+  } else if (rampKind !== native?.rampKind) {
+    if (abi) {
       lut = abi.rampLut(rampKind);
       if (!lut) throw Error("Invalid native color ramp");
-      native.rampKind = rampKind;
+    } else if (!Number.isInteger(rampKind) || rampKind < 0 || rampKind > 5) {
+      throw Error("Invalid native color ramp");
     }
-    if (lut) {
-      native.lutAlphaOpaque = isLutOpaque(lut);
-      // Sample 64 LUT entries for the HUD sparkline, one per 1/64 of the stretch.
-      rampColors = Array.from({ length: 64 }, (_, i) => {
-        const offset = 4 * (4 * i + 2);
-        return `rgb(${lut[offset]} ${lut[offset + 1]} ${lut[offset + 2]})`;
-      });
-    }
-    native.lutOpaque = !isDiscrete && (native.lutAlphaOpaque ?? true);
-    native.style(vmin, vmax, resample === 1 && !isDiscrete, lut, isDiscrete);
-    requestDraw();
+    nextRampKind = rampKind;
   }
+  const lutAlphaOpaque = lut ? isLutOpaque(lut) : (native?.lutAlphaOpaque ?? true);
+  return {
+    rgb: false,
+    vmin,
+    vmax,
+    bilinear: resample === 1 && !isDiscrete,
+    discrete: isDiscrete,
+    lut,
+    rampKind: nextRampKind,
+    lutAlphaOpaque,
+    lutOpaque: !isDiscrete && lutAlphaOpaque,
+  };
+}
+
+function applyStyle(resolved) {
+  if (resolved.rgb) {
+    // lutAlphaOpaque is strictly a property of the uploaded LUT texture, which RGB never modifies.
+    native.lutOpaque = true;
+    native.style(resolved.vmin, resolved.vmax, resolved.bilinear, null, false);
+    requestDraw();
+    return;
+  }
+  if (resolved.lut) {
+    native.rampKind = resolved.rampKind;
+    native.lutAlphaOpaque = resolved.lutAlphaOpaque;
+    // Sample 64 LUT entries for the HUD sparkline, one per 1/64 of the stretch.
+    rampColors = Array.from({ length: 64 }, (_, i) => {
+      const offset = 4 * (4 * i + 2);
+      return `rgb(${resolved.lut[offset]} ${resolved.lut[offset + 1]} ${resolved.lut[offset + 2]})`;
+    });
+  }
+  native.lutOpaque = resolved.lutOpaque;
+  native.style(resolved.vmin, resolved.vmax, resolved.bilinear, resolved.lut, resolved.discrete);
+  requestDraw();
+}
+
+function updateStyle(styleMsg) {
+  applyStyle(resolveStyle(styleMsg));
+}
+
+function needsReplan(planned, desired) {
+  if (!planned || planned.kind === "composite" || planned.kind === "patches" || !pagedActive()) {
+    return { replan: false, filterUpgrade: false };
+  }
+  const mosaic = planned.kind === "mosaic";
+  const filterUpgrade = mosaic && current.filter === "nearestPending" && desired.bilinear;
+  const needsPages = !mosaic || !isLocal() || (native?.pagedScenes?.some(scene => scene.levels.length > 1) ?? false);
+  const lutExposed = mosaic && planned.lutOpaque === true && desired.lutOpaque === false;
+  const filterChanged = desired.bilinear !== planned.bilinear && (filterUpgrade || needsPages);
+  return { replan: filterChanged || lutExposed, filterUpgrade };
 }
 
 // The completed query whose sketch re-binning/summary can be read (set by `done`).
@@ -1352,12 +1415,16 @@ async function submit(msg, { camera = null, filterUpgrade = false, resubmit = fa
       msg = {...msg, composite: msg.composite ?? {op: 0}, sceneValues, sceneKeys};
     }
   }
+  const kind = queryKind(msg);
   if (resubmit && replayToken) {
     // A replay of the current submit keeps its epoch (and its token, if nothing changed).
-    if (replayToken.msg !== msg) replayToken = Object.freeze({ msg, epoch: replayToken.epoch });
+    if (replayToken.msg !== msg || replayToken.kind !== kind) {
+      replayToken = Object.freeze({ ...replayToken, msg, kind });
+    }
   } else {
+    clearReplanTimer();
     movedCamera = null;
-    replayToken = Object.freeze({ msg, epoch: ++submitEpoch });
+    replayToken = Object.freeze({ msg, epoch: ++submitEpoch, kind, planned: null });
   }
   const { epoch: submitted } = replayToken;
   const stale = (gen) => replayToken?.epoch !== submitted || gen !== generation || relay?.suspended;
@@ -1579,7 +1646,10 @@ self.onmessage = async (ev) => {
         abi.attachBlockStats(source, msg.bytes);
       }
     } catch (e) {
-      self.postMessage({ type: "error", message: e?.message ?? String(e) });
+      self.postMessage({
+        type: msg.type === "installHeaderPack" ? "packError" : "statsError",
+        message: e?.message ?? String(e),
+      });
     }
     return;
   }
@@ -1742,6 +1812,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "cancel") {
     // Retire first: an unfinished filter upgrade restores the host's latest style as it ends.
     retire("abort");
+    clearReplanTimer();
     replayToken = null;
     if (msg.clear) {
       // Blank the display and labels but keep resident tiles: the next
@@ -1790,20 +1861,29 @@ self.onmessage = async (ev) => {
     const reply = (applied, extra) => self.postMessage({ type: "nativeStyled", applied, seq: msg.seq,
       qid: submittedQid, viewportId: replayToken?.msg.viewportId, ...extra });
     if (!NATIVE_TYPES.includes(replayToken?.msg.type)) return reply(false);
-    amendReplay({
+    const patch = {
       ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "paletteBytes") ? { paletteBytes: null } : null),
       ...(Object.hasOwn(msg.style, "rampKind") && !Object.hasOwn(msg.style, "discrete") ? { discrete: null } : null),
       ...msg.style,
-    });
-    const previousFilter = native?.bilinear;
-    const previousLutOpaque = native?.lutOpaque !== false;
+    };
+    const candidate = { ...replayToken.msg, ...patch };
+    let resolved;
+    try {
+      resolved = resolveStyle(candidate);
+    } catch (error) {
+      reply(false);
+      throw error;
+    }
+    amendReplay(patch);
     let drawn = { bins: null, rampColors, styleMs: 0, rows: 0, uploads: 0, gets: 0 };
     if (native && surface.name === "active" && nativeMode) {
       try {
         const before = liveCounters(), {httpGets, stripUploads} = totals;
         const start = performance.now();
         // An upgrading replacement keeps sampling nearest until its donors have arrived.
-        updateStyle(current.live && current.filter === "upgrading" ? {...replayToken.msg, resample:0} : replayToken.msg);
+        applyStyle(current.live && current.filter === "upgrading"
+          ? { ...resolved, bilinear: false }
+          : resolved);
         const bins = current.state === "done" && current.sketch ? sketchBins(replayToken.msg) : null;
         const styleMs = performance.now() - start;
         drawn = { bins, rampColors, styleMs, rows: liveCounters().rows - before.rows,
@@ -1814,20 +1894,23 @@ self.onmessage = async (ev) => {
       }
     }
     reply(true, drawn);
-    if (replayToken.msg.composite?.op) return;
-    // Nearest and continuous select different mip intervals. Keep the current
-    // pages while Rust plans any newly needed pages for the same viewport.
-    const mosaic = replayToken.msg.type === "nativeMosaic3857";
-    const filterUpgrade = mosaic && current.filter === "nearestPending" && native?.bilinear;
-    const needsPages = !mosaic || !isLocal() || native.pagedScenes.some(scene => scene.levels.length > 1);
-    const lutExposed = mosaic && previousLutOpaque && native?.lutOpaque === false;
-    if (((previousFilter !== native?.bilinear && (filterUpgrade || needsPages)) || lutExposed) && pagedActive()) {
-      const token = replayToken;
-      if (filterUpgrade) updateStyle({...token.msg, resample: 0});
-      setTimeout(() => {
-        if (replayToken !== token || surface.name !== "active") return;
-        void submit({...token.msg, coldReload: false, forceReplay: false},
-          {camera: replayCamera(), filterUpgrade, resubmit: true});
+    const plan = needsReplan(replayToken.planned, resolved);
+    if (plan.replan) {
+      const epoch = replayToken.epoch;
+      if (plan.filterUpgrade && native && surface.name === "active" && nativeMode) {
+        applyStyle({ ...resolved, lut: null, bilinear: false });
+      }
+      clearReplanTimer();
+      replanTimer = setTimeout(() => {
+        replanTimer = null;
+        if (replayToken?.epoch !== epoch || surface.name !== "active") return;
+        const latest = replayToken.msg;
+        let desired;
+        try { desired = resolveStyle(latest); } catch { return; }
+        const check = needsReplan(replayToken.planned, desired);
+        if (!check.replan) return;
+        void submit({ ...latest, coldReload: false, forceReplay: false },
+          { camera: replayCamera(), filterUpgrade: check.filterUpgrade, resubmit: true });
       }, 0);
     }
     return;
@@ -1856,6 +1939,14 @@ self.onmessage = async (ev) => {
   }
   if (testHooks && msg.type === "rendererState") {
     self.postMessage({ type: "rendererState", mode: rendererMode, bilinear: native?.bilinear ?? null,
+      lutOpaque: native?.lutOpaque ?? null, lutAlphaOpaque: native?.lutAlphaOpaque ?? null,
+      planned: replayToken?.planned ?? null,
+      replayStyle: replayToken ? {
+        rampKind: replayToken.msg.rampKind,
+        paletteBytes: replayToken.msg.paletteBytes?.byteLength ?? null,
+        discrete: replayToken.msg.discrete ?? null,
+        resample: replayToken.msg.resample ?? null,
+      } : null,
       filter: current.filter, live: current.live, retiring: current.retiring,
       installedRevision: display.installedRevision, presentedRevision: display.presentedRevision,
       inspectable: display.inspectable });
@@ -2171,6 +2262,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   wasmCpuMs = 0;
 
   const projection = pagedActive() ? msg.projection : null;
+  const planned = Object.freeze({
+    kind: queryKind(msg),
+    bilinear: Boolean(native?.bilinear),
+    lutOpaque: native ? native.lutOpaque !== false : true,
+  });
   let qid = 0;
   if (isRgb) {
     qid = mosaic ? abi.submit("nativeMosaicRgb", {
@@ -2232,6 +2328,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   }
 
   submittedQid = qid;
+  if (replayToken) replayToken = Object.freeze({ ...replayToken, planned });
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
   if (mosaic && !msg.composite) {
     run.filter = filterUpgrade ? "upgrading" : native.bilinear ? "exact" : "nearestPending";

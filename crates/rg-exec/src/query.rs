@@ -1335,6 +1335,22 @@ impl Engine {
                 break;
             }
             if net_needed > self.arena.free() && !self.evict_for(net_needed, order_idx, &all_deps) {
+                let no_progress = self.fetches.is_empty()
+                    && self.unreleased_frags.is_empty()
+                    && self.planned_ranges.is_empty()
+                    && self.pending_actions.is_empty()
+                    && self
+                        .query
+                        .as_ref()
+                        .and_then(|q| q.phase.run())
+                        .is_some_and(|run| !run.units.has_ready() && run.units.none_live());
+                if no_progress {
+                    return Err(PlanError::BudgetInfeasible {
+                        needed: self.arena.used().saturating_add(net_needed),
+                        budget: self.arena.budget(),
+                    }
+                    .into());
+                }
                 break;
             }
             for &key in &missing {

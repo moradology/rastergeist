@@ -8,7 +8,7 @@ import {
   V4_FLAG_COMPOSITE, ManifestSequenceError, manifestVersion, poolCommand, poolCommands,
 } from "./gl/manifest_codec.js";
 import { PagedView, initPagedPass } from "./gl/paged_view.js";
-import { pageTableBytes, poolBytes, poolGeometry } from "./gl/page_pool.js";
+import { UPLOAD_STATUS, pageTableBytes, poolBytes, poolGeometry } from "./gl/page_pool.js";
 import {
   decodeR32ui, meshFromVertices, meshPixel,
 } from "./gl/coverage.js";
@@ -22,7 +22,7 @@ import {
 export {
   COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, INSTANCE_BUFFER_BYTES, MAX_LEVELS, MESH_OVERLAY_FS, ManifestSequenceError,
   PAGED_ADDRESSING_GLSL, PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAN_TELEMETRY_IDLE,
-  TILE_INPUTS_GLSL, createTexture, decodeR32ui, initPagedPass, linkProgram, manifestVersion, meshFromVertices, meshPixel,
+  TILE_INPUTS_GLSL, UPLOAD_STATUS, createTexture, decodeR32ui, initPagedPass, linkProgram, manifestVersion, meshFromVertices, meshPixel,
   pageTableBytes, poolBytes, poolCommand, poolCommands, poolGeometry, program, sceneGeometryBytes,
 };
 
@@ -197,11 +197,18 @@ export class NativeRenderer {
   syncDrawable() {
     if (!this.ownsDrawable) return;
     const bytes = (this.gl.canvas?.width || 0) * (this.gl.canvas?.height || 0) * 8;
-    if (bytes !== this.drawableBytes) this.account(bytes - (this.drawableBytes ?? 0));
+    const delta = bytes - (this.drawableBytes ?? 0);
     this.drawableBytes = bytes;
+    this.accountFixed(delta);
   }
 
   account(delta) { (this.ledger ??= new GpuLedger()).account(delta); }
+  /** Account non-tile GPU bytes (drawable, pan ring, staging, claim target, raw ring) and notify the host. */
+  accountFixed(delta) {
+    if (!delta) return;
+    this.account(delta);
+    this.fixedChanged?.();
+  }
   /** Account bytes Rust's ledger charges to tiles (see `bytes`). */
   accountTiles(delta) {
     this.bytes += delta;
@@ -275,7 +282,7 @@ export class NativeRenderer {
     if (this.viewportPass) this.gl.deleteProgram(this.viewportPass.p);
     this.viewportPass = null;
     if (this.rawPass) {
-      this.account(-this.rawPass.ring.size);
+      this.accountFixed(-this.rawPass.ring.size);
       this.rawPass.dispose();
       this.rawPass = null;
     }
@@ -319,11 +326,10 @@ export class NativeRenderer {
     gl.activeTexture(gl.TEXTURE0);
     const tex = createTexture(gl,gl.R32UI,width,height);
     this.viewportComposite = {bounds:[...bounds],width,height,tex,bytes};
-    this.account(bytes);
     this.sceneKeys = null;
     this.installedLayer = this.layerKey();
     this.stale = false;
-    this.fixedChanged?.();
+    this.accountFixed(bytes);
   }
 
   uploadCompositePatch([x,y,w,h], words) {
@@ -337,9 +343,9 @@ export class NativeRenderer {
     if (!this.viewportComposite) return;
     if (this.viewportComposite.readFbo) this.gl.deleteFramebuffer(this.viewportComposite.readFbo);
     this.gl.deleteTexture(this.viewportComposite.tex);
-    this.account(-this.viewportComposite.bytes);
+    const bytes = this.viewportComposite.bytes;
     this.viewportComposite = null;
-    this.fixedChanged?.();
+    this.accountFixed(-bytes);
   }
 
   drawComposite(matrix, center, opacity) {
@@ -410,11 +416,11 @@ void main() {
 
   // V4 samples across neighbouring virtual pages directly; there are no gutter
   // texels. The same FBO transfer copies each intersection into its array layer.
-  // null requests byte fallback; false means the mapped pages were already ready.
+  // Returns UPLOAD_STATUS (WRITTEN, SKIPPED, FALLBACK, or CONTEXT_LOST).
   uploadBitmap(desc, bitmap) {
     const [, , ifd, tx, ty, start, count, w, h, format, group] = desc;
     if (!this.isRgba || this.gpuLayer || !this.pool?.geometry?.rgba || format !== 0 ||
-        start !== 0 || count !== h || bitmap.width < w || bitmap.height < h) return null;
+        start !== 0 || count !== h || bitmap.width < w || bitmap.height < h) return UPLOAD_STATUS.FALLBACK;
     return this.pool.uploadBitmap(ifd, tx, ty, w, h, bitmap, group, this.byteCap - this.gpuBytes);
   }
   upload(desc, values) { return this._uploadPaged(desc, values); }
@@ -534,8 +540,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
         throw Error("Incomplete standalone mosaic claim target");
       }
       target.bytes = bytes;
-      this.account(bytes);
-      this.fixedChanged?.();
+      this.accountFixed(bytes);
       return target;
     } catch (error) {
       this.releaseDirectClaimTarget();
@@ -553,9 +558,8 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     gl.deleteFramebuffer(target.fbo);
     gl.deleteRenderbuffer(target.stencil);
     gl.deleteTexture(target.tex);
-    this.account(-target.bytes);
     this.directClaim = null;
-    this.fixedChanged?.();
+    this.accountFixed(-target.bytes);
   }
 
   // Shade directly into the bound framebuffer.

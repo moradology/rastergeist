@@ -84,6 +84,24 @@ describe("RastergeistClient lifecycle", () => {
     client.dispose();
   });
 
+  test("packError and statsError emit scoped events without killing init or clearing dedup key", async () => {
+    const { client, worker } = makeClient();
+    const events = [];
+    for (const event of ["packError", "statsError", "error"]) client.on(event, m => events.push(m));
+    const initPromise = client.init(new MockHtmlCanvas());
+    worker.emit({ type: "packError", message: "bad pack" });
+    worker.emit({ type: "statsError", message: "bad stats" });
+    assert.equal(client.failed, false, "packError/statsError before ready must not fail init()");
+    worker.emit({ type: "ready", renderer: "webgl2" });
+    await initPromise;
+    assert.equal(client.requestRender(BASE).status, "submitted");
+    worker.emit({ type: "packError", message: "bad pack 2" });
+    worker.emit({ type: "statsError", message: "bad stats 2" });
+    assert.equal(client.requestRender(BASE).status, "deduped", "packError/statsError must not clear dedup key");
+    assert.deepEqual(events.map(e => e.type), ["packError", "statsError", "packError", "statsError"]);
+    client.dispose();
+  });
+
   test("init with HTMLCanvasElement transfers control and resolves on ready", async () => {
     const { client, worker } = makeClient({ testHooks: true });
     const canvas = new MockHtmlCanvas();

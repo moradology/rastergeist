@@ -990,7 +990,17 @@ impl Engine {
             .map(|(_, _, _, _, _, target)| self.take_replay_calibration(target));
         self.sources.remove(source);
         self.source_replaced(source);
-        if let Some((id, inputs, program, output, resample, target)) = retry {
+        if let Some((id, inputs, program, output, resample, mut target)) = retry {
+            match &mut target {
+                Target::Native { have, .. } | Target::Camera { have, .. } => have.clear(),
+                Target::Mosaic { have, pixels, .. } => {
+                    have.retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
+                    pixels
+                        .opaque
+                        .retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
+                }
+                _ => {}
+            }
             self.pending_actions.retain(|a| !matches!(a, Action::Failed { query, .. } | Action::ProvisionalStretch { query, .. } if *query == id));
             self.start_query_with_id(
                 id,
@@ -1226,6 +1236,18 @@ impl Engine {
         let action = self.poll_held(budget);
         match &action {
             Action::NativeView(_) | Action::GpuLayer(_) => self.ack_manifest(),
+            Action::NativeStrip {
+                query,
+                tile_id,
+                row_start,
+                row_count,
+                tile_w,
+                format,
+                data,
+                ..
+            } => self.ack_native_strip(
+                *query, *tile_id, *row_start, *row_count, *tile_w, *format, data,
+            ),
             Action::NativeBandStrip {
                 query,
                 pool,
@@ -1265,6 +1287,23 @@ impl Engine {
     pub fn ack_gpu_layer(&mut self) {
         self.ack_manifest();
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ack_native_strip(
+        &mut self,
+        q: QueryId,
+        tile_id: u32,
+        start: u32,
+        count: u32,
+        tile_w: u32,
+        format: PixelFormat,
+        data: &[u8],
+    ) {
+        let rect = Rect::new(0, start, tile_w, start + count);
+        let invalid = crate::eval::invalid_bounds(rect, data, format);
+        self.residency
+            .observe_strip(q, tile_id, start, start + count, invalid);
+    }
+
     pub fn ack_band_strip(
         &mut self,
         q: QueryId,

@@ -449,7 +449,7 @@ impl Engine {
         values: Vec<Program>,
         keys: Vec<Program>,
     ) -> QueryId {
-        if op.prunable() && values.is_empty() && keys.is_empty() {
+        if !force_viewport && op.prunable() && values.is_empty() && keys.is_empty() {
             return self.submit_native_mosaic_with_sketch(
                 scenes,
                 camera,
@@ -688,13 +688,6 @@ impl Engine {
             (Some(t), DerivedOutput::Native(data)) => {
                 self.native_stats.strips += 1;
                 self.native_stats.rows += u64::from(rect.height());
-                self.residency.observe_strip(
-                    query,
-                    t.tile_id,
-                    rect.y0,
-                    rect.y1,
-                    crate::eval::invalid_bounds(rect, &data, PixelFormat::R32ui),
-                );
                 Some(Action::NativeStrip {
                     query,
                     tile_id: t.tile_id,

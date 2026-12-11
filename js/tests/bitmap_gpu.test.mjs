@@ -5,7 +5,7 @@ import {join} from "node:path";
 import {sandbox, runInChrome} from "./swiftshader.mjs";
 
 async function readback(poolUrl) {
-  const {PagePool, poolGeometry} = await import(poolUrl);
+  const {PagePool, UPLOAD_STATUS, poolGeometry} = await import(poolUrl);
   const gl = new OffscreenCanvas(64, 64).getContext("webgl2");
   let bytes = 0, mismatches = 0;
   const pool = new PagePool(gl, delta => { bytes += delta; });
@@ -21,9 +21,9 @@ async function readback(poolUrl) {
     ctx.putImageData(pattern, 0, 0);
     const bitmap = await createImageBitmap(ctx.canvas, {colorSpaceConversion: "none", premultiplyAlpha: "none"});
     gl.enable(0xdead); // The error belongs to the previous caller.
-    const ok = pool.uploadBitmap(0, tx, 0, tile, tile, bitmap, 0, 65536);
+    const status = pool.uploadBitmap(0, tx, 0, tile, tile, bitmap, 0, 65536);
     bitmap.close();
-    if (!ok) throw Error("bitmap upload failed");
+    if (status !== UPLOAD_STATUS.WRITTEN) throw Error("bitmap upload failed: " + status);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
     const pixel = new Uint8Array(4);
     for (let y = 0; y < tile; y++) for (let x = 0; x < tile; x++) {

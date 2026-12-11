@@ -247,9 +247,15 @@ pub(super) struct NativeHistogram {
     groups: Vec<usize>,
     /// Cache layer of each group.
     layers: BTreeMap<usize, LayerId>,
+    /// Set when host band mirrors disappeared after planning; disables caching.
+    stale: bool,
 }
 
 impl NativeHistogram {
+    pub(super) fn invalidate(&mut self) {
+        self.stale = true;
+        self.layers.clear();
+    }
     pub(super) fn group(&self, tile_id: u32) -> usize {
         self.groups[tile_id as usize]
     }
@@ -297,6 +303,7 @@ impl NativeHistogram {
             sums,
             groups,
             layers,
+            stale: false,
         }
     }
 
@@ -437,14 +444,20 @@ impl NativeHistogram {
         }
     }
 
-    pub(super) fn finish(self, cache: &mut HistogramCache, merged: &mut TileAnalytics) {
+    pub(super) fn finish(self, mut cache: Option<&mut HistogramCache>, merged: &mut TileAnalytics) {
         for ((group, RowMajor(key)), tile) in self.sums {
             let mut tile = tile;
-            debug_assert!(tile.pending.is_empty());
+            if !self.stale {
+                debug_assert!(tile.pending.is_empty());
+            }
             tile.fold_pending();
-            let hist = tile.hist.expect("tile has a complete row sequence");
+            let Some(hist) = tile.hist else {
+                continue;
+            };
             merged.merge(&hist);
-            if tile.cache_full
+            if !self.stale
+                && tile.cache_full
+                && let Some(cache) = cache.as_deref_mut()
                 && let Some(&id) = self.layers.get(&group)
             {
                 cache.insert((id, key), hist);
@@ -659,7 +672,7 @@ mod tests {
             histogram: Some(Histogram::new(0., 1., 1)),
             ..Default::default()
         };
-        native.finish(&mut cache, &mut h);
+        native.finish(Some(&mut cache), &mut h);
         assert_eq!(h.histogram.unwrap().sum.to_bits(), 1f64.to_bits());
     }
 
@@ -744,7 +757,7 @@ mod tests {
         assert!(cache.layers.contains_key(&a));
         // So the live reduction can still publish into it.
         native.add_strip(fresh, 0, analytics(), 0);
-        native.finish(&mut cache, &mut analytics());
+        native.finish(Some(&mut cache), &mut analytics());
         assert!(cache.lookup((a, tile(1))).is_some());
         assert!(cache.bytes <= HISTOGRAM_CACHE_BYTES);
         // Released, an emptied layer is dropped like any other.

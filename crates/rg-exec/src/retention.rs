@@ -171,13 +171,17 @@ impl Engine {
                 let QueryPhase::Running(run) = q.phase else {
                     unreachable!("completion requires a running query")
                 };
+                let cache_valid = q.residency_gen == self.residency.generation();
                 match run.analytics {
                     Analytics::Native(native) => {
                         let mut merged = TileAnalytics {
                             histogram,
                             ..Default::default()
                         };
-                        native.finish(&mut self.histogram_cache, &mut merged);
+                        native.finish(
+                            cache_valid.then_some(&mut self.histogram_cache),
+                            &mut merged,
+                        );
                         q.stats.histogram = merged.histogram;
                         q.stats.sketch = Some(merged.sketch);
                     }

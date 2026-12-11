@@ -661,7 +661,15 @@ impl Session {
             Cmd::SetPagedNative { on, page_size } => self.engine.set_paged_native(on, page_size),
             Cmd::ManifestFailed { seq } => {
                 let ok = self.engine.manifest_failed(seq);
-                return vec![Event::Reply(Reply::ManifestAck(ok))];
+                let mut events = vec![Event::Reply(Reply::ManifestAck(ok))];
+                if ok
+                    && self.engine.active_query_id().is_none()
+                    && let Some(q) = self.active
+                    && let Some(t) = self.finish(q, RunOutcome::Cancelled)
+                {
+                    events.push(Event::Terminal(t));
+                }
+                return events;
             }
             Cmd::ClearNativeResidency => self.engine.clear_native_residency(),
             Cmd::SetTransport {
@@ -1119,6 +1127,35 @@ impl Session {
                 self.view = self.held_view.take();
             }
             (
+                PollTag::NativeStrip,
+                Payload::NativeStrip {
+                    tile_id,
+                    row_start,
+                    row_count,
+                    tile_w,
+                    format,
+                    token,
+                    ..
+                },
+            ) => {
+                if let Some(Frag::Strip(bytes)) = self.frags.get(token) {
+                    let format = match format {
+                        0 => rg_core::PixelFormat::Rgba8,
+                        1 => rg_core::PixelFormat::F32,
+                        _ => rg_core::PixelFormat::R32ui,
+                    };
+                    self.engine.ack_native_strip(
+                        QueryId(record.query),
+                        *tile_id,
+                        *row_start,
+                        *row_count,
+                        *tile_w,
+                        format,
+                        bytes,
+                    );
+                }
+            }
+            (
                 PollTag::NativeBandStrip,
                 Payload::NativeStrip {
                     group,
@@ -1152,7 +1189,9 @@ impl Session {
         let q = QueryId(r.query);
         let stale = match r.tag {
             PollTag::NativeView | PollTag::GpuLayer => !self.engine.queued_manifest(q),
-            PollTag::NativeBandStrip => self.engine.active_query_id() != Some(q),
+            PollTag::NativeStrip | PollTag::NativeBandStrip => {
+                self.engine.active_query_id() != Some(q)
+            }
             _ => false,
         };
         if stale {

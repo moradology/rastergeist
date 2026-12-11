@@ -173,7 +173,14 @@ export async function decodeJpegNative(spliced, spec, { env = globalThis, wasm, 
       bitmap = await env.createImageBitmap(new Blob([spliced], { type: "image/jpeg" }), bitmapOptions);
       if (bitmap.width < width || bitmap.height < height)
         throw new Error("JPEG bitmap dimensions smaller than TIFF");
-      if (direct && uploadBitmap(bitmap)) return null;
+      if (direct) {
+        try {
+          if (uploadBitmap(bitmap)) return null;
+        } catch {
+          // Transient upload rejections (e.g. target changed during upload) fall back to byte copy
+          // instead of permanently blacklisting the IFD in JpegFallback.failed.
+        }
+      }
       const ctx = new env.OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
       ctx.drawImage(bitmap, 0, 0, width, height, 0, 0, width, height);
       return unpack(ctx.getImageData(0, 0, width, height).data, false, spp);

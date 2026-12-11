@@ -181,6 +181,14 @@ impl BandPools {
         )
     }
 
+    pub fn declared_inputs(&self, query: QueryId, scene: u32) -> usize {
+        self.installed
+            .as_ref()
+            .filter(|(q, _, _)| *q == query)
+            .and_then(|(_, _, scenes)| scenes.get(&scene))
+            .map_or(0, |(_, expr)| expr.inputs.len())
+    }
+
     pub fn resident_inputs(&self, query: QueryId, scene: u32, tile: NativeTileSpec) -> Vec<bool> {
         self.tile_inputs(query, scene, tile)
             .into_iter()

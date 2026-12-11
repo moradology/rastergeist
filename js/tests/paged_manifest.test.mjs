@@ -9,10 +9,10 @@ import test, { describe } from "node:test";
 
 import {
   GpuAllocationError, GpuLedger, INSTANCE_BUFFER_BYTES, LUT_BYTES, ManifestSequenceError, NativeRenderer,
-  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, createTexture,
+  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, UPLOAD_STATUS, createTexture,
   manifestVersion, pageTableBytes, poolBytes, poolCommand, poolGeometry, sceneGeometryBytes,
 } from "../host/gl_native.js";
-import { readV4 } from "../host/gl/manifest_codec.js";
+import { V4_FLAG_MOSAIC, V4_FLAG_STACK, readV4 } from "../host/gl/manifest_codec.js";
 import { GLStateGuard, LAYER_PAGED_DATA_SHADER, SharedTileRenderer } from "../maplibre/internals.js";
 import { gpu } from "./gl_mock.mjs";
 import { MockWebGL2 } from "./maplibre_harness.mjs";
@@ -682,7 +682,7 @@ test("bitmap upload uses mapped RGBA layers, commits atomically and releases GL 
   const desc = [1, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0];
   const bitmap = { width: 48, height: 48 };
   // Unavailable GL API asks for a byte fallback without advancing.
-  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  assert.equal(r.uploadBitmap(desc, bitmap), UPLOAD_STATUS.FALLBACK);
   const pixels = new Uint8Array(bitmap.width * bitmap.height * 4).map((_, i) => i * 7 + (i >> 7));
   gl.texImage2D = (target, level, internal, format, type, source) => {
     assert.equal(source, bitmap);
@@ -705,12 +705,13 @@ test("bitmap upload uses mapped RGBA layers, commits atomically and releases GL 
         ((z * tex.h + y + dy) * tex.w + x) * 4);
     }
   };
-  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  assert.equal(r.uploadBitmap(desc, bitmap), UPLOAD_STATUS.FALLBACK);
   assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
   assert.deepEqual(liveObjects(gl), before);
   fail = false;
   error = 0x0502; // Left by another caller before staging.
-  assert.equal(r.uploadBitmap(desc, bitmap), true);
+  assert.equal(r.uploadBitmap(desc, bitmap), UPLOAD_STATUS.WRITTEN);
+  assert.equal(r.uploadBitmap(desc, bitmap), UPLOAD_STATUS.SKIPPED, "replaying a completed bitmap tile returns SKIPPED");
   assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 32);
   for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
     const [sx, sy, layer] = r.pool.locate(0, x, y);
@@ -731,7 +732,7 @@ test("bitmap upload uses mapped RGBA layers, commits atomically and releases GL 
   };
   const adjacent = [...desc];
   adjacent[3] = 1;
-  assert.equal(r.uploadBitmap(adjacent, bitmap), true);
+  assert.equal(r.uploadBitmap(adjacent, bitmap), UPLOAD_STATUS.WRITTEN);
   assert.equal(reusedStorage, 1);
   assert.equal(r.pool._bitmapTex, scratch[0]);
   assert.equal(r.pool._bitmapFbo, scratch[1]);
@@ -753,15 +754,15 @@ test("lost WebGL context never commits an unwritten bitmap tile", () => {
 
   let commits = 0;
   const workerUpload = () => {
-    const wrote = r.uploadBitmap(desc, bitmap);
-    if (wrote === null || gl.isContextLost?.()) return false;
+    const status = r.uploadBitmap(desc, bitmap);
+    if ((status !== UPLOAD_STATUS.WRITTEN && status !== UPLOAD_STATUS.SKIPPED) || gl.isContextLost?.()) return false;
     commits++;
     return true;
   };
 
   // Case 1: context is already lost before uploadBitmap starts.
   gl.lost = true;
-  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  assert.equal(r.uploadBitmap(desc, bitmap), UPLOAD_STATUS.CONTEXT_LOST);
   assert.equal(workerUpload(), false);
   assert.equal(commits, 0);
   assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
@@ -771,16 +772,16 @@ test("lost WebGL context never commits an unwritten bitmap tile", () => {
   gl.lost = false;
   error = gl.NO_ERROR;
   gl.copyTexSubImage3D = () => { gl.lost = true; };
-  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  assert.equal(r.uploadBitmap(desc, bitmap), UPLOAD_STATUS.CONTEXT_LOST);
   gl.lost = false;
   assert.equal(workerUpload(), false);
   assert.equal(commits, 0);
   assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
   assert.equal(r.pool.prefix.size, 0);
 
-  // Worker's externalDecode guards both null return and lost context before committing to abi.bitmapTile.
+  // Worker's externalDecode commits only on WRITTEN or SKIPPED and guards lost context.
   const workerSrc = readFileSync(new URL("../host/worker.js", import.meta.url), "utf8");
-  assert.match(workerSrc, /const wrote = native\.uploadBitmap\(desc, bitmap\);\s*if \(wrote === null \|\| gl\?\.isContextLost\?\.\(\)\) return false;\s*if \(!abi\.bitmapTile\(run\.qid, rec, true\)\)/);
+  assert.match(workerSrc, /const status = native\.uploadBitmap\(desc, bitmap\);\s*if \(\(status !== UPLOAD_STATUS\.WRITTEN && status !== UPLOAD_STATUS\.SKIPPED\) \|\| gl\?\.isContextLost\?\.\(\)\) return false;\s*if \(!abi\.bitmapTile\(run\.qid, rec, true\)\)/);
   r.dispose();
 });
 
@@ -803,14 +804,14 @@ test("bitmap staging notifies fixedChanged on grow, shrink, and release; PBO is 
   gl.texSubImage2D = () => { assert.equal(gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING), null); };
   gl.copyTexSubImage3D = () => {};
   const desc0 = [1, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0];
-  assert.equal(r.uploadBitmap(desc0, { width: 48, height: 48 }), true);
+  assert.equal(r.uploadBitmap(desc0, { width: 48, height: 48 }), UPLOAD_STATUS.WRITTEN);
   assert.equal(gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING), pbo);
   assert.equal(fixedCalls, 1, "grow staging fires fixedChanged");
   const desc1 = [1, 0, 0, 1, 0, 0, 32, 32, 32, 0, 0];
-  assert.equal(r.uploadBitmap(desc1, { width: 48, height: 48 }), true);
+  assert.equal(r.uploadBitmap(desc1, { width: 48, height: 48 }), UPLOAD_STATUS.WRITTEN);
   assert.equal(fixedCalls, 1, "unchanged staging size does not fire fixedChanged");
   const desc2 = [1, 0, 0, 0, 1, 0, 32, 32, 32, 0, 0];
-  assert.equal(r.uploadBitmap(desc2, { width: 32, height: 48 }), true);
+  assert.equal(r.uploadBitmap(desc2, { width: 32, height: 48 }), UPLOAD_STATUS.WRITTEN);
   assert.equal(fixedCalls, 2, "shrink staging fires fixedChanged");
   r.pool.releaseBitmap();
   assert.equal(fixedCalls, 3, "releaseBitmap fires fixedChanged");
@@ -819,5 +820,68 @@ test("bitmap staging notifies fixedChanged on grow, shrink, and release; PBO is 
   assert.deepEqual(gl.violations, []);
   gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
   gl.deleteBuffer(pbo);
+  r.dispose();
+});
+
+test("Stack (duplicate group) -> Non-Stack transition releases extra SceneGeometry with zero GL or ledger leaks", () => {
+  const gl = new MockWebGL2(), r = direct(gl), f = fixture();
+  const s0 = { ...f.scene(), index: 0, group: 0 };
+  const s1 = { ...f.scene(), index: 1, group: 0 };
+  // Build a valid Stack manifest (V4_FLAG_MOSAIC | V4_FLAG_STACK) with 8-byte stack header [op=1, q=0].
+  const commands = [f.poolCommand(), ...f.windowCommands(), ...f.mapCommands(1)];
+  const base = encodeV4({
+    seq: takeSeq(),
+    flags: V4.FLAG_ROW_STREAMING | V4_FLAG_MOSAIC | V4_FLAG_STACK,
+    commands,
+    scenes: [s0, s1],
+  });
+  const headerAndCmds = 32 + 20 * commands.length;
+  const stackManifest = new Uint8Array(base.length + 8);
+  stackManifest.set(base.subarray(0, headerAndCmds), 0);
+  new DataView(stackManifest.buffer).setUint32(headerAndCmds, 1, true); // op = Min
+  new DataView(stackManifest.buffer).setFloat32(headerAndCmds + 4, 0, true); // q = 0
+  stackManifest.set(base.subarray(headerAndCmds), headerAndCmds + 8);
+
+  r.manifest(stackManifest);
+  assert.equal(r.pagedScenes.length, 2);
+  const meshBytes = sceneGeometryBytes(s0.vertices.length / 6, s0.indices.length);
+  const singleCpuBytes = r.pagedScenes[0].mesh.byteLength + r.pagedScenes[0].vertices.byteLength + r.pagedScenes[0].indices.byteLength;
+  assert.equal(r.bytes, f.poolBytes + f.tableBytes + 2 * meshBytes);
+  assert.equal(r.cpuBytes, 2 * singleCpuBytes);
+  assert.equal(r.gpuBytes, glBytes(gl));
+
+  // Transition from Stack (two scenes sharing group 0) to Non-Stack (one scene at group 0).
+  const nonStack = encodeV4({
+    seq: takeSeq(),
+    flags: V4.FLAG_ROW_STREAMING,
+    commands: [],
+    scene: { ...f.scene(), index: 0, group: 0 },
+  });
+  r.manifest(nonStack);
+  assert.equal(r.pagedScenes.length, 1);
+  assert.equal(r.bytes, f.poolBytes + f.tableBytes + meshBytes, "extra SceneGeometry GPU bytes released");
+  assert.equal(r.cpuBytes, singleCpuBytes, "extra SceneGeometry CPU bytes released");
+  assert.equal(r.gpuBytes, glBytes(gl), "ledger matches live GL bytes with zero leak");
+  assert.equal(liveObjects(gl).filter(o => o.type === "VertexArray").length, 1, "only one VAO remains live");
+
+  // Non-stack duplicate group must still throw.
+  const dupNonStack = encodeV4({
+    seq: takeSeq(),
+    flags: V4.FLAG_ROW_STREAMING | V4_FLAG_MOSAIC,
+    commands: [],
+    scenes: [s0, s1],
+  });
+  assert.throws(() => r.manifest(dupNonStack), /Duplicate scene binding/);
+  r.dispose();
+  assert.deepEqual(liveObjects(gl), [], "zero GL objects leaked after dispose");
+});
+
+test("PagePool.upload unconditionally saves and restores UNPACK_ALIGNMENT (e.g. 8) on 4-byte pools", () => {
+  const gl = new MockWebGL2(), r = direct(gl), f = fixture();
+  r.manifest(f.manifest());
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 8);
+  assert.equal(r.upload(...f.strip(1, 0, 0, 0, 32)), true);
+  assert.equal(gl.getParameter(gl.UNPACK_ALIGNMENT), 8, "UNPACK_ALIGNMENT restored after upload");
+  assert.deepEqual(gl.violations, []);
   r.dispose();
 });

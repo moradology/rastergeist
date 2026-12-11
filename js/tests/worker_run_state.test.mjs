@@ -361,3 +361,132 @@ test("fresh worker native Min, forced viewport, 0-GET restyle, and fetching insp
   assert.ok(afterDrill?.valid);
   assert.equal(afterDrill.value, 59);
 });
+
+test("Scalar ramp 4 (NLCD) -> RGB -> Scalar ramp 4 preserves lutAlphaOpaque = false", async t => {
+  const h = await setup(t, { autoAll: true });
+  const ir = compileFormula("b0", { b0: 0 });
+  const waitDone = async (after) => {
+    for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= after; i++) await flush();
+    assert.ok(h.events.filter(e => e.type === "done").length > after, JSON.stringify(h.events.filter(e => e.type === "error")));
+  };
+  const state = async () => {
+    const before = h.events.length;
+    await h.send({ type: "rendererState" });
+    return h.events.slice(before).find(e => e.type === "rendererState");
+  };
+
+  // 1. Scalar with NLCD (rampKind: 4) — LUT has alpha < 255 entries so lutAlphaOpaque = false.
+  await h.view({ rampKind: 4, discrete: false, resample: 1 });
+  await waitDone(0);
+  let s = await state();
+  assert.equal(s.lutAlphaOpaque, false);
+  assert.equal(s.lutOpaque, false);
+
+  // 2. Switch to RGB — must set lutOpaque = true without clobbering lutAlphaOpaque.
+  await h.view({ irBytes: null, rgbIrBytes: [ir, ir, ir], gamma: 1, resample: 1 });
+  await waitDone(1);
+  s = await state();
+  assert.equal(s.lutOpaque, true);
+  assert.equal(s.lutAlphaOpaque, false, "RGB must not overwrite lutAlphaOpaque");
+
+  // 3. Switch back to Scalar ramp 4 (discrete: false) — LUT upload is skipped (same rampKind),
+  //    so lutOpaque must still observe lutAlphaOpaque === false.
+  await h.view({ rampKind: 4, discrete: false, resample: 1 });
+  await waitDone(2);
+  s = await state();
+  assert.equal(s.lutAlphaOpaque, false);
+  assert.equal(s.lutOpaque, false, "Scalar ramp 4 after RGB must preserve lutOpaque = false");
+});
+
+test("invalid nativeStyle rejects before mutating replayToken", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.view({ rampKind: 2, resample: 1 });
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  const state = async () => {
+    const before = h.events.length;
+    await h.send({ type: "rendererState" });
+    return h.events.slice(before).find(e => e.type === "rendererState");
+  };
+  const before = await state();
+  assert.equal(before.replayStyle.rampKind, 2);
+
+  // Invalid paletteBytes length must throw, reply applied: false, and leave replayToken untouched.
+  await assert.rejects(
+    () => h.send({ type: "nativeStyle", seq: 201, style: { paletteBytes: new Uint8Array(10) } }),
+    /1024-byte Uint8Array/
+  );
+  assert.equal(h.events.find(e => e.type === "nativeStyled" && e.seq === 201)?.applied, false);
+  assert.deepEqual((await state()).replayStyle, before.replayStyle, "invalid paletteBytes must not poison replayToken");
+
+  // Invalid rampKind must throw, reply applied: false, and leave replayToken untouched.
+  await assert.rejects(
+    () => h.send({ type: "nativeStyle", seq: 202, style: { rampKind: 99 } }),
+    /Invalid native color ramp/
+  );
+  assert.equal(h.events.find(e => e.type === "nativeStyled" && e.seq === 202)?.applied, false);
+  assert.deepEqual((await state()).replayStyle, before.replayStyle, "invalid rampKind must not poison replayToken");
+});
+
+test("coalesced nativeStyle and mesh edits do not drop deferred filterUpgrade replan", async t => {
+  const h = await setup(t, { autoAll: true });
+  const scenes = [
+    { inputs: [{ url: "https://t/a.tif" }] },
+    { inputs: [{ url: "https://t/b.tif" }] },
+  ];
+  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  const state = async () => {
+    const before = h.events.length;
+    await h.send({ type: "rendererState" });
+    return h.events.slice(before).find(e => e.type === "rendererState");
+  };
+  let s = await state();
+  assert.equal(s.planned?.kind, "mosaic");
+  assert.equal(s.planned?.bilinear, false);
+  assert.equal(s.filter, "nearestPending");
+
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  // Same-tick: toggle bilinear (schedules deferred replan with filterUpgrade), then immediately
+  // drag vmin/vmax and toggle mesh overlay before the macrotask fires.
+  await h.send({ type: "nativeStyle", seq: 301, style: { resample: 1 } });
+  await h.send({ type: "nativeStyle", seq: 302, style: { vmin: 10, vmax: 200 } });
+  await h.send({ type: "mesh", enabled: false });
+
+  // Wait for the deferred replan to fire and complete.
+  for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= doneBefore; i++) {
+    await new Promise(r => setTimeout(r, 2));
+  }
+  assert.ok(h.events.filter(e => e.type === "done").length > doneBefore, "deferred filterUpgrade replan must not be dropped");
+  s = await state();
+  assert.equal(s.planned?.bilinear, true);
+  assert.equal(s.bilinear, true, "must not be stranded in nearest mode");
+  assert.equal(s.filter, "exact");
+});
+
+test("calibrated first-valid composite has planned.kind === composite and never replans on style-only edits", async t => {
+  const h = await setup(t, { autoAll: true, relay: true });
+  const scenes = [
+    { inputs: [{ url: "https://t/a.tif", scale: 2, addOffset: 1 }] },
+    { inputs: [{ url: "https://t/b.tif", scale: 3, addOffset: 2 }] },
+  ];
+  await h.view({ type: "nativeMosaic3857", scenes, rampKind: 0, resample: 0 });
+  for (let i = 0; i < 500 && !h.events.some(e => e.type === "done"); i++) await flush();
+  const before = h.events.length;
+  await h.send({ type: "rendererState" });
+  const s = h.events.slice(before).find(e => e.type === "rendererState");
+  assert.equal(s.planned?.kind, "composite");
+
+  const doneBefore = h.events.filter(e => e.type === "done").length;
+  await h.send({ type: "nativeStyle", seq: 401, style: { resample: 1, rampKind: 4, discrete: false } });
+  for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 2));
+  assert.equal(h.events.filter(e => e.type === "done").length, doneBefore, "calibrated composite must never replan on style-only edits");
+});
+
+test("malformed installHeaderPack and attachBlockStats emit scoped packError/statsError instead of error", async t => {
+  const h = await setup(t, { autoAll: true });
+  await h.send({ type: "installHeaderPack", bytes: null, trust: "verified" });
+  await h.send({ type: "attachBlockStats", source: "https://t/a.tif", bytes: null });
+  assert.ok(h.events.some(e => e.type === "packError"), "malformed pack must emit packError");
+  assert.ok(h.events.some(e => e.type === "statsError"), "malformed stats must emit statsError");
+  assert.equal(h.events.filter(e => e.type === "error").length, 0, "must not emit unscoped error");
+});

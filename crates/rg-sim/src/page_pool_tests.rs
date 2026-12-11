@@ -1844,3 +1844,230 @@ fn warm_count_composite_with_duplicate_stack_entries_preserves_multiplicity() {
     assert!(readout.valid);
     assert_eq!(readout.value, 2.0);
 }
+
+#[test]
+fn duplicate_scene_slot_formula_switch_matches_evaluated_histogram() {
+    let file = make_cog(128, 64, false, |x, y| ((x + y) % 50 + 1) as u16);
+    let cam = camera(64., 64., 128, 1.);
+    let p_b0 = Program::compile(&Expr::band(0)).unwrap();
+    let p_add = Program::compile(&Expr::add(Expr::band(0), Expr::band(1))).unwrap();
+    let p_inc = Program::compile(&Expr::add(Expr::band(0), Expr::constant(1.0))).unwrap();
+    let hist_spec = Some((0.0, 200.0, 32));
+    let scenes = || {
+        vec![rg_exec::MosaicScene {
+            inputs: vec![
+                InputBinding::auto(SourceId(1), 0),
+                InputBinding::auto(SourceId(1), 0),
+            ],
+            bounds: Some([0., 0., 128., 128.]),
+        }]
+    };
+
+    let run = |gpu_expr| {
+        let mut e = Engine::new(Config {
+            gpu_expr,
+            page_size: 64,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let mut net = SimNet::new(94, 64, 8192);
+        e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+        net.add_source(SourceId(1), file.clone(), "dup-slot");
+
+        let mut drive = |e: &mut Engine, prog: Program| {
+            e.submit_native_mosaic_with_sketch(
+                scenes(),
+                cam,
+                prog,
+                Default::default(),
+                true,
+                hist_spec,
+            );
+            net.drive(e, |e, a| {
+                match a {
+                    Action::GpuLayer(_) | Action::NativeView(_) => {}
+                    Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                        e.release(token)
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        let s1 = drive(&mut e, p_b0.clone());
+        let s2 = drive(&mut e, p_add.clone());
+        let s3 = drive(&mut e, p_inc.clone());
+        (s1.histogram, s2.histogram, s3.histogram)
+    };
+
+    let (ref1, ref2, ref3) = run(false);
+    let (raw1, raw2, raw3) = run(true);
+    assert_eq!(raw1, ref1);
+    assert_eq!(raw2, ref2);
+    assert_eq!(raw3, ref3);
+}
+
+#[test]
+fn clear_native_residency_after_gpu_layer_does_not_poison_histogram_cache() {
+    let file = make_cog(128, 64, false, |x, y| ((x + y) % 50 + 1) as u16);
+    let cam = camera(64., 64., 128, 1.);
+    let p_b0 = Program::compile(&Expr::band(0)).unwrap();
+    let p_inc = Program::compile(&Expr::add(Expr::band(0), Expr::constant(1.0))).unwrap();
+    let hist_spec = Some((0.0, 200.0, 32));
+    let inputs = vec![InputBinding::auto(SourceId(1), 0)];
+
+    // Reference healthy histogram for b0 + 1.
+    let expected = {
+        let mut e = Engine::new(Config {
+            gpu_expr: false,
+            page_size: 64,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let mut net = SimNet::new(95, 64, 8192);
+        e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+        net.add_source(SourceId(1), file.clone(), "clear-ref");
+        e.submit_native_camera_with_sketch(
+            inputs.clone(),
+            cam,
+            p_inc.clone(),
+            Vec::new(),
+            hist_spec,
+        );
+        net.drive(&mut e, |e, a| {
+            if let Action::NativeStrip { token, .. } = a {
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap()
+        .histogram
+        .unwrap()
+    };
+    assert_eq!(expected.valid_count, 128 * 128);
+
+    // 1. Warm b0 in raw GPU band pool.
+    let mut e = Engine::new(Config {
+        gpu_expr: true,
+        page_size: 64,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    let mut net = SimNet::new(96, 64, 8192);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    net.add_source(SourceId(1), file.clone(), "clear-gpu");
+    e.submit_native_camera_with_sketch(
+        inputs.clone(),
+        cam,
+        p_b0,
+        Vec::new(),
+        hist_spec,
+    );
+    net.drive(&mut e, |e, a| {
+        if let Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } = a {
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // 2. Submit b0 + 1, consume GpuLayer, then clear_native_residency() before evaluation.
+    e.submit_native_camera_with_sketch(
+        inputs.clone(),
+        cam,
+        p_inc.clone(),
+        Vec::new(),
+        hist_spec,
+    );
+    let mut cleared = false;
+    net.drive(&mut e, |e, a| {
+        match a {
+            Action::GpuLayer(_) => {
+                e.clear_native_residency();
+                cleared = true;
+            }
+            Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                e.release(token);
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(cleared, "expected GpuLayer before clearing residency");
+
+    // 3. Submit the exact same b0 + 1 again: must NOT return a cached 0-count histogram!
+    e.submit_native_camera_with_sketch(inputs, cam, p_inc, Vec::new(), hist_spec);
+    let stats3 = net
+        .drive(&mut e, |e, a| {
+            if let Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } = a {
+                e.release(token);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let hist3 = stats3.histogram.unwrap();
+    assert_eq!(hist3.valid_count, expected.valid_count);
+    assert_eq!(hist3, expected);
+}
+
+#[test]
+fn shrinking_arena_budget_below_block_size_fails_instead_of_idling() {
+    let file = make_cog(128, 64, false, |x, y| ((x + y) % 50 + 1) as u16);
+    let cam = camera(64., 64., 128, 1.);
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let mut e = Engine::new(Config {
+        arena_bytes: 8 << 20,
+        gpu_expr: false,
+        page_size: 64,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    e.submit_native_camera(
+        vec![InputBinding::auto(SourceId(1), 0)],
+        cam,
+        prog,
+        Vec::new(),
+    );
+
+    // Advance until the NativeView manifest is delivered.
+    let mut got_manifest = false;
+    for _ in 0..256 {
+        match e.poll(WorkBudget::UNLIMITED) {
+            Action::NativeView(_) => {
+                got_manifest = true;
+                break;
+            }
+            Action::Yield => {}
+            other => panic!("unexpected action before manifest: {other:?}"),
+        }
+    }
+    assert!(got_manifest, "expected NativeView manifest");
+
+    // Shrink arena budget below a single block's storage size.
+    assert!(e.try_set_budget(512, 16).is_ok());
+
+    // Subsequent poll must fail with BudgetInfeasible instead of returning Idle forever.
+    let mut failed = None;
+    for _ in 0..64 {
+        match e.poll(WorkBudget::UNLIMITED) {
+            Action::Failed { err, .. } => {
+                failed = Some(err);
+                break;
+            }
+            Action::Yield => {}
+            Action::Idle => panic!("engine returned Idle instead of Action::Failed"),
+            other => panic!("unexpected action after budget shrink: {other:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            failed,
+            Some(rg_exec::ExecError::Plan(rg_plan::PlanError::BudgetInfeasible { .. }))
+        ),
+        "expected BudgetInfeasible failure, got {failed:?}"
+    );
+}

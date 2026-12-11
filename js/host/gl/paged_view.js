@@ -143,7 +143,7 @@ export class PagedView {
           if (!pool) {
             const changed = id ? () => this.invalidatePan("page") : this.pagedPanChange.bind(this);
             pool = new PagePool(this.gl, delta => this.accountTiles(delta), changed, delta => { this.cpuBytes += delta; },
-              delta => { if (delta) { this.account(delta); this.fixedChanged?.(); } });
+              delta => this.accountFixed(delta));
             this.pools.set(id, pool);
           }
           this.fitPanBeforeAllocation(poolBytes(geometry) + pageTableBytes(geometry) - pool.bytes);
@@ -167,15 +167,28 @@ export class PagedView {
       }
       // GPU composite stacks may reference the same physical group multiple times (different logical indices).
       const keyOf = scene => plan.stack ? `${scene.group}:${scene.index}` : scene.group;
-      const retained = new Map(this.pagedScenes.map(scene => [keyOf(scene), scene]));
       const keys = new Set(plan.scenes.map(keyOf));
       if (keys.size !== plan.scenes.length) throw Error("Duplicate scene binding in Manifest v4");
-      for (const old of this.pagedScenes) if (!keys.has(keyOf(old))) this._releaseScene(old);
-      this.pagedScenes = this.pagedScenes.filter(scene => keys.has(keyOf(scene)));
+      const prior = this.pagedScenes;
+      const byExact = new Map(prior.map(scene => [`${scene.group}:${scene.index}`, scene]));
+      const byGroup = new Map();
+      for (const scene of prior) {
+        if (!byGroup.has(scene.group)) byGroup.set(scene.group, scene);
+      }
+      const consumed = new Set();
+      const matches = plan.scenes.map(record => {
+        let candidate = byExact.get(`${record.group}:${record.index}`);
+        if (!candidate && !plan.stack) candidate = byGroup.get(record.group);
+        const old = candidate && !consumed.has(candidate) ? candidate : undefined;
+        if (old) consumed.add(old);
+        return old;
+      });
+      for (const old of prior) if (!consumed.has(old)) this._releaseScene(old);
+      this.pagedScenes = prior.filter(scene => consumed.has(scene));
       const ordered = [];
-      for (const record of plan.scenes) {
-        const old = retained.get(keyOf(record));
-        const scene = this._installScene(record, old);
+      for (let i = 0; i < plan.scenes.length; i++) {
+        const old = matches[i];
+        const scene = this._installScene(plan.scenes[i], old);
         ordered.push(scene);
         if (old !== scene) this.pagedScenes.push(scene);
         if (ordered.length < plan.scenes.length) yield;
@@ -274,7 +287,7 @@ export class PagedView {
   enableRaw() {
     if (!this.rawPass) {
       this.rawPass = new RawPass(this.gl, this.rawSources);
-      this.account(this.rawPass.ring.size);
+      this.accountFixed(this.rawPass.ring.size);
     }
   }
 

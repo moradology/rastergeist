@@ -273,7 +273,7 @@ export function formatHashState(state = {}) {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "provisionalStretch"];
+const EVENTS = ["ready", "restored", "quality", "context", "progress", "done", "fallback", "error", "renderError", "labels", "styled", "view", "cancelled", "sketch", "packInstalled", "packError", "statsError", "provisionalStretch"];
 const WORKER_EVENT = {
   ready: "ready",
   restored: "restored",
@@ -290,6 +290,8 @@ const WORKER_EVENT = {
   nativeView: "view",
   cancelled: "cancelled",
   packInstalled: "packInstalled",
+  packError: "packError",
+  statsError: "statsError",
   provisionalStretch: "provisionalStretch",
 };
 const RENDER_SCOPED = new Set(["nativeView", "error", "done", "progress", "nativeStyled", "mode", "fallback", "provisionalStretch"]);

@@ -680,3 +680,55 @@ fn forced_1x1_viewport_min_matches_inspect_point_without_cap_rounding() {
     assert_eq!(word, r32ui::encode(58.0));
     assert_eq!(word, r32ui::encode(hit.value as f32));
 }
+
+#[test]
+fn uncalibrated_first_valid_with_force_viewport_emits_viewport_fragment() {
+    let seam = include_bytes!("../../../js/demo/fixtures/seam_3857.tif").to_vec();
+    let mut net = SimNet::new(54, 11, 97);
+    let mut engine = Engine::new(Config::default());
+    net.add_source(SourceId(1), seam, "v1");
+    let camera = Camera3857 {
+        bounds: [0.0, 0.0, 2000.0, 2000.0],
+        width: 16,
+        height: 16,
+    };
+    let scenes = vec![MosaicScene {
+        inputs: vec![InputBinding::auto(SourceId(1), 0)],
+        bounds: None,
+    }];
+    engine.submit_composite(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        CompositeOp::FirstValid,
+        true,
+        false,
+        None,
+    );
+    let mut emitted_samples = 0usize;
+    let mut native_strips = 0usize;
+    net.drive(&mut engine, |e, a| {
+        match a {
+            Action::Emit {
+                rect, data, token, ..
+            } => {
+                assert_eq!(rect.width() * rect.height() * 4, data.len() as u32);
+                emitted_samples += data.len() / 4;
+                e.release(token);
+            }
+            Action::NativeStrip { token, .. } => {
+                native_strips += 1;
+                e.release(token);
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(native_strips, 0, "force_viewport must not emit native strips");
+    assert_eq!(
+        emitted_samples,
+        16 * 16,
+        "16x16 forced viewport FirstValid must emit 256 samples"
+    );
+}

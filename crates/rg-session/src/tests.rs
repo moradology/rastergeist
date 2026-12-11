@@ -1544,8 +1544,17 @@ fn rejected_held_native_view_preserves_delivered_mailboxes() {
 
     assert_eq!(
         s.command(Cmd::ManifestFailed { seq: proposed.seq }),
-        [Event::Reply(Reply::ManifestAck(true))]
+        [
+            Event::Reply(Reply::ManifestAck(true)),
+            Event::Terminal(Terminal {
+                query: next,
+                kind: RunKind::Render,
+                outcome: Outcome::Cancelled,
+            }),
+        ]
     );
+    assert_eq!(s.active(), None);
+    assert_eq!(s.outcome(next), Some(Outcome::Cancelled));
     assert!(s.view(next).is_empty());
     assert_eq!(s.view(first), installed);
     assert_eq!(s.command(Cmd::PagePoolStats), stats);

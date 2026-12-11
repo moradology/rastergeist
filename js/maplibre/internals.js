@@ -749,6 +749,7 @@ export class SharedTileRenderer extends NativeRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, target.tex);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindTexture(gl.TEXTURE_2D, null);
     return {...stats, claimTarget: "private"};
   }
 

@@ -397,3 +397,33 @@ test("photometric=2 with NV12 (fullRange=false) throws FallbackError with zero B
   assert.equal(blobAttempts, 0);
   idle();
 });
+
+test("transient uploadBitmap throw on OffscreenCanvas path falls back to byte copy without blacklisting IFD", async () => {
+  let closes = 0;
+  const env = {
+    async createImageBitmap() {
+      return { width: 2, height: 1, close() { closes++; } };
+    },
+    OffscreenCanvas: class {
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData() { return { data: new Uint8ClampedArray([10, 20, 30, 255, 40, 50, 60, 255]) }; },
+        };
+      }
+    },
+  };
+  const fallback = new JpegFallback();
+  const spec = { width: 2, height: 1, spp: 3, nativeEligible: true };
+  const pixels = await fallback.decode([1, 0], jpeg, spec, {
+    env,
+    uploadBitmap() { throw Error("Bitmap target changed during upload"); },
+  });
+  assert.deepEqual([...pixels], [10, 20, 30, 40, 50, 60]);
+  assert.equal(fallback.failed.size, 0, "transient uploadBitmap error must not blacklist the IFD");
+  assert.equal(closes, 1);
+  // A subsequent decode for the same IFD still succeeds natively.
+  const direct = await fallback.decode([1, 0], jpeg, spec, { env, uploadBitmap: () => true });
+  assert.equal(direct, null);
+  assert.equal(closes, 2);
+});

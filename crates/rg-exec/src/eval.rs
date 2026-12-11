@@ -279,16 +279,13 @@ impl Engine {
                     |y, views, _| evaluate(views, 0, &mut out[y * w * bpp..(y + 1) * w * bpp]),
                 );
             } else if let Some(clip) = clip.filter(|_| camera_hist) {
-                let sketch = unit_sketch.as_mut().expect("camera analytics unit");
-                // Native camera analytics: count only the clip mask's visible pixel
-                // centres, one row at a time in left-to-right order, so each strip's
-                // fixed-bin f64 sum is independent of how its bytes arrived. The
-                // sketch and its moments are integer accumulators and need no order.
-                let mut strip_hist =
-                    rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
                 // A mosaic scene's slots can alias one physical binding, which the
-                // query's deduplicated input list holds only once: size by slot index
-                // and program arity so mirrored band slots never index out of bounds.
+                // query's deduplicated input list holds only once: size by slot index,
+                // program arity and the scene's declared logical bindings so mirrored
+                // band slots never index out of bounds.
+                let scene = tile.map(|t| analytics.native().map_or(0, |h| h.group(t.tile_id) as u32));
+                let declared_slots =
+                    scene.map_or(0, |s| self.residency.bands().declared_inputs(q.id, s));
                 let slots = unit
                     .deps
                     .iter()
@@ -296,7 +293,21 @@ impl Engine {
                     .max()
                     .unwrap_or(0)
                     .max(q.inputs.len())
-                    .max(q.program.max_inputs());
+                    .max(q.program.max_inputs())
+                    .max(declared_slots);
+                let needs_mirrors = fill_reg.is_none() && histogram_only && unit.deps.len() < slots;
+                let stale_mirrors = needs_mirrors && q.residency_gen != self.residency.generation();
+                if stale_mirrors {
+                    unit_sketch = None;
+                    unit_hist = None;
+                } else {
+                let sketch = unit_sketch.as_mut().expect("camera analytics unit");
+                // Native camera analytics: count only the clip mask's visible pixel
+                // centres, one row at a time in left-to-right order, so each strip's
+                // fixed-bin f64 sum is independent of how its bytes arrived. The
+                // sketch and its moments are integer accumulators and need no order.
+                let mut strip_hist =
+                    rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
                 let mut physical = vec![RowView::Invalid; slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
@@ -323,36 +334,34 @@ impl Engine {
                         physical[dep.input_idx as usize] =
                             band.view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
-                    let mirrored =
-                        if fill_reg.is_none() && histogram_only && unit.deps.len() < slots {
-                            let tile = tile.unwrap();
-                            let scene = analytics
-                                .native()
-                                .map_or(0, |h| h.group(tile.tile_id) as u32);
-                            self.residency.bands().analytics_rows(
-                                q.id,
-                                scene,
-                                tile,
-                                unit.output_rect.y0 + local_y as u32,
-                                &unit.deps,
-                            )
-                        } else {
-                            Vec::new()
-                        };
+                    let mirrored = if needs_mirrors {
+                        let tile = tile.unwrap();
+                        self.residency.bands().analytics_rows(
+                            q.id,
+                            scene.unwrap_or(0),
+                            tile,
+                            unit.output_rect.y0 + local_y as u32,
+                            &unit.deps,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     let mut combined;
                     let row_views = if mirrored.is_empty() {
                         &physical
                     } else {
                         combined = physical.clone();
                         for (slot, sample_type, nodata, bytes) in &mirrored {
-                            combined[*slot] = RowView::Raw {
-                                bytes,
-                                sample_type: *sample_type,
-                                nodata: *nodata,
-                                byte_order: rg_core::ByteOrder::Little,
-                                samples_per_pixel: 1,
-                                band_offset: 0,
-                            };
+                            if *slot < combined.len() {
+                                combined[*slot] = RowView::Raw {
+                                    bytes,
+                                    sample_type: *sample_type,
+                                    nodata: *nodata,
+                                    byte_order: rg_core::ByteOrder::Little,
+                                    samples_per_pixel: 1,
+                                    band_offset: 0,
+                                };
+                            }
                         }
                         &combined
                     };
@@ -415,6 +424,7 @@ impl Engine {
                     }
                 }
                 strip_hist.finish();
+                }
             } else {
                 debug_assert!(!matches!(unit.kind, UnitKind::Warped(_)));
                 let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
@@ -491,18 +501,22 @@ impl Engine {
             let strips_left =
                 tile.and_then(|t| q.phase.run().map(|r| r.units.strips_left(t.tile_id)));
             let analytics = q.phase.run_mut().map(|run| &mut run.analytics);
-            if let (Some(Analytics::Native(native)), Some(t), Some(sketch), Some(strips_left)) =
-                (analytics, tile, unit_sketch, strips_left)
+            if let (Some(Analytics::Native(native)), Some(t), Some(strips_left)) =
+                (analytics, tile, strips_left)
             {
-                native.add_strip(
-                    t,
-                    out_rect.y0,
-                    TileAnalytics {
-                        histogram: unit_hist,
-                        sketch,
-                    },
-                    strips_left,
-                );
+                if let Some(sketch) = unit_sketch {
+                    native.add_strip(
+                        t,
+                        out_rect.y0,
+                        TileAnalytics {
+                            histogram: unit_hist,
+                            sketch,
+                        },
+                        strips_left,
+                    );
+                } else if q.residency_gen != self.residency.generation() {
+                    native.invalidate();
+                }
             } else if let (Some(h), Some(run)) = (unit_hist, q.phase.run_mut()) {
                 run.analytics.record_partial(unit_id, h);
             }
@@ -553,11 +567,6 @@ impl Engine {
             }
             self.native_stats.strips += 1;
             self.native_stats.rows += u64::from(out_rect.height());
-            // The host uploads every strip it receives: the ledger tracks each
-            // texture's row prefix and whether it holds any nodata word.
-            let invalid = invalid_bounds(out_rect, &data, format);
-            self.residency
-                .observe_strip(qid, tile.tile_id, out_rect.y0, out_rect.y1, invalid);
             return Some(Action::NativeStrip {
                 query: qid,
                 tile_id: tile.tile_id,

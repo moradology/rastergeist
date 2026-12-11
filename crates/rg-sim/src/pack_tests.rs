@@ -449,3 +449,60 @@ fn stale_pack_retry_preserves_point_series_per_scene_calibration() {
     assert_eq!(samples[0].value, samples[0].raw);
     assert_eq!(samples[1].value, samples[1].raw + 5.0);
 }
+
+#[test]
+fn stale_pack_retry_clears_target_native_have() {
+    let idx = cogzilla_tiff::parse_cog(TIFF).unwrap();
+    let ifd = &idx.ifds[0];
+    let tile_w = ifd.tile_width.min(ifd.width);
+    let tile_h = ifd.tile_height.min(ifd.height);
+    let t0 = rg_plan::NativeTileSpec {
+        tile_id: 0,
+        primary_ifd: 0,
+        tx: 0,
+        ty: 0,
+        valid_rect: rg_core::Rect::new(0, 0, tile_w, tile_h),
+    };
+    let t1 = rg_plan::NativeTileSpec {
+        tile_id: 1,
+        primary_ifd: 0,
+        tx: 1,
+        ty: 0,
+        valid_rect: rg_core::Rect::new(tile_w, 0, (tile_w * 2).min(ifd.width), tile_h),
+    };
+
+    let mut engine = Engine::new(Config::default());
+    install(&mut engine, 1, TIFF, "\"stale\"");
+    let mut net = SimNet::new(89, 91, 319);
+    net.add_source(SourceId(1), TIFF.to_vec(), TAG);
+
+    // Claim tile (0, 0, 0) was already resident from the stale revision, while (0, 1, 0) needs fetch.
+    // Fetching (0, 1, 0) detects the validator mismatch and triggers retry_stale_pack, which must
+    // clear `have` so tile (0, 0, 0) is also streamed from the new revision.
+    engine.submit_native(rg_exec::NativeQuerySpec {
+        tiles: vec![t0, t1],
+        inputs: vec![InputBinding::fixed(SourceId(1), 0, 0)],
+        program: Program::compile(&Expr::band(0)).unwrap(),
+        output_format: rg_core::PixelFormat::R32ui,
+        have: vec![rg_core::TileCoord {
+            ifd: 0,
+            tx: 0,
+            ty: 0,
+        }],
+        band_rows: 32,
+    });
+    let mut seen_tiles = std::collections::BTreeSet::new();
+    net.drive(&mut engine, |e, a| {
+        if let Action::NativeStrip { tx, ty, token, .. } = a {
+            seen_tiles.insert((tx, ty));
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        seen_tiles.contains(&(0, 0)),
+        "stale tile (0, 0) in `have` must be re-emitted after stale-pack retry, saw {seen_tiles:?}"
+    );
+    assert!(seen_tiles.contains(&(1, 0)));
+}
