@@ -293,11 +293,11 @@ test("a strip upload racing ahead of webglcontextlost never reports CONTEXT_LOST
   await h.until(() => h.count("done") === 1);
 
   // Second: context is lost during native.upload before webglcontextlost fires.
-  const texSubImage2D = h.g.gl.texSubImage2D.bind(h.g.gl);
+  const texSubImage3D = h.g.gl.texSubImage3D.bind(h.g.gl);
   let tripped = false;
-  h.g.gl.texSubImage2D = (...args) => {
-    texSubImage2D(...args);
-    if (!tripped && h.g.uploads >= 1) {
+  h.g.gl.texSubImage3D = (...args) => {
+    texSubImage3D(...args);
+    if (!tripped && h.g.segments >= 1) {
       tripped = true;
       fault.lost = true;
     }
