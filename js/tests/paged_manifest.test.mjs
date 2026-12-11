@@ -622,3 +622,69 @@ test("bitmap upload uses mapped RGBA layers, commits atomically and releases GL 
   r.dispose();
   assert.deepEqual(liveObjects(gl), []);
 });
+
+test("lost WebGL context never commits an unwritten bitmap tile", () => {
+  const gl = new MockWebGL2(), r = direct(gl), f = fixture({ rgba: true });
+  r.layer("src", "RGB", true);
+  r.manifest(f.manifest());
+  const desc = [1, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0];
+  const bitmap = { width: 48, height: 48 };
+  const CONTEXT_LOST_WEBGL = 0x9242;
+  let error = CONTEXT_LOST_WEBGL;
+  gl.getError = () => { const e = error; error = gl.NO_ERROR; return e; };
+  gl.texImage2D = () => {};
+  gl.copyTexSubImage3D = () => {};
+
+  // Case 1: context is already lost before uploadBitmap starts.
+  gl.lost = true;
+  assert.equal(r.uploadBitmap(desc, bitmap), false);
+  assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
+  assert.equal(r.pool.prefix.size, 0);
+
+  // Case 2: context is lost mid-upload after getError() drained and before commit.
+  gl.lost = false;
+  error = gl.NO_ERROR;
+  gl.copyTexSubImage3D = () => { gl.lost = true; };
+  assert.equal(r.uploadBitmap(desc, bitmap), false);
+  assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
+  assert.equal(r.pool.prefix.size, 0);
+  r.dispose();
+});
+
+test("bitmap staging notifies fixedChanged on grow, shrink, and release; PBO is saved and restored", () => {
+  const gl = new MockWebGL2(), r = direct(gl), f = fixture({ rgba: true });
+  r.layer("src", "RGB", true);
+  r.manifest(f.manifest());
+  let fixedCalls = 0;
+  r.fixedChanged = () => { fixedCalls++; };
+  const pbo = gl.createBuffer();
+  gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo);
+
+  // Client-array upload saves, unbinds, and restores PIXEL_UNPACK_BUFFER.
+  assert.equal(r.upload(...f.strip(1, 0, 0, 0, 32)), true);
+  assert.equal(gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING), pbo);
+  assert.deepEqual(gl.violations, []);
+
+  // Bitmap upload saves, unbinds, and restores PIXEL_UNPACK_BUFFER and fires fixedChanged on staging grow/shrink/release.
+  gl.texImage2D = () => { assert.equal(gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING), null); };
+  gl.texSubImage2D = () => { assert.equal(gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING), null); };
+  gl.copyTexSubImage3D = () => {};
+  const desc0 = [1, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0];
+  assert.equal(r.uploadBitmap(desc0, { width: 48, height: 48 }), true);
+  assert.equal(gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING), pbo);
+  assert.equal(fixedCalls, 1, "grow staging fires fixedChanged");
+  const desc1 = [1, 0, 0, 1, 0, 0, 32, 32, 32, 0, 0];
+  assert.equal(r.uploadBitmap(desc1, { width: 48, height: 48 }), true);
+  assert.equal(fixedCalls, 1, "unchanged staging size does not fire fixedChanged");
+  const desc2 = [1, 0, 0, 0, 1, 0, 32, 32, 32, 0, 0];
+  assert.equal(r.uploadBitmap(desc2, { width: 32, height: 48 }), true);
+  assert.equal(fixedCalls, 2, "shrink staging fires fixedChanged");
+  r.pool.releaseBitmap();
+  assert.equal(fixedCalls, 3, "releaseBitmap fires fixedChanged");
+  r.pool.releaseBitmap();
+  assert.equal(fixedCalls, 3, "redundant releaseBitmap does not fire fixedChanged");
+  assert.deepEqual(gl.violations, []);
+  gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+  gl.deleteBuffer(pbo);
+  r.dispose();
+});

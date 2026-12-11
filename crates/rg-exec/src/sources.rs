@@ -718,6 +718,7 @@ impl Engine {
             self.readout_cache.trim(&mut self.arena, 0);
             // Readout used the previous revision to prove losing values valid.
             self.composite_key_first = false;
+            self.composite_key_first_skipped.clear();
         }
         self.decode_pool.invalidate_tables(source);
         self.jpeg_fallback.retain(|(s, _)| *s != source);

@@ -1026,3 +1026,6 @@ mod ring_transport_tests;
 
 #[cfg(test)]
 mod composite_tests;
+
+#[cfg(test)]
+mod key_first_tests;

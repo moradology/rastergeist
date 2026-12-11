@@ -302,6 +302,7 @@ impl Reduction {
     }
     /// Reduce consecutive output pixels from a VM register. A warped cell can
     /// occupy a subrange of a register when its output rows are strided.
+    #[allow(clippy::too_many_arguments)]
     pub fn fold_chunk(
         &mut self,
         dst: usize,

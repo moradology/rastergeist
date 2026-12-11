@@ -3,6 +3,37 @@
 use super::*;
 
 impl Engine {
+    fn origin_pricing(
+        &self,
+        source: SourceId,
+        level: &cogzilla_tiff::IfdMeta,
+    ) -> (rg_transport::NetworkCost, f64, f64) {
+        let origin = self.network.origin(source).unwrap_or(u32::MAX);
+        let net = self.network.estimate(origin);
+        let horizon = self
+            .prefetch
+            .governor
+            .stats
+            .horizon_ms_by_origin
+            .get(&origin)
+            .copied()
+            .unwrap_or(150.0);
+        let decode_us = self
+            .prefetch
+            .decode_us
+            .get(&level.compression.tiff_code())
+            .copied()
+            .unwrap_or(0.025);
+        (net, horizon, decode_us)
+    }
+
+    fn quantize_evict_score(expected_us: f64, denom: f64) -> i8 {
+        (expected_us / denom.max(1.0))
+            .log2()
+            .floor()
+            .clamp(-24.0, 24.0) as i8
+    }
+
     pub(super) fn install_tile_priority(&mut self, priority: Option<crate::cache::TilePriority>) {
         self.residency.priority = priority.clone();
         self.histogram_cache.priority = priority.clone();
@@ -47,15 +78,7 @@ impl Engine {
             let Some(&len) = level.tile_byte_counts.get(k.block_idx as usize) else {
                 continue;
             };
-            let net = self
-                .network
-                .estimate(self.network.origin(k.source).unwrap_or(u32::MAX));
-            let horizon = self
-                .network
-                .origin(k.source)
-                .and_then(|o| self.prefetch.governor.stats.horizon_ms_by_origin.get(&o))
-                .copied()
-                .unwrap_or(150.);
+            let (net, horizon, decode) = self.origin_pricing(k.source, level);
             let mut p = self.prefetch.predicted.get(k).copied().unwrap_or(0.);
             if let Some(&seen) = self.prefetch.previous_view.get(k) {
                 let anchor = anchors.entry((k.source, k.ifd)).or_insert_with(|| {
@@ -83,16 +106,10 @@ impl Engine {
             if p <= 0.0 {
                 continue;
             }
-            let decode = self
-                .prefetch
-                .decode_us
-                .get(&level.compression.tiff_code())
-                .copied()
-                .unwrap_or(0.025);
             let cost = net.rtt_us as f64
                 + f64::from(len) * (8e6 / net.throughput_bps.max(1) as f64 + decode);
             let area = f64::from(level.tile_width) * f64::from(level.tile_height);
-            let bucket = (p * cost / area.max(1.)).log2().floor().clamp(-24., 24.) as i8;
+            let bucket = Self::quantize_evict_score(p * cost, area);
             scores
                 .entry((k.source, coord))
                 .and_modify(|s| *s = (*s).max(bucket))
@@ -130,18 +147,9 @@ impl Engine {
         let Some(&len) = level.tile_byte_counts.get(key.block_idx as usize) else {
             return 0;
         };
-        let origin = self.network.origin(key.source).unwrap_or(u32::MAX);
-        let net = self.network.estimate(origin);
-        let horizon = self
-            .prefetch
-            .governor
-            .stats
-            .horizon_ms_by_origin
-            .get(&origin)
-            .copied()
-            .unwrap_or(150.0);
+        let (net, horizon, decode) = self.origin_pricing(key.source, level);
         let p_back = self.prefetch.previous_view.get(key).map_or(0.0, |&last| {
-            f.back_probability(self.clock_ms.unwrap_or(0.0) - last, horizon) as f64
+            f.back_probability(self.clock_ms.unwrap_or(0.0) - last, horizon)
         });
         // Once this view emitted a block's last unit it has already covered
         // that part of the cone. Its next demand would require a return visit.
@@ -163,18 +171,9 @@ impl Engine {
             {
                 cost = 0.0;
             }
-            cost += len as f64
-                * self
-                    .prefetch
-                    .decode_us
-                    .get(&level.compression.tiff_code())
-                    .copied()
-                    .unwrap_or(0.025);
+            cost += len as f64 * decode;
         }
-        (probability * cost / size.max(1) as f64)
-            .log2()
-            .floor()
-            .clamp(-24.0, 24.0) as i8
+        Self::quantize_evict_score(probability * cost, size as f64)
     }
 
     pub fn observe_decode_us(&mut self, id: FetchId, bytes: u32, micros: f64) {

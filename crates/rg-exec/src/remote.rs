@@ -93,6 +93,24 @@ impl Engine {
             })
     }
 
+    /// Common query-level eligibility for direct native JPEG bitmap upload.
+    pub(super) fn bitmap_query_slots(&self, q: &ActiveQuery) -> Option<[u8; 3]> {
+        if !self.bitmap_upload || !self.residency.is_paged() {
+            return None;
+        }
+        let run = q.phase.run()?;
+        if q.output.format != PixelFormat::Rgba8
+            || q.output.histogram.is_some()
+            || !matches!(run.analytics, Analytics::None)
+            || run.frontier.is_some()
+            || !run.scenes.is_empty()
+            || !matches!(run.plan.kind, PlanKind::Native)
+        {
+            return None;
+        }
+        bitmap_slots(&q.program)
+    }
+
     /// A display-only, identity RGB tile that the host can write straight into its
     /// normalized page pool. Every use of the block must be a strip of that tile.
     /// Rechecked after the asynchronous bitmap decode, including the query identity.
@@ -103,23 +121,12 @@ impl Engine {
         generation: u32,
         epoch: u32,
     ) -> Option<NativeTileSpec> {
-        if !self.bitmap_upload
-            || !self.external_pending(key, generation, epoch)
-            || !self.residency.is_paged()
-        {
+        if !self.external_pending(key, generation, epoch) {
             return None;
         }
         let q = self.query.as_ref().filter(|q| q.id == query)?;
+        let slots = self.bitmap_query_slots(q)?;
         let run = q.phase.run()?;
-        let slots = bitmap_slots(&q.program)?;
-        if q.output.format != PixelFormat::Rgba8
-            || q.output.histogram.is_some()
-            || !matches!(run.analytics, Analytics::None)
-            || run.frontier.is_some()
-            || !run.scenes.is_empty()
-        {
-            return None;
-        }
         let spec = self.blocks.get(&key)?.state.spec();
         let ifd = self
             .sources

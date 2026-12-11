@@ -60,6 +60,14 @@ impl AbsVal {
         self
     }
 
+    pub fn is_all_valid_finite(self) -> bool {
+        self.validity == AllValid
+            && !self.nan
+            && self.lo.is_finite()
+            && self.hi.is_finite()
+            && self.lo <= self.hi
+    }
+
     fn band(self) -> BandInterval {
         BandInterval {
             interval: Interval {

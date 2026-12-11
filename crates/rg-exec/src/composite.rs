@@ -572,6 +572,7 @@ impl Engine {
                     // A shared source block counts once, when its final outstanding
                     // consumer was skipped and no consumer executed or was resident.
                     if run.units.liveness().cancelled(&key) {
+                        self.composite_key_first_skipped.insert(key);
                         if self.blocks.contains_key(&key) {
                             // The block may belong to a GET adopted from a previous view.
                             cancelled_inflight.insert(key);
@@ -762,26 +763,23 @@ impl Engine {
                 _ => return None,
             };
             let primary = locs[0]?;
-            covering.get_or_insert(primary);
-            if locs
-                .iter()
-                .enumerate()
-                .any(|(i, loc)| !uses_key(i) && loc.is_none())
-            {
-                continue;
+            for (i, loc) in locs.iter().enumerate() {
+                let Some(loc) = loc else { continue };
+                if !inspect::resident(&self.blocks, loc)
+                    && (uses_key(i)
+                        || !loc.block.is_some_and(|read| {
+                            self.composite_key_first_skipped.contains(&read.key)
+                        }))
+                {
+                    return None;
+                }
             }
+            covering.get_or_insert(primary);
             let mut key_locs = locs.clone();
             for (slot, loc) in key_locs.iter_mut().enumerate() {
                 if !uses_key(slot) {
                     *loc = None;
                 }
-            }
-            if !key_locs
-                .iter()
-                .flatten()
-                .all(|l| inspect::resident(&self.blocks, l))
-            {
-                return None;
             }
             let key_program = QueryProgram::Scalar(self.scene_keys.get(t).unwrap_or(key).clone());
             let sample = inspect::evaluate_point(
@@ -818,12 +816,7 @@ impl Engine {
                     }
                 }
                 let proof = program.eval_interval_refined(&bounds);
-                if proof.validity != rg_expr::Validity3::AllValid
-                    || proof.nan
-                    || !proof.lo.is_finite()
-                    || !proof.hi.is_finite()
-                    || proof.lo > proof.hi
-                {
+                if !proof.is_all_valid_finite() {
                     if !locs
                         .iter()
                         .flatten()

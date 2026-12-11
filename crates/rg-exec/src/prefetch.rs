@@ -573,6 +573,7 @@ impl Engine {
                 self.remove_compressed(key);
             }
             if self.prefetch.store.reserved <= budget - len {
+                self.tick += 1;
                 self.prefetch.store.reserve(
                     b,
                     id,

@@ -2131,8 +2131,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
     const raw = gpuExprOption && paged && capabilities.gpuExpr === true;
     abi.setGpuExpr(raw);
-    wasm.rg_set_bitmap_upload(abi.handle, Number(Boolean(decodeOptions.decoders?.jpegBitmap &&
-      !relay && typeof globalThis.createImageBitmap === "function" && typeof gl?.copyTexSubImage3D === "function")));
+    if (typeof wasm.rg_set_bitmap_upload === "function") {
+      wasm.rg_set_bitmap_upload(abi.handle, Number(Boolean(decodeOptions.decoders?.jpegBitmap &&
+        typeof wasm.rg_bitmap_tile === "function" &&
+        !relay && typeof globalThis.createImageBitmap === "function" && typeof gl?.copyTexSubImage3D === "function")));
+    }
     abi.setStackLimit(paged ? capabilities.stackLimit ?? 0 : 0);
     if (raw) {
       if (relay) native.rawFixedBytes = capabilities.rawFixedBytes;
@@ -2241,16 +2244,6 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   let lastProgressPost = 0;
 
   let stripBytes = 0;
-  run.bitmapUploaded = (desc, work) => {
-    display.touch();
-    uploadMs += work;
-    frameUploads++;
-    totals.stripUploads++;
-    totals.rows += desc[6];
-    fragsEmitted++;
-    firstEmitMs ??= performance.now() - t0;
-    requestDraw();
-  };
   // Upload backpressure: closed when a frame's upload budget is spent, opened
   // by the next display frame or, if frames stall, by the watchdog.
   const gate = new PaceGate({
@@ -2268,6 +2261,42 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     gate.close();
     requestDraw();
   }
+  function finishNativeUpload(queryId) {
+    fragsEmitted++;
+    const now = performance.now();
+    firstEmitMs ??= now - t0;
+    requestDraw();
+    if (now - lastProgressPost > 50 || fragsEmitted === 1) {
+      lastProgressPost = now;
+      self.postMessage({
+        type: "progress",
+        qid: queryId,
+        viewportId: msg.viewportId,
+        firstEmitMs,
+        elapsedMs: now - t0,
+        bytesIn: totalBytesIn,
+        fragsEmitted,
+        httpGets,
+        arenaPeak: abi.arena().peak,
+        proof: liveCounters(),
+        stripBytes,
+      });
+    }
+    if (uploadBudgetSpent(slowMo === "paced")) {
+      gateUploads();
+      return true;
+    }
+    return false;
+  }
+  run.bitmapUploaded = (desc, work) => {
+    display.touch();
+    stripMs += 0.25 * (work - stripMs);
+    uploadMs += work;
+    frameUploads++;
+    totals.stripUploads++;
+    totals.rows += desc[6];
+    finishNativeUpload(desc[0]);
+  };
   // Resume pumping on the next macrotask (deduplicated).
   function queuePump() {
     if (run.turn) return;
@@ -2486,30 +2515,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         } finally {
           abi.releaseFrag(token);
         }
-        fragsEmitted++;
-        const now = performance.now();
-        firstEmitMs ??= now - t0;
-        requestDraw();
-        if (now - lastProgressPost > 50 || fragsEmitted === 1) {
-          lastProgressPost = now;
-          self.postMessage({
-            type: "progress",
-            qid: rec.query,
-            viewportId: msg.viewportId,
-            firstEmitMs,
-            elapsedMs: now - t0,
-            bytesIn: totalBytesIn,
-            fragsEmitted,
-            httpGets,
-            arenaPeak: abi.arena().peak,
-            proof: liveCounters(),
-            stripBytes,
-          });
-        }
-        if (uploadBudgetSpent(slowMo === "paced")) {
-          gateUploads();
-          break;
-        }
+        if (finishNativeUpload(rec.query)) break;
       } else if (code === 3) {
         // Done is atomic: everything that can fail (a GL allocation in the commit, the sketch
         // read) runs while the run is still live, so a failure ends it Failed through the

@@ -229,7 +229,7 @@ impl Engine {
         let mut underlay_units = 0usize;
         let mut manifest = None;
         let mut step_cost = 0u64;
-        let mut preloaded = Vec::new();
+        let mut preloaded: Vec<std::ops::Range<usize>> = Vec::new();
         let mut acceleration = None;
         let adaptive = self.link.is_adaptive()
             && q.inputs
@@ -624,7 +624,13 @@ impl Engine {
                                     matches!(h.masks[tile.tile_id as usize], ClipMask::Empty)
                                 })
                             {
-                                preloaded.push(i..i + 1);
+                                if let Some(last) = preloaded.last_mut()
+                                    && last.end == i
+                                {
+                                    last.end = i + 1;
+                                } else {
+                                    preloaded.push(i..i + 1);
+                                }
                             }
                         }
                     }
@@ -1288,6 +1294,7 @@ impl Engine {
                         op: CompositeOp::BestByKey { key_expr, .. },
                     } = &q.program
                 {
+                    self.composite_key_first_skipped.clear();
                     self.composite_key_first = plan.enable_key_first_with_stats(
                         sources,
                         value,
