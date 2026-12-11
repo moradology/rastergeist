@@ -452,9 +452,9 @@ impl TimedNet {
                 } else {
                     b.next_chunk as f64
                 };
-                if (target as f64) > b.wire + 1e-7 {
+                if target > b.wire + 1e-7 {
                     *counts.entry(b.origin).or_default() += 1;
-                    targets.push((id, target as f64));
+                    targets.push((id, target));
                 }
             }
             for &(id, target) in &targets {

@@ -317,9 +317,14 @@ impl Engine {
                     }
                     let mirrored =
                         if fill_reg.is_none() && histogram_only && unit.deps.len() < slots {
+                            let tile = tile.unwrap();
+                            let scene = analytics
+                                .native()
+                                .map_or(0, |h| h.group(tile.tile_id) as u32);
                             self.residency.bands().analytics_rows(
                                 q.id,
-                                tile.unwrap(),
+                                scene,
+                                tile,
                                 unit.output_rect.y0 + local_y as u32,
                                 &unit.deps,
                             )

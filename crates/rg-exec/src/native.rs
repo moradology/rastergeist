@@ -171,7 +171,7 @@ impl Default for HistogramCache {
                 size_of::<Layer<HistogramParams>>()
                     + 96
                     + l.inputs.capacity() * size_of::<InputBinding>()
-                    + l.program.insns().len() * size_of::<rg_expr::Insn>()
+                    + size_of_val(l.program.insns())
             },
         }))
     }
@@ -250,6 +250,10 @@ pub(super) struct NativeHistogram {
 }
 
 impl NativeHistogram {
+    pub(super) fn group(&self, tile_id: u32) -> usize {
+        self.groups[tile_id as usize]
+    }
+
     pub(super) fn new(
         masks: Vec<ClipMask>,
         tiles: &[NativeTileSpec],

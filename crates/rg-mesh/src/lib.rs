@@ -111,7 +111,6 @@ pub struct Projection<'a> {
     grid: Cow<'a, GeoGrid>,
     points: &'a Cell<u64>,
 }
-/// A source pixel-edge grid viewed through one display projection. Native
 
 impl<'a> Projection<'a> {
     /// A self-contained projection of one resolved IFD, for analytics clipping.

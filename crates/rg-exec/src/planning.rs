@@ -242,7 +242,7 @@ impl Engine {
                 have,
                 pixels,
                 projection,
-            } => 'mosaic: {
+            } => {
                 let paged = cfg!(target_arch = "wasm32")
                     || (self.ledger_residency && self.residency.is_paged());
                 // Opaque occlusion is exact only when validity is the input's own.
@@ -322,10 +322,7 @@ impl Engine {
                             };
                             // The same shader signature serves the whole instanced scene pass.
                             // Per-scene nodata, physical windows and textures are rebound for each draw.
-                            if self.cfg.gpu_expr
-                                && (q.program.scalar().is_none() || !*analytics)
-                                && !planner.meshes().is_empty()
-                            {
+                            if self.cfg.gpu_expr && !planner.meshes().is_empty() {
                                 let views: Option<Vec<_>> = planner
                                     .meshes()
                                     .iter()
@@ -398,48 +395,38 @@ impl Engine {
                                             });
                                         }
                                     };
-                                    let mut rows = rg_plan::NativeRowPlanner::new(
-                                        self.sources.indices(),
-                                        self.cfg.streaming_band_rows,
-                                        q.output.format,
-                                        self.arena.budget(),
-                                    );
-                                    for w in raw.work {
-                                        if let Err(e) = w.append(&mut rows, &scenes[w.scene].inputs)
-                                        {
-                                            break 'step Err(e);
-                                        }
-                                    }
+                                    q.mosaic_raw_work = Some(raw.work);
                                     manifest = Some((0, Some(Action::GpuLayer(raw.manifest))));
-                                    break 'mosaic Ok(Some(rows.finish()));
                                 }
                             }
-                            match paged_mosaic(
-                                &mut self.residency,
-                                planner.meshes(),
-                                q.id,
-                                scenes,
-                                display,
-                                layout,
-                                cap,
-                                self.cfg.dynamic_coverage,
-                            ) {
-                                Ok((bytes, extra)) => {
-                                    manifest = Some((0, Some(Action::NativeView(bytes))));
-                                    self.native_stats.mesh_verts = planner
-                                        .meshes()
-                                        .iter()
-                                        .map(|(_, m)| m.vertices.len() as u64)
-                                        .sum();
-                                    self.native_stats.mesh_tris = planner
-                                        .meshes()
-                                        .iter()
-                                        .map(|(_, m)| (m.indices.len() / 3) as u64)
-                                        .sum();
-                                    self.native_stats.tiles_visible += extra.len() as u64;
-                                    q.mosaic_extra = extra;
+                            if q.mosaic_raw_work.is_none() {
+                                match paged_mosaic(
+                                    &mut self.residency,
+                                    planner.meshes(),
+                                    q.id,
+                                    scenes,
+                                    display,
+                                    layout,
+                                    cap,
+                                    self.cfg.dynamic_coverage,
+                                ) {
+                                    Ok((bytes, extra)) => {
+                                        manifest = Some((0, Some(Action::NativeView(bytes))));
+                                        self.native_stats.mesh_verts = planner
+                                            .meshes()
+                                            .iter()
+                                            .map(|(_, m)| m.vertices.len() as u64)
+                                            .sum();
+                                        self.native_stats.mesh_tris = planner
+                                            .meshes()
+                                            .iter()
+                                            .map(|(_, m)| (m.indices.len() / 3) as u64)
+                                            .sum();
+                                        self.native_stats.tiles_visible += extra.len() as u64;
+                                        q.mosaic_extra = extra;
+                                    }
+                                    Err(e) => break 'step Err(e),
                                 }
-                                Err(e) => break 'step Err(e),
                             }
                         } else {
                             let geometry = layout
@@ -533,7 +520,10 @@ impl Engine {
                             layers,
                             &mut self.histogram_cache,
                         );
-                        if self.ledger_residency && self.page_readback {
+                        if q.mosaic_raw_work.is_none()
+                            && self.ledger_residency
+                            && self.page_readback
+                        {
                             hist.queue_shadows(&tiles, |t| {
                                 q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
                             });
@@ -573,17 +563,50 @@ impl Engine {
                             (h > 1).then(|| u64::from(rows.min(h - 1)))
                         })
                         .sum();
-                    let (mut plan, coarse_units) = layout.schedule_with_extra(
-                        &q.mosaic_extra,
-                        self.sources.indices(),
-                        scenes,
-                        self.arena.budget(),
-                        self.cfg.streaming_band_rows,
-                        q.output.format,
-                        |id, t| {
-                            camera_tile_mode(t, resident(id, t), retained, native_hist.as_ref())
-                        },
-                    )?;
+                    let (mut plan, coarse_units) = if let Some(raw_work) = q.mosaic_raw_work.take()
+                    {
+                        let mut planner = rg_plan::NativeRowPlanner::new(
+                            self.sources.indices(),
+                            self.cfg.streaming_band_rows,
+                            q.output.format,
+                            self.arena.budget(),
+                        );
+                        for w in raw_work {
+                            w.append(&mut planner, &scenes[w.scene].inputs)?;
+                        }
+                        if let Some(hist) = &native_hist {
+                            for (m, &scene_id) in layout.view.tiles.iter().zip(&layout.scene_ids) {
+                                let tile = m.tile;
+                                if !matches!(hist.masks[tile.tile_id as usize], ClipMask::Empty) {
+                                    let resident = self.residency.bands().resident_inputs(
+                                        q.id,
+                                        scene_id as u32,
+                                        tile,
+                                    );
+                                    planner.push_output(
+                                        &scenes[scene_id].inputs,
+                                        tile,
+                                        NativeTileMode::HistogramOnly,
+                                        rg_plan::NativeOutput::HistogramOnly,
+                                        &resident,
+                                    )?;
+                                }
+                            }
+                        }
+                        (planner.finish(), 0)
+                    } else {
+                        layout.schedule_with_extra(
+                            &q.mosaic_extra,
+                            self.sources.indices(),
+                            scenes,
+                            self.arena.budget(),
+                            self.cfg.streaming_band_rows,
+                            q.output.format,
+                            |id, t| {
+                                camera_tile_mode(t, resident(id, t), retained, native_hist.as_ref())
+                            },
+                        )?
+                    };
                     acceleration = Some(apply_stats(
                         &mut plan,
                         &q.program,
@@ -909,7 +932,7 @@ impl Engine {
                             for tile in &tiles {
                                 if !matches!(hist.masks[tile.tile_id as usize], ClipMask::Empty) {
                                     let resident =
-                                        self.residency.bands().resident_inputs(q.id, *tile);
+                                        self.residency.bands().resident_inputs(q.id, 0, *tile);
                                     planner.push_output(
                                         &q.inputs,
                                         *tile,

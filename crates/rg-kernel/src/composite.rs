@@ -368,9 +368,10 @@ mod tests {
         for pixels in [23usize, 279] {
             for scenes in [1u16, 2, 3, 5, 8, 15, 16, 31, 32, 33, 50, 64, 255] {
                 for q in [None, Some(0.), Some(0.25), Some(0.5), Some(0.9), Some(1.)] {
-                    let kind = q.map_or(CompositeKind::Median, |q: f32| CompositeKind::Percentile {
-                        q_bits: q.to_bits(),
-                    });
+                    let kind =
+                        q.map_or(CompositeKind::Median, |q: f32| CompositeKind::Percentile {
+                            q_bits: q.to_bits(),
+                        });
                     let mut acc = Reduction::with_scenes(kind, pixels, scenes).unwrap();
                     let mut expected = Vec::new();
                     for pixel in 0..pixels {
@@ -414,7 +415,10 @@ mod tests {
                     }
                     let mut actual = vec![0; expected.len()];
                     acc.write_words(&mut actual);
-                    assert_eq!(actual, expected, "{pixels} pixels, {scenes} scenes, q={q:?}");
+                    assert_eq!(
+                        actual, expected,
+                        "{pixels} pixels, {scenes} scenes, q={q:?}"
+                    );
                 }
             }
         }

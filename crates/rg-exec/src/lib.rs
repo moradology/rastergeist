@@ -1573,9 +1573,8 @@ impl Engine {
                 self.discard_fetch(id, true);
             }
         }
-        let is_h1 = origin.is_some_and(|o| {
-            matches!(self.network.estimate(o).transport, Transport::Http1 { .. })
-        });
+        let is_h1 = origin
+            .is_some_and(|o| matches!(self.network.estimate(o).transport, Transport::Http1 { .. }));
         while !self.budget().can_dispatch_beside_drain(origin) {
             let budget = self.budget();
             if let Some(id) = budget.preemptible(origin) {

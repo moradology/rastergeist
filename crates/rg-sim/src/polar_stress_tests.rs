@@ -120,9 +120,9 @@ fn flat(v: rg_plan::MeshVertex) -> [f64; 4] {
 }
 
 fn point_in_uv_tri(u: f64, v: f64, t: [[f64; 4]; 3]) -> bool {
-    let a = [f64::from(t[0][2]), f64::from(t[0][3])];
-    let b = [f64::from(t[1][2]), f64::from(t[1][3])];
-    let c = [f64::from(t[2][2]), f64::from(t[2][3])];
+    let a = [t[0][2], t[0][3]];
+    let b = [t[1][2], t[1][3]];
+    let c = [t[2][2], t[2][3]];
     let cross = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
         (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
     };
@@ -137,7 +137,11 @@ fn point_in_uv_tri(u: f64, v: f64, t: [[f64; 4]; 3]) -> bool {
 /// Samples the source image densely in pixel space (forward projection only, so it is immune
 /// to out-of-zone inverse fold-back!) to determine ground-truth visible tiles within the Mercator cap,
 /// then verifies every emitted triangle for world-spanning edges and interpolation accuracy.
-fn evaluate_case(name: &'static str, cog: &CogIndex, camera: Camera3857) -> (CaseMetrics, Option<NativeView>) {
+fn evaluate_case(
+    name: &'static str,
+    cog: &CogIndex,
+    camera: Camera3857,
+) -> (CaseMetrics, Option<NativeView>) {
     let src = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
     let sources = BTreeMap::from([(SourceId(1), cog.clone())]);
 
@@ -271,7 +275,7 @@ fn evaluate_case(name: &'static str, cog: &CogIndex, camera: Camera3857) -> (Cas
                     let t = [tri[0], tri[1], tri[2]].map(|i| flat(m.vertices[i as usize]));
                     let mut spans = false;
                     for i in 0..3 {
-                        if (f64::from(t[i][0]) - f64::from(t[(i + 1) % 3][0])).abs() >= CAP {
+                        if (t[i][0] - t[(i + 1) % 3][0]).abs() >= CAP {
                             spans = true;
                         }
                     }
@@ -292,11 +296,7 @@ fn evaluate_case(name: &'static str, cog: &CogIndex, camera: Camera3857) -> (Cas
                         (1.0 / 3.0, 1.0 / 3.0),
                     ] {
                         let c = 1.0 - a - b;
-                        let at = |idx: usize| {
-                            a * f64::from(t[0][idx])
-                                + b * f64::from(t[1][idx])
-                                + c * f64::from(t[2][idx])
-                        };
+                        let at = |idx: usize| a * t[0][idx] + b * t[1][idx] + c * t[2][idx];
                         let px = m.origin[0] + at(0);
                         let py = m.origin[1] + at(1);
                         if py.abs() > CAP + 1e-3 {
@@ -307,8 +307,8 @@ fn evaluate_case(name: &'static str, cog: &CogIndex, camera: Camera3857) -> (Cas
                             f64::from(m.tile.valid_rect.y0) + at(3),
                         ) {
                             if ey.abs() <= CAP + 1e-3 && ex.is_finite() && ey.is_finite() {
-                                let err = ((unwrap_x(ex, px) - px) / res[0])
-                                    .hypot((ey - py) / res[1]);
+                                let err =
+                                    ((unwrap_x(ex, px) - px) / res[0]).hypot((ey - py) / res[1]);
                                 max_err = max_err.max(err);
                             }
                         }
@@ -362,13 +362,17 @@ fn build_stress_cases() -> Vec<(&'static str, CogIndex, Camera3857)> {
     // 3. Pacific antimeridian (±180°) straddling tiles:
     //    (a) EPSG:4326 straddling 180° (lon in [176°, 184°], lat in [16°, 24°])
     let cog_4326_am = make_geographic_cog([180.0, 20.0], 8.0);
-    let (_, y20) = geo.transform_point(&CrsModel::Epsg3857, 180.0, 20.0).unwrap();
+    let (_, y20) = geo
+        .transform_point(&CrsModel::Epsg3857, 180.0, 20.0)
+        .unwrap();
     let cam_4326_am = view(CAP, y20, 512, 512, 3_000.0);
 
     //    (b) EPSG:32601 (UTM 1N, CM = -177°) extending west across 180°
     let utm1 = CrsModel::from_epsg(32601).unwrap();
     let (u1x, u1y) = geo.transform_point(&utm1, 180.0, 52.0).unwrap();
-    let (_, y52) = geo.transform_point(&CrsModel::Epsg3857, 180.0, 52.0).unwrap();
+    let (_, y52) = geo
+        .transform_point(&CrsModel::Epsg3857, 180.0, 52.0)
+        .unwrap();
     let cog_32601_am = make_projected_cog(32601, [u1x, u1y], 120_000.0, 0);
     let cam_32601_am = view(CAP, y52, 512, 512, 600.0);
 
@@ -413,7 +417,12 @@ fn build_stress_cases() -> Vec<(&'static str, CogIndex, Camera3857)> {
     // 5. Partially Mercator-cap-clipped & wholly outside-cap / out-of-zone views:
     //    (a) Partially cap-clipped: camera straddles +CAP (y in [CAP - 1.5e6, CAP + 1.5e6])
     let cam_partial_cap = Camera3857 {
-        bounds: [-6_000_000.0, CAP - 1_500_000.0, 6_000_000.0, CAP + 1_500_000.0],
+        bounds: [
+            -6_000_000.0,
+            CAP - 1_500_000.0,
+            6_000_000.0,
+            CAP + 1_500_000.0,
+        ],
         width: 600,
         height: 300,
     };
@@ -427,38 +436,87 @@ fn build_stress_cases() -> Vec<(&'static str, CogIndex, Camera3857)> {
     };
     //    (c) Camera wholly outside UTM zone (Europe, ~130° away from UTM 10N CM -123°)
     //        -> MUST emit 0 tiles (immune to TM inverse fold-back)!
-    let (eux, euy) = geo.transform_point(&CrsModel::Epsg3857, 10.0, 48.0).unwrap();
+    let (eux, euy) = geo
+        .transform_point(&CrsModel::Epsg3857, 10.0, 48.0)
+        .unwrap();
     let cam_utm_far_away = view(eux, euy, 512, 512, 10_000.0);
     //    (d) South Pole EPSG:3031 partially clipped by -CAP at fine zoom (6 km/px)
     let cog_3031_partial = make_projected_cog(3031, [250_000.0, -250_000.0], 1_600_000.0, 0);
     let cam_3031_partial_cap = Camera3857 {
-        bounds: [-3_000_000.0, -CAP - 600_000.0, 3_000_000.0, -CAP + 900_000.0],
+        bounds: [
+            -3_000_000.0,
+            -CAP - 600_000.0,
+            3_000_000.0,
+            -CAP + 900_000.0,
+        ],
         width: 500,
         height: 250,
     };
 
     vec![
         ("1a_3031_south_pole_wide", cog_3031_pole, cam_3031_wide),
-        ("1b_3031_south_pole_cap_zoom", cog_3031_exact_vertex, cam_3031_cap_zoom),
-        ("2a_3413_north_pole_wide", cog_3413_pole.clone(), cam_3413_wide),
-        ("2b_3413_shared_pole_corner", cog_3413_shared_pole, cam_3413_shared),
+        (
+            "1b_3031_south_pole_cap_zoom",
+            cog_3031_exact_vertex,
+            cam_3031_cap_zoom,
+        ),
+        (
+            "2a_3413_north_pole_wide",
+            cog_3413_pole.clone(),
+            cam_3413_wide,
+        ),
+        (
+            "2b_3413_shared_pole_corner",
+            cog_3413_shared_pole,
+            cam_3413_shared,
+        ),
         ("3a_4326_antimeridian", cog_4326_am, cam_4326_am),
         ("3b_32601_antimeridian", cog_32601_am, cam_32601_am),
         ("3c_32660_antimeridian", cog_32660_am, cam_32660_am),
-        ("4a_32610_utm_wide_gt45deg", cog_32610_pyr.clone(), cam_32610_wide),
-        ("4b_32610_utm_global", cog_32610_pyr.clone(), cam_32610_global),
-        ("4c_32610_utm_offset_55deg", cog_32610_pyr.clone(), cam_32610_offset_far),
-        ("4d_32610_utm_sliver_west", cog_32610_large, cam_32610_sliver_west),
+        (
+            "4a_32610_utm_wide_gt45deg",
+            cog_32610_pyr.clone(),
+            cam_32610_wide,
+        ),
+        (
+            "4b_32610_utm_global",
+            cog_32610_pyr.clone(),
+            cam_32610_global,
+        ),
+        (
+            "4c_32610_utm_offset_55deg",
+            cog_32610_pyr.clone(),
+            cam_32610_offset_far,
+        ),
+        (
+            "4d_32610_utm_sliver_west",
+            cog_32610_large,
+            cam_32610_sliver_west,
+        ),
         ("5a_3413_partial_cap_clip", cog_3413_pole, cam_partial_cap),
-        ("5b_3413_wholly_above_cap", cog_wholly_outside_cap, cam_global_in_cap),
-        ("5c_32610_out_of_zone_europe", cog_32610_pyr, cam_utm_far_away),
-        ("5d_3031_partial_cap_fine", cog_3031_partial, cam_3031_partial_cap),
+        (
+            "5b_3413_wholly_above_cap",
+            cog_wholly_outside_cap,
+            cam_global_in_cap,
+        ),
+        (
+            "5c_32610_out_of_zone_europe",
+            cog_32610_pyr,
+            cam_utm_far_away,
+        ),
+        (
+            "5d_3031_partial_cap_fine",
+            cog_3031_partial,
+            cam_3031_partial_cap,
+        ),
     ]
 }
 
 #[test]
 fn polar_antimeridian_stress_report() {
-    println!("\n| Scenario | Status | IFD | Tiles | RefVis | Missed | Uncov | SpanTri | MaxErrPx | RepErrPx | Verts | Tris | ProjPts | PlanMs |");
+    println!(
+        "\n| Scenario | Status | IFD | Tiles | RefVis | Missed | Uncov | SpanTri | MaxErrPx | RepErrPx | Verts | Tris | ProjPts | PlanMs |"
+    );
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (name, cog, cam) in build_stress_cases() {
         let (m, _) = evaluate_case(name, &cog, cam);
@@ -488,12 +546,30 @@ fn stress_polar_singularity_tiles_3031_and_3413() {
         let (m, view) = evaluate_case(name, &cog, cam);
         assert_eq!(m.status, "OK", "{name} failed: {}", m.status);
         let view = view.unwrap();
-        assert_eq!(m.missed_tiles, 0, "{name}: missed {} visible tiles", m.missed_tiles);
-        assert_eq!(m.uncovered_samples, 0, "{name}: {} uncovered visible samples", m.uncovered_samples);
+        assert_eq!(
+            m.missed_tiles, 0,
+            "{name}: missed {} visible tiles",
+            m.missed_tiles
+        );
+        assert_eq!(
+            m.uncovered_samples, 0,
+            "{name}: {} uncovered visible samples",
+            m.uncovered_samples
+        );
         assert!(m.tiles_emitted > 0, "{name}: expected visible tiles");
-        assert_eq!(m.world_spanning_tris, 0, "{name}: emitted world-spanning triangles");
-        assert!(m.max_err_px <= 0.25, "{name}: max_err_px = {:.4} > 0.25", m.max_err_px);
-        assert!(view.max_err_micro_px <= 250_000, "{name}: reported err > 0.25 px");
+        assert_eq!(
+            m.world_spanning_tris, 0,
+            "{name}: emitted world-spanning triangles"
+        );
+        assert!(
+            m.max_err_px <= 0.25,
+            "{name}: max_err_px = {:.4} > 0.25",
+            m.max_err_px
+        );
+        assert!(
+            view.max_err_micro_px <= 250_000,
+            "{name}: reported err > 0.25 px"
+        );
     }
 }
 
@@ -503,12 +579,30 @@ fn stress_antimeridian_tiles_4326_32601_32660() {
         let (m, view) = evaluate_case(name, &cog, cam);
         assert_eq!(m.status, "OK", "{name} failed: {}", m.status);
         let view = view.unwrap();
-        assert_eq!(m.missed_tiles, 0, "{name}: missed {} visible tiles", m.missed_tiles);
-        assert_eq!(m.uncovered_samples, 0, "{name}: {} uncovered visible samples", m.uncovered_samples);
+        assert_eq!(
+            m.missed_tiles, 0,
+            "{name}: missed {} visible tiles",
+            m.missed_tiles
+        );
+        assert_eq!(
+            m.uncovered_samples, 0,
+            "{name}: {} uncovered visible samples",
+            m.uncovered_samples
+        );
         assert!(m.tiles_emitted > 0, "{name}: expected visible tiles");
-        assert_eq!(m.world_spanning_tris, 0, "{name}: emitted world-spanning triangles");
-        assert!(m.max_err_px <= 0.25, "{name}: max_err_px = {:.4} > 0.25", m.max_err_px);
-        assert!(view.max_err_micro_px <= 250_000, "{name}: reported err > 0.25 px");
+        assert_eq!(
+            m.world_spanning_tris, 0,
+            "{name}: emitted world-spanning triangles"
+        );
+        assert!(
+            m.max_err_px <= 0.25,
+            "{name}: max_err_px = {:.4} > 0.25",
+            m.max_err_px
+        );
+        assert!(
+            view.max_err_micro_px <= 250_000,
+            "{name}: reported err > 0.25 px"
+        );
     }
 }
 
@@ -523,12 +617,30 @@ fn stress_wide_out_of_zone_utm_selects_coarse_ifd_and_misses_zero_tiles() {
             "{name}: wide zoomed-out UTM must pick coarsest IFD 3, got IFD {}",
             m.resolved_ifd
         );
-        assert_eq!(m.missed_tiles, 0, "{name}: missed {} visible tiles", m.missed_tiles);
-        assert_eq!(m.uncovered_samples, 0, "{name}: {} uncovered visible samples", m.uncovered_samples);
+        assert_eq!(
+            m.missed_tiles, 0,
+            "{name}: missed {} visible tiles",
+            m.missed_tiles
+        );
+        assert_eq!(
+            m.uncovered_samples, 0,
+            "{name}: {} uncovered visible samples",
+            m.uncovered_samples
+        );
         assert!(m.tiles_emitted > 0, "{name}: expected visible tiles");
-        assert_eq!(m.world_spanning_tris, 0, "{name}: emitted world-spanning triangles");
-        assert!(m.max_err_px <= 0.25, "{name}: max_err_px = {:.4} > 0.25", m.max_err_px);
-        assert!(view.max_err_micro_px <= 250_000, "{name}: reported err > 0.25 px");
+        assert_eq!(
+            m.world_spanning_tris, 0,
+            "{name}: emitted world-spanning triangles"
+        );
+        assert!(
+            m.max_err_px <= 0.25,
+            "{name}: max_err_px = {:.4} > 0.25",
+            m.max_err_px
+        );
+        assert!(
+            view.max_err_micro_px <= 250_000,
+            "{name}: reported err > 0.25 px"
+        );
     }
 }
 
@@ -541,12 +653,30 @@ fn stress_partial_cap_clip_and_wholly_outside_zero_block_gets() {
         let (m, view) = evaluate_case(name, cog, *cam);
         assert_eq!(m.status, "OK", "{name} failed: {}", m.status);
         let view = view.unwrap();
-        assert_eq!(m.missed_tiles, 0, "{name}: missed {} visible tiles", m.missed_tiles);
-        assert_eq!(m.uncovered_samples, 0, "{name}: {} uncovered visible samples", m.uncovered_samples);
+        assert_eq!(
+            m.missed_tiles, 0,
+            "{name}: missed {} visible tiles",
+            m.missed_tiles
+        );
+        assert_eq!(
+            m.uncovered_samples, 0,
+            "{name}: {} uncovered visible samples",
+            m.uncovered_samples
+        );
         assert!(m.tiles_emitted > 0, "{name}: expected visible tiles");
-        assert_eq!(m.world_spanning_tris, 0, "{name}: emitted world-spanning triangles");
-        assert!(m.max_err_px <= 0.25, "{name}: max_err_px = {:.4} > 0.25", m.max_err_px);
-        assert!(view.max_err_micro_px <= 250_000, "{name}: reported err > 0.25 px");
+        assert_eq!(
+            m.world_spanning_tris, 0,
+            "{name}: emitted world-spanning triangles"
+        );
+        assert!(
+            m.max_err_px <= 0.25,
+            "{name}: max_err_px = {:.4} > 0.25",
+            m.max_err_px
+        );
+        assert!(
+            view.max_err_micro_px <= 250_000,
+            "{name}: reported err > 0.25 px"
+        );
     }
 
     // 5b & 5c: wholly outside cap or out-of-zone -> 0 tiles emitted AND 0 HTTP block GETs!

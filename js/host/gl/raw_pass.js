@@ -160,6 +160,13 @@ int sampleLevels(vec2 q,vec2 dx,vec2 dy,bool filtered,out ${rgb ? "vec3" : "floa
 }`;
 }
 
+function layerMeta(layer) {
+  const rgb = Boolean(layer.stretch);
+  const signature = [rgb, ...layer.bindings.map(b => b.dtype)].join("/");
+  const shape = signature + "|" + expressionShape(layer.segments);
+  return { rgb, signature, shape };
+}
+
 export class RawPass {
   constructor(gl, sources = [TILE_VS, PAGED_SCALAR_FS, PAGED_RGBA_FS]) {
     this.gl = gl;
@@ -168,43 +175,80 @@ export class RawPass {
     this.tiers = new Map();
     this.cache = new ShaderCache(gl, p => programUniforms(gl, p));
     this.ring = new ExpressionRing(gl, EXPR_BLOCK_BYTES);
+    this.meta = new WeakMap();
+    this.shapes = new Set();
+    this.boundLayer = null;
   }
 
-  install(layer) {
+  _meta(layer) {
+    let info = this.meta.get(layer);
+    if (!info) {
+      info = layerMeta(layer);
+      this.meta.set(layer, info);
+    }
+    return info;
+  }
+
+  install(layer, layers = null) {
     this.layer = layer;
     this.firstFrame = true;
-    this.rgb = Boolean(layer.stretch);
-    this.signature = [this.rgb, ...layer.bindings.map(b => b.dtype)].join("/");
-    this.shape = this.signature + "|" + expressionShape(layer.segments);
+    const primary = this._meta(layer);
+    this.rgb = primary.rgb;
+    this.signature = primary.signature;
+    this.shape = primary.shape;
+    this.shapes = new Set([this.shape]);
     this.offsets = this.ring.update(layer.segments);
+    this.boundLayer = layer;
     if (!this.tiers.has(this.signature)) {
-      this.tiers.set(this.signature, program(this.gl, this.fragment(false), this.sources[0]));
+      this.tiers.set(this.signature, program(this.gl, this.fragment(false, layer, this.rgb), this.sources[0]));
+    }
+    if (layers) {
+      for (const sceneLayer of layers) {
+        if (!sceneLayer || sceneLayer === layer) continue;
+        const info = this._meta(sceneLayer);
+        this.shapes.add(info.shape);
+        if (!this.tiers.has(info.signature)) {
+          this.tiers.set(info.signature, program(this.gl, this.fragment(false, sceneLayer, info.rgb), this.sources[0]));
+        }
+      }
     }
   }
 
-  fragment(compiled) {
-    const chunk = this.rgb ? PAGED_RGBA_SAMPLING_GLSL : PAGED_SAMPLING_GLSL;
-    return this.sources[this.rgb ? 2 : 1].replace(chunk, () => rawSampling(this.layer, compiled, this.rgb));
+  fragment(compiled, layer = this.layer, rgb = this.rgb) {
+    const chunk = rgb ? PAGED_RGBA_SAMPLING_GLSL : PAGED_SAMPLING_GLSL;
+    return this.sources[rgb ? 2 : 1].replace(chunk, () => rawSampling(layer, compiled, rgb));
   }
 
   get pending() {
-    const entry = this.cache.entries.get(this.shape);
-    return Boolean(this.cache.ext && (!entry || (entry.program && !entry.ready)));
+    if (!this.cache.ext) return false;
+    for (const shape of this.shapes.size ? this.shapes : [this.shape]) {
+      const entry = this.cache.entries.get(shape);
+      if (!entry || (entry.program && !entry.ready)) return true;
+    }
+    return false;
   }
 
-  pass() {
+  pass(layer = this.layer) {
     const first = this.firstFrame;
-    this.firstFrame = false;
-    if (first && !this.cache.entries.has(this.shape)) return this.tiers.get(this.signature);
+    if (layer === this.layer) this.firstFrame = false;
+    const { rgb, signature, shape } = layer === this.layer ? this : this._meta(layer);
+    if (!this.tiers.has(signature)) {
+      this.tiers.set(signature, program(this.gl, this.fragment(false, layer, rgb), this.sources[0]));
+    }
+    if (first && !this.cache.entries.has(shape)) return this.tiers.get(signature);
     return (
-      this.cache.get(this.shape, this.sources[0], () => this.fragment(true)) ??
-      this.tiers.get(this.signature)
+      this.cache.get(shape, this.sources[0], () => this.fragment(true, layer, rgb)) ??
+      this.tiers.get(signature)
     );
   }
 
   bind(pass, pools, scene, lut) {
     const gl = this.gl,
       layer = scene.rawLayer;
+    if (this.boundLayer !== layer) {
+      this.offsets = this.ring.update(layer.segments);
+      this.boundLayer = layer;
+    }
     this.ring.bind(this.binding);
     if (!pass.rawInitialized) {
       gl.uniformBlockBinding(pass.p, gl.getUniformBlockIndex(pass.p, "Expression"), this.binding);

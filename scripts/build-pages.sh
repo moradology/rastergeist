@@ -27,10 +27,10 @@ python3 - "$VER" <<'PY'
 import sys
 from pathlib import Path
 v = sys.argv[1]
-for p in [Path("dist/index.html"), Path("dist/map.html"), Path("dist/stream.html"), Path("dist/stac-mosaic.html")]:
+for p in [Path("dist/index.html"), Path("dist/map.html"), Path("dist/stream.html"), Path("dist/stac-mosaic.html"), Path("dist/maplibre.html")]:
     s = p.read_text()
     for a in ["./host/worker.js", "./host/expr.js", "./host/wheel.js", "./rastergeist.js", "./stac/mosaic.js",
-              "./stac/viewport-controller.js"]:
+              "./stac/viewport-controller.js", "./maplibre/rastergeist-layer.js"]:
         s = s.replace(f'"{a}"', f'"{a}?v={v}"')
     p.write_text(s)
 r = Path("dist/rastergeist.js")

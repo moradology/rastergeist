@@ -1,9 +1,9 @@
 //! Per-query mosaic frontier: which lower tiles may skip or start, from the
 //! strips an execution engine reports back.
+use crate::{OverlapDag, ScreenMask};
 use rg_core::{BlockKey, Rect, SourceId, r32ui};
 use rg_mesh::MeshLevel;
 use rg_plan::{NativeTileSpec, Plan};
-use crate::{OverlapDag, ScreenMask};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -50,7 +50,6 @@ impl CoverageLayer {
         }
     }
 }
-
 
 /// What the host and the static planner tell a new [`MosaicFrontier`].
 #[derive(Default)]

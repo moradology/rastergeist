@@ -1506,3 +1506,158 @@ fn failed_band_replacement_restores_warm_pages_mirrors_and_lru() {
     assert_eq!(stats.blocks_fetched, 4);
     assert_eq!(stats.histogram.unwrap().valid_count, 256 * 256);
 }
+
+#[test]
+fn scalar_mosaic_gpu_expr_with_analytics_and_warm_formula_switch() {
+    let make_band = |bbox: [f64; 4], value: fn(u32, u32) -> u16| {
+        let spec = GeoTiffSpec {
+            width: 256,
+            height: 256,
+            bands: 1,
+            sample: GeoTiffSample::U16,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            sample_format_tag: true,
+            nodata: None,
+            bbox,
+            epsg: 3857,
+        };
+        write_geotiff_with_options(
+            &spec,
+            GeoTiffWriteOptions {
+                tile_size: Some(128),
+                overviews: false,
+                ..Default::default()
+            },
+            |buf| {
+                for y in 0..256 {
+                    for x in 0..256 {
+                        buf.extend_from_slice(&value(x, y).to_le_bytes());
+                    }
+                }
+            },
+        )
+        .to_vec()
+    };
+    let files = [
+        (
+            SourceId(1),
+            make_band([0., 0., 256., 256.], |x, y| (x + y + 10) as u16),
+        ),
+        (
+            SourceId(2),
+            make_band([0., 0., 256., 256.], |x, _y| (2 * x + 30) as u16),
+        ),
+        (
+            SourceId(3),
+            make_band([128., 0., 384., 256.], |_x, y| (3 * y + 50) as u16),
+        ),
+        (
+            SourceId(4),
+            make_band([128., 0., 384., 256.], |x, y| (x + 2 * y + 70) as u16),
+        ),
+    ];
+    let scenes = || {
+        vec![
+            rg_exec::MosaicScene {
+                inputs: vec![
+                    InputBinding::auto(SourceId(1), 0),
+                    InputBinding::auto(SourceId(2), 0),
+                ],
+                bounds: Some([0., 0., 256., 256.]),
+            },
+            rg_exec::MosaicScene {
+                inputs: vec![
+                    InputBinding::auto(SourceId(3), 0),
+                    InputBinding::auto(SourceId(4), 0),
+                ],
+                bounds: Some([128., 0., 384., 256.]),
+            },
+        ]
+    };
+    let cam = camera(192., 128., 384, 1.);
+    let p1 = Program::compile(&Expr::norm_diff(Expr::band(0), Expr::band(1))).unwrap();
+    let p2 = Program::compile(&Expr::norm_diff(
+        Expr::band_scaled(0, 1., 50.),
+        Expr::band(1),
+    ))
+    .unwrap();
+    let hist_spec = Some((-1., 1., 16));
+
+    let run =
+        |gpu_expr: bool| {
+            let mut e = Engine::new(Config {
+                gpu_expr,
+                page_size: 128,
+                retain_warm: false,
+                ..Default::default()
+            });
+            e.set_ledger_residency(true);
+            let mut net = SimNet::new(77, 64, 8192);
+            for (id, file) in &files {
+                e.register_source_index(*id, parse_cog(file).unwrap());
+                net.add_source(*id, file.clone(), "mosaic");
+            }
+            e.submit_native_mosaic_with_sketch(
+                scenes(),
+                cam,
+                p1.clone(),
+                Default::default(),
+                true,
+                hist_spec,
+            );
+            let mut gpu_layers_1 = 0;
+            let stats1 = net
+                .drive(&mut e, |e, a| {
+                    match a {
+                        Action::GpuLayer(_) => gpu_layers_1 += 1,
+                        Action::NativeView(_) => {
+                            assert!(!gpu_expr, "expected GpuLayer, not NativeView")
+                        }
+                        Action::NativeBandStrip { token, .. }
+                        | Action::NativeStrip { token, .. } => e.release(token),
+                        a => panic!("{a:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            // Warm formula switch on the same scenes and camera.
+            e.submit_native_mosaic_with_sketch(
+                scenes(),
+                cam,
+                p2.clone(),
+                Default::default(),
+                true,
+                hist_spec,
+            );
+            let mut gpu_layers_2 = 0;
+            let stats2 = net
+                .drive(&mut e, |e, a| {
+                    match a {
+                        Action::GpuLayer(_) => gpu_layers_2 += 1,
+                        Action::NativeView(_) => {
+                            assert!(!gpu_expr, "expected GpuLayer, not NativeView")
+                        }
+                        Action::NativeBandStrip { .. } if gpu_expr => {
+                            panic!("warm formula switch should not emit band strips")
+                        }
+                        Action::NativeBandStrip { token, .. }
+                        | Action::NativeStrip { token, .. } => e.release(token),
+                        a => panic!("{a:?}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            (gpu_layers_1, stats1, gpu_layers_2, stats2)
+        };
+
+    let (_, ref1, _, ref2) = run(false);
+    let (layers1, raw1, layers2, raw2) = run(true);
+    assert_eq!(layers1, 1);
+    assert_eq!(layers2, 1);
+    assert_eq!(raw1.histogram, ref1.histogram);
+    assert_eq!(raw2.histogram, ref2.histogram);
+    assert_eq!((raw2.http_block_fetches, raw2.blocks_fetched), (0, 0));
+}

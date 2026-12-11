@@ -24,7 +24,11 @@ pub(super) const FLOATS: [u32; 18] = [
 ];
 
 fn scalar_word(value: f32, valid: bool) -> [u8; 4] {
-    let word = if valid { r32ui::encode(value) } else { r32ui::NODATA };
+    let word = if valid {
+        r32ui::encode(value)
+    } else {
+        r32ui::NODATA
+    };
     word.to_le_bytes()
 }
 
@@ -222,10 +226,22 @@ fn plans_match_register_dataflow_and_decline_unsupported_rows_before_writing() {
     let insns = vec![
         load(4, 1),
         load(2, 0),
-        Insn { dst: 1, op: Op::Add(2, 4) },
-        Insn { dst: 4, op: Op::Sub(4, 2) },
-        Insn { dst: 4, op: Op::Div(4, 1) },
-        Insn { dst: 2, op: Op::Abs(2) },
+        Insn {
+            dst: 1,
+            op: Op::Add(2, 4),
+        },
+        Insn {
+            dst: 4,
+            op: Op::Sub(4, 2),
+        },
+        Insn {
+            dst: 4,
+            op: Op::Div(4, 1),
+        },
+        Insn {
+            dst: 2,
+            op: Op::Abs(2),
+        },
     ];
     let reordered = Program::new(insns, 4, 5, 2).unwrap();
     let plan = R32uiPlan::compile(&reordered).unwrap();
@@ -594,7 +610,10 @@ fn fast_path_is_taken_for_exactly_the_linear_forms() {
         Expr::add(Expr::add(x.clone(), y.clone()), Expr::band(2)),
         Expr::div(x.clone(), y.clone()),
         Expr::div(x.clone(), Expr::add(x.clone(), y.clone())),
-        Expr::div(Expr::sub(x.clone(), y.clone()), Expr::mul(x.clone(), y.clone())),
+        Expr::div(
+            Expr::sub(x.clone(), y.clone()),
+            Expr::mul(x.clone(), y.clone()),
+        ),
         Expr::div(
             Expr::sub(x.clone(), y.clone()),
             Expr::add(x.clone(), Expr::band(2)),

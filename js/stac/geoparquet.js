@@ -236,43 +236,42 @@ export class GeoParquetBackend {
     const predicate = queryPredicate(req.query);
     const items = new Map(), headers = [];
     const install = opts.installHeaderPack ?? this.install;
-    for (const part of await this.partitions(signal)) {
-      if (!partitionMatches(part, req.bbox, time)) continue;
-      const file = new PartitionFile(part, this.fetchImpl, signal);
-      let reader, footer;
-      try {
+    try {
+      for (const part of await this.partitions(signal)) {
+        if (!partitionMatches(part, req.bbox, time)) continue;
+        const file = new PartitionFile(part, this.fetchImpl, signal);
         if (!natural(part.size) || part.size < 12) throw new RangeError("Invalid Parquet partition size");
-        reader = this.reader ??= await hyparquetReader();
-        footer = await this.footer(file, reader);
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (this.fallbackBackend) return this.fallbackBackend.search(req, { ...opts, signal });
-        throw error;
-      }
-      const columns = footer.columns.filter(name => baseColumns.has(name) || name.startsWith("proj:") ||
-        Object.hasOwn(req.query ?? {}, name) || (name === "rg:headers" && install));
-      const matches = stats => statsMatch(stats, req.bbox, time, cap, footer.columns, part.bbox);
-      const indexColumns = [...(req.bbox ? ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"] : []),
-        ...(time ? ["datetime"] : []), ...(finite(cap) ? ["eo:cloud_cover"] : [])];
-      for (const group of footer.rowGroups) {
-        if (!matches(group.stats)) continue;
-        const pages = indexColumns.length ? await reader.readPageIndex?.(file, footer, group, indexColumns) : undefined;
-        for (const window of windows(group, pages, matches)) {
-          const rows = await reader.readRows(file, footer, window, columns);
-          if (!Array.isArray(rows) || rows.length !== window.rowEnd - window.rowStart) {
-            throw new Error("Incomplete Parquet row window");
-          }
-          for (const row of rows) {
-            const item = feature(row);
-            if (req.ids && !req.ids.includes(item.id) || req.collections?.length && !req.collections.includes(item.collection) ||
-                !local(item) || !predicate(item)) continue;
-            const key = JSON.stringify([item.collection, item.id]);
-            if (items.has(key)) continue;
-            items.set(key, item);
-            if (install && row["rg:headers"]) headers.push([item, row["rg:headers"]]);
+        const reader = this.reader ??= await hyparquetReader();
+        const footer = await this.footer(file, reader);
+        const columns = footer.columns.filter(name => baseColumns.has(name) || name.startsWith("proj:") ||
+          Object.hasOwn(req.query ?? {}, name) || (name === "rg:headers" && install));
+        const matches = stats => statsMatch(stats, req.bbox, time, cap, footer.columns, part.bbox);
+        const indexColumns = [...(req.bbox ? ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"] : []),
+          ...(time ? ["datetime"] : []), ...(finite(cap) ? ["eo:cloud_cover"] : [])];
+        for (const group of footer.rowGroups) {
+          if (!matches(group.stats)) continue;
+          const pages = indexColumns.length ? await reader.readPageIndex?.(file, footer, group, indexColumns) : undefined;
+          for (const window of windows(group, pages, matches)) {
+            const rows = await reader.readRows(file, footer, window, columns);
+            if (!Array.isArray(rows) || rows.length !== window.rowEnd - window.rowStart) {
+              throw new Error("Incomplete Parquet row window");
+            }
+            for (const row of rows) {
+              const item = feature(row);
+              if (req.ids && !req.ids.includes(item.id) || req.collections?.length && !req.collections.includes(item.collection) ||
+                  !local(item) || !predicate(item)) continue;
+              const key = JSON.stringify([item.collection, item.id]);
+              if (items.has(key)) continue;
+              items.set(key, item);
+              if (install && row["rg:headers"]) headers.push([item, row["rg:headers"]]);
+            }
           }
         }
       }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (this.fallbackBackend) return this.fallbackBackend.search(req, { ...opts, signal });
+      throw error;
     }
     signal?.throwIfAborted();
     for (const [item, payloads] of headers) {

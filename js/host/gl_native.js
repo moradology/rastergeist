@@ -160,7 +160,7 @@ export class NativeRenderer {
     return [this.overlay, this.pagedData, this.pagedRgbaData, this.stackData].filter(Boolean);
   }
 
-  /** The data program of the installed view: paged or per tile, scalar or RGBA8. */
+  /** The data program of the installed view: stack, GPU expression, scalar or RGBA8. */
   dataPass() {
     if (this.stack && this.drawsPaged) return this.stackData ??= initPagedPass(this.gl, program(this.gl, PAGED_STACK_FS));
     if (this.gpuLayer && this.drawsPaged) return this.rawPass.pass();
@@ -394,9 +394,11 @@ void main() {
     if (x < left || x >= right) x += WORLD * Math.round(((left+right)/2 - x) / WORLD);
     const col = Math.floor((x-left)*grid.width/(right-left)), row = Math.floor((top-y)*grid.height/(top-bottom));
     if (col < 0 || row < 0 || col >= grid.width || row >= grid.height) return null;
-    const gl = this.gl, previous = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    const gl = this.gl;
+    if (gl.isContextLost?.()) return null;
+    const previous = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     grid.readFbo ??= gl.createFramebuffer();
-    if (!grid.readFbo) throw Error("Cannot allocate viewport read framebuffer");
+    if (!grid.readFbo) return null;
     const out = new Uint32Array(4);
     try {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER,grid.readFbo);
@@ -507,6 +509,7 @@ uniform sampler2D u_image;
 out vec4 color;
 void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_COPY_VS);
     const target = this.directClaim = { width, height, bytes: 0 };
+    const previousFbo = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) ?? null;
     try {
       gl.activeTexture(gl.TEXTURE0);
       target.tex = this.texture(gl.RGBA8, width, height);
@@ -528,6 +531,9 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     } catch (error) {
       this.releaseDirectClaimTarget();
       throw error;
+    } finally {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, previousFbo);
     }
   }
 
@@ -568,61 +574,64 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     const directStencil = !needsClaim || this.hasDirectStencil(destination);
     if (directStencil) this.releaseDirectClaimTarget();
 
-    for (let i = 0; i < (showMesh ? 2 : 1); i++) {
-      const pass = i === 0 ? dataPass : this.overlay;
-      const claim = i === 0 && needsClaim;
-      if (claim && !directStencil) {
-        const target = this.ensureDirectClaimTarget(width, height);
-        if (!target) {
-          this.frame.claimTarget = "budget-exceeded";
+    try {
+      for (let i = 0; i < (showMesh ? 2 : 1); i++) {
+        const pass = i === 0 ? dataPass : this.overlay;
+        const claim = i === 0 && needsClaim;
+        if (claim && !directStencil) {
+          const target = this.ensureDirectClaimTarget(width, height);
+          if (!target) {
+            this.frame.claimTarget = "budget-exceeded";
+            continue;
+          }
+          try {
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo);
+            gl.viewport(0, 0, width, height);
+            gl.disable(gl.SCISSOR_TEST);
+            gl.disable(gl.BLEND);
+            gl.clearColor(BG[0], BG[1], BG[2], 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
+            gl.enable(gl.SCISSOR_TEST);
+            this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
+            this.setPageViewport(pass, 0, 0, width, height);
+            this.beginClaims("private-d24s8");
+            flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
+          } finally {
+            gl.disable(gl.STENCIL_TEST);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
+          }
+          const copy = this.directClaimCopy;
+          gl.viewport(0, 0, width, height);
+          gl.disable(gl.SCISSOR_TEST);
+          gl.disable(gl.BLEND);
+          gl.bindVertexArray(null);
+          gl.useProgram(copy.p);
+          gl.uniform1i(copy.u_image, 0);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, target.tex);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          if (showMesh) {
+            gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
+            gl.enable(gl.SCISSOR_TEST);
+          }
           continue;
         }
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo);
-        gl.viewport(0, 0, width, height);
-        gl.disable(gl.SCISSOR_TEST);
-        gl.disable(gl.BLEND);
-        gl.clearColor(BG[0], BG[1], BG[2], 1);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
-        gl.enable(gl.SCISSOR_TEST);
         this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
-        this.setPageViewport(pass, 0, 0, width, height);
-        this.beginClaims("private-d24s8");
+        if (i === 0) this.setPageViewport(pass, 0, 0, width, height);
+        if (claim) this.beginClaims("direct");
         try {
-          flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
+          if (paint) flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
         } finally {
-          gl.disable(gl.STENCIL_TEST);
-          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
+          if (claim) gl.disable(gl.STENCIL_TEST);
         }
-        const copy = this.directClaimCopy;
-        gl.viewport(0, 0, width, height);
-        gl.disable(gl.SCISSOR_TEST);
-        gl.disable(gl.BLEND);
-        gl.bindVertexArray(null);
-        gl.useProgram(copy.p);
-        gl.uniform1i(copy.u_image, 0);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, target.tex);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-        if (showMesh) {
-          gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
-          gl.enable(gl.SCISSOR_TEST);
-        }
-        continue;
       }
-      this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
-      if (i === 0) this.setPageViewport(pass, 0, 0, width, height);
-      if (claim) this.beginClaims("direct");
-      try {
-        if (paint) flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
-      } finally {
-        if (claim) gl.disable(gl.STENCIL_TEST);
-      }
+    } finally {
+      gl.bindVertexArray(null);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
     }
-    gl.bindVertexArray(null);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.SCISSOR_TEST);
     // A floor frame (a clear, or a coarse preview over it) is neither a full
     // draw nor a quality sample.
     if (paint !== true) return this.finishFrame("floor", 0, bounds, flashing, false);
@@ -642,6 +651,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
   }
 
   setPageViewport(pass, x, y, w, h) {
+    this._lastViewport = [x, y, w, h];
     const last = pass.viewport;
     if (last && last[0] === x && last[1] === y && last[2] === w && last[3] === h) return;
     pass.viewport = [x, y, w, h];

@@ -537,13 +537,12 @@ impl ZarrIndex {
         if idx >= a.blocks {
             return None;
         }
-        let effective_nodata = if nodata.is_some()
-            && !same_opt_f64(nodata, self.geometry.nodata_f64)
-        {
-            nodata
-        } else {
-            a.nodata
-        };
+        let effective_nodata =
+            if nodata.is_some() && !same_opt_f64(nodata, self.geometry.nodata_f64) {
+                nodata
+            } else {
+                a.nodata
+            };
         let mut spec = BlockSpec::from_ifd(
             &self.geometry.ifds[usize::from(level)],
             idx,

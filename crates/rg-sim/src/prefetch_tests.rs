@@ -1118,14 +1118,22 @@ fn speculative_etag_change_clears_caller_have_and_matches_cold_v2() {
                 primary_ifd: 0,
                 tx: tile_a_coord.tx,
                 ty: tile_a_coord.ty,
-                valid_rect: rg_plan::NativeTileSpec::physical(level, tile_a_coord.tx, tile_a_coord.ty),
+                valid_rect: rg_plan::NativeTileSpec::physical(
+                    level,
+                    tile_a_coord.tx,
+                    tile_a_coord.ty,
+                ),
             },
             rg_plan::NativeTileSpec {
                 tile_id: 1,
                 primary_ifd: 0,
                 tx: tile_b_coord.tx,
                 ty: tile_b_coord.ty,
-                valid_rect: rg_plan::NativeTileSpec::physical(level, tile_b_coord.tx, tile_b_coord.ty),
+                valid_rect: rg_plan::NativeTileSpec::physical(
+                    level,
+                    tile_b_coord.tx,
+                    tile_b_coord.ty,
+                ),
             },
         ],
         inputs: vec![InputBinding::fixed(SOURCE, 0, 0)],
@@ -1158,14 +1166,22 @@ fn speculative_etag_change_clears_caller_have_and_matches_cold_v2() {
                 primary_ifd: 0,
                 tx: tile_a_coord.tx,
                 ty: tile_a_coord.ty,
-                valid_rect: rg_plan::NativeTileSpec::physical(level, tile_a_coord.tx, tile_a_coord.ty),
+                valid_rect: rg_plan::NativeTileSpec::physical(
+                    level,
+                    tile_a_coord.tx,
+                    tile_a_coord.ty,
+                ),
             },
             rg_plan::NativeTileSpec {
                 tile_id: 1,
                 primary_ifd: 0,
                 tx: tile_b_coord.tx,
                 ty: tile_b_coord.ty,
-                valid_rect: rg_plan::NativeTileSpec::physical(level, tile_b_coord.tx, tile_b_coord.ty),
+                valid_rect: rg_plan::NativeTileSpec::physical(
+                    level,
+                    tile_b_coord.tx,
+                    tile_b_coord.ty,
+                ),
             },
         ],
         inputs: vec![InputBinding::fixed(SOURCE, 0, 0)],
@@ -1193,11 +1209,7 @@ fn h1_preemption_tiny_tail_boundaries() {
     use rg_plan::{Camera3857, predict::CameraForecast};
 
     let tiny_tail = DrainPolicy::default().tiny_tail_bytes;
-    for (tail_bytes, expect_cancel) in [
-        (1u64, false),
-        (tiny_tail, false),
-        (tiny_tail + 1, true),
-    ] {
+    for (tail_bytes, expect_cancel) in [(1u64, false), (tiny_tail, false), (tiny_tail + 1, true)] {
         let fx = fixture();
         let mut engine = Engine::new(Config::default());
         engine.set_prefetch(PrefetchPolicy {
@@ -1324,7 +1336,10 @@ fn h1_preemption_tiny_tail_boundaries() {
                 other => panic!("unexpected action during H1 boundary test: {other:?}"),
             }
         }
-        assert_eq!(fg_fetches, 6, "tail={tail_bytes}: all 6 foreground GETs issued");
+        assert_eq!(
+            fg_fetches, 6,
+            "tail={tail_bytes}: all 6 foreground GETs issued"
+        );
         assert_eq!(
             cancelled.contains(&spec_id),
             expect_cancel,

@@ -111,11 +111,7 @@ impl Scene {
             .filter(|m| m.level == MeshLevel::Fine)
             .map(|m| ((m.tile.tx, m.tile.ty), m.tile.tile_id as usize))
             .collect();
-        let keys = view
-            .tiles
-            .iter()
-            .map(|m| m.tile.coord())
-            .collect();
+        let keys = view.tiles.iter().map(|m| m.tile.coord()).collect();
         let level = view.resolved_ifd as usize;
         let d = &cog.ifds[level];
         let crs = CrsModel::from_geo_keys(&cog.geo_keys).unwrap();
@@ -452,7 +448,10 @@ fn evicted_blocks_use_full_tile_cache_and_refetch_partial_tiles_without_strips()
     let hit = scene.run(&mut e, &mut net, full, &have);
     assert_eq!((hit.native.tiles_scheduled, hit.http_block_fetches), (0, 0));
     assert_hist(&hit, &first);
-    assert_eq!(hit.sketch.as_ref().unwrap().valid_count(), first.valid_count);
+    assert_eq!(
+        hit.sketch.as_ref().unwrap().valid_count(),
+        first.valid_count
+    );
     // Move both horizontal edges strictly past the first and last row centers.
     let pan = Camera3857 {
         bounds: [
@@ -825,7 +824,9 @@ fn drive_manually(
 ) -> QueryStats {
     loop {
         match engine.poll(WorkBudget::UNLIMITED) {
-            Action::Fetch { id, offset, len, .. } => {
+            Action::Fetch {
+                id, offset, len, ..
+            } => {
                 inflight.push((id, offset as usize, (offset + len) as usize));
             }
             Action::Cancel { id } => inflight.retain(|f| f.0 != id),

@@ -794,10 +794,11 @@ impl Engine {
                 {
                     return None;
                 }
+                let value = s.value as f32;
                 let key = keys.get(i).map_or(0., |k| k.value as f32);
-                if key.is_finite() {
+                if value.is_finite() && key.is_finite() {
                     contributors += 1;
-                    state.fold(0, s.scene, s.value as f32, key);
+                    state.fold(0, s.scene, value, key);
                 }
             }
         }

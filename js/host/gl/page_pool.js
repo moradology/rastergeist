@@ -418,7 +418,7 @@ export class PagePool {
     const priorAlignment = g.poolId || alignment < 4 ? gl.getParameter(gl.UNPACK_ALIGNMENT) : null;
     const comps = g.rgba ? 4 : 1;
     let wrote = false;
-    const priorRowLength = g.poolId ? gl.getParameter(gl.UNPACK_ROW_LENGTH) : 0;
+    const priorRowLength = gl.getParameter(gl.UNPACK_ROW_LENGTH) ?? 0;
     try {
       for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
         for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
@@ -545,10 +545,11 @@ export class PagePool {
   // Read a Rust-requested band of a complete tile in page-sized rectangles.
   readRect(group, ifd, x, y, width, height) {
     const gl = this.gl, size = this.pageSize;
+    if (gl.isContextLost?.()) return null;
     const words = new Uint32Array(width * height);
     const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     this.readFbo ??= gl.createFramebuffer();
-    if (!this.readFbo) throw Error("Cannot allocate analytics read framebuffer");
+    if (!this.readFbo) return null;
     try {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
       for (let j = 0; j < height;) {
@@ -575,10 +576,10 @@ export class PagePool {
   // inspection; the pool keeps no CPU copy), or null when the texel is not resident.
   read(ifd, x, y, group = this.group) {
     const gl = this.gl, at = this.locate(ifd, x, y, group);
-    if (!at || this.geometry.rgba) return null;
+    if (!at || this.geometry.rgba || gl.isContextLost?.()) return null;
     const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     this.readFbo ??= gl.createFramebuffer();
-    if (!this.readFbo) throw Error("Cannot allocate page-pool read framebuffer");
+    if (!this.readFbo) return null;
     const out = new Uint32Array(4);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
     try {

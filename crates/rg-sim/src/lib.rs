@@ -286,8 +286,10 @@ mod tests {
                 raw.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let mut opts = GeoTiffWriteOptions::default();
-        opts.tile_size = Some(256);
+        let opts = GeoTiffWriteOptions {
+            tile_size: Some(256),
+            ..GeoTiffWriteOptions::default()
+        };
         encode_geotiff_f32_with_options(width, height, &raw, bbox, epsg, false, opts).to_vec()
     }
 

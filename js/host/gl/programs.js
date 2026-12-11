@@ -624,8 +624,7 @@ export function probe(gl, ledger, { paged = false } = {}) {
   const maxTextureSize = gl.getParameter?.(gl.MAX_TEXTURE_SIZE);
   // `pagedNative`: the page pool of Manifest v4 works here (`pagedReason` when it does not).
   // Verified only for a host that asks (`paged`), so every other host runs the probe it
-  // always ran. It is optional: a context without it keeps the per-tile path, so it never
-  // sets `reason`.
+  // always ran. It is optional: a context without it falls back without setting `reason`.
   const caps = { maxTextureSize, tested: false, reason: null, pagedNative: false, pagedReason: null };
   // Lightweight geometry/retention test doubles have no numeric GL limits.
   if (!Number.isFinite(maxTextureSize) && typeof gl.MAX_TEXTURE_SIZE !== "number") return caps;

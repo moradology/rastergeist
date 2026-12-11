@@ -264,11 +264,22 @@ impl Engine {
     pub fn decoder_lost(&mut self, worker: u8) {
         let (ids, released) = self.decode_pool.lost(worker);
         self.arena.set_budget(self.arena.budget() + released);
+        self.pending_actions.retain(|a| {
+            !matches!(
+                a,
+                Action::DecodeFetch { worker: w, .. } | Action::ExtendDecode { worker: w, .. }
+                    if *w == worker
+            )
+        });
         for id in ids {
             self.network.end(id, false);
             self.fetches.remove(&id);
-            self.pending_actions
-                .retain(|a| !matches!(a,Action::DecodeFetch{id:i,..} if *i==id));
+            self.pending_actions.retain(|a| {
+                !matches!(
+                    a,
+                    Action::DecodeFetch { id: i, .. } | Action::Cancel { id: i } if *i == id
+                )
+            });
             let keys: Vec<_> = self
                 .blocks
                 .iter()

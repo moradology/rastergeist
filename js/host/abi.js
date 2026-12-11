@@ -398,7 +398,7 @@ export class Abi {
   }
   /**
    * The residency ledger's side of the page pool. `gpuBytes` is every byte the ledger believes
-   * the host holds (fixed bytes, per-tile textures and meshes, pool, page table, scene mesh):
+   * the host holds (fixed bytes, pool, page table, scene meshes):
    * telemetry and tests compare it with the renderer's GL ledger. Read-only: nothing the host
    * reports back enters a residency decision.
    */

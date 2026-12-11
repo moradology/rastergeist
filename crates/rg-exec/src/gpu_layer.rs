@@ -197,6 +197,9 @@ impl Expression {
             .as_ref()
             .map_or_else(|| program.programs(), std::slice::from_ref)
         {
+            if usize::from(p.num_inputs()) > bindings.len() {
+                return None;
+            }
             for insn in p.insns() {
                 if let rg_expr::Op::Band {
                     input_idx,

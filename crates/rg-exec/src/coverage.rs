@@ -328,10 +328,7 @@ mod tests {
             let (Some(dag), plan) = make_dag(coarse, coarse, congruent) else {
                 panic!("overlapping coarse tiles build a DAG");
             };
-            let host = Host {
-                coarse_preview,
-                ..Host::default()
-            };
+            let host = Host { coarse_preview };
             primed_resumed(dag, &plan, |_| false, |_| None, |_| false, host, 0)
         };
         // Without a certified coarse preview, coarse tiles 1-3 may be

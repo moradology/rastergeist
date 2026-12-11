@@ -1488,13 +1488,19 @@ mod tests {
         );
         assert_eq!(t[&id].foreground_remaining_bytes(), 0);
         assert!(t.promote(id, b0.key, 1));
-        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(u64::from(prefix))));
+        assert_eq!(
+            t[&id].owner(),
+            Some(FetchOwner::SharedUntil(u64::from(prefix)))
+        );
         assert_eq!(t[&id].foreground_remaining_bytes(), u64::from(prefix));
 
         let mid = vec![0u8; 1024];
         t.ingest(id, &mid, false, |k| (*k == b0.key).then_some(1))
             .unwrap();
-        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(u64::from(prefix))));
+        assert_eq!(
+            t[&id].owner(),
+            Some(FetchOwner::SharedUntil(u64::from(prefix)))
+        );
         assert_eq!(
             t[&id].foreground_remaining_bytes(),
             u64::from(prefix) - 1024

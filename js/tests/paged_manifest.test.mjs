@@ -557,3 +557,118 @@ test("scoped POOL words preserve native format and exact slot bytes", () => {
     assert.deepEqual([g.poolId, g.format, poolBytes(g)], [17, format, g.layers * 32 * 32 * bytes]);
   }
 });
+
+test("multi-scene GPU-expression mosaic merges shared poolId level tables and binds per-scene UBO parameters", () => {
+  const gl = new MockWebGL2();
+  const uboUploads = [], uboBinds = [];
+  gl.UNIFORM_BUFFER ??= 0x8a11;
+  gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT ??= 0x8a34;
+  gl.MAX_UNIFORM_BUFFER_BINDINGS ??= 0x8a2f;
+  gl.getUniformBlockIndex ??= () => 0;
+  gl.uniformBlockBinding ??= () => {};
+  gl.uniform3ui ??= () => {};
+  gl.uniform3iv ??= () => {};
+  const origGetParam = gl.getParameter.bind(gl);
+  gl.getParameter = (p) => p === gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT ? 256 : p === gl.MAX_UNIFORM_BUFFER_BINDINGS ? 16 : origGetParam(p);
+  const origSubData = gl.bufferSubData?.bind(gl);
+  gl.bufferSubData = (target, offset, data, srcOffset = 0, length = data.length - srcOffset) => {
+    if (target === gl.UNIFORM_BUFFER) {
+      uboUploads.push([offset, Array.from(data.subarray(srcOffset, srcOffset + length))]);
+      return;
+    }
+    return origSubData?.(target, offset, data, srcOffset, length);
+  };
+  const origBindRange = gl.bindBufferRange?.bind(gl);
+  gl.bindBufferRange = (target, index, buffer, offset, size) => {
+    if (target === gl.UNIFORM_BUFFER) uboBinds.push(offset);
+    return origBindRange?.(target, index, buffer, offset, size);
+  };
+  const r = direct(gl);
+  const f0 = new PagedFixture({
+    levels: [{ ifd: 0, dims: [16, 16], tile: [16, 16], value: () => 10 }],
+    pageLog2: 4, atlasLog2: 1, origin: [0, 0], res: 10, group: 0,
+  });
+  const f1 = new PagedFixture({
+    levels: [{ ifd: 1, dims: [16, 16], tile: [16, 16], value: () => 20 }],
+    pageLog2: 4, atlasLog2: 1, origin: [200, 0], res: 10, group: 1,
+  });
+  const s0 = { ...f0.scene(), index: 0, group: 0 };
+  const s1 = { ...f1.scene(), index: 1, group: 1 };
+  s1.levels[0].window = 1;
+
+  // Encode a per-scene GPU layer section with shared poolId=1 (R16UI, dtype=2) and distinct UBO words.
+  const f32Bits = x => new Uint32Array(Float32Array.of(x).buffer)[0];
+  function encodeSceneLayer(ifd, win, scale, addOffset) {
+    // 1 BAND instruction (op=0, dst=0) reading input 0 with per-scene (scale, addOffset) params.
+    const segWords = Uint32Array.of(
+      1, 0, 1, (1 << 8) | 1, // header: count=1, outputs=reg0, channels=1, numInputs=1, numRegs=1
+      0, 0, 0, 0,            // code: 1x BAND(dst=0) + 3 padding words
+      0, f32Bits(scale), f32Bits(addOffset), 0, // params: inputIdx=0, scale, addOffset + 1 pad
+    );
+    const words = [];
+    words.push(1, 1); // inputCount=1, segmentCount=1
+    // binding: poolId=1, source=0, band=0, dtype=2 (U16), flags=0, nodata(2 words), scale, addOffset, levels=1, (ifd, win)
+    words.push(1, 0, 0, 2, 0, 0, 0, f32Bits(scale), f32Bits(addOffset), 1, ifd, win);
+    // segment: count=12, channels=1, segWords..., output interval (lo, hi, flags)
+    words.push(segWords.length, 1, ...segWords, f32Bits(0), f32Bits(100), 2);
+    return Uint32Array.from(words);
+  }
+  const l0 = encodeSceneLayer(0, 0, 1.5, 10.0);
+  const l1 = encodeSceneLayer(1, 1, 2.5, -5.0);
+  const layerSection = Uint32Array.from([0, l0.length, ...l0, 1, l1.length, ...l1]);
+
+  // Build mosaic Manifest v4 with V4_FLAG_MOSAIC (1) | V4_FLAG_ROW_STREAMING (4) | V4_FLAG_GPU_EXPR (16).
+  const poolId = 1;
+  const commands = [
+    [(poolId << 8) | V4.POOL, 4 | (1 << 8) | (3 << 16), 1, 1 | (1 << 16), 1], // R16UI poolId=1
+    [(poolId << 8) | V4.WIN, 0 | (0 << 16), 0, 0, 0],
+    [(poolId << 8) | V4.WIN, 1 | (1 << 16), 0, 0, 0],
+    [(poolId << 8) | V4.MAP, 0, 0, 0, 0],
+    [(poolId << 8) | V4.MAP, 1, 0, 0, 1],
+  ];
+  const base = encodeV4({ seq: takeSeq(), flags: 1 | 4 | 16, commands, scenes: [s0, s1] });
+  const cmdEnd = 32 + 20 * commands.length;
+  const blob = new Uint8Array(base.byteLength + layerSection.byteLength);
+  blob.set(base.subarray(0, cmdEnd), 0);
+  blob.set(new Uint8Array(layerSection.buffer), cmdEnd);
+  blob.set(base.subarray(cmdEnd), cmdEnd + layerSection.byteLength);
+  new DataView(blob.buffer).setUint32(28, layerSection.length, true);
+
+  r.manifest(blob);
+  const bandPool = r.pools.get(1);
+  assert.ok(bandPool, "shared band pool created");
+  assert.ok(bandPool.sceneLevels.get(0)?.has(0), "scene 0 IFD preserved in shared pool");
+  assert.ok(bandPool.sceneLevels.get(0)?.has(1), "scene 1 IFD preserved in shared pool");
+  assert.equal(r.rawPass.tiers.size, 1, "identical scene signatures share one tier-1 shader");
+
+  // Upload a U16 strip for each scene's IFD into the shared pool.
+  assert.equal(r.upload(Uint32Array.from([1, 0, 0, 0, 0, 0, 16, 16, 16, 2, 1]), new Uint16Array(256).fill(10)), true);
+  assert.equal(r.upload(Uint32Array.from([1, 0, 1, 0, 0, 0, 16, 16, 16, 2, 1]), new Uint16Array(256).fill(20)), true);
+
+  uboUploads.length = 0;
+  uboBinds.length = 0;
+  r.draw([-50, -200, 400, 50], 64, 64, false);
+  assert.equal(r.frame.scenesDrawn, 2, "both mosaic scenes drew");
+  assert.equal(r.rawPass.tiers.size, 1, "no extra tier-1 link during draw");
+  // Scene 0 was already loaded in the ring from install(); drawing scene 1 must upload scene 1's UBO words and bind a rotated offset.
+  assert.equal(uboUploads.length, 1, "scene 1 uploaded its distinct UBO parameters");
+  assert.equal(uboUploads[0][1][9], f32Bits(2.5), "scene 1 scale uploaded");
+  assert.equal(uboUploads[0][1][10], f32Bits(-5.0), "scene 1 addOffset uploaded");
+  assert.notEqual(uboBinds[0], uboBinds.at(-1), "scene 0 and scene 1 bound distinct UBO ring offsets");
+  r.dispose();
+});
+
+test("PagePool.read, PagePool.readRect and NativeRenderer.lookup return null on lost WebGL2 context", () => {
+  const gl = new MockWebGL2();
+  const r = direct(gl);
+  const f = fixture();
+  r.manifest(f.manifest());
+  stream(r, f, 1);
+  gl.isContextLost = () => true;
+  assert.equal(r.pool.read(1, 0, 0), null);
+  assert.equal(r.pool.readRect(0, 1, 0, 0, 4, 4), null);
+  r.beginViewportComposite([0, 0, 100, 100], 4, 4);
+  assert.equal(r.lookup(50, 50), null);
+  gl.isContextLost = () => false;
+  r.dispose();
+});

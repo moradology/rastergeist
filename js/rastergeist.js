@@ -539,9 +539,9 @@ export class RastergeistClient {
     this._decodeBridge = new DecodeWorkerBridge(options);
     this._workerFactory = options.workerFactory ?? ((url) => new Worker(url, { type: "module" }));
     this._testHooks = Boolean(options.testHooks);
-    // Single views default to the GPU page pool (Manifest v4) on verified devices.
-    // Pass false for per-tile rendering, or { pageSize, maxArrayTextureLayers,
-    // maxTextureSize } to override pool sizing. Mosaics use per-tile rendering.
+    // Single views and mosaics default to the GPU page pool (Manifest v4) on verified
+    // devices. Pass false to fall back to screen patches, or { pageSize,
+    // maxArrayTextureLayers, maxTextureSize } to override pool sizing.
     this._pagedNative = options.pagedNative ?? true;
     this._gpuExpr = options.gpuExpr ?? true;
     this._debounceMs = options.debounceMs ?? 80;

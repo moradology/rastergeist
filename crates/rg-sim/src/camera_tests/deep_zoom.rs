@@ -120,7 +120,14 @@ fn resident_coarse_tile_has_no_fetch_or_strip_on_deep_pan() {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(have, [TileCoord { ifd: 0, tx: 0, ty: 0 }]);
+        assert_eq!(
+            have,
+            [TileCoord {
+                ifd: 0,
+                tx: 0,
+                ty: 0
+            }]
+        );
         assert_eq!(stats.native.tiles_visible, 1);
         if step == 0 {
             assert!(stats.http_block_fetches > 0 && stats.native.strips > 0);

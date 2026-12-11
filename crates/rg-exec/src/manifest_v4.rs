@@ -673,8 +673,10 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         }
         scenes.push(scene);
     }
-    let index_bytes = if flags & FLAG_U32_INDICES != 0 { 4 } else { 2 };
-    let end = at + VERTEX_BYTES * vertex_count as usize + index_bytes * index_count as usize;
+    let index_bytes: usize = if flags & FLAG_U32_INDICES != 0 { 4 } else { 2 };
+    let end = at
+        .checked_add(VERTEX_BYTES.checked_mul(vertex_count as usize)?)?
+        .checked_add(index_bytes.checked_mul(index_count as usize)?)?;
     (end == bytes.len()).then_some(Decoded {
         seq,
         flags,

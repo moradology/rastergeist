@@ -223,6 +223,33 @@ impl Governor {
             self.probation_left = 256 << 10;
             self.probation_resolved = 0;
             self.resolved_gate = 128 << 10;
+            self.weight = 0.0;
+            self.hits = 0.0;
+            self.squared_error = 0.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_to_probation_resets_accumulators_and_recovers_to_active() {
+        let mut gov = Governor::default();
+        // Drive hit rate below threshold with enough resolved bytes to disable.
+        gov.issue(512 << 10, 0.9);
+        gov.resolve(512 << 10, 0.9, false, 100.0, 0.2);
+        assert_eq!(gov.stats.state, GovernorState::Disabled);
+
+        // Advance past backoff to enter Probation.
+        gov.tick(10_000.0);
+        assert_eq!(gov.stats.state, GovernorState::Probation);
+
+        // 100% hits during probation must transition to Active, not stay dragged down by pre-disable misses.
+        gov.issue(128 << 10, 0.9);
+        gov.resolve(128 << 10, 0.9, true, 10_050.0, 0.2);
+        assert_eq!(gov.stats.state, GovernorState::Active);
+        assert!((gov.stats.hit_rate - 1.0).abs() < 1e-9);
     }
 }

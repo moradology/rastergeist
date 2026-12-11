@@ -119,8 +119,8 @@ export class RastergeistLayer {
     this._maxCopies = o.maxWorldCopies ?? 4;
     this._maxPitchExtent = o.maxPitchExtent ?? 6;
     this._restoreOnContextLoss = o.restoreOnContextLoss ?? true;
-    // Single views use the Manifest v4 page pool after the WebGL2 probe succeeds.
-    // An explicit false or an unavailable pool selects the per-tile renderer.
+    // Views and mosaics use the Manifest v4 page pool after the WebGL2 probe succeeds.
+    // An explicit false or an unavailable pool disables paged native rendering.
     this._gpuExpr = o.gpuExpr ?? true;
     this._pagedNative = o.pagedNative ?? true;
     this._telemetryCallback = typeof o.onTelemetry === "function" ? o.onTelemetry : null;
@@ -681,6 +681,7 @@ export class RastergeistLayer {
 
   _cursorLane(samples, layer) {
     if (!this._cursor) {
+      if (!this._cursorModule) return null;
       const wasm = new WebAssembly.Instance(this._cursorModule).exports;
       this._cursor = new Abi(wasm, wasm.rg_engine_new(0,1));
     }

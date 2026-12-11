@@ -861,14 +861,29 @@ void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u
         }
         gl.activeTexture(gl.TEXTURE0);
       }
-      let scene = null;
+      let scene = null, currentPass = p;
       for (let j = 0; j < runs.length; j += 3) {
         const t = runs[j], oy = t.origin[1];
         if (t.geometry !== scene) gl.bindVertexArray((scene = t.geometry).vao);
+        let active = p;
         if (p === pass) {
-            this._bindScene(p, t);
+            if (t.rawLayer && t.rawLayer !== this.gpuLayer) active = this.rawPass.pass(t.rawLayer);
+            if (active !== currentPass) {
+              currentPass = active;
+              gl.useProgram(active.p);
+              gl.uniformMatrix4fv(active.u_matrix, false, u32);
+              gl.uniform1f(active.u_opacity, opacity);
+              this.bindPagedPass(active, t);
+              if (!this.isRgba) {
+                gl.uniform4f(active.u_hillshade, hillshade.strength, hillshade.exaggeration, hillshade.enabled ? 1 : 0, 0);
+                gl.uniform3f(active.u_light, light[0], light[1], light[2]);
+              }
+              gl.activeTexture(gl.TEXTURE0);
+            } else {
+              this._bindScene(active, t);
+            }
             this.frame.scenesDrawn++;
-            if (!this.isRgba) gl.uniform1f(p.u_origin_y, oy);
+            if (!this.isRgba) gl.uniform1f(active.u_origin_y, oy);
           } else {
             // The mesh overlay: the scene's tessellation, every row counted as arrived.
             gl.uniform2f(p.u_size, t.size[0], t.size[1]);
@@ -878,8 +893,8 @@ void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u
             gl.uniform3f(p.u_strip, t.flash?.y ?? 0, t.flash?.end ?? 0, fade);
             stats.flashing ||= fade > 0;
           }
-        if (p.u_cap) gl.uniform2f(p.u_cap, CAP - oy, CAP + oy);
-        this.drawCopies(t, runs[j + 1], runs[j + 2], p);
+        if (active.u_cap) gl.uniform2f(active.u_cap, CAP - oy, CAP + oy);
+        this.drawCopies(t, runs[j + 1], runs[j + 2], active);
       }
     }
     gl.bindVertexArray(null);

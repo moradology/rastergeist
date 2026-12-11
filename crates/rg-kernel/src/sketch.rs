@@ -519,7 +519,7 @@ mod tests {
         values.extend([0., 2.]);
         let s = sketch(&values);
         let mut bins = [99; 4];
-        s.rebin(1., 1.00390625, &mut bins);
+        s.rebin(1., 1. + 1. / 256., &mut bins);
         assert_eq!(bins, [17, 16, 16, 17]);
         for (lo, hi) in [(8., 9.), (-1., 9.), (1., 1.), (f32::MIN, f32::MAX)] {
             s.rebin(lo, hi, &mut bins);

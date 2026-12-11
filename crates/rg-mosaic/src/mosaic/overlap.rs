@@ -1,9 +1,9 @@
 //! Conservative footprints in the coordinate system of the packed display mesh.
 use crate::cover::{GRID, OcclusionRule, SeamEdges, jacobian};
 use rg_core::Rect;
+use rg_core::mercator::{WORLD, extend, touches};
 use rg_georef::Point;
 use rg_mesh::{Camera3857, MeshLevel, TileMesh};
-use rg_core::mercator::{WORLD, extend, touches};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bit x of row y denotes a closed viewport cell.

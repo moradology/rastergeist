@@ -229,6 +229,29 @@ export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: Source
 export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" | "median" |
   { op: "percentile"; q: number } |
   { op: "best"; key: string; env?: FormulaEnv; maximize?: boolean };
+export interface CompositeOptions {
+  op: number;
+  q?: number;
+  keyIr?: Uint8Array;
+  maximize?: boolean;
+}
+/** Planner operation and optional compiled per-pixel comparison key. */
+export declare function compositeOptions(spec?: CompositeSpec | null, env?: FormulaEnv): CompositeOptions;
+export interface SeriesRequest {
+  type: "inspectSeries";
+  x: number;
+  y: number;
+  level: number;
+  fetch: boolean;
+  scenes?: { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
+  irBytes: Uint8Array;
+}
+export declare function seriesRequest(
+  x: number,
+  y: number,
+  opts?: InspectSeriesOptions,
+  irBytes?: Uint8Array,
+): SeriesRequest;
 export interface SeriesSample {
   scene: number; id?: string; datetime?: string;
   status: "ok" | "nodata" | "outside" | "sparse" | "not-resident" | "error";
@@ -464,7 +487,7 @@ export interface ProofCounters {
   panBudgetEvictions: number;
   /** Pan frames snapped to whole pixels (shown up to half a pixel off until the settle frame). */
   panSubpixelSnaps: number;
-  [key: string]: number;
+  [key: string]: unknown;
 }
 
 export interface GpuProfile {

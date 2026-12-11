@@ -388,6 +388,7 @@ pub(crate) struct ActiveQuery {
     /// Manifest v4 view.
     pub(crate) paged: Option<PagedTiles>,
     pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
+    pub(crate) mosaic_raw_work: Option<Vec<crate::band_pool::BandWork>>,
     /// The ledger generation the submitted `have` / opaque evidence came from.
     pub(crate) residency_gen: ResidencyGeneration,
     pub(crate) retry_target: Option<Target>,
@@ -751,13 +752,14 @@ impl UnitTable {
         };
         for &step in path {
             let from = self.state[pos];
-            let legal = match (from, step) {
-                (Gated, Eligible) | (Eligible, Admitted) | (Admitted, Ready) | (Ready, Done) => {
-                    true
-                }
-                (Gated, Skipped) => true,
-                _ => false,
-            };
+            let legal = matches!(
+                (from, step),
+                (Gated, Eligible)
+                    | (Eligible, Admitted)
+                    | (Admitted, Ready)
+                    | (Ready, Done)
+                    | (Gated, Skipped)
+            );
             if legal {
                 self.transition(pos, step);
             }
@@ -1078,6 +1080,7 @@ impl Engine {
             retained_rows: BTreeMap::new(),
             paged: None,
             mosaic_extra: Vec::new(),
+            mosaic_raw_work: None,
             retry_target,
             retrying_pack: false,
             pack_actions: VecDeque::new(),
@@ -1424,8 +1427,8 @@ impl Engine {
                     .and_then(|q| q.codec_headers.prefixes.remove(&block.key))
                 {
                     let complete = prefix.len() == block.len as usize;
-                    self.query.as_mut().unwrap().codec_headers.charged -= prefix.capacity();
-                    self.arena.release(prefix.capacity());
+                    self.query.as_mut().unwrap().codec_headers.charged -= prefix.len();
+                    self.arena.release(prefix.len());
                     self.decode_block_chunk(block.key, &prefix, complete)?;
                     if !complete {
                         self.planned_ranges.push_back(CoalescedRange {
@@ -1515,7 +1518,7 @@ impl Engine {
         let (Some(fetch), None) = (foreground.next(), foreground.next()) else {
             return false;
         };
-        fetch.shares().len() > 0
+        !fetch.shares().is_empty()
             && fetch.cursor > fetch.range.start
             && self
                 .budget()
@@ -1593,75 +1596,6 @@ impl Engine {
         }
         self.stamp_coarse_coverage();
         self.release_dead_blocks(&dead);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Action, Config, Engine, WorkBudget};
-
-    #[test]
-    fn a_failed_query_reports_its_error_and_never_touches_run_state() {
-        let mut engine = Engine::new(Config::default());
-        let id = engine.start_query(
-            Vec::new(),
-            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
-            OutputSpec {
-                format: PixelFormat::F32,
-                ramp: None,
-                histogram: None,
-            },
-            ResampleMode::Nearest,
-            Target::Probe,
-        );
-        // A running query with an installed plan, which then fails.
-        let q = engine.query.as_mut().unwrap();
-        q.install_plan(Plan::empty(), None);
-        assert!(q.phase.run().is_some());
-        q.fail(ExecError::FetchFailed(FetchId(1), "boom".into()));
-        assert!(q.phase.run().is_none(), "failing drops the run state");
-        assert!(q.plan().is_none());
-
-        // The first poll reports the error and tears the query down.
-        let Action::Failed { query, err } = engine.poll(WorkBudget(1 << 20)) else {
-            panic!("expected Action::Failed");
-        };
-        assert_eq!(query, id);
-        assert!(matches!(err, ExecError::FetchFailed(FetchId(1), _)));
-        assert!(engine.query.is_none());
-        // Nothing was admitted, ingested or queued on the way.
-        assert_eq!(engine.arena_used(), 0);
-        assert!(engine.blocks.is_empty());
-        assert!(engine.planned_ranges.is_empty());
-        assert!(engine.fetches.is_empty());
-        assert!(engine.pending_actions.is_empty());
-        assert!(matches!(engine.poll(WorkBudget(1 << 20)), Action::Idle));
-    }
-
-    #[test]
-    fn invalid_inputs_fail_the_query_before_planning() {
-        let mut engine = Engine::new(Config::default());
-        // The program reads band 0 but no inputs are bound.
-        let id = engine.start_query(
-            Vec::new(),
-            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
-            OutputSpec {
-                format: PixelFormat::F32,
-                ramp: None,
-                histogram: None,
-            },
-            ResampleMode::Nearest,
-            Target::Window {
-                window: Rect::new(0, 0, 1, 1),
-                reproj: None,
-            },
-        );
-        assert!(engine.query.as_ref().unwrap().is_failed());
-        assert!(matches!(
-            engine.poll(WorkBudget(1)),
-            Action::Failed { query, err: ExecError::InvalidInputs } if query == id
-        ));
     }
 }
 
@@ -2081,5 +2015,75 @@ impl Engine {
         q.retained_rows.clear();
         q.pack_actions.clear();
         q.paged = None;
+        q.mosaic_raw_work = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Config, Engine, WorkBudget};
+
+    #[test]
+    fn a_failed_query_reports_its_error_and_never_touches_run_state() {
+        let mut engine = Engine::new(Config::default());
+        let id = engine.start_query(
+            Vec::new(),
+            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
+            OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Probe,
+        );
+        // A running query with an installed plan, which then fails.
+        let q = engine.query.as_mut().unwrap();
+        q.install_plan(Plan::empty(), None);
+        assert!(q.phase.run().is_some());
+        q.fail(ExecError::FetchFailed(FetchId(1), "boom".into()));
+        assert!(q.phase.run().is_none(), "failing drops the run state");
+        assert!(q.plan().is_none());
+
+        // The first poll reports the error and tears the query down.
+        let Action::Failed { query, err } = engine.poll(WorkBudget(1 << 20)) else {
+            panic!("expected Action::Failed");
+        };
+        assert_eq!(query, id);
+        assert!(matches!(err, ExecError::FetchFailed(FetchId(1), _)));
+        assert!(engine.query.is_none());
+        // Nothing was admitted, ingested or queued on the way.
+        assert_eq!(engine.arena_used(), 0);
+        assert!(engine.blocks.is_empty());
+        assert!(engine.planned_ranges.is_empty());
+        assert!(engine.fetches.is_empty());
+        assert!(engine.pending_actions.is_empty());
+        assert!(matches!(engine.poll(WorkBudget(1 << 20)), Action::Idle));
+    }
+
+    #[test]
+    fn invalid_inputs_fail_the_query_before_planning() {
+        let mut engine = Engine::new(Config::default());
+        // The program reads band 0 but no inputs are bound.
+        let id = engine.start_query(
+            Vec::new(),
+            QueryProgram::Scalar(rg_expr::Program::compile(&rg_expr::Expr::band(0)).unwrap()),
+            OutputSpec {
+                format: PixelFormat::F32,
+                ramp: None,
+                histogram: None,
+            },
+            ResampleMode::Nearest,
+            Target::Window {
+                window: Rect::new(0, 0, 1, 1),
+                reproj: None,
+            },
+        );
+        assert!(engine.query.as_ref().unwrap().is_failed());
+        assert!(matches!(
+            engine.poll(WorkBudget(1)),
+            Action::Failed { query, err: ExecError::InvalidInputs } if query == id
+        ));
     }
 }

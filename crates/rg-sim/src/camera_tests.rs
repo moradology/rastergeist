@@ -383,15 +383,14 @@ fn progressive_camera_orders_coarse_then_center_out_and_reuses_residency() {
     let sources = BTreeMap::from([(SourceId(1), parse_cog(GRADIENT).unwrap())]);
     let cam = view(1042., 1957., 100, 100, 1.);
     let v = plan_native_view(&sources, &[binding()], cam).unwrap();
-    let order: Vec<_> = v
-        .tiles
-        .iter()
-        .map(|m| m.tile.coord())
-        .collect();
+    let order: Vec<_> = v.tiles.iter().map(|m| m.tile.coord()).collect();
     assert_eq!(
         order,
-        [(1, 0, 0), (0, 1, 1), (0, 0, 1), (0, 1, 0), (0, 0, 0)]
-            .map(|(ifd, tx, ty)| TileCoord { ifd, tx, ty })
+        [(1, 0, 0), (0, 1, 1), (0, 0, 1), (0, 1, 0), (0, 0, 0)].map(|(ifd, tx, ty)| TileCoord {
+            ifd,
+            tx,
+            ty
+        })
     );
     assert_eq!(v.tiles[0].level, rg_plan::MeshLevel::Underlay);
     assert!(
@@ -598,8 +597,8 @@ fn mid_query_source_replacement_fails_query_and_replaces_entry() {
     assert!(matches!(engine.poll(WorkBudget::UNLIMITED), Action::Idle));
 }
 
-mod histogram;
 mod deep_zoom;
+mod histogram;
 
 #[test]
 fn cap_and_seam_meshes_pair_shared_edges_after_packing() {
@@ -929,7 +928,15 @@ fn interleaved_fine_coarse_fine_never_redownloads_underlay() {
             tiles: tiles.clone(),
             output_format: rg_core::PixelFormat::R32ui,
             program: Program::compile(&Expr::band(0)).unwrap(),
-            have: if cached { vec![TileCoord { ifd: 1, tx: 0, ty: 0 }] } else { vec![] },
+            have: if cached {
+                vec![TileCoord {
+                    ifd: 1,
+                    tx: 0,
+                    ty: 0,
+                }]
+            } else {
+                vec![]
+            },
             band_rows: 16,
         });
         let mut coarse_rows = if cached { 32 } else { 0 };
@@ -1025,7 +1032,11 @@ fn native_and_camera_wait_for_first_headers_only_for_large_h2_bodies() {
             let mut engine = Engine::new(Config::default());
             engine.register_source_index(src, cog.clone());
             engine.set_transport(src, 0, rg_exec::Transport::Multiplexed);
-            let have = vec![TileCoord { ifd: 1, tx: 0, ty: 0 }];
+            let have = vec![TileCoord {
+                ifd: 1,
+                tx: 0,
+                ty: 0,
+            }];
             let program = Program::compile(&Expr::band(0)).unwrap();
             if camera {
                 engine.submit_native_camera(vec![binding()], cam, program, have);
@@ -1101,8 +1112,7 @@ fn resident_underlay_requires_every_visible_tile_and_preserves_fine_geometry() {
         .unwrap()
     };
     let cold = plan(&[]);
-    let available =
-        [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(tx, ty)| TileCoord { ifd: 2, tx, ty });
+    let available = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(tx, ty)| TileCoord { ifd: 2, tx, ty });
     let incomplete = plan(&available[..3]);
     let resident = plan(&available);
     let keys = |v: &rg_plan::NativeView, role| {

@@ -35,7 +35,7 @@ export function initPagedPass(gl, pass) {
 //   pagedView   whether the installed view is a Manifest v4 view
 //   v4          executor counters
 export class PagedView {
-  /** Whether frames draw a paged scene instead of per-tile textures. */
+  /** Whether frames have a resident Manifest v4 paged scene ready to draw. */
   get drawsPaged() { return this.pagedView && !this.stale && this.pagedScenes.length > 0 && Boolean(this.pool?.geometry); }
 
   /** Counters of the Manifest v4 executor and the pool (RFC #68 section 5.3). */
@@ -108,7 +108,18 @@ export class PagedView {
         scene.rawLayer = plan.sceneLayers?.get(scene.index) ?? layer;
         for (const b of scene.rawLayer?.bindings ?? []) {
           bindings.set(b.poolId, b);
-          physical.set(b.poolId, [{group:0, levels:scene.levels.map((level,l)=>({...level,...b.windows[l]}))}]);
+          const levels = scene.levels.map((level, l) => ({ ...level, ...b.windows[l] }));
+          let groups = physical.get(b.poolId);
+          if (!groups) {
+            groups = [{ group: 0, levels: [] }];
+            physical.set(b.poolId, groups);
+          }
+          const existing = groups[0].levels;
+          for (const lvl of levels) {
+            const idx = existing.findIndex(e => e.ifd === lvl.ifd);
+            if (idx < 0) existing.push(lvl);
+            else if (existing[idx].window < 0 && lvl.window >= 0) existing[idx] = lvl;
+          }
         }
       }
       this.rawBindings = bindings;
@@ -151,7 +162,7 @@ export class PagedView {
       if (layer && record) {
         this.invalidatePan("layer");
         this.enableRaw();
-        this.rawPass.install(layer);
+        this.rawPass.install(layer, plan.scenes.map(s => s.rawLayer).filter(Boolean));
       }
       const retained = new Map(this.pagedScenes.map(scene => [scene.group, scene]));
       const groups = new Set(plan.scenes.map(scene => scene.group));
@@ -250,7 +261,9 @@ export class PagedView {
     if (!this.stack) return this.pool.readRect(group, ifd, x, y + first, width, rows);
     const n = width * rows, words = new Uint32Array(n * this.pagedScenes.length);
     for (const [t, scene] of this.pagedScenes.entries()) {
-      words.set(this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows), t * n);
+      const part = this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows);
+      if (!part) return null;
+      words.set(part, t * n);
     }
     return words;
   }
@@ -292,8 +305,8 @@ export class PagedView {
 
   // Bind the pool, the page table and the scene's uniforms for `pass`, a paged data program
   // in use. Uniforms are per program: only what changed since its last draw is sent.
-  bindPagedPass(pass) {
-    const gl = this.gl, scene = this.paged, pool = this.pool, g = pool.geometry;
+  bindPagedPass(pass, scene = this.paged) {
+    const gl = this.gl, pool = scene?.rawLayer ? this.pools.get(scene.rawLayer.bindings[0].poolId) : this.pool, g = pool.geometry;
     if (pass.u_lut) {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.lut);
@@ -317,7 +330,7 @@ export class PagedView {
     this._bindScene(pass, scene);
     const style = pass.style ??= [];
 
-    const tapBudget = Math.max(1, Math.floor(this.maxTaps / (this.gpuLayer?.bindings.length ?? 1)));
+    const tapBudget = Math.max(1, Math.floor(this.maxTaps / (scene?.rawLayer?.bindings.length ?? this.gpuLayer?.bindings.length ?? 1)));
     const next = [+Boolean(this.bilinear), tapBudget, +Boolean(this.discrete), this.ramp?.[0] ?? 0, this.ramp?.[1] ?? 0,
       this.fixedLevel];
     if (next.some((v, i) => !Object.is(v, style[i]))) {
@@ -357,6 +370,8 @@ export class PagedView {
   // Uniforms of the standalone paged data pass for a camera span of spanX × spanY.
   _beginPagedPass(pass, spanX, spanY) {
     const gl = this.gl;
+    this._activePass = pass;
+    this._pagedScale = [2 / spanX, 2 / spanY];
     gl.useProgram(pass.p);
     gl.uniform2f(pass.u_scale, 2 / spanX, 2 / spanY);
     if (this.drawsPaged) this.bindPagedPass(pass);
@@ -387,7 +402,7 @@ export class PagedView {
     }
     origins.bind();
     gl.bindVertexArray(scene.geometry.vao);
-    let fade = 0;
+    let fade = 0, active = pass;
     if (pass !== dataPass) {
       // The mesh overlay: the scene's tessellation, every row counted as arrived.
       gl.uniform2f(pass.u_size, scene.size[0], scene.size[1]);
@@ -396,10 +411,19 @@ export class PagedView {
       fade = scene.flash ? Math.max(0, 1 - (now - scene.flash.at) / 300) : 0;
       gl.uniform3f(pass.u_strip, scene.flash?.y ?? 0, scene.flash?.end ?? 0, fade);
     } else {
-      this._bindScene(pass, scene);
+      if (scene.rawLayer && scene.rawLayer !== this.gpuLayer) active = this.rawPass.pass(scene.rawLayer);
+      if (active !== this._activePass) {
+        this._activePass = active;
+        gl.useProgram(active.p);
+        if (this._pagedScale) gl.uniform2f(active.u_scale, this._pagedScale[0], this._pagedScale[1]);
+        if (this._lastViewport) this.setPageViewport(active, ...this._lastViewport);
+        this.bindPagedPass(active, scene);
+      } else {
+        this._bindScene(active, scene);
+      }
       this.frame.scenesDrawn++;
     }
-    this.drawCopies(scene, origins.run(0), last - first + 1, pass);
+    this.drawCopies(scene, origins.run(0), last - first + 1, active);
     return fade > 0;
   }
 
@@ -471,6 +495,7 @@ export class PagedView {
         if (samples.includes(null)) continue;
         if (!this.evalLane) return null;
         const words = this.evalLane(samples,scene);
+        if (!words) return null;
         const valid = words.every(Boolean);
         if (words.length === 1) return {...hit,valid,value:decodeR32ui(words[0])};
         const rgb = Array.from(words,decodeR32ui);

@@ -246,3 +246,54 @@ test("corrupt footer fallback routes LazyStacCatalog MultiPoint gap-fill through
     RangeError,
   );
 });
+
+test("readRows and validator errors fall back to fallbackBackend while abort still rejects", async () => {
+  const store = partition(), api = reader([item("ok")]);
+  let fallbackCalls = 0;
+  const fallbackBackend = new StacApiBackend("https://catalog.example/search", async () => {
+    fallbackCalls++;
+    return Response.json({ type: "FeatureCollection", features: [item("fallback-live")] });
+  });
+
+  // 1. readRows failure falls back to fallbackBackend.
+  const failingRowsApi = {
+    ...api,
+    async readRows() { throw new Error("Parquet validator changed mid-read"); },
+  };
+  const backend = new GeoParquetBackend({ ...store, reader: failingRowsApi, fallbackBackend });
+  const res = await backend.search({ bbox });
+  assert.equal(fallbackCalls, 1);
+  assert.equal(res.features[0].id, "fallback-live");
+
+  // 2. Without fallbackBackend, readRows error propagates.
+  await assert.rejects(
+    new GeoParquetBackend({ ...store, reader: failingRowsApi }).search({ bbox }),
+    /Parquet validator changed/,
+  );
+
+  // 3. partitions() failure falls back to fallbackBackend.
+  const failingManifestBackend = new GeoParquetBackend({
+    manifest: "https://catalog.example/bad-manifest.json",
+    fetchImpl: async () => new Response("unavailable", { status: 503 }),
+    reader: api,
+    fallbackBackend,
+  });
+  const res2 = await failingManifestBackend.search({ bbox });
+  assert.equal(fallbackCalls, 2);
+  assert.equal(res2.features[0].id, "fallback-live");
+
+  // 4. Aborted readRows still rejects with AbortError instead of falling back.
+  const controller = new AbortController();
+  const abortingApi = {
+    ...api,
+    async readRows() {
+      controller.abort();
+      throw new Error("aborted");
+    },
+  };
+  await assert.rejects(
+    new GeoParquetBackend({ ...store, reader: abortingApi, fallbackBackend }).search({ bbox }, { signal: controller.signal }),
+    { name: "AbortError" },
+  );
+  assert.equal(fallbackCalls, 2);
+});

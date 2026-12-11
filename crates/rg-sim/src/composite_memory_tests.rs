@@ -873,7 +873,10 @@ fn fifty_scene_calibrated_median_offsets_fit_in_32_mib() {
     assert!(engine.arena_peak() <= MEDIAN_BUDGET);
     for (col, row) in [(0, 0), (511, 500), (1023, 1023)] {
         let hit = engine
-            .inspect_point_3857(f64::from(col) + 0.5, f64::from(side) - (f64::from(row) + 0.5))
+            .inspect_point_3857(
+                f64::from(col) + 0.5,
+                f64::from(side) - (f64::from(row) + 0.5),
+            )
             .expect("warm composite band");
         assert!(hit.valid);
         assert_eq!(hit.contributors, MEDIAN_SCENES as u16);

@@ -39,7 +39,7 @@ impl Engine {
             .copied()
             .unwrap_or(150.0);
         let p_back = self.prefetch.previous_view.get(key).map_or(0.0, |&last| {
-            f.back_probability(self.clock_ms.unwrap_or(0.0) - last, horizon) as f64
+            f.back_probability(self.clock_ms.unwrap_or(0.0) - last, horizon)
         });
         // Once this view emitted a block's last unit it has already covered
         // that part of the cone. Its next demand would require a return visit.

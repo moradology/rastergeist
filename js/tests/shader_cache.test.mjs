@@ -82,21 +82,37 @@ test("Tier 2 does no work when parallel compilation is unavailable", () => {
 });
 
 test("expression UBO reuses identical bytes and rotates on a changed parameter", () => {
-  const uploads = [];
+  const uploads = [], binds = [];
   const gl = {
-    getParameter: () => 256, createBuffer: () => ({}), bindBuffer() {}, bufferData() {},
+    UNIFORM_BUFFER: 0x8a11,
+    getParameter: () => 256, createBuffer: () => ({}),
+    bindBuffer(target, buf) { binds.push([target, buf]); },
+    bufferData() {},
     bufferSubData(target, offset, words, start, count) {
       uploads.push([offset, Array.from(words.subarray(start, start + count))]);
     },
   };
   const ring = new ExpressionRing(gl, 64);
+  assert.equal(binds.at(-1)[1], null, "constructor unbinds UNIFORM_BUFFER");
   const update = (...segments) => Array.from(ring.update(segments.map(words => ({words}))));
   const words = Uint32Array.of(1, 2);
   assert.deepEqual(update(words, [3]), [0, 2, -1]);
+  assert.equal(binds.at(-1)[1], null, "update unbinds UNIFORM_BUFFER");
   assert.deepEqual(update([1], [2, 3]), [0, 1, -1]);
   assert.deepEqual(uploads, [[0, [1, 2, 3]]]);
   words[1] = 0x80000000;
   update(words, [3]);
   update(words.slice(), [3]);
   assert.deepEqual(uploads, [[0, [1, 2, 3]], [256, [1, 0x80000000, 3]]]);
+});
+
+test("expression UBO guards lost-context alignment and overflows cleanly", () => {
+  const gl = {
+    UNIFORM_BUFFER: 0x8a11,
+    getParameter: () => 0, createBuffer: () => ({}), bindBuffer() {}, bufferData() {}, bufferSubData() {},
+  };
+  const ring = new ExpressionRing(gl, 16);
+  assert.equal(ring.stride, 256);
+  assert.equal(ring.size, 768);
+  assert.throws(() => ring.update([{ words: new Uint32Array(5) }]), /Expression UBO overflow/);
 });

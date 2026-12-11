@@ -23,7 +23,7 @@ struct BandPool {
 #[derive(Clone, Default)]
 pub(crate) struct BandPools {
     pools: BTreeMap<(GroupId, BandKey), BandPool>,
-    installed: Option<(QueryId, BTreeMap<u32, Expression>)>,
+    installed: Option<(QueryId, bool, BTreeMap<u32, (GroupId, Expression)>)>,
     mesh_bytes: u64,
 }
 
@@ -119,17 +119,15 @@ impl BandPools {
         cmds
     }
     pub fn lane(&self, query: QueryId, samples: &[u32]) -> Option<Vec<u32>> {
-        let (q, scenes) = self.installed.as_ref()?;
+        let (q, mosaic, scenes) = self.installed.as_ref()?;
         if *q != query {
             return None;
         }
-        if let Some(expr) = scenes.get(&0)
-            && samples.len() == expr.inputs.len()
-        {
-            return expr.lane(samples);
+        if !*mosaic {
+            return scenes.get(&0)?.1.lane(samples);
         }
         let (&scene, samples) = samples.split_first()?;
-        scenes.get(&scene)?.lane(samples)
+        scenes.get(&scene)?.1.lane(samples)
     }
     pub fn observe(&mut self, pool: u32, id: u32, y0: u32, y1: u32, data: &[u8]) {
         let p = self
@@ -163,13 +161,15 @@ impl BandPools {
     fn tile_inputs(
         &self,
         query: QueryId,
+        scene: u32,
         tile: NativeTileSpec,
     ) -> Option<impl Iterator<Item = (&Input, &BandPool, u16)>> {
-        let (q, expr) = self.installed.as_ref()?;
+        let (q, _, scenes) = self.installed.as_ref()?;
         if *q != query {
             return None;
         }
-        let expr = expr.get(&0)?;
+        let (group, expr) = scenes.get(&scene)?;
+        let group = *group;
         let level = expr.inputs[0]
             .levels
             .iter()
@@ -177,12 +177,12 @@ impl BandPools {
         Some(
             expr.inputs
                 .iter()
-                .map(move |b| (b, &self.pools[&(GroupId::ZERO, b.key)], b.levels[level])),
+                .map(move |b| (b, &self.pools[&(group, b.key)], b.levels[level])),
         )
     }
 
-    pub fn resident_inputs(&self, query: QueryId, tile: NativeTileSpec) -> Vec<bool> {
-        self.tile_inputs(query, tile)
+    pub fn resident_inputs(&self, query: QueryId, scene: u32, tile: NativeTileSpec) -> Vec<bool> {
+        self.tile_inputs(query, scene, tile)
             .into_iter()
             .flatten()
             .map(|(_, p, ifd)| {
@@ -194,13 +194,14 @@ impl BandPools {
     pub fn analytics_rows(
         &self,
         query: QueryId,
+        scene: u32,
         tile: NativeTileSpec,
         y: u32,
         deps: &[rg_plan::BlockDep],
     ) -> Vec<(usize, SampleType, Option<f64>, Vec<u8>)> {
         let mut rows = Vec::new();
         for (i, (b, p, ifd)) in self
-            .tile_inputs(query, tile)
+            .tile_inputs(query, scene, tile)
             .into_iter()
             .flatten()
             .enumerate()
@@ -310,7 +311,7 @@ impl BandPools {
         let mut work = Vec::new();
         let mut records = Vec::new();
         let mut payload = Vec::new();
-        let mut installed = BTreeMap::new();
+        let mut installed: BTreeMap<u32, (GroupId, Expression)> = BTreeMap::new();
         let mut upper_scenes: Vec<(u32, GroupId, &SceneMesh, u8)> = Vec::new();
         let mut certificate = BTreeMap::new();
         let scene_count = views.len().max(1) as u64;
@@ -411,7 +412,7 @@ impl BandPools {
                                     *certificate.entry((upper_id, i, x, y)).or_insert_with(|| {
                                         self.opaque_page(
                                             upper_group,
-                                            &installed[&upper_id],
+                                            &installed[&upper_id].1,
                                             i,
                                             l.dims,
                                             page,
@@ -541,7 +542,7 @@ impl BandPools {
                     windows: windows[&expr.inputs[0].key].clone(),
                 });
             }
-            installed.insert(index, expr);
+            installed.insert(index, (group, expr));
         }
         // Release oldest unused arrays before installing any new texture storage.
         let mut warm: Vec<_> = self
@@ -574,7 +575,7 @@ impl BandPools {
             } else {
                 0
             };
-        self.installed = Some((query, installed));
+        self.installed = Some((query, mosaic, installed));
         Ok(BandPlan {
             manifest: v4::encode_view(seq, flags, &commands, &records, &payload),
             work,

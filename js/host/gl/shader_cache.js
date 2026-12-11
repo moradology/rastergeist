@@ -80,14 +80,18 @@ export class ExpressionRing {
     this.bytes = bytes;
     this.words = new Uint32Array(bytes / 4);
     this.wordCount = 0;
-    const alignment = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
-    this.stride = Math.ceil(bytes / alignment) * alignment;
+    const align = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) || 256;
+    this.stride = Math.ceil(bytes / align) * align;
     this.size = this.stride * 3;
     this.offset = -this.stride;
     this.buffer = gl.createBuffer();
     if (!this.buffer) throw Error("Cannot allocate expression UBO");
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.buffer);
-    gl.bufferData(gl.UNIFORM_BUFFER, this.size, gl.DYNAMIC_DRAW);
+    try {
+      gl.bufferData(gl.UNIFORM_BUFFER, this.size, gl.DYNAMIC_DRAW);
+    } finally {
+      gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+    }
   }
 
   update(segments) {
@@ -95,6 +99,9 @@ export class ExpressionRing {
     const offsets = new Int32Array(3).fill(-1);
     let cursor = 0, dirty = this.offset < 0;
     for (const [i, { words }] of segments.entries()) {
+      if (cursor + words.length > this.words.length) {
+        throw Error(`Expression UBO overflow: ${cursor + words.length} words exceeds ${this.words.length}`);
+      }
       offsets[i] = cursor;
       for (const word of words) {
         if (this.words[cursor] !== word) dirty = true;
@@ -105,7 +112,11 @@ export class ExpressionRing {
       this.wordCount = cursor;
       this.offset = (this.offset + this.stride) % this.size;
       gl.bindBuffer(gl.UNIFORM_BUFFER, this.buffer);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, this.offset, this.words, 0, cursor);
+      try {
+        gl.bufferSubData(gl.UNIFORM_BUFFER, this.offset, this.words, 0, cursor);
+      } finally {
+        gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+      }
     }
     return offsets;
   }

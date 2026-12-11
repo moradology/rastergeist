@@ -260,6 +260,12 @@ impl BlockCodec for JpegBlockDecoder {
                 dst[out_len..].fill(0);
             } else {
                 let pixels = dec.decode().map_err(|e| jpeg_err(e.to_string()))?;
+                if pixels.len() < expected {
+                    return Err(jpeg_err(format!(
+                        "JPEG decoded {} bytes, expected at least {expected}",
+                        pixels.len()
+                    )));
+                }
                 dst.copy_from_slice(&pixels[..expected]);
             }
         } else {

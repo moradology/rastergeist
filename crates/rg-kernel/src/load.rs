@@ -141,11 +141,16 @@ fn load_band_values(
                             }
                             return summary_from_counts(valid_cnt, len);
                         } else {
-                            for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut()) {
+                            for (pair, dst_f) in slice.chunks_exact(2).zip(out_f[..len].iter_mut())
+                            {
                                 let raw = u16::from_le_bytes([pair[0], pair[1]]);
                                 *dst_f = transform(raw as f32);
                             }
-                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                            return if len > 0 {
+                                Summary::AllValid
+                            } else {
+                                Summary::NoneValid
+                            };
                         }
                     }
                     SampleType::Float32 => {
@@ -159,7 +164,8 @@ fn load_band_values(
                                     .zip(out_f[..len].iter_mut())
                                     .zip(out_m[..len].iter_mut())
                                 {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (!raw.is_nan()) as u8;
                                     *dst_m = ok.wrapping_neg();
                                     *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
@@ -174,7 +180,8 @@ fn load_band_values(
                                     .zip(out_f[..len].iter_mut())
                                     .zip(out_m[..len].iter_mut())
                                 {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     let ok = (raw != nd_f32) as u8;
                                     *dst_m = ok.wrapping_neg();
                                     *dst_f = if ok != 0 { transform(raw) } else { 0.0 };
@@ -184,11 +191,18 @@ fn load_band_values(
                             }
                             _ => {
                                 // Unrepresentable f64 sentinel can never equal any f32 sample.
-                                for (quad, dst_f) in slice.chunks_exact(4).zip(out_f[..len].iter_mut()) {
-                                    let raw = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                                for (quad, dst_f) in
+                                    slice.chunks_exact(4).zip(out_f[..len].iter_mut())
+                                {
+                                    let raw =
+                                        f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
                                     *dst_f = transform(raw);
                                 }
-                                return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                                return if len > 0 {
+                                    Summary::AllValid
+                                } else {
+                                    Summary::NoneValid
+                                };
                             }
                         }
                     }
@@ -214,7 +228,11 @@ fn load_band_values(
                             for (&raw, dst_f) in slice.iter().zip(out_f[..len].iter_mut()) {
                                 *dst_f = transform(raw as f32);
                             }
-                            return if len > 0 { Summary::AllValid } else { Summary::NoneValid };
+                            return if len > 0 {
+                                Summary::AllValid
+                            } else {
+                                Summary::NoneValid
+                            };
                         }
                     }
                     _ => {}
@@ -498,7 +516,11 @@ mod tests {
                 &mut out_f,
                 &mut out_m,
             );
-            assert_eq!(sum, Summary::AllValid, "u16 nodata={nd} must not match any sample");
+            assert_eq!(
+                sum,
+                Summary::AllValid,
+                "u16 nodata={nd} must not match any sample"
+            );
             assert_eq!(&out_f[..4], &[0.0, 1.0, 100.0, 65535.0]);
         }
 
@@ -524,7 +546,11 @@ mod tests {
                 &mut out_f,
                 &mut out_m,
             );
-            assert_eq!(sum, Summary::AllValid, "f32 nodata={nd} must not invent match");
+            assert_eq!(
+                sum,
+                Summary::AllValid,
+                "f32 nodata={nd} must not invent match"
+            );
         }
     }
 }
