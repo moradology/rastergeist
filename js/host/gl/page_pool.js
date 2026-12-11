@@ -464,8 +464,8 @@ export class PagePool {
 
   uploadBitmap(ifd, tx, ty, w, h, bitmap, group, available) {
     const gl = this.gl;
-    if (gl.isContextLost?.()) return false;
-    while (gl.getError() !== gl.NO_ERROR) {}
+    if (gl.isContextLost?.()) return null;
+    for (let i = 0; i < 16 && gl.getError() !== gl.NO_ERROR; i++) {}
     const saved = this._saveBitmapState();
     let staged = false;
     try {
@@ -521,11 +521,8 @@ export class PagePool {
     const type = g.rgba || g.format === "R8UI" ? gl.UNSIGNED_BYTE : g.format === "R16UI" ? gl.UNSIGNED_SHORT :
       g.format === "R16I" ? gl.SHORT : g.format === "R32F" ? gl.FLOAT : gl.UNSIGNED_INT;
     const alignment = texelBytes(g.format);
-    const priorAlignment = g.poolId || alignment < 4 ? gl.getParameter(gl.UNPACK_ALIGNMENT) : null;
     const comps = g.rgba ? 4 : 1;
-    let wrote = false;
-    const priorRowLength = gl.getParameter(gl.UNPACK_ROW_LENGTH) ?? 0;
-    const prevUnpackBuf = !copy && gl.PIXEL_UNPACK_BUFFER !== undefined ? gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) : null;
+    let wrote = false, priorAlignment = null, priorRowLength = 0, prevUnpackBuf = null;
     try {
       for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
         for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
@@ -541,6 +538,11 @@ export class PagePool {
             const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
             const [cellX, cellY, layer] = slotOrigin(g, slot);
             if (!wrote) {
+              priorAlignment = g.poolId || alignment < 4 ? gl.getParameter(gl.UNPACK_ALIGNMENT) : null;
+              if (!copy) {
+                priorRowLength = gl.getParameter(gl.UNPACK_ROW_LENGTH) ?? 0;
+                prevUnpackBuf = gl.PIXEL_UNPACK_BUFFER !== undefined ? gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) : null;
+              }
               gl.activeTexture(gl.TEXTURE0);
               gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
               // The segment's rows are `w` texels apart in the strip. Its first texel is the
@@ -586,7 +588,7 @@ export class PagePool {
       }
     }
     if (pending) {
-      if (gl.isContextLost?.()) return false;
+      if (gl.isContextLost?.()) return null;
       if (gl.getError() !== gl.NO_ERROR) throw Error("RGBA bitmap page copy failed");
       this.prefix.set(tileKey, end);
       for (const [page, slot] of pending) advance(page, slot);

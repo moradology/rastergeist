@@ -1661,3 +1661,186 @@ fn scalar_mosaic_gpu_expr_with_analytics_and_warm_formula_switch() {
     assert_eq!(raw2.histogram, ref2.histogram);
     assert_eq!((raw2.http_block_fetches, raw2.blocks_fetched), (0, 0));
 }
+
+#[test]
+fn aliased_uint8_band_gpu_expr_warm_switch_histogram_parity() {
+    let spec = GeoTiffSpec {
+        width: 256,
+        height: 256,
+        bands: 1,
+        sample: GeoTiffSample::U8,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &[],
+        sample_format_tag: true,
+        nodata: None,
+        bbox: [0., 0., 256., 256.],
+        epsg: 3857,
+    };
+    let file = write_geotiff_with_options(
+        &spec,
+        GeoTiffWriteOptions {
+            tile_size: Some(128),
+            overviews: false,
+            ..Default::default()
+        },
+        |buf| {
+            for y in 0..256 {
+                for x in 0..256 {
+                    buf.extend_from_slice(&[((x * 3 + y * 5) % 120 + 1) as u8]);
+                }
+            }
+        },
+    )
+    .to_vec();
+    let scenes = || {
+        vec![rg_exec::MosaicScene {
+            inputs: vec![
+                InputBinding::auto(SourceId(1), 0),
+                InputBinding::auto(SourceId(1), 0),
+            ],
+            bounds: Some([0., 0., 256., 256.]),
+        }]
+    };
+    let cam = camera(128., 128., 256, 1.);
+    let p_add = Program::compile(&Expr::add(Expr::band(0), Expr::band(1))).unwrap();
+    let p_sub = Program::compile(&Expr::sub(Expr::band(0), Expr::band(1))).unwrap();
+    let hist_spec = Some((-256., 512., 32));
+
+    let run = |gpu_expr: bool| {
+        let mut e = Engine::new(Config {
+            gpu_expr,
+            page_size: 128,
+            retain_warm: false,
+            ..Default::default()
+        });
+        e.set_ledger_residency(true);
+        let mut net = SimNet::new(91, 64, 8192);
+        e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+        net.add_source(SourceId(1), file.clone(), "aliased");
+
+        e.submit_native_mosaic_with_sketch(
+            scenes(),
+            cam,
+            p_add.clone(),
+            Default::default(),
+            true,
+            hist_spec,
+        );
+        let stats1 = net
+            .drive(&mut e, |e, a| {
+                match a {
+                    Action::GpuLayer(_) | Action::NativeView(_) => {}
+                    Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                        e.release(token)
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        e.submit_native_mosaic_with_sketch(
+            scenes(),
+            cam,
+            p_sub.clone(),
+            Default::default(),
+            true,
+            hist_spec,
+        );
+        let stats2 = net
+            .drive(&mut e, |e, a| {
+                match a {
+                    Action::GpuLayer(_) | Action::NativeView(_) => {}
+                    Action::NativeBandStrip { .. } if gpu_expr => {
+                        panic!("warm formula switch should not emit band strips")
+                    }
+                    Action::NativeBandStrip { token, .. } | Action::NativeStrip { token, .. } => {
+                        e.release(token)
+                    }
+                    a => panic!("{a:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+        (stats1, stats2)
+    };
+
+    let (ref1, ref2) = run(false);
+    let (raw1, raw2) = run(true);
+    assert_eq!(raw1.histogram, ref1.histogram);
+    assert_eq!(raw2.histogram, ref2.histogram);
+    assert_eq!((raw2.http_block_fetches, raw2.blocks_fetched), (0, 0));
+}
+
+#[test]
+fn warm_count_composite_with_duplicate_stack_entries_preserves_multiplicity() {
+    let file = make_cog(256, 128, false, |x, y| ((x + y) % 100 + 1) as u16);
+    let cam = camera(128., 128., 256, 1.);
+    let prog = Program::compile(&Expr::band(0)).unwrap();
+    let scene = rg_exec::MosaicScene {
+        inputs: vec![InputBinding::auto(SourceId(1), 0)],
+        bounds: Some([0., 0., 256., 256.]),
+    };
+
+    let mut e = Engine::new(Config {
+        gpu_expr: false,
+        page_size: 128,
+        ..Default::default()
+    });
+    e.set_ledger_residency(true);
+    e.set_stack_limit(16);
+    let mut net = SimNet::new(93, 64, 8192);
+    e.register_source_index(SourceId(1), parse_cog(&file).unwrap());
+    net.add_source(SourceId(1), file.clone(), "dup");
+
+    // Warm the mosaic residency ledger with a single scene.
+    e.submit_native_mosaic_with_sketch(
+        vec![scene.clone()],
+        cam,
+        prog.clone(),
+        Default::default(),
+        true,
+        None,
+    );
+    net.drive(&mut e, |e, a| {
+        if let Action::NativeStrip { token, .. } = a {
+            e.release(token);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Submit a Count composite with two identical (source, band) stack entries.
+    e.submit_composite(
+        vec![scene.clone(), scene],
+        cam,
+        prog,
+        rg_exec::CompositeOp::Count,
+        false,
+        false,
+        None,
+    );
+    let mut manifests = 0;
+    net.drive(&mut e, |e, a| {
+        match a {
+            Action::NativeView(blob) => {
+                manifests += 1;
+                let view = manifest_v4::decode(&blob).expect("well-formed Manifest v4");
+                assert!(view.stack.is_some());
+                assert_eq!(view.scenes.len(), 2);
+            }
+            Action::NativeStrip { token, .. } | Action::Emit { token, .. } => e.release(token),
+            Action::PlannedGeometry(_) | Action::ProvisionalStretch { .. } => {}
+            a => panic!("{a:?}"),
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(manifests, 1);
+    let readout = e
+        .inspect_point_3857(64.5, 64.5)
+        .expect("two-entry duplicate Count readout");
+    assert!(readout.valid);
+    assert_eq!(readout.value, 2.0);
+}

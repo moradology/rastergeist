@@ -396,6 +396,7 @@ pub(crate) struct ActiveQuery {
     pub(crate) pack_actions: VecDeque<Action>,
     pub(crate) pack_plan_error: Option<PlanError>,
     pub(crate) series_programs: Vec<Program>,
+    pub(crate) is_view: bool,
     pub(crate) phase: QueryPhase,
 }
 
@@ -995,7 +996,8 @@ impl Engine {
                 }
             }
         }
-        if !matches!(target, Target::Probe | Target::PointSeries { .. }) {
+        let is_view = !matches!(target, Target::Probe | Target::PointSeries { .. });
+        if is_view {
             self.prefetch.previous_complete = std::mem::take(&mut self.prefetch.current_complete);
             self.prefetch.previous_view = std::mem::take(&mut self.prefetch.recent);
             if !self.prefetch.previous_complete {
@@ -1012,7 +1014,7 @@ impl Engine {
             self.prefetch.combined_grid = false;
             self.prefetch.resident_delta = match &target {
                 Target::Native { have, .. } | Target::Camera { have, .. } => !have.is_empty(),
-                Target::Mosaic { .. } => self.native_stats.resident_tiles_skipped != 0,
+                Target::Mosaic { have, .. } => have.values().any(|s| !s.is_empty()),
                 _ => false,
             };
             let groups = match &target {
@@ -1052,12 +1054,7 @@ impl Engine {
             _ => None,
         };
         // A manifest published for a superseded query is never delivered.
-        self.pending_actions.retain(|action| {
-            !matches!(
-                action,
-                Action::NativeView(_) | Action::GpuLayer(_) | Action::PlannedGeometry(_)
-            )
-        });
+        self.clear_pending_manifests();
         let invalid_quantile = matches!(&program, QueryProgram::Composite {
             op: CompositeOp::Percentile(q), .. } if !(0.0..=1.0).contains(q));
         let phase = if invalid_quantile {
@@ -1092,6 +1089,7 @@ impl Engine {
             pack_actions: VecDeque::new(),
             pack_plan_error: None,
             series_programs: Vec::new(),
+            is_view,
             residency_gen: self.residency.generation(),
             phase,
         });
@@ -2026,6 +2024,7 @@ impl Engine {
         q.retained_rows.clear();
         q.pack_actions.clear();
         q.paged = None;
+        q.mosaic_extra.clear();
         q.mosaic_raw_work = None;
     }
 }

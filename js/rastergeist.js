@@ -1202,7 +1202,7 @@ export class RastergeistClient {
   clearCache(opts = {}) {
     const force = { forceReplay: true, coldReload: true };
     if (this.lastRenderOpts) return this.render({ ...this.lastRenderOpts, ...opts, ...force });
-    if (opts.sources || opts.inputs) return this.render({ ...opts, ...force });
+    if (opts.sources || opts.inputs || opts.mosaic) return this.render({ ...opts, ...force });
     return false;
   }
 

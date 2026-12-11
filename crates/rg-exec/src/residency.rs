@@ -569,7 +569,7 @@ impl ResidencyLedger {
     /// Preserve the installed pool until the replacement transaction is built.
     pub fn prepare_band_camera(&mut self) {
         self.tile_event();
-        self.mode.get_or_insert(Mode::Single);
+        self.mode = Some(Mode::Single);
     }
 
     /// `layer()` + `setScenes()`: bring the ledger to the submitted layer.

@@ -165,14 +165,16 @@ export class PagedView {
         this.enableRaw();
         this.rawPass.install(layer, plan.scenes.map(s => s.rawLayer).filter(Boolean));
       }
-      const retained = new Map(this.pagedScenes.map(scene => [scene.group, scene]));
-      const groups = new Set(plan.scenes.map(scene => scene.group));
-      if (groups.size !== plan.scenes.length) throw Error("Duplicate scene binding in Manifest v4");
-      for (const old of this.pagedScenes) if (!groups.has(old.group)) this._releaseScene(old);
-      this.pagedScenes = this.pagedScenes.filter(scene => groups.has(scene.group));
+      // GPU composite stacks may reference the same physical group multiple times (different logical indices).
+      const keyOf = scene => plan.stack ? `${scene.group}:${scene.index}` : scene.group;
+      const retained = new Map(this.pagedScenes.map(scene => [keyOf(scene), scene]));
+      const keys = new Set(plan.scenes.map(keyOf));
+      if (keys.size !== plan.scenes.length) throw Error("Duplicate scene binding in Manifest v4");
+      for (const old of this.pagedScenes) if (!keys.has(keyOf(old))) this._releaseScene(old);
+      this.pagedScenes = this.pagedScenes.filter(scene => keys.has(keyOf(scene)));
       const ordered = [];
       for (const record of plan.scenes) {
-        const old = retained.get(record.group);
+        const old = retained.get(keyOf(record));
         const scene = this._installScene(record, old);
         ordered.push(scene);
         if (old !== scene) this.pagedScenes.push(scene);
@@ -431,24 +433,40 @@ export class PagedView {
   frameLabels() {
     const labels = [], bounds = this.drawBounds;
     if (!bounds || !this.drawsPaged) return labels;
-    const size = this.pool.pageSize;
-    for (const page of this.pool.slots) {
-      if (!page || page.win < 0 || !page.ready) continue;
-      const scene = this.pagedScenes.find(s => s.group === page.group);
-      const level = scene?.levels.find(l => l.window === page.win);
-      if (!level) continue;
+    const emit = (scene, level, page, size) => {
       const center = [page.px, page.py].map((p, i) => {
         const lo = p * size, hi = Math.min(lo + size, level.dims[i]);
         return ((lo + hi) / 2 - level.anchor[i] - level.phase[i]) / level.scale[i];
       });
       const point = meshPixel(scene.mesh, scene.indices, scene.ni, ...center, true);
-      if (!point) continue;
+      if (!point) return;
       const x = point[0] + scene.origin[0], y = point[1] + scene.origin[1];
-      if (y < bounds[1] || y > bounds[3]) continue;
-      const key = [page.group, level.ifd, page.px, page.py].join("/");
+      if (y < bounds[1] || y > bounds[3]) return;
+      const key = [scene.group, level.ifd, page.px, page.py].join("/");
       for (let k = Math.ceil((bounds[0] - x) / WORLD); x + k * WORLD <= bounds[2]; k++) {
         labels.push({key, x: x + k * WORLD, y, rows: page.ready, h: page.rows});
       }
+    };
+    if (this.gpuLayer) {
+      for (const scene of this.pagedScenes) {
+        const primary = scene.rawLayer?.bindings?.[0];
+        const pool = primary ? this.pools.get(primary.poolId) : null;
+        if (!pool) continue;
+        const size = pool.pageSize;
+        for (const page of pool.slots) {
+          if (!page || page.win < 0 || !page.ready) continue;
+          const l = primary.windows.findIndex(w => w.window === page.win);
+          if (l >= 0) emit(scene, scene.levels[l], page, size);
+        }
+      }
+      return labels;
+    }
+    const size = this.pool.pageSize;
+    for (const page of this.pool.slots) {
+      if (!page || page.win < 0 || !page.ready) continue;
+      const scene = this.pagedScenes.find(s => s.group === page.group);
+      const level = scene?.levels.find(l => l.window === page.win);
+      if (level) emit(scene, level, page, size);
     }
     return labels;
   }

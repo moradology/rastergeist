@@ -179,7 +179,7 @@ export class PanCache {
           const sy0 = Math.max(ry0 + py, 0), sy1 = Math.min(ry1 + py, height);
           if (sx0 >= sx1 || sy0 >= sy1) continue;
           gl.viewport(px, py, width, height);
-          this.setPageViewport(dataPass, px, py, width, height);
+          this.setPageViewport(this._activePass, px, py, width, height);
           gl.scissor(sx0, sy0, sx1 - sx0, sy1 - sy0);
           gl.clear(gl.COLOR_BUFFER_BIT);
           // Shade only the pixel centers inside the display cap.

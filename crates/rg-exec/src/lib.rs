@@ -726,14 +726,7 @@ impl Engine {
         self.residency_event(dropped);
     }
 
-    /// A host event changed the ledger. If it dropped a manifest the host had
-    /// not received, that manifest is never delivered; a query still planning
-    /// restarts its fit (the ledger generation moved), and one whose plan is
-    /// built around the dropped manifest is cancelled.
-    pub(crate) fn residency_event(&mut self, manifest_dropped: bool) {
-        if !manifest_dropped {
-            return;
-        }
+    pub(crate) fn clear_pending_manifests(&mut self) {
         self.pending_actions.retain(|action| {
             !matches!(
                 action,
@@ -743,6 +736,17 @@ impl Engine {
                     | Action::ProvisionalStretch { .. }
             )
         });
+    }
+
+    /// A host event changed the ledger. If it dropped a manifest the host had
+    /// not received, that manifest is never delivered; a query still planning
+    /// restarts its fit (the ledger generation moved), and one whose plan is
+    /// built around the dropped manifest is cancelled.
+    pub(crate) fn residency_event(&mut self, manifest_dropped: bool) {
+        if !manifest_dropped {
+            return;
+        }
+        self.clear_pending_manifests();
         if self.query.as_ref().is_some_and(|q| q.phase.run().is_some()) {
             self.finish_query(QueryExit::Cancelled);
         }
@@ -981,12 +985,22 @@ impl Engine {
                 q.retry_target.take()?,
             ))
         });
+        let calibration = retry
+            .as_ref()
+            .map(|(_, _, _, _, _, target)| self.take_replay_calibration(target));
         self.sources.remove(source);
         self.source_replaced(source);
         if let Some((id, inputs, program, output, resample, target)) = retry {
             self.pending_actions.retain(|a| !matches!(a, Action::Failed { query, .. } | Action::ProvisionalStretch { query, .. } if *query == id));
-            let calibration = self.take_replay_calibration(&target);
-            self.start_query_with_id(id, inputs, program, output, resample, target, calibration);
+            self.start_query_with_id(
+                id,
+                inputs,
+                program,
+                output,
+                resample,
+                target,
+                calibration.unwrap_or_default(),
+            );
             let q = self.query.as_mut().expect("restarted query");
             q.retrying_pack = true;
             q.retry_target = None;
@@ -1272,15 +1286,7 @@ impl Engine {
         }
         if self.query.is_none() {
             // A manifest for a cancelled query is never delivered.
-            self.pending_actions.retain(|action| {
-                !matches!(
-                    action,
-                    Action::NativeView(_)
-                        | Action::GpuLayer(_)
-                        | Action::PlannedGeometry(_)
-                        | Action::ProvisionalStretch { .. }
-                )
-            });
+            self.clear_pending_manifests();
             self.residency.rollback();
         }
         if let Some(act) = self.pending_actions.pop_front() {

@@ -979,7 +979,7 @@ async function externalDecode(rec) {
         if (!desc) return false;
         const start = performance.now();
         const wrote = native.uploadBitmap(desc, bitmap);
-        if (wrote === null) return false;
+        if (wrote === null || gl?.isContextLost?.()) return false;
         if (!abi.bitmapTile(run.qid, rec, true)) throw Error("Bitmap target changed during upload");
         if (wrote) {
           const work = performance.now() - start;
@@ -1081,6 +1081,7 @@ function isLutOpaque(lut) {
 function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, discrete = null, rgbIrBytes = null }) {
   {
     if (rgbIrBytes) {
+      native.lutAlphaOpaque = true;
       native.lutOpaque = true;
       native.style(vmin, vmax, resample === 1, null, false);
       requestDraw();
@@ -1094,7 +1095,7 @@ function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, 
     const hasCustom = paletteBytes instanceof Uint8Array;
     const isDiscrete = discrete !== null && discrete !== undefined
       ? Boolean(discrete)
-      : (hasCustom || rampKind === 4 || rampKind === 5);
+      : (hasCustom || rampKind === 4 || rampKind === 5 || rampKind === 6);
     let lut = null;
     if (hasCustom) {
       lut = paletteBytes;
@@ -1105,13 +1106,14 @@ function updateStyle({ vmin, vmax, resample = 1, rampKind, paletteBytes = null, 
       native.rampKind = rampKind;
     }
     if (lut) {
-      native.lutOpaque = isLutOpaque(lut);
+      native.lutAlphaOpaque = isLutOpaque(lut);
       // Sample 64 LUT entries for the HUD sparkline, one per 1/64 of the stretch.
       rampColors = Array.from({ length: 64 }, (_, i) => {
         const offset = 4 * (4 * i + 2);
         return `rgb(${lut[offset]} ${lut[offset + 1]} ${lut[offset + 2]})`;
       });
     }
+    native.lutOpaque = !isDiscrete && (native.lutAlphaOpaque ?? true);
     native.style(vmin, vmax, resample === 1 && !isDiscrete, lut, isDiscrete);
     requestDraw();
   }
@@ -1567,13 +1569,17 @@ self.onmessage = async (ev) => {
   slice.newTurn();
   const msg = ev.data;
   if (msg.type === "installHeaderPack" || msg.type === "attachBlockStats") {
-    await ensureWasm();
-    if (msg.type === "installHeaderPack") {
-      const entries = abi.installHeaderPack(msg.bytes, msg.trust);
-      self.postMessage({ type: "packInstalled", entries });
-    } else {
-      const source = typeof msg.source === "string" ? resolveSource(msg.source, msg.revision) : msg.source;
-      abi.attachBlockStats(source, msg.bytes);
+    try {
+      await ensureWasm();
+      if (msg.type === "installHeaderPack") {
+        const entries = abi.installHeaderPack(msg.bytes, msg.trust);
+        self.postMessage({ type: "packInstalled", entries });
+      } else {
+        const source = typeof msg.source === "string" ? resolveSource(msg.source, msg.revision) : msg.source;
+        abi.attachBlockStats(source, msg.bytes);
+      }
+    } catch (e) {
+      self.postMessage({ type: "error", message: e?.message ?? String(e) });
     }
     return;
   }
@@ -1808,7 +1814,7 @@ self.onmessage = async (ev) => {
       }
     }
     reply(true, drawn);
-    if (replayToken.msg.composite) return;
+    if (replayToken.msg.composite?.op) return;
     // Nearest and continuous select different mip intervals. Keep the current
     // pages while Rust plans any newly needed pages for the same viewport.
     const mosaic = replayToken.msg.type === "nativeMosaic3857";

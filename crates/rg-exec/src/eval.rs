@@ -284,18 +284,19 @@ impl Engine {
                 // centres, one row at a time in left-to-right order, so each strip's
                 // fixed-bin f64 sum is independent of how its bytes arrived. The
                 // sketch and its moments are integer accumulators and need no order.
-                let tile_x = unit.deps.first().map_or(0, |dep| dep.tile_x_off as usize);
                 let mut strip_hist =
                     rg_kernel::HistogramStrip::with_sketch(sketch, unit_hist.as_mut());
                 // A mosaic scene's slots can alias one physical binding, which the
-                // query's deduplicated input list holds only once: size by slot index.
+                // query's deduplicated input list holds only once: size by slot index
+                // and program arity so mirrored band slots never index out of bounds.
                 let slots = unit
                     .deps
                     .iter()
                     .map(|d| d.input_idx as usize + 1)
                     .max()
                     .unwrap_or(0)
-                    .max(q.inputs.len());
+                    .max(q.inputs.len())
+                    .max(q.program.max_inputs());
                 let mut physical = vec![RowView::Invalid; slots];
                 for local_y in 0..h {
                     let full = [0..w as u32];
@@ -310,10 +311,17 @@ impl Engine {
                     for dep in &unit.deps {
                         let spec = BlockRows::spec(&self.blocks, &dep.block);
                         let row = dep.row_start + local_y as u32;
-                        physical[dep.input_idx as usize] = self
-                            .blocks
-                            .plane_rows(&dep.block, row..row + 1, dep.band_offset, spec)
-                            .view(spec.sample_type, spec.byte_order, spec.nodata);
+                        let mut band = self.blocks.plane_rows(
+                            &dep.block,
+                            row..row + 1,
+                            dep.band_offset,
+                            spec,
+                        );
+                        band.bytes = &band.bytes[dep.tile_x_off as usize
+                            * usize::from(band.stride)
+                            * spec.bytes_per_sample()..];
+                        physical[dep.input_idx as usize] =
+                            band.view(spec.sample_type, spec.byte_order, spec.nodata);
                     }
                     let mirrored =
                         if fill_reg.is_none() && histogram_only && unit.deps.len() < slots {
@@ -368,7 +376,7 @@ impl Engine {
                             .scalar()
                             .expect("camera histograms are scalar-only");
                         let reg = fill_reg.unwrap_or_else(|| {
-                            self.frame.eval_chunk(program, row_views, tile_x + x, len)
+                            self.frame.eval_chunk(program, row_views, x, len)
                         });
                         let ranges =
                             spans

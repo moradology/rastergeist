@@ -399,3 +399,53 @@ fn stale_offscreen_geometry_is_verified_before_publishing_the_manifest() {
     assert!(!reference.1.is_empty());
     assert_eq!(run(true), reference);
 }
+
+#[test]
+fn stale_pack_retry_preserves_point_series_per_scene_calibration() {
+    let bounds = rg_exec::footprint_3857(&cogzilla_tiff::parse_cog(TIFF).unwrap()).unwrap();
+    let cx = (bounds.min_x + bounds.max_x) * 0.5;
+    let cy = (bounds.min_y + bounds.max_y) * 0.5;
+    let scenes = vec![
+        rg_exec::MosaicScene {
+            inputs: vec![InputBinding::auto(SourceId(1), 0)],
+            bounds: None,
+        },
+        rg_exec::MosaicScene {
+            inputs: vec![InputBinding::auto(SourceId(2), 0)],
+            bounds: None,
+        },
+    ];
+    let base = Program::compile(&Expr::band(0)).unwrap();
+    let calibrated = vec![
+        Program::compile(&Expr::band(0)).unwrap(),
+        Program::compile(&Expr::band_scaled(0, 1., 5.)).unwrap(),
+    ];
+
+    let mut engine = Engine::new(Config::default());
+    install(&mut engine, 1, TIFF, "\"stale-1\"");
+    install(&mut engine, 2, TIFF, "\"stale-2\"");
+    let mut net = SimNet::new(88, 91, 319);
+    net.add_source(SourceId(1), TIFF.to_vec(), TAG);
+    net.add_source(SourceId(2), TIFF.to_vec(), TAG);
+
+    engine.submit_point_series_calibrated(
+        scenes,
+        cx,
+        cy,
+        rg_exec::SeriesLevel::Finest,
+        base,
+        calibrated,
+    );
+    let stats = net
+        .drive(&mut engine, |_, a| match a {
+            Action::SeriesSample { .. } => Ok(()),
+            a => panic!("unexpected action: {a:?}"),
+        })
+        .unwrap();
+    let samples = stats.series.expect("retried calibrated point series");
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0].status, rg_exec::SeriesStatus::Ok);
+    assert_eq!(samples[1].status, rg_exec::SeriesStatus::Ok);
+    assert_eq!(samples[0].value, samples[0].raw);
+    assert_eq!(samples[1].value, samples[1].raw + 5.0);
+}

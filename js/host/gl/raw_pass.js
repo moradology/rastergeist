@@ -177,6 +177,7 @@ export class RawPass {
     this.ring = new ExpressionRing(gl, EXPR_BLOCK_BYTES);
     this.meta = new WeakMap();
     this.shapes = new Set();
+    this._seenShapes = new Set();
     this.boundLayer = null;
   }
 
@@ -191,7 +192,7 @@ export class RawPass {
 
   install(layer, layers = null) {
     this.layer = layer;
-    this.firstFrame = true;
+    this._seenShapes.clear();
     const primary = this._meta(layer);
     this.rgb = primary.rgb;
     this.signature = primary.signature;
@@ -229,9 +230,9 @@ export class RawPass {
   }
 
   pass(layer = this.layer) {
-    const first = this.firstFrame;
-    if (layer === this.layer) this.firstFrame = false;
     const { rgb, signature, shape } = layer === this.layer ? this : this._meta(layer);
+    const first = !this._seenShapes.has(shape);
+    this._seenShapes.add(shape);
     if (!this.tiers.has(signature)) {
       this.tiers.set(signature, program(this.gl, this.fragment(false, layer, rgb), this.sources[0]));
     }

@@ -377,7 +377,7 @@ export declare class RastergeistLayer {
   getStyle(): LayerStyle;
 
   // Queries
-  inspectSeries(lngLat: LngLatLike, scenes: MosaicScene[], opts?: Omit<InspectSeriesOptions,"scenes">): Promise<SeriesResult>;
+  inspectSeries(lngLat: LngLatLike, scenes?: MosaicScene[], opts?: Omit<InspectSeriesOptions, "scenes">): Promise<SeriesResult>;
   inspect(lngLat: LngLatLike, options?: { timeoutMs?: number }): Promise<InspectResult | null>;
   inspectRendered(lngLat: LngLatLike): InspectResult | null;
   getTelemetry(): RastergeistTelemetry;

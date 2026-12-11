@@ -570,6 +570,12 @@ export class RastergeistLayer {
   /** Snapshot of streaming, upload, GPU and state-hygiene counters. */
   getTelemetry() {
     const t = this._t, r = this._renderer, g = this._guard;
+    const pools = r?.pools?.size ? [...r.pools.values()] : r?.pool ? [r.pool] : [];
+    let mappedPages = 0, residentPages = 0;
+    for (const p of pools) {
+      mappedPages += (p.used ?? 0) - (p.parked ?? 0);
+      residentPages += p.used ?? 0;
+    }
     return {
       state: this._state !== "ready" ? TELEMETRY_STATES[this._state]
         : this._queue.length > this._queueHead ? "uploading" : t.inFlight ? "streaming" : "idle",
@@ -577,8 +583,8 @@ export class RastergeistLayer {
       projection: this._projection ?? null,
       bytesFetched: t.bytesFetched + this._run.bytes,
       httpRequests: t.httpRequests + this._run.gets,
-      mappedPages: (r?.pool?.used ?? 0) - (r?.pool?.parked ?? 0),
-      residentPages: r?.pool?.used ?? 0,
+      mappedPages,
+      residentPages,
       // Manifest v4 executor, page pool and page table counters (null unless `pagedNative` is active).
       paged: r?.pagedEnabled ? r.pagedStats : null,
       scenesDrawn: this._stats?.scenesDrawn ?? 0,
@@ -852,8 +858,8 @@ export class RastergeistLayer {
         const [tile, first, rows, width] = request;
         this._guard.prepareReadback();
         const words = renderer.readAnalytics(address, first, width, rows);
-        this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
         this._guard.prepareUploads();
+        if (words) this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
       } else renderer.apply(item.op);
       if (item.op.op === "strip") this._t.strips++;
       if (item.op.op === "strip") strips++;

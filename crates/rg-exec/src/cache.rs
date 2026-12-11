@@ -249,13 +249,23 @@ impl<V: Clone, P: PartialEq> TileCache<V, P> {
             // Only leased layer records may remain: they are never evicted.
             let mut candidates = self.lru.range((scope, 0)..=(scope, u64::MAX));
             let victim = if let Some(score) = &self.priority {
-                candidates.min_by_key(|((_, tick), (layer, coord))| {
-                    let bucket = self.layers.layers[layer]
+                let mut best: Option<((i8, u64, LayerId, TileCoord), (&(LayerId, u64), &Key))> =
+                    None;
+                for entry @ (&(_, tick), &(layer, coord)) in candidates {
+                    let bucket = self.layers.layers[&layer]
                         .inputs
                         .first()
-                        .map_or(i8::MIN, |b| score(b.source, *coord));
-                    (bucket, *tick, *layer, *coord)
-                })
+                        .map_or(i8::MIN, |b| score(b.source, coord));
+                    let rank = (bucket, tick, layer, coord);
+                    if bucket == i8::MIN {
+                        best = Some((rank, entry));
+                        break;
+                    }
+                    if best.is_none_or(|(b, _)| rank < b) {
+                        best = Some((rank, entry));
+                    }
+                }
+                best.map(|(_, entry)| entry)
             } else {
                 candidates.next()
             };

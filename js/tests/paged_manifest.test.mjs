@@ -4,6 +4,7 @@
 // js/tests/paged_sampling.test.mjs; the Rust side of every command by rg-sim's page_pool_tests.
 // Run: node --test js/tests/paged_manifest.test.mjs
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test, { describe } from "node:test";
 
 import {
@@ -750,9 +751,19 @@ test("lost WebGL context never commits an unwritten bitmap tile", () => {
   gl.texImage2D = () => {};
   gl.copyTexSubImage3D = () => {};
 
+  let commits = 0;
+  const workerUpload = () => {
+    const wrote = r.uploadBitmap(desc, bitmap);
+    if (wrote === null || gl.isContextLost?.()) return false;
+    commits++;
+    return true;
+  };
+
   // Case 1: context is already lost before uploadBitmap starts.
   gl.lost = true;
-  assert.equal(r.uploadBitmap(desc, bitmap), false);
+  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  assert.equal(workerUpload(), false);
+  assert.equal(commits, 0);
   assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
   assert.equal(r.pool.prefix.size, 0);
 
@@ -760,9 +771,16 @@ test("lost WebGL context never commits an unwritten bitmap tile", () => {
   gl.lost = false;
   error = gl.NO_ERROR;
   gl.copyTexSubImage3D = () => { gl.lost = true; };
-  assert.equal(r.uploadBitmap(desc, bitmap), false);
+  assert.equal(r.uploadBitmap(desc, bitmap), null);
+  gl.lost = false;
+  assert.equal(workerUpload(), false);
+  assert.equal(commits, 0);
   assert.equal(r.pool.tileRows(0, 0, 0, 32, 32, 0), 0);
   assert.equal(r.pool.prefix.size, 0);
+
+  // Worker's externalDecode guards both null return and lost context before committing to abi.bitmapTile.
+  const workerSrc = readFileSync(new URL("../host/worker.js", import.meta.url), "utf8");
+  assert.match(workerSrc, /const wrote = native\.uploadBitmap\(desc, bitmap\);\s*if \(wrote === null \|\| gl\?\.isContextLost\?\.\(\)\) return false;\s*if \(!abi\.bitmapTile\(run\.qid, rec, true\)\)/);
   r.dispose();
 });
 

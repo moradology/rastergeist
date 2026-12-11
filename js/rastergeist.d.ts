@@ -223,8 +223,11 @@ export type MosaicScene =
   | { inputs: SourceInput[]; prefetch?: false; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
 /** Max scenes per mosaic; equals the engine's hard cap (`MAX_SCENES` in `rg-session`). */
 export declare const MAX_MOSAIC_SCENES: 256;
-/** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
-export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
+/** Validate mosaic scenes into the worker's `{ inputs, id?, datetime?, bounds3857? }` records (throws `TypeError`). */
+export declare function normalizeMosaic(
+  mosaic: MosaicScene[],
+  limit?: number,
+): { inputs: SourceInput[]; id?: string; datetime?: string; bounds3857?: Bounds3857 }[];
 
 export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" | "median" |
   { op: "percentile"; q: number } |
@@ -281,9 +284,9 @@ export interface RenderOptions extends StyleOptions {
    * Native multi-COG mosaic, painter order bottom first: each scene keeps its own grid and CRS
    * (e.g. adjacent UTM zones) and draws where it has valid data, so a scene's nodata reveals
    * the scenes beneath it. Implies `type: "nativeMosaic3857"` and native mode; replaces
-   * `sources`/`inputs`. Scalar formulas only (`rgb` throws). The viewport sketch counts each
-   * location once, from the topmost scene whose footprint covers it; `inspect()` reports the
-   * drawn scene's painter index as `scene`.
+   * `sources`/`inputs`. Supports scalar formulas and 3-band `rgb` (non-`first-valid` composites
+   * require a scalar formula). The viewport sketch counts each location once, from the topmost
+   * scene whose footprint covers it; `inspect()` reports the drawn scene's painter index as `scene`.
    */
   mosaic?: MosaicScene[];
   /** Compiled with `compileFormula(formula, env)`; compile errors are thrown synchronously. */
@@ -856,12 +859,13 @@ export declare class RastergeistClient {
   cancel(opts?: CancelOptions): boolean;
   /** Requires `testHooks`. */
   readPixels(): Promise<PixelsMessage>;
+  /** Read one sample per acquisition. A fetching drill supersedes the active render on a cache miss. */
+  inspectSeries(x: number, y: number, opts?: InspectSeriesOptions): Promise<SeriesResult>;
   /**
    * Value at an EPSG:3857 point from already-resident data (never fetches or renders).
    * Resolves `null` where nothing is loaded or before `ready`. Rejects on a worker error, a failed
    * `init`, `dispose` or a timeout.
    */
-  inspectSeries(x: number,y: number,opts?: InspectSeriesOptions): Promise<SeriesResult>;
   inspect(x: number, y: number, opts?: InspectOptions): Promise<InspectResult | null>;
   /**
    * Header-only probe of `urls` (one per band): resolves EPSG:3857 footprints without fetching

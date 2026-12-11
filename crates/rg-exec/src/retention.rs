@@ -141,15 +141,7 @@ impl Engine {
     /// `Failed` for a query in the failed phase, otherwise `None`.
     pub(super) fn finish_query(&mut self, exit: QueryExit) -> Option<Action> {
         if exit != QueryExit::Completed {
-            self.pending_actions.retain(|action| {
-                !matches!(
-                    action,
-                    Action::NativeView(_)
-                        | Action::GpuLayer(_)
-                        | Action::PlannedGeometry(_)
-                        | Action::ProvisionalStretch { .. }
-                )
-            });
+            self.clear_pending_manifests();
             self.residency.rollback();
         }
         self.settle_residency();
@@ -168,7 +160,7 @@ impl Engine {
             .release(q.accumulators.charged() + q.codec_headers.charged);
         let action = match exit {
             QueryExit::Completed => {
-                if !q.inputs.is_empty() && q.plan().is_some_and(|p| !p.units.is_empty()) {
+                if !q.inputs.is_empty() && q.is_view {
                     self.prefetch.current_complete = true;
                 }
                 q.stats.peak_arena_bytes = self.arena.query_peak();
