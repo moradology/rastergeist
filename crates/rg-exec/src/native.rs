@@ -34,6 +34,11 @@ pub struct NativeRgbQuerySpec {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeStats {
+    /// Dynamic or resident evidence invoked the painter scheduler's cancellation path.
+    pub skip_units_calls: u64,
+    /// Footprint exclusions applied while computing the mosaic's viewport masks.
+    pub exclude_occluded_calls: u64,
+    pub frontier_installed: bool,
     pub missing_shards: u64,
     pub units_pruned: u64,
     pub bytes_pruned: u64,
@@ -486,6 +491,21 @@ pub(super) struct MosaicSlots {
 }
 
 impl MosaicSlots {
+    pub fn series(scenes: &[rg_mosaic::MosaicScene]) -> Self {
+        let sources: BTreeSet<_> = scenes
+            .iter()
+            .flat_map(|s| s.inputs.iter().map(|b| b.source))
+            .collect();
+        let count = sources.len();
+        Self {
+            slots: rg_transport::SceneSlots::new(
+                scenes
+                    .iter()
+                    .map(|scene| scene.inputs.iter().map(|b| b.source)),
+            ),
+            probe_shares: sources.into_iter().map(|id| (id, count)).collect(),
+        }
+    }
     pub fn new(scenes: &[rg_mosaic::MosaicScene], camera: rg_plan::Camera3857) -> Self {
         let visible = scenes
             .iter()

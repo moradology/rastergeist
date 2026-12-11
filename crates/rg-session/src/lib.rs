@@ -43,7 +43,7 @@ mod wire;
 pub use cmd::{Cmd, Event, Inspection, Outcome, Reply, RunKind, Submit, SubmitOptions, Terminal};
 pub use limits::{
     Limits, MAX_BINDINGS, MAX_INPUTS_PER_SCENE, MAX_MOSAIC_INPUTS, MAX_PROBE_SOURCES, MAX_SCENES,
-    MOSAIC_MIN_DRAW_FRACTION,
+    MAX_SERIES_SCENES, MOSAIC_MIN_DRAW_FRACTION,
 };
 pub use record::{DoneSummary, Payload, PollRecord, PollTag, WireError};
 pub use registry::Registry;

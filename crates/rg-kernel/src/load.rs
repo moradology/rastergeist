@@ -436,7 +436,7 @@ pub fn decode_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
 #[inline]
 fn read_sample_f64(bytes: &[u8], st: SampleType, bo: ByteOrder) -> f64 {
     match (st, bo) {
-        (SampleType::Uint8, _) => bytes[0] as f64,
+        (SampleType::Uint1 | SampleType::Uint8, _) => bytes[0] as f64,
         (SampleType::Int8, _) => (bytes[0] as i8) as f64,
         (SampleType::Uint16, ByteOrder::Little) => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
         (SampleType::Uint16, ByteOrder::Big) => u16::from_be_bytes([bytes[0], bytes[1]]) as f64,

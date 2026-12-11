@@ -297,6 +297,7 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-tiff",
  "rg-core",
+ "rg-format",
  "thiserror",
 ]
 

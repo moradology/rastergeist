@@ -55,6 +55,21 @@ pub(crate) enum Prepared {
         resident: MosaicResidency,
         histogram: Histogram,
     },
+    PointSeries {
+        scenes: Vec<MosaicScene>,
+        x: f64,
+        y: f64,
+        level: rg_exec::SeriesLevel,
+        program: Program,
+    },
+    Composite {
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        program: Program,
+        op: rg_exec::CompositeOp,
+        force_viewport: bool,
+        histogram: Histogram,
+    },
     Probe(Vec<SourceId>),
 }
 
@@ -215,6 +230,89 @@ fn viewport(
             histogram: Some((vmin, vmax, 32)),
         },
     })))
+}
+
+fn scene_stack(
+    pairs: Vec<(u32, u32)>,
+    counts: Option<Vec<u32>>,
+    n_scenes: u32,
+    envelopes: Option<Vec<[f64; 4]>>,
+    required: u32,
+    max_scenes: u32,
+) -> Result<Vec<MosaicScene>, String> {
+    if !(1..=max_scenes).contains(&n_scenes)
+        || pairs.len()
+            > (n_scenes as usize * MAX_INPUTS_PER_SCENE as usize).min(MAX_MOSAIC_INPUTS as usize)
+    {
+        return Err("invalid mosaic size".into());
+    }
+    let counts = match counts {
+        None => vec![1; n_scenes as usize],
+        Some(c) if c.len() == n_scenes as usize => c,
+        Some(_) => return Err("invalid mosaic size".into()),
+    };
+
+    if counts
+        .iter()
+        .any(|&n| !(1..=MAX_INPUTS_PER_SCENE).contains(&n) || n < required)
+        || counts.iter().map(|&n| u64::from(n)).sum::<u64>() != pairs.len() as u64
+    {
+        return Err("invalid input count or unbound expression slot in mosaic scene".into());
+    }
+    if envelopes
+        .as_ref()
+        .is_some_and(|e| e.len() < n_scenes as usize)
+    {
+        return Err("invalid mosaic envelopes".into());
+    }
+    let all = bindings(&pairs)?;
+    let mut rest = all.as_slice();
+    let mut scenes = Vec::with_capacity(n_scenes as usize);
+    for (i, &count) in counts.iter().enumerate() {
+        let bounds = envelopes
+            .as_ref()
+            .map(|e| e[i])
+            .filter(|b| !b.iter().all(|v| v.is_nan()));
+        let (group, tail) = rest.split_at(count as usize);
+        scenes.push(MosaicScene {
+            inputs: group.to_vec(),
+            bounds,
+        });
+        rest = tail;
+    }
+    Ok(scenes)
+}
+
+pub(crate) fn scene_programs(
+    irs: &[Vec<u8>],
+    scenes: &[MosaicScene],
+) -> Result<Vec<Program>, String> {
+    if irs.is_empty() {
+        return Ok(vec![]);
+    }
+    if irs.len() != scenes.len() {
+        return Err("scene program count differs from scene count".into());
+    }
+    irs.iter()
+        .zip(scenes)
+        .map(|(ir, scene)| {
+            let p = compile_prefixed(ir)?;
+            if p.num_inputs() as usize > scene.inputs.len() {
+                return Err("unbound scene expression input".into());
+            }
+            Ok(p)
+        })
+        .collect()
+}
+
+pub(crate) fn series_level(level: u32) -> Result<rg_exec::SeriesLevel, String> {
+    match level {
+        u32::MAX => Ok(rg_exec::SeriesLevel::Render),
+        0xffff_fffe => Ok(rg_exec::SeriesLevel::Finest),
+        n => u16::try_from(n)
+            .map(rg_exec::SeriesLevel::Fixed)
+            .map_err(|_| "invalid series level".into()),
+    }
 }
 
 pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
@@ -493,54 +591,13 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 ),
                 _ => unreachable!(),
             };
-            if !(1..=MAX_SCENES).contains(&n_scenes)
-                || pairs.len()
-                    > (n_scenes as usize * MAX_INPUTS_PER_SCENE as usize)
-                        .min(MAX_MOSAIC_INPUTS as usize)
-            {
-                return Err("invalid mosaic size".into());
-            }
-            let counts = match counts {
-                None => vec![1; n_scenes as usize],
-                Some(c) if c.len() == n_scenes as usize => c,
-                Some(_) => return Err("invalid mosaic size".into()),
-            };
             let required = program
                 .programs()
                 .iter()
                 .map(|p| u32::from(p.num_inputs()))
                 .max()
                 .unwrap_or(0);
-            if counts
-                .iter()
-                .any(|&n| !(1..=MAX_INPUTS_PER_SCENE).contains(&n) || n < required)
-                || counts.iter().map(|&n| u64::from(n)).sum::<u64>() != pairs.len() as u64
-            {
-                return Err(
-                    "invalid input count or unbound expression slot in mosaic scene".into(),
-                );
-            }
-            if envelopes
-                .as_ref()
-                .is_some_and(|e| e.len() < n_scenes as usize)
-            {
-                return Err("invalid mosaic envelopes".into());
-            }
-            let all = bindings(&pairs)?;
-            let mut rest = all.as_slice();
-            let mut scenes = Vec::with_capacity(n_scenes as usize);
-            for (i, &count) in counts.iter().enumerate() {
-                let bounds = envelopes
-                    .as_ref()
-                    .map(|e| e[i])
-                    .filter(|b| !b.iter().all(|v| v.is_nan()));
-                let (group, tail) = rest.split_at(count as usize);
-                scenes.push(MosaicScene {
-                    inputs: group.to_vec(),
-                    bounds,
-                });
-                rest = tail;
-            }
+            let scenes = scene_stack(pairs, counts, n_scenes, envelopes, required, MAX_SCENES)?;
             Ok(Prepared::Mosaic {
                 scenes,
                 camera: Camera3857 {
@@ -550,6 +607,90 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                 },
                 program,
                 resident: MosaicResidency::new(),
+                histogram: ctx.native_histogram,
+            })
+        }
+        Submit::PointSeries {
+            bindings,
+            counts,
+            n_scenes,
+            x,
+            y,
+            level,
+            ir,
+        } => {
+            if !x.is_finite() || !y.is_finite() {
+                return Err("invalid point coordinates".into());
+            }
+            let program = compile_prefixed(&ir)?;
+            let scenes = scene_stack(
+                bindings,
+                counts,
+                n_scenes,
+                None,
+                program.num_inputs().into(),
+                crate::MAX_SERIES_SCENES,
+            )?;
+            Ok(Prepared::PointSeries {
+                scenes,
+                x,
+                y,
+                level: series_level(level)?,
+                program,
+            })
+        }
+        Submit::Composite {
+            bindings,
+            counts,
+            n_scenes,
+            envelopes,
+            bounds,
+            width,
+            height,
+            ir,
+            op,
+            key_ir,
+            maximize,
+            grid,
+        } => {
+            if !finite_bounds(bounds) || width == 0 || height == 0 || grid > 1 {
+                return Err("invalid composite grid".into());
+            }
+            let program = compile_prefixed(&ir)?;
+            let mut required = program.num_inputs();
+            use rg_exec::CompositeOp as Op;
+            let op = match op {
+                0 => Op::FirstValid,
+                1 => Op::Min,
+                2 => Op::Max,
+                3 => Op::Mean,
+                4 => Op::Count,
+                5 => {
+                    let key_expr =
+                        compile_prefixed(key_ir.as_deref().ok_or("missing composite key")?)?;
+                    required = required.max(key_expr.num_inputs());
+                    Op::BestByKey { key_expr, maximize }
+                }
+                _ => return Err("unsupported composite operator".into()),
+            };
+            let scenes = scene_stack(
+                bindings,
+                counts,
+                n_scenes,
+                envelopes,
+                required.into(),
+                MAX_SCENES,
+            )?;
+            Ok(Prepared::Composite {
+                scenes,
+                camera: Camera3857 {
+                    bounds,
+                    width,
+                    height,
+                },
+                program,
+                op,
+                force_viewport: grid == 1,
                 histogram: ctx.native_histogram,
             })
         }

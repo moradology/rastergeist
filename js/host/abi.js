@@ -17,7 +17,7 @@
 export const ABI_VERSION = 4;
 export const POLL = {
   idle: 0, fetch: 1, emit: 2, done: 3, yield: 4, cancel: 5, view: 6, strip: 7,
-  provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
+  seriesSample: 20, provisionalStretch: 19, decodeFetch: 16, externalDecode: 17, extendDecode: 18,
   residentAnalytics: 8, gpuLayer: 9, nativeBandStrip: 10, failed: -1, gridMismatch: -2,
 };
 
@@ -102,11 +102,19 @@ export const SUBMIT = {
     .bytes(a.ir[0]).bytes(a.ir[1]).bytes(a.ir[2]).f32(a.vmin).f32(a.vmax).f32(a.gamma),
   nativeMosaic: (w, a) => mosaicSubmit(w,a,false),
   nativeMosaicRgb: (w, a) => mosaicSubmit(w,a,true),
+  pointSeries: (w,a) => w.u32(11).pairs(a.bindings).optWords(a.counts).u32(a.nScenes)
+    .f64(a.x).f64(a.y).u32(a.level).bytes(a.ir),
+  composite: (w,a) => {
+    mosaicSubmit(w,a,false,12);
+    w.u32(a.op).bool(!!a.keyIr);
+    if (a.keyIr) w.bytes(a.keyIr);
+    w.bool(a.maximize ?? true).u32(a.grid ?? 0);
+  },
   probe: (w, a) => w.u32(9).words(a.sources),
 };
 
-function mosaicSubmit(w,a,rgb) {
-    w.u32(rgb ? 10 : 8).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
+function mosaicSubmit(w,a,rgb,kind = rgb ? 10 : 8) {
+    w.u32(kind).pairs(a.bindings).optWords(a.counts ?? null).u32(a.nScenes);
     if (a.envelopes) w.bool(true).u32(a.envelopes.length / 4).f64s(a.envelopes);
     else w.bool(false);
     w.f64s(a.bounds).u32(a.width).u32(a.height);
@@ -140,6 +148,20 @@ export function decodeTerminal(view) {
   return { query: u32(0), kind: u32(1) ? "probe" : "render", outcome: OUTCOMES[u32(2)], by: u32(3) || null, code: u32(4) };
 }
 
+/** rg_inspect_timeseries payload, also embedded in the terminal poll record. */
+export function decodeSeries(view, at = 0) {
+  const count = view.getUint32(at, true);
+  if (count > 1024 || view.getUint32(at + 4, true) !== 0 || at + 8 + 64 * count > view.byteLength) {
+    throw new RangeError("Malformed series reply");
+  }
+  const statuses = ["ok", "nodata", "outside", "sparse", "not-resident", "error"];
+  return Array.from({length: count}, (_, i) => {
+    const field = j => view.getFloat64(at + 8 + i * 64 + j * 8, true);
+    return { scene:field(0), valid:!!field(1), value:field(2), raw:field(3),
+      ifd:field(4), srcX:field(5), srcY:field(6), status:statuses[field(7)] };
+  });
+}
+
 /** Decode one binary `PollRecord` (layout in crates/rg-session/src/record.rs). */
 export function decodePoll(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -148,6 +170,9 @@ export function decodePoll(u8) {
   const u32 = (o) => dv.getUint32(16 + o, true);
   const u64 = (o) => dv.getBigUint64(16 + o, true);
   switch (code) {
+    case POLL.seriesSample:
+      [rec.sample] = decodeSeries(dv,16);
+      break;
     case POLL.provisionalStretch:
       Object.assign(rec, { p02: dv.getFloat32(16, true), p98: dv.getFloat32(20, true), approx: "block-footprint" });
       break;
@@ -200,6 +225,7 @@ export function decodePoll(u8) {
         peakArenaBytes: Number(u64(56)), resolvedIfd: u32(64),
       };
       rec.stats.decodePaths = { nativeJpeg:u32(72+n*4), zuneJpeg:u32(76+n*4), nativeFallbacks:u32(80+n*4) };
+      if (dv.byteLength >= 16 + 84 + n*4 + 8) rec.series = decodeSeries(dv,16 + 84 + n*4);
       rec.histogram = Array.from({ length: n }, (_, i) => u32(72 + 4 * i));
       break;
     }
@@ -394,11 +420,14 @@ export class Abi {
    * donors. `residentAnalytics`: the renderer keeps its committed R32UI words and answers
    * `residentAnalytics` poll records, so analytics never decode resident tiles again.
    */
-  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null, lutOpaque = true } = {}) {
+  submit(kind, args, { histogram = null, palette = null, nearestFilter = false, residentAnalytics = false, projection = null, lutOpaque = true, sceneValues = [], sceneKeys = [] } = {}) {
     const w = cmd(16).u32(histogram?.bins ?? 0).f32(histogram?.min ?? 0).f32(histogram?.max ?? 0)
       .bytes(palette ?? new Uint8Array(0))
-      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8));
+      .u32((nearestFilter ? 1 : 0) | (residentAnalytics ? 2 : 0) | (projection ? 4 : 0) | (lutOpaque ? 0 : 8) | (sceneValues.length || sceneKeys.length ? 16 : 0));
     if (projection) w.u32(projection.width).u32(projection.height).f64s(projection.matrix);
+    if (sceneValues.length || sceneKeys.length) {
+      for (const irs of [sceneValues,sceneKeys]) {w.u32(irs.length);for (const ir of irs) w.bytes(ir);}
+    }
     SUBMIT[kind](w, args);
     return this.one(w, EV.submitted).view.getUint32(0, true);
   }
@@ -406,6 +435,17 @@ export class Abi {
   supersedeActive() { this.run(cmd(19)); }
 
   // ---- read-only queries ------------------------------------------------------------
+  /** Read the requested stack from the warm cache. */
+  inspectSeries(x, y, level, stack = null) {
+    this.growOut(16 + 64 * (stack?.nScenes ?? 1024));
+    const w = stack ? cmd(62) : cmd(61).f64(x).f64(y).u32(level);
+    if (stack) {
+      SUBMIT.pointSeries(w, stack);
+      w.u32(stack.sceneValues?.length ?? 0);
+      for (const ir of stack.sceneValues ?? []) w.bytes(ir);
+    }
+    return decodeSeries(this.one(w, 4).view);
+  }
   /** Exact `value @ cursor`, or null (outside the footprint / not resident). */
   inspect(x, y) {
     const { view, len } = this.one(cmd(20).f64(x).f64(y), EV.inspected);

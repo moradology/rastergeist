@@ -827,6 +827,67 @@ function computeAddOffset(scale, offset) {
     }
     return offset / scale;
 }
+function sceneCandidate(item, assetKeys, metaOf) {
+    const inputs = [];
+    const rasterBands = {};
+    for (const key of assetKeys) {
+        const asset = item.assets?.[key];
+        if (!asset || typeof asset.href !== "string" || !asset.href.trim()) {
+            return null;
+        }
+        const rb = asset["raster:bands"]?.[0] ?? null;
+        rasterBands[key] = rb;
+        const scale = typeof rb?.scale === "number" && Number.isFinite(rb.scale) ? rb.scale : 1.0;
+        const offset = typeof rb?.offset === "number" && Number.isFinite(rb.offset) ? rb.offset : 0.0;
+        inputs.push({
+            url: asset.href.trim(),
+            band: 0,
+            assetKey: key,
+            scale,
+            offset,
+            addOffset: computeAddOffset(scale, offset),
+            nodata: rb?.nodata ?? null,
+        });
+    }
+    const meta = metaOf(item);
+    // Copied: cached catalog metadata must never be aliased into caller-visible results.
+    const bounds3857 = meta.bounds3857
+        ? [...meta.bounds3857]
+        : undefined;
+    return {
+        inputs,
+        ...(bounds3857 ? { bounds3857 } : {}),
+        id: item.id,
+        ...(item.collection ? { collection: item.collection } : {}),
+        epsg: extractEpsg(item),
+        cloudCover: meta.cloud,
+        datetime: item.properties?.datetime ?? null,
+        gridCode: item.properties?.["grid:code"] ?? null,
+        rasterBands,
+    };
+}
+/** Select a dated stack of observations. Revisits of a grid cell carry distinct acquisitions. */
+export function buildStack(items, { order = "datetime", ...opts } = {}) {
+    if (order !== "datetime" && order !== "painter")
+        throw new RangeError("Unknown stack order");
+    const assets = opts.assets?.length ? opts.assets : ["red", "nir"];
+    if (assets.length > MAX_SCENE_INPUTS)
+        throw new RangeError("Too many stack assets");
+    const unique = new Map();
+    for (const item of items)
+        unique.set(itemKey(item), item);
+    const metaOf = perCallMeta();
+    const selected = orderStacItems([...unique.values()], {
+        dedupeByGridCode: false,
+        ...opts.filter,
+        requiredAssets: [...new Set([...assets, ...(opts.filter?.requiredAssets ?? [])])],
+    }, metaOf);
+    if (order === "datetime") {
+        selected.sort((a, b) => (metaOf(a).timestamp ?? -Infinity) - (metaOf(b).timestamp ?? -Infinity) ||
+            a.id.localeCompare(b.id) || (a.collection ?? "").localeCompare(b.collection ?? ""));
+    }
+    return selected.map((item, painterOrder) => ({ ...sceneCandidate(item, assets, metaOf), painterOrder }));
+}
 /**
  * Convert painter-ordered STAC items (bottom first, as `filterAndOrderStacItems` returns
  * them) into the `mosaic` option of `RastergeistClient.render()`, plus scene metadata, union
@@ -859,49 +920,11 @@ function buildMosaicWithMeta(items, opts, metaOf, pins) {
             : [...items];
     const candidates = [];
     for (const item of ordered) {
-        const inputs = [];
-        const rasterBands = {};
-        let validItem = true;
-        for (const key of assetKeys) {
-            const asset = item.assets?.[key];
-            if (!asset || typeof asset.href !== "string" || !asset.href.trim()) {
-                validItem = false;
-                break;
-            }
-            const rb = asset["raster:bands"]?.[0] ?? null;
-            rasterBands[key] = rb;
-            const scale = typeof rb?.scale === "number" && Number.isFinite(rb.scale) ? rb.scale : 1.0;
-            const offset = typeof rb?.offset === "number" && Number.isFinite(rb.offset) ? rb.offset : 0.0;
-            inputs.push({
-                url: asset.href.trim(),
-                band: 0,
-                assetKey: key,
-                scale,
-                offset,
-                addOffset: computeAddOffset(scale, offset),
-                nodata: rb?.nodata ?? null,
-            });
-        }
-        if (!validItem) {
+        const scene = sceneCandidate(item, assetKeys, metaOf);
+        if (scene)
+            candidates.push(scene);
+        else
             excluded.push({ id: item.id, reason: "missing-asset" });
-            continue;
-        }
-        const meta = metaOf(item);
-        // Copied: cached catalog metadata must never be aliased into caller-visible results.
-        const bounds3857 = meta.bounds3857
-            ? [...meta.bounds3857]
-            : undefined;
-        candidates.push({
-            inputs,
-            ...(bounds3857 ? { bounds3857 } : {}),
-            id: item.id,
-            ...(item.collection ? { collection: item.collection } : {}),
-            epsg: extractEpsg(item),
-            cloudCover: meta.cloud,
-            datetime: item.properties?.datetime ?? null,
-            gridCode: item.properties?.["grid:code"] ?? null,
-            rasterBands,
-        });
     }
     // Every kept scene shares the top scene's band scaling. After a footprint cover this drops
     // nothing: `orderStacItems` already reduced the items to the most common scaling.

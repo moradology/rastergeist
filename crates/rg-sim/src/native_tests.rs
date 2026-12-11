@@ -2520,7 +2520,16 @@ fn mosaic_planner_step_count_and_budget_parity() {
     assert_eq!(reference.len(), layout.view.tiles.len());
 
     let run = |budget: u64, overlap: bool| {
-        let mut planner = MosaicPlanner::new(&scenes, camera, gpu, false, true, overlap).unwrap();
+        let mut planner = MosaicPlanner::new(
+            &scenes,
+            camera,
+            gpu,
+            false,
+            true,
+            overlap,
+            rg_core::CompositeKind::FirstValid,
+        )
+        .unwrap();
         let (mut calls, mut fitted_at) = (0, None);
         loop {
             calls += 1;

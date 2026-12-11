@@ -702,7 +702,8 @@ impl Engine {
             q.resample,
         );
         self.invalidate_source_state(source);
-        self.start_query_with_id(id, inputs, program, output, resample, target);
+        let calibration = self.take_replay_calibration(&target);
+        self.start_query_with_id(id, inputs, program, output, resample, target, calibration);
         self.native_stats.missing_shards = prior_missing;
         if let Some(q) = &mut self.query {
             q.stats.missing_shards = prior_missing;

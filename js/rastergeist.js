@@ -300,9 +300,9 @@ export const MAX_MOSAIC_SCENES = 256;
  * Validate `mosaic` scenes (bottom first). Each scene is a URL string, `{ url, band?, bounds3857? }`
  * or `{ inputs: [{ url, band?, revision? }], bounds3857? }`. Returns worker scene records.
  */
-export function normalizeMosaic(mosaic) {
-  if (!Array.isArray(mosaic) || mosaic.length === 0 || mosaic.length > MAX_MOSAIC_SCENES) {
-    throw new TypeError(`\`mosaic\` must list 1..${MAX_MOSAIC_SCENES} scenes (bottom first)`);
+export function normalizeMosaic(mosaic, limit = MAX_MOSAIC_SCENES) {
+  if (!Array.isArray(mosaic) || mosaic.length === 0 || mosaic.length > limit) {
+    throw new TypeError(`\`mosaic\` must list 1..${limit} scenes (bottom first)`);
   }
   return mosaic.map((scene, i) => {
     if (typeof scene === "string") scene = { url: scene };
@@ -311,9 +311,12 @@ export function normalizeMosaic(mosaic) {
         inputs.some((input) => typeof input?.url !== "string" || !input.url)) {
       throw new TypeError(`Mosaic scene ${i} needs a \`url\` or 1..${MAX_SOURCES} \`inputs\` with \`url\``);
     }
-    const out = { inputs: inputs.map(({ url, band, revision }) => ({
+    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset }) => ({
+      ...(scale === undefined ? {} : {scale}), ...(addOffset === undefined ? {} : {addOffset}),
       url, ...(band !== undefined ? { band } : {}), ...(revision !== undefined ? { revision } : {}),
     })) };
+    if (scene.id != null) out.id = scene.id;
+    if (scene.datetime != null) out.datetime = scene.datetime;
     const b = scene.bounds3857;
     if (b !== undefined && b !== null) {
       if (!Array.isArray(b) || b.length !== 4 || !b.every(Number.isFinite) || !(b[0] < b[2] && b[1] < b[3])) {
@@ -323,6 +326,27 @@ export function normalizeMosaic(mosaic) {
     }
     return out;
   });
+}
+/** Planner operation and optional compiled per-pixel comparison key. */
+export function compositeOptions(spec, env = {}) {
+  const kinds = ["first-valid", "min", "max", "mean", "count"];
+  const op = kinds.indexOf(spec ?? "first-valid");
+  if (op >= 0) return {op};
+  if (spec?.op === "best" && typeof spec.key === "string") {
+    return { op:5, keyIr:compileFormula(spec.key, spec.env ?? env), maximize:spec.maximize ?? true };
+  }
+  throw new RangeError("Unknown composite operator");
+}
+
+export function seriesRequest(x,y,opts,irBytes) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError("Expected finite EPSG:3857 coordinates");
+  const level = opts.level ?? "render";
+  if (level !== "finest" && level !== "render" && !(Number.isInteger(level) && level >= 0 && level <= 65535)) {
+    throw new RangeError("Expected render, finest, or an IFD index");
+  }
+  return {type:"inspectSeries",x,y,level: level === "render" ? 0xffffffff : level === "finest" ? 0xfffffffe : level,
+    fetch:opts.fetch !== false, ...(opts.scenes ? {scenes:normalizeMosaic(opts.scenes,1024)} : {}),
+    irBytes:irBytes ?? compileFormula("b0",{b0:0})};
 }
 // Worker scheduler knobs (`sliceMs`, `paceWatchdogMs`, `fetchTimeouts`) pass through too; see
 // docs/responsiveness.md.
@@ -473,8 +497,8 @@ function normalizeInspection(m) {
     srcY: exact?.srcY ?? null,
     raw: exact?.raw ?? null,
     tile: gpu ? { tx: gpu.tx, ty: gpu.ty, col: gpu.col, row: gpu.row } : null,
-    // Mosaic renders: painter index (bottom = 0) of the scene whose texel is drawn there.
-    scene: (gpu ? gpu.scene : exact?.scene) ?? null,
+    // A derived layer gets its winning scene from the engine. Provisional tiles belong to the previous view.
+    scene: gpu?.scene ?? (gpu?.fallback ? null : exact?.scene ?? null),
     gpu,
     exact,
   };
@@ -701,6 +725,26 @@ export class RastergeistClient {
       this._pixelWaiters.shift()?.resolve(m);
       return;
     }
+    if (m.type === "seriesStarted") {this._lastKey = null;this._restyles = [];return;}
+    if (["seriesSample", "inspectedSeries", "seriesError"].includes(m.type)) {
+      const w = this._inspectWaiters.get(m.seq);
+      if (!w) return;
+      if (m.type === "seriesSample") {
+        try { w.onSample?.(m.sample); }
+        catch (error) {
+          this._inspectWaiters.delete(m.seq);
+          clearTimeout(w.timer);
+          this._post({type:"cancelSeries", seq:m.seq});
+          w.reject(error);
+        }
+      } else {
+        this._inspectWaiters.delete(m.seq);
+        clearTimeout(w.timer);
+        if (m.type === "seriesError") w.reject(new Error(m.message));
+        else w.resolve(m.result);
+      }
+      return;
+    }
     if (m.type === "inspected") {
       const w = this._inspectWaiters.get(m.seq);
       if (!w) return;
@@ -903,6 +947,12 @@ export class RastergeistClient {
       delete msg.paletteBytes;
     } else {
       delete msg.gamma;
+    }
+    if (opts.composite != null) {
+      if (!hasMosaic) throw new TypeError("composite requires mosaic scenes");
+      const composite = compositeOptions(opts.composite,opts.env);
+      if (composite.op && rgb) throw new TypeError("A composite requires a scalar value expression");
+      if (composite.op) msg.composite = composite;
     }
     if (scenes) msg.scenes = scenes;
     for (const k of PASSTHROUGH) if (opts[k] !== undefined && !hasOwn(msg, k) && !(scenes && k === "inputs")) msg[k] = opts[k];
@@ -1140,6 +1190,25 @@ export class RastergeistClient {
       this._clearedId = this._renderSeq;
     }
     return this._post(clear ? { type: "cancel", clear: true } : { type: "cancel" });
+  }
+
+  /** Read one sample per acquisition. A fetching drill supersedes the active render on a cache miss. */
+  async inspectSeries(x,y,opts = {}) {
+    if (this.disposed || !this.ready) throw this._failure ?? new Error("RastergeistClient is not ready");
+    const rendered = this.lastRenderOpts;
+    const ir = rendered?.formula != null ? compileFormula(String(rendered.formula), rendered.env ?? {}) : rendered?.irBytes;
+    const msg = seriesRequest(x,y,opts,ir);
+    const seq = ++this._requestSeq, ms = opts.timeoutMs ?? 20000;
+    return new Promise((resolve,reject) => {
+      const timer = ms > 0 && Number.isFinite(ms) ? setTimeout(() => {
+        if (this._inspectWaiters.delete(seq)) {
+          this._post({type:"cancelSeries",seq});
+          reject(new Error("inspectSeries() timed out"));
+        }
+      },ms) : null;
+      this._inspectWaiters.set(seq,{resolve,reject,timer,onSample:opts.onSample});
+      this._post({...msg,seq});
+    });
   }
 
   /**

@@ -14,13 +14,16 @@
 //! histogram, `palette` the custom palette (empty for none) and `flags` bit 0
 //! `nearest_filter`, bit 1 `resident_analytics`. Bit 2 includes the drawing buffer width
 //! and height (u32 each) and 16 column-major f64 Mercator-to-clip coefficients before
-//! the submit kind. See [`encode_cmd`] for variant layouts;
+//! the submit kind. Bit 4 appends the two lists of per-scene value and key program bytes
+//! to the options before the submit kind. See [`encode_cmd`] for variant layouts;
 //! it is the executable specification.
 //!
 //! # Events
 //!
 //! A concatenation of `tag:u32 | len:u32 | body[len]` records, one per [`Event`]; the
-//! tag numbers are the `EV_*` constants.
+//! tag numbers are the `EV_*` constants. `EV_INSPECTED_SERIES` starts with `n:u32,
+//! flags:u32` (flags currently zero) and follows with eight little-endian f64 values per
+//! scene: index, valid, expression value, raw sample, IFD, pixel column, pixel row, status.
 
 use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId};
 
@@ -30,6 +33,7 @@ use crate::cmd::{Cmd, Event, Outcome, Reply, RunKind, Submit, SubmitOptions};
 
 pub const EV_SUBMITTED: u32 = 1;
 pub const EV_TERMINAL: u32 = 2;
+pub const EV_INSPECTED_SERIES: u32 = 4;
 pub const EV_INSPECTED: u32 = 3;
 pub const EV_SOURCE: u32 = 16;
 pub const EV_ORIGIN: u32 = 17;
@@ -209,7 +213,7 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             let (bins, min, max) = (r.u32()?, r.f32()?, r.f32()?);
             let palette = r.bytes()?;
             let flags = r.u32()?;
-            if flags & !15 != 0 {
+            if flags & !31 != 0 {
                 return err("unknown submit flags");
             }
             let projection = if flags & 4 != 0 {
@@ -225,7 +229,14 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             } else {
                 None
             };
+            let (scene_values, scene_keys) = if flags & 16 != 0 {
+                (r.items(4, |r| r.bytes())?, r.items(4, |r| r.bytes())?)
+            } else {
+                (vec![], vec![])
+            };
             let options = SubmitOptions {
+                scene_values,
+                scene_keys,
                 projection,
                 native_histogram: (bins > 0).then_some((min, max, bins)),
                 custom_palette: (!palette.is_empty()).then_some(palette),
@@ -241,6 +252,15 @@ fn decode(r: &mut Rd) -> R<Cmd> {
         20 => Cmd::Inspect {
             x: r.f64()?,
             y: r.f64()?,
+        },
+        61 => Cmd::InspectSeries {
+            x: r.f64()?,
+            y: r.f64()?,
+            level: r.u32()?,
+        },
+        62 => Cmd::InspectStack {
+            stack: decode_submit(r)?,
+            scene_values: r.items(4, |r| r.bytes())?,
         },
         21 => Cmd::SourceBounds(SourceId(r.u32()?)),
         22 => Cmd::NativeStats(QueryId(r.u32()?)),
@@ -457,7 +477,16 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             vmax: r.f32()?,
             gamma: r.f32()?,
         },
-        k @ (8 | 10) => {
+        11 => Submit::PointSeries {
+            bindings: r.pairs()?,
+            counts: r.opt_words()?,
+            n_scenes: r.u32()?,
+            x: r.f64()?,
+            y: r.f64()?,
+            level: r.u32()?,
+            ir: r.bytes()?,
+        },
+        k @ (8 | 10 | 12) => {
             let bindings = r.pairs()?;
             let counts = r.opt_words()?;
             let n_scenes = r.u32()?;
@@ -469,7 +498,22 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
             let bounds = r.bounds()?;
             let width = r.u32()?;
             let height = r.u32()?;
-            if k == 8 {
+            if k == 12 {
+                Submit::Composite {
+                    bindings,
+                    counts,
+                    n_scenes,
+                    envelopes,
+                    bounds,
+                    width,
+                    height,
+                    ir: r.bytes()?,
+                    op: r.u32()?,
+                    key_ir: if r.bool()? { Some(r.bytes()?) } else { None },
+                    maximize: r.bool()?,
+                    grid: r.u32()?,
+                }
+            } else if k == 8 {
                 Submit::NativeMosaic {
                     bindings,
                     counts,
@@ -509,6 +553,12 @@ fn decode_submit(r: &mut Rd) -> R<Submit> {
 struct Wr(Vec<u8>);
 
 impl Wr {
+    fn programs(&mut self, v: &[Vec<u8>]) {
+        self.u32(v.len() as u32);
+        for ir in v {
+            self.bytes(ir);
+        }
+    }
     fn u32(&mut self, v: u32) -> &mut Self {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
@@ -668,6 +718,17 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::SupersedeActive => {
             w.u32(19);
+        }
+        Cmd::InspectSeries { x, y, level } => {
+            w.u32(61).f64(*x).f64(*y).u32(*level);
+        }
+        Cmd::InspectStack {
+            stack,
+            scene_values,
+        } => {
+            w.u32(62);
+            encode_submit_body(&mut w, stack);
+            w.programs(scene_values);
         }
         Cmd::Inspect { x, y } => {
             w.u32(20).f64(*x).f64(*y);
@@ -856,7 +917,8 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
         u32::from(o.nearest_filter)
             | u32::from(o.resident_analytics) << 1
             | u32::from(o.projection.is_some()) << 2
-            | u32::from(!o.lut_opaque) << 3,
+            | u32::from(!o.lut_opaque) << 3
+            | u32::from(!o.scene_values.is_empty() || !o.scene_keys.is_empty()) << 4,
     );
     if let Some(p) = o.projection {
         w.u32(p.viewport[0]).u32(p.viewport[1]);
@@ -864,6 +926,15 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             w.f64(x);
         }
     }
+    if !o.scene_values.is_empty() || !o.scene_keys.is_empty() {
+        w.programs(&o.scene_values);
+        w.programs(&o.scene_keys);
+    }
+    encode_submit_body(&mut w, s);
+    w.0
+}
+
+fn encode_submit_body(w: &mut Wr, s: &Submit) {
     match s {
         Submit::SingleBand {
             source,
@@ -995,6 +1066,16 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             height,
             ..
         }
+        | Submit::Composite {
+            bindings,
+            counts,
+            n_scenes,
+            envelopes,
+            bounds,
+            width,
+            height,
+            ..
+        }
         | Submit::NativeMosaicRgb {
             bindings,
             counts,
@@ -1007,6 +1088,8 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
         } => {
             w.u32(if matches!(s, Submit::NativeMosaicRgb { .. }) {
                 10
+            } else if matches!(s, Submit::Composite { .. }) {
+                12
             } else {
                 8
             })
@@ -1026,6 +1109,20 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
             }
             w.bounds(*bounds).u32(*width).u32(*height);
             match s {
+                Submit::Composite {
+                    ir,
+                    op,
+                    key_ir,
+                    maximize,
+                    grid,
+                    ..
+                } => {
+                    w.bytes(ir).u32(*op).u32(u32::from(key_ir.is_some()));
+                    if let Some(key) = key_ir {
+                        w.bytes(key);
+                    }
+                    w.u32(u32::from(*maximize)).u32(*grid);
+                }
                 Submit::NativeMosaic { ir, .. } => {
                     w.bytes(ir);
                 }
@@ -1041,11 +1138,28 @@ fn encode_submit(s: &Submit, o: &SubmitOptions) -> Vec<u8> {
                 _ => unreachable!(),
             }
         }
+        Submit::PointSeries {
+            bindings,
+            counts,
+            n_scenes,
+            x,
+            y,
+            level,
+            ir,
+        } => {
+            w.u32(11)
+                .pairs(bindings)
+                .opt_words(counts)
+                .u32(*n_scenes)
+                .f64(*x)
+                .f64(*y)
+                .u32(*level)
+                .bytes(ir);
+        }
         Submit::Probe { sources } => {
             w.u32(9).words(sources);
         }
     }
-    w.0
 }
 
 // ---- events -------------------------------------------------------------------------------
@@ -1106,6 +1220,13 @@ pub fn encode_events(events: &[Event]) -> Result<Vec<u8>, String> {
                     EV_TERMINAL,
                     &u32s(&[t.query.0, kind_code(t.kind), code, by, err]),
                 );
+            }
+            Event::InspectedSeries(samples) => {
+                let mut body = u32s(&[samples.len() as u32, 0]);
+                for s in samples {
+                    body.extend(f64s(&s.to_array()));
+                }
+                record(&mut out, EV_INSPECTED_SERIES, &body);
             }
             Event::Inspected(None) => record(&mut out, EV_INSPECTED, &[]),
             Event::Inspected(Some(hit)) => {

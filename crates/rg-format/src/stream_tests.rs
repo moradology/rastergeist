@@ -1377,3 +1377,44 @@ fn zstd_window_cannot_extend_a_block_already_cut_beyond_its_published_rows() {
     assert_eq!(pos, input.len());
     dec.finish_in_place().unwrap();
 }
+
+#[test]
+fn internal_masks_unpack_msb_first_with_per_row_padding_in_all_lossless_codecs() {
+    let (w, h) = (19_u32, 37_u32);
+    let packed = samples((w.div_ceil(8) * h) as usize);
+    let expected: Vec<_> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            if packed[(y * w.div_ceil(8) + x / 8) as usize] & (0x80 >> (x % 8)) != 0 {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    for codec in [
+        Compression::None,
+        Compression::Deflate,
+        Compression::Lzw,
+        Compression::Zstd,
+    ] {
+        let input = match codec {
+            Compression::None => packed.clone(),
+            Compression::Deflate => {
+                let mut writer =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                writer.write_all(&packed).unwrap();
+                writer.finish().unwrap()
+            }
+            _ => encode(codec, &packed),
+        };
+        let block = BlockSpec {
+            sample_type: SampleType::Uint1,
+            photometric: 4,
+            ..spec(codec, w, h)
+        };
+        for chunk in [1, 7, 1024] {
+            check_chunks(block, &input, &expected, chunk);
+        }
+    }
+}

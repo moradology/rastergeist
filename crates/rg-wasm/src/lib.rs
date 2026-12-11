@@ -530,6 +530,45 @@ mod tests {
     }
 
     #[test]
+    fn cache_only_point_stack_accepts_1024_and_returns_eight_words_per_scene() {
+        let handle = rg_engine_new(1 << 20, 8);
+        let n = rg_session::MAX_SERIES_SCENES;
+        let stack = |n| Submit::PointSeries {
+            bindings: (0..n).map(|i| (i, 0)).collect(),
+            counts: None,
+            n_scenes: n,
+            x: 0.,
+            y: 0.,
+            level: u32::MAX,
+            ir: vec![1, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 0],
+        };
+        let bytes = encode_cmd(&Cmd::InspectStack {
+            stack: stack(n),
+            scene_values: vec![],
+        });
+        let mut reply = vec![0u8; 16 + 64 * n as usize];
+        let len = rg_command(
+            handle,
+            bytes.as_ptr(),
+            bytes.len(),
+            reply.as_mut_ptr(),
+            reply.len(),
+        );
+        assert_eq!(len as usize, reply.len());
+        assert_eq!(reply[0..4], 4u32.to_le_bytes());
+        assert_eq!(reply[8..12], n.to_le_bytes());
+        assert_eq!(reply[12..16], 0u32.to_le_bytes());
+        for (i, record) in reply[16..].chunks_exact(64).enumerate() {
+            assert_eq!(record[0..8], (i as f64).to_le_bytes());
+            assert_eq!(record[56..64], 4f64.to_le_bytes());
+        }
+        assert_eq!(poll(handle, 128).unwrap().tag, PollTag::Idle);
+        let err = command(handle, &Cmd::Submit(stack(n + 1))).unwrap_err();
+        assert_eq!(err.0, ERR_REJECTED);
+        rg_engine_free(handle);
+    }
+
+    #[test]
     fn mosaic_submit_checks_sizes_and_surfaces_validation_errors() {
         let h = rg_engine_new(1 << 20, 16);
         let mosaic = |n_bindings: usize, counts: Option<Vec<u32>>| {

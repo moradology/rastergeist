@@ -155,6 +155,7 @@ impl Engine {
             }
             return None;
         };
+        self.arena.release(q.accumulators.charged());
         let action = match exit {
             QueryExit::Completed => {
                 q.stats.peak_arena_bytes = self.arena.query_peak();

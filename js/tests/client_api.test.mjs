@@ -761,6 +761,16 @@ describe("inspection", () => {
     assert.deepEqual([hit.kind, hit.rgb, hit.rgba, hit.scene], ["rgb", gpu.rgb, gpu.rgba, 1]);
   });
 
+  test("a derived texel carries its exact winner only in the active view", async () => {
+    const { client, worker } = await readyClient();
+    for (const fallback of [false, true]) {
+      const read = client.inspect(1, 2);
+      const gpu = { valid: true, value: 12.5, fallback };
+      worker.emit({ type: "inspected", seq: worker.last("inspect").seq, x: 1, y: 2, gpu, exact: exact({ scene: 3 }) });
+      assert.equal((await read).scene, fallback ? null : 3);
+    }
+  });
+
   test("engine readouts: nodata, RGB triples, and nothing resident", async () => {
     const { client, worker } = await readyClient();
     const a = client.inspect(1, 2), b = client.inspect(3, 4), c = client.inspect(5, 6);
@@ -1160,4 +1170,34 @@ describe("revision-scoped messages, ready flush order and transport death", () =
     assert.equal(client._probeWaiters.size, 0);
     assert.equal(client._inspectWaiters.size, 0);
   });
+});
+
+test("warm series and streaming series preserve request identity and scene labels", async () => {
+  const {client,worker} = await readyClient();
+  const scenes = [{id:"acquisition", datetime:"2020-01-01", url:"https://example.test/a"}];
+  const samples = [{scene:0,status:"ok",value:1,valid:true,id:"acquisition"}];
+  for (const fetch of [false,true]) {
+    const delivered = [];
+    const pending = client.inspectSeries(1,2,{scenes,fetch,onSample:s => delivered.push(s)});
+    const req = worker.last("inspectSeries");
+    assert.equal(req.fetch,fetch);
+    assert.equal(req.scenes[0].id,scenes[0].id);
+    worker.emit({type:"seriesSample",seq:req.seq,sample:samples[0]});
+    const result = {samples, x:1,y:2,httpGets:Number(fetch),bytesFetched:Number(fetch)*23,fromCache:Number(!fetch),ms:2};
+    worker.emit({type:"inspectedSeries",seq:req.seq,result});
+    assert.deepEqual(await pending,result);
+    assert.deepEqual(delivered,samples);
+  }
+  client.dispose();
+});
+
+test("composite options compile the key and participate in render deduplication", async () => {
+  const {client,worker} = await readyClient();
+  const opts = {mosaic:["https://t/a","https://t/b"],formula:"b0",env:{b0:0},bounds:[0,0,2,2],width:2,height:2};
+  client.requestRender({...opts,composite:"min"});
+  assert.deepEqual(worker.last("nativeMosaic3857").composite,{op:1});
+  client.requestRender({...opts,composite:{op:"best",key:"b0",maximize:false}});
+  const composite = worker.last("nativeMosaic3857").composite;
+  assert.deepEqual(composite,{op:5,keyIr:compileFormula("b0",opts.env),maximize:false});
+  client.dispose();
 });

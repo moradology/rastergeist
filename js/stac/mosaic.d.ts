@@ -251,6 +251,10 @@ export declare function searchStac(endpoint: string, req: StacSearchRequest, fet
  * (`result[0]` = lowest priority / bottom, `result[n - 1]` = highest priority / top).
  */
 export declare function filterAndOrderStacItems(items: readonly StacItem[], filter?: StacMosaicFilter): StacItem[];
+/** Select a dated stack of observations. Revisits of a grid cell carry distinct acquisitions. */
+export declare function buildStack(items: readonly StacItem[], { order, ...opts }?: BuildMosaicOptions & {
+    order?: "datetime" | "painter";
+}): MosaicSceneSpec[];
 /**
  * Convert painter-ordered STAC items (bottom first, as `filterAndOrderStacItems` returns
  * them) into the `mosaic` option of `RastergeistClient.render()`, plus scene metadata, union

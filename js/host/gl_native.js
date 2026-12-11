@@ -1,11 +1,11 @@
-import { CAP } from "../geo/mercator.js";
+import { CAP, WORLD } from "../geo/mercator.js";
 import {
   I_ORIGIN_HI, I_ORIGIN_LO, BG, COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MAX_LEVELS, MESH_OVERLAY_FS, PAGED_ADDRESSING_GLSL, PAGED_RGBA_FS,
   PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAGED_SCALAR_FS, PAN_COPY_VS, TILE_INPUTS_GLSL,
   TILE_VS as vertex, createTexture, linkProgram, probe, program,
 } from "./gl/programs.js";
 import {
-  ManifestSequenceError, manifestVersion, poolCommand, poolCommands,
+  V4_FLAG_COMPOSITE, ManifestSequenceError, manifestVersion, poolCommand, poolCommands,
 } from "./gl/manifest_codec.js";
 import { PagedView, initPagedPass } from "./gl/paged_view.js";
 import { pageTableBytes, poolBytes, poolGeometry } from "./gl/page_pool.js";
@@ -167,10 +167,10 @@ export class NativeRenderer {
   }
 
   /** Whether a frame has data to draw (a paged scene, or tiles). */
-  get drawsData() { return this.drawsPaged; }
+  get drawsData() { return Boolean(this.viewportComposite && !this.stale) || this.drawsPaged; }
 
   /** Whether the renderer holds anything the residency ledger counts: tiles, a page pool or a scene mesh. */
-  get holdsResidency() { return this.pools.size > 0 || Boolean(this.paged); }
+  get holdsResidency() { return this.pools.size > 0 || Boolean(this.paged || this.viewportComposite); }
 
   /** True once after a failed Manifest v4 dropped everything: the ledger must be cleared, not rolled back. */
   takeResidencyLost() {
@@ -257,11 +257,13 @@ export class NativeRenderer {
 
   commit(width, height) {
     this.streaming = false;
+    if (this.viewportComposite) return;
     this.reservePan(width, height);
   }
 
   clear() {
     this.streaming = false;
+    this.releaseViewportComposite();
     this.releasePan("clear");
     this.releaseDirectClaimTarget();
     this.releasePaged();
@@ -269,6 +271,8 @@ export class NativeRenderer {
 
   dispose() {
     this.clear();
+    if (this.viewportPass) this.gl.deleteProgram(this.viewportPass.p);
+    this.viewportPass = null;
     if (this.rawPass) {
       this.account(-this.rawPass.ring.size);
       this.rawPass.dispose();
@@ -295,13 +299,111 @@ export class NativeRenderer {
   *manifestSteps(bytes) {
     this.installing = true;
     try {
+      this.releaseViewportComposite();
+      if (bytes.length >= 32 && new DataView(bytes.buffer,bytes.byteOffset,32).getUint32(8,true) & V4_FLAG_COMPOSITE) {
+        this.sceneKeys = null;
+      }
       yield* this._installV4(bytes);
     } finally {
       this.installing = false;
     }
   }
 
-  lookup(x, y) { return this._pagedLookup(x, y); }
+  beginViewportComposite(bounds, width, height) {
+    this.releaseViewportComposite();
+    const gl = this.gl;
+    const bytes = width * height * 4;
+    this.releasePan("composite");
+    if (bytes + this.gpuBytes > this.byteCap) throw Error("Composite viewport exceeds GPU budget");
+    gl.activeTexture(gl.TEXTURE0);
+    const tex = createTexture(gl,gl.R32UI,width,height);
+    this.viewportComposite = {bounds:[...bounds],width,height,tex,bytes};
+    this.account(bytes);
+    this.sceneKeys = null;
+    this.installedLayer = this.layerKey();
+    this.stale = false;
+    this.fixedChanged?.();
+  }
+
+  uploadCompositePatch([x,y,w,h], words) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,this.viewportComposite.tex);
+    gl.texSubImage2D(gl.TEXTURE_2D,0,x,y,w,h,gl.RED_INTEGER,gl.UNSIGNED_INT,words);
+  }
+
+  releaseViewportComposite() {
+    if (!this.viewportComposite) return;
+    if (this.viewportComposite.readFbo) this.gl.deleteFramebuffer(this.viewportComposite.readFbo);
+    this.gl.deleteTexture(this.viewportComposite.tex);
+    this.account(-this.viewportComposite.bytes);
+    this.viewportComposite = null;
+    this.fixedChanged?.();
+  }
+
+  drawComposite(matrix, center, opacity) {
+    const gl = this.gl, grid = this.viewportComposite;
+    const p = this.viewportPass ??= program(gl, `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp usampler2D u_words;
+uniform sampler2D u_lut;
+uniform vec2 u_ramp;
+uniform float u_opacity;
+in vec2 uv;
+out vec4 color;
+${COLOR_LOOKUP_GLSL}
+void main() {
+  uint word = texture(u_words,uv).r;
+  if (word == 0u) discard;
+  vec4 c = lutColor(rampIndex(decode(word)));
+  color = vec4(c.rgb*c.a,c.a)*u_opacity;
+}`, `#version 300 es
+uniform mat4 u_matrix;
+uniform vec4 u_rect;
+out vec2 uv;
+void main() {
+  uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  gl_Position = u_matrix * vec4(mix(u_rect.xy,u_rect.zw,uv),0.,1.);
+}`);
+    gl.useProgram(p.p);
+    gl.bindVertexArray(null);
+    gl.uniformMatrix4fv(p.u_matrix,false,matrix);
+    const [x0,y0,x1,y1] = grid.bounds;
+    const copy = WORLD * Math.round((center[0] - (x0+x1)/2) / WORLD);
+    gl.uniform4f(p.u_rect,x0+copy-center[0],y1-center[1],x1+copy-center[0],y0-center[1]);
+    gl.uniform1f(p.u_opacity,opacity);
+    gl.uniform2f(p.u_ramp,...this.ramp);
+    gl.uniform1i(p.u_words,0);
+    gl.uniform1i(p.u_lut,1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D,grid.tex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D,this.lut);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  }
+
+  lookup(x, y) {
+    const grid = this.viewportComposite;
+    if (!grid) return this._pagedLookup(x,y);
+    if (this.stale) return null;
+    const [left,bottom,right,top] = grid.bounds;
+    if (x < left || x >= right) x += WORLD * Math.round(((left+right)/2 - x) / WORLD);
+    const col = Math.floor((x-left)*grid.width/(right-left)), row = Math.floor((top-y)*grid.height/(top-bottom));
+    if (col < 0 || row < 0 || col >= grid.width || row >= grid.height) return null;
+    const gl = this.gl, previous = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    grid.readFbo ??= gl.createFramebuffer();
+    if (!grid.readFbo) throw Error("Cannot allocate viewport read framebuffer");
+    const out = new Uint32Array(4);
+    try {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,grid.readFbo);
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,grid.tex,0);
+      gl.readPixels(col,row,1,1,gl.RGBA_INTEGER,gl.UNSIGNED_INT,out);
+    } finally {gl.bindFramebuffer(gl.READ_FRAMEBUFFER,previous);}
+    return {ifd:0,tx:0,ty:0,col,row,valid:out[0] !== 0,value:decodeR32ui(out[0])};
+  }
 
   upload(desc, values) { return this._uploadPaged(desc, values); }
 
@@ -311,6 +413,20 @@ export class NativeRenderer {
     this.syncDrawable();
     this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
     const gl = this.gl, now = performance.now(), pan = this.pan, stats = this.panStats;
+    if (this.viewportComposite && !this.stale && !gl.isContextLost?.()) {
+      const [left,bottom,right,top] = bounds;
+      gl.viewport(0,0,width,height);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.DEPTH_TEST);
+      gl.clearColor(...BG.slice(0,3),1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (paint) {
+        const matrix = new Float32Array([2/(right-left),0,0,0,0,2/(top-bottom),0,0,0,0,1,0,0,0,0,1]);
+        this.drawComposite(matrix,[(left+right)/2,(bottom+top)/2],1);
+        this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 1;
+      }
+      return this.finishFrame("direct",width*height,bounds,false,false);
+    }
     // A lost context draws nothing: drop the ring and report the frame, no GL work.
     if (gl.isContextLost?.()) {
       this.releasePan("contextLost");

@@ -26,7 +26,7 @@ export class RelayForwarder {
   reservePan() {}
 
   /** GPU bytes the host renderer holds outside tiles: its colour ramp and world-copy origins (the drawable is MapLibre's). */
-  fixedGpuBytes() { return RENDERER_BYTES + (this.rawFixedBytes ?? 0) + (this.claimBytes ?? 0); }
+  fixedGpuBytes() { return RENDERER_BYTES + (this.rawFixedBytes ?? 0) + (this.claimBytes ?? 0) + (this.viewportBytes ?? 0); }
 
   setScenes(keys) { this.sink.op({ op: "scenes", keys }); }
 
@@ -46,11 +46,22 @@ export class RelayForwarder {
     if (manifestVersion(bytes) !== 4) throw Error("Unsupported native manifest");
     const flags = dv.getUint32(8, true);
     this.rowStreaming = Boolean(flags & V4_FLAG_ROW_STREAMING);
+    this.viewportBytes = 0;
     this.streaming = true;
     const blob = copy(bytes);
     const needsClaim = Boolean(flags & V4_FLAG_MOSAIC) && dv.getUint32(16, true) >= 2;
     this.sink.op({ op: "manifest", bytes: blob, query: this.rawQuery }, [blob.buffer], blob.byteLength);
     this.claimBytes = needsClaim ? this.plannedClaimBytes : 0;
+  }
+
+  beginViewportComposite(bounds,width,height) {
+    this.viewportBytes = width*height*4;
+    this.sink.op({op:"viewportComposite",bounds,width,height});
+  }
+
+  uploadCompositePatch(rect,words) {
+    const values = copy(words);
+    this.sink.op({op:"compositePatch",rect,values},[values.buffer],values.byteLength);
   }
 
   upload(desc, values) {
@@ -61,7 +72,7 @@ export class RelayForwarder {
 
   commit() { this.streaming = false; }
 
-  clear() { this.claimBytes = 0; this.sink.op({ op: "clear" }); }
+  clear() { this.viewportBytes = 0; this.claimBytes = 0; this.sink.op({ op: "clear" }); }
 
   // The host renderer answers value lookups from the tiles it holds.
   lookup() { return null; }

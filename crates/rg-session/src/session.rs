@@ -393,6 +393,20 @@ impl Session {
             Ok(p) => p,
             Err(error) => return vec![Event::Rejected { error }],
         };
+        let scenes = match &prepared {
+            Prepared::Composite { scenes, .. } | Prepared::PointSeries { scenes, .. } => {
+                scenes.as_slice()
+            }
+            _ => &[],
+        };
+        let programs = |irs: &[Vec<u8>]| crate::prepare::scene_programs(irs, scenes);
+        let (values, keys) = match (
+            programs(&options.scene_values),
+            programs(&options.scene_keys),
+        ) {
+            (Ok(values), Ok(keys)) => (values, keys),
+            (Err(error), _) | (_, Err(error)) => return vec![Event::Rejected { error }],
+        };
         let e = &mut self.engine;
         e.set_page_readback(options.resident_analytics);
         e.set_lut_opaque(options.lut_opaque);
@@ -449,6 +463,31 @@ impl Session {
                 },
                 histogram.is_some(),
                 histogram,
+            ),
+            Prepared::PointSeries {
+                scenes,
+                x,
+                y,
+                level,
+                program,
+            } => e.submit_point_series_calibrated(scenes, x, y, level, program, values),
+            Prepared::Composite {
+                scenes,
+                camera,
+                program,
+                op,
+                force_viewport,
+                histogram,
+            } => e.submit_composite_calibrated(
+                scenes,
+                camera,
+                program,
+                op,
+                force_viewport,
+                histogram.is_some(),
+                histogram,
+                values,
+                keys,
             ),
             Prepared::Probe(sources) => e.submit_probe(&sources),
         };
@@ -760,6 +799,54 @@ impl Session {
                     .map(Event::Terminal)
                     .into_iter()
                     .collect();
+            }
+            Cmd::InspectSeries { x, y, level } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return vec![Event::Rejected {
+                        error: "invalid point coordinates".into(),
+                    }];
+                }
+                return match crate::prepare::series_level(level) {
+                    Ok(level) => vec![Event::InspectedSeries(
+                        self.engine.inspect_series_3857(x, y, level),
+                    )],
+                    Err(error) => vec![Event::Rejected { error }],
+                };
+            }
+            Cmd::InspectStack {
+                stack: s @ Submit::PointSeries { .. },
+                scene_values,
+            } => {
+                let ctx = Ctx {
+                    custom_palette: None,
+                    native_histogram: None,
+                };
+                return match prepare(&ctx, s) {
+                    Ok(Prepared::PointSeries {
+                        scenes,
+                        x,
+                        y,
+                        level,
+                        program,
+                    }) => match crate::prepare::scene_programs(&scene_values, &scenes) {
+                        Ok(v) if v.is_empty() => vec![Event::InspectedSeries(
+                            self.engine
+                                .inspect_stack_3857(&scenes, x, y, level, &program),
+                        )],
+                        Ok(v) => vec![Event::InspectedSeries(
+                            self.engine
+                                .inspect_stack_programs_3857(&scenes, x, y, level, &v),
+                        )],
+                        Err(error) => vec![Event::Rejected { error }],
+                    },
+                    Err(error) => vec![Event::Rejected { error }],
+                    _ => unreachable!(),
+                };
+            }
+            Cmd::InspectStack { .. } => {
+                return vec![Event::Rejected {
+                    error: "expected point series request".into(),
+                }];
             }
             Cmd::Inspect { x, y } => {
                 let hit = self.engine.inspect_point_3857(x, y).map(|hit| Inspection {
@@ -1219,6 +1306,11 @@ impl Session {
                     },
                 }
             }
+            Action::SeriesSample { query, sample } => PollRecord {
+                query: query.0,
+                tag: PollTag::SeriesSample,
+                payload: Payload::SeriesSample(sample.to_array().map(f64::to_bits)),
+            },
             Action::Done { query, stats } => {
                 if !self.runs.get(&query).is_some_and(RunRecord::is_running) {
                     return self.stale_terminal_yield();
@@ -1461,6 +1553,10 @@ impl Session {
 
 fn summarize(s: &QueryStats) -> DoneSummary {
     DoneSummary {
+        series: s
+            .series
+            .as_ref()
+            .map(|s| s.iter().map(|v| v.to_array().map(f64::to_bits)).collect()),
         counters: [
             s.bytes_ingested_metadata,
             s.bytes_ingested_blocks,

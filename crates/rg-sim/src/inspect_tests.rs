@@ -26,7 +26,7 @@ fn sample(px: u32, py: u32, bias: u32) -> u16 {
     }
 }
 
-fn cog_bytes(epsg: u16, bbox: [f64; 4], bias: u32, overviews: bool) -> Vec<u8> {
+pub(super) fn cog_bytes(epsg: u16, bbox: [f64; 4], bias: u32, overviews: bool) -> Vec<u8> {
     let spec = GeoTiffSpec {
         width: SIZE,
         height: SIZE,
@@ -464,30 +464,35 @@ fn fitted_native_camera_streams_whole_footprint_and_inspects_finest_resident_ifd
     }
 }
 
+/// Run `cmd` through `rg_command`; the event records as `(tag, body)`.
+pub(super) fn wasm_run(
+    h: *mut rg_wasm::EngineHandle,
+    cmd: &rg_session::Cmd,
+) -> Result<Vec<(u32, Vec<u8>)>, i32> {
+    let bytes = rg_session::encode_cmd(cmd);
+    let mut out = vec![0u8; 4096];
+    let n = rg_wasm::rg_command(h, bytes.as_ptr(), bytes.len(), out.as_mut_ptr(), out.len());
+    if n < 0 {
+        return Err(n);
+    }
+    let mut rest = &out[..n as usize];
+    let mut records = Vec::new();
+    while !rest.is_empty() {
+        let tag = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+        let len = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        records.push((tag, rest[8..8 + len].to_vec()));
+        rest = &rest[8 + len..];
+    }
+    Ok(records)
+}
+
 #[test]
 fn wasm_abi_probe_bounds_and_inspect_round_trip() {
     use rg_core::SourceId;
-    use rg_session::{Cmd, PollRecord, Payload, PollTag, Submit, encode_cmd};
+    use rg_session::{Cmd, Payload, PollRecord, PollTag, Submit};
     use rg_wasm::*;
 
-    /// Run `cmd` through `rg_command`; the event records as `(tag, body)`.
-    fn run(h: *mut EngineHandle, cmd: &Cmd) -> Result<Vec<(u32, Vec<u8>)>, i32> {
-        let bytes = encode_cmd(cmd);
-        let mut out = vec![0u8; 4096];
-        let n = rg_command(h, bytes.as_ptr(), bytes.len(), out.as_mut_ptr(), out.len());
-        if n < 0 {
-            return Err(n);
-        }
-        let mut rest = &out[..n as usize];
-        let mut records = Vec::new();
-        while !rest.is_empty() {
-            let tag = u32::from_le_bytes(rest[0..4].try_into().unwrap());
-            let len = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
-            records.push((tag, rest[8..8 + len].to_vec()));
-            rest = &rest[8 + len..];
-        }
-        Ok(records)
-    }
+    use wasm_run as run;
     fn f64s(body: &[u8]) -> Vec<f64> {
         body.chunks_exact(8)
             .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
@@ -526,12 +531,27 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
         assert!(n > 0);
         let (record, _) = PollRecord::decode(&out[..n as usize]).unwrap();
         match (record.tag, record.payload) {
-            (PollTag::Fetch, Payload::Fetch { id, source, offset, len }) => {
+            (
+                PollTag::Fetch,
+                Payload::Fetch {
+                    id,
+                    source,
+                    offset,
+                    len,
+                },
+            ) => {
                 assert_eq!(source, 7);
                 let end = (offset + len).min(bytes.len() as u64) as usize;
                 let fetch = rg_core::FetchId(id);
-                run(h, &Cmd::ResponseBegin { fetch, status: 206, range_start: Some(offset) })
-                    .unwrap();
+                run(
+                    h,
+                    &Cmd::ResponseBegin {
+                        fetch,
+                        status: 206,
+                        range_start: Some(offset),
+                    },
+                )
+                .unwrap();
                 let chunk = &bytes[offset as usize..end];
                 assert_eq!(rg_ingest_bytes(h, id, chunk.as_ptr(), chunk.len()), 0);
                 run(h, &Cmd::FetchEnd { fetch, ok: true }).unwrap();
@@ -548,8 +568,20 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
     let out = bounds_of(h, 7);
     assert_eq!(out, expected.to_array());
     let (cx, cy) = ((out[0] + out[2]) * 0.5, (out[1] + out[3]) * 0.5);
-    assert!(inspect(h, cx, cy).is_empty(), "no pixel blocks were fetched");
-    assert_eq!(rg_command(std::ptr::null_mut(), [].as_ptr(), 0, std::ptr::null_mut(), 0), ERR_BAD_ARGS);
+    assert!(
+        inspect(h, cx, cy).is_empty(),
+        "no pixel blocks were fetched"
+    );
+    assert_eq!(
+        rg_command(
+            std::ptr::null_mut(),
+            [].as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0
+        ),
+        ERR_BAD_ARGS
+    );
     rg_engine_free(h);
 }
 
@@ -568,7 +600,9 @@ fn inspect_point_3857_reports_rgb_channels_and_displayed_texel() {
     let b = engine.source_bounds_3857(SourceId(1)).unwrap();
     let stretch = rg_kernel::RgbStretch::uniform(0.0, 4000.0, 2.0);
     engine.submit_native_camera_rgb(
-        (1..=3).map(|s| InputBinding::auto(SourceId(s), 0)).collect(),
+        (1..=3)
+            .map(|s| InputBinding::auto(SourceId(s), 0))
+            .collect(),
         Camera3857 {
             bounds: [b.min_x, b.min_y, b.max_x, b.max_y],
             width: 512,

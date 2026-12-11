@@ -191,7 +191,7 @@ impl Expression {
         let mut calibration = vec![[1f32.to_bits(), 0]; bindings.len()];
         let shared = match program {
             QueryProgram::Rgb { programs, .. } => gpu::join_rgb(programs),
-            QueryProgram::Scalar(_) => None,
+            QueryProgram::Scalar(_) | QueryProgram::Composite { .. } => None,
         };
         for p in shared
             .as_ref()
@@ -213,7 +213,7 @@ impl Expression {
         }
         let stretch = match program {
             QueryProgram::Rgb { stretch, .. } => Some(*stretch),
-            QueryProgram::Scalar(_) => None,
+            QueryProgram::Scalar(_) | QueryProgram::Composite { .. } => None,
         };
         Some(Self {
             inputs,

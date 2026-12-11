@@ -99,7 +99,13 @@ impl RowSink {
             .total_decoded_bytes()?
             .checked_add(trailer)
             .ok_or(FormatError::BlockTooLarge)?;
-        let stride = spec.row_stride_bytes()?;
+        // Reserve one expanded byte per mask texel. Before finalization the codec
+        // uses only the packed prefix of that same allocation for its byte history.
+        let stride = if spec.packed_mask() {
+            spec.width.div_ceil(8) as usize
+        } else {
+            spec.row_stride_bytes()?
+        };
         let retained = match mode {
             SinkMode::Full => total,
             SinkMode::Window { rows: 0 } => return Err(FormatError::InvalidWindow),
@@ -137,7 +143,11 @@ impl RowSink {
             written: 0,
             watermark: 0,
             stop_row: spec.height,
-            limit: total,
+            limit: if spec.packed_mask() {
+                stride * spec.height as usize
+            } else {
+                total
+            },
             trailer,
             predictor,
             spec,
@@ -366,6 +376,28 @@ impl RowSink {
             });
         }
         Ok(())
+    }
+
+    /// Expand backward so previously unpacked pixels cannot clobber packed
+    /// input. TIFF pads every row to a byte boundary, including odd edge widths.
+    pub(crate) fn unpack_mask(&mut self) {
+        debug_assert!(
+            self.spec.packed_mask() && self.watermark == self.height && !self.is_window()
+        );
+        let width = self.spec.width as usize;
+        for y in (0..self.height as usize).rev() {
+            for x in (0..width).rev() {
+                let packed = self.buf[y * self.stride + x / 8];
+                self.buf[y * width + x] = if packed & (0x80 >> (x % 8)) != 0 {
+                    255
+                } else {
+                    0
+                };
+            }
+        }
+        self.stride = width;
+        self.limit = self.buf.len();
+        self.written = self.limit;
     }
 
     pub(crate) fn finish(self) -> Result<DecodedBlock, FormatError> {

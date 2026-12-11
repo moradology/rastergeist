@@ -322,6 +322,7 @@ fn poll_record_wire_round_trips_every_payload() {
             query: 7,
             payload: Payload::Done(DoneSummary {
                 counters: [1, 2, 3, 4, 5, 6, 7, 8],
+                series: Some(vec![[1, 0, 0, 0, 0, 0, 0, 0]; 2]),
                 decode_paths: [2, 3, 1],
                 resolved_ifd: 2,
                 histogram: vec![0, 1, 2, u32::MAX, 5],
@@ -1109,6 +1110,8 @@ fn wire_round_trips_submits_and_rejects_malformed_commands() {
                 matrix: [1.; 16],
             }),
             resident_analytics: true,
+            scene_values: vec![],
+            scene_keys: vec![],
             lut_opaque: false,
         };
         let bytes = encode_cmd(&Cmd::SubmitWith(sub.clone(), opts.clone()));

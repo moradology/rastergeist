@@ -12,6 +12,7 @@ pub use sketch::{CoarseSketch, DdSketch};
 pub mod stretch;
 pub use stretch::{Affine1, mixture_quantile};
 
+pub mod composite;
 mod histogram;
 pub use histogram::{Histogram, HistogramStrip};
 
@@ -35,9 +36,9 @@ pub use vm::{Frame, Validity};
 
 // Shared names that `quad` and `r32ui_tests` resolve through `super`.
 use load::exact_f32;
-use rg_core::{ByteOrder, LANES, SampleType, Summary};
 #[cfg(test)]
 use load::summary_from_counts;
+use rg_core::{ByteOrder, LANES, SampleType, Summary};
 #[cfg(test)]
 use rg_expr::{F32Bits, Insn, Op, Program};
 

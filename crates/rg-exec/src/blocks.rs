@@ -317,7 +317,8 @@ impl Engine {
                 .map(|b| b.state.allocated_bytes())
                 .sum::<usize>()
                 + self.unreleased_frags.values().sum::<usize>()
-                + self.pool_bytes,
+                + self.pool_bytes
+                + self.query.as_ref().map_or(0, |q| q.accumulators.charged()),
         );
     }
 
@@ -720,7 +721,21 @@ impl Engine {
                     self.blocks
                         .iter()
                         .filter(|(k, _)| {
-                            matches!(self.residency(k), Some(Residency::Live | Residency::Warm))
+                            // The composite simulation keeps a block from its first use to
+                            // its last. Pause admission until outstanding pins drain rather
+                            // than evicting a block the remaining contributors will reuse.
+                            let keep = plan.is_some_and(|p| {
+                                !p.accumulators.is_empty()
+                                    && p.blocks.get(k).is_some_and(|b| {
+                                        let left = self.remaining_uses(k);
+                                        left != 0 && left < b.total_uses
+                                    })
+                            });
+                            !keep
+                                && matches!(
+                                    self.residency(k),
+                                    Some(Residency::Live | Residency::Warm)
+                                )
                                 && !protected.contains(k)
                         })
                         .max_by_key(|(k, _)| {

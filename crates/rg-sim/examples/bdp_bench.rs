@@ -163,6 +163,7 @@ impl TimedSimNet {
                     Action::Failed { err, .. } => {
                         return Err(format!("query failed: {err}"));
                     }
+                    Action::SeriesSample { .. } => unreachable!("benchmark submits image queries"),
                     Action::ProvisionalStretch { .. } | Action::Yield => continue,
                     Action::DecodeFetch { .. }
                     | Action::ExtendDecode { .. }

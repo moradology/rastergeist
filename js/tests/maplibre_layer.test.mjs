@@ -2453,3 +2453,31 @@ test("SwiftShader MapLibre raw NDVI and RGB mosaics, independent CPU colour and 
     assert.equal(opaque,128*128);
   }
 });
+
+test("setSource accepts a calibrated mosaic and setComposite keeps its scene order", () => {
+  const layer = new RastergeistLayer({id:"stack"});
+  const mosaic = [{url:"https://example.test/a",id:"a"},{url:"https://example.test/b",id:"b"}];
+  layer.setSource({mosaic, composite:"min"});
+  assert.equal(layer.getComposite(),"min");
+  layer.setComposite({op:"best",key:"b0",maximize:false});
+  assert.deepEqual(layer.getComposite(),{op:"best",key:"b0",maximize:false});
+  assert.deepEqual(layer.getSource().scenes.map(s => s.id), ["a","b"]);
+});
+
+test("a single-source layer drills an explicit temporal stack at its Mercator coordinates", async t => {
+  const h = setup(t);
+  const samples = [];
+  const pending = h.layer.inspectSeries([VIEW.lng, VIEW.lat], ["https://t/one", "https://t/two"], {
+    fetch: false, level: "finest", onSample: s => samples.push(s),
+  });
+  const req = h.worker.last("inspectSeries");
+  assert.ok(Math.abs(req.x - h.cx) < 1e-6 && Math.abs(req.y - h.cy) < 1e-6);
+  assert.equal(req.fetch, false);
+  assert.equal(req.level, 0xfffffffe);
+  assert.deepEqual(req.scenes.map(s => s.inputs[0].url), ["https://t/one", "https://t/two"]);
+  const sample = {scene:1, valid:true, value:0};
+  h.worker.emit({type:"seriesSample", seq:req.seq, sample});
+  h.worker.emit({type:"inspectedSeries", seq:req.seq, result:{x:req.x, y:req.y, samples:[sample]}});
+  assert.deepEqual((await pending).samples, samples);
+  assert.equal(h.worker.posted.filter(m => m.type === "nativeMosaic3857").length, 0);
+});

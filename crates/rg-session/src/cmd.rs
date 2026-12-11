@@ -57,6 +57,9 @@ pub struct SubmitOptions {
     /// Select the nearest paged mip. For mosaics, hidden tiles need not be
     /// kept as bilinear gutter donors when the host samples nearest.
     pub nearest_filter: bool,
+    /// Per-scene scalar expression and comparison key overrides (STAC calibration).
+    pub scene_values: Vec<Vec<u8>>,
+    pub scene_keys: Vec<Vec<u8>>,
     /// Optional actual drawable camera for perspective-correct page planning.
     pub projection: Option<rg_plan::GroundProjection>,
     /// The host keeps a CPU mirror of its complete R32UI native textures and answers
@@ -74,6 +77,8 @@ impl Default for SubmitOptions {
         Self {
             native_histogram: None,
             custom_palette: None,
+            scene_values: vec![],
+            scene_keys: vec![],
             nearest_filter: false,
             projection: None,
             resident_analytics: false,
@@ -140,16 +145,22 @@ pub enum Event {
         approx: &'static str,
     },
     /// A submit was accepted and now owns `query` in the run table.
-    Submitted { query: QueryId, kind: RunKind },
+    Submitted {
+        query: QueryId,
+        kind: RunKind,
+    },
     /// A run ended without a poll (superseded or cancelled).
     Terminal(Terminal),
     /// The command was refused (validation, IR compile, range contract, ...). Nothing was
     /// submitted and no run table entry was created or disturbed.
-    Rejected { error: String },
+    Rejected {
+        error: String,
+    },
     /// Answer to a registry or read-only command.
     Reply(Reply),
     /// Answer to [`Cmd::Inspect`]; `None` when outside the footprint or not resident.
     Inspected(Option<Inspection>),
+    InspectedSeries(Vec<rg_exec::SeriesSample>),
 }
 
 /// A render or probe submission. Wire-level validation lives in the session so a shim
@@ -269,6 +280,29 @@ pub enum Submit {
         vmin: f32,
         vmax: f32,
         gamma: f32,
+    },
+    PointSeries {
+        bindings: Vec<(u32, u32)>,
+        counts: Option<Vec<u32>>,
+        n_scenes: u32,
+        x: f64,
+        y: f64,
+        level: u32,
+        ir: Vec<u8>,
+    },
+    Composite {
+        bindings: Vec<(u32, u32)>,
+        counts: Option<Vec<u32>>,
+        n_scenes: u32,
+        envelopes: Option<Vec<[f64; 4]>>,
+        bounds: [f64; 4],
+        width: u32,
+        height: u32,
+        ir: Vec<u8>,
+        op: u32,
+        key_ir: Option<Vec<u8>>,
+        maximize: bool,
+        grid: u32,
     },
     /// Header-only probe of `1..=256` sources.
     Probe { sources: Vec<u32> },
@@ -392,6 +426,17 @@ pub enum Cmd {
     Inspect {
         x: f64,
         y: f64,
+    },
+
+    InspectSeries {
+        x: f64,
+        y: f64,
+        level: u32,
+    },
+    /// Explicit point-series bindings for a cache-only query independent of the display.
+    InspectStack {
+        stack: Submit,
+        scene_values: Vec<Vec<u8>>,
     },
 
     // ---- read-only queries ---------------------------------------------------------

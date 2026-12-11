@@ -26,6 +26,19 @@ pub fn wrap_near(x: f64, reference: f64, period: f64) -> f64 {
     }
 }
 
+/// Wrap an `EPSG:3857` x coordinate into `[-CAP, CAP)`.
+///
+/// Leaves coordinates already in `[-CAP, CAP)` bit-for-bit unchanged so small
+/// values do not lose precision from adding and subtracting `CAP`.
+#[inline]
+pub fn wrap_x(x: f64) -> f64 {
+    if (-CAP..CAP).contains(&x) {
+        x
+    } else {
+        (x + CAP).rem_euclid(WORLD) - CAP
+    }
+}
+
 /// Axis-aligned box `[min_x, min_y, max_x, max_y]`.
 ///
 /// Distinct from the named-field [`crate::Bounds`].
@@ -87,6 +100,16 @@ mod tests {
         // Three half periods out, the tie resolves past the reference.
         assert_eq!(wrap_near(540., 0., 360.), -180.);
         assert_eq!(wrap_near(-540., 0., 360.), 180.);
+    }
+
+    #[test]
+    fn wrap_x_preserves_canonical_precision() {
+        let near_edge = 1019.9999999999_f64;
+        assert_eq!(wrap_x(near_edge).to_bits(), near_edge.to_bits());
+        assert_eq!(wrap_x(-CAP).to_bits(), (-CAP).to_bits());
+        assert_eq!(wrap_x(CAP), -CAP);
+        assert!((wrap_x(near_edge + WORLD) - near_edge).abs() < 1e-7);
+        assert!((wrap_x(near_edge - WORLD) - near_edge).abs() < 1e-7);
     }
 
     #[test]

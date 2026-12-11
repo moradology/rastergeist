@@ -101,6 +101,11 @@ impl StreamBlockDecoder {
         {
             return Err(FormatError::InvalidWindow);
         }
+        if spec.packed_mask()
+            && (mode != SinkMode::Full || spec.predictor != Predictor::None || spec.width == 0)
+        {
+            return Err(FormatError::InvalidWindow);
+        }
         let sink = RowSink::new(spec, buf, mode)?;
         let unsupported = || FormatError::UnsupportedCodec {
             compression: spec.compression,
@@ -144,7 +149,8 @@ impl StreamBlockDecoder {
     /// `>= spec.height`, decodes the whole block. JPEG blocks decode whole tiles at
     /// `finish` and ignore the horizon.
     pub fn with_stop_row(mut self, stop_row: Option<u32>) -> Self {
-        if !matches!(self.codec, Codec::Jpeg(_) | Codec::Zarr(_)) {
+        if !self.sink.spec().packed_mask() && !matches!(self.codec, Codec::Jpeg(_) | Codec::Zarr(_))
+        {
             debug_assert_eq!(
                 self.sink.written(),
                 0,
@@ -327,6 +333,9 @@ impl StreamBlockDecoder {
             self.state = Lifecycle::Failed;
             return Err(e);
         }
+        if self.sink.spec().packed_mask() {
+            self.sink.unpack_mask();
+        }
         self.state = Lifecycle::Finished;
         Ok(())
     }
@@ -352,7 +361,7 @@ impl StreamBlockDecoder {
     pub fn watermark(&self) -> u32 {
         let spec = self.sink.spec();
         if self.state != Lifecycle::Finished
-            && spec.zarr_codec.is_some_and(|c| c.has_crc32c())
+            && (spec.packed_mask() || spec.zarr_codec.is_some_and(|c| c.has_crc32c()))
         {
             return 0;
         }

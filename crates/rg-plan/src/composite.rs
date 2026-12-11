@@ -1,0 +1,754 @@
+//! Static reductions over registered tiles or a common destination grid.
+use super::*;
+use rg_core::{Algebra, CompositeKind, SceneIndex};
+
+pub type AccId = usize;
+
+// The adaptive projector processes independent 16 × 16 cells. Keeping these
+// boundaries preserves its exact interpolation, including partially covered edges.
+const CELL_EDGE: u32 = 16;
+pub fn composite_cells(rect: Rect) -> impl Iterator<Item = Rect> {
+    (rect.y0..rect.y1)
+        .step_by(CELL_EDGE as usize)
+        .flat_map(move |y| {
+            (rect.x0..rect.x1)
+                .step_by(CELL_EDGE as usize)
+                .map(move |x| {
+                    Rect::new(
+                        x,
+                        y,
+                        x.saturating_add(CELL_EDGE).min(rect.x1),
+                        y.saturating_add(CELL_EDGE).min(rect.y1),
+                    )
+                })
+        })
+}
+
+pub fn composite_cell_pixels(rect: Rect) -> usize {
+    (rect.width().min(CELL_EDGE) * rect.height().min(CELL_EDGE)) as usize
+}
+
+fn warp_scratch_bytes(rect: Rect, slots: usize) -> usize {
+    // Two projection coordinates and the primary footprint, plus f32 value,
+    // validity byte and VM view per input. Fused reads use the scratch serially.
+    composite_cell_pixels(rect) * (9 + 5 * slots) + slots * size_of::<rg_kernel::RowView>()
+}
+
+/// Internal mask cache entries share the parent source and IFD but never its data block ID.
+const MASK_INDEX: u32 = 1 << 31;
+
+pub fn mask_block_key(data: BlockKey, spatial: u32) -> BlockKey {
+    BlockKey {
+        block_idx: MASK_INDEX | spatial,
+        ..data
+    }
+}
+
+/// Eligible physical mask entry for a Count whose expression preserves input validity.
+pub fn count_mask_block(
+    cog: &CogIndex,
+    data: BlockKey,
+) -> Option<(BlockKey, &cogzilla_tiff::MaskIfdMeta)> {
+    let ifd = cog.ifds.get(usize::from(data.ifd))?;
+    let mask = ifd.mask_ifd.as_deref()?;
+    if !matches!(
+        ifd.sample_type,
+        rg_core::SampleType::Uint8
+            | rg_core::SampleType::Int8
+            | rg_core::SampleType::Uint16
+            | rg_core::SampleType::Int16
+            | rg_core::SampleType::Uint32
+            | rg_core::SampleType::Int32
+    ) || cog.nodata.is_some()
+        || cog.nodata_f64.is_some()
+        || (mask.width, mask.height, mask.tile_width, mask.tile_height)
+            != (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
+        || !matches!(mask.bits_per_sample, 1 | 8)
+        || (mask.bits_per_sample == 1 && mask.predictor != cogzilla_codec::Predictor::None)
+        || !matches!(
+            mask.compression,
+            cogzilla_codec::Compression::None
+                | cogzilla_codec::Compression::Deflate
+                | cogzilla_codec::Compression::Lzw
+                | cogzilla_codec::Compression::Zstd
+        )
+        || ifd.tile_offsets.len() > MASK_INDEX as usize
+    {
+        return None;
+    }
+    let tiles = ifd
+        .tiles_across
+        .checked_mul(ifd.tiles_down)
+        .filter(|&n| n > 0 && n <= MASK_INDEX)?;
+    Some((mask_block_key(data, data.block_idx % tiles), mask))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoopOrder {
+    #[default]
+    PainterRoundRobin,
+    TimeMajor,
+    SpaceMajor {
+        band_rows: u32,
+    },
+    PointSeries,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldOrder {
+    Any,
+    /// Includes the next canonical contributor. Only the remaining slots need staging.
+    Canonical {
+        window: u16,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum AccRead {
+    Aligned { tile: Option<NativeTileSpec> },
+    Warped(Vec<UnitInputWarp>),
+}
+
+#[derive(Clone, Debug)]
+pub struct AccumulatorSpec {
+    pub id: AccId,
+    pub rect: Rect,
+    pub tile: Option<NativeTileSpec>,
+    /// State, permitted out-of-order words and the largest warped read’s cell scratch.
+    pub bytes: usize,
+    pub contributors: u16,
+    pub fold: FoldOrder,
+    pub first_use: usize,
+    pub last_use: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum CompositeGrid {
+    Native { tiles: Vec<NativeTileSpec> },
+    Viewport(ReprojTarget),
+}
+
+fn resolution(meta: &ReprojPlanMeta, (x, y): (f64, f64)) -> Option<f64> {
+    let src = &meta.src_crs_models[0];
+    let grid = &meta.src_grids[0];
+    let (x, y) = meta.dst_crs.transform_point(src, x, y)?;
+    let (u, v) = grid.unproject_in_crs(src, x, y);
+    let project = |u, v| {
+        let (x, y) = grid.project_edge(u, v);
+        src.transform_point(&meta.dst_crs, x, y)
+    };
+    let (x, y) = project(u, v)?;
+    let (xx, xy) = project(u + 1., v)?;
+    let (yx, yy) = project(u, v + 1.)?;
+    let dx = |xx| rg_georef::nearest_world_x(&meta.dst_crs, xx, x) - x;
+    let scale = (dx(xx) * (yy - y) - dx(yx) * (xy - y)).abs().sqrt();
+    (scale.is_finite() && scale > 0.).then_some(scale)
+}
+
+impl Plan {
+    pub fn build_composite(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        stack: &[Vec<InputBinding>],
+        grid: CompositeGrid,
+        kind: CompositeKind,
+        arena: usize,
+        rows: u32,
+    ) -> Result<Plan, PlanError> {
+        Self::build_composite_with_validity(sources, stack, grid, kind, arena, rows, true)
+    }
+
+    /// For an arbitrary expression, input validity alone need not determine output validity.
+    pub fn build_composite_with_validity(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        stack: &[Vec<InputBinding>],
+        grid: CompositeGrid,
+        kind: CompositeKind,
+        arena: usize,
+        rows: u32,
+        identity_validity: bool,
+    ) -> Result<Plan, PlanError> {
+        // Keep complete tiles together when possible. Under a tighter cap, try
+        // smaller strips / destination patches and verify physical block liveness again.
+        let mut grid = grid;
+        let mut native_rows = u32::MAX;
+        let mut tried_viewport_sweep = false;
+        let mut min_needed = usize::MAX;
+        loop {
+            match Self::try_composite(
+                sources,
+                stack,
+                &grid,
+                kind,
+                arena,
+                native_rows,
+                identity_validity,
+            ) {
+                Err(PlanError::BudgetInfeasible { needed, .. }) => {
+                    min_needed = min_needed.min(needed);
+                    match &mut grid {
+                        CompositeGrid::Native { tiles } => {
+                            let height = tiles
+                                .iter()
+                                .map(|t| t.valid_rect.height())
+                                .max()
+                                .unwrap_or(1)
+                                .min(native_rows);
+                            if height <= 1 {
+                                return Err(PlanError::BudgetInfeasible {
+                                    needed: min_needed,
+                                    budget: arena,
+                                });
+                            }
+                            native_rows = (height / 2).max(1).min(rows.max(1));
+                        }
+                        CompositeGrid::Viewport(target) if !tried_viewport_sweep => {
+                            tried_viewport_sweep = true;
+                            // Patches can share a block from every scene. A scene sweep over
+                            // the complete output lets the decoder release each scene immediately.
+                            let pixels = u64::from(target.width) * u64::from(target.height);
+                            let count = u16::try_from(stack.len()).unwrap_or(u16::MAX);
+                            let state = pixels.saturating_mul(kind.state_bytes(count) as u64);
+                            let extent = target.width.max(target.height);
+                            if state <= arena as u64 && extent > target.patch_size {
+                                let mut sweep = target.clone();
+                                sweep.patch_size = extent;
+                                match Self::try_composite(
+                                    sources,
+                                    stack,
+                                    &CompositeGrid::Viewport(sweep),
+                                    kind,
+                                    arena,
+                                    native_rows,
+                                    identity_validity,
+                                ) {
+                                    Ok(plan) => return Ok(plan),
+                                    Err(PlanError::BudgetInfeasible { needed, .. }) => {
+                                        min_needed = min_needed.min(needed);
+                                    }
+                                    Err(other) => return Err(other),
+                                }
+                            }
+                            if target.patch_size <= 16 {
+                                return Err(PlanError::BudgetInfeasible {
+                                    needed: min_needed,
+                                    budget: arena,
+                                });
+                            }
+                            target.patch_size = (target.patch_size / 2).max(16);
+                        }
+                        CompositeGrid::Viewport(target) if target.patch_size > 16 => {
+                            target.patch_size = (target.patch_size / 2).max(16);
+                        }
+                        _ => {
+                            return Err(PlanError::BudgetInfeasible {
+                                needed: min_needed,
+                                budget: arena,
+                            });
+                        }
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn try_composite(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        stack: &[Vec<InputBinding>],
+        grid: &CompositeGrid,
+        kind: CompositeKind,
+        arena: usize,
+        rows: u32,
+        identity_validity: bool,
+    ) -> Result<Self, PlanError> {
+        if stack.is_empty() || stack.iter().any(Vec::is_empty) {
+            return Err(PlanError::NoInputs);
+        }
+        let count = u16::try_from(stack.len())
+            .map_err(|_| PlanError::InvalidComposite("scene index exceeds u16"))?;
+        if stack.iter().any(|inputs| inputs.len() > 256) {
+            return Err(PlanError::InvalidComposite("input slot exceeds u8"));
+        }
+        if matches!(kind.algebra(), Algebra::OrderStatistic) {
+            return Err(PlanError::InvalidComposite(
+                "order statistics require a row-ring plan",
+            ));
+        }
+        let mut reads = Vec::with_capacity(stack.len());
+        let mut warps = Vec::new();
+        let mut resolved = Vec::with_capacity(stack.len());
+        // A level number is local to a TIFF. Resolve the entire stack against
+        // each actual reference grid, including optional coarser GPU pages.
+        let mut native_levels = BTreeMap::new();
+        if let CompositeGrid::Native { tiles } = grid {
+            let mut tile_ids = BTreeSet::new();
+            let mut coords = BTreeSet::new();
+            for tile in tiles {
+                if !tile_ids.insert(tile.tile_id) || !coords.insert(tile.coord()) {
+                    return Err(PlanError::InvalidNativeTile(
+                        "duplicate derived tile ID or coordinates",
+                    ));
+                }
+            }
+            let mut levels: BTreeSet<_> = tiles.iter().map(|t| t.primary_ifd).collect();
+            if levels.is_empty() {
+                levels.insert(match stack[0][0].ifd {
+                    IfdChoice::Fixed(i) => i,
+                    IfdChoice::Auto => 0,
+                });
+            }
+            let combined: Vec<_> = stack.iter().flatten().copied().collect();
+            for level in levels {
+                let bindings = resolve_common_grid(sources, &combined, level)?.bindings;
+                let mut offset = 0;
+                let groups = stack
+                    .iter()
+                    .map(|scene| {
+                        let end = offset + scene.len();
+                        let group = bindings[offset..end]
+                            .iter()
+                            .map(|b| InputBinding::fixed(b.source, b.ifd, b.band))
+                            .collect::<Vec<_>>();
+                        offset = end;
+                        group
+                    })
+                    .collect::<Vec<_>>();
+                native_levels.insert(level, groups);
+            }
+        }
+        for (scene, inputs) in stack.iter().enumerate() {
+            let mut plan = match grid {
+                CompositeGrid::Native { tiles } => {
+                    let reference = tiles.first().map_or_else(
+                        || *native_levels.first_key_value().unwrap().0,
+                        |t| t.primary_ifd,
+                    );
+                    resolved.push(
+                        native_levels[&reference][scene]
+                            .iter()
+                            .map(InputBinding::resolved)
+                            .collect::<Result<_, _>>()?,
+                    );
+                    let mut builder =
+                        NativeRowPlanner::new(sources, rows, PixelFormat::R32ui, usize::MAX);
+                    for &tile in tiles {
+                        let bindings = &native_levels[&tile.primary_ifd][scene];
+                        let physical = NativeTileSpec {
+                            primary_ifd: bindings[0].resolved()?.ifd,
+                            ..tile
+                        };
+                        builder.push(bindings, physical, NativeTileMode::Display)?;
+                    }
+                    builder.finish()
+                }
+                CompositeGrid::Viewport(target) => {
+                    let plan = Plan::build_reprojected_internal(
+                        sources,
+                        inputs,
+                        target,
+                        PixelFormat::R32ui,
+                        usize::MAX,
+                        true,
+                    )?;
+                    let PlanKind::Reprojected(meta) = &plan.kind else {
+                        unreachable!()
+                    };
+                    resolved.push(
+                        inputs
+                            .iter()
+                            .zip(&meta.resolved_ifds)
+                            .map(|(input, &ifd)| ResolvedBinding {
+                                source: input.source,
+                                ifd,
+                                band: input.band,
+                            })
+                            .collect(),
+                    );
+                    warps.push(meta.clone());
+                    plan
+                }
+            };
+            if kind.mask_only() && identity_validity && inputs.len() == 1 {
+                plan.use_internal_masks(sources);
+            }
+            reads.push(plan);
+        }
+        // Compare ground resolution at the same destination location, so degrees,
+        // Mercator meters and UTM meters are never compared as raw affine scales.
+        if let CompositeGrid::Viewport(target) = grid {
+            let center = target.dst_pixel_to_crs.forward(
+                f64::from(target.width) * 0.5,
+                f64::from(target.height) * 0.5,
+            );
+            let mut lo = f64::INFINITY;
+            let mut hi = 0.0_f64;
+            for (scene, meta) in warps.iter().enumerate() {
+                if let Some(scale) = resolution(meta, center) {
+                    lo = lo.min(scale);
+                    hi = hi.max(scale);
+                    if hi > lo * 1.15 {
+                        return Err(PlanError::GridMismatch {
+                            source_id: stack[scene][0].source,
+                            primary_ifd: meta.resolved_ifds[0],
+                            reason: "composite levels differ in resolution by more than 15 percent",
+                        });
+                    }
+                }
+            }
+        }
+        let mut graph = PlanBuilder::default();
+        let mut accumulators = Vec::new();
+        let window = reads[0].window;
+        for region in 0..reads[0].units.len() {
+            let unit = &reads[0].units[region];
+            let rect = unit.output_rect;
+            let tile = unit.native_tile();
+            let acc = accumulators.len();
+            let first_use = graph.units.len();
+            let area = u128::from(rect.area());
+            let scratch = if warps.is_empty() {
+                0
+            } else {
+                warp_scratch_bytes(rect, stack.iter().map(Vec::len).max().unwrap())
+            };
+            let state = area * kind.state_bytes(count) as u128 + scratch as u128;
+            let out = area * 4;
+            let mut unique = BTreeSet::new();
+            let mut all = 0u128;
+            let mut largest = 0u128;
+            for plan in &reads {
+                let u = &plan.units[region];
+                debug_assert_eq!(u.output_rect, rect);
+                let mut bytes = 0;
+                for key in u.block_keys() {
+                    let size = decoded_bytes(plan.blocks[&key].spec);
+                    bytes += size;
+                    if unique.insert(key) {
+                        all += size;
+                    }
+                }
+                largest = largest.max(bytes);
+            }
+            let fused = state + out + all <= arena as u128;
+            let ordered = matches!(kind, CompositeKind::Mean | CompositeKind::FirstValid);
+            let window_size = if !fused
+                && matches!(kind, CompositeKind::Mean)
+                && count > 1
+                && state + out + largest.max(out) <= arena as u128
+            {
+                2
+            } else {
+                1
+            };
+            let reserved = state + u128::from(window_size - 1u16) * out;
+            let needed = reserved + if fused { all + out } else { largest.max(out) };
+            if needed > arena as u128 {
+                return Err(PlanError::BudgetInfeasible {
+                    needed: usize::try_from(needed).unwrap_or(usize::MAX),
+                    budget: arena,
+                });
+            }
+            let mut fused_reads = Vec::new();
+            for (t, plan) in reads.iter().enumerate() {
+                let u = &plan.units[region];
+                let read = match &u.kind {
+                    UnitKind::Native { tile, .. } => AccRead::Aligned { tile: Some(*tile) },
+                    UnitKind::Warped(w) => AccRead::Warped(w.clone()),
+                    _ => unreachable!(),
+                };
+                let scene = SceneIndex(t as u16);
+                let start = graph.deps.len();
+                for &dep in &u.deps {
+                    let b = &plan.blocks[&dep.block];
+                    graph.register(dep, b.offset, b.compressed_len, b.spec, false);
+                }
+                if fused {
+                    fused_reads.push((scene, read, start..graph.deps.len()));
+                } else {
+                    graph.finish_unit(
+                        rect,
+                        UnitKind::Accumulate { acc, read },
+                        PixelFormat::R32ui,
+                        usize::MAX,
+                    )?;
+                    graph.units.last_mut().unwrap().scene = scene;
+                }
+            }
+            let output = if fused {
+                UnitKind::Fused {
+                    acc,
+                    reads: fused_reads,
+                }
+            } else {
+                UnitKind::Finalize { acc }
+            };
+            graph.finish_unit(rect, output, PixelFormat::R32ui, arena)?;
+            accumulators.push(AccumulatorSpec {
+                id: acc,
+                rect,
+                tile,
+                bytes: reserved as usize,
+                contributors: count,
+                fold: if ordered {
+                    FoldOrder::Canonical {
+                        window: window_size,
+                    }
+                } else {
+                    FoldOrder::Any
+                },
+                first_use,
+                last_use: graph.units.len() - 1,
+            });
+        }
+        let mut plan = graph.finish(window, PlanKind::Composite { warps, resolved });
+        plan.order =
+            if !accumulators.is_empty() && accumulators.iter().all(|a| a.first_use == a.last_use) {
+                LoopOrder::SpaceMajor {
+                    band_rows: accumulators
+                        .iter()
+                        .map(|a| a.rect.height())
+                        .max()
+                        .unwrap_or(rows),
+                }
+            } else {
+                LoopOrder::TimeMajor
+            };
+        plan.accumulators = accumulators;
+        plan.simulate_min(arena)?;
+        Ok(plan)
+    }
+
+    fn use_internal_masks(&mut self, sources: &BTreeMap<SourceId, CogIndex>) {
+        let mut replacements = BTreeMap::new();
+        for block in self.blocks.values() {
+            let cog = &sources[&block.key.source];
+            let Some((key, mask)) = count_mask_block(cog, block.key) else {
+                continue;
+            };
+            let idx = key.block_idx & !MASK_INDEX;
+            let mut physical = block.clone();
+            physical.key = key;
+            let byte_range = mask
+                .tile_byte_range(idx as usize)
+                .filter(|&(off, _)| off != 0);
+            if let Some((offset, len)) = byte_range {
+                physical.offset = offset;
+                physical.compressed_len = len;
+                physical.spec = BlockSpec {
+                    width: mask.tile_width,
+                    height: mask.block_height(idx as usize),
+                    sample_type: if mask.bits_per_sample == 1 {
+                        rg_core::SampleType::Uint1
+                    } else {
+                        rg_core::SampleType::Uint8
+                    },
+                    layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+                    samples_per_pixel: 1,
+                    compression: mask.compression,
+                    predictor: mask.predictor,
+                    planar_config: PlanarConfig::Chunky,
+                    photometric: 4,
+                    nodata: Some(0.),
+                    ..block.spec
+                };
+                replacements.insert(block.key, Some(physical));
+            } else {
+                replacements.insert(block.key, None);
+            }
+        }
+        for u in &mut self.units {
+            u.deps.retain_mut(|dep| match replacements.get(&dep.block) {
+                Some(Some(b)) => {
+                    dep.block = b.key;
+                    dep.band_offset = 0;
+                    true
+                }
+                Some(None) => false,
+                None => true,
+            });
+        }
+        for (key, b) in replacements {
+            self.blocks.remove(&key);
+            if let Some(b) = b {
+                self.blocks.insert(b.key, b);
+            }
+        }
+    }
+
+    /// Exact peak required for zero refetches: each unique block is pinned between its
+    /// first and last use. Accumulators retain their charge through emission. Contiguous
+    /// contributor groups make the static admission order satisfy invariant 7.
+    pub(super) fn simulate_composite(&self, budget: usize) -> Result<MinSimReport, PlanError> {
+        let mut decoded = 0u128;
+        let mut peak_decoded = 0u128;
+        let mut peak_acc = 0usize;
+        let mut peak = 0u128;
+        for acc in &self.accumulators {
+            peak_acc = peak_acc.max(acc.bytes);
+            for unit in &self.units[acc.first_use..=acc.last_use] {
+                let keys = unit.block_keys();
+                for key in &keys {
+                    let b = &self.blocks[key];
+                    if b.use_positions.first() == Some(&unit.order_idx) {
+                        decoded += decoded_bytes(b.spec);
+                    }
+                }
+                peak_decoded = peak_decoded.max(decoded);
+                let output = if matches!(
+                    unit.kind,
+                    UnitKind::Finalize { .. } | UnitKind::Fused { .. }
+                ) {
+                    u128::from(unit.output_rect.area()) * 4
+                } else {
+                    0
+                };
+                peak = peak.max(decoded + acc.bytes as u128 + output);
+                for key in keys {
+                    let b = &self.blocks[&key];
+                    if b.use_positions.last() == Some(&unit.order_idx) {
+                        decoded -= decoded_bytes(b.spec);
+                    }
+                }
+            }
+        }
+        if peak > budget as u128 {
+            return Err(PlanError::BudgetInfeasible {
+                needed: usize::try_from(peak).unwrap_or(usize::MAX),
+                budget,
+            });
+        }
+        Ok(MinSimReport {
+            pruned: PruneReport::default(),
+            unique_blocks: self.blocks.len(),
+            total_compressed_bytes: self
+                .blocks
+                .values()
+                .map(|b| u64::from(b.compressed_len))
+                .sum(),
+            peak_decoded_bytes: peak_decoded as usize,
+            peak_accumulator_bytes: peak_acc,
+            predicted_refetches: 0,
+            loop_order: self.order,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+
+    fn level(n: u32) -> cogzilla_tiff::IfdMeta {
+        let scale = 64.0 / f64::from(n);
+        IfdMetaBuilder::new(n, n)
+            .tile_size(16, 16)
+            .pixel_to_crs(Affine2D {
+                a: scale,
+                b: 0.,
+                c: 0.,
+                d: 0.,
+                e: -scale,
+                f: 64.,
+            })
+            .offsets_and_counts(
+                vec![4096; n.div_ceil(16).pow(2) as usize],
+                vec![77; n.div_ceil(16).pow(2) as usize],
+            )
+            .build()
+    }
+
+    #[test]
+    fn native_scene_bindings_follow_grid_not_tiff_directory_number() {
+        let sources = BTreeMap::from([
+            (
+                SourceId(9),
+                CogIndexBuilder::from_ifds(vec![level(64), level(32), level(16)])
+                    .epsg(3857)
+                    .build(),
+            ),
+            (
+                SourceId(2),
+                CogIndexBuilder::from_ifds(vec![level(64), level(16), level(32)])
+                    .epsg(3857)
+                    .build(),
+            ),
+        ]);
+        let stack = [
+            vec![InputBinding::auto(SourceId(9), 0)],
+            vec![InputBinding::auto(SourceId(2), 0)],
+        ];
+        let tile = NativeTileSpec {
+            tile_id: 3,
+            primary_ifd: 1,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 16, 16),
+        };
+        let underlay = NativeTileSpec {
+            tile_id: 4,
+            primary_ifd: 2,
+            ..tile
+        };
+        let plan = Plan::build_composite(
+            &sources,
+            &stack,
+            CompositeGrid::Native {
+                tiles: vec![tile, underlay],
+            },
+            CompositeKind::Mean,
+            1 << 20,
+            4,
+        )
+        .unwrap();
+        let PlanKind::Composite { resolved, .. } = &plan.kind else {
+            panic!("missing composite readout levels")
+        };
+        assert_eq!([resolved[0][0].ifd, resolved[1][0].ifd], [1, 2]);
+        for (unit, ifds) in plan.units.iter().zip([[1, 2], [2, 1]]) {
+            let UnitKind::Fused { acc, reads } = &unit.kind else {
+                panic!("two tiles fit")
+            };
+            for ((scene, _, deps), ifd) in reads.iter().zip(ifds) {
+                let block = unit.deps[deps.clone()][0].block;
+                assert_eq!(
+                    (block.source, block.ifd),
+                    (stack[usize::from(scene.0)][0].source, ifd)
+                );
+            }
+            assert_eq!(plan.accumulators[*acc].tile.unwrap().primary_ifd, ifds[0]);
+        }
+    }
+
+    #[test]
+    fn native_strip_fallback_uses_smallest_fitting_state_without_refetch() {
+        let sources = BTreeMap::from([(
+            SourceId(3),
+            CogIndexBuilder::from_ifd(level(16)).epsg(3857).build(),
+        )]);
+        let stack = [vec![InputBinding::auto(SourceId(3), 0)]; 1];
+        let tile = NativeTileSpec {
+            tile_id: 0,
+            primary_ifd: 0,
+            tx: 0,
+            ty: 0,
+            valid_rect: Rect::new(0, 0, 16, 16),
+        };
+        let plan = Plan::build_composite(
+            &sources,
+            &stack,
+            CompositeGrid::Native { tiles: vec![tile] },
+            CompositeKind::Mean,
+            1500,
+            2,
+        )
+        .unwrap();
+        assert!(plan.accumulators.len() > 1);
+        let sim = plan.simulate_min(1500).unwrap();
+        assert_eq!(sim.predicted_refetches, 0);
+        assert!(sim.peak_accumulator_bytes <= 16 * 2 * 12);
+        assert!(matches!(
+            plan.simulate_min(4),
+            Err(PlanError::BudgetInfeasible { .. })
+        ));
+    }
+}
