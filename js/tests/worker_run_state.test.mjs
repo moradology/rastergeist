@@ -367,6 +367,9 @@ test("Scalar ramp 4 (NLCD) -> RGB -> Scalar ramp 4 preserves lutAlphaOpaque = fa
   const ir = compileFormula("b0", { b0: 0 });
   const waitDone = async (after) => {
     for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= after; i++) await flush();
+    for (let i = 0; i < 500 && h.events.filter(e => e.type === "done").length <= after; i++) {
+      await new Promise(r => setTimeout(r, 2));
+    }
     assert.ok(h.events.filter(e => e.type === "done").length > after, JSON.stringify(h.events.filter(e => e.type === "error")));
   };
   const state = async () => {
