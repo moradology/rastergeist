@@ -6,6 +6,8 @@
 
 /// Painter scenes in one native mosaic.
 pub const MAX_SCENES: u32 = 256;
+/// Maximum number of independent one-pixel contributions.
+pub const MAX_SERIES_SCENES: u32 = 1024;
 /// Inputs (expression slots) bound by one mosaic scene.
 pub const MAX_INPUTS_PER_SCENE: u32 = 256;
 /// Total `(source, band)` bindings across all scenes of one mosaic.

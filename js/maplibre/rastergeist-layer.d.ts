@@ -9,7 +9,7 @@
 // renderer live in `rastergeist/maplibre/internals` (`./internals.d.ts`).
 
 import type {
-  RastergeistClientOptions, Capabilities, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
+  RastergeistClientOptions, Capabilities, CompositeSpec, InspectSeriesOptions, SeriesResult, DoneMessage, ExactReadout, FormulaEnv, GpuReadout, MosaicScene, PagedNativeOptions, ProgressMessage, StyledMessage, ViewMessage,
   ViewportSketch as CoreViewportSketch,
 } from "../rastergeist.js";
 
@@ -89,6 +89,7 @@ export interface UploadBudget {
 }
 
 export interface SourceSpec {
+  composite?: CompositeSpec;
   /** Scalar or RGB mosaic scenes in bottom-to-top painter order. */
   scenes?: MosaicScene[];
   mosaic?: MosaicScene[];
@@ -350,7 +351,9 @@ export declare class RastergeistLayer {
   // Source
   setUrl(url: string | readonly string[], options?: Omit<SourceSpec, "url" | "urls">): this;
   setSource(source: SourceSpec | string | readonly string[]): this;
-  getSource(): { urls: string[]; formula: string | null; rgb: string[] | null; gamma: number } | null;
+  setComposite(spec: CompositeSpec): this;
+  getComposite(): CompositeSpec;
+  getSource(): { scenes?: MosaicScene[]; urls: string[]; formula: string | null; rgb: string[] | null; gamma: number } | null;
   /**
    * Probe the TIFF headers and resolve the footprint as `[[west, south], [east, north]]`. Rejects
    * at once with `error.superseded === true` when a newer plan or probe replaces it.
@@ -374,6 +377,7 @@ export declare class RastergeistLayer {
   getStyle(): LayerStyle;
 
   // Queries
+  inspectSeries(lngLat: LngLatLike, scenes: MosaicScene[], opts?: Omit<InspectSeriesOptions,"scenes">): Promise<SeriesResult>;
   inspect(lngLat: LngLatLike, options?: { timeoutMs?: number }): Promise<InspectResult | null>;
   inspectRendered(lngLat: LngLatLike): InspectResult | null;
   getTelemetry(): RastergeistTelemetry;

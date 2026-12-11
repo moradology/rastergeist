@@ -750,7 +750,10 @@ fn run_scenario_with(
             Action::Idle => assert!(link.step_one(&mut engine).unwrap(), "deadlock in {name}"),
             Action::ProvisionalStretch { .. } | Action::Yield => continue,
             Action::Failed { err, .. } => panic!("{name}: {err}"),
-            Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+            Action::SeriesSample { .. }
+            | Action::Emit { .. }
+            | Action::GpuLayer(_)
+            | Action::NativeBandStrip { .. } => {
                 unreachable!()
             }
         }

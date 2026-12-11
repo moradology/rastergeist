@@ -738,7 +738,10 @@ fn run(
                 Action::Idle => assert!(link.step_one(engine).unwrap(), "deadlock"),
                 Action::ProvisionalStretch { .. } | Action::Yield => continue,
                 Action::Failed { err, .. } => panic!("mosaic bench: {err}"),
-                Action::Emit { .. } | Action::GpuLayer(_) | Action::NativeBandStrip { .. } => {
+                Action::SeriesSample { .. }
+                | Action::Emit { .. }
+                | Action::GpuLayer(_)
+                | Action::NativeBandStrip { .. } => {
                     unreachable!()
                 }
             }

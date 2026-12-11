@@ -18,7 +18,10 @@
 //!                 | token:u64 | len:u64
 //!   NativeView  : len:u64
 //!   ResidentAnalytics : tile,first_row,rows,width:u32
-//!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n] (+pad)
+//!   SeriesSample: 1:u32 flags:u32 fields:[f64;8]
+//!   Done        : counters:[u64;8] resolved_ifd:u32 n_bins:u32 bins:[u32;n]
+//!                 | decode_paths:[u32;3] | optional series | pad
+//!   series      : count:u32 flags:u32 records:[[f64;8];count]
 //!   Failed / GridMismatch : msg_len:u32 msg:[u8] (+pad)
 //! ```
 //!
@@ -31,6 +34,7 @@ use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
+    SeriesSample,
     ProvisionalStretch,
     Idle,
     Fetch,
@@ -56,6 +60,7 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
+            Self::SeriesSample => 20,
             Self::ProvisionalStretch => 19,
             Self::Idle => 0,
             Self::Fetch => 1,
@@ -78,6 +83,7 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
+            20 => Self::SeriesSample,
             19 => Self::ProvisionalStretch,
             0 => Self::Idle,
             1 => Self::Fetch,
@@ -103,6 +109,8 @@ impl PollTag {
 /// Completion counters in compact form (full stats stay in the run's `RunRecord`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DoneSummary {
+    /// IEEE 754 words of each eight-field sample, in submitted scene order.
+    pub series: Option<Vec<[u64; 8]>>,
     pub counters: [u64; 8],
     pub decode_paths: [u32; 3],
     pub resolved_ifd: u32,
@@ -112,6 +120,7 @@ pub struct DoneSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
+    SeriesSample([u64; 8]),
     ProvisionalStretch {
         p02: f32,
         p98: f32,
@@ -303,6 +312,7 @@ impl PollRecord {
     fn payload_len(&self) -> usize {
         pad8(match &self.payload {
             Payload::ProvisionalStretch { .. } => 8,
+            Payload::SeriesSample(_) => 72,
             Payload::None => 0,
             Payload::DecodeFetch { .. } => 24,
             Payload::ExternalDecode { .. } | Payload::ExtendDecode { .. } => 32,
@@ -312,7 +322,9 @@ impl PollRecord {
             Payload::PageAnalytics { .. } => 32,
             Payload::Emit { .. } => 40,
             Payload::NativeStrip { .. } => 56,
-            Payload::Done(d) => 64 + 8 + 12 + 4 * d.histogram.len(),
+            Payload::Done(d) => {
+                84 + 4 * d.histogram.len() + d.series.as_ref().map_or(0, |v| 8 + 64 * v.len())
+            }
             Payload::Failed { message } => 4 + message.len(),
         })
     }
@@ -339,6 +351,13 @@ impl PollRecord {
             Payload::ProvisionalStretch { p02, p98 } => {
                 w.u32(p02.to_bits());
                 w.u32(p98.to_bits());
+            }
+            Payload::SeriesSample(sample) => {
+                w.u32(1);
+                w.u32(0);
+                for word in sample {
+                    w.u64(*word);
+                }
             }
             Payload::None => {}
             Payload::Fetch {
@@ -449,6 +468,15 @@ impl PollRecord {
                 for count in d.decode_paths {
                     w.u32(count);
                 }
+                if let Some(samples) = &d.series {
+                    w.u32(samples.len() as u32);
+                    w.u32(0);
+                    for sample in samples {
+                        for word in sample {
+                            w.u64(*word);
+                        }
+                    }
+                }
             }
             Payload::Failed { message } => {
                 w.u32(message.len() as u32);
@@ -481,6 +509,16 @@ impl PollRecord {
                 p02: f32::from_bits(r.u32()?),
                 p98: f32::from_bits(r.u32()?),
             },
+            PollTag::SeriesSample => {
+                if r.u32()? != 1 || r.u32()? != 0 {
+                    return Err(WireError::BadPayload);
+                }
+                let mut sample = [0; 8];
+                for v in &mut sample {
+                    *v = r.u64()?;
+                }
+                Payload::SeriesSample(sample)
+            }
             PollTag::Idle | PollTag::Yield => Payload::None,
             PollTag::Fetch => {
                 let (id, offset, len) = (r.u64()?, r.u64()?, r.u64()?);
@@ -567,11 +605,30 @@ impl PollRecord {
                 for _ in 0..n {
                     histogram.push(r.u32()?);
                 }
+                let decode_paths = [r.u32()?, r.u32()?, r.u32()?];
+                let series = if body.len() - r.at >= 8 {
+                    let n = r.u32()?;
+                    if n > crate::MAX_SERIES_SCENES || r.u32()? != 0 {
+                        return Err(WireError::BadPayload);
+                    }
+                    let mut samples = Vec::with_capacity(n as usize);
+                    for _ in 0..n {
+                        let mut sample = [0; 8];
+                        for word in &mut sample {
+                            *word = r.u64()?;
+                        }
+                        samples.push(sample);
+                    }
+                    Some(samples)
+                } else {
+                    None
+                };
                 Payload::Done(DoneSummary {
+                    series,
                     counters,
                     resolved_ifd,
                     histogram,
-                    decode_paths: [r.u32()?, r.u32()?, r.u32()?],
+                    decode_paths,
                 })
             }
             PollTag::Failed | PollTag::GridMismatch => {

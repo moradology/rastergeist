@@ -28,10 +28,10 @@ const NATIVE_TYPES = ["nativeTiles3857", "nativeMosaic3857"];
 
 // Normalize `scenes` (bottom first): each is { url, band?, revision?, bounds3857? } or
 // { inputs: [{ url, band?, revision? }], bounds3857? }. Scalar expressions only.
-function mosaicScenes(msg) {
+function mosaicScenes(msg, maxScenes = limits.maxScenes) {
   const scenes = msg.scenes;
-  if (!Array.isArray(scenes) || !scenes.length || scenes.length > limits.maxScenes) {
-    throw Error(`nativeMosaic3857 needs 1..${limits.maxScenes} scenes`);
+  if (!Array.isArray(scenes) || !scenes.length || scenes.length > maxScenes) {
+    throw Error(`stack needs 1..${maxScenes} scenes`);
   }
   const inputs = [], counts = [], envelopes = [];
   for (const scene of scenes) {
@@ -1000,8 +1000,7 @@ function exactAt(x, y) {
   const packed = r[9];
   const mosaic = replayToken?.msg.type === "nativeMosaic3857";
   return {
-    // Painter index of the mosaic scene that answered (topmost valid, else topmost covering).
-    ...(mosaic ? { scene: hit.scene } : {}),
+    ...(mosaic && hit.scene !== 0xffffffff ? { scene: hit.scene } : {}),
     kind: rgb ? "rgb" : "scalar",
     valid: r[0] === 1,
     value: r[1],
@@ -1027,25 +1026,100 @@ function inspectAt(x, y) {
   return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
 }
 
-// Header-only probe: parse each source's TIFF header (no pixel blocks) and report its
-// EPSG:3857 footprint. Like any submission this supersedes the active render.
+// A BAND node stores its input slot and two literal f32 calibration coefficients.
+function scenePrograms(ir, scenes) {
+  if (!ir || !scenes?.some(s => s.inputs?.some(i => i.scale != null || i.addOffset != null))) return [];
+  // Operand lengths of the SSA tags in expr.js, excluding the one-byte tag.
+  const sizes = [9, 4, 4, 4, 4, 4, 2, 2, 2, 10, 4, 4, 6, 4, 2];
+  let changed = false;
+  const programs = scenes.map(scene => {
+    const bytes = Uint8Array.from(ir), view = new DataView(bytes.buffer);
+    const nodes = view.getUint16(0, true);
+    let at = 2;
+    for (let i = 0; i < nodes; i++) {
+      const tag = view.getUint8(at++);
+      if (sizes[tag] === undefined || at + sizes[tag] > bytes.length) throw Error("Invalid expression IR");
+      if (tag === 0) {
+        const input = scene.inputs[bytes[at]];
+        for (const [offset, coefficient] of [[at + 1, input?.scale], [at + 5, input?.addOffset]]) {
+          if (coefficient == null) continue;
+          if (!Number.isFinite(coefficient)) throw Error("Invalid scene calibration");
+          if (!Object.is(view.getFloat32(offset, true), Math.fround(coefficient))) {
+            view.setFloat32(offset, coefficient, true);
+            changed = true;
+          }
+        }
+      }
+      at += sizes[tag];
+    }
+    return bytes;
+  });
+  return changed ? programs : [];
+}
+// Header probes and fetching point drills share the same cancellable network pump.
 async function probe(msg) {
-  const fail = (message) => self.postMessage({ type: "probeError", seq: msg.seq, message });
+  const series = msg.type === "inspectSeries";
+  const started = performance.now();
+  const ready = new Set();
+  const fail = (message) => self.postMessage({ type: series ? "seriesError" : "probeError", seq: msg.seq, message });
   try {
     if (!wasm) await ensureWasm();
     if (contextOf().name !== "active") throw Error("WebGL context lost");
-    const sources = msg.sources;
-    if (!Array.isArray(sources) || !sources.length || sources.length > limits.maxProbeSources) {
+    const previous = replayToken?.msg;
+    const scenes = msg.scenes ?? previous?.scenes ?? (previous?.inputs || previous?.sources ?
+      [{inputs: previous.inputs ?? previous.sources.map(url => ({url}))}] : null);
+    const stack = series && scenes ? mosaicScenes({
+      scenes,
+      sourceRevision: msg.sourceRevision ?? (!msg.scenes ? previous?.sourceRevision : undefined),
+    }, 1024) : null;
+    const sources = series ? stack?.inputs.map(i => i.url) ?? [] : msg.sources;
+    if (!series && (!Array.isArray(sources) || !sources.length || sources.length > limits.maxProbeSources)) {
       throw Error(`probe needs 1..${limits.maxProbeSources} source URLs`);
     }
+    const srcIds = sources.map((url,i) => resolveSource(url,stack?.inputs[i].revision ?? msg.sourceRevision));
+    const args = stack ? {bindings:srcIds.flatMap((id,i) => [id,stack.inputs[i].band]),
+      counts:stack.counts,nScenes:stack.counts.length,x:msg.x,y:msg.y,level:msg.level,
+      ir:msg.irBytes ?? previous?.irBytes} : null;
+    if (args) args.sceneValues = scenePrograms(args.ir, scenes);
+    const label = sample => {
+      const scene = scenes?.[sample.scene];
+      return {...sample, ...(scene?.id != null ? {id:scene.id}:{}), ...(scene?.datetime != null ? {datetime:scene.datetime}:{})};
+    };
+    const publish = sample => {
+      if (ready.has(sample.scene)) return;
+      ready.add(sample.scene);
+      self.postMessage({type:"seriesSample",seq:msg.seq,sample:label(sample)});
+    };
+    let fromCache = 0;
+    const done = (samples,bytesFetched,httpGets) => {
+      samples.forEach(publish);
+      self.postMessage({type:"inspectedSeries",seq:msg.seq,result:{x:msg.x,y:msg.y,samples:samples.map(label),
+        bytesFetched,httpGets,fromCache,ms:performance.now()-started}});
+    };
+    if (series) {
+      const warm = abi.inspectSeries(msg.x, msg.y, msg.level, args);
+      for (const sample of warm) {
+        if (!["not-resident","error"].includes(sample.status)) publish(sample);
+        if (["ok","nodata"].includes(sample.status)) fromCache++;
+      }
+      if (!msg.fetch || (warm.length && ready.size === warm.length)) return done(warm,0,0);
+      if (!args) throw Error("No active stack; supply scenes for a fetching series");
+    }
     retire("settle");
-    const srcIds = sources.map((url) => resolveSource(url, msg.sourceRevision));
     sources.forEach((url, i) => configureTransport(url, srcIds[i]));
     // The probe replaces the engine's render: no render qid is accurate until the next submit.
     submittedQid = 0;
-    const run = current = new Run("probe", abi.submit("probe", { sources: srcIds }), "planning", { manifests: false });
-    let httpGets = 0, bytesMeta = 0;
+    const qid = series ? abi.submit("pointSeries",args,{sceneValues:args.sceneValues}) : abi.submit("probe",{sources:srcIds});
+    const run = current = new Run(series ? "render" : "probe", qid, "planning", { manifests: false });
+    run.series = series;
+    if (series) self.postMessage({type:"seriesStarted",seq:msg.seq});
+    let completed = [], httpGets = 0, bytesMeta = 0;
     run.onEnd = (state) => {
+      if (series) {
+        if (state === "done") done(completed,bytesMeta,httpGets);
+        else fail(run.error ?? (run.message || `Series ${state}`));
+        return;
+      }
       if (state === "done") {
         // [min_x, min_y, max_x, max_y, width, height] per source, or null without usable georeferencing.
         const bounds = srcIds.map((id) => abi.sourceBounds(id));
@@ -1068,7 +1142,10 @@ async function probe(msg) {
             httpGets++;
             totals.httpGets++;
             void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true);
+          } else if (code === POLL.seriesSample && series) {
+            publish(rec.sample);
           } else if (code === 3) {
+            if (series) completed = rec.series;
             run.to("done");
             break;
           } else if (code === 4) {
@@ -1079,6 +1156,8 @@ async function probe(msg) {
           } else if (code === POLL.externalDecode) {
             void externalDecode(rec);
           } else if (code === POLL.decodeFetch) {
+            httpGets++;
+            totals.httpGets++;
             decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),measure:true,...fetchTimeouts});
           } else if (code === 5) {
             decodePool.cancel(rec.fetchId);
@@ -1119,6 +1198,14 @@ async function probe(msg) {
 // `filterUpgrade`: sample nearest until the replacement's filter donors are ready.
 // `resubmit`: `msg` re-sends the host's last submit, so the camera moved since it survives.
 async function submit(msg, { camera = null, filterUpgrade = false, resubmit = false } = {}) {
+  if (msg.type === "nativeMosaic3857" && !msg.rgbIrBytes && !msg.sceneValues) {
+    // Calibrated first-valid uses the same derived-layer display as a constant-key argmax.
+    const sceneValues = scenePrograms(msg.irBytes, msg.scenes);
+    const sceneKeys = scenePrograms(msg.composite?.keyIr, msg.scenes);
+    if (sceneValues.length || sceneKeys.length) {
+      msg = {...msg, composite: msg.composite ?? {op: 0}, sceneValues, sceneKeys};
+    }
+  }
   if (resubmit && replayToken) {
     // A replay of the current submit keeps its epoch (and its token, if nothing changed).
     if (replayToken.msg !== msg) replayToken = Object.freeze({ msg, epoch: replayToken.epoch });
@@ -1502,6 +1589,10 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "cancelled", cleared: Boolean(msg.clear) });
     return;
   }
+  if (msg.type === "cancelSeries") {
+    if (current.live && current.series && current.seq === msg.seq) retire("abort");
+    return;
+  }
   if (msg.type === "cancelProbe") {
     // A timed-out probe may already have been superseded; never abort anything else.
     if (current.live && current.kind === "probe" && current.seq === msg.seq) retire("abort");
@@ -1556,6 +1647,7 @@ self.onmessage = async (ev) => {
       }
     }
     reply(true, drawn);
+    if (replayToken.msg.composite) return;
     // Nearest and continuous select different mip intervals. Keep the current
     // pages while Rust plans any newly needed pages for the same viewport.
     const mosaic = replayToken.msg.type === "nativeMosaic3857";
@@ -1583,7 +1675,7 @@ self.onmessage = async (ev) => {
     self.postMessage({ type: "inspected", seq: msg.seq, x: msg.x, y: msg.y, ...inspectAt(msg.x, msg.y) });
     return;
   }
-  if (msg.type === "probe") {
+  if (msg.type === "probe" || msg.type === "inspectSeries") {
     await probe(msg);
     return;
   }
@@ -1818,7 +1910,11 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     const exprKey = isRgb
       ? `rgb/${vmin}/${vmax}/${gamma}/${rgbIrBytes.map((b) => b.join(",")).join("|")}`
       : irBytes.join(",");
-    if (mosaic) {
+    if (msg.composite) {
+      display.touch();
+      native.layer(`composite/${bindings.join(",")}/${mosaic.counts.join(",")}`, exprKey + "/" + JSON.stringify(msg.composite), false);
+      native.setScenes(null);
+    } else if (mosaic) {
       // Mosaic tiles are keyed by their scene's bindings, so scene edits keep residency.
       display.touch();
       native.layer("mosaic", exprKey, isRgb);
@@ -1848,7 +1944,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // executes. The planner's budget is that same cap less the fixed bytes: no safety factor,
     // no retry. A mosaic also reserves its coverage floor at the planned camera, so its tiles
     // always leave room to draw them at that floor.
-    const claimBytes = relay && mosaic?.counts.length >= 2 && msg.claimSize ? msg.claimSize[0] * msg.claimSize[1] * 8 : 0;
+    const claimBytes = relay && !msg.composite && mosaic?.counts.length >= 2 && msg.claimSize ? msg.claimSize[0] * msg.claimSize[1] * 8 : 0;
     if (claimBytes + RENDERER_BYTES >= byteCap) return fallback(msg, "GPU budget cannot fit the private mosaic claim target", { camera, claimTarget: "budget-exceeded" });
     abi.setNativeGpuBudget(Math.max(1, byteCap - RENDERER_BYTES - Math.max(8, claimBytes)));
     // Leave room for the next target during planning. The current target is
@@ -1929,10 +2025,12 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     // mosaic samples nearest.
     const histogram = { min: vmin, max: vmax, bins: 32 };
     if (mosaic) {
-      qid = abi.submit("nativeMosaic", {
+      qid = abi.submit(msg.composite ? "composite" : "nativeMosaic", {
+        ...msg.composite,
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
-      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !relay, lutOpaque: native.lutOpaque !== false });
+      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !relay, lutOpaque: native.lutOpaque !== false,
+        sceneValues: msg.sceneValues, sceneKeys: msg.sceneKeys });
       if (filterUpgrade) updateStyle({...style(),resample:0});
     } else if (nativeMode) {
       qid = abi.submit("nativeCamera", {
@@ -1959,7 +2057,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 
   submittedQid = qid;
   const run = current = new Run("render", qid, "planning", { manifests: nativeMode });
-  if (mosaic) {
+  if (mosaic && !msg.composite) {
     run.filter = filterUpgrade ? "upgrading" : native.bilinear ? "exact" : "nearestPending";
     run.onEnd = state => {
       if (filterUpgrade && state !== "superseded" && native && surface.name === "active") {
@@ -2105,6 +2203,26 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           const words = native.pool.readRect(group, ifd, x, y + first, width, rows);
           abi.supplyResidentAnalytics(rec.query, tile, first, words);
         });
+      } else if (code === POLL.emit && msg.composite) {
+        try {
+          if (!run.viewed) {
+            // Viewport reductions publish patch rectangles directly. The first patch establishes
+            // one derived R32UI texture that will also receive subsequent style changes.
+            dropAllTiles("viewport composite");
+            native.beginViewportComposite(bounds,width,height);
+            syncFixedGpuBytes();
+            run.manifests = false;
+            run.to("streaming",{view:rec.query});
+            self.postMessage({type:"nativeView",qid:rec.query,viewportId:msg.viewportId,rowStreaming:false,proof:liveCounters()});
+          }
+          const ptr = abi.fragmentPtr(rec.token);
+          native.uploadCompositePatch(rec.rect,new Uint32Array(memory.buffer,ptr,rec.len / 4));
+          stripBytes += rec.len;
+          fragsEmitted++;
+          firstEmitMs ??= performance.now() - t0;
+          display.touch();
+          requestDraw();
+        } finally {abi.releaseFrag(rec.token);}
       } else if (code === 2) {
         // Screen Patches publish no manifest: their first fragment starts streaming.
         if (run.state === "planning" && !run.manifests) run.to("streaming");

@@ -17,7 +17,14 @@ pub use rg_mesh::{
     plan_native_view_with_budget, plan_native_view_with_residency, plan_paged_scene,
     plan_paged_scene_with_masks, plan_scene_mesh,
 };
+mod composite;
+pub use composite::{
+    AccId, AccRead, AccumulatorSpec, CompositeGrid, FoldOrder, LoopOrder, composite_cell_pixels,
+    composite_cells, count_mask_block, mask_block_key,
+};
 mod native;
+mod point_series;
+pub use point_series::{SeriesLevel, SeriesSlot};
 pub mod prune;
 pub use prune::{BlockStats, ProvisionalStretch, PruneReport};
 mod wanted;
@@ -128,6 +135,18 @@ pub enum UnitKind {
     },
     /// Reprojected: resample one source window per input.
     Warped(Vec<UnitInputWarp>),
+    Accumulate {
+        acc: AccId,
+        read: AccRead,
+    },
+    /// Dependency ranges address this unit's flat dependency vector, preserving scene-local slots.
+    Fused {
+        acc: AccId,
+        reads: Vec<(rg_core::SceneIndex, AccRead, std::ops::Range<usize>)>,
+    },
+    Finalize {
+        acc: AccId,
+    },
     /// The expression is proven uniform. Keep the original output and analytics routing.
     Fill {
         fill: rg_expr::Prune,
@@ -135,9 +154,21 @@ pub enum UnitKind {
     },
 }
 
+impl UnitKind {
+    pub fn acc_id(&self) -> Option<AccId> {
+        match self {
+            Self::Accumulate { acc, .. } | Self::Fused { acc, .. } | Self::Finalize { acc } => {
+                Some(*acc)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One schedulable output rectangle.
 #[derive(Debug, Clone)]
 pub struct PlannedUnit {
+    pub scene: rg_core::SceneIndex,
     pub id: UnitId,
     /// Position in the static execution order `π`.
     pub order_idx: usize,
@@ -181,7 +212,7 @@ impl PlannedUnit {
         } = self.kind
         {
             self.output_rect.area() as usize * sample_type.bytes_per_sample()
-        } else if self.histogram_only() {
+        } else if self.histogram_only() || matches!(self.kind, UnitKind::Accumulate { .. }) {
             0
         } else {
             self.output_rect.area() as usize * format.bytes_per_pixel()
@@ -220,6 +251,8 @@ pub struct PlannedBlock {
 /// Offline Belady's MIN simulation report computed *before* fetching a single byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinSimReport {
+    pub peak_accumulator_bytes: usize,
+    pub loop_order: LoopOrder,
     pub pruned: PruneReport,
     pub unique_blocks: usize,
     pub total_compressed_bytes: u64,
@@ -307,11 +340,17 @@ pub enum PlanKind {
     Native,
     /// Warped units; the context enables on-the-fly coordinate grid evaluation in `rg-exec`.
     Reprojected(ReprojPlanMeta),
+    Composite {
+        warps: Vec<ReprojPlanMeta>,
+        resolved: Vec<Vec<ResolvedBinding>>,
+    },
 }
 
 /// Static bipartite execution plan (`blocks <-> units`) with exact liveness.
 #[derive(Debug, Clone)]
 pub struct Plan {
+    pub accumulators: Vec<AccumulatorSpec>,
+    pub order: LoopOrder,
     pub window: Rect,
     pub units: Vec<PlannedUnit>,
     pub blocks: BTreeMap<BlockKey, PlannedBlock>,
@@ -589,6 +628,7 @@ impl PlanBuilder {
     ) -> Result<(), PlanError> {
         let order_idx = self.units.len();
         let unit = PlannedUnit {
+            scene: rg_core::SceneIndex(0),
             id: UnitId(order_idx as u32),
             order_idx,
             output_rect,
@@ -609,6 +649,8 @@ impl PlanBuilder {
 
     fn finish(self, window: Rect, kind: PlanKind) -> Plan {
         Plan {
+            accumulators: Vec::new(),
+            order: LoopOrder::PainterRoundRobin,
             window,
             units: self.units,
             blocks: self.blocks,
@@ -745,6 +787,17 @@ impl Plan {
         format: PixelFormat,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
+        Self::build_reprojected_internal(sources, inputs, target, format, arena_budget, false)
+    }
+
+    fn build_reprojected_internal(
+        sources: &BTreeMap<SourceId, CogIndex>,
+        inputs: &[InputBinding],
+        target: &ReprojTarget,
+        format: PixelFormat,
+        arena_budget: usize,
+        composite: bool,
+    ) -> Result<Self, PlanError> {
         if inputs.is_empty() {
             return Err(PlanError::NoInputs);
         }
@@ -805,6 +858,7 @@ impl Plan {
                     patch,
                     format,
                     arena_budget,
+                    composite,
                 ) {
                     Ok(plan) => return Ok(plan),
                     Err(e @ PlanError::BudgetInfeasible { .. }) => {
@@ -846,6 +900,7 @@ impl Plan {
         patch: u32,
         format: PixelFormat,
         arena_budget: usize,
+        composite: bool,
     ) -> Result<Self, PlanError> {
         let halo = target.resample_halo;
         let meta = ReprojPlanMeta {
@@ -862,7 +917,15 @@ impl Plan {
         let mut plan = PlanBuilder::default();
 
         // Reusable scratch u/v buffers for bounds discovery (never stored on PlannedUnit!).
-        let max_px = (patch as usize) * (patch as usize);
+        let largest = Rect::new(0, 0, target.width.min(patch), target.height.min(patch));
+        let max_px = if composite {
+            composite_cell_pixels(largest)
+        } else {
+            usize::try_from(largest.area()).map_err(|_| PlanError::BudgetInfeasible {
+                needed: usize::MAX,
+                budget: arena_budget,
+            })?
+        };
         let mut u_scratch = vec![f32::NAN; max_px];
         let mut v_scratch = vec![f32::NAN; max_px];
 
@@ -873,8 +936,8 @@ impl Plan {
             for px in 0..px_count {
                 let x0 = px * patch;
                 let y0 = py * patch;
-                let x1 = (x0 + patch).min(target.width);
-                let y1 = (y0 + patch).min(target.height);
+                let x1 = x0.saturating_add(patch).min(target.width);
+                let y1 = y0.saturating_add(patch).min(target.height);
                 let out_rect = Rect::new(x0, y0, x1, y1);
                 let uw = out_rect.width() as usize;
                 let uh = out_rect.height() as usize;
@@ -885,13 +948,33 @@ impl Plan {
                     let ifd_idx = resolved_ifds[inp_idx];
                     let cog = &sources[&binding.source];
                     let ifd = &cog.ifds[ifd_idx as usize];
-                    let (bounds, _) = meta.fill_patch(
-                        inp_idx,
-                        out_rect,
-                        [0, 0],
-                        &mut u_scratch[..uw * uh],
-                        &mut v_scratch[..uw * uh],
-                    );
+                    let bounds = if composite {
+                        let mut bounds = Rect::new(ifd.width, ifd.height, 0, 0);
+                        for cell in composite_cells(out_rect) {
+                            let len = cell.area() as usize;
+                            let (b, _) = meta.fill_patch(
+                                inp_idx,
+                                cell,
+                                [0, 0],
+                                &mut u_scratch[..len],
+                                &mut v_scratch[..len],
+                            );
+                            bounds.x0 = bounds.x0.min(b.x0);
+                            bounds.y0 = bounds.y0.min(b.y0);
+                            bounds.x1 = bounds.x1.max(b.x1);
+                            bounds.y1 = bounds.y1.max(b.y1);
+                        }
+                        bounds
+                    } else {
+                        meta.fill_patch(
+                            inp_idx,
+                            out_rect,
+                            [0, 0],
+                            &mut u_scratch[..uw * uh],
+                            &mut v_scratch[..uw * uh],
+                        )
+                        .0
+                    };
                     let band_offset = match ifd.planar_config {
                         PlanarConfig::Chunky => binding.band,
                         PlanarConfig::Planar => 0,
@@ -982,6 +1065,9 @@ impl Plan {
     /// Offline Belady's MIN simulation over `π`: predicts exact peak decoded bytes and refetches
     /// before issuing a single network request.
     pub fn simulate_min(&self, budget_bytes: usize) -> Result<MinSimReport, PlanError> {
+        if matches!(self.kind, PlanKind::Composite { .. }) {
+            return self.simulate_composite(budget_bytes);
+        }
         let overflow = || PlanError::BudgetInfeasible {
             needed: usize::MAX,
             budget: budget_bytes,
@@ -1034,6 +1120,8 @@ impl Plan {
         let total_compressed_bytes = self.blocks.values().map(|b| b.compressed_len as u64).sum();
 
         Ok(MinSimReport {
+            loop_order: self.order,
+            peak_accumulator_bytes: 0,
             pruned: PruneReport::default(),
             unique_blocks: self.blocks.len(),
             total_compressed_bytes,

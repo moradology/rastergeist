@@ -153,6 +153,11 @@ pub struct BlockSpec {
 }
 
 impl BlockSpec {
+    /// Packed, MSB-first TIFF internal mask. The consumer sees a normalized byte per texel.
+    pub fn packed_mask(self) -> bool {
+        self.photometric == 4 && self.sample_type == SampleType::Uint1
+    }
+
     pub fn from_ifd(ifd: &IfdMeta, block_idx: u32, nodata: Option<f64>) -> Self {
         let samples_per_block = match ifd.planar_config {
             PlanarConfig::Chunky => ifd.samples_per_pixel,

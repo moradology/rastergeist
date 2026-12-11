@@ -21,7 +21,7 @@
 
 import { Abi } from "../host/abi.js";
 import { DecodeWorkerBridge } from "../host/decode_pool.js";
-import { lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
+import { compositeOptions, seriesRequest, lonLatTo3857, mercator3857ToLonLat, normalizeResample } from "../rastergeist.js";
 import { GpuLedger, NativeRenderer } from "../host/gl_native.js";
 import {
   CAP, COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET, GLStateGuard, MAX_LAT, RGB_DEFAULT_RANGE,
@@ -144,6 +144,9 @@ export class RastergeistLayer {
     this._showMesh = Boolean(o.showMesh);
     this._resetRuntime();
     if (o.url || o.urls || o.sources || o.scenes || o.mosaic) this._source = normalizeSource(o);
+    this._composite = o.composite ?? "first-valid";
+    const {op} = compositeOptions(this._composite, this._source?.env);
+    if (op && (!this._source?.scenes || this._source.rgb)) throw new TypeError("A composite requires a scalar mosaic");
   }
 
   _resetRuntime() {
@@ -335,6 +338,9 @@ export class RastergeistLayer {
     // Validate the whole candidate (source, colormap, filter, range) into locals first: a throw
     // leaves the layer exactly as it was.
     const next = normalizeSource(source);
+    const spec = source?.composite ?? (next.scenes ? this._composite : "first-valid");
+    const {op} = compositeOptions(spec,next.env);
+    if (op && (!next.scenes || next.rgb)) throw new TypeError("A composite requires a scalar mosaic");
     const wasRgb = Boolean(this._source?.rgb);
     let colormap = null, resample = null, range = null;
     if (source && typeof source === "object") {
@@ -355,6 +361,7 @@ export class RastergeistLayer {
     const old = this._source;
     const reuseBands = this._renderer?.gpuLayer && old &&
       JSON.stringify(old.scenes ?? old.urls) === JSON.stringify(next.scenes ?? next.urls);
+    this._composite = spec;
     this._source = next;
     this._claimBudgetExceeded = false;
     this._sourceRev++;
@@ -392,7 +399,17 @@ export class RastergeistLayer {
     return m.viewportId === this._viewportId && this._planRev === this._sourceRev;
   }
 
+  /** Replace the per-pixel reduction and replan the current stack. */
+  setComposite(spec) {
+    const s = this._source;
+    if (!s?.scenes) throw new TypeError("setComposite requires a mosaic source");
+    return this.setSource({scenes:s.scenes,formula:s.formula,env:s.env,rgb:s.rgb,gamma:s.gamma,composite:spec});
+  }
+
+  getComposite() { return structuredClone(this._composite); }
+
   /** Current source (normalized URLs and expression). */
+
   getSource() {
     const s = this._source;
     return s && { ...(s.scenes ? {scenes: structuredClone(s.scenes)} : {}), urls: [...s.urls], formula: s.rgb ? null : s.formula, rgb: s.rgb ? [...s.rgb] : null, gamma: s.gamma };
@@ -486,6 +503,16 @@ export class RastergeistLayer {
    * being drawn (`source: "gpu"`) and the engine's exact readout from its warm cache (`exact`);
    * `null` where nothing is loaded. Never fetches.
    */
+  async inspectSeries(lngLat, scenes, opts = {}) {
+    const point = toLngLat(lngLat);
+    if (!point || Math.abs(point[1]) > MAX_LAT) throw new RangeError("Expected longitude and Mercator latitude");
+    const [x,y] = lonLatTo3857(...point);
+    const msg = seriesRequest(x,y,{...opts,scenes},this._source?.irBytes);
+    const reply = await this._request(msg,opts.timeoutMs ?? 20000,opts.onSample);
+    if (!reply?.result) throw new Error(reply?.message ?? "Series request did not complete");
+    return reply.result;
+  }
+
   async inspect(lngLat, { timeoutMs = 2000 } = {}) {
     const ll = toLngLat(lngLat);
     if (!ll) throw new TypeError("inspect() takes { lng, lat } or [lng, lat]");
@@ -878,7 +905,7 @@ export class RastergeistLayer {
   _lookup(x, y) {
     const r = this._renderer;
     if (!r || this._lost) return null;
-    if (!r.pagedView) return r.lookup(x, y);
+    if (!r.pagedView && !r.viewportComposite) return r.lookup(x, y);
     if (r.gpuLayer) return r.lookup(x, y);
     // The evaluated scalar path reads the texture through the read framebuffer.
     return this._guard.run(() => {
@@ -924,6 +951,7 @@ export class RastergeistLayer {
       type: s.scenes ? "nativeMosaic3857" : "nativeTiles3857",
       ...(s.scenes ? {scenes:s.scenes,claimSize:[width,height]} : {}),
       sources: s.urls,
+      ...(s.scenes && this._composite !== "first-valid" ? {composite:compositeOptions(this._composite,s.env)} : {}),
       irBytes: s.irBytes,
       bounds: plan.bounds,
       width: plan.width,
@@ -1041,16 +1069,17 @@ export class RastergeistLayer {
     return true;
   }
 
-  _request(msg, timeoutMs) {
+  _request(msg, timeoutMs, onSample) {
     if (!this._worker) return Promise.resolve(null);
     const seq = ++this._seq;
     return new Promise((resolve) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
         if (!this._waiters.delete(seq)) return;
+        if (msg.type === "inspectSeries") this._post({type:"cancelSeries",seq});
         if (msg.type === "probe") this._post({ type: "cancelProbe", seq });
         resolve(null);
       }, timeoutMs) : 0;
-      this._waiters.set(seq, { resolve, timer });
+      this._waiters.set(seq, { resolve, timer, onSample });
       this._post({ ...msg, seq });
     });
   }
@@ -1144,6 +1173,19 @@ export class RastergeistLayer {
         if (t.sketch && m.bins) t.sketch = { ...t.sketch, bins: [...m.bins], rampColors: m.rampColors ?? t.sketch.rampColors };
         this._emit("styled", m);
         break;
+      case "seriesSample": {
+        const waiter = this._waiters.get(m.seq);
+        try { waiter?.onSample?.(m.sample); }
+        catch (error) {
+          this._waiters.delete(m.seq);
+          clearTimeout(waiter.timer);
+          this._post({type:"cancelSeries", seq:m.seq});
+          waiter.resolve({message:String(error)});
+        }
+        return;
+      }
+      case "inspectedSeries":
+      case "seriesError":
       case "inspected":
       case "probed":
       case "probeError": {

@@ -243,3 +243,37 @@ test("typed native strips and scalar/RGB cursor evaluation through WASM", async 
     else assert.ok(uploads > 0 && gets > 0);
   }
 });
+
+test("ABI 4 series streams calibrated acquisitions and returns the same eight fields at Done", t => {
+  const abi = engine(t);
+  const id = abi.resolveSource("https://test/series.tif");
+  const args = {bindings:[id,0,id,0],counts:[1,1],nScenes:2,x:1020.5,y:1980.5,level:0,ir};
+  const sceneValues = [compileFormula("b0",{b0:0}),compileFormula("b0",{b0:{idx:0,scale:2,addOffset:1}})];
+  assert.deepEqual(abi.inspectSeries(args.x,args.y,0,{...args,sceneValues}).map(s=>s.status),["not-resident","not-resident"]);
+  const qid = abi.submit("pointSeries",args,{sceneValues});
+  const received = [];
+  let done, gets=0;
+  const ptr = wasm.rg_alloc(tiff.length);
+  t.after(()=>wasm.rg_free(ptr,tiff.length));
+  for (let i=0;i<1000 && !done;i++) {
+    const r = abi.poll(1000000);
+    assert.ok(r.code >= 0,r.message);
+    if (r.code === POLL.fetch) {
+      const data = tiff.subarray(Number(r.offset),Number(r.offset+r.len));
+      new Uint8Array(wasm.memory.buffer,ptr,data.length).set(data);
+      abi.responseBegin(r.fetchId,206,r.offset);
+      assert.equal(wasm.rg_ingest_bytes(abi.handle,r.fetchId,ptr,data.length),0);
+      abi.fetchEnd(r.fetchId,true);
+      gets++;
+    } else if (r.code === POLL.seriesSample) received.push(r.sample);
+    else if (r.code === POLL.done) done=r;
+  }
+  assert.ok(gets>0);
+  assert.equal(done.query,qid);
+  assert.deepEqual(done.series,received.sort((a,b)=>a.scene-b.scene));
+  const [a,b]=done.series;
+  assert.equal(a.status,"ok");
+  assert.equal(a.raw,b.raw);
+  assert.equal(b.value,(a.value+1)*2);
+  assert.deepEqual(abi.inspectSeries(args.x,args.y,0,{...args,sceneValues}),done.series);
+});

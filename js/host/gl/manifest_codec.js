@@ -18,6 +18,7 @@ export const V4_FLAG_MOSAIC = 1, V4_FLAG_RGBA = 2, V4_FLAG_ROW_STREAMING = 4, V4
 // Applied in this order: (CLEAR_LAYER | DROP_PAGES)? POOL? COMMIT* EVICT* UNMAP* WIN_FREE* WIN* MAP*.
 export const V4_POOL = 1, V4_CLEAR_LAYER = 2, V4_DROP_PAGES = 3, V4_COMMIT = 4, V4_EVICT = 5;
 export const V4_UNMAP = 6, V4_WIN_FREE = 7, V4_WIN = 8, V4_MAP = 9;
+export const V4_FLAG_COMPOSITE = 32;
 export const V4_FLAG_GPU_EXPR = 16, V4_FREE_POOL = 10;
 export const V4_FORMATS = Object.freeze(["R32UI", "RGBA8", "R8UI", "R16UI", "R16I", "R32F"]);
 

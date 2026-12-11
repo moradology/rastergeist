@@ -295,6 +295,11 @@
         </div>
         <div id="statsLine">Waiting for viewport…</div>
       </div>
+      <div class="stats">
+        <div class="stats-hdr">Pixel time series</div>
+        <svg id="seriesPlot" viewBox="0 0 300 54" role="img" aria-label="Expression values by acquisition date" style="display:none;width:100%;height:54px"></svg>
+        <div id="seriesSummary" aria-live="polite">Click a point on the map to sample the scene stack.</div>
+      </div>
       <div class="stack-hdr">
         <span>Scene stack · top first</span>
         <span id="stackSummary">0 scenes</span>
@@ -793,16 +798,77 @@
       void controller.refresh();
     }
 
+    let seriesGeneration = 0;
+    async function inspectTimeline(clientX, clientY) {
+      const mosaic = currentMosaic;
+      if (!mosaic?.scenes.length || !client.ready || frameCleared) return;
+      const generation = ++seriesGeneration;
+      const renderId = client.renderId;
+      const current = () => generation === seriesGeneration && renderId === client.renderId && !frameCleared;
+      const x = cam.cx + (clientX - viewLeft - viewW / 2) * cam.res;
+      const y = cam.cy - (clientY - viewTop - viewH / 2) * cam.res;
+      const plot = $("seriesPlot"), summary = $("seriesSummary");
+      const acquired = mosaic.scenes.map(s => Date.parse(s.datetime));
+      const samples = new Map();
+      const draw = () => {
+        if (!current()) return;
+        const points = [...samples.values()].filter(s => s.valid && Number.isFinite(acquired[s.scene]));
+        points.sort((a, b) => acquired[a.scene] - acquired[b.scene] || a.scene - b.scene);
+        plot.replaceChildren();
+        plot.style.display = points.length ? "block" : "none";
+        if (!points.length) return;
+        const dates = points.map(s => acquired[s.scene]), values = points.map(s => s.value);
+        const first = dates[0], last = dates.at(-1), low = Math.min(...values), high = Math.max(...values);
+        const svg = (name, attrs) => {
+          const e = document.createElementNS("http://www.w3.org/2000/svg", name);
+          for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+          plot.append(e);
+          return e;
+        };
+        const xy = points.map((s, i) => [
+          first === last ? 150 : 4 + 292 * (dates[i] - first) / (last - first),
+          low === high ? 27 : 50 - 46 * (s.value - low) / (high - low),
+        ]);
+        svg("polyline", { points: xy.map(p => p.join(",")).join(" "), fill: "none", stroke: "var(--accent)" });
+        xy.forEach(([cx, cy], i) => {
+          const dot = svg("circle", { cx, cy, r: 2.5, fill: "var(--accent)" });
+          const title = document.createElementNS(dot.namespaceURI, "title");
+          title.textContent = mosaic.scenes[points[i].scene].datetime + " · " + points[i].value.toPrecision(5);
+          dot.append(title);
+        });
+      };
+      plot.style.display = "none";
+      summary.textContent = "Sampling scene stack…";
+      try {
+        const result = await client.inspectSeries(x, y, { onSample(sample) {
+          samples.set(sample.scene, sample);
+          draw();
+        } });
+        if (!current()) return;
+        for (const sample of result.samples) samples.set(sample.scene, sample);
+        draw();
+        const dates = result.samples.filter(s => s.valid && Number.isFinite(acquired[s.scene])).map(s => acquired[s.scene]);
+        const day = t => new Date(t).toISOString().slice(0, 10);
+        const range = dates.length ? day(Math.min(...dates)) + " – " + day(Math.max(...dates)) + " · " : "";
+        summary.textContent = range + result.samples.filter(s => s.valid).length + "/" + result.samples.length +
+          " valid · " + result.httpGets + " GETs · " + fmtBytes(result.bytesFetched) + " · " + Math.round(result.ms) + " ms";
+      } catch (err) {
+        if (current()) summary.textContent = err.message;
+      }
+    }
+
     // Drag-to-pan (primary button only; capture loss ends the drag)
     let activePointerId = null;
     let lastX = 0;
     let lastY = 0;
+    let startX = 0, startY = 0, dragged = false;
     wrap.addEventListener("pointerdown", (e) => {
       if (activePointerId !== null || e.button !== 0) return;
       if (e.target.closest(".hud") || e.target.closest(".zoom-ctrl")) return;
       activePointerId = e.pointerId;
-      lastX = e.clientX;
-      lastY = e.clientY;
+      lastX = startX = e.clientX;
+      lastY = startY = e.clientY;
+      dragged = false;
       wrap.classList.add("dragging");
       try {
         wrap.setPointerCapture(e.pointerId);
@@ -812,6 +878,8 @@
     });
     wrap.addEventListener("pointermove", (e) => {
       if (e.pointerId !== activePointerId) return;
+      if (!dragged && Math.hypot(e.clientX - startX, e.clientY - startY) <= 3) return;
+      dragged = true;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
       if (dx === 0 && dy === 0) return;
@@ -824,7 +892,8 @@
       if (e.pointerId !== activePointerId) return;
       activePointerId = null;
       wrap.classList.remove("dragging");
-      onViewChanged(0); // refresh right after the final camera frame
+      if (dragged) onViewChanged(0); // refresh right after the final camera frame
+      else if (e.type === "pointerup") void inspectTimeline(e.clientX, e.clientY);
     };
     wrap.addEventListener("pointerup", endDrag);
     wrap.addEventListener("pointercancel", endDrag);

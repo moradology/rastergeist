@@ -43,6 +43,7 @@ pub(crate) struct Overflow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    Derived,
     Single,
     Mosaic,
 }
@@ -628,6 +629,11 @@ impl ResidencyLedger {
         dropped
     }
 
+    pub(super) fn reset_derived_layer(&mut self, inputs: &[InputBinding], value: &[Program]) {
+        self.clear_layer();
+        self.select_layer(false, inputs, value, None, false);
+        self.mode = Some(Mode::Derived);
+    }
     fn clear_layer(&mut self) {
         self.generation.0 += 1;
         self.view_query = None;

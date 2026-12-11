@@ -660,7 +660,7 @@ export class SharedTileRenderer extends NativeRenderer {
 
   /** Bytes of an op on the relay wire: what the worker counted and the host acknowledges. */
   static wireBytes(op) {
-    if (op.op === "strip") return op.values.byteLength;
+    if (op.op === "strip" || op.op === "compositePatch") return op.values.byteLength;
     if (op.op === "manifest") return op.bytes.byteLength;
     if (op.op === "style") return op.lut ? op.lut.byteLength : 0;
     return 0;
@@ -673,6 +673,7 @@ export class SharedTileRenderer extends NativeRenderer {
    */
   static cost(op) {
     const wire = SharedTileRenderer.wireBytes(op);
+    if (op.op === "viewportComposite") return op.width * op.height * 4;
     if (op.op !== "manifest") return wire;
     let bytes = wire;
     for (const command of poolCommands(op.bytes)) {
@@ -690,6 +691,8 @@ export class SharedTileRenderer extends NativeRenderer {
       case "style": this.style(op.min, op.max, op.bilinear, op.lut, op.discrete); return;
       // The manifest header's sequence number is checked before anything is applied (strict order).
       case "manifest": this.rawQuery = op.query; this.manifest(op.bytes); return;
+      case "viewportComposite": this.beginViewportComposite(op.bounds,op.width,op.height); return;
+      case "compositePatch": this.uploadCompositePatch(op.rect,op.values); return;
       case "strip": this.upload(op.desc, op.values); return;
       case "clear": this.clear(); return;
       case "resetSequence": this.resetSequence(); return;
@@ -702,6 +705,10 @@ export class SharedTileRenderer extends NativeRenderer {
    * Mosaics claim pixels in a private target before one premultiplied composite.
    */
   drawLayer(frame) {
+    if (this.viewportComposite && !this.stale) {
+      this.drawComposite(frame.u32,frame.center,frame.opacity);
+      return { draws:1,instances:1,scenesDrawn:1,culled:0,copies:new Set([0]),flashing:false };
+    }
     if (!(this.mosaicClaims && this.pagedScenes.length >= 2)) {
       this.releaseClaimTarget();
       return this.drawScenes(frame);

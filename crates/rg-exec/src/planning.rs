@@ -214,6 +214,7 @@ impl Engine {
             return StepOutcome::Failed(PlanError::NativeRendererDisabled);
         }
         let mut native_hist: Option<NativeHistogram> = None;
+        let mut series_slots = Vec::new();
         let mut frontier: Option<MosaicFrontier> = None;
         let mut underlay_units = 0usize;
         let mut manifest = None;
@@ -265,6 +266,7 @@ impl Engine {
                             identity,
                             *analytics,
                             q.output.format == PixelFormat::R32ui && self.cfg.dynamic_coverage,
+                            rg_core::CompositeKind::FirstValid,
                         ) {
                             Ok(planner) => planner,
                             Err(e) => break 'step Err(e),
@@ -294,6 +296,17 @@ impl Engine {
                             .or_else(|| planner.layout())
                             .expect("a fitted mosaic has a layout");
                         self.native_stats.observe_view(&layout.view);
+                        self.last_rendered_levels = scenes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| {
+                                series::at_render_level(
+                                    self.sources.indices(),
+                                    &s.inputs,
+                                    layout.resolved.get(&i).copied(),
+                                )
+                            })
+                            .collect();
                         if paged {
                             let cap = self.residency.cap_or(self.native_gpu_bytes);
                             let display = rg_plan::PageCamera {
@@ -483,6 +496,10 @@ impl Engine {
                     else {
                         return Ok(None);
                     };
+                    if let Some(masks) = &masks {
+                        self.native_stats.exclude_occluded_calls += masks.len() as u64;
+                        q.stats.analytics_scope = Some(AnalyticsScope::TopFootprint);
+                    }
                     if let (Some(mut masks), Some(program)) = (masks, q.program.scalar()) {
                         // Clipping adds its checked projections to the view's count.
                         self.native_stats.proj_points = layout.view.proj_points;
@@ -788,6 +805,11 @@ impl Engine {
                                 view.tiles.iter().cloned().map(|m| (0, m)).collect(),
                             )
                         };
+                        self.last_rendered_levels = vec![series::at_render_level(
+                            self.sources.indices(),
+                            &q.inputs,
+                            Some(view.resolved_ifd),
+                        )];
                         manifest = Some((view.resolved_ifd, Some(blob)));
                         if self.ledger_residency {
                             q.retained_rows = self.residency.resumed().collect();
@@ -982,6 +1004,196 @@ impl Engine {
                 self.arena.budget(),
             )
             .map(Some),
+            Target::Composite {
+                scenes,
+                camera,
+                force_viewport,
+                analytics,
+            } => (|| {
+                let QueryProgram::Composite { op, .. } = &q.program else {
+                    unreachable!()
+                };
+                q.stats.analytics_scope = analytics.then_some(AnalyticsScope::Composite);
+                let stack: Vec<_> = scenes.iter().map(|s| s.inputs.clone()).collect();
+                let primary = stack
+                    .first()
+                    .and_then(|s| s.first())
+                    .ok_or(PlanError::NoInputs)?;
+                let sources = self.sources.indices();
+                let combined: Vec<_> = stack.iter().flatten().copied().collect();
+                let native = if *force_viewport {
+                    None
+                } else {
+                    // Select the common physical level against the whole stack. A
+                    // registration mismatch uses the same viewport warp as a single image.
+                    match rg_plan::plan_paged_scene_with_masks(sources, &combined, *camera, true) {
+                        Ok(result) => Some(result),
+                        Err(PlanError::GridMismatch { .. }) => None,
+                        Err(e) => return Err(e),
+                    }
+                };
+                let grid = if let Some((mut view, mesh)) = native {
+                    let cog = &sources[&primary.source];
+                    self.native_stats.observe_camera_view(&view);
+                    let mut tiles: Vec<_> = view.tiles.iter().map(|m| m.tile).collect();
+                    let mut masks = if *analytics {
+                        view.clip_masks(*camera, cog)?
+                    } else {
+                        Vec::new()
+                    };
+                    let action = if cfg!(target_arch = "wasm32") || self.ledger_residency {
+                        self.residency
+                            .reset_derived_layer(&combined, q.program.programs());
+                        q.residency_gen = self.residency.generation();
+                        let levels: Vec<_> = cog
+                            .ifds
+                            .iter()
+                            .map(|ifd| LevelGeometry {
+                                dims: [ifd.width, ifd.height],
+                                tile: [ifd.tile_width, ifd.tile_height],
+                            })
+                            .collect();
+                        let pages: Vec<_> = tiles
+                            .iter()
+                            .map(|t| PagedTile {
+                                id: t.tile_id,
+                                coord: t.coord(),
+                                rect: t.valid_rect,
+                                root: false,
+                            })
+                            .collect();
+                        let group = self.residency.group(&combined);
+                        let mut pages = self
+                            .residency
+                            .plan_paged_view(
+                                q.id,
+                                self.residency.cap_or(self.native_gpu_bytes),
+                                group,
+                                &pages,
+                                mesh.as_ref(),
+                                None,
+                                &levels,
+                                view.row_streaming,
+                            )
+                            .map_err(|o| PlanError::ResidencyOverflow {
+                                needed: o.needed,
+                                cap: o.cap,
+                            })?;
+                        for t in pages.extra {
+                            tiles.push(NativeTileSpec {
+                                tile_id: t.id,
+                                primary_ifd: t.coord.ifd,
+                                tx: t.coord.tx,
+                                ty: t.coord.ty,
+                                valid_rect: t.rect,
+                            });
+                            if *analytics {
+                                masks.push(ClipMask::Empty);
+                            }
+                        }
+                        pages.manifest[8] |= manifest_v4::FLAG_COMPOSITE as u8;
+                        Action::NativeView(pages.manifest)
+                    } else {
+                        Action::PlannedGeometry(view.tiles.into_iter().map(|m| (0, m)).collect())
+                    };
+                    manifest = Some((view.resolved_ifd, Some(action)));
+                    if *analytics {
+                        native_hist = Some(NativeHistogram::new(
+                            masks,
+                            &tiles,
+                            &mut self.histogram_cache,
+                            None,
+                        ));
+                    }
+                    rg_plan::CompositeGrid::Native { tiles }
+                } else {
+                    let [left, bottom, right, top] = camera.bounds;
+                    camera.intersects(camera.bounds)?;
+                    rg_plan::CompositeGrid::Viewport(ReprojTarget {
+                        dst_crs: CrsModel::Epsg3857,
+                        dst_pixel_to_crs: cogzilla_raster::Affine2D {
+                            a: (right - left) / f64::from(camera.width),
+                            b: 0.,
+                            c: left,
+                            d: 0.,
+                            e: (bottom - top) / f64::from(camera.height),
+                            f: top,
+                        },
+                        width: camera.width,
+                        height: camera.height,
+                        patch_size: 64,
+                        resample_halo: 0,
+                    })
+                };
+                self.composite_viewport =
+                    matches!(&grid, rg_plan::CompositeGrid::Viewport(_)).then_some(*camera);
+                let identity = |p: &Program| matches!(p.insns(),[rg_expr::Insn{op:rg_expr::Op::Band{input_idx:0,scale,add_offset,..},..}] if scale.get()==1. && add_offset.get()==0.);
+                let mask_only = q.program.scalar().is_some_and(identity)
+                    && self.scene_programs.iter().all(identity);
+                let plan = Plan::build_composite_with_validity(
+                    sources,
+                    &stack,
+                    grid,
+                    op.kind(),
+                    self.arena.budget(),
+                    self.cfg.streaming_band_rows,
+                    mask_only,
+                )?;
+                self.composite_mask_only = mask_only && op.kind().mask_only();
+                if let PlanKind::Composite { resolved, .. } = &plan.kind {
+                    self.last_rendered_levels = resolved
+                        .iter()
+                        .map(|s| {
+                            s.iter()
+                                .map(|b| InputBinding::fixed(b.source, b.ifd, b.band))
+                                .collect()
+                        })
+                        .collect();
+                }
+                if *analytics && native_hist.is_none() {
+                    let tiles: Vec<_> = plan
+                        .accumulators
+                        .iter()
+                        .map(|a| composite::patch_tile(a.id, a.rect))
+                        .collect();
+                    native_hist = Some(NativeHistogram::new(
+                        tiles.iter().map(|_| ClipMask::Full).collect(),
+                        &tiles,
+                        &mut self.histogram_cache,
+                        None,
+                    ));
+                }
+                acceleration = Some((PruneReport::default(), None));
+                Ok(Some(plan))
+            })(),
+            Target::PointSeries {
+                scenes,
+                x,
+                y,
+                level,
+            } => {
+                let groups: Vec<_> = scenes.iter().map(|s| s.inputs.clone()).collect();
+                // The raw readout requires the primary block even for a statically constant expression.
+                acceleration = Some((Default::default(), None));
+                Plan::build_point_series_with_budget(
+                    self.sources.indices(),
+                    &groups,
+                    *x,
+                    *y,
+                    *level,
+                    self.arena.budget(),
+                )
+                .map(|(p, slots)| {
+                    q.stats.series = Some(
+                        p.units
+                            .iter()
+                            .map(|u| SeriesSample::empty(u.scene, SeriesStatus::NotResident))
+                            .collect(),
+                    );
+                    series_slots = slots;
+                    Some(p)
+                })
+            }
             Target::Probe => Ok(Some(Plan::empty())),
             Target::Window {
                 window,
@@ -1077,8 +1289,20 @@ impl Engine {
             .count() as u64;
         q.stats.total_planned_block_bytes = sim.total_compressed_bytes;
         q.stats.min_sim = Some(sim);
+        if let PlanKind::Reprojected(meta) = &plan.kind {
+            self.last_rendered_levels = vec![
+                q.inputs
+                    .iter()
+                    .zip(&meta.resolved_ifds)
+                    .map(|(b, &ifd)| InputBinding::fixed(b.source, ifd, b.band))
+                    .collect(),
+            ];
+        }
         let reprojected_ifd = match &plan.kind {
             PlanKind::Reprojected(meta) => meta.resolved_ifds.first().copied(),
+            PlanKind::Composite { resolved, .. } => {
+                resolved.first().and_then(|s| s.first()).map(|b| b.ifd)
+            }
             PlanKind::Rows | PlanKind::Native => None,
         };
         // Native manifests overwrite this below with the level they selected.
@@ -1113,6 +1337,7 @@ impl Engine {
             _ => Vec::new(),
         };
         let analytics = native_hist.map_or(Analytics::None, Analytics::Native);
+        self.native_stats.frontier_installed = frontier.is_some();
         let mut run = RunState::new(
             plan,
             analytics,
@@ -1121,6 +1346,7 @@ impl Engine {
             Admission::from_underlay(underlay_units),
             ordered,
         );
+        run.series_slots = series_slots;
         if !self.blocks.is_empty() {
             // An in-flight block adopted from an earlier query keeps decoding up to
             // max(existing, new) rows. One that already stopped short is replaced at

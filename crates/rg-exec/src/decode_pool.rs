@@ -466,6 +466,7 @@ impl Engine {
             }
             let rows = self.decode_pool.window_rows;
             let sink_mode = if rows != 0
+                && !spec.packed_mask()
                 && matches!(
                     spec.compression,
                     cogzilla_codec::Compression::None

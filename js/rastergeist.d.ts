@@ -203,6 +203,8 @@ export interface NormalizedStyle {
 }
 
 export interface SourceInput {
+  scale?: number;
+  addOffset?: number;
   url: string;
   band?: number;
   revision?: string | number;
@@ -215,14 +217,34 @@ export interface SourceInput {
  */
 export type MosaicScene =
   | string
-  | (SourceInput & { bounds3857?: Bounds3857 })
-  | { inputs: SourceInput[]; bounds3857?: Bounds3857 };
+  | (SourceInput & { bounds3857?: Bounds3857; id?: string; datetime?: string | null })
+  | { inputs: SourceInput[]; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
 /** Max scenes per mosaic; equals the engine's hard cap (`MAX_SCENES` in `rg-session`). */
 export declare const MAX_MOSAIC_SCENES: 256;
 /** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
 export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
 
+export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" |
+  { op: "best"; key: string; env?: FormulaEnv; maximize?: boolean };
+export interface SeriesSample {
+  scene: number; id?: string; datetime?: string;
+  status: "ok" | "nodata" | "outside" | "sparse" | "not-resident" | "error";
+  valid: boolean; value: number; raw: number; ifd: number; srcX: number; srcY: number;
+}
+export interface SeriesResult {
+  x: number; y: number; samples: SeriesSample[];
+  bytesFetched: number; httpGets: number; fromCache: number; ms: number;
+}
+export interface InspectSeriesOptions {
+  scenes?: MosaicScene[];
+  /** A cold fetching drill supersedes the active render. A cache-only drill never submits. */
+  fetch?: boolean;
+  level?: "render" | "finest" | number;
+  onSample?: (sample: SeriesSample) => void;
+  timeoutMs?: number;
+}
 export interface RenderOptions extends StyleOptions {
+  composite?: CompositeSpec;
   /** Defaults to the client's current mode. */
   mode?: RenderMode;
   /** Explicit worker message type (overrides `mode`). */
@@ -607,6 +629,8 @@ export type RastergeistEvent = keyof RastergeistEventMap;
 
 /** Engine readout from the warm block cache (`rg_inspect_3857`). */
 export interface ExactReadout {
+  /** Canonical scene index for a mosaic selection with an identifiable source. */
+  scene?: number;
   kind: "scalar" | "rgb";
   /** Scalar: finite & valid. RGB: all three channels valid (the drawn texel is opaque). */
   valid: boolean;
@@ -615,7 +639,7 @@ export interface ExactReadout {
   /** Primary input's pixel column/row in `ifd`. */
   srcX: number;
   srcY: number;
-  /** Finest primary IFD whose covering rows are resident. */
+  /** Primary IFD used for readout. Composite selections use the level resolved by the plan. */
   ifd: number;
   /** Primary input's raw sample (nodata sentinel on nodata pixels; NaN for sparse blocks). */
   raw: number;
@@ -658,7 +682,7 @@ export interface InspectResult {
   srcY: number | null;
   raw: number | null;
   tile: { tx: number; ty: number; col: number; row: number } | null;
-  /** Mosaic renders: painter index (bottom = 0) of the answering scene; otherwise null. */
+  /** Canonical index of the answering mosaic scene, or null for reductions without a single winner. */
   scene: number | null;
   gpu: GpuReadout | null;
   exact: ExactReadout | null;
@@ -785,6 +809,7 @@ export declare class RastergeistClient {
    * Resolves `null` where nothing is loaded or before `ready`. Rejects on a worker error, a failed
    * `init`, `dispose` or a timeout.
    */
+  inspectSeries(x: number,y: number,opts?: InspectSeriesOptions): Promise<SeriesResult>;
   inspect(x: number, y: number, opts?: InspectOptions): Promise<InspectResult | null>;
   /**
    * Header-only probe of `urls` (one per band): resolves EPSG:3857 footprints without fetching

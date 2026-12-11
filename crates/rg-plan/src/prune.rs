@@ -47,6 +47,9 @@ impl Plan {
         resample: ResampleMode,
     ) -> PruneReport {
         let mut report = PruneReport::default();
+        if matches!(self.kind, crate::PlanKind::Composite { .. }) {
+            return report;
+        }
         let mut cache = BTreeMap::new();
         let mut inputs = vec![None; usize::from(program.num_inputs())];
         for unit in &mut self.units {

@@ -9,6 +9,8 @@ mod footprint;
 mod grid;
 mod native;
 mod overview;
+mod point;
+pub use point::{PointBlock, PointRead, point_block};
 
 pub use binding::{IfdChoice, InputBinding, ResolvedBinding};
 pub use bounds3857::{SourceBounds3857, footprint_3857};

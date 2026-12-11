@@ -135,6 +135,8 @@ mod tests {
         }
         let mut tiles = vec![];
         let mut plan = Plan {
+            order: Default::default(),
+            accumulators: vec![],
             window: Rect::new(0, 0, 100, 100),
             units: vec![],
             blocks: BTreeMap::new(),
@@ -175,6 +177,7 @@ mod tests {
             for row in (0..tile.valid_rect.height()).step_by(rows as usize) {
                 let i = plan.units.len();
                 plan.units.push(PlannedUnit {
+                    scene: Default::default(),
                     id: UnitId(i as u32),
                     order_idx: i,
                     output_rect: Rect::new(0, row, w as u32, row + rows),
@@ -381,6 +384,8 @@ mod tests {
     fn stack_rects(level: MeshLevel, rects: &[[f32; 4]]) -> (OverlapDag, Plan) {
         let mut tiles = vec![];
         let mut plan = Plan {
+            order: Default::default(),
+            accumulators: vec![],
             window: Rect::new(0, 0, 100, 100),
             units: vec![],
             blocks: BTreeMap::new(),
@@ -413,6 +418,7 @@ mod tests {
                 vec![0, 1, 2, 0, 2, 3],
             ));
             plan.units.push(PlannedUnit {
+                scene: Default::default(),
                 id: UnitId(id as u32),
                 order_idx: id,
                 output_rect: Rect::new(0, 0, 32, 32),
@@ -489,6 +495,8 @@ mod tests {
         let run = |hole: bool| {
             let mut meshes = vec![];
             let mut plan = Plan {
+                order: Default::default(),
+                accumulators: vec![],
                 window: Rect::new(0, 0, 100, 100),
                 units: vec![],
                 blocks: BTreeMap::new(),
@@ -524,6 +532,7 @@ mod tests {
             for (idx, &t) in order.iter().enumerate() {
                 let tile = meshes[t].tile;
                 plan.units.push(PlannedUnit {
+                    scene: Default::default(),
                     id: UnitId(idx as u32),
                     order_idx: idx,
                     output_rect: Rect::new(0, 0, tile.valid_rect.width(), tile.valid_rect.height()),

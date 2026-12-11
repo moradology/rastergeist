@@ -5,6 +5,18 @@ use crate::page_residency::PageCoverage;
 
 #[derive(Clone)]
 pub(crate) enum Target {
+    Composite {
+        scenes: Vec<MosaicScene>,
+        camera: Camera3857,
+        force_viewport: bool,
+        analytics: bool,
+    },
+    PointSeries {
+        scenes: Vec<MosaicScene>,
+        x: f64,
+        y: f64,
+        level: SeriesLevel,
+    },
     /// Painter-ordered scenes, each binding the expression slots independently.
     Mosaic {
         analytics: bool,
@@ -35,6 +47,10 @@ pub(crate) enum Target {
 
 #[derive(Clone)]
 pub enum QueryProgram {
+    Composite {
+        value: Program,
+        op: CompositeOp,
+    },
     Scalar(Program),
     Rgb {
         programs: [Program; 3],
@@ -51,7 +67,7 @@ impl From<Program> for QueryProgram {
 impl QueryProgram {
     pub fn programs(&self) -> &[Program] {
         match self {
-            Self::Scalar(p) => std::slice::from_ref(p),
+            Self::Scalar(p) | Self::Composite { value: p, .. } => std::slice::from_ref(p),
             Self::Rgb { programs, .. } => programs,
         }
     }
@@ -59,7 +75,7 @@ impl QueryProgram {
     /// Histograms are scalar-only; RGB queries never configure one.
     pub(crate) fn scalar(&self) -> Option<&Program> {
         match self {
-            Self::Scalar(p) => Some(p),
+            Self::Scalar(p) | Self::Composite { value: p, .. } => Some(p),
             Self::Rgb { .. } => None,
         }
     }
@@ -67,6 +83,8 @@ impl QueryProgram {
     pub(crate) fn max_inputs(&self) -> usize {
         match self {
             Self::Scalar(p) => p.num_inputs() as usize,
+            Self::Composite { value, op } => usize::from(value.num_inputs())
+                .max(op.key().map_or(0, |k| usize::from(k.num_inputs()))),
             Self::Rgb { programs, .. } => programs
                 .iter()
                 .map(|p| p.num_inputs() as usize)
@@ -146,6 +164,7 @@ impl Analytics {
 
 /// State that exists only once a plan is installed.
 pub(crate) struct RunState {
+    pub(crate) series_slots: Vec<rg_plan::SeriesSlot>,
     pub(crate) plan: Plan,
     pub(crate) units: UnitTable,
     pub(crate) analytics: Analytics,
@@ -244,6 +263,7 @@ impl RunState {
             }
         }
         Self {
+            series_slots: Vec::new(),
             plan,
             units,
             analytics,
@@ -318,6 +338,7 @@ impl QueryPhase {
 }
 
 pub(crate) struct ActiveQuery {
+    pub(crate) accumulators: composite::AccPool,
     pub(crate) shard_pages: zarr::ShardPages,
     pub(crate) id: QueryId,
     pub(crate) inputs: Vec<InputBinding>,
@@ -350,6 +371,7 @@ pub(crate) struct ActiveQuery {
     pub(crate) retrying_pack: bool,
     pub(crate) pack_actions: VecDeque<Action>,
     pub(crate) pack_plan_error: Option<PlanError>,
+    pub(crate) series_programs: Vec<Program>,
     pub(crate) phase: QueryPhase,
 }
 
@@ -762,6 +784,75 @@ pub(crate) fn deps_ready(
 }
 
 impl Engine {
+    /// Install per-scene value and key calibrations before the submitted stack begins planning.
+    /// Empty vectors retain the shared program. A malformed set fails the pending query.
+    fn set_scene_programs(&mut self, values: Vec<Program>, keys: Vec<Program>) {
+        let Some(q) = self.query.as_mut() else { return };
+        let QueryPhase::Discovering(target) = &q.phase else {
+            return;
+        };
+        let is_series = matches!(target, Target::PointSeries { .. });
+        let scenes = match target {
+            Target::PointSeries { scenes, .. }
+            | Target::Composite { scenes, .. }
+            | Target::Mosaic { scenes, .. } => scenes,
+            _ => {
+                q.fail(ExecError::InvalidInputs);
+                return;
+            }
+        };
+        let valid = |programs: &[Program]| {
+            programs.is_empty()
+                || programs.len() == scenes.len()
+                    && programs
+                        .iter()
+                        .zip(scenes)
+                        .all(|(p, s)| usize::from(p.num_inputs()) <= s.inputs.len())
+        };
+        if !valid(&values)
+            || !valid(&keys)
+            || (!keys.is_empty()
+                && !matches!(
+                    q.program,
+                    QueryProgram::Composite {
+                        op: CompositeOp::BestByKey { .. },
+                        ..
+                    }
+                ))
+        {
+            q.fail(ExecError::InvalidInputs);
+            return;
+        }
+        if is_series {
+            q.series_programs = values;
+        } else {
+            self.scene_programs = values;
+            self.scene_keys = keys;
+        }
+    }
+
+    /// A metadata probe or point-series drill retains the preceding render's warm inspection context.
+    /// Only a restarted stack takes ownership of that stack's calibration.
+    pub(super) fn take_replay_calibration(
+        &mut self,
+        target: &Target,
+    ) -> (Vec<Program>, Vec<Program>) {
+        match target {
+            Target::PointSeries { .. } => (
+                self.query
+                    .as_mut()
+                    .map(|q| std::mem::take(&mut q.series_programs))
+                    .unwrap_or_default(),
+                Vec::new(),
+            ),
+            Target::Composite { .. } => (
+                std::mem::take(&mut self.scene_programs),
+                std::mem::take(&mut self.scene_keys),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
     pub(crate) fn start_query(
         &mut self,
         inputs: Vec<InputBinding>,
@@ -770,9 +861,28 @@ impl Engine {
         resample: ResampleMode,
         target: Target,
     ) -> QueryId {
+        self.start_stack_query(
+            inputs,
+            program,
+            output,
+            resample,
+            target,
+            (Vec::new(), Vec::new()),
+        )
+    }
+
+    pub(crate) fn start_stack_query(
+        &mut self,
+        inputs: Vec<InputBinding>,
+        program: QueryProgram,
+        output: OutputSpec,
+        resample: ResampleMode,
+        target: Target,
+        calibration: (Vec<Program>, Vec<Program>),
+    ) -> QueryId {
         let id = QueryId(self.next_query_id);
         self.next_query_id += 1;
-        self.start_query_with_id(id, inputs, program, output, resample, target)
+        self.start_query_with_id(id, inputs, program, output, resample, target, calibration)
     }
 
     pub(crate) fn start_query_with_id(
@@ -783,6 +893,7 @@ impl Engine {
         output: OutputSpec,
         resample: ResampleMode,
         target: Target,
+        calibration: (Vec<Program>, Vec<Program>),
     ) -> QueryId {
         // The previous query settles (and a manifest that never reached the
         // host is undone) before the new one reads the ledger.
@@ -797,8 +908,10 @@ impl Engine {
         // A complete residency hit needs neither TIFF metadata nor physical block bytes.
         let needs_sources = match &target {
             Target::Window { .. }
+            | Target::Composite { .. }
             | Target::Camera { .. }
             | Target::Mosaic { .. }
+            | Target::PointSeries { .. }
             | Target::Probe => true,
             Target::Native { tiles, have, .. } => {
                 let resident: BTreeSet<_> = have.iter().copied().collect();
@@ -812,11 +925,18 @@ impl Engine {
                 }
             }
         }
-        if !matches!(target, Target::Probe) {
+        if !matches!(target, Target::Probe | Target::PointSeries { .. }) {
             let groups = match &target {
-                Target::Mosaic { scenes, .. } => scenes.iter().map(|s| s.inputs.clone()).collect(),
+                Target::Mosaic { scenes, .. } | Target::Composite { scenes, .. } => {
+                    scenes.iter().map(|s| s.inputs.clone()).collect()
+                }
                 _ => vec![inputs.clone()],
             };
+            self.last_rendered_levels = Vec::new();
+            self.scene_programs.clear();
+            self.scene_keys.clear();
+            self.composite_mask_only = false;
+            self.composite_viewport = None;
             self.last_rendered_layers = Some((groups, program.clone()));
         }
         let stats = QueryStats::default();
@@ -824,13 +944,18 @@ impl Engine {
 
         self.native_stats = NativeStats::default();
         let invalid = match &target {
-            Target::Mosaic { scenes, .. } => scenes.iter().any(|s| {
+            Target::Mosaic { scenes, .. }
+            | Target::Composite { scenes, .. }
+            | Target::PointSeries { scenes, .. } => scenes.iter().any(|s| {
                 s.inputs.is_empty() || s.inputs.len() > 256 || s.inputs.len() < program.max_inputs()
             }),
             _ => inputs.len() < program.max_inputs() || inputs.len() > 256,
         };
         let mosaic_slots = match &target {
-            Target::Mosaic { scenes, camera, .. } => Some(MosaicSlots::new(scenes, *camera)),
+            Target::PointSeries { scenes, .. } => Some(MosaicSlots::series(scenes)),
+            Target::Mosaic { scenes, camera, .. } | Target::Composite { scenes, camera, .. } => {
+                Some(MosaicSlots::new(scenes, *camera))
+            }
             _ => None,
         };
         // A manifest published for a superseded query is never delivered.
@@ -846,6 +971,7 @@ impl Engine {
             QueryPhase::Discovering(target)
         };
         self.query = Some(ActiveQuery {
+            accumulators: Default::default(),
             shard_pages: BTreeMap::new(),
             id,
             inputs,
@@ -866,9 +992,13 @@ impl Engine {
             retrying_pack: false,
             pack_actions: VecDeque::new(),
             pack_plan_error: None,
+            series_programs: Vec::new(),
             residency_gen: self.residency.generation(),
             phase,
         });
+        if !calibration.0.is_empty() || !calibration.1.is_empty() {
+            self.set_scene_programs(calibration.0, calibration.1);
+        }
         if self
             .fetches
             .values()
@@ -955,7 +1085,7 @@ impl Engine {
         // Admit units atomically while arena has room, collecting newly needed blocks for coalescing.
         let max_blocks_this_wave = max_new_fetches.saturating_mul(8);
         'admit: loop {
-            let (index, order_idx, level, missing, headroom, all_deps) = {
+            let (index, order_idx, level, missing, headroom, all_deps, acc_bytes) = {
                 let Some(q) = self.query.as_mut() else { break };
                 let Some(run) = q.phase.run_mut() else { break };
                 let plan = &run.plan;
@@ -973,10 +1103,9 @@ impl Engine {
                 // A cold dependency at the admission frontier must not hide a
                 // later cached tile while physical reads are queued. Only
                 // eligible units are candidates; a frontier gates the rest.
-                let candidate = run
-                    .units
-                    .first_resident()
-                    .filter(|&index| !self.planned_ranges.is_empty() && index < limit);
+                let candidate = run.units.first_resident().filter(|&index| {
+                    plan.accumulators.is_empty() && !self.planned_ranges.is_empty() && index < limit
+                });
                 let index = match candidate {
                     Some(index) => index,
                     None => match run.units.first_eligible(limit) {
@@ -995,7 +1124,11 @@ impl Engine {
                     },
                 };
                 let unit = &plan.units[index];
-                if self.ledger_residency
+                let Some(acc_bytes) = q.accumulators.admission(unit, plan) else {
+                    break;
+                };
+                if plan.accumulators.is_empty()
+                    && self.ledger_residency
                     && !run.scenes.is_empty()
                     && let Some(t) = unit.native_tile()
                     && run.analytics.native().is_none_or(|h| {
@@ -1064,6 +1197,7 @@ impl Engine {
                     missing,
                     frag_bytes.max(q.largest_admitted_output),
                     all_deps,
+                    acc_bytes,
                 )
             };
 
@@ -1071,7 +1205,9 @@ impl Engine {
                 sum.checked_add(spec.total_decoded_bytes()?)
                     .ok_or(FormatError::BlockTooLarge)
             })?;
-            let total_needed = needed_block_bytes.saturating_add(headroom);
+            let total_needed = needed_block_bytes
+                .saturating_add(headroom)
+                .saturating_add(acc_bytes);
             // Stale partial blocks among `missing` are replaced, so their bytes come back.
             let reclaimed: usize = missing
                 .iter()
@@ -1163,6 +1299,17 @@ impl Engine {
             let Some(q) = self.query.as_mut() else { break };
             q.largest_admitted_output = headroom;
             let Some(run) = q.phase.run_mut() else { break };
+            if acc_bytes != 0 {
+                let QueryProgram::Composite { op, .. } = &q.program else {
+                    unreachable!()
+                };
+                q.accumulators.open(
+                    &run.plan.units[index],
+                    &run.plan,
+                    op.kind(),
+                    &mut self.arena,
+                );
+            }
             run.units.transition(index, UnitState::Admitted);
             if deps_ready(&self.blocks, &run.plan.units[index]) {
                 run.units.transition(index, UnitState::Ready);
@@ -1265,6 +1412,7 @@ impl Engine {
     /// Retire units whose tile is now provably hidden. None of them has been
     /// admitted, pinned a block, or reached the ready queue.
     pub(crate) fn skip_units(&mut self, ranges: Vec<std::ops::Range<usize>>) {
+        self.native_stats.skip_units_calls += 1;
         let Some(q) = self.query.as_mut() else { return };
         let Some(run) = q.phase.run_mut() else { return };
         let mut dead = BTreeSet::new();
@@ -1699,6 +1847,7 @@ impl Engine {
             return;
         }
         let (programs, stretch): (&[Program], _) = match program {
+            QueryProgram::Composite { .. } => return,
             QueryProgram::Scalar(p) => (std::slice::from_ref(p), None),
             QueryProgram::Rgb { programs, stretch } => (programs, Some(stretch)),
         };

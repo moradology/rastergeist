@@ -28,6 +28,8 @@ pub enum PlanError {
     InvalidBand(SourceId, u16, u16),
     #[error("invalid native tile: {0}")]
     InvalidNativeTile(&'static str),
+    #[error("invalid composite: {0}")]
+    InvalidComposite(&'static str),
     #[error("invalid native camera")]
     InvalidCamera,
     #[error("native mesh exceeds the 0.25 framebuffer-pixel geometry limit")]

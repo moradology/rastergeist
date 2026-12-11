@@ -58,6 +58,8 @@ pub struct SimNet {
     rng: Rng,
     min_chunk: usize,
     max_chunk: usize,
+    #[cfg(test)]
+    truncate_once: bool,
     /// Work budget of every `Engine::poll` (default unlimited).
     poll_budget: WorkBudget,
 }
@@ -77,6 +79,8 @@ impl SimNet {
             etags: BTreeMap::new(),
             inflight: BTreeMap::new(),
             rng: Rng::new(seed),
+            #[cfg(test)]
+            truncate_once: false,
             min_chunk: min_chunk.max(1),
             max_chunk: max_chunk.max(min_chunk.max(1)),
         }
@@ -160,7 +164,8 @@ impl SimNet {
                     Action::Cancel { id } => {
                         self.inflight.remove(&id);
                     }
-                    action @ (Action::Emit { .. }
+                    action @ (Action::SeriesSample { .. }
+                    | Action::Emit { .. }
                     | Action::NativeStrip { .. }
                     | Action::NativeBandStrip { .. }
                     | Action::GpuLayer(_)
@@ -217,6 +222,13 @@ impl SimNet {
                 .ingest_bytes(chosen, bytes)
                 .map_err(|e| format!("ingest_bytes error: {e}"))?;
             stream.cursor = next_cursor;
+            #[cfg(test)]
+            if self.truncate_once && stream.cursor < stream.end {
+                self.truncate_once = false;
+                self.inflight.remove(&chosen);
+                engine.fetch_end(chosen, Ok(()));
+                continue;
+            }
 
             if stream.cursor >= stream.end {
                 self.inflight.remove(&chosen);
@@ -966,6 +978,9 @@ mod registration_tests;
 mod inspect_tests;
 
 #[cfg(test)]
+mod series_tests;
+
+#[cfg(test)]
 mod session_tests;
 
 #[cfg(test)]
@@ -985,3 +1000,9 @@ mod zarr_tests;
 
 #[cfg(test)]
 mod zarr_pack_tests;
+
+#[cfg(test)]
+mod composite_memory_tests;
+
+#[cfg(test)]
+mod composite_tests;

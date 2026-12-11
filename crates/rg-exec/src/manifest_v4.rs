@@ -113,6 +113,7 @@ pub const SCENE_BYTES: usize = 80;
 pub const LEVEL_BYTES: usize = 56;
 pub const VERTEX_BYTES: usize = 24;
 
+pub const FLAG_COMPOSITE: u32 = 32;
 pub const FLAG_GPU_EXPR: u32 = 16;
 /// Destroy one pool and its page table. The high 24 bits of a command opcode
 /// select its pool, with zero reserved for the original evaluated pool.

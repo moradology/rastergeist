@@ -24,6 +24,8 @@ use rg_plan::{
 };
 use thiserror::Error;
 
+pub mod composite;
+pub use composite::{AnalyticsScope, CompositeOp};
 mod blocks;
 pub mod decode_pool;
 mod remote;
@@ -66,9 +68,12 @@ use rg_mosaic::MosaicFrontier;
 mod first_paint;
 
 mod inspect;
+mod series;
 pub use inspect::{
     MERCATOR_CAP, MERCATOR_MAX_LAT, PointInspection, SourceBounds3857, footprint_3857,
 };
+pub use rg_plan::SeriesLevel;
+pub use series::{SeriesSample, SeriesStatus};
 
 mod native;
 use native::{HistogramCache, MosaicSlots, NativeHistogram, TileAnalytics};
@@ -200,6 +205,9 @@ pub struct DecodePaths {
 /// Telemetry counters proving overlap, coalescing efficiency, and bounded memory.
 #[derive(Debug, Clone, Default)]
 pub struct QueryStats {
+    pub analytics_scope: Option<AnalyticsScope>,
+    /// Canonically ordered terminal records of a point-series query.
+    pub series: Option<Vec<SeriesSample>>,
     pub native: NativeStats,
     pub decode_paths: DecodePaths,
     pub issued_block_bytes: u64,
@@ -260,6 +268,10 @@ pub struct Timeline {
 /// Action returned by `Engine::poll(budget)` to the host driver (JS Worker or native SimNet).
 #[derive(Debug)]
 pub enum Action {
+    SeriesSample {
+        query: QueryId,
+        sample: SeriesSample,
+    },
     ProvisionalStretch {
         query: QueryId,
         p02: f32,
@@ -407,6 +419,11 @@ pub struct Engine {
     /// single layer, bottom to top) plus the program, from the last non-probe
     /// submission. Kept after completion so `inspect_point_3857` can read back
     /// the rendered texel from resident blocks.
+    composite_viewport: Option<Camera3857>,
+    composite_mask_only: bool,
+    scene_programs: Vec<Program>,
+    scene_keys: Vec<Program>,
+    last_rendered_levels: Vec<Vec<InputBinding>>,
     last_rendered_layers: Option<(Vec<Vec<InputBinding>>, QueryProgram)>,
     identity_program: Program,
 }
@@ -454,6 +471,11 @@ impl Engine {
             frame: Frame::new(),
             warp_u_scratch: Vec::new(),
             warp_v_scratch: Vec::new(),
+            composite_viewport: None,
+            composite_mask_only: false,
+            scene_keys: Vec::new(),
+            scene_programs: Vec::new(),
+            last_rendered_levels: Vec::new(),
             last_rendered_layers: None,
             identity_program: Program::compile(&Expr::band(0)).expect("b0 compiles"),
         }
@@ -484,6 +506,14 @@ impl Engine {
             .ok_or(ExecError::DecodeProtocol(
                 "budget smaller than worker partition",
             ))?;
+        // A reduction can have no live reservations between regions while
+        // still requiring a larger non-evictable accumulator on its next admission.
+        if planner < self.arena.budget()
+            && let Some(plan) = self.query.as_ref().and_then(|q| q.plan())
+            && !plan.accumulators.is_empty()
+        {
+            plan.simulate_min(planner)?;
+        }
         if capacity != 0
             && planner < self.arena.used()
             && !self.evict_for(
@@ -852,7 +882,8 @@ impl Engine {
         self.source_replaced(source);
         if let Some((id, inputs, program, output, resample, target)) = retry {
             self.pending_actions.retain(|a| !matches!(a, Action::Failed { query, .. } | Action::ProvisionalStretch { query, .. } if *query == id));
-            self.start_query_with_id(id, inputs, program, output, resample, target);
+            let calibration = self.take_replay_calibration(&target);
+            self.start_query_with_id(id, inputs, program, output, resample, target, calibration);
             let q = self.query.as_mut().expect("restarted query");
             q.retrying_pack = true;
             q.retry_target = None;
@@ -1515,7 +1546,21 @@ impl Engine {
         let cap = self.link.max_span_bytes(self.cfg.coalesce_max_span_bytes);
         // On a resident delta a gap between blocks of newly exposed tiles can be
         // exactly the columns already painted. Merge only contiguous ranges.
-        if self.native_stats.resident_tiles_skipped != 0 {
+        // Internal TIFF masks may be interleaved with much larger data tiles.
+        // Only join adjacent ranges while reading masks for a validity-only Count.
+        let mask_ranges = self.composite_mask_only
+            && self
+                .query
+                .as_ref()
+                .and_then(|q| q.plan())
+                .is_some_and(|plan| {
+                    blocks.iter().any(|b| {
+                        plan.blocks
+                            .get(&b.key)
+                            .is_some_and(|p| p.spec.photometric == 4)
+                    })
+                });
+        if self.native_stats.resident_tiles_skipped != 0 || mask_ranges {
             return coalesce_block_ranges_where(blocks, 0, cap, 0, |_, s, e| s == e);
         }
         // Never bridge bytes of a tile whose coverage is undecided: they may be

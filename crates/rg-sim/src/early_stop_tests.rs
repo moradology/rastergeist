@@ -14,7 +14,7 @@ use std::sync::Arc;
 const SRC: SourceId = SourceId(0);
 
 /// Sentinel-2-like uint16 reflectance: smooth field plus fine texture.
-fn pixel(x: u32, y: u32) -> u16 {
+pub(super) fn pixel(x: u32, y: u32) -> u16 {
     let smooth = 1800.0 + 600.0 * ((x as f32) * 0.021).sin() * ((y as f32) * 0.017).cos();
     let h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca6b);
     smooth as u16 + ((h >> 27) as u16) + ((x + 3 * y) % 7) as u16
@@ -493,6 +493,7 @@ impl Host {
     fn poll(&mut self, engine: &mut Engine) {
         loop {
             match engine.poll(WorkBudget::UNLIMITED) {
+                Action::SeriesSample { .. } => unreachable!("window query has no series samples"),
                 Action::Fetch {
                     id, offset, len, ..
                 } => {
