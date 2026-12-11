@@ -804,6 +804,7 @@ mod tests {
         for pos in [0, 4] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
+                role: rg_plan::DepRole::Value,
                 block: key,
                 tile_x_off: 0,
                 row_start: 0,
@@ -868,6 +869,7 @@ mod tests {
         for pos in [0, 4] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
+                role: rg_plan::DepRole::Value,
                 block: key,
                 tile_x_off: 0,
                 row_start: 0,
@@ -959,6 +961,7 @@ mod tests {
         for (pos, key) in [(0, keys[1]), (1, keys[2]), (1, keys[3])] {
             plan.units[pos].deps.push(rg_plan::BlockDep {
                 input_idx: 0,
+                role: rg_plan::DepRole::Value,
                 block: key,
                 tile_x_off: 0,
                 row_start: 0,

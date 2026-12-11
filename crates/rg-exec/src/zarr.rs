@@ -683,32 +683,7 @@ impl Engine {
         Ok(())
     }
     fn restart_zarr_query(&mut self, source: SourceId) -> Result<(), ExecError> {
-        let Some(q) = self.query.as_mut() else {
-            self.invalidate_source_state(source);
-            return Ok(());
-        };
-        if !q.inputs.iter().any(|i| i.source == source) {
-            self.invalidate_source_state(source);
-            return Ok(());
-        }
-        let prior_missing = q.stats.missing_shards;
-        let target = q.retry_target.take().ok_or(ExecError::DecodeProtocol(
-            "shard changed during live replay",
-        ))?;
-        let (id, inputs, program, output, resample) = (
-            q.id,
-            q.inputs.clone(),
-            q.program.clone(),
-            q.output.clone(),
-            q.resample,
-        );
-        self.invalidate_source_state(source);
-        let calibration = self.take_replay_calibration(&target);
-        self.start_query_with_id(id, inputs, program, output, resample, target, calibration);
-        self.native_stats.missing_shards = prior_missing;
-        if let Some(q) = &mut self.query {
-            q.stats.missing_shards = prior_missing;
-        }
+        self.replay_active_query(ReplayCause::StaleZarrShard { source })?;
         Ok(())
     }
 

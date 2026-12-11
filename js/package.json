@@ -74,6 +74,8 @@
     "host/gl/scene_geometry.js",
     "host/gl/page_pool.js",
     "host/gl/paged_view.js",
+    "host/gl/pass_context.js",
+    "host/gl/gl_scope.js",
     "host/scheduler.js",
     "host/fetch_timing.mjs",
     "host/wheel.js",

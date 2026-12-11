@@ -16,6 +16,7 @@
 // cells need no padding and pages need no gutters.
 import { GpuAllocationError, createTexture } from "./programs.js";
 import { V4_FORMATS, V4_COMMIT, V4_EVICT, V4_MAP, V4_UNMAP, V4_WIN, V4_WIN_FREE } from "./manifest_codec.js";
+import { withReadFbo, withUnpackState } from "./gl_scope.js";
 
 /** Page-table entry: slot in bits 0..14, ready rows in bits 15..23, VALID in bit 24. */
 export const PT_READY_SHIFT = 15, PT_VALID = 1 << 24;
@@ -413,35 +414,6 @@ export class PagePool {
     if (prev) this.accountStaging(-prev);
   }
 
-  _saveBitmapState() {
-    const gl = this.gl;
-    const active = gl.getParameter(gl.ACTIVE_TEXTURE);
-    gl.activeTexture(gl.TEXTURE0);
-    const bound = gl.getParameter(gl.TEXTURE_BINDING_2D);
-    const array = gl.getParameter(gl.TEXTURE_BINDING_2D_ARRAY);
-    const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
-    const hasUnpackBuf = gl.PIXEL_UNPACK_BUFFER !== undefined;
-    const unpackBuf = hasUnpackBuf ? gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) : null;
-    const params = [gl.UNPACK_FLIP_Y_WEBGL, gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,
-      gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_SKIP_ROWS,
-      gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_IMAGES];
-    const prior = params.map(p => gl.getParameter(p));
-    if (hasUnpackBuf) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-    const unpack = [false, false, gl.NONE, 0, 0, 0, 0, 0];
-    params.forEach((p, i) => gl.pixelStorei(p, unpack[i]));
-    return { active, bound, array, read, hasUnpackBuf, unpackBuf, params, prior };
-  }
-
-  _restoreBitmapState({ active, bound, array, read, hasUnpackBuf, unpackBuf, params, prior }) {
-    const gl = this.gl;
-    params.forEach((p, i) => gl.pixelStorei(p, prior[i]));
-    if (hasUnpackBuf) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, unpackBuf);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
-    gl.bindTexture(gl.TEXTURE_2D, bound);
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, array);
-    gl.activeTexture(active);
-  }
-
   _stageBitmap(bitmap, available) {
     const gl = this.gl;
     const bytes = bitmap.width * bitmap.height * 4;
@@ -473,27 +445,46 @@ export class PagePool {
     const gl = this.gl;
     if (gl.isContextLost?.()) return UPLOAD_STATUS.CONTEXT_LOST;
     for (let i = 0; i < 16 && gl.getError() !== gl.NO_ERROR; i++) {}
-    const saved = this._saveBitmapState();
+    const active = gl.getParameter(gl.ACTIVE_TEXTURE);
+    gl.activeTexture(gl.TEXTURE0);
+    const bound = gl.getParameter(gl.TEXTURE_BINDING_2D);
+    const array = gl.getParameter(gl.TEXTURE_BINDING_2D_ARRAY);
+    const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     let staged = false;
     try {
-      const result = this.upload(ifd, tx, ty, 0, h, w, h, null, group, (dx, dy, layer, sx, sy, width, height) => {
-        if (!sx && !sy && width === bitmap.width && height === bitmap.height) {
-          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, width, height, 1, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-          return;
-        }
-        if (!staged) {
-          this._stageBitmap(bitmap, available);
-          staged = true;
-        }
-        gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, sx, sy, width, height);
+      return withUnpackState(gl, {
+        unpackBuffer: null,
+        flipY: false,
+        premultiplyAlpha: false,
+        colorspace: gl.NONE,
+        rowLength: 0,
+        skipPixels: 0,
+        skipRows: 0,
+        imageHeight: 0,
+        skipImages: 0,
+      }, () => {
+        const result = this.upload(ifd, tx, ty, 0, h, w, h, null, group, (dx, dy, layer, sx, sy, width, height) => {
+          if (!sx && !sy && width === bitmap.width && height === bitmap.height) {
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, width, height, 1, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+            return;
+          }
+          if (!staged) {
+            this._stageBitmap(bitmap, available);
+            staged = true;
+          }
+          gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer, sx, sy, width, height);
+        });
+        if (result === UPLOAD_STATUS.CONTEXT_LOST) return UPLOAD_STATUS.CONTEXT_LOST;
+        return result ? UPLOAD_STATUS.WRITTEN : UPLOAD_STATUS.SKIPPED;
       });
-      if (result === UPLOAD_STATUS.CONTEXT_LOST) return UPLOAD_STATUS.CONTEXT_LOST;
-      return result ? UPLOAD_STATUS.WRITTEN : UPLOAD_STATUS.SKIPPED;
     } catch {
       this.releaseBitmap();
       return gl.isContextLost?.() ? UPLOAD_STATUS.CONTEXT_LOST : UPLOAD_STATUS.FALLBACK;
     } finally {
-      this._restoreBitmapState(saved);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+      gl.bindTexture(gl.TEXTURE_2D, bound);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, array);
+      gl.activeTexture(active);
     }
   }
 
@@ -531,69 +522,63 @@ export class PagePool {
       g.format === "R16I" ? gl.SHORT : g.format === "R32F" ? gl.FLOAT : gl.UNSIGNED_INT;
     const alignment = texelBytes(g.format);
     const comps = g.rgba ? 4 : 1;
-    let wrote = false, priorAlignment = null, priorRowLength = 0, prevUnpackBuf = null;
-    try {
-      for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
-        for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
-          const slot = this.pages.get(pageKey(group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
-          // The strip's rows that fall in this page, in tile rows and in page texels.
-          const r0 = Math.max(prefix, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
-          if (r0 < r1) stats.stripSegments++;
-          if (!page || page.win < 0 || page.ready === page.rows) {
-            if (r0 < r1) stats.segmentsSkipped++;
-            continue;
-          }
-          if (r0 < r1) {
-            const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
-            const [cellX, cellY, layer] = slotOrigin(g, slot);
-            if (!wrote) {
-              priorAlignment = gl.getParameter(gl.UNPACK_ALIGNMENT);
-              if (!copy) {
-                priorRowLength = gl.getParameter(gl.UNPACK_ROW_LENGTH) ?? 0;
-                prevUnpackBuf = gl.PIXEL_UNPACK_BUFFER !== undefined ? gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING) : null;
-              }
-              gl.activeTexture(gl.TEXTURE0);
-              gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
-              // The segment's rows are `w` texels apart in the strip. Its first texel is the
-              // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
-              // image height, so no skip state is used at all.
-              if (priorAlignment != null && priorAlignment !== alignment) gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
-              if (!copy) {
-                if (prevUnpackBuf) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-                gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
-              }
-              wrote = true;
-            }
-            if (g.poolId) {
-              if (!page.samples) {
-                page.samples = new values.constructor(size * size);
-                this.sampleBytes += page.samples.byteLength;
-                this.accountCpu?.(page.samples.byteLength);
-              }
-              for (let r = r0; r < r1; r++) {
-                const src = (r - start) * w + c0 - x0;
-                page.samples.set(values.subarray(src, src + c1 - c0),
-                  ((y0 + r) & (size - 1)) * size + (c0 & (size - 1)));
-              }
-            }
-            const dx = cellX + c0 - (px << log2), dy = cellY + y0 + r0 - (py << log2);
-            if (copy) {
-              copy(dx, dy, layer, c0 - x0, r0, c1 - c0, r1 - r0);
-            } else gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer,
-              c1 - c0, r1 - r0, 1, format, type, values.subarray(comps * ((r0 - start) * w + c0 - x0)));
-          }
-          if (pending) pending.push([page, slot]);
-          else advance(page, slot);
+    const segments = [];
+    for (let py = y0 >> log2; py <= (y0 + h - 1) >> log2; py++) {
+      for (let px = x0 >> log2; px <= (x0 + w - 1) >> log2; px++) {
+        const slot = this.pages.get(pageKey(group, ifd, px, py)), page = slot === undefined ? null : this.slots[slot];
+        // The strip's rows that fall in this page, in tile rows and in page texels.
+        const r0 = Math.max(prefix, (py << log2) - y0), r1 = Math.min(end, ((py + 1) << log2) - y0);
+        if (r0 < r1) stats.stripSegments++;
+        if (!page || page.win < 0 || page.ready === page.rows) {
+          if (r0 < r1) stats.segmentsSkipped++;
+          continue;
         }
+        segments.push([page, slot, px, py, r0, r1]);
       }
-    } finally {
-      if (wrote) {
-        if (priorAlignment != null && priorAlignment !== alignment) gl.pixelStorei(gl.UNPACK_ALIGNMENT, priorAlignment);
-        if (!copy) {
-          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, priorRowLength);
-          if (prevUnpackBuf) gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, prevUnpackBuf);
+    }
+    const wrote = segments.some(([, , , , r0, r1]) => r0 < r1);
+    if (wrote) {
+      // The segment's rows are `w` texels apart in the strip. Its first texel is the
+      // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
+      // image height, so no skip state is used at all.
+      const unpackOpts = copy ? { alignment } : { alignment, rowLength: w, unpackBuffer: null };
+      withUnpackState(gl, unpackOpts, () => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
+        try {
+          for (const [page, slot, px, py, r0, r1] of segments) {
+            if (r0 < r1) {
+              const c0 = Math.max(x0, px << log2), c1 = Math.min(x0 + w, (px + 1) << log2);
+              const [cellX, cellY, layer] = slotOrigin(g, slot);
+              if (g.poolId) {
+                if (!page.samples) {
+                  page.samples = new values.constructor(size * size);
+                  this.sampleBytes += page.samples.byteLength;
+                  this.accountCpu?.(page.samples.byteLength);
+                }
+                for (let r = r0; r < r1; r++) {
+                  const src = (r - start) * w + c0 - x0;
+                  page.samples.set(values.subarray(src, src + c1 - c0),
+                    ((y0 + r) & (size - 1)) * size + (c0 & (size - 1)));
+                }
+              }
+              const dx = cellX + c0 - (px << log2), dy = cellY + y0 + r0 - (py << log2);
+              if (copy) {
+                copy(dx, dy, layer, c0 - x0, r0, c1 - c0, r1 - r0);
+              } else gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, dx, dy, layer,
+                c1 - c0, r1 - r0, 1, format, type, values.subarray(comps * ((r0 - start) * w + c0 - x0)));
+            }
+            if (pending) pending.push([page, slot]);
+            else advance(page, slot);
+          }
+        } finally {
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
         }
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+      });
+    } else {
+      for (const [page, slot] of segments) {
+        if (pending) pending.push([page, slot]);
+        else advance(page, slot);
       }
     }
     if (pending) {
@@ -677,11 +662,9 @@ export class PagePool {
     const gl = this.gl, size = this.pageSize;
     if (gl.isContextLost?.()) return null;
     const words = new Uint32Array(width * height);
-    const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     this.readFbo ??= gl.createFramebuffer();
     if (!this.readFbo) return null;
-    try {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
+    withReadFbo(gl, this.readFbo, () => {
       for (let j = 0; j < height;) {
         const h = Math.min(height - j, size - (y + j) % size);
         for (let i = 0; i < width;) {
@@ -698,7 +681,7 @@ export class PagePool {
         }
         j += h;
       }
-    } finally { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound); }
+    });
     return words;
   }
 
@@ -707,18 +690,13 @@ export class PagePool {
   read(ifd, x, y, group = this.group) {
     const gl = this.gl, at = this.locate(ifd, x, y, group);
     if (!at || this.geometry.rgba || gl.isContextLost?.()) return null;
-    const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     this.readFbo ??= gl.createFramebuffer();
     if (!this.readFbo) return null;
     const out = new Uint32Array(4);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
-    try {
-      gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.tex, 0, at[2]);
+    return withReadFbo(gl, this.readFbo, gl.TEXTURE_2D_ARRAY, this.tex, at[2], () => {
       gl.readPixels(at[0], at[1], 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
       return out[0];
-    } finally {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound);
-    }
+    });
   }
 
   dispose() { this.release(); }

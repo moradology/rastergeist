@@ -123,14 +123,105 @@ pub(crate) struct PagedTiles {
     pub settled: BTreeSet<TileCoord>,
 }
 
-/// Everything only planning needs: the target (with its residency `have`,
-/// camera and scenes) and the in-progress staged geometry. Dropped when the
-/// query starts running.
+/// Everything scoped to one planning attempt: the target (with its residency
+/// `have`, camera and scenes), staged geometry, and intermediate planning
+/// scratch. Replaced wholesale on `restart_stale_plan()`, and dropped (with
+/// deferred `pack_actions` moved into `RunState`) when the query starts running.
 pub(crate) struct PlanStage {
     pub(crate) target: Target,
     /// Geometry already published as `NativeView` whose analytics masks and
     /// schedule are built on the following poll (two-phase planning).
     pub(crate) staged: Option<StagedView>,
+    /// Manifest tile id -> display rows the host already holds: a partial
+    /// prefix to resume, or the full height of a complete texture whose words
+    /// the host supplies for viewport analytics.
+    pub(crate) retained_rows: BTreeMap<u32, u32>,
+    /// What the page pool asks of a paged view (Manifest v4); `None` for a
+    /// non-paged view.
+    pub(crate) paged: Option<PagedTiles>,
+    pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
+    pub(crate) mosaic_raw_work: Option<Vec<crate::band_pool::BandWork>>,
+    pub(crate) pack_actions: VecDeque<Action>,
+    pub(crate) pack_plan_error: Option<PlanError>,
+}
+
+impl PlanStage {
+    pub(crate) fn new(target: Target) -> Self {
+        Self {
+            target,
+            staged: None,
+            retained_rows: BTreeMap::new(),
+            paged: None,
+            mosaic_extra: Vec::new(),
+            mosaic_raw_work: None,
+            pack_actions: VecDeque::new(),
+            pack_plan_error: None,
+        }
+    }
+}
+
+/// Reason an active query is torn down and replayed under its original `QueryId`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayCause {
+    /// A packed TIFF source's validator or geometry disagreed with the server.
+    StalePack { source: SourceId },
+    /// A speculative or tee-replayed source's validator changed on the server.
+    SpeculativeValidatorChanged { source: SourceId },
+    /// A speculative stream failed to decode or terminated early; retry against fresh bytes.
+    SpeculativeStreamFailed { source: SourceId },
+    /// A packed Zarr shard's validator or size disagreed with the server.
+    StaleZarrShard { source: SourceId },
+}
+
+impl ReplayCause {
+    pub(crate) fn source(self) -> SourceId {
+        match self {
+            Self::StalePack { source }
+            | Self::SpeculativeValidatorChanged { source }
+            | Self::SpeculativeStreamFailed { source }
+            | Self::StaleZarrShard { source } => source,
+        }
+    }
+
+    /// True when the source's on-server bytes or metadata may have changed, so
+    /// submit-time residency (`have` / `pixels.opaque`) must be cleared for it.
+    pub(crate) fn invalidates_residency(self) -> bool {
+        matches!(
+            self,
+            Self::StalePack { .. }
+                | Self::SpeculativeValidatorChanged { .. }
+                | Self::StaleZarrShard { .. }
+        )
+    }
+}
+
+/// Complete snapshot of an active query captured *before* teardown so it can
+/// be restarted under its original `QueryId` with preserved calibration.
+pub(crate) struct ReplayRequest {
+    pub(crate) id: QueryId,
+    pub(crate) inputs: Vec<InputBinding>,
+    pub(crate) program: QueryProgram,
+    pub(crate) output: OutputSpec,
+    pub(crate) resample: ResampleMode,
+    pub(crate) target: Target,
+    pub(crate) calibration: (Vec<Program>, Vec<Program>),
+    pub(crate) missing_shards: u64,
+}
+
+impl ReplayRequest {
+    /// Drop cached residency evidence for `source` uniformly across all targets.
+    pub(crate) fn invalidate_source(&mut self, source: SourceId) {
+        match &mut self.target {
+            Target::Native { have, .. } | Target::Camera { have, .. } => have.clear(),
+            Target::Mosaic { have, pixels, .. } => {
+                have.retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
+                pixels
+                    .opaque
+                    .retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Histogram accumulation for a running query.
@@ -178,6 +269,8 @@ pub(crate) struct RunState {
     page_waiters: BTreeMap<u32, Vec<usize>>,
     evidence_revision: u64,
     await_page_evidence: bool,
+    /// Deferred manifest / stretch actions held until packed source identity is confirmed.
+    pub(crate) pack_actions: VecDeque<Action>,
 }
 
 /// Admission gate over the coarse underlay prefix of a plan.
@@ -295,6 +388,7 @@ impl RunState {
             page_waiters: BTreeMap::new(),
             evidence_revision: 0,
             await_page_evidence: true,
+            pack_actions: VecDeque::new(),
         }
     }
 
@@ -354,6 +448,13 @@ impl QueryPhase {
         }
     }
 
+    pub(crate) fn planning_mut(&mut self) -> Option<&mut PlanStage> {
+        match self {
+            Self::Planning(stage) => Some(stage),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_planning(&self) -> bool {
         matches!(self, Self::Discovering(_) | Self::Planning(_))
     }
@@ -380,21 +481,10 @@ pub(crate) struct ActiveQuery {
     pub(crate) warmup: Warmup,
     /// Host clock at submission, when the host supplies one.
     pub(crate) submitted_ms: Option<f64>,
-    /// Manifest tile id -> display rows the host already holds: a partial
-    /// prefix to resume, or the full height of a complete texture whose words
-    /// the host supplies for viewport analytics.
-    pub(crate) retained_rows: BTreeMap<u32, u32>,
-    /// What the page pool asks of a paged view (Manifest v4); `None` for a
-    /// Manifest v4 view.
-    pub(crate) paged: Option<PagedTiles>,
-    pub(crate) mosaic_extra: Vec<(usize, bool, NativeTileSpec)>,
-    pub(crate) mosaic_raw_work: Option<Vec<crate::band_pool::BandWork>>,
     /// The ledger generation the submitted `have` / opaque evidence came from.
     pub(crate) residency_gen: ResidencyGeneration,
     pub(crate) retry_target: Option<Target>,
     pub(crate) retrying_pack: bool,
-    pub(crate) pack_actions: VecDeque<Action>,
-    pub(crate) pack_plan_error: Option<PlanError>,
     pub(crate) series_programs: Vec<Program>,
     pub(crate) is_view: bool,
     pub(crate) phase: QueryPhase,
@@ -923,6 +1013,177 @@ impl Engine {
         }
     }
 
+    /// Capture the active query's replay snapshot (including calibration) *before* teardown.
+    fn capture_replay_request(
+        &mut self,
+        source: SourceId,
+        consume_target: bool,
+    ) -> Option<ReplayRequest> {
+        let (id, inputs, program, output, resample, target, missing_shards) = {
+            let q = self.query.as_mut()?;
+            if !q.inputs.iter().any(|b| b.source == source) {
+                return None;
+            }
+            let target = if consume_target {
+                q.retry_target.take()?
+            } else {
+                q.retry_target.clone()?
+            };
+            (
+                q.id,
+                q.inputs.clone(),
+                q.program.clone(),
+                q.output.clone(),
+                q.resample,
+                target,
+                q.stats.missing_shards,
+            )
+        };
+        let calibration = self.take_replay_calibration(&target);
+        Some(ReplayRequest {
+            id,
+            inputs,
+            program,
+            output,
+            resample,
+            target,
+            calibration,
+            missing_shards,
+        })
+    }
+
+    /// Unified replay state transition for stale packed TIFFs, speculative
+    /// validator changes / stream failures, and stale packed Zarr shards.
+    ///
+    /// Always captures [`ReplayRequest`] (including per-scene calibration)
+    /// *before* teardown, invalidates residency uniformly across `Target`
+    /// variants, tears down the active query/source cleanly, and restarts
+    /// under the original [`QueryId`].
+    pub(crate) fn replay_active_query(&mut self, cause: ReplayCause) -> Result<bool, ExecError> {
+        let source = cause.source();
+        // A pack retry verifies remaining packed participants before planning.
+        // More than one stale entry can therefore fall back within the same restart.
+        if matches!(cause, ReplayCause::StalePack { .. })
+            && self.query.as_ref().is_some_and(|q| {
+                q.retrying_pack
+                    && matches!(q.phase, QueryPhase::Discovering(_))
+                    && q.inputs.iter().any(|input| input.source == source)
+            })
+        {
+            self.sources.remove(source);
+            self.invalidate_source_state(source);
+            self.sources.want_parse(source);
+            return Ok(true);
+        }
+
+        if matches!(cause, ReplayCause::StaleZarrShard { .. })
+            && !self
+                .query
+                .as_ref()
+                .is_some_and(|q| q.inputs.iter().any(|i| i.source == source))
+        {
+            self.invalidate_source_state(source);
+            return Ok(false);
+        }
+
+        let consume_target = matches!(
+            cause,
+            ReplayCause::StalePack { .. } | ReplayCause::StaleZarrShard { .. }
+        );
+        let request = self.capture_replay_request(source, consume_target);
+
+        if matches!(cause, ReplayCause::StaleZarrShard { .. }) && request.is_none() {
+            return Err(ExecError::DecodeProtocol(
+                "shard changed during live replay",
+            ));
+        }
+
+        let Some(mut req) = request else {
+            match cause {
+                ReplayCause::StalePack { .. } => {
+                    self.sources.remove(source);
+                    self.source_replaced(source);
+                }
+                ReplayCause::SpeculativeValidatorChanged { .. } => {
+                    self.sources.remove(source);
+                    self.invalidate_source_state(source);
+                    if self
+                        .query
+                        .as_ref()
+                        .is_some_and(|q| q.inputs.iter().any(|b| b.source == source))
+                    {
+                        self.sources.want_parse(source);
+                    }
+                }
+                ReplayCause::SpeculativeStreamFailed { .. } | ReplayCause::StaleZarrShard { .. } => {
+                }
+            }
+            return Ok(false);
+        };
+
+        if cause.invalidates_residency() {
+            req.invalidate_source(source);
+        }
+
+        match cause {
+            ReplayCause::StalePack { .. } => {
+                self.sources.remove(source);
+                self.source_replaced(source);
+                self.pending_actions.retain(|a| {
+                    !matches!(
+                        a,
+                        Action::Failed { query, .. } | Action::ProvisionalStretch { query, .. }
+                            if *query == req.id
+                    )
+                });
+            }
+            ReplayCause::SpeculativeValidatorChanged { .. } => {
+                self.finish_query(QueryExit::Cancelled);
+                self.sources.remove(source);
+                self.invalidate_source_state(source);
+            }
+            ReplayCause::SpeculativeStreamFailed { .. } => {
+                self.finish_query(QueryExit::Cancelled);
+                self.invalidate_source_state(source);
+            }
+            ReplayCause::StaleZarrShard { .. } => {
+                self.invalidate_source_state(source);
+            }
+        }
+
+        self.start_query_with_id(
+            req.id,
+            req.inputs,
+            req.program,
+            req.output,
+            req.resample,
+            req.target,
+            req.calibration,
+        );
+
+        match cause {
+            ReplayCause::StalePack { .. } => {
+                let q = self.query.as_mut().expect("restarted query");
+                q.retrying_pack = true;
+                q.retry_target = None;
+                for input in &q.inputs {
+                    self.sources.queue_identity(input.source);
+                }
+                self.sources.want_parse(source);
+            }
+            ReplayCause::StaleZarrShard { .. } => {
+                self.native_stats.missing_shards = req.missing_shards;
+                if let Some(q) = &mut self.query {
+                    q.stats.missing_shards = req.missing_shards;
+                }
+            }
+            ReplayCause::SpeculativeValidatorChanged { .. }
+            | ReplayCause::SpeculativeStreamFailed { .. } => {}
+        }
+
+        Ok(true)
+    }
+
     pub(crate) fn start_query(
         &mut self,
         inputs: Vec<InputBinding>,
@@ -1080,14 +1341,8 @@ impl Engine {
             stats,
             warmup: Warmup::Cold,
             submitted_ms: self.clock_ms,
-            retained_rows: BTreeMap::new(),
-            paged: None,
-            mosaic_extra: Vec::new(),
-            mosaic_raw_work: None,
             retry_target,
             retrying_pack: false,
-            pack_actions: VecDeque::new(),
-            pack_plan_error: None,
             series_programs: Vec::new(),
             is_view,
             residency_gen: self.residency.generation(),
@@ -1902,17 +2157,13 @@ impl Engine {
         let Some(q) = self.query.as_mut() else {
             return false;
         };
-        if q.id != query
-            || !matches!(
-                q.phase,
-                QueryPhase::Discovering(_) | QueryPhase::Planning(_)
-            )
-            || rows == 0
-            || u64::from(tile) >= self.native_stats.tiles_visible
-        {
+        if q.id != query || rows == 0 || u64::from(tile) >= self.native_stats.tiles_visible {
             return false;
         }
-        q.retained_rows.insert(tile, rows);
+        let Some(stage) = q.phase.planning_mut() else {
+            return false;
+        };
+        stage.retained_rows.insert(tile, rows);
         true
     }
 
@@ -2027,21 +2278,18 @@ impl Engine {
         if q.residency_gen == generation || !self.ledger_residency {
             return;
         }
-        let target = match &mut q.phase {
-            QueryPhase::Discovering(target) => target,
+        match &mut q.phase {
+            QueryPhase::Discovering(target) => {
+                Self::read_ledger_evidence(&mut self.residency, &q.inputs, target);
+            }
             QueryPhase::Planning(stage) => {
-                stage.staged = None;
-                &mut stage.target
+                let mut target = std::mem::replace(&mut stage.target, Target::Probe);
+                Self::read_ledger_evidence(&mut self.residency, &q.inputs, &mut target);
+                *stage = PlanStage::new(target);
             }
             _ => return,
-        };
-        Self::read_ledger_evidence(&mut self.residency, &q.inputs, target);
+        }
         q.residency_gen = generation;
-        q.retained_rows.clear();
-        q.pack_actions.clear();
-        q.paged = None;
-        q.mosaic_extra.clear();
-        q.mosaic_raw_work = None;
     }
 }
 

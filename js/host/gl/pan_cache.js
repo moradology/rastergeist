@@ -179,7 +179,7 @@ export class PanCache {
           const sy0 = Math.max(ry0 + py, 0), sy1 = Math.min(ry1 + py, height);
           if (sx0 >= sx1 || sy0 >= sy1) continue;
           gl.viewport(px, py, width, height);
-          this.setPageViewport(this._activePass, px, py, width, height);
+          this.passContext.setViewport(px, py, width, height);
           gl.scissor(sx0, sy0, sx1 - sx0, sy1 - sy0);
           gl.clear(gl.COLOR_BUFFER_BIT);
           // Shade only the pixel centers inside the display cap.
@@ -199,6 +199,8 @@ export class PanCache {
         }
       }
     }
+
+    if (rects.length) this.passContext.endFrame();
 
     // Present: one full-screen quad, integer texel fetches with wrap-around.
     const copy = pan.copy;
@@ -221,7 +223,11 @@ export class PanCache {
       gl.scissor(0, capLo, width, capHi - capLo);
       gl.enable(gl.SCISSOR_TEST);
       this.beginPass(this.overlay, dataPass, pan.spanX, pan.spanY);
-      flashing = this.drawScenesInView(this.overlay, dataPass, mx, my, view, now);
+      try {
+        flashing = this.drawScenesInView(this.overlay, dataPass, mx, my, view, now);
+      } finally {
+        this.passContext.endFrame();
+      }
     }
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);

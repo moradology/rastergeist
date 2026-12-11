@@ -9,6 +9,7 @@ import {
   COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, PAGED_ADDRESSING_GLSL,
   PAGED_RGBA_SAMPLING_GLSL, TILE_INPUTS_GLSL,
   createTexture, initPagedPass, pageTableBytes, poolBytes, poolCommands, poolGeometry, program as linkPass,
+  withDrawTarget,
 } from "../host/gl_native.js";
 import {
   RAMP, normalizeMosaic, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
@@ -725,20 +726,20 @@ export class SharedTileRenderer extends NativeRenderer {
     if (!target) {
       return { draws: 0, instances: 0, culled: 0, copies: new Set(), flashing: false, claimTarget: "budget-exceeded" };
     }
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo);
-    gl.viewport(0, 0, width, height);
-    gl.disable(gl.BLEND);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    this.beginClaims("private");
     let stats;
-    try {
-      stats = this.drawScenes({...frame, opacity: 1});
-    } finally {
-      gl.disable(gl.STENCIL_TEST);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
-      gl.viewport(x, y, width, height);
-    }
+    withDrawTarget(gl, target.fbo, destination, () => {
+      gl.viewport(0, 0, width, height);
+      gl.disable(gl.BLEND);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      this.beginClaims("private");
+      try {
+        stats = this.drawScenes({...frame, opacity: 1});
+      } finally {
+        gl.disable(gl.STENCIL_TEST);
+        gl.viewport(x, y, width, height);
+      }
+    });
     const copy = this.passes.composite;
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -844,41 +845,32 @@ void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u
     }
     this.frame.draws = this.frame.instances = this.frame.scenesDrawn = 0;
     origins.bind();
-    for (const p of showMesh ? [pass, this.passes.mesh] : [pass]) {
-      // A paged view with nothing to draw binds nothing.
-      if (!runs.length) break;
-      if (this.mosaicClaims && p !== pass) {
-        gl.disable(gl.STENCIL_TEST);
-        gl.enable(gl.BLEND);
-      }
-      gl.useProgram(p.p);
-      gl.uniformMatrix4fv(p.u_matrix, false, u32);
-      if (p === pass) {
-        gl.uniform1f(p.u_opacity, opacity);
-        this.bindPagedPass(p);
-        if (!this.isRgba) {
-          gl.uniform4f(p.u_hillshade, hillshade.strength, hillshade.exaggeration, hillshade.enabled ? 1 : 0, 0);
-          gl.uniform3f(p.u_light, light[0], light[1], light[2]);
+    this.passContext.beginFrame({
+      matrix: u32,
+      opacity,
+      ...(this.isRgba ? {} : {
+        hillshade: [hillshade.strength, hillshade.exaggeration, hillshade.enabled ? 1 : 0, 0],
+        light,
+      }),
+    });
+    try {
+      for (const p of showMesh ? [pass, this.passes.mesh] : [pass]) {
+        // A paged view with nothing to draw binds nothing.
+        if (!runs.length) break;
+        if (this.mosaicClaims && p !== pass) {
+          gl.disable(gl.STENCIL_TEST);
+          gl.enable(gl.BLEND);
         }
-        gl.activeTexture(gl.TEXTURE0);
-      }
-      let scene = null, currentPass = p;
-      for (let j = 0; j < runs.length; j += 3) {
-        const t = runs[j], oy = t.origin[1];
-        if (t.geometry !== scene) gl.bindVertexArray((scene = t.geometry).vao);
-        let active = p;
-        if (p === pass) {
+        if (p !== pass) this.passContext.usePass(p);
+        let scene = null;
+        for (let j = 0; j < runs.length; j += 3) {
+          const t = runs[j], oy = t.origin[1];
+          if (t.geometry !== scene) gl.bindVertexArray((scene = t.geometry).vao);
+          let active = p;
+          if (p === pass) {
             if (t.rawLayer && t.rawLayer !== this.gpuLayer) active = this.rawPass.pass(t.rawLayer);
-            if (active !== currentPass) {
-              currentPass = active;
-              gl.useProgram(active.p);
-              gl.uniformMatrix4fv(active.u_matrix, false, u32);
-              gl.uniform1f(active.u_opacity, opacity);
+            if (this.passContext.usePass(active)) {
               this.bindPagedPass(active, t);
-              if (!this.isRgba) {
-                gl.uniform4f(active.u_hillshade, hillshade.strength, hillshade.exaggeration, hillshade.enabled ? 1 : 0, 0);
-                gl.uniform3f(active.u_light, light[0], light[1], light[2]);
-              }
               gl.activeTexture(gl.TEXTURE0);
             } else {
               this._bindScene(active, t);
@@ -894,11 +886,14 @@ void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u
             gl.uniform3f(p.u_strip, t.flash?.y ?? 0, t.flash?.end ?? 0, fade);
             stats.flashing ||= fade > 0;
           }
-        if (active.u_cap) gl.uniform2f(active.u_cap, CAP - oy, CAP + oy);
-        this.drawCopies(t, runs[j + 1], runs[j + 2], active);
+          if (active.u_cap) gl.uniform2f(active.u_cap, CAP - oy, CAP + oy);
+          this.drawCopies(t, runs[j + 1], runs[j + 2], active);
+        }
       }
+    } finally {
+      this.passContext.endFrame();
+      gl.bindVertexArray(null);
     }
-    gl.bindVertexArray(null);
     stats.draws = this.frame.draws;
     stats.instances = this.frame.instances;
     stats.scenesDrawn = this.frame.scenesDrawn;

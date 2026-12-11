@@ -252,7 +252,17 @@ impl BandPools {
             ((py + 1) * page).min(dims[1]),
         );
         let by_domain = expr.opaque_by_domain();
-        if !by_domain && !expr.nearest_only() {
+        if !crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
+            first_valid: true,
+            dynamic_coverage: true,
+            lut_opaque: true,
+            nearest_sampling: by_domain || expr.nearest_only(),
+            geometry_confirmed: true,
+            analytics_needs_tile: false,
+            evidence: Some(crate::occlusion::OpacityEvidence::RawBandEval),
+        })
+        .should_prune()
+        {
             return false;
         }
         let mut sources = Vec::with_capacity(expr.inputs.len());
@@ -546,7 +556,17 @@ impl BandPools {
             }
             payload.extend(words);
             if let Some(mesh) = mesh {
-                if limits.lut_opaque || expr.rgb() {
+                if crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
+                    first_valid: true,
+                    dynamic_coverage: true,
+                    lut_opaque: limits.lut_opaque || expr.rgb(),
+                    nearest_sampling: true,
+                    geometry_confirmed: true,
+                    analytics_needs_tile: false,
+                    evidence: Some(crate::occlusion::OpacityEvidence::RawBandEval),
+                })
+                .should_prune()
+                {
                     upper_scenes.push((index, group, mesh, log2));
                 }
                 records.push(v4::Scene {

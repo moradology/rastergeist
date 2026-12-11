@@ -330,8 +330,9 @@ export class PagedView {
     if (this.gpuLayer) {
       this.flushPages();
     } else pool.bind();
-    if (pass.sceneVersion !== this.pagedVersion) {
-      pass.sceneVersion = this.pagedVersion;
+    const state = this.passContext.stateFor(pass);
+    if (state.sceneVersion !== this.pagedVersion) {
+      state.sceneVersion = this.pagedVersion;
       if (this.stack) {
         gl.uniform1i(pass.u_stack_size, this.pagedScenes.length);
         gl.uniform1i(pass.u_stack_op, this.stack.op);
@@ -344,13 +345,13 @@ export class PagedView {
       gl.uniform1i(pass.u_pool_layers, g.layers);
     }
     this._bindScene(pass, scene);
-    const style = pass.style ??= [];
+    const style = state.style ?? [];
 
     const tapBudget = Math.max(1, Math.floor(this.maxTaps / (scene?.rawLayer?.bindings.length ?? this.gpuLayer?.bindings.length ?? 1)));
     const next = [+Boolean(this.bilinear), tapBudget, +Boolean(this.discrete), this.ramp?.[0] ?? 0, this.ramp?.[1] ?? 0,
       this.fixedLevel];
     if (next.some((v, i) => !Object.is(v, style[i]))) {
-      pass.style = next;
+      state.style = next;
       gl.uniform1i(pass.u_bilinear, next[0]);
       gl.uniform1i(pass.u_max_taps, next[1]);
       if (pass.u_discrete) gl.uniform1i(pass.u_discrete, next[2]);
@@ -361,8 +362,9 @@ export class PagedView {
 
   _bindScene(pass, scene) {
     if (scene.rawLayer) this.rawPass.bind(pass, this.pools, scene, this.lut);
-    if (pass.levelUniforms === scene.uniforms) return;
-    pass.levelUniforms = scene.uniforms;
+    const state = this.passContext.stateFor(pass);
+    if (state.levelUniforms === scene.uniforms) return;
+    state.levelUniforms = scene.uniforms;
     const gl = this.gl;
     gl.uniform1i(pass.u_levels, scene.levels.length);
     gl.uniform1fv(pass.u_octave, scene.uniforms.octave);
@@ -385,11 +387,8 @@ export class PagedView {
 
   // Uniforms of the standalone paged data pass for a camera span of spanX × spanY.
   _beginPagedPass(pass, spanX, spanY) {
-    const gl = this.gl;
-    this._activePass = pass;
-    this._pagedScale = [2 / spanX, 2 / spanY];
-    gl.useProgram(pass.p);
-    gl.uniform2f(pass.u_scale, 2 / spanX, 2 / spanY);
+    this.passContext.beginFrame({ scale: [2 / spanX, 2 / spanY] });
+    this.passContext.usePass(pass);
     if (this.drawsPaged) this.bindPagedPass(pass);
   }
 
@@ -428,11 +427,7 @@ export class PagedView {
       gl.uniform3f(pass.u_strip, scene.flash?.y ?? 0, scene.flash?.end ?? 0, fade);
     } else {
       if (scene.rawLayer && scene.rawLayer !== this.gpuLayer) active = this.rawPass.pass(scene.rawLayer);
-      if (active !== this._activePass) {
-        this._activePass = active;
-        gl.useProgram(active.p);
-        if (this._pagedScale) gl.uniform2f(active.u_scale, this._pagedScale[0], this._pagedScale[1]);
-        if (this._lastViewport) this.setPageViewport(active, ...this._lastViewport);
+      if (this.passContext.usePass(active)) {
         this.bindPagedPass(active, scene);
       } else {
         this._bindScene(active, scene);

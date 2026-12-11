@@ -732,3 +732,353 @@ fn uncalibrated_first_valid_with_force_viewport_emits_viewport_fragment() {
         "16x16 forced viewport FirstValid must emit 256 samples"
     );
 }
+
+#[test]
+fn internal_mask_ifd_enforced_across_all_composite_reductions_and_expressions() {
+    use cogzilla_raster::Affine2D;
+    use cogzilla_tiff::{
+        Compression, MaskBlockLayout, MaskIfdMeta, Predictor,
+        fixture::{CogIndexBuilder, IfdMetaBuilder},
+    };
+    use std::io::Write;
+
+    let (w, h) = (64u32, 64u32);
+    let camera = Camera3857 {
+        bounds: [0., 0., f64::from(w), f64::from(h)],
+        width: w,
+        height: h,
+    };
+
+    // Data tile: 64x64 UInt16, every pixel = 7, nodata = None.
+    let raw_data: Vec<u8> = (0..(w * h))
+        .flat_map(|_| 7u16.to_le_bytes())
+        .collect();
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw_data).unwrap();
+    let data_blob = enc.finish().unwrap();
+
+    // 1-bit internal mask: checkerboard (x + y) % 2 == 0 => exactly 2,048 valid pixels.
+    let mut raw_mask = Vec::new();
+    for y in 0..h {
+        let row: Vec<u8> = (0..w)
+            .map(|x| if (x + y) % 2 == 0 { 255 } else { 0 })
+            .collect();
+        for group in row.chunks(8) {
+            raw_mask.push(
+                group
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |bits, (i, v)| bits | (u8::from(*v != 0) << (7 - i))),
+            );
+        }
+    }
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw_mask).unwrap();
+    let mask_blob = enc.finish().unwrap();
+
+    let data_off = 128u64;
+    let mask_off = data_off + data_blob.len() as u64;
+    let mut file = vec![0u8; data_off as usize];
+    file.extend_from_slice(&data_blob);
+    file.extend_from_slice(&mask_blob);
+
+    let make_masked_cog = |sparse_mask: bool| {
+        let mut ifd = IfdMetaBuilder::new(w, h)
+            .tile_size(w, h)
+            .sample_type(rg_core::SampleType::Uint16)
+            .pixel_to_crs(Affine2D {
+                a: 1.,
+                b: 0.,
+                c: 0.,
+                d: 0.,
+                e: -1.,
+                f: f64::from(h),
+            })
+            .offsets_and_counts(vec![data_off], vec![data_blob.len() as u32])
+            .build();
+        ifd.compression = Compression::Deflate;
+        ifd.mask_ifd = Some(Box::new(MaskIfdMeta {
+            width: w,
+            height: h,
+            tile_width: w,
+            tile_height: h,
+            tiles_across: 1,
+            tiles_down: 1,
+            bits_per_sample: 1,
+            compression: Compression::Deflate,
+            predictor: Predictor::None,
+            is_stripped: false,
+            layout: MaskBlockLayout {
+                tile_width: w,
+                tile_height: h,
+                predictor: Predictor::None,
+                compression: Compression::Deflate,
+                bits_per_sample: 1,
+            },
+            tile_offsets: Box::new([if sparse_mask { 0 } else { mask_off }]),
+            tile_byte_counts: Box::new([if sparse_mask { 0 } else { mask_blob.len() as u32 }]),
+        }));
+        CogIndexBuilder::from_ifd(ifd).epsg(3857).build()
+    };
+
+    let make_dense_cog = |val: u16| {
+        let raw: Vec<u8> = (0..(w * h)).flat_map(|_| val.to_le_bytes()).collect();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&raw).unwrap();
+        let blob = enc.finish().unwrap();
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(&blob);
+        let mut ifd = IfdMetaBuilder::new(w, h)
+            .tile_size(w, h)
+            .sample_type(rg_core::SampleType::Uint16)
+            .pixel_to_crs(Affine2D {
+                a: 1.,
+                b: 0.,
+                c: 0.,
+                d: 0.,
+                e: -1.,
+                f: f64::from(h),
+            })
+            .offsets_and_counts(vec![128], vec![blob.len() as u32])
+            .build();
+        ifd.compression = Compression::Deflate;
+        (CogIndexBuilder::from_ifd(ifd).epsg(3857).build(), bytes)
+    };
+
+    let run = |expr: &Expr, op: CompositeOp, force_viewport: bool, key_first: bool, sparse_mask: bool| {
+        let id = SourceId(91);
+        let mut engine = Engine::new(Config {
+            key_first,
+            ..Default::default()
+        });
+        let mut net = SimNet::new(71, 2, 13);
+        engine.register_source_index(id, make_masked_cog(sparse_mask));
+        net.add_source(id, file.clone(), "v1");
+        let scenes = vec![MosaicScene {
+            inputs: vec![InputBinding::fixed(id, 0, 0)],
+            bounds: None,
+        }];
+        engine.submit_composite(
+            scenes,
+            camera,
+            Program::compile(expr).unwrap(),
+            op,
+            force_viewport,
+            false,
+            None,
+        );
+        let mut words = vec![0u32; (w * h) as usize];
+        let stats = net
+            .drive(&mut engine, |e, a| {
+                match a {
+                    Action::PlannedGeometry(_) => {}
+                    Action::NativeStrip {
+                        row_start,
+                        data,
+                        token,
+                        ..
+                    } => {
+                        for (i, word) in data.chunks_exact(4).enumerate() {
+                            words[(row_start * w) as usize + i] =
+                                u32::from_le_bytes(word.try_into().unwrap());
+                        }
+                        e.release(token);
+                    }
+                    Action::Emit {
+                        rect, data, token, ..
+                    } => {
+                        for (i, word) in data.chunks_exact(4).enumerate() {
+                            let px = rect.x0 + (i as u32 % rect.width());
+                            let py = rect.y0 + (i as u32 / rect.width());
+                            words[(py * w + px) as usize] =
+                                u32::from_le_bytes(word.try_into().unwrap());
+                        }
+                        e.release(token);
+                    }
+                    other => panic!("unexpected action {other:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+        (words, stats, engine)
+    };
+
+    let check_checkerboard = |words: &[u32], engine: &mut Engine, valid_val: f32, invalid_val: Option<f32>| {
+        let mut valid_count = 0usize;
+        let mut invalid_count = 0usize;
+        let want_valid = r32ui::encode(valid_val);
+        let want_invalid = invalid_val.map_or(r32ui::NODATA, r32ui::encode);
+        for y in 0..h {
+            for x in 0..w {
+                let got = words[(y * w + x) as usize];
+                if (x + y) % 2 == 0 {
+                    assert_eq!(got, want_valid, "valid pixel ({x},{y})");
+                    valid_count += 1;
+                } else {
+                    assert_eq!(got, want_invalid, "masked pixel ({x},{y})");
+                    invalid_count += 1;
+                }
+            }
+        }
+        assert_eq!(valid_count, 2048);
+        assert_eq!(invalid_count, 2048);
+
+        // Verify warm point inspection matches rendered output on both valid & masked pixels.
+        for (x, y) in [(0u32, 0u32), (1, 0), (10, 10), (10, 11), (63, 63), (62, 63)] {
+            let p = engine
+                .inspect_point_3857(f64::from(x) + 0.5, f64::from(h - y) - 0.5)
+                .expect("warm composite inspection");
+            let want = if (x + y) % 2 == 0 {
+                Some(valid_val)
+            } else {
+                invalid_val
+            };
+            match want {
+                Some(v) => {
+                    assert!(p.valid, "expected valid inspection at ({x},{y})");
+                    assert_eq!(p.value as f32, v, "inspection value at ({x},{y})");
+                }
+                None => {
+                    assert!(!p.valid, "expected invalid inspection at ({x},{y})");
+                }
+            }
+        }
+    };
+
+    // 1. Count(b0) -> 2,048 valid pixels with count 1 (mask-only fast path)
+    for force_viewport in [false, true] {
+        let (words, stats, mut engine) = run(&Expr::band(0), CompositeOp::Count, force_viewport, false, false);
+        assert_eq!(stats.http_block_fetches, 1, "Count(b0) must only fetch mask");
+        assert_eq!(stats.bytes_ingested_blocks, mask_blob.len() as u64);
+        check_checkerboard(&words, &mut engine, 1.0, None);
+    }
+
+    // 2. Count(b0 + 1) -> 2,048 valid pixels with count 1 (NOT 4,096!)
+    let b0_plus_1 = Expr::add(Expr::band(0), Expr::constant(1.));
+    for force_viewport in [false, true] {
+        let (words, _stats, mut engine) = run(&b0_plus_1, CompositeOp::Count, force_viewport, false, false);
+        check_checkerboard(&words, &mut engine, 1.0, None);
+    }
+
+    // 3. Mean(b0 + 1) -> 2,048 valid pixels with value 8.0, 2,048 NODATA
+    for force_viewport in [false, true] {
+        let (words, _stats, mut engine) = run(&b0_plus_1, CompositeOp::Mean, force_viewport, false, false);
+        check_checkerboard(&words, &mut engine, 8.0, None);
+    }
+
+    // 4. BestByKey (native & warped, with key_first enabled) -> 2,048 valid = 7.0, 2,048 NODATA
+    for force_viewport in [false, true] {
+        let op = CompositeOp::BestByKey {
+            key_expr: Program::compile(&Expr::band(0)).unwrap(),
+            maximize: true,
+        };
+        let (words, _stats, mut engine) = run(&Expr::band(0), op, force_viewport, true, false);
+        check_checkerboard(&words, &mut engine, 7.0, None);
+    }
+
+    // 4b. Multi-scene BestByKey with key_first enabled where key (b0) carries the 1-bit internal
+    // mask and value (b1) is dense (value=7 on scene 0, value=11 on scene 1, scene 0 has higher key).
+    for force_viewport in [false, true] {
+        let mut engine = Engine::new(Config {
+            key_first: true,
+            ..Default::default()
+        });
+        let mut net = SimNet::new(73, 2, 13);
+        let (val0_cog, val0_bytes) = make_dense_cog(7);
+        let (val1_cog, val1_bytes) = make_dense_cog(11);
+        engine.register_source_index(SourceId(101), make_masked_cog(false));
+        engine.register_source_index(SourceId(102), val0_cog);
+        engine.register_source_index(SourceId(103), make_masked_cog(false));
+        engine.register_source_index(SourceId(104), val1_cog);
+        net.add_source(SourceId(101), file.clone(), "v1");
+        net.add_source(SourceId(102), val0_bytes, "v1");
+        net.add_source(SourceId(103), file.clone(), "v1");
+        net.add_source(SourceId(104), val1_bytes, "v1");
+        let scenes = vec![
+            MosaicScene {
+                inputs: vec![
+                    InputBinding::fixed(SourceId(101), 0, 0),
+                    InputBinding::fixed(SourceId(102), 0, 0),
+                ],
+                bounds: None,
+            },
+            MosaicScene {
+                inputs: vec![
+                    InputBinding::fixed(SourceId(103), 0, 0),
+                    InputBinding::fixed(SourceId(104), 0, 0),
+                ],
+                bounds: None,
+            },
+        ];
+        // Scene 0 key = b0 + 10 (17), Scene 1 key = b0 (7) -> scene 0 wins all 2,048 unmasked pixels!
+        let op = CompositeOp::BestByKey {
+            key_expr: Program::compile(&Expr::band(0)).unwrap(),
+            maximize: true,
+        };
+        engine.submit_composite_calibrated(
+            scenes,
+            camera,
+            Program::compile(&Expr::band(1)).unwrap(),
+            op,
+            force_viewport,
+            false,
+            None,
+            Vec::new(),
+            vec![
+                Program::compile(&Expr::add(Expr::band(0), Expr::constant(10.))).unwrap(),
+                Program::compile(&Expr::band(0)).unwrap(),
+            ],
+        );
+        let mut words = vec![0u32; (w * h) as usize];
+        net.drive(&mut engine, |e, a| {
+            match a {
+                Action::PlannedGeometry(_) => {}
+                Action::NativeStrip {
+                    row_start,
+                    data,
+                    token,
+                    ..
+                } => {
+                    for (i, word) in data.chunks_exact(4).enumerate() {
+                        words[(row_start * w) as usize + i] =
+                            u32::from_le_bytes(word.try_into().unwrap());
+                    }
+                    e.release(token);
+                }
+                Action::Emit {
+                    rect, data, token, ..
+                } => {
+                    for (i, word) in data.chunks_exact(4).enumerate() {
+                        let px = rect.x0 + (i as u32 % rect.width());
+                        let py = rect.y0 + (i as u32 / rect.width());
+                        words[(py * w + px) as usize] =
+                            u32::from_le_bytes(word.try_into().unwrap());
+                    }
+                    e.release(token);
+                }
+                other => panic!("unexpected action {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        check_checkerboard(&words, &mut engine, 7.0, None);
+    }
+
+    // 5. where(isvalid(b0), b0, 99) -> 2,048 pixels = 7.0, 2,048 pixels = 99.0!
+    let where_expr = Expr::select(
+        Expr::is_valid(Expr::band(0)),
+        Expr::band(0),
+        Expr::constant(99.),
+    );
+    for force_viewport in [false, true] {
+        let (words, _stats, mut engine) = run(&where_expr, CompositeOp::Mean, force_viewport, false, false);
+        check_checkerboard(&words, &mut engine, 7.0, Some(99.0));
+    }
+
+    // 6. Sparse all-zero internal mask tile drops the Value dep without fetching data.
+    for force_viewport in [false, true] {
+        let (words, stats, _engine) = run(&b0_plus_1, CompositeOp::Mean, force_viewport, false, true);
+        assert_eq!(stats.http_block_fetches, 0, "sparse mask must skip data fetch");
+        assert!(words.iter().all(|&word| word == r32ui::NODATA));
+    }
+}

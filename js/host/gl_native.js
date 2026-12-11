@@ -16,14 +16,17 @@ import { PAN_TELEMETRY_IDLE, PanCache, isPan } from "./gl/pan_cache.js";
 import {
   INSTANCE_BUFFER_BYTES, InstanceOrigins, MAX_INSTANCES, sceneGeometryBytes,
 } from "./gl/scene_geometry.js";
+import { PassContext } from "./gl/pass_context.js";
+import { withDrawTarget, withReadFbo, withUnpackState } from "./gl/gl_scope.js";
 
 // The renderer's shader chunks, program/texture helpers, Manifest v4 codec, coverage, pan
 // cache, scene geometry and page pool live in ./gl/; their public names are re-exported here.
 export {
   COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, INSTANCE_BUFFER_BYTES, MAX_LEVELS, MESH_OVERLAY_FS, ManifestSequenceError,
-  PAGED_ADDRESSING_GLSL, PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAN_TELEMETRY_IDLE,
+  PAGED_ADDRESSING_GLSL, PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAN_TELEMETRY_IDLE, PassContext,
   TILE_INPUTS_GLSL, UPLOAD_STATUS, createTexture, decodeR32ui, initPagedPass, linkProgram, manifestVersion, meshFromVertices, meshPixel,
   pageTableBytes, poolBytes, poolCommand, poolCommands, poolGeometry, program, sceneGeometryBytes,
+  withDrawTarget, withReadFbo, withUnpackState,
 };
 
 export const LUT_BYTES = 256 * 4;
@@ -95,6 +98,7 @@ export class NativeRenderer {
       throw error;
     }
     this.capabilities = caps;
+    this.passContext = new PassContext(gl);
     this.maxTaps = 24;
     const renderer = this;
     this.frame = { get labels() { return renderer.frameLabels(); }, flashing: false, kind: "direct", shadedPx: 0,
@@ -402,15 +406,12 @@ void main() {
     if (col < 0 || row < 0 || col >= grid.width || row >= grid.height) return null;
     const gl = this.gl;
     if (gl.isContextLost?.()) return null;
-    const previous = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     grid.readFbo ??= gl.createFramebuffer();
     if (!grid.readFbo) return null;
     const out = new Uint32Array(4);
-    try {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,grid.readFbo);
-      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,grid.tex,0);
-      gl.readPixels(col,row,1,1,gl.RGBA_INTEGER,gl.UNSIGNED_INT,out);
-    } finally {gl.bindFramebuffer(gl.READ_FRAMEBUFFER,previous);}
+    withReadFbo(gl, grid.readFbo, gl.TEXTURE_2D, grid.tex, 0, () => {
+      gl.readPixels(col, row, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
+    });
     return {ifd:0,tx:0,ty:0,col,row,valid:out[0] !== 0,value:decodeR32ui(out[0])};
   }
 
@@ -499,6 +500,7 @@ void main() {
       gl.disable(gl.BLEND);
       throw error;
     } finally {
+      this.passContext.endFrame();
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target);
     }
   }
@@ -524,30 +526,31 @@ uniform sampler2D u_image;
 out vec4 color;
 void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_COPY_VS);
     const target = this.directClaim = { width, height, bytes: 0 };
-    const previousFbo = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) ?? null;
     try {
       gl.activeTexture(gl.TEXTURE0);
       target.tex = this.texture(gl.RGBA8, width, height);
       target.fbo = gl.createFramebuffer();
       target.stencil = gl.createRenderbuffer();
       if (!target.fbo || !target.stencil) throw Error("Cannot allocate standalone mosaic claim target");
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo);
-      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.tex, 0);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, target.stencil);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, width, height);
-      gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, target.stencil);
-      if (gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-        throw Error("Incomplete standalone mosaic claim target");
-      }
+      withDrawTarget(gl, target.fbo, () => {
+        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.tex, 0);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, target.stencil);
+        try {
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, width, height);
+          gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, target.stencil);
+          if (gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+            throw Error("Incomplete standalone mosaic claim target");
+          }
+        } finally {
+          gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+        }
+      });
       target.bytes = bytes;
       this.accountFixed(bytes);
       return target;
     } catch (error) {
       this.releaseDirectClaimTarget();
       throw error;
-    } finally {
-      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, previousFbo);
     }
   }
 
@@ -597,8 +600,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
             this.frame.claimTarget = "budget-exceeded";
             continue;
           }
-          try {
-            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo);
+          withDrawTarget(gl, target.fbo, destination, () => {
             gl.viewport(0, 0, width, height);
             gl.disable(gl.SCISSOR_TEST);
             gl.disable(gl.BLEND);
@@ -607,13 +609,15 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
             gl.scissor(0, bottomEdge, width, topEdge - bottomEdge);
             gl.enable(gl.SCISSOR_TEST);
             this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
-            this.setPageViewport(pass, 0, 0, width, height);
+            this.passContext.setViewport(0, 0, width, height);
             this.beginClaims("private-d24s8");
-            flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
-          } finally {
-            gl.disable(gl.STENCIL_TEST);
-            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
-          }
+            try {
+              flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
+            } finally {
+              gl.disable(gl.STENCIL_TEST);
+              this.passContext.endFrame();
+            }
+          });
           const copy = this.directClaimCopy;
           gl.viewport(0, 0, width, height);
           gl.disable(gl.SCISSOR_TEST);
@@ -632,7 +636,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
           continue;
         }
         this.beginPass(pass, dataPass, x1 - x0, y1 - y0);
-        if (i === 0) this.setPageViewport(pass, 0, 0, width, height);
+        if (i === 0) this.passContext.setViewport(0, 0, width, height);
         if (claim) this.beginClaims("direct");
         try {
           if (paint) flashing = this.drawScenesInView(pass, dataPass, mx, my, bounds, now) || flashing;
@@ -641,6 +645,7 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
         }
       }
     } finally {
+      this.passContext.endFrame();
       gl.bindVertexArray(null);
       gl.disable(gl.BLEND);
       gl.disable(gl.SCISSOR_TEST);
@@ -663,20 +668,12 @@ void main() { color = texelFetch(u_image, ivec2(gl_FragCoord.xy), 0); }`, PAN_CO
     return frame;
   }
 
-  setPageViewport(pass, x, y, w, h) {
-    this._lastViewport = [x, y, w, h];
-    const last = pass.viewport;
-    if (last && last[0] === x && last[1] === y && last[2] === w && last[3] === h) return;
-    pass.viewport = [x, y, w, h];
-    this.gl.uniform4f(pass.u_viewport, x, y, w, h);
-  }
-
   // Uniforms shared by every tile of one pass, for a camera span of spanX × spanY.
   beginPass(pass, dataPass, spanX, spanY) {
     const gl = this.gl;
     if (pass === dataPass) return this._beginPagedPass(pass, spanX, spanY);
-    gl.useProgram(pass.p);
-    gl.uniform2f(pass.u_scale, 2 / spanX, 2 / spanY);
+    this.passContext.beginFrame({ scale: [2 / spanX, 2 / spanY] });
+    this.passContext.usePass(pass);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }

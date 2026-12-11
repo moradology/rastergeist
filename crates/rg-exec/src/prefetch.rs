@@ -812,54 +812,12 @@ impl Engine {
     /// Re-run a foreground request against fresh bytes under its original id.
     /// A validator change additionally invalidates metadata and both cache tiers.
     pub(super) fn restart_after_speculation(&mut self, source: SourceId, changed: bool) -> bool {
-        let retry = self.query.as_ref().and_then(|q| {
-            if !q.inputs.iter().any(|b| b.source == source) {
-                return None;
-            }
-            Some((
-                q.id,
-                q.inputs.clone(),
-                q.program.clone(),
-                q.output.clone(),
-                q.resample,
-                q.retry_target.clone()?,
-            ))
-        });
-        if let Some((id, inputs, program, output, resample, mut target)) = retry {
-            if changed {
-                match &mut target {
-                    Target::Native { have, .. } | Target::Camera { have, .. } => have.clear(),
-                    Target::Mosaic { have, pixels, .. } => {
-                        have.retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
-                        pixels
-                            .opaque
-                            .retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
-                    }
-                    _ => {}
-                }
-            }
-            let calibration = self.take_replay_calibration(&target);
-            self.finish_query(QueryExit::Cancelled);
-            if changed {
-                self.sources.remove(source);
-            }
-            self.invalidate_source_state(source);
-            self.start_query_with_id(id, inputs, program, output, resample, target, calibration);
-            true
+        let cause = if changed {
+            ReplayCause::SpeculativeValidatorChanged { source }
         } else {
-            if changed {
-                self.sources.remove(source);
-                self.invalidate_source_state(source);
-                if self
-                    .query
-                    .as_ref()
-                    .is_some_and(|q| q.inputs.iter().any(|b| b.source == source))
-                {
-                    self.sources.want_parse(source);
-                }
-            }
-            false
-        }
+            ReplayCause::SpeculativeStreamFailed { source }
+        };
+        self.replay_active_query(cause).unwrap_or(false)
     }
 
     /// Drop foreground copies on a validator mismatch. If the active query

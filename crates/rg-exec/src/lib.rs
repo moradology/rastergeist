@@ -44,13 +44,14 @@ use decode_pool::DecodePool;
 pub use rg_decode::BlockEnd;
 mod cache;
 mod eval;
+mod occlusion;
 mod planning;
 mod query;
 use planning::StepOutcome;
 pub use query::QueryProgram;
 use query::{
-    ActiveQuery, Admission, Analytics, PagedTiles, PlanStage, QueryPhase, RunState, StagedView,
-    Target, UnitState, Warmup, deps_ready,
+    ActiveQuery, Admission, Analytics, PagedTiles, PlanStage, QueryPhase, ReplayCause, RunState,
+    StagedView, Target, UnitState, Warmup, deps_ready,
 };
 mod block_stats;
 mod coverage;
@@ -960,65 +961,7 @@ impl Engine {
     }
 
     fn retry_stale_pack(&mut self, source: SourceId) {
-        // The retry verifies remaining packed participants before planning. More
-        // than one stale entry can therefore fall back within the same restart.
-        if self.query.as_ref().is_some_and(|q| {
-            q.retrying_pack
-                && matches!(q.phase, QueryPhase::Discovering(_))
-                && q.inputs.iter().any(|input| input.source == source)
-        }) {
-            self.sources.remove(source);
-            self.invalidate_source_state(source);
-            self.sources.want_parse(source);
-            return;
-        }
-        let retry = self.query.as_mut().and_then(|q| {
-            if !q.inputs.iter().any(|i| i.source == source) {
-                return None;
-            }
-            Some((
-                q.id,
-                q.inputs.clone(),
-                q.program.clone(),
-                q.output.clone(),
-                q.resample,
-                q.retry_target.take()?,
-            ))
-        });
-        let calibration = retry
-            .as_ref()
-            .map(|(_, _, _, _, _, target)| self.take_replay_calibration(target));
-        self.sources.remove(source);
-        self.source_replaced(source);
-        if let Some((id, inputs, program, output, resample, mut target)) = retry {
-            match &mut target {
-                Target::Native { have, .. } | Target::Camera { have, .. } => have.clear(),
-                Target::Mosaic { have, pixels, .. } => {
-                    have.retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
-                    pixels
-                        .opaque
-                        .retain(|bindings, _| !bindings.iter().any(|b| b.source == source));
-                }
-                _ => {}
-            }
-            self.pending_actions.retain(|a| !matches!(a, Action::Failed { query, .. } | Action::ProvisionalStretch { query, .. } if *query == id));
-            self.start_query_with_id(
-                id,
-                inputs,
-                program,
-                output,
-                resample,
-                target,
-                calibration.unwrap_or_default(),
-            );
-            let q = self.query.as_mut().expect("restarted query");
-            q.retrying_pack = true;
-            q.retry_target = None;
-            for input in &q.inputs {
-                self.sources.queue_identity(input.source);
-            }
-            self.sources.want_parse(source);
-        }
+        let _ = self.replay_active_query(ReplayCause::StalePack { source });
     }
 
     /// Push an arbitrary network chunk for an in-flight fetch.
@@ -1414,13 +1357,18 @@ impl Engine {
             return Action::Idle;
         }
 
-        if let Some(error) = self.query.as_mut().and_then(|q| q.pack_plan_error.take()) {
+        if let Some(error) = self
+            .query
+            .as_mut()
+            .and_then(|q| q.phase.planning_mut()?.pack_plan_error.take())
+        {
             return self.fail_query(ExecError::Plan(error));
         }
-        if let Some(action) = self.query.as_mut().and_then(|q| {
-            q.phase.run()?;
-            q.pack_actions.pop_front()
-        }) {
+        if let Some(action) = self
+            .query
+            .as_mut()
+            .and_then(|q| q.phase.run_mut()?.pack_actions.pop_front())
+        {
             return action;
         }
 
@@ -1440,8 +1388,10 @@ impl Engine {
                         queued |= self.sources.queue_identity(input.source);
                     }
                     if queued {
-                        q.pack_plan_error = Some(err);
-                        return Action::Yield;
+                        if let Some(stage) = q.phase.planning_mut() {
+                            stage.pack_plan_error = Some(err);
+                            return Action::Yield;
+                        }
                     }
                     self.apply_step_failure(err);
                     return self
@@ -1451,7 +1401,7 @@ impl Engine {
                 StepOutcome::Planned { manifest } => {
                     self.reconcile_ranges();
                     let q = self.query.as_mut().unwrap();
-                    let run = q.phase.run().expect("installed plan");
+                    let run = q.phase.run_mut().expect("installed plan");
                     let mut unconfirmed: BTreeSet<_> = q
                         .inputs
                         .iter()
@@ -1472,7 +1422,7 @@ impl Engine {
                         }
                     }
                     if let Some(manifest) = manifest {
-                        q.pack_actions.push_front(manifest);
+                        run.pack_actions.push_front(manifest);
                     }
                     let mut queued = false;
                     for source in unconfirmed {
@@ -1481,7 +1431,7 @@ impl Engine {
                     if queued {
                         return Action::Yield;
                     }
-                    published = q.pack_actions.pop_front();
+                    published = run.pack_actions.pop_front();
                     break;
                 }
                 StepOutcome::Pending {
@@ -1498,7 +1448,9 @@ impl Engine {
                     }
                     // Finish deriving block dependencies before exposing a view
                     // whose only evidence may still be packed geometry.
-                    q.pack_actions.push_back(blob);
+                    if let Some(stage) = q.phase.planning_mut() {
+                        stage.pack_actions.push_back(blob);
+                    }
                     remaining = remaining.saturating_sub(cost.max(1));
                     if remaining == 0 {
                         break;

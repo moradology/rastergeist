@@ -157,6 +157,10 @@ fn warped_cells(
     value_footprint: Option<u8>,
     mut visit: impl FnMut(Rect, &[RowView<'_>], &[u8]),
 ) {
+    let (value_deps, mask_deps): (Vec<_>, Vec<_>) = deps
+        .iter()
+        .copied()
+        .partition(|d| d.role == rg_plan::DepRole::Value);
     let capacity = rg_plan::composite_cell_pixels(rect);
     let mut u = vec![0.0; capacity];
     let mut v = vec![0.0; capacity];
@@ -186,6 +190,7 @@ fn warped_cells(
             let (tw, th) = meta.tile_shape(slot);
             let mut previous_origin = None;
             let mut tile = None;
+            let mut mask_tile = None;
             for i in 0..len {
                 if !u[i].is_finite() || !v[i].is_finite() {
                     if check_value {
@@ -201,13 +206,13 @@ fn warped_cells(
                 let origin = (warp.input_idx, y / th * th, x / tw * tw);
                 if previous_origin != Some(origin) {
                     previous_origin = Some(origin);
-                    tile = deps
+                    tile = value_deps
                         .binary_search_by_key(&origin, |d| {
                             (d.input_idx, d.block_origin_y, d.block_origin_x)
                         })
                         .ok()
                         .map(|pos| {
-                            let dep = &deps[pos];
+                            let dep = &value_deps[pos];
                             let spec = BlockRows::spec(blocks, &dep.block);
                             let band = blocks.plane_rows(
                                 &dep.block,
@@ -217,10 +222,44 @@ fn warped_cells(
                             );
                             (dep, spec, band)
                         });
+                    mask_tile = if !mask_deps.is_empty() {
+                        mask_deps
+                            .binary_search_by_key(&origin, |d| {
+                                (d.input_idx, d.block_origin_y, d.block_origin_x)
+                            })
+                            .ok()
+                            .map(|pos| {
+                                let dep = &mask_deps[pos];
+                                let spec = BlockRows::spec(blocks, &dep.block);
+                                let band = blocks.plane_rows(
+                                    &dep.block,
+                                    dep.row_start..dep.row_end,
+                                    dep.band_offset,
+                                    spec,
+                                );
+                                (dep, spec, band)
+                            })
+                    } else {
+                        None
+                    };
                 }
                 let Some((dep, spec, band)) = tile else {
                     continue;
                 };
+                if let Some((mdep, mspec, mband)) = mask_tile {
+                    let mrow = (y - mdep.block_origin_y - mdep.row_start) as usize;
+                    let msample = mrow * mspec.width as usize + (x - mdep.block_origin_x) as usize;
+                    let mbps = mspec.bytes_per_sample();
+                    let moff = mband.byte_offset(msample, mbps);
+                    let mraw = decode_sample_f64(
+                        &mband.bytes[moff..moff + mbps],
+                        mspec.sample_type,
+                        mspec.byte_order,
+                    );
+                    if mraw == 0.0 {
+                        continue;
+                    }
+                }
                 let row = (y - dep.block_origin_y - dep.row_start) as usize;
                 let sample = row * spec.width as usize + (x - dep.block_origin_x) as usize;
                 let bps = spec.bytes_per_sample();
@@ -348,23 +387,134 @@ fn contribute(
                         .max()
                         .unwrap_or(0),
                 );
-            let mut views = vec![RowView::Invalid; slots];
-            for y in 0..rect.height() {
-                for dep in deps {
-                    let spec = BlockRows::spec(blocks, &dep.block);
-                    let first = dep.row_start + y;
-                    let mut band =
-                        blocks.plane_rows(&dep.block, first..first + 1, dep.band_offset, spec);
-                    band.bytes = &band.bytes[dep.tile_x_off as usize
-                        * usize::from(band.stride)
-                        * spec.bytes_per_sample()..];
-                    views[dep.input_idx as usize] =
-                        band.view(spec.sample_type, spec.byte_order, spec.nodata);
+            let has_masks = deps
+                .iter()
+                .any(|d| d.role == rg_plan::DepRole::ValidityMask);
+            if !has_masks {
+                let mut views = vec![RowView::Invalid; slots];
+                for y in 0..rect.height() {
+                    for dep in deps {
+                        let spec = BlockRows::spec(blocks, &dep.block);
+                        let first = dep.row_start + y;
+                        let mut band =
+                            blocks.plane_rows(&dep.block, first..first + 1, dep.band_offset, spec);
+                        band.bytes = &band.bytes[dep.tile_x_off as usize
+                            * usize::from(band.stride)
+                            * spec.bytes_per_sample()..];
+                        views[dep.input_idx as usize] =
+                            band.view(spec.sample_type, spec.byte_order, spec.nodata);
+                    }
+                    for x in (0..rect.width()).step_by(LANES) {
+                        let end = x.saturating_add(LANES as u32).min(rect.width());
+                        let chunk =
+                            Rect::new(rect.x0 + x, rect.y0 + y, rect.x0 + end, rect.y0 + y + 1);
+                        evaluate(chunk, &views, x as usize, None);
+                    }
                 }
-                for x in (0..rect.width()).step_by(LANES) {
-                    let end = x.saturating_add(LANES as u32).min(rect.width());
-                    let chunk = Rect::new(rect.x0 + x, rect.y0 + y, rect.x0 + end, rect.y0 + y + 1);
-                    evaluate(chunk, &views, x as usize, None);
+            } else {
+                let mut value_deps: Vec<Option<&rg_plan::BlockDep>> = vec![None; slots];
+                let mut mask_deps: Vec<Option<&rg_plan::BlockDep>> = vec![None; slots];
+                for dep in deps {
+                    let slot = dep.input_idx as usize;
+                    match dep.role {
+                        rg_plan::DepRole::Value => value_deps[slot] = Some(dep),
+                        rg_plan::DepRole::ValidityMask => mask_deps[slot] = Some(dep),
+                    }
+                }
+                let mut masked_values = vec![0.0f32; slots * w];
+                let mut masked_valid = vec![0u8; slots * w];
+                for y in 0..rect.height() {
+                    for slot in 0..slots {
+                        let (Some(vdep), Some(mdep)) = (value_deps[slot], mask_deps[slot]) else {
+                            continue;
+                        };
+                        let vspec = BlockRows::spec(blocks, &vdep.block);
+                        let vfirst = vdep.row_start + y;
+                        let mut vband = blocks.plane_rows(
+                            &vdep.block,
+                            vfirst..vfirst + 1,
+                            vdep.band_offset,
+                            vspec,
+                        );
+                        let vbps = vspec.bytes_per_sample();
+                        vband.bytes =
+                            &vband.bytes[vdep.tile_x_off as usize * usize::from(vband.stride) * vbps..];
+
+                        let mspec = BlockRows::spec(blocks, &mdep.block);
+                        let mfirst = mdep.row_start + y;
+                        let mut mband = blocks.plane_rows(
+                            &mdep.block,
+                            mfirst..mfirst + 1,
+                            mdep.band_offset,
+                            mspec,
+                        );
+                        let mbps = mspec.bytes_per_sample();
+                        mband.bytes =
+                            &mband.bytes[mdep.tile_x_off as usize * usize::from(mband.stride) * mbps..];
+
+                        let dst_v = &mut masked_values[slot * w..(slot + 1) * w];
+                        let dst_m = &mut masked_valid[slot * w..(slot + 1) * w];
+                        for i in 0..w {
+                            let moff = mband.byte_offset(i, mbps);
+                            let mraw = decode_sample_f64(
+                                &mband.bytes[moff..moff + mbps],
+                                mspec.sample_type,
+                                mspec.byte_order,
+                            );
+                            if mraw == 0.0 {
+                                dst_v[i] = 0.0;
+                                dst_m[i] = 0;
+                                continue;
+                            }
+                            let voff = vband.byte_offset(i, vbps);
+                            let raw = decode_sample_f64(
+                                &vband.bytes[voff..voff + vbps],
+                                vspec.sample_type,
+                                vspec.byte_order,
+                            );
+                            if vspec
+                                .nodata
+                                .is_some_and(|nd| raw == nd || (raw.is_nan() && nd.is_nan()))
+                            {
+                                dst_v[i] = 0.0;
+                                dst_m[i] = 0;
+                            } else {
+                                dst_v[i] = raw as f32;
+                                dst_m[i] = 0xff;
+                            }
+                        }
+                    }
+                    let mut views = vec![RowView::Invalid; slots];
+                    for slot in 0..slots {
+                        if let Some(vdep) = value_deps[slot] {
+                            if mask_deps[slot].is_some() {
+                                views[slot] = RowView::ResampledF32 {
+                                    values: &masked_values[slot * w..(slot + 1) * w],
+                                    valid: &masked_valid[slot * w..(slot + 1) * w],
+                                };
+                            } else {
+                                let spec = BlockRows::spec(blocks, &vdep.block);
+                                let first = vdep.row_start + y;
+                                let mut band = blocks.plane_rows(
+                                    &vdep.block,
+                                    first..first + 1,
+                                    vdep.band_offset,
+                                    spec,
+                                );
+                                band.bytes = &band.bytes[vdep.tile_x_off as usize
+                                    * usize::from(band.stride)
+                                    * spec.bytes_per_sample()..];
+                                views[slot] =
+                                    band.view(spec.sample_type, spec.byte_order, spec.nodata);
+                            }
+                        }
+                    }
+                    for x in (0..rect.width()).step_by(LANES) {
+                        let end = x.saturating_add(LANES as u32).min(rect.width());
+                        let chunk =
+                            Rect::new(rect.x0 + x, rect.y0 + y, rect.x0 + end, rect.y0 + y + 1);
+                        evaluate(chunk, &views, x as usize, None);
+                    }
                 }
             }
         }
@@ -725,6 +875,71 @@ pub(super) fn patch_tile(id: usize, rect: Rect) -> NativeTileSpec {
     }
 }
 
+fn has_internal_mask(sources: &sources::SourceTable, inputs: &[InputBinding]) -> bool {
+    inputs.iter().any(|b| {
+        let Some(cog) = sources.index(b.source) else {
+            return false;
+        };
+        match b.ifd {
+            rg_georef::IfdChoice::Fixed(ifd) => cog
+                .ifds
+                .get(usize::from(ifd))
+                .is_some_and(|d| d.mask_ifd.is_some()),
+            rg_georef::IfdChoice::Auto => cog.ifds.iter().any(|d| d.mask_ifd.is_some()),
+        }
+    })
+}
+
+/// Apply resident internal TIFF validity masks to point locations.
+/// Returns `false` if a non-sparse mask block is required but not resident.
+fn apply_internal_masks(
+    sources: &sources::SourceTable,
+    blocks: &BlockStore,
+    locs: &mut [Option<rg_georef::PointBlock>],
+) -> bool {
+    for loc in locs.iter_mut().flatten() {
+        let Some(read) = loc.block else { continue };
+        let Some(cog) = sources.index(read.key.source) else {
+            continue;
+        };
+        let Some((mask_key, mask_ifd)) = rg_plan::internal_mask_block(cog, read.key) else {
+            continue;
+        };
+        let idx = (mask_key.block_idx & 0x7fff_ffff) as usize;
+        if mask_ifd
+            .tile_byte_range(idx)
+            .is_none_or(|(o, n)| o == 0 || n == 0)
+        {
+            loc.block = None;
+            continue;
+        }
+        let mask_loc = rg_georef::PointBlock {
+            block: Some(rg_georef::PointRead {
+                key: mask_key,
+                band_offset: 0,
+                ..read
+            }),
+            ..*loc
+        };
+        if !inspect::resident(blocks, &mask_loc) {
+            return false;
+        }
+        let mspec = BlockRows::spec(blocks, &mask_key);
+        let mbps = mspec.bytes_per_sample();
+        let mband = blocks.plane_rows(&mask_key, read.row..read.row + 1, 0, mspec);
+        let moff = read.col as usize * usize::from(mband.stride) * mbps;
+        let mraw = decode_sample_f64(
+            &mband.bytes[moff..moff + mbps],
+            mspec.sample_type,
+            mspec.byte_order,
+        );
+        if mraw == 0.0 {
+            loc.block = None;
+        }
+    }
+    true
+}
+
 impl Engine {
     /// Reconstruct contributors from warm keys and value validity at this cursor.
     /// A proof for the local block can replace reading that scene's value. The
@@ -744,7 +959,7 @@ impl Engine {
         let mut covering = None;
         let mut contributors = 0;
         for (t, inputs) in self.last_rendered_levels.iter().enumerate() {
-            let locs = match rg_plan::SeriesSlot::locate(
+            let mut locs = match rg_plan::SeriesSlot::locate(
                 self.sources.indices(),
                 inputs,
                 x,
@@ -755,6 +970,9 @@ impl Engine {
                 rg_plan::SeriesSlot::Outside => continue,
                 _ => return None,
             };
+            if !apply_internal_masks(&self.sources, &self.blocks, &mut locs) {
+                return None;
+            }
             let primary = locs[0]?;
             for (i, loc) in locs.iter().enumerate() {
                 let Some(loc) = loc else { continue };
@@ -835,7 +1053,7 @@ impl Engine {
         }
         if let Some(scene) = ranking.winner(0) {
             let inputs = &self.last_rendered_levels[usize::from(scene.0)];
-            let rg_plan::SeriesSlot::Covered(locs) = rg_plan::SeriesSlot::locate(
+            let rg_plan::SeriesSlot::Covered(mut locs) = rg_plan::SeriesSlot::locate(
                 self.sources.indices(),
                 inputs,
                 x,
@@ -844,6 +1062,9 @@ impl Engine {
             ) else {
                 return None;
             };
+            if !apply_internal_masks(&self.sources, &self.blocks, &mut locs) {
+                return None;
+            }
             if !locs
                 .iter()
                 .flatten()
@@ -987,8 +1208,41 @@ impl Engine {
                     );
                 }
             }
+        } else if let Some((_, ref base_program)) = self.last_rendered_layers {
+            for (t, (s, inputs)) in values
+                .iter_mut()
+                .zip(&self.last_rendered_levels)
+                .enumerate()
+            {
+                if !has_internal_mask(&self.sources, inputs) {
+                    continue;
+                }
+                let mut slot = rg_plan::SeriesSlot::locate(
+                    self.sources.indices(),
+                    inputs,
+                    x,
+                    y,
+                    SeriesLevel::Render,
+                );
+                if let rg_plan::SeriesSlot::Covered(ref mut locs) = slot {
+                    if !apply_internal_masks(&self.sources, &self.blocks, locs) {
+                        return None;
+                    }
+                    let calibrated = self
+                        .scene_programs
+                        .get(t)
+                        .map(|p| QueryProgram::Scalar(p.clone()));
+                    *s = series::sample_slot(
+                        &self.blocks,
+                        &mut self.frame,
+                        &slot,
+                        s.scene,
+                        calibrated.as_ref().unwrap_or(base_program),
+                    );
+                }
+            }
         }
-        let keys = if let Some(program) = op.key() {
+        let mut keys = if let Some(program) = op.key() {
             let scenes: Vec<_> = self
                 .last_rendered_levels
                 .iter()
@@ -1012,6 +1266,38 @@ impl Engine {
         } else {
             Vec::new()
         };
+        if let Some(base_key) = op.key() {
+            for (t, (k, inputs)) in keys
+                .iter_mut()
+                .zip(&self.last_rendered_levels)
+                .enumerate()
+            {
+                if !has_internal_mask(&self.sources, inputs) {
+                    continue;
+                }
+                let mut slot = rg_plan::SeriesSlot::locate(
+                    self.sources.indices(),
+                    inputs,
+                    x,
+                    y,
+                    SeriesLevel::Render,
+                );
+                if let rg_plan::SeriesSlot::Covered(ref mut locs) = slot {
+                    if !apply_internal_masks(&self.sources, &self.blocks, locs) {
+                        return None;
+                    }
+                    let key_prog =
+                        QueryProgram::Scalar(self.scene_keys.get(t).unwrap_or(base_key).clone());
+                    *k = series::sample_slot(
+                        &self.blocks,
+                        &mut self.frame,
+                        &slot,
+                        k.scene,
+                        &key_prog,
+                    );
+                }
+            }
+        }
         let mut state = Reduction::with_scenes(op.kind(), 1, u16::try_from(values.len()).ok()?)?;
         let mut contributors = 0;
         let mut covering = None;

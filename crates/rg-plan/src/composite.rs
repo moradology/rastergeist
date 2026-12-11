@@ -66,25 +66,18 @@ pub fn mask_block_key(data: BlockKey, spatial: u32) -> BlockKey {
     }
 }
 
-/// Eligible physical mask entry for a Count whose expression preserves input validity.
-pub fn count_mask_block(
+/// Eligible physical internal mask IFD entry matching a data block's grid and tiling.
+pub fn internal_mask_block(
     cog: &CogIndex,
     data: BlockKey,
 ) -> Option<(BlockKey, &cogzilla_tiff::MaskIfdMeta)> {
+    if data.block_idx & MASK_INDEX != 0 {
+        return None;
+    }
     let ifd = cog.ifds.get(usize::from(data.ifd))?;
     let mask = ifd.mask_ifd.as_deref()?;
-    if !matches!(
-        ifd.sample_type,
-        rg_core::SampleType::Uint8
-            | rg_core::SampleType::Int8
-            | rg_core::SampleType::Uint16
-            | rg_core::SampleType::Int16
-            | rg_core::SampleType::Uint32
-            | rg_core::SampleType::Int32
-    ) || cog.nodata.is_some()
-        || cog.nodata_f64.is_some()
-        || (mask.width, mask.height, mask.tile_width, mask.tile_height)
-            != (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
+    if (mask.width, mask.height, mask.tile_width, mask.tile_height)
+        != (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
         || !matches!(mask.bits_per_sample, 1 | 8)
         || (mask.bits_per_sample == 1 && mask.predictor != cogzilla_codec::Predictor::None)
         || !matches!(
@@ -103,6 +96,28 @@ pub fn count_mask_block(
         .checked_mul(ifd.tiles_down)
         .filter(|&n| n > 0 && n <= MASK_INDEX)?;
     Some((mask_block_key(data, data.block_idx % tiles), mask))
+}
+
+/// Eligible physical mask entry for a Count whose expression preserves input validity.
+pub fn count_mask_block(
+    cog: &CogIndex,
+    data: BlockKey,
+) -> Option<(BlockKey, &cogzilla_tiff::MaskIfdMeta)> {
+    let ifd = cog.ifds.get(usize::from(data.ifd))?;
+    if !matches!(
+        ifd.sample_type,
+        rg_core::SampleType::Uint8
+            | rg_core::SampleType::Int8
+            | rg_core::SampleType::Uint16
+            | rg_core::SampleType::Int16
+            | rg_core::SampleType::Uint32
+            | rg_core::SampleType::Int32
+    ) || cog.nodata.is_some()
+        || cog.nodata_f64.is_some()
+    {
+        return None;
+    }
+    internal_mask_block(cog, data)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -558,6 +573,7 @@ impl Plan {
             if kind.mask_only() && identity_validity && inputs.len() == 1 {
                 plan.use_internal_masks(sources);
             }
+            plan.attach_internal_masks(sources);
             reads.push(plan);
         }
         // Compare ground resolution at the same destination location, so degrees,
@@ -804,7 +820,8 @@ impl Plan {
         let mut physical = BTreeSet::new();
         let mut intervals = BTreeMap::new();
         for dep in self.units.iter().flat_map(|u| &u.deps) {
-            if !values.contains(&dep.input_idx)
+            if dep.role != DepRole::Value
+                || !values.contains(&dep.input_idx)
                 || !physical.insert((dep.block, dep.band_offset, dep.input_idx))
             {
                 continue;
@@ -1142,6 +1159,89 @@ impl Plan {
             self.blocks.remove(&key);
             if let Some(b) = b {
                 self.blocks.insert(b.key, b);
+            }
+        }
+    }
+
+    /// Attach companion `DepRole::ValidityMask` dependencies for any data block whose
+    /// TIFF IFD carries a matching internal mask IFD. Sparse (all-zero) mask tiles
+    /// drop the corresponding `Value` dep (and orphan data block) without fetching it.
+    fn attach_internal_masks(&mut self, sources: &BTreeMap<SourceId, CogIndex>) {
+        let mut masks = BTreeMap::new();
+        for block in self.blocks.values() {
+            let cog = &sources[&block.key.source];
+            let Some((key, mask)) = internal_mask_block(cog, block.key) else {
+                continue;
+            };
+            let idx = key.block_idx & !MASK_INDEX;
+            let byte_range = mask
+                .tile_byte_range(idx as usize)
+                .filter(|&(off, len)| off != 0 && len != 0);
+            if let Some((offset, len)) = byte_range {
+                let mut physical = block.clone();
+                physical.key = key;
+                physical.offset = offset;
+                physical.compressed_len = len;
+                physical.spec = BlockSpec {
+                    width: mask.tile_width,
+                    height: mask.block_height(idx as usize),
+                    sample_type: if mask.bits_per_sample == 1 {
+                        rg_core::SampleType::Uint1
+                    } else {
+                        rg_core::SampleType::Uint8
+                    },
+                    layout: rg_format::SampleLayout::Interleaved { spp: 1 },
+                    samples_per_pixel: 1,
+                    compression: mask.compression,
+                    predictor: mask.predictor,
+                    planar_config: PlanarConfig::Chunky,
+                    photometric: 4,
+                    nodata: Some(0.),
+                    ..block.spec
+                };
+                masks.insert(block.key, Some(physical));
+            } else {
+                masks.insert(block.key, None);
+            }
+        }
+        if masks.is_empty() {
+            return;
+        }
+        let mut live_blocks = BTreeSet::new();
+        for u in &mut self.units {
+            let mut companion_deps = Vec::new();
+            u.deps.retain(|dep| {
+                if dep.role != DepRole::Value {
+                    live_blocks.insert(dep.block);
+                    return true;
+                }
+                match masks.get(&dep.block) {
+                    Some(Some(mask_block)) => {
+                        live_blocks.insert(dep.block);
+                        live_blocks.insert(mask_block.key);
+                        companion_deps.push(BlockDep {
+                            role: DepRole::ValidityMask,
+                            block: mask_block.key,
+                            band_offset: 0,
+                            ..*dep
+                        });
+                        true
+                    }
+                    Some(None) => false,
+                    None => {
+                        live_blocks.insert(dep.block);
+                        true
+                    }
+                }
+            });
+            u.deps.extend(companion_deps);
+        }
+        self.blocks.retain(|key, _| live_blocks.contains(key));
+        for (_, maybe_mask) in masks {
+            if let Some(mask_block) = maybe_mask
+                && live_blocks.contains(&mask_block.key)
+            {
+                self.blocks.entry(mask_block.key).or_insert(mask_block);
             }
         }
     }

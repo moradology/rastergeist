@@ -209,10 +209,7 @@ impl Engine {
             else {
                 unreachable!()
             };
-            q.phase = QueryPhase::Planning(PlanStage {
-                target,
-                staged: None,
-            });
+            q.phase = QueryPhase::Planning(PlanStage::new(target));
         }
         let QueryPhase::Planning(stage) = &mut q.phase else {
             return IDLE;
@@ -399,11 +396,11 @@ impl Engine {
                                             });
                                         }
                                     };
-                                    q.mosaic_raw_work = Some(raw.work);
+                                    stage.mosaic_raw_work = Some(raw.work);
                                     manifest = Some((0, Some(Action::GpuLayer(raw.manifest))));
                                 }
                             }
-                            if q.mosaic_raw_work.is_none() {
+                            if stage.mosaic_raw_work.is_none() {
                                 match paged_mosaic(
                                     &mut self.residency,
                                     planner.meshes(),
@@ -427,7 +424,7 @@ impl Engine {
                                             .map(|(_, m)| (m.indices.len() / 3) as u64)
                                             .sum();
                                         self.native_stats.tiles_visible += extra.len() as u64;
-                                        q.mosaic_extra = extra;
+                                        stage.mosaic_extra = extra;
                                     }
                                     Err(e) => break 'step Err(e),
                                 }
@@ -472,9 +469,10 @@ impl Engine {
                         } as u64;
                         stats.resident_tiles_skipped = stats.resident_hidden_tiles + exact as u64;
                         if self.ledger_residency {
-                            q.retained_rows = self.residency.resumed().collect();
+                            stage.retained_rows = self.residency.resumed().collect();
                             if self.page_readback {
-                                q.retained_rows
+                                stage
+                                    .retained_rows
                                     .extend(self.residency.pages().readable_tiles());
                             }
                         }
@@ -501,10 +499,10 @@ impl Engine {
                         // Clipping adds its checked projections to the view's count.
                         self.native_stats.proj_points = layout.view.proj_points;
                         let mut tiles: Vec<_> = layout.view.tiles.iter().map(|m| m.tile).collect();
-                        tiles.extend(q.mosaic_extra.iter().map(|e| e.2));
+                        tiles.extend(stage.mosaic_extra.iter().map(|e| e.2));
                         masks.resize_with(tiles.len(), || ClipMask::Empty);
                         let mut groups = layout.scene_ids.clone();
-                        groups.extend(q.mosaic_extra.iter().map(|e| e.0));
+                        groups.extend(stage.mosaic_extra.iter().map(|e| e.0));
                         let mut layers = BTreeMap::new();
                         for (mask, &id) in masks.iter().zip(&layout.scene_ids) {
                             if matches!(mask, ClipMask::Full) && !layers.contains_key(&id) {
@@ -524,17 +522,17 @@ impl Engine {
                             layers,
                             &mut self.histogram_cache,
                         );
-                        if q.mosaic_raw_work.is_none()
+                        if stage.mosaic_raw_work.is_none()
                             && self.ledger_residency
                             && self.page_readback
                         {
                             hist.queue_shadows(&tiles, |t| {
-                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                stage.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
                             });
                         } else if !self.ledger_residency {
                             hist.queue_shadows(&tiles, |t| {
                                 let id = layout.scene_ids[t.tile_id as usize];
-                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                stage.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
                                     && have
                                         .get(&scenes[id].inputs)
                                         .is_some_and(|keys| keys.contains(&t.coord()))
@@ -554,7 +552,7 @@ impl Engine {
                         have.get(&scenes[id].inputs)
                             .is_some_and(|keys| keys.contains(&t.coord()))
                     };
-                    let retained = &q.retained_rows;
+                    let retained = &stage.retained_rows;
                     self.native_stats.retained_rows = layout
                         .view
                         .tiles
@@ -567,8 +565,9 @@ impl Engine {
                             (h > 1).then(|| u64::from(rows.min(h - 1)))
                         })
                         .sum();
-                    let used_raw_work = q.mosaic_raw_work.is_some();
-                    let (mut plan, coarse_units) = if let Some(raw_work) = q.mosaic_raw_work.take()
+                    let used_raw_work = stage.mosaic_raw_work.is_some();
+                    let (mut plan, coarse_units) = if let Some(raw_work) =
+                        stage.mosaic_raw_work.take()
                     {
                         let mut planner = rg_plan::NativeRowPlanner::new(
                             self.sources.indices(),
@@ -601,7 +600,7 @@ impl Engine {
                         (planner.finish(), 0)
                     } else {
                         layout.schedule_with_extra(
-                            &q.mosaic_extra,
+                            &stage.mosaic_extra,
                             self.sources.indices(),
                             scenes,
                             self.arena.budget(),
@@ -613,15 +612,25 @@ impl Engine {
                         )?
                     };
                     let mut confirmed = BTreeSet::new();
-                    let witness = !used_raw_work
-                        && self.cfg.predecode_occlusion
-                        && scenes
-                            .iter()
-                            .flat_map(|s| &s.inputs)
-                            .all(|b| self.sources.geometry_confirmed(b.source))
-                        && self.cfg.dynamic_coverage
-                        && layout.kind == rg_core::CompositeKind::FirstValid
-                        && q.output.format == PixelFormat::R32ui;
+                    let geometry_confirmed = scenes
+                        .iter()
+                        .flat_map(|s| &s.inputs)
+                        .all(|b| self.sources.geometry_confirmed(b.source));
+                    let witness = crate::occlusion::decide_occlusion(
+                        crate::occlusion::OcclusionContext {
+                            first_valid: layout.kind == rg_core::CompositeKind::FirstValid,
+                            dynamic_coverage: self.cfg.dynamic_coverage,
+                            lut_opaque: true,
+                            nearest_sampling: true,
+                            geometry_confirmed,
+                            analytics_needs_tile: false,
+                            evidence: (!used_raw_work
+                                && self.cfg.predecode_occlusion
+                                && q.output.format == PixelFormat::R32ui)
+                                .then_some(crate::occlusion::OpacityEvidence::BlockStats),
+                        },
+                    )
+                    .should_prune();
                     acceleration = Some(apply_stats(
                         &mut plan,
                         &q.program,
@@ -643,18 +652,33 @@ impl Engine {
                             0
                         };
                         for (i, unit) in plan.units.iter().enumerate().skip(protected) {
-                            if let Some(tile) = unit.native_tile()
-                                && hidden.contains(&tile.tile_id)
-                                && native_hist.as_ref().is_none_or(|h| {
-                                    matches!(h.masks[tile.tile_id as usize], ClipMask::Empty)
-                                })
-                            {
-                                if let Some(last) = preloaded.last_mut()
-                                    && last.end == i
+                            if let Some(tile) = unit.native_tile() {
+                                let analytics_needs_tile = native_hist.as_ref().is_some_and(|h| {
+                                    !matches!(h.masks[tile.tile_id as usize], ClipMask::Empty)
+                                });
+                                if crate::occlusion::decide_occlusion(
+                                    crate::occlusion::OcclusionContext {
+                                        first_valid: layout.kind
+                                            == rg_core::CompositeKind::FirstValid,
+                                        dynamic_coverage: self.cfg.dynamic_coverage,
+                                        lut_opaque: true,
+                                        nearest_sampling: true,
+                                        geometry_confirmed,
+                                        analytics_needs_tile,
+                                        evidence: hidden
+                                            .contains(&tile.tile_id)
+                                            .then_some(crate::occlusion::OpacityEvidence::BlockStats),
+                                    },
+                                )
+                                .should_prune()
                                 {
-                                    last.end = i + 1;
-                                } else {
-                                    preloaded.push(i..i + 1);
+                                    if let Some(last) = preloaded.last_mut()
+                                        && last.end == i
+                                    {
+                                        last.end = i + 1;
+                                    } else {
+                                        preloaded.push(i..i + 1);
+                                    }
                                 }
                             }
                         }
@@ -870,7 +894,7 @@ impl Engine {
                                     ty: t.coord.ty,
                                     valid_rect: t.rect,
                                 });
-                                q.paged = Some(PagedTiles {
+                                stage.paged = Some(PagedTiles {
                                     root_ifd: mesh
                                         .as_ref()
                                         .and_then(|m| m.levels.last())
@@ -893,9 +917,10 @@ impl Engine {
                         )];
                         manifest = Some((view.resolved_ifd, Some(blob)));
                         if self.ledger_residency {
-                            q.retained_rows = self.residency.resumed().collect();
+                            stage.retained_rows = self.residency.resumed().collect();
                             if self.page_readback {
-                                q.retained_rows
+                                stage
+                                    .retained_rows
                                     .extend(self.residency.pages().readable_tiles());
                             }
                         }
@@ -914,7 +939,7 @@ impl Engine {
                         return Ok(None);
                     };
                     let mut tiles = view.tiles.iter().map(|m| m.tile).collect::<Vec<_>>();
-                    let resident: BTreeSet<_> = match &q.paged {
+                    let resident: BTreeSet<_> = match &stage.paged {
                         // A paged view streams what its manifest left incomplete:
                         // also the tiles that share a page with a visible one,
                         // and none whose pages stay unmapped.
@@ -943,18 +968,18 @@ impl Engine {
                             NativeHistogram::new(masks, &tiles, &mut self.histogram_cache, layer);
                         if raw_work.is_none() && self.ledger_residency && self.page_readback {
                             hist.queue_shadows(&tiles, |t| {
-                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                stage.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
                             });
                         } else if !self.ledger_residency {
                             hist.queue_shadows(&tiles, |t| {
-                                q.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
+                                stage.retained_rows.get(&t.tile_id) == Some(&t.valid_rect.height())
                                     && resident.contains(&t.coord())
                             });
                         }
                         native_hist = Some(hist);
                     }
                     self.native_stats.proj_points = view.proj_points;
-                    let retained = &q.retained_rows;
+                    let retained = &stage.retained_rows;
                     self.native_stats.retained_rows = tiles
                         .iter()
                         .filter(|t| !resident.contains(&t.coord()))
@@ -966,7 +991,7 @@ impl Engine {
                         .sum();
                     // Histogram masks already use stable manifest tile ids. Reorder
                     // only the decode queue so the root paints before refinement.
-                    let root_ifd = q.paged.as_ref().and_then(|p| p.root_ifd);
+                    let root_ifd = stage.paged.as_ref().and_then(|p| p.root_ifd);
                     if let Some(root) = root_ifd {
                         tiles.sort_by_key(|tile| tile.primary_ifd != root);
                     }
@@ -1477,7 +1502,7 @@ impl Engine {
                 .iter()
                 .any(|i| self.sources.needs_identity(i.source))
             {
-                q.pack_actions.push_back(action);
+                stage.pack_actions.push_back(action);
             } else {
                 self.pending_actions.push_back(action);
             }
@@ -1532,11 +1557,14 @@ impl Engine {
                 q.physical_offsets.insert((key.source, pb.offset));
             }
         }
-        // Planning-only inputs (`have`, camera) die with the stage; mosaic
-        // scenes survive in the run state to key the validity cache.
+        // Planning-only inputs (`have`, camera) and attempt scratch die with
+        // the stage; mosaic scenes and deferred pack actions move into RunState.
         let ordered = matches!(stage.target, Target::Camera { .. } | Target::Mosaic { .. });
-        let QueryPhase::Planning(PlanStage { target, .. }) =
-            std::mem::replace(&mut q.phase, QueryPhase::Discovering(Target::Probe))
+        let QueryPhase::Planning(PlanStage {
+            target,
+            pack_actions,
+            ..
+        }) = std::mem::replace(&mut q.phase, QueryPhase::Discovering(Target::Probe))
         else {
             unreachable!()
         };
@@ -1555,6 +1583,7 @@ impl Engine {
             ordered,
         );
         run.series_slots = series_slots;
+        run.pack_actions = pack_actions;
         if !self.blocks.is_empty() {
             // An in-flight block adopted from an earlier query keeps decoding up to
             // max(existing, new) rows. One that already stopped short is replaced at

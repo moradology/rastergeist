@@ -20,7 +20,7 @@ pub use rg_mesh::{
 mod composite;
 pub use composite::{
     AccId, AccRead, AccumulatorSpec, CompositeGrid, FoldOrder, LoopOrder, composite_cell_pixels,
-    composite_cells, count_mask_block, key_first_input_bound, mask_block_key,
+    composite_cells, count_mask_block, internal_mask_block, key_first_input_bound, mask_block_key,
 };
 mod native;
 mod point_series;
@@ -53,12 +53,23 @@ pub struct ReprojTarget {
     pub resample_halo: u32,
 }
 
+/// Role of a block dependency within an output unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DepRole {
+    /// Pixel sample values feeding an expression input slot.
+    #[default]
+    Value,
+    /// Per-pixel validity mask paired with the `Value` deps of the same `input_idx`.
+    ValidityMask,
+}
+
 /// Dependency of an output unit on a specific row range `[row_start, row_end)` inside a source block.
 ///
 /// Field meaning depends on the owning unit's [`UnitKind`]:
 ///
 /// - **Aligned** ([`UnitKind::Aligned`] and [`UnitKind::Native`]): source pixels map 1:1 onto
-///   output pixels. There is at most one dep per input slot (none for a sparse block).
+///   output pixels. There is at most one `Value` dep (and at most one `ValidityMask` dep) per
+///   input slot (none for a sparse block).
 /// - **Warped** ([`UnitKind::Warped`]): the block is one of possibly several that cover an
 ///   input's [`UnitInputWarp::src_rect`], which execution copies into a window and resamples.
 ///
@@ -67,6 +78,8 @@ pub struct ReprojTarget {
 pub struct BlockDep {
     /// Expression input slot this dependency feeds.
     pub input_idx: u8,
+    /// Whether this block supplies sample values or a per-pixel validity mask.
+    pub role: DepRole,
     pub block: BlockKey,
     /// Aligned: block-local column of the unit's leftmost output pixel.
     /// Warped: unused, always 0.
@@ -804,6 +817,7 @@ impl PlanBuilder {
                         } => slot,
                         _ => inp_idx as u8,
                     },
+                    role: DepRole::Value,
                     block: key,
                     tile_x_off: vis.x0 - tx * tw,
                     row_start: y - ty * th,
@@ -1101,6 +1115,7 @@ impl Plan {
 
                                 let dep = BlockDep {
                                     input_idx: inp_idx as u8,
+                                    role: DepRole::Value,
                                     block: key,
                                     tile_x_off: 0,
                                     row_start,

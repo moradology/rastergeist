@@ -121,6 +121,7 @@ impl Plan {
                     builder.register(
                         BlockDep {
                             input_idx: i as u8,
+                            role: DepRole::Value,
                             block: read.key,
                             tile_x_off: read.col,
                             row_start: read.row,

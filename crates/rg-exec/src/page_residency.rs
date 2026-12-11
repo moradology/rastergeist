@@ -794,9 +794,19 @@ impl PageState {
         lut_opaque: bool,
         mut pending: Option<&mut BTreeMap<PageKey, PageWitness>>,
     ) -> BTreeSet<PageKey> {
-        if !lut_opaque
-            || views.len() < 2
-            || pending.is_none() && !self.pages.values().any(|p| p.complete() && !p.has_nodata)
+        let has_evidence =
+            pending.is_some() || self.pages.values().any(|p| p.complete() && !p.has_nodata);
+        if views.len() < 2
+            || !crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
+                first_valid: true,
+                dynamic_coverage: true,
+                lut_opaque,
+                nearest_sampling: true,
+                geometry_confirmed: true,
+                analytics_needs_tile: false,
+                evidence: has_evidence.then_some(crate::occlusion::OpacityEvidence::RenderedPixels),
+            })
+            .should_prune()
         {
             return BTreeSet::new();
         }
@@ -808,9 +818,23 @@ impl PageState {
             if views[..i].iter().any(|v| v.group == lower.group) {
                 continue;
             }
-            let (Some(mesh), Some(reach)) = (lower.mesh, lower.filter_reach) else {
+            let Some(mesh) = lower.mesh else {
                 continue;
             };
+            if !crate::occlusion::decide_occlusion(crate::occlusion::OcclusionContext {
+                first_valid: true,
+                dynamic_coverage: lower.filter_reach.is_some(),
+                lut_opaque,
+                nearest_sampling: true,
+                geometry_confirmed: true,
+                analytics_needs_tile: false,
+                evidence: Some(crate::occlusion::OpacityEvidence::RenderedPixels),
+            })
+            .should_prune()
+            {
+                continue;
+            }
+            let reach = lower.filter_reach.expect("checked by decide_occlusion");
             for upper in &views[..i] {
                 // The triangles must rasterize identically. A hash alone cannot prove this.
                 let Some(top) = upper.mesh else { continue };
