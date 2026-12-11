@@ -408,12 +408,7 @@ impl DecodeWorker {
             })?;
         if self.staged.is_some()
             || fetch.pending_shares().any(|s| {
-                s.block.offset < end
-                    && fetch.cursor < s.end()
-                    && self
-                        .slots
-                        .get(&(s.block.key, s.generation))
-                        .is_some_and(Slot::blocks_ingest)
+                matches!(s.sink, rg_transport::ShareSink::Decoder(generation) if s.block.offset < end && fetch.cursor < s.end() && self.slots.get(&(s.block.key, generation)).is_some_and(Slot::blocks_ingest))
             })
         {
             return Err(DecodeError::WouldOverrun);
@@ -440,7 +435,11 @@ impl DecodeWorker {
             return;
         };
         while let Some(s) = p.slices.front_mut() {
-            let generation = self.transport[&p.fetch].shares()[s.share].generation;
+            let rg_transport::ShareSink::Decoder(generation) =
+                self.transport[&p.fetch].shares()[s.share].sink
+            else {
+                unreachable!("worker streams have a decoder")
+            };
             if let Some(slot) = self.slots.get_mut(&(s.key, generation)) {
                 match slot.push(&self.staging[s.range.clone()], s.completes_block) {
                     Ok((_, true)) => {}

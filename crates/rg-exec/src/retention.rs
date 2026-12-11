@@ -93,6 +93,10 @@ impl Engine {
     /// Disable speculative work during paced playback, including an already detached tail.
     pub fn set_draining_enabled(&mut self, enabled: bool) {
         self.draining_enabled = enabled;
+        if !enabled {
+            self.set_forecast(None);
+            self.limit_speculative();
+        }
         if !enabled && self.fetches.draining().is_some() {
             self.limit_detached();
         }
@@ -164,6 +168,9 @@ impl Engine {
             .release(q.accumulators.charged() + q.codec_headers.charged);
         let action = match exit {
             QueryExit::Completed => {
+                if !q.inputs.is_empty() && q.plan().is_some_and(|p| !p.units.is_empty()) {
+                    self.prefetch.current_complete = true;
+                }
                 q.stats.peak_arena_bytes = self.arena.query_peak();
                 let histogram = q
                     .output
@@ -216,6 +223,26 @@ impl Engine {
         let plan = reason.plan();
         // Leases are released after the caller's final `finish` filled the layers.
         self.histogram_cache.release_leases();
+        // Subscriptions are owned by this query, the compressed producer is
+        // independent. A replacement may replay the same bytes from offset zero.
+        let mut unsubscribe = Vec::new();
+        for (&key, entry) in &mut self.prefetch.store.entries {
+            if let Some((generation, _)) = entry.replay.take() {
+                unsubscribe.push((key, generation, entry.producer));
+            }
+        }
+        for (key, generation, producer) in unsubscribe {
+            if let Some(id) = producer {
+                self.fetches.unpromote(id, key, generation);
+            }
+            if self
+                .blocks
+                .get(&key)
+                .is_some_and(|b| b.generation == generation)
+            {
+                self.drop_if(&key, |r| r == Residency::Streaming);
+            }
+        }
         // Ring offsets and acknowledgement floors belong to one plan. Never
         // let a successor adopt a stream missing already-released rows.
         let rings: BTreeSet<_> = self
@@ -264,6 +291,7 @@ impl Engine {
                 }
             }
             FetchFate::CancelAll => {
+                self.prefetch.clear_ranges();
                 for id in self.fetches.keys().copied().collect::<Vec<_>>() {
                     self.discard_fetch(id, true);
                 }
@@ -285,7 +313,11 @@ impl Engine {
         let fed: BTreeSet<BlockKey> = self
             .fetches
             .values()
-            .flat_map(|f| f.pending_shares().map(|s| s.block.key))
+            .flat_map(|f| {
+                f.pending_shares()
+                    .filter(|s| matches!(s.sink, rg_transport::ShareSink::Decoder(_)))
+                    .map(|s| s.block.key)
+            })
             .collect();
         for key in self.blocks.keys().copied().collect::<Vec<_>>() {
             if !fed.contains(&key) {
@@ -297,6 +329,7 @@ impl Engine {
     /// Hard cancel, including detached streams still draining after query completion.
     pub fn cancel_active(&mut self) {
         self.epoch = crate::remote::next_epoch();
+        self.set_forecast(None);
         self.finish_query(QueryExit::Cancelled);
     }
 
@@ -349,6 +382,7 @@ impl Engine {
         let cancel = cancel && !queued;
         // Removing the fetch also drops its drain election and dispatch gate.
         if let Some(fetch) = self.fetches.remove(&id) {
+            self.producer_ended(id, &fetch);
             if cancel {
                 self.decode_pool.cancel(id);
             } else {
@@ -356,7 +390,10 @@ impl Engine {
             }
             for share in fetch.pending_shares() {
                 // A finished key may already have been evicted and fetched again.
-                self.forget_block(share.block.key);
+                if matches!(share.sink, rg_transport::ShareSink::Decoder(g) if self.blocks.get(&share.block.key).is_some_and(|b|b.generation==g))
+                {
+                    self.forget_block(share.block.key);
+                }
             }
         }
         if cancel {
@@ -390,7 +427,7 @@ impl Engine {
             let claims: Vec<_> = self
                 .fetches
                 .iter()
-                .filter(|(_, f)| f.is_background())
+                .filter(|(_, f)| f.is_background() && f.owner() != Some(FetchOwner::Speculative))
                 .map(|(&id, _)| id)
                 .collect();
             for id in claims {
@@ -401,6 +438,7 @@ impl Engine {
     }
 
     pub(super) fn limit_detached(&mut self) {
+        self.limit_speculative();
         // Prefer the shortest tail across ALL generations, breaking ties by ID.
         // Leave at least one connection available for foreground work, both
         // engine-wide and in the tail's own HTTP/1.1 origin pool.
@@ -415,7 +453,7 @@ impl Engine {
         let cancel: Vec<_> = self
             .fetches
             .iter()
-            .filter(|(_, f)| f.is_background() && f.owner() != Some(FetchOwner::Draining))
+            .filter(|(_, f)| f.owner() == Some(FetchOwner::Detached))
             .map(|(&id, _)| id)
             .collect();
         for id in cancel {
@@ -712,6 +750,7 @@ mod tests {
                     .fetches
                     .insert(FetchId(3), feeder(block_key(5), FetchOwner::Foreground));
                 engine.pending_actions.push_back(Action::Fetch {
+                    class: crate::FetchClass::Foreground,
                     object: rg_core::ObjectId::ROOT,
                     id: FetchId(3),
                     source: SourceId(1),

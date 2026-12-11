@@ -27,6 +27,7 @@
 
 use rg_core::{BlockKey, FetchId, FragToken, QueryId, SourceId};
 
+use crate::kinematics::{Motion, Sample};
 use rg_exec::{BlockEnd, ResponseMeta};
 
 use crate::cmd::{Cmd, Event, Outcome, Reply, RunKind, Submit, SubmitOptions};
@@ -202,6 +203,32 @@ fn decode(r: &mut Rd) -> R<Cmd> {
             multiplexed: r.bool()?,
         },
         8 => Cmd::SetDrainingEnabled(r.bool()?),
+        70 => Cmd::CameraSample(Sample {
+            t_ms: r.f64()?,
+            bounds: r.bounds()?,
+            width: r.u32()?,
+            height: r.u32()?,
+            motion: match r.u32()? {
+                0 => Motion::Unknown,
+                1 => Motion::Drag,
+                2 => Motion::WheelNotch,
+                3 => Motion::WheelContinuous,
+                4 => Motion::Program {
+                    target: r.bounds()?,
+                    eta_ms: r.f64()?,
+                },
+                _ => return err("invalid camera motion"),
+            },
+        }),
+        71 => Cmd::SetPrefetch(rg_exec::PrefetchPolicy {
+            enabled: r.bool()?,
+            throttled_ceiling: r.bool()?,
+            source_opt_out: r.words()?.into_iter().map(SourceId).collect(),
+            min_hit_rate: r.f64()?,
+        }),
+        72 => Cmd::ForecastTick(r.f64()?),
+        73 => Cmd::PrefetchStats,
+        74 => Cmd::SetForecastScale(r.f64()?),
         9 => Cmd::ResolveSource {
             url: r.str()?,
             revision: r.str()?,
@@ -699,6 +726,49 @@ pub fn encode_cmd(cmd: &Cmd) -> Vec<u8> {
         }
         Cmd::SetFetchTransport { fetch, multiplexed } => {
             w.u32(7).u64(fetch.0).u32(u32::from(*multiplexed));
+        }
+        Cmd::CameraSample(sample) => {
+            w.u32(70)
+                .f64(sample.t_ms)
+                .bounds(sample.bounds)
+                .u32(sample.width)
+                .u32(sample.height);
+            match sample.motion {
+                Motion::Unknown => {
+                    w.u32(0);
+                }
+                Motion::Drag => {
+                    w.u32(1);
+                }
+                Motion::WheelNotch => {
+                    w.u32(2);
+                }
+                Motion::WheelContinuous => {
+                    w.u32(3);
+                }
+                Motion::Program { target, eta_ms } => {
+                    w.u32(4).bounds(target).f64(eta_ms);
+                }
+            }
+        }
+        Cmd::SetPrefetch(policy) => {
+            w.u32(71)
+                .u32(policy.enabled.into())
+                .u32(policy.throttled_ceiling.into())
+                .u32(policy.source_opt_out.len() as u32);
+            for source in &policy.source_opt_out {
+                w.u32(source.0);
+            }
+            w.f64(policy.min_hit_rate);
+        }
+        Cmd::ForecastTick(now) => {
+            w.u32(72).f64(*now);
+        }
+        Cmd::SetForecastScale(scale) => {
+            w.u32(74).f64(*scale);
+        }
+        Cmd::PrefetchStats => {
+            w.u32(73);
         }
         Cmd::SetDrainingEnabled(on) => {
             w.u32(8).u32(u32::from(*on));
@@ -1280,6 +1350,7 @@ fn encode_reply(out: &mut Vec<u8>, reply: &Reply) {
         }
         Reply::Limits(l) => record(out, EV_LIMITS, &u32s(&l.words())),
         Reply::SourceBounds(b) => record(out, EV_SOURCE_BOUNDS, &b.map_or(vec![], |b| f64s(&b))),
+        Reply::PrefetchStats(words) => record(out, 37, &f64s(words)),
         Reply::NativeStats(s) => record(
             out,
             EV_NATIVE_STATS,

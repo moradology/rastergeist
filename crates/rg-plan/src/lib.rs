@@ -24,6 +24,7 @@ pub use composite::{
 };
 mod native;
 mod point_series;
+pub mod predict;
 pub use point_series::{SeriesLevel, SeriesSlot};
 pub mod prune;
 pub use prune::{BlockStats, ProvisionalStretch, PruneReport};
@@ -265,6 +266,36 @@ pub struct PlannedBlock {
     pub needed_rows: u32,
 }
 
+/// Resolve a physical source tile through the same sparse/planar/chunky lookup
+/// used for both foreground admission and compressed-byte prediction.
+fn resolve_tile_blocks(
+    cog: &CogIndex,
+    binding: ResolvedBinding,
+    tx: u32,
+    ty: u32,
+) -> Option<(BlockKey, u64, u32, BlockSpec)> {
+    let ifd = cog.ifds.get(usize::from(binding.ifd))?;
+    let (block_idx, location) = geometry_tile_block_index(ifd, tx, ty, binding.band)?;
+    let TileLocation::Data { offset, len } = location else {
+        return None;
+    };
+    let spec = BlockSpec::from_ifd(
+        ifd,
+        block_idx,
+        cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
+    );
+    Some((
+        BlockKey {
+            source: binding.source,
+            ifd: binding.ifd,
+            block_idx,
+        },
+        offset,
+        len,
+        spec,
+    ))
+}
+
 impl PlannedBlock {
     /// The same reservation is used by admission and by the zero-refetch simulation.
     pub fn storage_bytes(&self) -> usize {
@@ -312,12 +343,19 @@ fn select_cached_overview(grids: &SourceGrids, src_crs: &CrsModel, target: &Repr
     if grids.cog.ifds.len() <= 1 {
         return 0;
     }
-    let Ok(grid) = grids.get(0) else {
+    let Some(ratio) = overview_scale(grids, src_crs, target) else {
         return 0;
     };
-    let Some(inverse) = target.dst_pixel_to_crs.invert() else {
-        return 0;
-    };
+    overview_levels(grids)
+        .into_iter()
+        .rfind(|&(dec, _)| dec <= ratio * 1.15)
+        .map_or(0, |(_, idx)| idx)
+}
+
+// Local Jacobian over the target footprint, in source pixels per target pixel.
+fn overview_scale(grids: &SourceGrids, src_crs: &CrsModel, target: &ReprojTarget) -> Option<f64> {
+    let grid = grids.get(0).ok()?;
+    let inverse = target.dst_pixel_to_crs.invert()?;
     let view = TargetProjection {
         center_x: target
             .dst_pixel_to_crs
@@ -331,14 +369,10 @@ fn select_cached_overview(grids: &SourceGrids, src_crs: &CrsModel, target: &Repr
         target,
         inverse,
     };
-    let ratio = rg_georef::target_scale(
+    Some(rg_georef::target_scale(
         &view,
         [0., 0., f64::from(target.width), f64::from(target.height)],
-    );
-    overview_levels(grids)
-        .into_iter()
-        .rfind(|&(dec, _)| dec <= ratio * 1.15)
-        .map_or(0, |(_, idx)| idx)
+    ))
 }
 
 struct TargetProjection<'a> {
@@ -752,24 +786,10 @@ impl PlanBuilder {
                         binding.band,
                     ));
                 }
-                let Some((block_idx, loc)) = geometry_tile_block_index(ifd, tx, ty, binding.band)
+                let Some((key, offset, len, spec)) = resolve_tile_blocks(cog, *binding, tx, ty)
                 else {
                     continue;
                 };
-                let TileLocation::Data { offset, len } = loc else {
-                    continue;
-                };
-
-                let key = BlockKey {
-                    source: binding.source,
-                    ifd: binding.ifd,
-                    block_idx,
-                };
-                let spec = BlockSpec::from_ifd(
-                    ifd,
-                    block_idx,
-                    cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
-                );
                 let band_offset = match ifd.planar_config {
                     PlanarConfig::Chunky => binding.band,
                     PlanarConfig::Planar => 0,
@@ -1062,24 +1082,16 @@ impl Plan {
 
                         for ty in ty0..ty1 {
                             for tx in tx0..tx1 {
-                                let Some((block_idx, loc)) =
-                                    geometry_tile_block_index(ifd, tx, ty, binding.band)
+                                let physical = ResolvedBinding {
+                                    source: binding.source,
+                                    band: binding.band,
+                                    ifd: ifd_idx,
+                                };
+                                let Some((key, offset, len, spec)) =
+                                    resolve_tile_blocks(cog, physical, tx, ty)
                                 else {
                                     continue;
                                 };
-                                let TileLocation::Data { offset, len } = loc else {
-                                    continue;
-                                };
-                                let key = BlockKey {
-                                    source: binding.source,
-                                    ifd: ifd_idx,
-                                    block_idx,
-                                };
-                                let spec = BlockSpec::from_ifd(
-                                    ifd,
-                                    block_idx,
-                                    cog.nodata_f64.or_else(|| cog.nodata.map(f64::from)),
-                                );
                                 let block_y0 = ty * th;
                                 let row_start = src_rect.y0.saturating_sub(block_y0);
                                 let row_end =

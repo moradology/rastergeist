@@ -78,19 +78,64 @@ impl Engine {
             return (!headers.inflight.is_empty()).then_some(Action::Idle);
         }
         let budget = self.budget();
-        let Some(index) = headers
-            .queue
-            .iter()
-            .position(|p| budget.can_dispatch(self.network.origin(p.key.source)))
-        else {
+        let mut dispatch = None;
+        for (index, probe) in headers.queue.iter().enumerate() {
+            let key = probe.key;
+            let len = probe.compressed_len.min(18) as usize;
+            let store = &self.prefetch.store;
+            let entry = store.entries.get(&key).filter(|e| {
+                self.prefetch_allowed(key.source)
+                    && e.validator_epoch == store.epoch(key.source)
+                    && e.block.offset == probe.offset
+                    && e.block.len == probe.compressed_len
+                    && e.block.object == rg_core::ObjectId::ROOT
+            });
+            if let Some(e) = entry {
+                if e.bytes.len() >= len {
+                    let window = rg_format::zstd_frame_window(
+                        &e.bytes[..len],
+                        probe.decoded_len,
+                        probe.compressed_len,
+                    );
+                    let headers = &mut self.query.as_mut()?.codec_headers;
+                    headers.queue.remove(index);
+                    if let Some(window) = window {
+                        headers.windows.insert(key, window);
+                    }
+                    // Admission subscribes to this same producer or complete
+                    // compressed copy. No second prefix or decoder is allocated.
+                    return Some(Action::Yield);
+                }
+                if let Some(id) = e.producer
+                    && self.fetches.contains_key(&id)
+                {
+                    // Raise the current GET's priority only until the header is
+                    // available. Decoder ownership starts later at admission.
+                    if self.fetches[&id].is_background() {
+                        self.fetches.reassign(id, Some(probe.offset + len as u64));
+                    }
+                    continue;
+                }
+            }
+            if dispatch.is_none() && budget.foreground_fits(self.network.origin(key.source)) {
+                dispatch = Some((index, key.source, len));
+            }
+        }
+        let Some((index, source, len)) = dispatch else {
             return Some(Action::Idle);
         };
-        let len = headers.queue[index].compressed_len.min(18);
-        if !self.evict_for(len as usize, 0, &BTreeSet::new()) {
+        if self
+            .fetches
+            .values()
+            .any(|f| f.owner() == Some(FetchOwner::Speculative))
+        {
+            self.preempt_background_for(source);
+        }
+        if !self.evict_for(len, 0, &BTreeSet::new()) {
             return Some(
                 self.fail_query(
                     PlanError::BudgetInfeasible {
-                        needed: self.arena.used().saturating_add(len as usize),
+                        needed: self.arena.used().saturating_add(len),
                         budget: self.arena.budget(),
                     }
                     .into(),
@@ -103,20 +148,20 @@ impl Engine {
         let key = probe.key;
         let offset = probe.offset;
         q.codec_headers.inflight.insert(id, probe);
-        q.codec_headers.charged += len as usize;
-        self.arena.charge(len as usize);
+        q.codec_headers.charged += len;
+        self.arena.charge(len);
         q.stats.http_block_fetches += 1;
-        q.stats.issued_block_bytes += u64::from(len);
-        self.fetches.insert(
-            id,
-            Fetch::metadata(key.source, offset..offset + u64::from(len)),
-        );
-        Some(Action::Fetch {
+        q.stats.issued_block_bytes += len as u64;
+        self.fetches
+            .insert(id, Fetch::metadata(key.source, offset..offset + len as u64));
+        self.pending_actions.push_back(Action::Fetch {
+            class: crate::FetchClass::Foreground,
             object: rg_core::ObjectId::ROOT,
             source: key.source,
             id,
             offset,
-            len: len.into(),
-        })
+            len: len as u64,
+        });
+        self.pending_actions.pop_front()
     }
 }

@@ -1038,6 +1038,12 @@ impl Engine {
                         Err(e) => return Err(e),
                     }
                 };
+                self.prefetch.reset_scene_predictions();
+                self.prefetch.native = native.is_some();
+                self.prefetch.combined_grid = native.is_some();
+                if native.is_some() {
+                    self.prefetch.set_combined_bindings(&combined);
+                }
                 let grid = if let Some((mut view, mesh)) = native {
                     let cog = &sources[&primary.source];
                     self.native_stats.observe_camera_view(&view);

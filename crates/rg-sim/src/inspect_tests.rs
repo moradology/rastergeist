@@ -538,6 +538,7 @@ fn wasm_abi_probe_bounds_and_inspect_round_trip() {
                     source,
                     offset,
                     len,
+                    ..
                 },
             ) => {
                 assert_eq!(source, 7);

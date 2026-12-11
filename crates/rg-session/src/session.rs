@@ -139,6 +139,7 @@ impl DecodeAttachment {
 
 /// The pure-Rust driver of an [`Engine`].
 pub struct Session {
+    kinematics: crate::kinematics::CameraKinematics,
     engine: Engine,
     decode_attachment: Option<DecodeAttachment>,
     parked_reads: BTreeMap<FetchId, u32>,
@@ -182,6 +183,7 @@ impl Session {
         let epoch = ENGINE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         let first_query = epoch.wrapping_shl(QUERIES_PER_ENGINE_BITS).max(1);
         Self {
+            kinematics: Default::default(),
             engine: {
                 let mut engine = Engine::new(cfg);
                 // A session is driven by a GPU host: the ledger owns residency.
@@ -648,6 +650,48 @@ impl Session {
                 self.engine.set_fetch_drain_policy(fetch, policy);
             }
             Cmd::SetDrainingEnabled(on) => self.engine.set_draining_enabled(on),
+            Cmd::SetForecastScale(scale) => self.engine.set_forecast_scale(scale),
+            Cmd::CameraSample(sample) => self.kinematics.observe(sample),
+            Cmd::SetPrefetch(policy) => {
+                if !policy.enabled {
+                    self.kinematics = Default::default();
+                }
+                self.engine.set_prefetch(policy);
+            }
+            Cmd::ForecastTick(now) if now.is_finite() => {
+                self.engine.set_clock_ms(now);
+                self.engine.set_forecast(self.kinematics.forecast(now));
+                self.engine.forecast_tick();
+            }
+            Cmd::ForecastTick(_) => {}
+            Cmd::PrefetchStats => {
+                let s = self.engine.prefetch_stats();
+                let mut words = vec![
+                    s.state as u8 as f64,
+                    s.issued_bytes as f64,
+                    s.issued_blocks as f64,
+                    s.hit_bytes as f64,
+                    s.hit_blocks as f64,
+                    s.miss_bytes as f64,
+                    s.pending_bytes as f64,
+                    s.promoted_blocks as f64,
+                    s.promoted_bytes_saved as f64,
+                    s.superseded_blocks as f64,
+                    s.preemptions as f64,
+                    s.compressed_bytes as f64,
+                    s.compressed_budget as f64,
+                    s.predicted_hit_rate,
+                    s.hit_rate,
+                    s.brier,
+                ];
+                words.extend(s.forecast.as_ref().map_or([1., 0., 0., 0., 0.], |f| {
+                    [0., f.v[0], f.v[1], f.vz, f.sigma]
+                }));
+                for (origin, horizon) in &s.horizon_ms_by_origin {
+                    words.extend([*origin as f64, *horizon]);
+                }
+                return vec![Event::Reply(Reply::PrefetchStats(words))];
+            }
             Cmd::SetClockMs(ms) => self.engine.set_clock_ms(ms),
             Cmd::InstallHeaderPack { bytes, trust } => {
                 return vec![self.install_header_pack(&bytes, trust)];
@@ -1200,6 +1244,7 @@ impl Session {
                 },
             },
             Action::Fetch {
+                class,
                 id,
                 source,
                 object,
@@ -1214,6 +1259,7 @@ impl Session {
                     tag: PollTag::Fetch,
                     query: self.query_hint(),
                     payload: Payload::Fetch {
+                        class,
                         id: id.0,
                         source: source.0,
                         offset,
@@ -1430,6 +1476,20 @@ impl Session {
 
     pub fn arena_peak(&self) -> usize {
         self.engine.arena_peak()
+    }
+
+    pub fn observe_decode_us(&mut self, fetch: FetchId, bytes: u32, micros: f64) {
+        self.engine.observe_decode_us(fetch, bytes, micros);
+    }
+
+    pub fn fetch_class(&self, id: FetchId) -> Option<rg_exec::FetchClass> {
+        self.engine.has_fetch(id).then(|| {
+            if self.engine.fetch_is_speculative(id) {
+                rg_exec::FetchClass::Speculative
+            } else {
+                rg_exec::FetchClass::Foreground
+            }
+        })
     }
 
     pub fn foreground_bytes(&self, fetch: FetchId, len: usize) -> usize {

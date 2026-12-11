@@ -1001,6 +1001,7 @@ mod tests {
             .fetches
             .insert(queued, coalesced(30, 30, 40, &keys[3..]));
         engine.pending_actions.push_back(Action::Fetch {
+            class: crate::FetchClass::Foreground,
             object: rg_core::ObjectId::ROOT,
             id: queued,
             source: keys[3].source,

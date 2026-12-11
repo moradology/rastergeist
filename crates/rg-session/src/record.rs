@@ -11,7 +11,7 @@
 //! header (16): tag:i32 | query:u32 | payload_len:u32 | 0:u32
 //! payload (payload_len bytes, already padded to 8):
 //!   Idle, Yield : empty
-//!   Fetch       : id:u64 offset:u64 len:u64 source:u32 0:u32
+//!   Fetch       : id:u64 offset:u64 len:u64 source:u32 class:u32
 //!   ReadCredit  : id:u64 bytes:u32 0:u32
 //!   CancelFetch : id:u64
 //!   Emit        : x,y,w,h,format:u32 0:u32 | token:u64 | len:u64
@@ -135,6 +135,7 @@ pub enum Payload {
     },
     None,
     Fetch {
+        class: rg_exec::FetchClass,
         id: u64,
         source: u32,
         offset: u64,
@@ -374,6 +375,7 @@ impl PollRecord {
             }
             Payload::None => {}
             Payload::Fetch {
+                class,
                 id,
                 source,
                 offset,
@@ -383,6 +385,7 @@ impl PollRecord {
                 w.u64(*offset);
                 w.u64(*len);
                 w.u32(*source);
+                w.u32(u32::from(*class == rg_exec::FetchClass::Speculative));
             }
             Payload::DecodeFetch {
                 worker,
@@ -542,6 +545,11 @@ impl PollRecord {
                 Payload::Fetch {
                     id,
                     source: r.u32()?,
+                    class: match r.u32()? {
+                        0 => rg_exec::FetchClass::Foreground,
+                        1 => rg_exec::FetchClass::Speculative,
+                        _ => return Err(WireError::BadPayload),
+                    },
                     offset,
                     len,
                 }

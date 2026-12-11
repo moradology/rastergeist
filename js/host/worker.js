@@ -12,7 +12,8 @@ import {
   FetchTimeoutError, FrameSlice, PaceGate, deadline,
 } from "./scheduler.js";
 import { SCALES, TAP_LEVELS, initialQuality, reduceQuality } from "./quality.js";
-import { FrameClock } from "./frame_clock.js";
+import { ReaderPriority, requesterPays, cameraGrid } from "./prefetch.js";
+import { FrameClock, LABEL_PERIOD_MS, IDLE_MS } from "./frame_clock.js";
 import { Patches } from "./patches.js";
 import { DecodePool, decodeWorkerCap } from "./decode_pool.js";
 import { JpegFallback } from "./jpeg_native.js";
@@ -43,7 +44,7 @@ function mosaicScenes(msg, maxScenes = limits.maxScenes) {
     if (b != null && !(Array.isArray(b) && b.length === 4 && b.every(Number.isFinite))) {
       throw Error("Mosaic scene bounds3857 must be [minX, minY, maxX, maxY]");
     }
-    inputs.push(...group.map((i) => ({ url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision })));
+    inputs.push(...group.map((i) => ({ url: i.url, band: i.band ?? 0, revision: i.revision ?? msg.sourceRevision, prefetch: scene.prefetch !== false && i.prefetch !== false })));
     counts.push(group.length);
     envelopes.push(...(b ?? [NaN, NaN, NaN, NaN]));
   }
@@ -148,6 +149,104 @@ let current = idleRun();
 const attach = (run, props) => Object.defineProperties(run, Object.getOwnPropertyDescriptors(props));
 const activeControllers = new Map();
 const creditWaiters = new Map();
+const readerPriority = new ReaderPriority();
+let prefetchPolicy = { enabled: false, throttledCeiling: false };
+let runAllowsPrefetch = false, prefetchEnabled = false;
+let prefetchSources = null;
+let forecastTimer = null, lastSampleMs = -Infinity;
+
+function stopForecast() {
+  clearTimeout(forecastTimer);
+  forecastTimer = null;
+  lastSampleMs = -Infinity;
+}
+function applyPrefetchPolicy() {
+  let enabled = prefetchPolicy.enabled && runAllowsPrefetch;
+  let sourceOptOut = [];
+  if (enabled && prefetchSources) {
+    const {ids, inputs, urls} = prefetchSources;
+    // Save the opt-outs for policy changes while this render is current.
+    // With the default policy, the foreground path never parses billing URLs.
+    if (!prefetchSources.optOut) {
+      const blocked = new Set(ids.filter((_, i) => inputs?.[i]?.prefetch === false || requesterPays(urls[i])));
+      prefetchSources.optOut = [...blocked];
+      // Several band bindings may share one physical source.
+      prefetchSources.allBlocked = ids.every(id => blocked.has(id));
+    }
+    sourceOptOut = prefetchSources.optOut;
+    enabled = !prefetchSources.allBlocked;
+  }
+  if (!enabled) {
+    stopForecast();
+    if (!prefetchEnabled) return false;
+  } else {
+    // A submit can follow a long idle period without a new camera message.
+    // Expire old reservations before admission can count them as hits.
+    abi?.setClockMs(performance.now());
+  }
+  abi?.setPrefetch({ ...prefetchPolicy, sourceOptOut, enabled });
+  prefetchEnabled = enabled;
+  refreshReaders();
+  return true;
+}
+function pumpBackground() {
+  // A completed render has no active pump. Poll only for network actions so
+  // predictions continue to use the idle link between debounced submissions.
+  if (current.live || !abi?.handle) return;
+  while (true) {
+    const rec = abi.poll(0);
+    if (rec.code === POLL.fetch && rec.class === "speculative") {
+      void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class);
+    } else if (rec.code === POLL.cancel) {
+      activeControllers.get(rec.fetchId)?.abort();
+      decodePool?.cancel(rec.fetchId);
+    } else if (rec.code === POLL.readCredit) {
+      creditWaiters.get(rec.fetchId)?.();
+    } else break;
+  }
+}
+function forecastTick() {
+  forecastTimer = null;
+  if (!abi?.handle || !prefetchEnabled || surface.name !== "active") return;
+  const now = performance.now();
+  slice.measure(() => abi.forecastTick(now));
+  if (current.active) current.pump?.();
+  else pumpBackground();
+  refreshReaders();
+  if (now - lastSampleMs < IDLE_MS) forecastTimer = setTimeout(forecastTick, LABEL_PERIOD_MS);
+}
+function observeCamera(msg) {
+  if (!prefetchEnabled || !Number.isFinite(msg.t) || msg.bounds?.length !== 4) return;
+  const t = msg.t - performance.timeOrigin;
+  if (t <= lastSampleMs || performance.now() - t >= IDLE_MS) return;
+  // The public display dimensions are backing pixels. Camera kinematics use CSS pixels.
+  const {width, height, planningRatio} = cameraGrid(msg.width, msg.height, msg.dpr, nativeMode, capabilities?.tier);
+  abi.setForecastScale(planningRatio);
+  abi.cameraSample({ ...msg, t, width, height });
+  lastSampleMs = t;
+  if (forecastTimer == null) forecastTick();
+}
+
+function refreshReaders() {
+  // The engine can discard a transfer while a gated render cannot poll its
+  // Cancel action yet. Stop its physical reader even when it is awaiting bytes.
+  for (const [id, ctrl] of activeControllers) {
+    if (ctrl.fromSpeculation && !ctrl.settled && !ctrl.signal.aborted && wasm.rg_fetch_class(abi.handle, id) < 0) ctrl.abort();
+  }
+  readerPriority.changed();
+}
+
+function foregroundStreaming() {
+  for (const [id, ctrl] of activeControllers) {
+    if (ctrl.streaming && !ctrl.signal.aborted && abi.foregroundBytes(id, 1)) return true;
+  }
+  // Remote decoder workers own their readers. Reserve their body interval
+  // from dispatch, so queued worker messages cannot let a speculative read slip in.
+  for (const [id, route] of decodePool?.routes ?? []) {
+    if (!route.cancelled && abi.foregroundBytes(id, 1)) return true;
+  }
+  return false;
+}
 
 async function waitReadCredit(fetchId, ctrl, limit) {
   while (!ctrl.signal.aborted) {
@@ -594,11 +693,13 @@ const NO_RESIDENT = { tilesSkipped: 0, hiddenTiles: 0, filterRefresh: false, ret
 // Counters are scoped to the latest accepted render (`submittedQid`): after a probe or a
 // replacement they read zero rather than another query's numbers.
 function liveCounters() {
+  if (prefetchEnabled) abi.setClockMs(performance.now());
   const s = abi.nativeStats(submittedQid) ?? new Array(12).fill(0);
   // Incremental pan (Rust-owned): tiles satisfied by resident textures, the subset hidden
   // under valid resident pixels of higher scenes, and partial rows retained across views.
   const resident = abi.residentStats(submittedQid) ?? NO_RESIDENT;
   return {
+    prefetch: abi.prefetchStats(),
     decodePool: decodePool?.counters(wasm.rg_planner_budget(abi.handle), abi.arena().peak),
     warpCalls: s[0],
     warpPx: s[1],
@@ -824,7 +925,7 @@ function configureDecoders() {
     spawn:o.mainDecodeWorkers || typeof Worker === "undefined" ? requestDecodePort : undefined,
     caps:o.decoders, busy:() => current.live,
     activate:(...args) => wasm.rg_activate_decoder(abi.handle,...args),
-    lost:worker => { abi.decoderLost(worker); current.pump?.(); },
+    lost:worker => { abi.decoderLost(worker); current.pump?.(); refreshReaders(); },
     consume:async (m, route, fresh) => {
       const id = m.fetchId;
       if (m.type === "headers" || (m.type === "end" && m.proto)) {
@@ -858,6 +959,7 @@ function configureDecoders() {
           break;
       }
       current.pump?.();
+      refreshReaders();
     }
   });
 }
@@ -937,6 +1039,8 @@ function retire(kind) {
   for (const wake of run.steps.waiters.splice(0)) wake();
   if (!run.live) current = idleRun();
   if (kind === "abort") {
+    runAllowsPrefetch = false;
+    applyPrefetchPolicy();
     for (const ctrl of activeControllers.values()) ctrl.abort();
     activeControllers.clear();
   }
@@ -944,6 +1048,7 @@ function retire(kind) {
     if (kind === "abort") { abi.cancelActive(); decodePool?.reset(wasm.rg_decode_epoch(abi.handle)); }
     else if (kind === "supersede") abi.supersedeActive();
   }
+  refreshReaders();
 }
 
 function isLutOpaque(lut) {
@@ -1158,9 +1263,8 @@ async function probe(msg) {
           if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
           if (code === 0) break;
           if (code === 1) {
-            httpGets++;
-            totals.httpGets++;
-            void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true);
+            if (rec.class !== "speculative") { httpGets++; totals.httpGets++; }
+            void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, false, true, rec.class);
           } else if (code === POLL.seriesSample && series) {
             publish(rec.sample);
           } else if (code === 3) {
@@ -1309,6 +1413,7 @@ function fallback(msg, reason, { qid = 0, camera = null, claimTarget } = {}) {
   // The replay is patches from here on: a later restyle or resubmission must not treat it as
   // native. It may carry a newer style than `msg`.
   const patchQuery = { type: "viewport3857", slowMo: "off" };
+  if (msg.slowMo && msg.slowMo !== "off") patchQuery.suspendPrefetch = true;
   const next = { ...(replayToken?.msg ?? msg), ...patchQuery };
   amendReplay(patchQuery);
   self.postMessage({ type: "mode", mode: "patches", viewportId: msg.viewportId });
@@ -1467,6 +1572,13 @@ self.onmessage = async (ev) => {
       };
       task.resolve(port);
     } else { port?.close(); task?.reject(new Error("decoder worker unavailable")); }
+    return;
+  }
+  if (msg.type === "prefetchPolicy") {
+    prefetchPolicy = { enabled: msg.enabled === true, throttledCeiling: !!msg.throttledCeiling };
+    if (!applyPrefetchPolicy()) return;
+    if (current.active) current.pump?.(); else pumpBackground();
+    refreshReaders();
     return;
   }
   if (msg.type === "init") decodeOptions = msg;
@@ -1642,6 +1754,7 @@ self.onmessage = async (ev) => {
       if (msg.dpr) movedCamera.dpr = msg.dpr;
     }
     applyCamera(msg);
+    observeCamera(msg);
     return;
   }
   if (msg.type === "nativeStyle") {
@@ -1898,6 +2011,9 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   lastSlow = slowMo;
   abi.setDrainingEnabled(slowMo === "off");
   const srcIds = sources.map((url, i) => resolveSource(url, inputs?.[i].revision ?? msg.sourceRevision));
+  runAllowsPrefetch = slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
+  prefetchSources = { ids: srcIds, inputs, urls: sources };
+  applyPrefetchPolicy();
   const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
   if (nativeMode) {
     if (!gl && !relay) throw Error("Native Mesh requires WebGL2");
@@ -2418,13 +2534,15 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   };
 
   function issueFetch(rec) {
-    httpGets++;
-    totals.httpGets++;
-    fetchedUrls.add(abi.sourceUrl(rec.source));
+    if (rec.class !== "speculative") {
+      httpGets++;
+      totals.httpGets++;
+      fetchedUrls.add(abi.sourceUrl(rec.source));
+    }
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
-      decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),noStore:cold,measure,...fetchTimeouts});
-    } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold, measure);
+      decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),noStore:cold || msg.noStore,measure,...fetchTimeouts});
+    } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold || msg.noStore, measure, rec.class);
   }
 
   function cancelFetch(rec) {
@@ -2494,6 +2612,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   const pump = () => {
     try {
       pumpOnce();
+      refreshReaders();
     } catch (err) {
       if (err instanceof GpuAllocationError) return failAllocation(err);
       retire("abort"); // the engine's Cancelled terminal ends the run
@@ -2535,20 +2654,23 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
 // awaiting the network, never while this worker deliberately parks the reader
 // on backpressure (PaceGate, frame slices, step/throttle pacing). An expired
 // deadline aborts the request and fails it through `Cmd::FetchFail` with the cause.
-async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork) {
+async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwork, fetchClass = "foreground") {
+  const handle = abi.handle;
   const url = abi.sourceUrl(sourceId);
   const ctrl = new AbortController();
   const { headerMs, idleMs } = fetchTimeouts;
   let timedOut = null;
   const expire = (error) => { timedOut = error; ctrl.abort(error); };
-  const stale = () => ctrl.signal.aborted && !timedOut;
+  ctrl.fromSpeculation = fetchClass === "speculative";
+  const stale = () => abi.handle !== handle || activeControllers.get(fetchId) !== ctrl ||
+    (ctrl.signal.aborted && !timedOut);
   // Transport-level cause of this fetch's failure, handed to the engine with it
   // (per fetch, so concurrent failures on different scenes never clobber each other).
   let cause = "";
   activeControllers.get(fetchId)?.abort();
   activeControllers.set(fetchId, ctrl);
   let ticket;
-  let measure = measureNetwork;
+  const transfer = { measure: measureNetwork };
   try {
     const href = new URL(url, self.location.href);
     href.hash = "";
@@ -2556,6 +2678,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     const head = len === 0n;
     const pending = fetch(href, {
       method: head ? "HEAD" : "GET",
+      ...(fetchClass === "speculative" ? { priority: "low" } : {}),
       headers: head ? {} : { Range: `bytes=${offset}-${offset + len - 1n}` },
       cache: noStore ? "no-store" : "default",
       signal: ctrl.signal,
@@ -2580,16 +2703,29 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     current.pump?.(); // Headers can release sibling ranges while the first body streams.
     if (head || resp.status === 404) {
       await resp.body?.cancel();
+      if (stale()) return;
+      ctrl.settled = true;
       abi.fetchEnd(fetchId, true);
       current.pump?.();
       return;
     }
     const reader = resp.body.getReader();
+    ctrl.streaming = true;
     const creditLimited = abi.readCredit(fetchId, 0xffffffff) !== 0xffffffff;
     while (!stale()) {
       if (creditLimited && !await waitReadCredit(fetchId, ctrl, INGEST_SLAB_BYTES)) return;
       // The idle deadline covers only this network wait.
-      const { value, done } = await deadline(reader.read(), idleMs, "body", href.href, expire);
+      const read = () => deadline(reader.read(), idleMs, "body", href.href, expire);
+      const { value, done } = await (fetchClass === "speculative" ? readerPriority.read({
+        signal: ctrl.signal,
+        shouldPark: () => {
+          const owner = wasm.rg_fetch_class(handle, fetchId);
+          if (owner < 0) ctrl.abort();
+          return owner === 1 && foregroundStreaming();
+        },
+        transfer,
+        read,
+      }) : read());
       if (stale()) return;
       if (done) break;
 
@@ -2599,7 +2735,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         const available = Math.min(INGEST_SLAB_BYTES, value.byteLength - pos);
         const owned = abi.foregroundBytes(fetchId, available);
         const run = owned ? current : null;
-        if (run && !run.measureNetwork) measure = false;
+        if (run && !run.measureNetwork) transfer.measure = false;
         if (run) {
           await run.waitForSlice();
           if (stale()) return;
@@ -2625,7 +2761,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
         const ingestMs = performance.now() - ingestStart;
         wasmCpuMs += ingestMs;
         slice.charge(ingestMs);
-        if (run && measure) decodePool.charge(ingestMs, () => wasm.rg_decode_backlog(abi.handle));
+        if (run && fetchClass === "foreground" && prefetchEnabled && ok === 0) {
+          wasm.rg_observe_decode_us(abi.handle, fetchId, n, ingestMs * 1000);
+        }
+        if (run && fetchClass === "foreground" && transfer.measure) decodePool.charge(ingestMs, () => wasm.rg_decode_backlog(abi.handle));
         if (ok !== 0) { cause = "range decode failed: " + (abi.ingestError() || "invalid block data"); throw Error(cause); }
         pos += n;
         run?.onBytes?.(n);
@@ -2649,16 +2788,16 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     if (ctrl.signal.aborted) return;
     const entry = timings.entry(ticket);
     if (observeProto(url, entry ?? latestEntry(href.href))) configureTransport(url, sourceId);
-    const sample = measure && networkSample(entry, href.origin === self.location.origin,
+    const sample = transfer.measure && networkSample(entry, href.origin === self.location.origin,
       started, headersAt, performance.now(), noStore);
     if (sample && sample.rtt > 0 && sample.end > sample.start) {
       abi.observeFetch(fetchId, sample.rtt, sample.start, sample.end);
     }
+    ctrl.settled = true;
     abi.fetchEnd(fetchId, true);
     current.pump?.();
   } catch (err) {
     if (stale()) return;
-    // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
     const timeout = timedOut ?? (err instanceof FetchTimeoutError ? err : null);
     if (timeout) cause = timeout.message;
     // fetch() rejects with a bare TypeError on DNS, TLS and CORS failures.
@@ -2670,6 +2809,10 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
   } finally {
     if (ticket) timings.release(ticket);
     // A replacement engine may already have issued this numeric ID again.
-    if (activeControllers.get(fetchId) === ctrl) activeControllers.delete(fetchId);
+    if (activeControllers.get(fetchId) === ctrl) {
+      activeControllers.delete(fetchId);
+      if (!current.live && prefetchEnabled) pumpBackground();
+    }
+    refreshReaders();
   }
 }

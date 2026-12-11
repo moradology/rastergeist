@@ -1,0 +1,228 @@
+//! Reservations cover a block's full compressed length from dispatch to eviction.
+//! In-flight and replaying entries are pinned, including their unwritten suffix.
+use super::*;
+use rg_plan::predict::CameraForecast;
+
+pub const MAX_PENDING: u64 = 4 << 20;
+const SPEC_TTL_MS: f64 = 30_000.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefetchPolicy {
+    pub enabled: bool,
+    pub throttled_ceiling: bool,
+    pub source_opt_out: BTreeSet<SourceId>,
+    pub min_hit_rate: f64,
+}
+
+impl Default for PrefetchPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            throttled_ceiling: false,
+            source_opt_out: BTreeSet::new(),
+            min_hit_rate: 0.4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GovernorState {
+    #[default]
+    Probation,
+    Active,
+    Throttled,
+    Disabled,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PrefetchStats {
+    pub state: GovernorState,
+    pub issued_bytes: u64,
+    pub issued_blocks: u64,
+    pub hit_bytes: u64,
+    pub hit_blocks: u64,
+    pub miss_bytes: u64,
+    pub pending_bytes: u64,
+    pub promoted_blocks: u64,
+    pub promoted_bytes_saved: u64,
+    pub superseded_blocks: u64,
+    pub preemptions: u64,
+    pub compressed_bytes: u64,
+    pub compressed_budget: u64,
+    pub predicted_hit_rate: f64,
+    pub hit_rate: f64,
+    pub brier: f64,
+    pub horizon_ms_by_origin: BTreeMap<u32, f64>,
+    pub forecast: Option<CameraForecast>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressedOrigin {
+    Speculative,
+    Tee,
+}
+
+pub(super) struct Entry {
+    pub bytes: Vec<u8>,
+    pub block: CoalescedBlock,
+    pub validator_epoch: u64,
+    pub origin: CompressedOrigin,
+    pub p_use: f64,
+    pub resolved: bool,
+    pub producer: Option<FetchId>,
+    pub replay: Option<(u32, usize)>,
+    pub touched: u64,
+    pub issued_ms: f64,
+}
+
+#[derive(Default)]
+pub(super) struct CompressedStore {
+    pub entries: BTreeMap<BlockKey, Entry>,
+    pub reserved: u64,
+    pub epochs: BTreeMap<SourceId, u64>,
+}
+
+impl CompressedStore {
+    pub fn epoch(&self, source: SourceId) -> u64 {
+        self.epochs.get(&source).copied().unwrap_or(0)
+    }
+    pub fn reserve(
+        &mut self,
+        block: CoalescedBlock,
+        producer: FetchId,
+        p_use: f64,
+        now: f64,
+        tick: u64,
+    ) {
+        let epoch = self.epoch(block.key.source);
+        let previous = self.entries.insert(
+            block.key,
+            Entry {
+                bytes: Vec::with_capacity(block.len as usize),
+                block,
+                validator_epoch: epoch,
+                origin: CompressedOrigin::Speculative,
+                p_use,
+                resolved: false,
+                producer: Some(producer),
+                replay: None,
+                touched: tick,
+                issued_ms: now,
+            },
+        );
+        debug_assert!(previous.is_none());
+        self.reserved += u64::from(block.len);
+    }
+
+    pub fn eviction_candidate(&self, score: impl Fn(&BlockKey, &Entry) -> i8) -> Option<BlockKey> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.producer.is_none() && e.replay.is_none())
+            .min_by_key(|(k, e)| (score(k, e), e.touched, **k))
+            .map(|(k, _)| *k)
+    }
+
+    pub fn expired(&self, now: f64) -> Vec<BlockKey> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| !e.resolved && now - e.issued_ms >= SPEC_TTL_MS)
+            .map(|(&k, _)| k)
+            .collect()
+    }
+}
+
+pub(super) struct Governor {
+    pub stats: PrefetchStats,
+    probation_left: u64,
+    probation_resolved: u64,
+    resolved_gate: u64,
+    backoff_ms: f64,
+    retry_ms: f64,
+    weight: f64,
+    hits: f64,
+    squared_error: f64,
+}
+
+impl Default for Governor {
+    fn default() -> Self {
+        Self {
+            stats: Default::default(),
+            probation_left: 1 << 20,
+            probation_resolved: 0,
+            resolved_gate: 512 << 10,
+            backoff_ms: 5000.0,
+            retry_ms: 0.0,
+            weight: 0.0,
+            hits: 0.0,
+            squared_error: 0.0,
+        }
+    }
+}
+
+impl Governor {
+    pub fn allowance(&self) -> u64 {
+        MAX_PENDING
+            .saturating_sub(self.stats.pending_bytes)
+            .min(match self.stats.state {
+                GovernorState::Disabled => 0,
+                GovernorState::Probation => self.probation_left,
+                _ => u64::MAX,
+            })
+    }
+
+    pub fn issue(&mut self, size: u64, p: f64) {
+        let s = &mut self.stats;
+        s.issued_blocks += 1;
+        s.issued_bytes += size;
+        s.pending_bytes += size;
+        s.predicted_hit_rate += (p - s.predicted_hit_rate) * size as f64 / s.issued_bytes as f64;
+        if s.state == GovernorState::Probation {
+            self.probation_left -= size;
+        }
+    }
+
+    pub fn resolve(&mut self, size: u64, p: f64, hit: bool, now: f64, min_rate: f64) {
+        let s = &mut self.stats;
+        s.pending_bytes -= size;
+        let outcome = if hit {
+            s.hit_bytes += size;
+            s.hit_blocks += 1;
+            1.0
+        } else {
+            s.miss_bytes += size;
+            0.0
+        };
+        // Normalize the startup weights so the first 512 KiB has no invented prior hits.
+        let a = (size as f64 / (2 << 20) as f64).min(1.0);
+        self.weight += a * (1.0 - self.weight);
+        self.hits += a * (outcome - self.hits);
+        self.squared_error += a * ((p - outcome).powi(2) - self.squared_error);
+        s.hit_rate = self.hits / self.weight;
+        s.brier = self.squared_error / self.weight;
+        self.probation_resolved += size;
+        if s.state == GovernorState::Disabled
+            || (s.state == GovernorState::Probation && self.probation_resolved < self.resolved_gate)
+        {
+            return;
+        }
+        s.state = if s.hit_rate < min_rate {
+            self.retry_ms = now + self.backoff_ms;
+            self.backoff_ms = (2.0 * self.backoff_ms).min(60_000.0);
+            GovernorState::Disabled
+        } else if s.hit_rate >= 0.55 {
+            self.backoff_ms = 5000.0;
+            GovernorState::Active
+        } else {
+            GovernorState::Throttled
+        };
+    }
+
+    pub fn tick(&mut self, now: f64) {
+        if self.stats.state == GovernorState::Disabled && now >= self.retry_ms {
+            self.stats.state = GovernorState::Probation;
+            self.probation_left = 256 << 10;
+            self.probation_resolved = 0;
+            self.resolved_gate = 128 << 10;
+        }
+    }
+}

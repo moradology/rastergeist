@@ -33,10 +33,11 @@
 
 import { DecodeWorkerBridge } from "./host/decode_pool.js";
 import { compileFormula, ExprBuilder, ExprRef } from "./host/expr.js";
-import { wheelSubmitDelay } from "./host/wheel.js";
+import { prefetchPolicy } from "./host/prefetch.js";
+import { wheelMotion, wheelSubmitDelay } from "./host/wheel.js";
 import { ORIGIN_SHIFT, WORLD, lonLatTo3857, mercator3857ToLonLat } from "./geo/mercator.js";
 
-export { compileFormula, ExprBuilder, ExprRef, wheelSubmitDelay };
+export { compileFormula, ExprBuilder, ExprRef, wheelMotion, wheelSubmitDelay };
 // Shared Web Mercator math (./geo/mercator.js), re-exported as part of this module's public API.
 export { ORIGIN_SHIFT, lonLatTo3857, mercator3857ToLonLat };
 
@@ -311,7 +312,8 @@ export function normalizeMosaic(mosaic, limit = MAX_MOSAIC_SCENES) {
         inputs.some((input) => typeof input?.url !== "string" || !input.url)) {
       throw new TypeError(`Mosaic scene ${i} needs a \`url\` or 1..${MAX_SOURCES} \`inputs\` with \`url\``);
     }
-    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset }) => ({
+    const out = { inputs: inputs.map(({ url, band, revision, scale, addOffset, prefetch }) => ({
+      ...(prefetch === false || scene.prefetch === false ? { prefetch: false } : {}),
       ...(scale === undefined ? {} : {scale}), ...(addOffset === undefined ? {} : {addOffset}),
       url, ...(band !== undefined ? { band } : {}), ...(revision !== undefined ? { revision } : {}),
     })) };
@@ -358,7 +360,7 @@ export function seriesRequest(x,y,opts,irBytes) {
 // Worker scheduler knobs (`sliceMs`, `paceWatchdogMs`, `fetchTimeouts`) pass through too; see
 // docs/responsiveness.md.
 const PASSTHROUGH = ["inputs", "paletteBytes", "dpr", "gpuBytes", "sourceRevision", "ifd", "x0", "y0", "z", "tx", "ty",
-  "tmsFlip", "throttleMbps", "sliceMs", "paceWatchdogMs", "fetchTimeouts"];
+  "tmsFlip", "noStore", "throttleMbps", "sliceMs", "paceWatchdogMs", "fetchTimeouts"];
 const STYLE_KEYS = ["ramp", "rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
 // Style fields of a worker render message (keyed separately from the rest for dedup).
 const STYLE_MSG_KEYS = ["rampKind", "vmin", "vmax", "resample", "paletteBytes", "discrete", "gamma"];
@@ -545,6 +547,8 @@ export class RastergeistClient {
     this._debounceMs = options.debounceMs ?? 80;
     this._dedupe = options.dedupe !== false;
     this._worker = null;
+    this._prefetch = options.prefetch ?? "off";
+    prefetchPolicy(this._prefetch);
     // Lifecycle (`CLIENT_TRANSITIONS`); written only by `_transition()`.
     this._state = "uninit";
     this._mode = "native";
@@ -656,6 +660,12 @@ export class RastergeistClient {
       document.addEventListener("visibilitychange", this._visibility);
     }
     this._worker.postMessage(init, [offscreen]);
+    this._connection = globalThis.navigator?.connection;
+    this._sendPrefetchPolicy = () => this._post({
+      type: "prefetchPolicy", ...prefetchPolicy(this._prefetch, this._connection),
+    });
+    this._connection?.addEventListener?.("change", this._sendPrefetchPolicy);
+    if (this._prefetch === "auto") this._sendPrefetchPolicy();
     if (globalThis.document?.hidden) this._visibility();
     return promise;
   }
@@ -860,6 +870,7 @@ export class RastergeistClient {
   }
 
   _terminate() {
+    this._connection?.removeEventListener?.("change", this._sendPrefetchPolicy);
     if (this._visibility) document.removeEventListener("visibilitychange", this._visibility);
     if (!this._worker) return;
     this._worker.onmessage = null;
@@ -890,9 +901,20 @@ export class RastergeistClient {
     return false;
   }
 
+  setPrefetch(mode) {
+    prefetchPolicy(mode);
+    this._prefetch = mode;
+    return this._sendPrefetchPolicy?.() ?? false;
+  }
+
   setCamera(bounds, width, height, opts) {
     if (!this.ready) return false;
     const msg = { type: "camera", bounds, width, height };
+    if (this._prefetch === "auto" || opts?.motion || opts?.intent) {
+      msg.t = performance.timeOrigin + performance.now();
+      if (opts?.motion) msg.motion = opts.motion;
+      if (opts?.intent) msg.intent = opts.intent;
+    }
     if (opts?.dpr) msg.dpr = opts.dpr;
     if (opts && hasOwn(opts, "reverseWheel")) msg.reverseWheel = Boolean(opts.reverseWheel);
     // A reversing wheel may abort the in-flight query; an identical re-render must then post.
@@ -946,6 +968,9 @@ export class RastergeistClient {
       forceReplay: Boolean(opts.forceReplay),
       coldReload: Boolean(opts.coldReload),
     };
+    // The patches renderer has no playback pacing, but an explicit paced run
+    // still opts out of speculative traffic.
+    if (opts.slowMo && opts.slowMo !== "off" && msg.slowMo === "off") msg.suspendPrefetch = true;
     if (rgb) {
       // True-Color ignores ramps and palettes; the stretch is [vmin, vmax] + gamma per channel.
       msg.rgbIrBytes = rgbIrBytes;

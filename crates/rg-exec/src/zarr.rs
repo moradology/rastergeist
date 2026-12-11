@@ -396,11 +396,12 @@ impl Engine {
         object: ObjectId,
         range: Range<u64>,
     ) -> Action {
-        self.preempt_drain_for(source);
+        self.preempt_background_for(source);
         let id = self.alloc_fetch_id();
         let fetch = Fetch::object_metadata(source, object, range.clone());
         self.fetches.insert(id, fetch);
         self.pending_actions.push_back(Action::Fetch {
+            class: crate::FetchClass::Foreground,
             id,
             source,
             object,
@@ -425,7 +426,7 @@ impl Engine {
             };
             awaiting = true;
             if self.fetches.values().any(|f| f.source == source)
-                || !self.budget().can_dispatch(self.network.origin(source))
+                || !self.budget().foreground_fits(self.network.origin(source))
             {
                 continue;
             }
@@ -462,7 +463,7 @@ impl Engine {
                     .fetches
                     .values()
                     .any(|f| f.source == source && f.object == object)
-                    && budget.can_dispatch(self.network.origin(source))
+                    && budget.foreground_fits(self.network.origin(source))
             });
         if let Some((source, object)) = pending {
             let index = &self.zarr.ready[&source];

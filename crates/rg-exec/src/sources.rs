@@ -698,6 +698,7 @@ impl Engine {
     }
 
     pub(super) fn invalidate_source_state(&mut self, source: SourceId) {
+        self.clear_source_prefetch(source);
         if self
             .last_rendered_levels
             .iter()

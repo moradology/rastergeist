@@ -392,6 +392,25 @@ pub extern "C" fn rg_set_external_jpeg(h: *mut EngineHandle, on: i32) {
         h.session.set_external_jpeg(on != 0);
     }
 }
+/// Synchronous planner-worker decoder time for the decoded tier's refetch-cost model.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_observe_decode_us(h: *mut EngineHandle, id: u64, bytes: u32, micros: f64) {
+    if let Some(h) = hnd(h) {
+        h.session.observe_decode_us(FetchId(id), bytes, micros);
+    }
+}
+
+/// Current transport priority, including promotion and release of shared prefixes.
+/// -1 means the engine already discarded the GET, 0 normal, 1 speculative.
+#[unsafe(no_mangle)]
+pub extern "C" fn rg_fetch_class(h: *mut EngineHandle, id: u64) -> i32 {
+    match hnd(h).and_then(|h| h.session.fetch_class(FetchId(id))) {
+        None => -1,
+        Some(rg_session::FetchClass::Foreground) => 0,
+        Some(rg_session::FetchClass::Speculative) => 1,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rg_planner_budget(h: *mut EngineHandle) -> usize {
     hnd(h).map_or(0, |h| h.session.planner_budget())

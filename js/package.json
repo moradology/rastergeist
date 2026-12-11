@@ -77,6 +77,7 @@
     "host/scheduler.js",
     "host/fetch_timing.mjs",
     "host/wheel.js",
+    "host/prefetch.js",
     "host/relay.js",
     "host/quality.js",
     "host/frame_clock.js",
