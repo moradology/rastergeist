@@ -86,6 +86,18 @@ pub enum ShareState {
     Abandoned,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareSink {
+    Decoder(u32),
+    Compressed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchClass {
+    Foreground,
+    Speculative,
+}
+
 /// One block's share of a coalesced GET.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockShare {
@@ -93,7 +105,7 @@ pub struct BlockShare {
     pub state: ShareState,
     /// Generation of the decoder this share feeds, stamped at dispatch. A share whose
     /// block now has a different generation is stale and never fed.
-    pub generation: u32,
+    pub sink: ShareSink,
 }
 
 impl BlockShare {
@@ -115,6 +127,7 @@ impl BlockShare {
 /// `SharedUntil(e)` always satisfies `cursor < e < range.end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchOwner {
+    Speculative,
     Foreground,
     /// A replacement only needs the prefix ending at this absolute file offset.
     SharedUntil(u64),
@@ -138,6 +151,7 @@ pub enum FetchBody {
 /// [`FetchTable`] transitions.
 #[derive(Debug, Clone)]
 pub struct BlocksBody {
+    from_speculation: bool,
     shares: Vec<BlockShare>,
     owner: FetchOwner,
     policy: DrainPolicy,
@@ -213,12 +227,17 @@ impl Fetch {
             range,
             phase: FetchPhase::Unissued,
             body: FetchBody::Blocks(BlocksBody {
+                from_speculation: owner == FetchOwner::Speculative,
                 shares: blocks
                     .into_iter()
                     .map(|block| BlockShare {
                         block,
                         state: ShareState::Pending,
-                        generation: 0,
+                        sink: if owner == FetchOwner::Speculative {
+                            ShareSink::Compressed
+                        } else {
+                            ShareSink::Decoder(0)
+                        },
                     })
                     .collect(),
                 owner,
@@ -231,7 +250,7 @@ impl Fetch {
     pub fn with_generations(mut self, generation: impl Fn(&BlockKey) -> u32) -> Self {
         if let FetchBody::Blocks(b) = &mut self.body {
             for s in &mut b.shares {
-                s.generation = generation(&s.block.key);
+                s.sink = ShareSink::Decoder(generation(&s.block.key));
             }
         }
         self
@@ -274,6 +293,18 @@ impl Fetch {
         }
     }
 
+    /// Traffic class at dispatch, independent of later promotion or detachment.
+    pub fn started_speculative(&self) -> bool {
+        matches!(&self.body, FetchBody::Blocks(b) if b.from_speculation)
+    }
+
+    /// A codec header may have temporarily raised this producer's priority.
+    /// A failed response still has no query-owned decoder to fail.
+    pub fn compressed_only(&self) -> bool {
+        matches!(&self.body, FetchBody::Blocks(b) if b.from_speculation
+            && b.shares.iter().all(|s| !s.is_pending() || s.sink == ShareSink::Compressed))
+    }
+
     /// Shares still owed bytes.
     pub fn pending_shares(&self) -> impl Iterator<Item = &BlockShare> {
         self.shares().iter().filter(|s| s.is_pending())
@@ -282,7 +313,7 @@ impl Fetch {
     /// End of the furthest pending share whose block `is_live` says a consumer wants.
     pub fn live_end(&self, is_live: impl Fn(&BlockKey) -> bool) -> Option<u64> {
         self.pending_shares()
-            .filter(|s| is_live(&s.block.key))
+            .filter(|s| matches!(s.sink, ShareSink::Decoder(_)) && is_live(&s.block.key))
             .map(BlockShare::end)
             .max()
     }
@@ -291,11 +322,22 @@ impl Fetch {
         self.range.end.saturating_sub(self.cursor)
     }
 
+    /// Remaining bytes owed to the active foreground query on this fetch.
+    /// A `SharedUntil(live_end)` fetch contributes only its foreground prefix
+    /// up to `live_end`, excluding any speculative or detached suffix beyond it.
+    pub fn foreground_remaining_bytes(&self) -> u64 {
+        match self.owner() {
+            Some(FetchOwner::Speculative) => 0,
+            Some(FetchOwner::SharedUntil(live_end)) => live_end.saturating_sub(self.cursor),
+            _ => self.remaining_bytes(),
+        }
+    }
+
     /// Detached or draining: nobody in the active query needs these bytes.
     pub fn is_background(&self) -> bool {
         matches!(
             self.owner(),
-            Some(FetchOwner::Detached | FetchOwner::Draining)
+            Some(FetchOwner::Detached | FetchOwner::Draining | FetchOwner::Speculative)
         )
     }
 
@@ -304,7 +346,10 @@ impl Fetch {
         let FetchBody::Blocks(BlocksBody { policy, .. }) = &self.body else {
             return None;
         };
-        if !self.is_background() {
+        if !matches!(
+            self.owner(),
+            Some(FetchOwner::Detached | FetchOwner::Draining)
+        ) {
             return None;
         }
         let left = self.remaining_bytes();
@@ -356,7 +401,10 @@ pub struct BlockSlice {
 /// Whether `share` feeds the decoder `current` reports for its block. A block with no
 /// decoder is not stale: its slices are dropped downstream.
 fn is_current(share: &BlockShare, current: &impl Fn(&BlockKey) -> Option<u32>) -> bool {
-    current(&share.block.key).is_none_or(|g| g == share.generation)
+    match share.sink {
+        ShareSink::Compressed => true,
+        ShareSink::Decoder(generation) => current(&share.block.key).is_none_or(|g| g == generation),
+    }
 }
 
 /// Overlap of a chunk covering `[chunk_start, chunk_start + len)` with every pending,
@@ -515,8 +563,18 @@ impl FetchTable {
     /// Every block fetch becomes a `Detached` tail, a draining one included.
     pub fn detach_all(&mut self) {
         for f in self.fetches.values_mut() {
-            if let FetchBody::Blocks(b) = &mut f.body {
-                b.owner = FetchOwner::Detached;
+            if let FetchBody::Blocks(b) = &mut f.body
+                && b.owner != FetchOwner::Speculative
+            {
+                b.owner = if b.from_speculation
+                    && b.shares
+                        .iter()
+                        .all(|s| !s.is_pending() || s.sink == ShareSink::Compressed)
+                {
+                    FetchOwner::Speculative
+                } else {
+                    FetchOwner::Detached
+                };
             }
         }
     }
@@ -538,8 +596,19 @@ impl FetchTable {
         let claim = |e: u64| Fetch::normalized(FetchOwner::SharedUntil(e), cursor, end);
         let wanted = live_end.filter(|&e| e > cursor);
         let new = match (b.owner, wanted) {
-            (FetchOwner::Detached | FetchOwner::Draining, None) => return OwnerChange::Unchanged,
-            (FetchOwner::Detached | FetchOwner::Draining, Some(e)) => claim(e),
+            (FetchOwner::Detached | FetchOwner::Draining | FetchOwner::Speculative, None) => {
+                return OwnerChange::Unchanged;
+            }
+            (FetchOwner::Detached | FetchOwner::Draining | FetchOwner::Speculative, Some(e)) => {
+                claim(e)
+            }
+            (_, None)
+                if b.shares
+                    .iter()
+                    .any(|s| s.is_pending() && s.sink == ShareSink::Compressed) =>
+            {
+                FetchOwner::Speculative
+            }
             (_, None) => FetchOwner::Detached,
             (FetchOwner::SharedUntil(old), Some(e)) => claim(e.min(old)),
             (FetchOwner::Foreground, Some(e)) => claim(e),
@@ -553,6 +622,58 @@ impl FetchTable {
         } else {
             OwnerChange::Updated
         }
+    }
+
+    /// Bind a compressed share to a newly admitted decoder. Other shares retain
+    /// their sinks. A second subscriber can extend an existing shared prefix.
+    pub fn promote(&mut self, id: FetchId, key: BlockKey, generation: u32) -> bool {
+        let Some((body, _, range_end)) = self.blocks_mut(id) else {
+            return false;
+        };
+        let Some(share) = body
+            .shares
+            .iter_mut()
+            .find(|s| s.block.key == key && s.is_pending() && body.from_speculation)
+        else {
+            return false;
+        };
+        share.sink = ShareSink::Decoder(generation);
+        let live_end = match body.owner {
+            FetchOwner::Foreground => range_end,
+            FetchOwner::SharedUntil(end) => end.max(share.end()),
+            _ => share.end(),
+        };
+        body.owner = FetchOwner::Speculative;
+        self.reassign(id, Some(live_end));
+        true
+    }
+
+    /// Return a foreground subscription's unread suffix to the compressed
+    /// store. The physical GET survives a partial-row decode or query exit.
+    pub fn unpromote(&mut self, id: FetchId, key: BlockKey, generation: u32) -> bool {
+        let Some((body, cursor, end)) = self.blocks_mut(id) else {
+            return false;
+        };
+        if !body.from_speculation {
+            return false;
+        }
+        let Some(share) = body.shares.iter_mut().find(|s| {
+            s.is_pending() && s.block.key == key && s.sink == ShareSink::Decoder(generation)
+        }) else {
+            return false;
+        };
+        share.sink = ShareSink::Compressed;
+        let live_end = body
+            .shares
+            .iter()
+            .filter(|s| s.is_pending() && matches!(s.sink, ShareSink::Decoder(_)))
+            .map(BlockShare::end)
+            .filter(|&e| e > cursor)
+            .max();
+        body.owner = live_end.map_or(FetchOwner::Speculative, |e| {
+            Fetch::normalized(FetchOwner::SharedUntil(e), cursor, end)
+        });
+        true
     }
 
     /// The network cursor of a remote fetch can pass a live block while its
@@ -581,8 +702,13 @@ impl FetchTable {
             };
             let mut any = false;
             for s in &mut b.shares {
-                if s.is_pending() && s.block.key == key && s.generation == generation {
-                    s.state = ShareState::Abandoned;
+                if s.is_pending() && s.block.key == key && s.sink == ShareSink::Decoder(generation)
+                {
+                    if b.from_speculation {
+                        s.sink = ShareSink::Compressed;
+                    } else {
+                        s.state = ShareState::Abandoned;
+                    }
                     any = true;
                 }
             }
@@ -625,7 +751,7 @@ impl FetchTable {
             return 0;
         };
         match f.owner() {
-            Some(FetchOwner::Detached | FetchOwner::Draining) => 0,
+            Some(FetchOwner::Detached | FetchOwner::Draining | FetchOwner::Speculative) => 0,
             Some(FetchOwner::SharedUntil(end)) => {
                 end.saturating_sub(f.cursor).min(len as u64) as usize
             }
@@ -640,7 +766,15 @@ impl FetchTable {
             return false;
         };
         if matches!(b.owner, FetchOwner::SharedUntil(end) if cursor >= end) {
-            b.owner = FetchOwner::Detached;
+            b.owner = if b
+                .shares
+                .iter()
+                .any(|s| s.is_pending() && s.sink == ShareSink::Compressed)
+            {
+                FetchOwner::Speculative
+            } else {
+                FetchOwner::Detached
+            };
             return true;
         }
         false
@@ -754,7 +888,7 @@ impl FetchTable {
         let received = cursor - f.cursor;
         let foreground = match f.owner() {
             Some(FetchOwner::SharedUntil(end)) => received.min(end.saturating_sub(f.cursor)),
-            Some(FetchOwner::Detached | FetchOwner::Draining) => 0,
+            Some(FetchOwner::Detached | FetchOwner::Draining | FetchOwner::Speculative) => 0,
             _ => received,
         };
         f.cursor = cursor;
@@ -792,13 +926,21 @@ impl FetchTable {
                     ..Ingest::default()
                 })
             }
-            FetchBody::Blocks(BlocksBody { shares, .. }) => {
+            FetchBody::Blocks(BlocksBody {
+                shares,
+                from_speculation,
+                ..
+            }) => {
                 if chunk_end > f.range.end {
                     return Err(RangeContract("body exceeds requested range".into()));
                 }
                 for s in shares.iter_mut() {
                     if s.is_pending() && !is_current(s, &current) {
-                        s.state = ShareState::Abandoned;
+                        if *from_speculation {
+                            s.sink = ShareSink::Compressed;
+                        } else {
+                            s.state = ShareState::Abandoned;
+                        }
                     }
                 }
                 let slices = demux(shares, chunk_start, chunk.len(), f.range.end, &current);
@@ -1323,5 +1465,48 @@ mod tests {
         t.mark_streaming(FetchId(1));
         t.mark_issued(FetchId(1));
         assert_eq!(t[&FetchId(1)].phase, FetchPhase::Streaming);
+    }
+
+    #[test]
+    fn shared_until_foreground_remaining_excludes_compressed_suffix() {
+        let prefix = 4 * 1024;
+        let suffix = 200 * 1024;
+        let b0 = blk(0, 0, prefix);
+        let b1 = blk(1, u64::from(prefix), suffix);
+        let mut t = FetchTable::default();
+        let id = FetchId(1);
+        t.insert(
+            id,
+            Fetch::blocks(
+                SourceId(1),
+                0..u64::from(prefix + suffix),
+                vec![b0, b1],
+                FetchOwner::Speculative,
+                DrainPolicy::default(),
+            )
+            .issued(),
+        );
+        assert_eq!(t[&id].foreground_remaining_bytes(), 0);
+        assert!(t.promote(id, b0.key, 1));
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(u64::from(prefix))));
+        assert_eq!(t[&id].foreground_remaining_bytes(), u64::from(prefix));
+
+        let mid = vec![0u8; 1024];
+        t.ingest(id, &mid, false, |k| (*k == b0.key).then_some(1))
+            .unwrap();
+        assert_eq!(t[&id].owner(), Some(FetchOwner::SharedUntil(u64::from(prefix))));
+        assert_eq!(
+            t[&id].foreground_remaining_bytes(),
+            u64::from(prefix) - 1024
+        );
+
+        let rest_of_prefix = vec![0u8; (prefix - 1024) as usize];
+        t.ingest(id, &rest_of_prefix, false, |k| (*k == b0.key).then_some(1))
+            .unwrap();
+        assert_eq!(t[&id].foreground_remaining_bytes(), 0);
+        t.reassign(id, None);
+        assert_eq!(t[&id].owner(), Some(FetchOwner::Speculative));
+        assert_eq!(t[&id].foreground_remaining_bytes(), 0);
+        assert_eq!(t[&id].remaining_bytes(), u64::from(suffix));
     }
 }

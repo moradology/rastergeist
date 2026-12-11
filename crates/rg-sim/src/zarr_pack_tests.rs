@@ -138,6 +138,7 @@ fn run(h: &Hierarchy, packed: bool, ifd: u16) -> Render {
                 source,
                 offset,
                 len,
+                ..
             } => {
                 let resolved = s.command(Cmd::SourceUrl(SourceId(source)));
                 let [Event::Reply(Reply::Url(Some(url)))] = resolved.as_slice() else {

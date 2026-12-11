@@ -27,6 +27,13 @@ use thiserror::Error;
 pub mod composite;
 pub use composite::{AnalyticsScope, CompositeOp};
 mod blocks;
+mod compressed;
+mod evict_score;
+mod prefetch;
+#[cfg(test)]
+mod prefetch_tests;
+pub use compressed::{CompressedOrigin, GovernorState, PrefetchPolicy, PrefetchStats};
+pub use rg_transport::FetchClass;
 mod codec_headers;
 pub mod decode_pool;
 mod remote;
@@ -124,6 +131,8 @@ impl ExecError {
 /// Engine-wide static configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// Separate ceiling for retained and in-flight compressed block data.
+    pub compressed_bytes: usize,
     /// Hard memory ceiling for decoded block storage + active fragments (bytes).
     pub arena_bytes: usize,
     /// Maximum concurrent fetches in flight.
@@ -158,6 +167,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            compressed_bytes: 16 << 20,
             arena_bytes: 16 * 1024 * 1024, // 16 MiB default cap
             max_inflight_fetches: 6,
             streaming_band_rows: 16,
@@ -301,6 +311,7 @@ pub enum Action {
         bytes: Vec<u8>,
     },
     Fetch {
+        class: FetchClass,
         object: rg_core::ObjectId,
         id: FetchId,
         source: SourceId,
@@ -363,6 +374,7 @@ pub use rg_transport::ResponseMeta;
 
 /// Deterministic, sans-IO streaming raster execution engine.
 pub struct Engine {
+    prefetch: prefetch::Prefetch,
     decode_pool: DecodePool,
     decoder_host_scratch: usize,
     epoch: u32,
@@ -437,6 +449,7 @@ impl Engine {
         let mut residency = ResidencyLedger::default();
         residency.set_paged(cfg.paged_native, cfg.page_size);
         Self {
+            prefetch: Default::default(),
             decode_pool: DecodePool::default(),
             decoder_host_scratch: 0,
             epoch: remote::next_epoch(),
@@ -555,6 +568,7 @@ impl Engine {
     pub fn set_clock_ms(&mut self, now_ms: f64) {
         if now_ms.is_finite() {
             self.clock_ms = Some(now_ms);
+            self.expire_speculative(now_ms);
         }
     }
 
@@ -838,6 +852,12 @@ impl Engine {
             return self.zarr_response_begin(id, source, meta);
         }
         match self.sources.pin_validator(source, meta) {
+            sources::PinOutcome::Changed(_) | sources::PinOutcome::PackStale
+                if self.fetches[&id].started_speculative() =>
+            {
+                self.restart_after_speculation(source, true);
+                return Ok(());
+            }
             sources::PinOutcome::PackStale => {
                 self.retry_stale_pack(source);
                 return Ok(());
@@ -857,7 +877,12 @@ impl Engine {
             .response_begin(id, meta, |_, _| Ok(()))
             .map_err(|e| ExecError::RangeContract(id, e.0))?;
         self.sources.observe_response(source, meta);
-        self.network.begin(id, source);
+        // Low-priority requests (including ones promoted after dispatch) have
+        // a different scheduling history. Keep them out of foreground epochs,
+        // whose estimates also price coalescing and first-paint head starts.
+        if !self.fetches[&id].started_speculative() {
+            self.network.begin(id, source);
+        }
         Ok(())
     }
 
@@ -1003,6 +1028,12 @@ impl Engine {
                 .map(|msg| ExecError::RangeContract(id, msg)),
         };
         if let Some(err) = error {
+            if fetch.started_speculative() && !fetch.is_background() {
+                let source = fetch.source;
+                self.discard_fetch(id, true);
+                self.restart_after_speculation(source, false);
+                return;
+            }
             if !fetch.is_background()
                 && let Some(q) = self.query.as_mut()
             {
@@ -1037,13 +1068,17 @@ impl Engine {
         // Only complete bodies feed the per-origin bandwidth estimate.
         self.network.end(id, true);
         // ingest_bytes finalized each decoder exactly at its block boundary.
+        let ended = self.fetches.remove(&id);
+        if let Some(f) = &ended {
+            self.producer_ended(id, f);
+        }
         if let Some(Fetch {
             source,
             range,
             body: FetchBody::Metadata { buf },
             object,
             ..
-        }) = self.fetches.remove(&id)
+        }) = ended
         {
             if let Some(q) = self.query.as_mut()
                 && let Some(probe) = q.codec_headers.inflight.remove(&id)
@@ -1183,7 +1218,7 @@ impl Engine {
             return act;
         }
         if self.query.is_none() {
-            return Action::Idle;
+            return self.dispatch_speculative().unwrap_or(Action::Idle);
         }
         // A zero budget is a dispatch-only poll for a host whose frame slice is
         // spent: hand out a manifest that is already built or the next range
@@ -1241,11 +1276,12 @@ impl Engine {
         if !queued.is_empty() {
             if let Some(idx) = self.fair_position(queued) {
                 let (source, offset, len) = self.sources.take_queued(idx).unwrap();
-                self.preempt_drain_for(source);
+                self.preempt_background_for(source);
                 let id = self.alloc_fetch_id();
                 self.fetches
                     .insert(id, Fetch::metadata(source, offset..offset + len));
                 self.pending_actions.push_back(Action::Fetch {
+                    class: crate::FetchClass::Foreground,
                     object: rg_core::ObjectId::ROOT,
                     id,
                     source,
@@ -1397,6 +1433,11 @@ impl Engine {
             if remaining == 0 {
                 break;
             }
+            match self.replay_slab(remaining) {
+                Ok(true) => return Action::Yield,
+                Err(err) => return self.fail_query(err),
+                Ok(false) => {}
+            }
             match self.execute_next_ready_unit(&mut remaining) {
                 // A histogram-only unit consumed budget without emitting an
                 // output. Admission and completion still run on this poll.
@@ -1449,7 +1490,7 @@ impl Engine {
                 .expect("a running query completes");
         }
 
-        Action::Idle
+        self.dispatch_speculative().unwrap_or(Action::Idle)
     }
 
     fn alloc_fetch_id(&mut self) -> FetchId {
@@ -1472,13 +1513,13 @@ impl Engine {
             let budget = self.budget();
             return sources
                 .iter()
-                .position(|&s| budget.can_dispatch(self.network.origin(s)));
+                .position(|&s| budget.foreground_fits(self.network.origin(s)));
         };
         let budget = self.budget();
         let candidates: Vec<_> = sources
             .iter()
             .enumerate()
-            .filter(|(_, s)| budget.can_dispatch(self.network.origin(**s)))
+            .filter(|(_, s)| budget.foreground_fits(self.network.origin(**s)))
             .map(|(pos, s)| (pos, slots.owner(*s)))
             .collect();
         let live: Vec<_> = self
@@ -1504,13 +1545,76 @@ impl Engine {
     }
 
     /// Cancel the speculative drain if a foreground GET to `source` needs its slot.
-    fn preempt_drain_for(&mut self, source: SourceId) {
-        if let Some(id) = self.fetches.draining()
-            && !self
-                .budget()
-                .can_dispatch_beside_drain(self.network.origin(source))
-        {
-            self.discard_fetch(id, true);
+    fn preempt_background_for(&mut self, source: SourceId) {
+        let origin = self.network.origin(source);
+        // A parked receive window can delay completion of the coarse prefix,
+        // and thereby the dispatch of its dependent fine wave. Reset an unclaimed
+        // multiplexed stream before this gate begins to spend link bandwidth.
+        let coarse_gate = self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .is_some_and(|r| matches!(r.admission, Admission::Underlay { .. }));
+        if origin.is_some_and(|o| self.network.estimate(o).transport == Transport::Multiplexed) {
+            let mut victims: Vec<_> = self
+                .fetches
+                .iter()
+                .filter(|(_, f)| {
+                    f.owner() == Some(FetchOwner::Speculative)
+                        && self.network.origin(f.source) == origin
+                })
+                .map(|(&id, f)| (f.remaining_bytes(), id))
+                .collect();
+            // At most one parked receiver can spend its wire window beside an
+            // independent foreground wave. Keep the nearest completion.
+            victims.sort_unstable();
+            for (_, id) in victims.into_iter().skip(usize::from(!coarse_gate)) {
+                self.prefetch.governor.stats.preemptions += 1;
+                self.discard_fetch(id, true);
+            }
+        }
+        let is_h1 = origin.is_some_and(|o| {
+            matches!(self.network.estimate(o).transport, Transport::Http1 { .. })
+        });
+        while !self.budget().can_dispatch_beside_drain(origin) {
+            let budget = self.budget();
+            if let Some(id) = budget.preemptible(origin) {
+                let is_tiny_tail = |fid: FetchId| {
+                    self.fetches.get(&fid).is_some_and(|f| {
+                        matches!(
+                            &f.body,
+                            FetchBody::Blocks(b) if f.remaining_bytes() <= b.policy().tiny_tail_bytes
+                        )
+                    })
+                };
+                if is_h1 && is_tiny_tail(id) {
+                    // On HTTP/1.1, cancelling a tiny tail closes the connection and forces a
+                    // reconnect handshake. Prefer another non-tiny speculative fetch on this
+                    // pool if present; otherwise let the tiny tail finish on its warm socket.
+                    let alt = self
+                        .fetches
+                        .iter()
+                        .filter(|(fid, f)| {
+                            f.owner() == Some(FetchOwner::Speculative)
+                                && self.network.origin(f.source) == origin
+                                && !is_tiny_tail(**fid)
+                        })
+                        .min_by_key(|(fid, f)| (f.cursor.saturating_sub(f.range.start), **fid))
+                        .map(|(&fid, _)| fid);
+                    if let Some(alt_id) = alt {
+                        self.prefetch.governor.stats.preemptions += 1;
+                        self.discard_fetch(alt_id, true);
+                        continue;
+                    }
+                    break;
+                }
+                self.prefetch.governor.stats.preemptions += 1;
+                self.discard_fetch(id, true);
+            } else if let Some(id) = self.fetches.draining() {
+                self.discard_fetch(id, true);
+            } else {
+                break;
+            }
         }
     }
 
@@ -1591,7 +1695,7 @@ impl Engine {
                 }
             }
         }
-        self.preempt_drain_for(span.source);
+        self.preempt_background_for(span.source);
         let drain_policy = self.initial_drain_policy(span.source);
         let id = FetchId(self.next_fetch_id);
         let blocks = &self.blocks;
@@ -1643,12 +1747,27 @@ impl Engine {
         }
         self.fetches.insert(id, fetch);
         remote.or(Some(Action::Fetch {
+            class: crate::FetchClass::Foreground,
             object: span.object,
             id,
             source: span.source,
             offset: span.start,
             len,
         }))
+    }
+
+    fn foreground_pending(&self, origin: u32) -> (usize, u64) {
+        self.fetches
+            .values()
+            .filter(|f| f.owner() != Some(FetchOwner::Speculative))
+            .map(|f| (f.source(), f.foreground_remaining_bytes()))
+            .chain(
+                self.planned_ranges
+                    .iter()
+                    .map(|s| (s.source, s.end - s.start)),
+            )
+            .filter(|(source, _)| self.network.origin(*source) == Some(origin))
+            .fold((0, 0u64), |(n, b), (_, len)| (n + 1, b.saturating_add(len)))
     }
 
     fn schedule_ranges(&self, blocks: Vec<CoalescedBlock>) -> Vec<CoalescedRange> {
@@ -1718,18 +1837,7 @@ impl Engine {
         let mut spans = Vec::new();
         for (origin, blocks) in pools {
             spans.extend(if let Some(origin) = origin {
-                let pending = self
-                    .fetches
-                    .values()
-                    .map(|f| (f.source(), f.remaining_bytes()))
-                    .chain(
-                        self.planned_ranges
-                            .iter()
-                            .map(|s| (s.source, s.end - s.start)),
-                    )
-                    .filter(|(source, _)| self.network.origin(*source) == Some(origin));
-                let (count, bytes) =
-                    pending.fold((0, 0u64), |(n, b), (_, len)| (n + 1, b.saturating_add(len)));
+                let (count, bytes) = self.foreground_pending(origin);
                 optimize_block_ranges(
                     blocks,
                     self.network.estimate(origin),
@@ -1738,7 +1846,14 @@ impl Engine {
                     cap,
                     |source, start, end| {
                         let planned = &self.query.as_ref().unwrap().physical_offsets;
-                        fenced(source, start, end)
+                        self.fetches.values().any(|f| {
+                            f.source == source
+                                && f.shares().iter().any(|s| {
+                                    s.sink == rg_transport::ShareSink::Compressed
+                                        && s.block.offset < end
+                                        && s.end() > start
+                                })
+                        }) || fenced(source, start, end)
                             || planned
                                 .range((source, start)..(source, end))
                                 .next()

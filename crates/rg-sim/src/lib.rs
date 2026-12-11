@@ -8,6 +8,10 @@
 //! 4. Hard bounded memory (`peak_arena <= arena_bytes`)
 
 pub mod pool;
+#[cfg(test)]
+mod prefetch_tests;
+pub mod timed;
+pub mod trajectory;
 
 #[cfg(test)]
 mod pool_tests;

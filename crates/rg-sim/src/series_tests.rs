@@ -263,6 +263,7 @@ fn wasm_abi_stream_terminal_and_warm_records_agree() {
                     source,
                     offset,
                     len,
+                    ..
                 },
             ) => {
                 assert_eq!(source, 3);

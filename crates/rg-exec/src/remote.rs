@@ -201,10 +201,9 @@ impl Engine {
             self.decode_pool.release_block(id, key, generation);
             if let Some(f) = self.fetches.get(&id)
                 && (!stopped || f.cursor >= f.range.end)
-                && let Some(index) = f
-                    .shares()
-                    .iter()
-                    .position(|s| s.block.key == key && s.generation == generation)
+                && let Some(index) = f.shares().iter().position(|s| {
+                    s.block.key == key && s.sink == rg_transport::ShareSink::Decoder(generation)
+                })
             {
                 self.fetches.mark_share_delivered(id, index);
             }
@@ -379,7 +378,7 @@ impl Engine {
             // up front, using the same codec envelope as a worker.
             let descriptor = rg_decode::BlockDescriptor {
                 key,
-                generation: s.generation,
+                generation: cb.generation,
                 offset: s.block.offset,
                 len: s.block.len,
                 stop_row: None,

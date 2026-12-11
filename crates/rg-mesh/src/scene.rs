@@ -28,7 +28,7 @@ use cogzilla_tiff::CogIndex;
 use rg_core::{Rect, SourceId};
 use rg_georef::{
     Footprint, GeoGrid, InputBinding, NativeTileSpec, PlanError, Point, SourceGrids,
-    ViewProjection, coverage_scale, resolve_cached_grid, source_grids,
+    ViewProjection, resolve_cached_grid, source_grids,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -260,8 +260,7 @@ pub fn plan_paged_scene_with_masks(
     let cache = &grids[&primary];
     let points = Cell::new(0);
     let base = Projection::for_ifd(cache.cog, 0, &points)?;
-    let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&base, p)).collect();
-    let scale = coverage_scale(&base, &footprints, camera.resolution());
+    let (footprints, scale) = camera.footprints(&base, &pieces);
     let compatible = compatible_levels(&grids, inputs)?;
     let (_, ifd, streaming) = compatible
         .iter()

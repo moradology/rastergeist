@@ -139,7 +139,7 @@ const EV = {
   submitted: 1, terminal: 2, inspected: 3, source: 16, origin: 17, url: 18, limits: 19,
   sourceBounds: 20, nativeStats: 21, arena: 22, completedTiles: 23, sketchSummary: 24,
   sketchRebin: 25, rampLut: 26, foregroundBytes: 27, earlyStop: 28, timeline: 29,
-  residentStats: 30, manifestAck: 33, pagePoolStats: 34, readCredit: 35,
+  residentStats: 30, manifestAck: 33, pagePoolStats: 34, readCredit: 35, prefetchStats: 37,
 };
 
 const OUTCOMES = ["done", "failed", "superseded", "cancelled"];
@@ -191,7 +191,7 @@ export function decodePoll(u8) {
       Object.assign(rec, { worker: u32(0), epoch: u32(4), key: [u32(8), u32(12), u32(16)], gen: u32(20), stopRow: u32(24) });
       break;
     case POLL.fetch:
-      Object.assign(rec, { fetchId: u64(0), offset: u64(8), len: u64(16), source: u32(24) });
+      Object.assign(rec, { fetchId: u64(0), offset: u64(8), len: u64(16), source: u32(24), class: u32(28) ? "speculative" : "foreground" });
       break;
     case POLL.cancel:
       rec.fetchId = u64(0);
@@ -415,6 +415,41 @@ export class Abi {
     this.run(cmd(4).u64(fetchId).u32(rttMs).u64(startMs).u64(endMs));
   }
   setFetchTransport(fetchId, multiplexed) { this.run(cmd(7).u64(fetchId).bool(multiplexed)); }
+  setPrefetch({ enabled, throttledCeiling, sourceOptOut = [], minHitRate = 0.4 }) {
+    this.run(cmd(71).bool(enabled).bool(throttledCeiling).words(sourceOptOut).f64(minHitRate));
+  }
+  cameraSample({t, bounds, width, height, motion, intent}) {
+    const program = motion === "program" && intent?.bounds?.length === 4 && Number.isFinite(intent.etaMs);
+    const kind = program ? 4 : ({ drag: 1, notch: 2, continuous: 3 })[motion] ?? 0;
+    const w = cmd(70).f64(t).f64s(bounds).u32(width).u32(height).u32(kind);
+    if (program) w.f64s(intent.bounds).f64(intent.etaMs);
+    this.run(w);
+  }
+  setForecastScale(scale) { this.run(cmd(74).f64(scale)); }
+  setClockMs(now) { this.run(cmd(13).f64(now)); }
+  forecastTick(now) { this.run(cmd(72).f64(now)); }
+  prefetchStats() {
+    let result;
+    for (;;) {
+      try { result = this.one(cmd(73), EV.prefetchStats); break; }
+      catch (error) {
+        if (!(error instanceof AbiError) || error.code !== -3) throw error;
+        // Each origin contributes a pair. This read-only query can be retried.
+        this.growOut(this.outCap * 2);
+      }
+    }
+    const {view} = result;
+    const word = i => view.getFloat64(8 * i, true);
+    const names = ["issuedBytes", "issuedBlocks", "hitBytes", "hitBlocks", "missBytes", "pendingBytes",
+      "promotedBlocks", "promotedBytesSaved", "supersededBlocks", "preemptions", "compressedBytes",
+      "compressedBudget", "predictedHitRate", "hitRate", "brier"];
+    const stats = {state: ["Probation", "Active", "Throttled", "Disabled"][word(0)]};
+    names.forEach((name, i) => { stats[name] = word(i + 1); });
+    stats.forecast = {idle: !!word(16), vx: word(17), vy: word(18), vz: word(19), sigma: word(20)};
+    stats.horizonMsByOrigin = {};
+    for (let i = 21; 8 * (i + 1) < view.byteLength; i += 2) stats.horizonMsByOrigin[word(i)] = word(i + 1);
+    return stats;
+  }
   setDrainingEnabled(on) { this.run(cmd(8).bool(on)); }
 
   // ---- query lifecycle --------------------------------------------------------------

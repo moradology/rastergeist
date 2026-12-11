@@ -167,6 +167,7 @@ impl Host {
                 source,
                 offset,
                 len,
+                ..
             } => {
                 let end = (offset + len).min(self.file.len() as u64);
                 self.inflight.insert(
@@ -276,6 +277,7 @@ fn poll_record_wire_round_trips_every_payload() {
             tag: PollTag::Fetch,
             query: 4,
             payload: Payload::Fetch {
+                class: rg_exec::FetchClass::Speculative,
                 id: u64::MAX - 1,
                 source: 9,
                 offset: 1 << 40,
@@ -1812,5 +1814,59 @@ fn cancelled_held_external_decode_discards_its_spliced_attachment() {
             }
         }
         assert!(dispatched);
+    }
+}
+
+#[test]
+fn prefetch_wire_carries_motion_policy_and_expiry() {
+    use crate::kinematics::{Motion, Sample};
+    let mut session = session();
+    let send = |session: &mut Session, cmd: Cmd| {
+        let back = decode_cmd(&encode_cmd(&cmd)).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{cmd:?}"));
+        session.command(back)
+    };
+    send(
+        &mut session,
+        Cmd::SetPrefetch(rg_exec::PrefetchPolicy {
+            enabled: true,
+            throttled_ceiling: true,
+            source_opt_out: [SourceId(7)].into_iter().collect(),
+            min_hit_rate: 0.45,
+        }),
+    );
+    for (i, motion) in [
+        Motion::Unknown,
+        Motion::Drag,
+        Motion::WheelNotch,
+        Motion::WheelContinuous,
+        Motion::Program {
+            target: [30., 0., 130., 100.],
+            eta_ms: 250.,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = i as f64 * 4.;
+        send(
+            &mut session,
+            Cmd::CameraSample(Sample {
+                t_ms: i as f64 * 16.,
+                bounds: [x, 0., 100. + x, 100.],
+                width: 100,
+                height: 100,
+                motion,
+            }),
+        );
+    }
+    for (time, idle) in [(64., 0.), (564., 1.)] {
+        send(&mut session, Cmd::ForecastTick(time));
+        let stats = send(&mut session, Cmd::PrefetchStats);
+        let [Event::Reply(Reply::PrefetchStats(words))] = stats.as_slice() else {
+            panic!("expected prefetch counters")
+        };
+        assert_eq!(words[16], idle);
+        assert_eq!(words[1], 0.0, "no source has been opened");
     }
 }

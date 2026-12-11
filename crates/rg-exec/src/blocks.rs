@@ -460,6 +460,12 @@ impl Engine {
 
         let mut advanced_keys = Vec::new();
         for slice in ingest.slices {
+            if self.append_compressed(id, &slice, chunk) {
+                if slice.finishes_share {
+                    self.fetches.mark_share_delivered(id, slice.share);
+                }
+                continue;
+            }
             let advanced = match self.ingest_block_slice(
                 slice.key,
                 slice.offset,
@@ -859,7 +865,13 @@ impl Engine {
                     .filter(|(k, _)| {
                         self.residency(k) == Some(Residency::Warm) && !protected.contains(k)
                     })
-                    .min_by_key(|(key, cb)| (cb.last_touch, **key))
+                    .min_by_key(|(key, cb)| {
+                        (
+                            self.score_bucket(key, cb.state.allocated_bytes(), true),
+                            cb.last_touch,
+                            **key,
+                        )
+                    })
                     .map(|(k, _)| *k);
                 if warm.is_some() {
                     warm

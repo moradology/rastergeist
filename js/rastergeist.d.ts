@@ -47,6 +47,7 @@ export type FormulaEnv = Record<string, BandSpec>;
 export declare function compileFormula(src: string, env: FormulaEnv): Uint8Array;
 
 /** Adaptive wheel-zoom submit delay in ms (re-exported from ./host/wheel.js). */
+export declare function wheelMotion(gapMs: number, deltaHistory?: number[]): "notch" | "continuous";
 export declare function wheelSubmitDelay(gapMs: number): number;
 
 // ----- Constants & helpers -----
@@ -203,6 +204,7 @@ export interface NormalizedStyle {
 }
 
 export interface SourceInput {
+  prefetch?: false;
   scale?: number;
   addOffset?: number;
   url: string;
@@ -218,7 +220,7 @@ export interface SourceInput {
 export type MosaicScene =
   | string
   | (SourceInput & { bounds3857?: Bounds3857; id?: string; datetime?: string | null })
-  | { inputs: SourceInput[]; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
+  | { inputs: SourceInput[]; prefetch?: false; bounds3857?: Bounds3857; id?: string; datetime?: string | null };
 /** Max scenes per mosaic; equals the engine's hard cap (`MAX_SCENES` in `rg-session`). */
 export declare const MAX_MOSAIC_SCENES: 256;
 /** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
@@ -287,6 +289,7 @@ export interface RenderOptions extends StyleOptions {
   slowMo?: SlowMo;
   forceReplay?: boolean;
   coldReload?: boolean;
+  noStore?: boolean;
   gpuBytes?: number;
   /** Ratio of requested framebuffer pixels to logical viewport pixels. */
   dpr?: number;
@@ -341,6 +344,8 @@ export interface ScheduleRenderOptions {
 }
 
 export interface RastergeistClientOptions {
+  /** Predictive compressed-block prefetch. Defaults to off. */
+  prefetch?: "auto" | "off";
   /** Default: `new URL("./host/worker.js", import.meta.url)`. */
   workerUrl?: string | URL;
   /** Custom worker construction (tests, bundlers). */
@@ -383,7 +388,19 @@ export interface InitOptions {
   gpuExpr?: boolean;
 }
 
+/** Cumulative compressed-tier telemetry for the current engine. */
+export interface PrefetchStats {
+  /** Hit-rate governor state. The client and connection policy also govern issuance. */
+  state: "Probation" | "Active" | "Throttled" | "Disabled";
+  issuedBytes: number; issuedBlocks: number; hitBytes: number; hitBlocks: number;
+  missBytes: number; pendingBytes: number; promotedBlocks: number; promotedBytesSaved: number;
+  supersededBlocks: number; preemptions: number; compressedBytes: number; compressedBudget: number;
+  predictedHitRate: number; hitRate: number; brier: number;
+  horizonMsByOrigin: Record<number, number>;
+  forecast: {idle: boolean; vx: number; vy: number; vz: number; sigma: number};
+}
 export interface ProofCounters {
+  prefetch: PrefetchStats;
   decodePool?: {
     M: number; M_p: number; M_d: number; K: number;
     peakPlanner: number; peakWorkers: number[];
@@ -755,8 +772,13 @@ export declare class RastergeistClient {
   on<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): () => void;
   off<E extends RastergeistEvent>(event: E, handler: (...args: RastergeistEventMap[E]) => void): void;
 
-  /** Instant reprojection of already-resident content (no network). */
-  setCamera(bounds: Bounds3857, width: number, height: number, opts?: { reverseWheel?: boolean; dpr?: number }): boolean;
+  /** Reproject resident content. With automatic prefetch, movement can fetch compressed source blocks. */
+  setCamera(bounds: Bounds3857, width: number, height: number, opts?: {
+    reverseWheel?: boolean; dpr?: number; motion?: "drag" | "notch" | "continuous" | "program" | "unknown";
+    intent?: {bounds: Bounds3857; etaMs: number};
+  }): boolean;
+  /** Change the network opt-in. Returns true when the policy message was posted to the worker. */
+  setPrefetch(mode: "auto" | "off"): boolean;
   /**
    * Submit a render unconditionally (no dedup). Returns true when posted, false when disposed or
    * queued until ready. Throws synchronously on formula compile errors or invalid options.

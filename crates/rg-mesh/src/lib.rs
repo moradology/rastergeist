@@ -51,6 +51,21 @@ impl Camera3857 {
         ]
     }
 
+    /// The same Mercator footprint and native-pixel Jacobian that select a
+    /// foreground level, available without materializing tile meshes.
+    pub fn overview_scale(self, projection: &Projection<'_>) -> Result<f64, PlanError> {
+        Ok(self.footprints(projection, &self.pieces()?).1)
+    }
+
+    fn footprints(self, projection: &Projection<'_>, pieces: &[Bounds]) -> (Vec<Footprint>, f64) {
+        let footprints: Vec<_> = pieces
+            .iter()
+            .map(|&p| Footprint::new(projection, p))
+            .collect();
+        let scale = coverage_scale(projection, &footprints, self.resolution());
+        (footprints, scale)
+    }
+
     fn pieces(self) -> Result<Vec<Bounds>, PlanError> {
         let [x0, y0, x1, y1] = self.bounds;
         if self.width == 0
@@ -599,9 +614,7 @@ fn search_levels(
     };
     let (footprints, ratio) = {
         let proj = base.projection(0)?;
-        let footprints: Vec<_> = pieces.iter().map(|&p| Footprint::new(&proj, p)).collect();
-        let ratio = coverage_scale(&proj, &footprints, camera.resolution());
-        (footprints, ratio)
+        camera.footprints(&proj, &pieces)
     };
     let search = LevelSearch {
         footprints: &footprints,

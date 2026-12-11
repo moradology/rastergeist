@@ -97,6 +97,8 @@ pub enum Reply {
     SourceBounds(Option<[f64; 6]>),
     /// Live counters of the latest submitted query; `None` for any other `QueryId`.
     NativeStats(Option<[u64; 13]>),
+    /// Fixed counters and forecast, followed by (origin id, horizon ms) pairs.
+    PrefetchStats(Vec<f64>),
     /// `[early_stop_blocks, rows_saved, rows_decoded, fetches_cancelled, bytes_cancelled,
     /// partial_refetches]` of a completed run, or `None` before `Done`.
     EarlyStop(Option<[u64; 6]>),
@@ -396,6 +398,11 @@ pub enum Cmd {
         multiplexed: bool,
     },
     SetDrainingEnabled(bool),
+    CameraSample(crate::kinematics::Sample),
+    SetPrefetch(rg_exec::PrefetchPolicy),
+    ForecastTick(f64),
+    SetForecastScale(f64),
+    PrefetchStats,
     /// Host monotonic clock in milliseconds, stamped into each run's timeline. Without it
     /// timelines are NaN. Non-finite values are ignored.
     SetClockMs(f64),

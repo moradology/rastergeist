@@ -155,6 +155,7 @@ fn render(store: &Store, window: Rect) -> (Vec<u8>, QueryStats, Vec<(String, u64
                 object,
                 offset,
                 len,
+                ..
             } => {
                 let key = engine.object_key(source, object).unwrap();
                 trace.push((key.clone(), offset, len));
@@ -356,6 +357,7 @@ fn render_query(
                 object,
                 offset,
                 len,
+                ..
             } => {
                 let key = engine.object_key(source, object).unwrap();
                 let Some(bytes) = objects.get(&key) else {
@@ -475,7 +477,10 @@ fn overview_level_fill_value_overrides_level0_nodata_in_r32ui_and_rgba8() {
 
     // Direct block_spec check: level-0 default does not override level-1 _FillValue,
     // while an explicit distinct runtime override still takes precedence.
-    let levels = BTreeMap::from([("s0".into(), s0_meta.clone()), ("s1".into(), s1_meta.clone())]);
+    let levels = BTreeMap::from([
+        ("s0".into(), s0_meta.clone()),
+        ("s1".into(), s1_meta.clone()),
+    ]);
     let idx = ZarrIndex::multiscale(&serde_json::to_vec(&group).unwrap(), &levels).unwrap();
     assert_eq!(idx.block_spec(0, 0, None).unwrap().nodata, Some(17.0));
     assert_eq!(idx.block_spec(1, 0, None).unwrap().nodata, Some(23.0));
@@ -617,6 +622,9 @@ fn inner_crc32c_codec_matches_tiff_and_rejects_corrupt_chunks_with_zero_rows() {
         ]);
         let (_, stats, bad_emits) = render_query(&bad_objects, make_query());
         assert_eq!(bad_emits, 0, "corrupt inner crc32c must emit 0 fragments");
-        assert!(stats.is_none(), "corrupt inner crc32c must fail query for {compress}");
+        assert!(
+            stats.is_none(),
+            "corrupt inner crc32c must fail query for {compress}"
+        );
     }
 }

@@ -964,10 +964,11 @@ impl Engine {
         // The previous query settles (and a manifest that never reached the
         // host is undone) before the new one reads the ledger.
         self.detach_query();
-        let retry_target = inputs
-            .iter()
-            .any(|input| self.sources.packed(input.source) || self.zarr.contains(input.source))
-            .then(|| target.clone());
+        let retry_target = (self.prefetch.policy.enabled
+            || inputs.iter().any(|input| {
+                self.sources.packed(input.source) || self.zarr.contains(input.source)
+            }))
+        .then(|| target.clone());
         let mut target = target;
         self.adopt_ledger_residency(&inputs, &program, &output, &mut target);
 
@@ -992,6 +993,22 @@ impl Engine {
             }
         }
         if !matches!(target, Target::Probe | Target::PointSeries { .. }) {
+            self.prefetch.reset_scene_predictions();
+            self.prefetch.previous_complete = std::mem::take(&mut self.prefetch.current_complete);
+            self.prefetch.previous_view = std::mem::take(&mut self.prefetch.recent);
+            if !self.prefetch.previous_complete {
+                self.prefetch.previous_view.clear();
+            }
+            self.prefetch.native = matches!(
+                target,
+                Target::Camera { .. } | Target::Mosaic { .. } | Target::Native { .. }
+            );
+            self.prefetch.combined_grid = false;
+            self.prefetch.resident_delta = match &target {
+                Target::Native { have, .. } | Target::Camera { have, .. } => !have.is_empty(),
+                Target::Mosaic { .. } => self.native_stats.resident_tiles_skipped != 0,
+                _ => false,
+            };
             let groups = match &target {
                 Target::Mosaic { scenes, .. } | Target::Composite { scenes, .. } => {
                     scenes.iter().map(|s| s.inputs.clone()).collect()
@@ -1246,6 +1263,12 @@ impl Engine {
                 };
                 for key in all_deps.iter().filter(|key| !usable(key)) {
                     if block_count >= max_blocks_this_wave
+                        && !(q.retry_target.is_some()
+                            && self.prefetch.policy.enabled
+                            && self.draining_enabled
+                            && self.link.is_adaptive()
+                            && !self.prefetch.policy.source_opt_out.contains(&key.source)
+                            && self.prefetch.store.entries.contains_key(key))
                         && plan.blocks[key].storage == rg_plan::BlockStorage::Whole
                     {
                         break 'admit;
@@ -1284,6 +1307,21 @@ impl Engine {
 
             // Protect this unit's already-resident deps so eviction never drops a block we
             // assume is present. Admission must be feasible before a partial block is dropped.
+            // With a moving forecast, a ready unit can release a cheaper Warm
+            // victim at this same clock instant. Finish it before choosing a
+            // more expensive victim just to extend the network planning wave.
+            if net_needed > self.arena.free()
+                && self.prefetch.forecast.is_some()
+                && self
+                    .query
+                    .as_ref()
+                    .and_then(|q| q.phase.run())
+                    .is_some_and(|run| run.units.has_ready())
+                && !self.prefetch.previous_view.is_empty()
+                && all_deps.iter().any(|key| self.prefetch_allowed(key.source))
+            {
+                break;
+            }
             if net_needed > self.arena.free() && !self.evict_for(net_needed, order_idx, &all_deps) {
                 break;
             }
@@ -1376,6 +1414,10 @@ impl Engine {
                     },
                 );
                 self.arena.charge(alloc_bytes);
+                if self.subscribe_compressed(block, generation) {
+                    block_count += 1;
+                    continue;
+                }
                 if let Some(prefix) = self
                     .query
                     .as_mut()
@@ -1409,6 +1451,11 @@ impl Engine {
 
             // The unit's pins are taken by its `Admitted` transition below.
             for key in all_deps {
+                if self.prefetch.policy.enabled {
+                    self.prefetch
+                        .recent
+                        .insert(key, self.clock_ms.unwrap_or(0.0));
+                }
                 if let Some(cb) = self.blocks.get_mut(&key) {
                     self.tick += 1;
                     cb.last_touch = self.tick;
@@ -1452,6 +1499,7 @@ impl Engine {
                         .min()
                 });
             }
+            self.observe_wave(&spans);
             self.planned_ranges.extend(spans);
         }
         Ok(())
@@ -1471,7 +1519,7 @@ impl Engine {
             && fetch.cursor > fetch.range.start
             && self
                 .budget()
-                .can_dispatch(self.network.origin(fetch.source))
+                .foreground_fits(self.network.origin(fetch.source))
             && self
                 .network
                 .underlay_tail_bytes(fetch.source)
