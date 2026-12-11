@@ -52,7 +52,7 @@ struct InflightStream {
 
 /// Deterministic simulated object-store network driving `Engine` with arbitrary chunking & reordering.
 pub struct SimNet {
-    files: BTreeMap<SourceId, Vec<u8>>,
+    files: BTreeMap<SourceId, std::sync::Arc<Vec<u8>>>,
     etags: BTreeMap<SourceId, String>,
     inflight: BTreeMap<FetchId, InflightStream>,
     rng: Rng,
@@ -87,8 +87,12 @@ impl SimNet {
     }
 
     pub fn add_source(&mut self, id: SourceId, bytes: Vec<u8>, etag: &str) {
+        self.add_shared_source(id, std::sync::Arc::new(bytes), etag);
+    }
+
+    fn add_shared_source(&mut self, id: SourceId, bytes: std::sync::Arc<Vec<u8>>, etag: &str) {
         self.files.insert(id, bytes);
-        self.etags.insert(id, etag.to_string());
+        self.etags.insert(id, etag.to_owned());
     }
 
     /// Run `query` to completion on `engine`, returning `(assembled_image_bytes, stats)`.
@@ -196,7 +200,15 @@ impl SimNet {
             }
 
             // Pick a seeded random in-flight fetch and deliver one random-sized chunk.
-            let keys: Vec<FetchId> = self.inflight.keys().copied().collect();
+            let keys: Vec<FetchId> = self
+                .inflight
+                .keys()
+                .copied()
+                .filter(|id| engine.read_credit(*id, self.max_chunk) > 0)
+                .collect();
+            if keys.is_empty() {
+                return Err("deadlock: no fetch has read credit".into());
+            }
             let chosen = keys[self.rng.range(0, keys.len())];
             let stream = self.inflight.get_mut(&chosen).unwrap();
 
@@ -215,7 +227,9 @@ impl SimNet {
                     .map_err(|e| format!("response_begin error: {e}"))?;
             }
 
-            let chunk_size = self.rng.range(self.min_chunk, self.max_chunk + 1) as u64;
+            let chunk_size = engine
+                .read_credit(chosen, self.rng.range(self.min_chunk, self.max_chunk + 1))
+                as u64;
             let next_cursor = (stream.cursor + chunk_size).min(stream.end);
             let bytes = &self.files[&stream.source][stream.cursor as usize..next_cursor as usize];
             engine
@@ -1003,6 +1017,8 @@ mod zarr_pack_tests;
 
 #[cfg(test)]
 mod composite_memory_tests;
+#[cfg(test)]
+mod ring_transport_tests;
 
 #[cfg(test)]
 mod composite_tests;

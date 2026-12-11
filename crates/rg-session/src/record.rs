@@ -12,6 +12,7 @@
 //! payload (payload_len bytes, already padded to 8):
 //!   Idle, Yield : empty
 //!   Fetch       : id:u64 offset:u64 len:u64 source:u32 0:u32
+//!   ReadCredit  : id:u64 bytes:u32 0:u32
 //!   CancelFetch : id:u64
 //!   Emit        : x,y,w,h,format:u32 0:u32 | token:u64 | len:u64
 //!   NativeStrip : tile_id,ifd,tx,ty,row_start,row_count,tile_w,tile_h,format:u32 0:u32
@@ -34,6 +35,7 @@ use rg_core::{BlockKey, QueryId, SourceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollTag {
+    ReadCredit,
     SeriesSample,
     ProvisionalStretch,
     Idle,
@@ -60,6 +62,7 @@ impl PollTag {
     /// Legacy `rg_poll` return code.
     pub fn code(self) -> i32 {
         match self {
+            Self::ReadCredit => 21,
             Self::SeriesSample => 20,
             Self::ProvisionalStretch => 19,
             Self::Idle => 0,
@@ -83,6 +86,7 @@ impl PollTag {
 
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
+            21 => Self::ReadCredit,
             20 => Self::SeriesSample,
             19 => Self::ProvisionalStretch,
             0 => Self::Idle,
@@ -120,6 +124,10 @@ pub struct DoneSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
+    ReadCredit {
+        id: u64,
+        bytes: u32,
+    },
     SeriesSample([u64; 8]),
     ProvisionalStretch {
         p02: f32,
@@ -316,6 +324,7 @@ impl PollRecord {
             Payload::None => 0,
             Payload::DecodeFetch { .. } => 24,
             Payload::ExternalDecode { .. } | Payload::ExtendDecode { .. } => 32,
+            Payload::ReadCredit { .. } => 16,
             Payload::Fetch { .. } => 32,
             Payload::CancelFetch { .. } | Payload::NativeView { .. } => 8,
             Payload::ResidentAnalytics(_) => 16,
@@ -358,6 +367,10 @@ impl PollRecord {
                 for word in sample {
                     w.u64(*word);
                 }
+            }
+            Payload::ReadCredit { id, bytes } => {
+                w.u64(*id);
+                w.u32(*bytes);
             }
             Payload::None => {}
             Payload::Fetch {
@@ -520,6 +533,10 @@ impl PollRecord {
                 Payload::SeriesSample(sample)
             }
             PollTag::Idle | PollTag::Yield => Payload::None,
+            PollTag::ReadCredit => Payload::ReadCredit {
+                id: r.u64()?,
+                bytes: r.u32()?,
+            },
             PollTag::Fetch => {
                 let (id, offset, len) = (r.u64()?, r.u64()?, r.u64()?);
                 Payload::Fetch {

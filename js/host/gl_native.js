@@ -1,7 +1,7 @@
 import { CAP, WORLD } from "../geo/mercator.js";
 import {
   I_ORIGIN_HI, I_ORIGIN_LO, BG, COLOR_LOOKUP_GLSL, DF64_GLSL, GpuAllocationError, MAX_LEVELS, MESH_OVERLAY_FS, PAGED_ADDRESSING_GLSL, PAGED_RGBA_FS,
-  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAGED_SCALAR_FS, PAN_COPY_VS, TILE_INPUTS_GLSL,
+  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, PAGED_SCALAR_FS, PAGED_STACK_FS, PAN_COPY_VS, TILE_INPUTS_GLSL,
   TILE_VS as vertex, createTexture, linkProgram, probe, program,
 } from "./gl/programs.js";
 import {
@@ -157,11 +157,12 @@ export class NativeRenderer {
   }
 
   passList() {
-    return [this.overlay, this.pagedData, this.pagedRgbaData].filter(Boolean);
+    return [this.overlay, this.pagedData, this.pagedRgbaData, this.stackData].filter(Boolean);
   }
 
   /** The data program of the installed view: paged or per tile, scalar or RGBA8. */
   dataPass() {
+    if (this.stack && this.drawsPaged) return this.stackData ??= initPagedPass(this.gl, program(this.gl, PAGED_STACK_FS));
     if (this.gpuLayer && this.drawsPaged) return this.rawPass.pass();
     return this.isRgba ? this.pagedRgbaData : this.pagedData;
   }
@@ -289,7 +290,7 @@ export class NativeRenderer {
     this.account(-RENDERER_BYTES);
     this.lut = this.origins = null;
     for (const pass of this.passList()) this.gl.deleteProgram(pass.p);
-    this.overlay = this.pagedData = this.pagedRgbaData = null;
+    this.overlay = this.pagedData = this.pagedRgbaData = this.stackData = null;
   }
 
   manifest(bytes) {

@@ -2459,6 +2459,10 @@ test("setSource accepts a calibrated mosaic and setComposite keeps its scene ord
   const mosaic = [{url:"https://example.test/a",id:"a"},{url:"https://example.test/b",id:"b"}];
   layer.setSource({mosaic, composite:"min"});
   assert.equal(layer.getComposite(),"min");
+  layer.setComposite("median");
+  assert.equal(layer.getComposite(),"median");
+  layer.setComposite({op:"percentile",q:0.75});
+  assert.deepEqual(layer.getComposite(),{op:"percentile",q:0.75});
   layer.setComposite({op:"best",key:"b0",maximize:false});
   assert.deepEqual(layer.getComposite(),{op:"best",key:"b0",maximize:false});
   assert.deepEqual(layer.getSource().scenes.map(s => s.id), ["a","b"]);

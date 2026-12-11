@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import warnings
 
 import numpy as np
 import rasterio
@@ -50,7 +51,8 @@ def run_grid(directory):
     best_max, best_min = np.full(shape, np.nan), np.full(shape, np.nan)
     max_key, min_key = np.full(shape, -np.inf), np.full(shape, np.inf)
     max_scene, min_scene = np.full(shape, -1), np.full(shape, -1)
-    for t, scene in enumerate(inputs(directory, shape, transform)):
+    stack = np.stack(list(inputs(directory, shape, transform)))
+    for t, scene in enumerate(stack):
         valid = np.isfinite(scene)
         np.add(total, scene, where=valid, out=total)
         count += valid
@@ -70,6 +72,12 @@ def run_grid(directory):
     mean = np.divide(total, count, out=np.full(shape, np.nan), where=valid)
     outputs = {"first_valid": last, "best": last, "min": lowest, "max": highest,
                "count": count, "mean": mean, "best_max": best_max, "best_min": best_min}
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN slice encountered")
+        outputs["median"] = np.nanmedian(stack, axis=0)
+        for name, q in [("p0", 0), ("p25", 0.25), ("p50", 0.5), ("p75", 0.75),
+                        ("p90", 0.9), ("p100", 1)]:
+            outputs[name] = np.nanquantile(stack, float(np.float32(q)), axis=0, method="linear")
     for name, values in outputs.items():
         # The "best" fixture uses a constant key, so its ties use canonical last-valid.
         bits = values.astype("<f4").view("<u4")

@@ -70,11 +70,59 @@ pub(crate) enum Feed {
     Single,
     /// Retry a stream whose declared codec window exceeded worker credit.
     LocalOnly,
+    /// Query-local, bounded decode destination and one credited compressed suffix.
+    Window(RowFeed),
     Split {
         middle: u64,
         end: u64,
         tail: Vec<u8>,
     },
+}
+
+pub(crate) struct RowFeed {
+    pub(super) pending: Vec<u8>,
+    /// Absolute source row below which no remaining unit reads.
+    floor: u32,
+    eof: bool,
+    validated: bool,
+}
+
+impl RowFeed {
+    pub(crate) fn new(lookahead: u32, floor: u32) -> Self {
+        Self {
+            pending: Vec::with_capacity(lookahead as usize),
+            floor,
+            eof: false,
+            validated: false,
+        }
+    }
+
+    /// Drain both the pending input and any already-inflated codec output, releasing
+    /// skipped source rows on the way to the first outstanding dependency.
+    fn advance(&mut self, decoder: &mut StreamBlockDecoder) -> Result<(), FormatError> {
+        if self.validated {
+            return Ok(());
+        }
+        let mut used = 0;
+        loop {
+            decoder.ack_rows(self.floor.min(decoder.watermark()));
+            if decoder.window_full() {
+                break;
+            }
+            let before = decoder.watermark();
+            let n = decoder.push_partial(&self.pending[used..])?;
+            used += n;
+            if decoder.is_stopped() || (n == 0 && before == decoder.watermark()) {
+                break;
+            }
+        }
+        self.pending.drain(..used);
+        if self.eof && self.pending.is_empty() && !decoder.window_full() {
+            decoder.finish_in_place()?;
+            self.validated = true;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) enum BlockState {
@@ -145,6 +193,22 @@ impl BlockState {
 
     /// Whether this block can still provide `rows` rows. A settled block stopped short
     /// of them, or a decoder that already stopped short, never can.
+    pub(crate) fn row_window(&self) -> Option<(&RowFeed, &StreamBlockDecoder)> {
+        match self {
+            Self::Decoding {
+                decoder,
+                feed: Feed::Window(r),
+                ..
+            } => Some((r, decoder)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn retained_rows(&self) -> std::ops::Range<u32> {
+        self.row_window()
+            .map_or_else(|| 0..self.watermark(), |(_, d)| d.exportable_rows())
+    }
+
     #[inline]
     pub(crate) fn can_reach(&self, rows: u32) -> bool {
         match self {
@@ -168,7 +232,7 @@ impl BlockState {
             } => {
                 *allocated_bytes
                     + match feed {
-                        Feed::Single | Feed::LocalOnly => 0,
+                        Feed::Single | Feed::LocalOnly | Feed::Window(_) => 0,
                         Feed::Split { tail, .. } => tail.capacity(),
                     }
             }
@@ -318,8 +382,65 @@ impl Engine {
                 .sum::<usize>()
                 + self.unreleased_frags.values().sum::<usize>()
                 + self.pool_bytes
-                + self.query.as_ref().map_or(0, |q| q.accumulators.charged()),
+                + self.readout_cache.bytes
+                + self
+                    .query
+                    .as_ref()
+                    .map_or(0, |q| q.accumulators.charged() + q.codec_headers.charged),
         );
+    }
+
+    /// Maximum bytes that the host can presently deliver. A successful read reserves
+    /// only the undecoded suffix in the ring's prepaid lookahead. All other unread
+    /// response bytes stay outside engine memory.
+    pub fn read_credit(&self, id: FetchId, limit: usize) -> usize {
+        let Some(fetch) = self.fetches.get(&id) else {
+            return limit;
+        };
+        let mut credit = limit;
+        for share in fetch.pending_shares() {
+            let Some((ring, decoder)) = self
+                .blocks
+                .get(&share.block.key)
+                .and_then(|cb| cb.state.row_window())
+            else {
+                continue;
+            };
+            let capacity = ring.pending.capacity();
+            if decoder.window_full() && fetch.range.end - fetch.range.start > capacity as u64 {
+                return 0;
+            }
+            credit = credit.min(capacity - ring.pending.len());
+        }
+        credit
+    }
+
+    pub(crate) fn release_ring_rows(&mut self, key: BlockKey) -> Result<(), FormatError> {
+        let Some(cb) = self.blocks.get_mut(&key) else {
+            return Ok(());
+        };
+        let BlockState::Decoding {
+            decoder,
+            feed: Feed::Window(ring),
+            ..
+        } = &mut cb.state
+        else {
+            return Ok(());
+        };
+        ring.floor = self
+            .query
+            .as_ref()
+            .and_then(|q| q.phase.run())
+            .and_then(|run| run.units.liveness().row_floor(&key))
+            .unwrap_or(u32::MAX);
+        let before = decoder.watermark();
+        ring.advance(decoder)?;
+        if ring.floor == u32::MAX && ring.validated {
+            self.drop_if(&key, |_| true);
+        } else if before != decoder.watermark() {
+            self.notify_watermark_advanced(key);
+        }
+        Ok(())
     }
 
     /// Demux one chunk of a coalesced GET into each overlapping block decoder.
@@ -416,6 +537,24 @@ impl Engine {
                 return Ok(false);
             }
             let prev_wm = cb.state.watermark();
+            if let BlockState::Decoding {
+                decoder,
+                feed: Feed::Window(ring),
+                ..
+            } = &mut cb.state
+            {
+                if data.len() > ring.pending.capacity() - ring.pending.len() {
+                    return Err(FormatError::InvalidWindow);
+                }
+                ring.pending.extend_from_slice(data);
+                ring.eof |= completes_now;
+                ring.advance(decoder)?;
+                let advanced = decoder.watermark() != prev_wm;
+                if ring.validated && ring.floor == u32::MAX {
+                    self.drop_if(&key, |_| true);
+                }
+                return Ok(advanced);
+            }
             if let BlockState::Decoding { decoder, .. } = &mut cb.state {
                 wm_advanced = decoder.push_bytes(data)? > prev_wm;
                 stopped = decoder.is_stopped();
@@ -696,6 +835,13 @@ impl Engine {
     ) -> bool {
         // First reclaim any idle pooled buffers before evicting live cached blocks.
         self.trim_pools_for(needed);
+        let reclaim = needed
+            .saturating_add(self.arena.used())
+            .saturating_sub(self.arena.budget());
+        self.readout_cache.trim(
+            &mut self.arena,
+            self.readout_cache.bytes.saturating_sub(reclaim),
+        );
         while self.arena.used() > self.arena.budget().saturating_sub(needed)
             || needed > self.arena.budget()
         {
@@ -778,7 +924,7 @@ pub(crate) type BlockStore = BTreeMap<BlockKey, CachedBlock>;
 /// point inspection (`inspect.rs`). Keys must be resident.
 pub(crate) trait BlockRows {
     /// Rows decoded so far, or `None` when the block is not cached.
-    fn watermark(&self, key: &BlockKey) -> Option<u32>;
+    fn retained_rows(&self, key: &BlockKey) -> Option<std::ops::Range<u32>>;
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec;
     fn plane_rows_bytes(&self, key: &BlockKey, plane: u16, rows: std::ops::Range<u32>) -> &[u8];
     fn plane_rows(
@@ -803,8 +949,8 @@ pub(crate) trait BlockRows {
 }
 
 impl BlockRows for BlockStore {
-    fn watermark(&self, key: &BlockKey) -> Option<u32> {
-        self.get(key).map(|cb| cb.state.watermark())
+    fn retained_rows(&self, key: &BlockKey) -> Option<std::ops::Range<u32>> {
+        self.get(key).map(|cb| cb.state.retained_rows())
     }
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
         self[key].state.spec()
@@ -815,8 +961,8 @@ impl BlockRows for BlockStore {
 }
 
 impl BlockRows for Engine {
-    fn watermark(&self, key: &BlockKey) -> Option<u32> {
-        self.blocks.watermark(key)
+    fn retained_rows(&self, key: &BlockKey) -> Option<std::ops::Range<u32>> {
+        self.blocks.retained_rows(key)
     }
     fn spec(&self, key: &BlockKey) -> rg_format::BlockSpec {
         self.blocks.spec(key)

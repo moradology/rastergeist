@@ -147,6 +147,24 @@ let current = idleRun();
 // Attach per-run behavior, keeping getters live.
 const attach = (run, props) => Object.defineProperties(run, Object.getOwnPropertyDescriptors(props));
 const activeControllers = new Map();
+const creditWaiters = new Map();
+
+async function waitReadCredit(fetchId, ctrl, limit) {
+  while (!ctrl.signal.aborted) {
+    const n = abi.readCredit(fetchId, limit);
+    if (n) return n;
+    await new Promise(resolve => {
+      const wake = () => {
+        creditWaiters.delete(fetchId);
+        ctrl.signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      creditWaiters.set(fetchId, wake);
+      ctrl.signal.addEventListener("abort", wake, { once: true });
+    });
+  }
+  return 0;
+}
 
 // The renderer, as an explicit union: `native` is a NativeRenderer exactly when `rendererMode`
 // is "local" (this worker owns the GL context, the tiles and the pan cache) and a
@@ -1020,7 +1038,7 @@ function inspectAt(x, y) {
   // frame (background or coarse preview), none mid-install (nothing is drawn then), and none
   // while the renderer holds tiles newer than the last frame (`display.inspectable`): the
   // screen would show older values than the lookup reads. The engine's exact readout answers.
-  const gpu = nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
+  const gpu = !replayToken?.msg.composite && nativeMode && isLocal() && contextOf().name === "active" && !frameCleared && !native.installing &&
     display.inspectable ? native.lookup(x, y) : null;
   // A provisional tile retained from the previous view has no exact engine readout.
   return { gpu, exact: gpu?.fallback ? null : exactAt(x, y) };
@@ -1137,6 +1155,7 @@ async function probe(msg) {
         while (true) {
           const rec = abi.poll(1_000_000);
           const code = rec.code;
+          if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
           if (code === 0) break;
           if (code === 1) {
             httpGets++;
@@ -1408,6 +1427,7 @@ function initRelay(msg) {
     tier: caps.tier ?? "relay",
     df64Verified: caps.df64Verified ?? false,
     // The host's probe decides whether its context can hold the page pool.
+    stackLimit: caps.stackLimit ?? 0,
     gpuExpr: caps.gpuExpr === true,
     rawFixedBytes: caps.rawFixedBytes ?? 0,
     pagedNative: caps.pagedNative === true,
@@ -1464,6 +1484,12 @@ self.onmessage = async (ev) => {
     reportReady("ready");
     return;
   }
+  if (relay && msg.type === "stackAnalytics") {
+    if (msg.epoch === relay.epoch && current.live && current.qid === msg.query) {
+      current.supplyStack?.(msg);
+    }
+    return;
+  }
   if (relay && msg.type === "relayAck") {
     if (msg.epoch !== relay.epoch) return;
     relay.inflight = Math.max(0, relay.inflight - (msg.bytes ?? 0));
@@ -1493,6 +1519,7 @@ self.onmessage = async (ev) => {
       capabilities.maxArrayTextureLayers = Number(caps.maxArrayTextureLayers) || 0;
       capabilities.gpuExpr = caps.gpuExpr === true;
       capabilities.rawFixedBytes = caps.rawFixedBytes ?? 0;
+      capabilities.stackLimit = caps.stackLimit ?? 0;
       capabilities.pagedNative = caps.pagedNative === true;
     }
     relay.ops = [];
@@ -1967,6 +1994,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     abi.setPagedNative(paged, paged ? pagedOption.pageSize : 0);
     const raw = gpuExprOption && paged && capabilities.gpuExpr === true;
     abi.setGpuExpr(raw);
+    abi.setStackLimit(paged ? capabilities.stackLimit ?? 0 : 0);
     if (raw) {
       if (relay) native.rawFixedBytes = capabilities.rawFixedBytes;
       else native.enableRaw();
@@ -2029,7 +2057,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
         ...msg.composite,
         bindings, counts: mosaic.counts, nScenes: mosaic.counts.length, envelopes: mosaic.envelopes,
         bounds, width, height, ir: irBytes,
-      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !relay, lutOpaque: native.lutOpaque !== false,
+      }, { histogram, projection, nearestFilter: !native.bilinear, residentAnalytics: !relay || Boolean(msg.composite && capabilities.stackLimit), lutOpaque: native.lutOpaque !== false,
         sceneValues: msg.sceneValues, sceneKeys: msg.sceneKeys });
       if (filterUpgrade) updateStyle({...style(),resample:0});
     } else if (nativeMode) {
@@ -2179,6 +2207,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       const pollMs = performance.now() - pollStart;
       wasmCpuMs += pollMs;
       slice.charge(pollMs);
+      if (code === POLL.readCredit) { creditWaiters.get(rec.fetchId)?.(); continue; }
       if (code === 0) {
         // A zero-budget Idle may hide ready work or completion.
         if (spent) {
@@ -2198,9 +2227,19 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
           p02: rec.p02, p98: rec.p98, approx: rec.approx });
       } else if (code === 8) {
         const [tile, first, rows, width] = rec.request;
-        const [group, ifd, x, y] = rec.address;
+        if (relay) {
+          if (!run.supplyStack) {
+            run.supplyStack = reply => {
+              run.supplyStack = null;
+              try { abi.supplyResidentAnalytics(reply.query, reply.tile, reply.first, reply.words); pump(); }
+              catch (error) { failRun(-1,{query:reply.query,message:error.message}); }
+            };
+            relay.op({op:"stackAnalytics",query:rec.query,request:rec.request,address:rec.address});
+          }
+          break;
+        }
         slice.measure(() => {
-          const words = native.pool.readRect(group, ifd, x, y + first, width, rows);
+          const words = native.readAnalytics(rec.address, first, width, rows);
           abi.supplyResidentAnalytics(rec.query, tile, first, words);
         });
       } else if (code === POLL.emit && msg.composite) {
@@ -2431,7 +2470,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
       const rec = abi.poll(0);
       const code = rec.code;
       slice.charge(performance.now() - start);
-      if (code === 1 || code === POLL.decodeFetch) issueFetch(rec);
+      if (code === POLL.readCredit) creditWaiters.get(rec.fetchId)?.();
+      else if (code === 1 || code === POLL.decodeFetch) issueFetch(rec);
       else if (code === POLL.extendDecode) decodePool.extend(rec);
       else if (code === POLL.externalDecode) void externalDecode(rec);
       else if (code === POLL.provisionalStretch) self.postMessage({ type: "provisionalStretch",
@@ -2548,7 +2588,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       return;
     }
     const reader = resp.body.getReader();
+    const creditLimited = abi.readCredit(fetchId, 0xffffffff) !== 0xffffffff;
     while (!stale()) {
+      if (creditLimited && !await waitReadCredit(fetchId, ctrl, INGEST_SLAB_BYTES)) return;
       // The idle deadline covers only this network wait.
       const { value, done } = await deadline(reader.read(), idleMs, "body", href.href, expire);
       if (stale()) return;
@@ -2577,7 +2619,9 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
           while (slice.exhausted) await slice.turn();
           if (stale()) return;
         }
-        const n = run ? Math.min(owned, run.maxSlice) : available;
+        const limit = run ? Math.min(owned, run.maxSlice) : available;
+        const n = creditLimited ? await waitReadCredit(fetchId, ctrl, limit) : limit;
+        if (!n || stale()) return;
         new Uint8Array(memory.buffer, ingestPtr, n).set(value.subarray(pos, pos + n));
         const ingestStart = performance.now();
         const ok = wasm.rg_ingest_bytes(abi.handle, fetchId, ingestPtr, n);

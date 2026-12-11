@@ -224,7 +224,8 @@ export declare const MAX_MOSAIC_SCENES: 256;
 /** Validate mosaic scenes into the worker's `{ inputs, bounds3857? }` records (throws `TypeError`). */
 export declare function normalizeMosaic(mosaic: MosaicScene[]): { inputs: SourceInput[]; bounds3857?: Bounds3857 }[];
 
-export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" |
+export type CompositeSpec = "first-valid" | "min" | "max" | "mean" | "count" | "median" |
+  { op: "percentile"; q: number } |
   { op: "best"; key: string; env?: FormulaEnv; maximize?: boolean };
 export interface SeriesSample {
   scene: number; id?: string; datetime?: string;
@@ -468,6 +469,8 @@ export interface Capabilities extends GpuProfile {
    * not. Probed only for a client that asked for `pagedNative`; false otherwise.
    */
   pagedNative?: boolean;
+  /** Maximum resident scenes per fragment reduction on the probed context. */
+  stackLimit?: number;
   /** The context passed the typed band texture and uniform-buffer expression probe. */
   gpuExpr?: boolean;
   pagedReason?: string | null;

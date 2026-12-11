@@ -225,9 +225,26 @@ impl PlannedUnit {
     }
 }
 
+/// Decoded storage retained between the first and last band that uses a block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BlockStorage {
+    #[default]
+    Whole,
+    RowRing {
+        rows: u32,
+        /// Codec state and any predictor reversal scratch.
+        inflate_state: u32,
+        /// Maximum unread compressed suffix in the engine.
+        lookahead: u32,
+    },
+}
+
 /// Metadata and exact liveness schedule for one physical source block.
 #[derive(Debug, Clone)]
 pub struct PlannedBlock {
+    pub storage: BlockStorage,
+    /// Verified maximum frame history, enforced when admitting a Zstd row ring.
+    pub zstd_window: Option<u32>,
     pub object: rg_core::ObjectId,
     /// A missing chunk is materialized locally from its typed fill sample.
     pub fill: Option<f64>,
@@ -246,6 +263,26 @@ pub struct PlannedBlock {
     /// validated blocks. `HistogramOnly` units of already-resident tiles read their valid
     /// rows only.
     pub needed_rows: u32,
+}
+
+impl PlannedBlock {
+    /// The same reservation is used by admission and by the zero-refetch simulation.
+    pub fn storage_bytes(&self) -> usize {
+        match self.storage {
+            BlockStorage::Whole => self.spec.total_decoded_bytes().unwrap_or(usize::MAX),
+            BlockStorage::RowRing {
+                rows,
+                inflate_state,
+                lookahead,
+            } => self
+                .spec
+                .row_stride_bytes()
+                .unwrap_or(usize::MAX)
+                .saturating_mul(rows as usize)
+                .saturating_add(inflate_state as usize)
+                .saturating_add(lookahead as usize),
+        }
+    }
 }
 
 /// Offline Belady's MIN simulation report computed *before* fetching a single byte.
@@ -591,6 +628,8 @@ impl PlanBuilder {
             touched.entry(key).or_insert(prior);
         }
         let pb = self.blocks.entry(key).or_insert_with(|| PlannedBlock {
+            storage: BlockStorage::Whole,
+            zstd_window: None,
             object: rg_core::ObjectId::ROOT,
             fill: None,
             key,
@@ -626,25 +665,35 @@ impl PlanBuilder {
         format: PixelFormat,
         arena_budget: usize,
     ) -> Result<(), PlanError> {
+        let histogram_only = matches!(
+            kind,
+            UnitKind::Native {
+                output: NativeOutput::HistogramOnly,
+                ..
+            }
+        );
+        check_footprint(
+            self.unit_block_bytes,
+            output_rect,
+            (!histogram_only).then_some(format),
+            arena_budget,
+        )?;
+        self.close_unit(output_rect, kind);
+        Ok(())
+    }
+
+    fn close_unit(&mut self, output_rect: Rect, kind: UnitKind) {
         let order_idx = self.units.len();
-        let unit = PlannedUnit {
+        self.units.push(PlannedUnit {
             scene: rg_core::SceneIndex(0),
             id: UnitId(order_idx as u32),
             order_idx,
             output_rect,
             deps: std::mem::take(&mut self.deps),
             kind,
-        };
-        check_footprint(
-            self.unit_block_bytes,
-            output_rect,
-            (!unit.histogram_only()).then_some(format),
-            arena_budget,
-        )?;
+        });
         self.seen_in_unit.clear();
         self.unit_block_bytes = 0;
-        self.units.push(unit);
-        Ok(())
     }
 
     fn finish(self, window: Rect, kind: PlanKind) -> Plan {
@@ -787,7 +836,7 @@ impl Plan {
         format: PixelFormat,
         arena_budget: usize,
     ) -> Result<Self, PlanError> {
-        Self::build_reprojected_internal(sources, inputs, target, format, arena_budget, false)
+        Self::build_reprojected_internal(sources, inputs, target, format, arena_budget, None)
     }
 
     fn build_reprojected_internal(
@@ -796,7 +845,7 @@ impl Plan {
         target: &ReprojTarget,
         format: PixelFormat,
         arena_budget: usize,
-        composite: bool,
+        composite_rows: Option<u32>,
     ) -> Result<Self, PlanError> {
         if inputs.is_empty() {
             return Err(PlanError::NoInputs);
@@ -858,7 +907,7 @@ impl Plan {
                     patch,
                     format,
                     arena_budget,
-                    composite,
+                    composite_rows,
                 ) {
                     Ok(plan) => return Ok(plan),
                     Err(e @ PlanError::BudgetInfeasible { .. }) => {
@@ -900,8 +949,10 @@ impl Plan {
         patch: u32,
         format: PixelFormat,
         arena_budget: usize,
-        composite: bool,
+        composite_rows: Option<u32>,
     ) -> Result<Self, PlanError> {
+        let composite = composite_rows.is_some();
+        let patch_height = composite_rows.unwrap_or(patch).min(patch).max(1);
         let halo = target.resample_halo;
         let meta = ReprojPlanMeta {
             dst_crs: target.dst_crs.clone(),
@@ -917,7 +968,12 @@ impl Plan {
         let mut plan = PlanBuilder::default();
 
         // Reusable scratch u/v buffers for bounds discovery (never stored on PlannedUnit!).
-        let largest = Rect::new(0, 0, target.width.min(patch), target.height.min(patch));
+        let largest = Rect::new(
+            0,
+            0,
+            target.width.min(patch),
+            target.height.min(patch_height),
+        );
         let max_px = if composite {
             composite_cell_pixels(largest)
         } else {
@@ -929,15 +985,15 @@ impl Plan {
         let mut u_scratch = vec![f32::NAN; max_px];
         let mut v_scratch = vec![f32::NAN; max_px];
 
-        let py_count = target.height.div_ceil(patch);
+        let py_count = target.height.div_ceil(patch_height);
         let px_count = target.width.div_ceil(patch);
 
         for py in 0..py_count {
             for px in 0..px_count {
                 let x0 = px * patch;
-                let y0 = py * patch;
+                let y0 = py * patch_height;
                 let x1 = x0.saturating_add(patch).min(target.width);
-                let y1 = y0.saturating_add(patch).min(target.height);
+                let y1 = y0.saturating_add(patch_height).min(target.height);
                 let out_rect = Rect::new(x0, y0, x1, y1);
                 let uw = out_rect.width() as usize;
                 let uh = out_rect.height() as usize;

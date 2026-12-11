@@ -60,10 +60,16 @@ fn camera_tile_mode(
 /// Result of one bounded planning step. A `manifest` is the packed geometry
 /// the host draws from; the caller turns it into `Action::NativeView`.
 pub(crate) enum StepOutcome {
+    CodecHeaders,
     /// Planning continues on the next step. `cost` is the budget spent.
-    Pending { cost: u64, manifest: Option<Action> },
+    Pending {
+        cost: u64,
+        manifest: Option<Action>,
+    },
     /// The plan is installed and the query is `Running`.
-    Planned { manifest: Option<Action> },
+    Planned {
+        manifest: Option<Action>,
+    },
     /// Planning failed; the caller moves the query to `QueryPhase::Failed`
     /// (see [`Engine::apply_step_failure`]).
     Failed(PlanError),
@@ -1041,6 +1047,78 @@ impl Engine {
                     } else {
                         Vec::new()
                     };
+                    let display_op = match op.kind() {
+                        rg_core::CompositeKind::Min => Some((1, 0.)),
+                        rg_core::CompositeKind::Max => Some((2, 0.)),
+                        rg_core::CompositeKind::Count => Some((4, 0.)),
+                        rg_core::CompositeKind::Median => Some((6, 0.5)),
+                        rg_core::CompositeKind::Percentile { q_bits } => {
+                            Some((7, f32::from_bits(q_bits)))
+                        }
+                        _ => None,
+                    };
+                    if stack.len() <= self.stack_limit
+                        && self.scene_programs.is_empty()
+                        && (!*analytics || self.page_readback)
+                        && let (Some((opcode, quantile)), Some(scene)) = (display_op, mesh.as_ref())
+                    {
+                        let common =
+                            rg_plan::resolve_common_grid(sources, &combined, view.resolved_ifd)?;
+                        let mut bindings = common.bindings.iter();
+                        let levels: Vec<Vec<_>> = stack
+                            .iter()
+                            .map(|s| {
+                                bindings
+                                    .by_ref()
+                                    .take(s.len())
+                                    .map(|b| InputBinding::fixed(b.source, b.ifd, b.band))
+                                    .collect()
+                            })
+                            .collect();
+                        if let Some(blob) = self.residency.stack_manifest(
+                            q.id,
+                            &stack,
+                            &levels,
+                            scene,
+                            &tiles,
+                            &q.program.programs()[0],
+                            self.residency.cap_or(self.native_gpu_bytes),
+                            opcode,
+                            quantile,
+                        ) {
+                            if *analytics {
+                                let mut hist = NativeHistogram::new(
+                                    masks,
+                                    &tiles,
+                                    &mut self.histogram_cache,
+                                    None,
+                                );
+                                hist.queue_stack(&tiles, op.kind(), stack.len() as u16);
+                                native_hist = Some(hist);
+                            }
+                            manifest = Some((view.resolved_ifd, Some(Action::NativeView(blob))));
+                            q.residency_gen = self.residency.generation();
+                            self.last_rendered_levels = levels;
+                            self.composite_mask_only = false;
+                            self.composite_viewport = None;
+                            acceleration = Some((PruneReport::default(), None));
+                            return Ok(Some(Plan::empty()));
+                        }
+                    }
+                    if q.codec_headers.needed(sources, &stack, op.kind()) {
+                        let shape = rg_plan::CompositeGrid::Native {
+                            tiles: tiles.clone(),
+                        };
+                        if q.codec_headers.prepare(
+                            sources,
+                            &stack,
+                            shape,
+                            op.kind(),
+                            &self.blocks,
+                        )? {
+                            return Ok(None);
+                        }
+                    }
                     let action = if cfg!(target_arch = "wasm32") || self.ledger_residency {
                         self.residency
                             .reset_derived_layer(&combined, q.program.programs());
@@ -1130,15 +1208,37 @@ impl Engine {
                 let identity = |p: &Program| matches!(p.insns(),[rg_expr::Insn{op:rg_expr::Op::Band{input_idx:0,scale,add_offset,..},..}] if scale.get()==1. && add_offset.get()==0.);
                 let mask_only = q.program.scalar().is_some_and(identity)
                     && self.scene_programs.iter().all(identity);
-                let plan = Plan::build_composite_with_validity(
+                if q.codec_headers.needed(sources, &stack, op.kind())
+                    && q.codec_headers.prepare(
+                        sources,
+                        &stack,
+                        grid.clone(),
+                        op.kind(),
+                        &self.blocks,
+                    )?
+                {
+                    return Ok(None);
+                }
+                let mut plan = Plan::build_composite_with_windows(
                     sources,
                     &stack,
                     grid,
                     op.kind(),
-                    self.arena.budget(),
+                    self.arena.budget().saturating_sub(q.codec_headers.charged),
                     self.cfg.streaming_band_rows,
                     mask_only,
+                    &q.codec_headers.windows,
                 )?;
+                composite::reuse_whole_blocks(
+                    &mut plan,
+                    &self.blocks,
+                    self.arena.budget().saturating_sub(q.codec_headers.charged),
+                );
+                self.readout_cache.enabled = self.cfg.retain_warm
+                    && plan
+                        .blocks
+                        .values()
+                        .any(|b| matches!(b.storage, rg_plan::BlockStorage::RowRing { .. }));
                 self.composite_mask_only = mask_only && op.kind().mask_only();
                 if let PlanKind::Composite { resolved, .. } = &plan.kind {
                     self.last_rendered_levels = resolved
@@ -1242,6 +1342,7 @@ impl Engine {
         });
         let (plan, sim, stretch) = match plan_res {
             Ok(Some(planned)) => planned,
+            Ok(None) if !q.codec_headers.queue.is_empty() => return StepOutcome::CodecHeaders,
             Ok(None) => {
                 // Phase one: publish the geometry now, plan on the next poll.
                 let manifest = match manifest {

@@ -7,14 +7,14 @@
 
 import {
   COLOR_LOOKUP_GLSL, DF64_GLSL, GpuLedger, MESH_OVERLAY_FS, NativeRenderer, PAGED_ADDRESSING_GLSL,
-  PAGED_RGBA_SAMPLING_GLSL, PAGED_SAMPLING_GLSL, TILE_INPUTS_GLSL,
+  PAGED_RGBA_SAMPLING_GLSL, TILE_INPUTS_GLSL,
   createTexture, initPagedPass, pageTableBytes, poolBytes, poolCommands, poolGeometry, program as linkPass,
 } from "../host/gl_native.js";
 import {
   RAMP, normalizeMosaic, compileFormula, isDiscreteRamp, lonLatTo3857, mercator3857ToLonLat, normalizeRamp,
   normalizeResample, parseSourceUrls, splitChannelFormulas,
 } from "../rastergeist.js";
-import { PAN_COPY_VS, expressionBinding } from "../host/gl/programs.js";
+import { PAN_COPY_VS, expressionBinding, pagedScalarSampling } from "../host/gl/programs.js";
 import { CAP, MAX_LAT, WORLD, worldCopyRange } from "../geo/mercator.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -528,7 +528,7 @@ void main() {
   gl_Position = u_matrix * vec4(relativePosition(), 0., 1.);
 }`;
 
-export const LAYER_PAGED_DATA_SHADER = `#version 300 es
+const layerPagedData = (stack) => `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -546,7 +546,7 @@ out vec4 color;
 ${CAP_CLIP_GLSL}
 ${COLOR_LOOKUP_GLSL}
 ${PAGED_ADDRESSING_GLSL}
-${PAGED_SAMPLING_GLSL}
+${pagedScalarSampling(stack)}
 // Lambertian relief on level l (see relief() in LAYER_DATA_SHADER): Horn's kernel on the
 // level's renormalised bilinear samples, which cross page boundaries like any other tap.
 // ldx, ldy are the level-texel screen derivatives.
@@ -605,6 +605,8 @@ void main() {
   // MapLibre composites premultiplied color with ONE, ONE_MINUS_SRC_ALPHA.
   color = vec4(rgb * a, a);
 }`;
+
+export const LAYER_PAGED_DATA_SHADER = layerPagedData(false);
 
 export const LAYER_PAGED_RGBA_SHADER = `#version 300 es
 precision highp float;
@@ -805,13 +807,15 @@ void main() { color = u_opacity * texelFetch(u_image, ivec2(gl_FragCoord.xy) - u
   drawScenes(frame) {
     const gl = this.gl, now = performance.now(), origins = this.origins, runs = this.runs;
     const { u64, u32, center, x0, x1, opacity, hillshade, light, showMesh, maxCopies } = frame;
-    const pass = this.gpuLayer && this.drawsPaged ? this.rawPass.pass() : this.isRgba ? this.passes.pagedRgba : this.passes.pagedData;
+    const pass = this.stack && this.drawsPaged
+      ? (this.passes.stack ??= initPagedPass(gl, linkPass(gl, layerPagedData(true), LAYER_VERTEX_SHADER)))
+      : this.gpuLayer && this.drawsPaged ? this.rawPass.pass() : this.isRgba ? this.passes.pagedRgba : this.passes.pagedData;
     const stats = { draws: 0, instances: 0, culled: 0, copies: new Set(), flashing: false };
     // Cull every world copy in doubles and stage the survivors' camera-relative df64
     // origins once: both passes draw the same instances.
     origins.begin();
     runs.length = 0;
-    for (const t of (this.drawsPaged ? this.pagedScenes : [])) {
+    for (const t of (this.drawsPaged ? (this.stack ? [this.paged] : this.pagedScenes) : [])) {
       const [ox, oy] = t.origin, [left, bottom, right, top] = t.bbox;
       let [k0, k1] = worldCopyRange(ox, left, right, x0, x1);
       if (maxCopies < 0) {

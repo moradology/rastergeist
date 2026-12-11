@@ -267,6 +267,22 @@ fn render(f: &Fixture, seed: u64, order: [usize; 3], op: CompositeOp) -> Vec<u32
                 }),
                 CompositeOp::Min => input.iter().copied().reduce(f32::min),
                 CompositeOp::Max => input.iter().copied().reduce(f32::max),
+                CompositeOp::Median | CompositeOp::Percentile(_) => {
+                    (!input.is_empty()).then(|| {
+                        let mut sorted = input.clone();
+                        sorted.sort_by(f32::total_cmp);
+                        let n = sorted.len();
+                        if let CompositeOp::Percentile(q) = op {
+                            let h = (n - 1) as f64 * f64::from(q);
+                            let a = f64::from(sorted[h.floor() as usize]);
+                            let b = f64::from(sorted[h.ceil() as usize]);
+                            (a + h.fract() * (b - a)) as f32
+                        } else {
+                            ((f64::from(sorted[(n - 1) / 2]) + f64::from(sorted[n / 2])) / 2.0)
+                                as f32
+                        }
+                    })
+                }
                 CompositeOp::Count => (!input.is_empty()).then_some(input.len() as f32),
             }
             .map_or(0, r32ui::encode);
@@ -336,6 +352,32 @@ fn native_and_cross_utm_reductions_match_oracle_across_network_seeds() {
                 assert_eq!(reference, permuted);
             } else {
                 assert_ne!(reference, permuted);
+            }
+        }
+    }
+}
+
+fn order_statistics() -> [(&'static str, CompositeOp); 7] {
+    [
+        ("median", CompositeOp::Median),
+        ("p0", CompositeOp::Percentile(0.)),
+        ("p25", CompositeOp::Percentile(0.25)),
+        ("p50", CompositeOp::Percentile(0.5)),
+        ("p75", CompositeOp::Percentile(0.75)),
+        ("p90", CompositeOp::Percentile(0.9)),
+        ("p100", CompositeOp::Percentile(1.)),
+    ]
+}
+
+#[test]
+fn native_and_cross_utm_order_statistics_are_permutation_invariant() {
+    for mixed in [false, true] {
+        let f = Fixture::new(mixed);
+        for (_, op) in order_statistics() {
+            let reference = render(&f, 0, [0, 1, 2], op.clone());
+            for seed in 0..64 {
+                let order = if seed % 2 == 0 { [2, 0, 1] } else { [1, 0, 2] };
+                assert_eq!(render(&f, seed, order, op.clone()), reference);
             }
         }
     }
@@ -506,7 +548,10 @@ fn export_composite_oracle() {
             ("count", CompositeOp::Count),
             ("best_max", ranked_best(true)),
             ("best_min", ranked_best(false)),
-        ] {
+        ]
+        .into_iter()
+        .chain(order_statistics())
+        {
             let words = render(&f, 0, [0, 1, 2], op);
             let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             std::fs::write(path.join(format!("{name}.r32ui")), bytes).unwrap();

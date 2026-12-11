@@ -98,6 +98,9 @@ impl Engine {
         };
         let Some(dep) = unit.deps.first() else { return };
         let key = dep.block;
+        if plan.blocks[&key].storage != rg_plan::BlockStorage::Whole {
+            return;
+        }
         // One physical tile must be sufficient for the first visible unit.
         if !unit.deps.iter().all(|d| d.block == key)
             || !self

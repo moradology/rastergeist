@@ -649,6 +649,7 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
             height,
             ir,
             op,
+            q,
             key_ir,
             maximize,
             grid,
@@ -671,6 +672,9 @@ pub(crate) fn prepare(ctx: &Ctx, submit: Submit) -> Result<Prepared, String> {
                     required = required.max(key_expr.num_inputs());
                     Op::BestByKey { key_expr, maximize }
                 }
+                6 => Op::Median,
+                7 if (0.0..=1.0).contains(&q) => Op::Percentile(q),
+                7 => return Err("percentile q must be in [0, 1]".into()),
                 _ => return Err("unsupported composite operator".into()),
             };
             let scenes = scene_stack(

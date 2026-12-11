@@ -17,6 +17,7 @@
 //! 24      4                n_index    total over scenes
 //! 28      4                GPU layer length in u32 words (0 for the evaluated path)
 //! 32      20 * n_cmd       commands [op, a, b, c, d]
+//! L       8 bytes          opcode and q (f32 bits) when FLAG_STACK is set
 //! L       4 * layer_words  GPU layer when FLAG_GPU_EXPR is set
 //! S       scene records    draw order
 //! V       24 * n_vertex    vertices: off_hi.xy f32, off_lo.xy f32, q.xy f32
@@ -113,6 +114,8 @@ pub const SCENE_BYTES: usize = 80;
 pub const LEVEL_BYTES: usize = 56;
 pub const VERTEX_BYTES: usize = 24;
 
+/// Two words after the commands identify the reduction opcode and binary32 percentile.
+pub const FLAG_STACK: u32 = 64;
 pub const FLAG_COMPOSITE: u32 = 32;
 pub const FLAG_GPU_EXPR: u32 = 16;
 /// Destroy one pool and its page table. The high 24 bits of a command opcode
@@ -537,6 +540,7 @@ pub struct Decoded {
     pub commands: Vec<[u32; COMMAND_WORDS]>,
     pub scenes: Vec<DecodedScene>,
     pub gpu_layer: Option<GpuLayer>,
+    pub stack: Option<rg_core::CompositeKind>,
     pub scene_layers: std::collections::BTreeMap<u32, GpuLayer>,
     pub vertex_count: u32,
     pub index_count: u32,
@@ -570,6 +574,32 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         commands.push(c);
         at += 4 * COMMAND_WORDS;
     }
+    let stack = if flags & FLAG_STACK != 0 {
+        if !(1..=16).contains(&n_scene)
+            || flags & FLAG_MOSAIC == 0
+            || flags & (FLAG_RGBA | FLAG_GPU_EXPR) != 0
+        {
+            return None;
+        }
+        let q = f32_at(at + 4)?;
+        if !(0.0..=1.0).contains(&q) {
+            return None;
+        }
+        let kind = match u32_at(at)? {
+            1 => rg_core::CompositeKind::Min,
+            2 => rg_core::CompositeKind::Max,
+            4 => rg_core::CompositeKind::Count,
+            6 => rg_core::CompositeKind::Median,
+            7 => rg_core::CompositeKind::Percentile {
+                q_bits: q.to_bits(),
+            },
+            _ => return None,
+        };
+        at += 8;
+        Some(kind)
+    } else {
+        None
+    };
     let layer_words = u32_at(28)? as usize;
     if (flags & FLAG_GPU_EXPR != 0) != (layer_words != 0) {
         return None;
@@ -653,6 +683,7 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         vertex_count,
         index_count,
         gpu_layer,
+        stack,
         scene_layers,
     })
 }

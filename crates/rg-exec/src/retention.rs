@@ -155,7 +155,13 @@ impl Engine {
             }
             return None;
         };
-        self.arena.release(q.accumulators.charged());
+        if exit != QueryExit::Completed
+            && matches!(q.program, crate::QueryProgram::Composite { .. })
+        {
+            self.readout_cache.trim(&mut self.arena, 0);
+        }
+        self.arena
+            .release(q.accumulators.charged() + q.codec_headers.charged);
         let action = match exit {
             QueryExit::Completed => {
                 q.stats.peak_arena_bytes = self.arena.query_peak();
@@ -210,6 +216,28 @@ impl Engine {
         let plan = reason.plan();
         // Leases are released after the caller's final `finish` filled the layers.
         self.histogram_cache.release_leases();
+        // Ring offsets and acknowledgement floors belong to one plan. Never
+        // let a successor adopt a stream missing already-released rows.
+        let rings: BTreeSet<_> = self
+            .blocks
+            .iter()
+            .filter(|(_, b)| b.state.row_window().is_some())
+            .map(|(k, _)| *k)
+            .collect();
+        if !rings.is_empty() {
+            let ids: Vec<_> = self
+                .fetches
+                .iter()
+                .filter(|(_, f)| f.shares().iter().any(|s| rings.contains(&s.block.key)))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                self.discard_fetch(id, true);
+            }
+            for key in rings {
+                self.forget_block(key);
+            }
+        }
         self.reset_block_uses();
         if plan.drop_parsing {
             self.sources.drop_parsing();

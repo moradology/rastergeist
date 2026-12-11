@@ -1,5 +1,7 @@
 //! CPU reduction sink shared by derived native tiles and viewport patches.
+mod readout;
 use super::*;
+pub(crate) use readout::ReadoutCache;
 use rg_core::{CompositeKind, SceneIndex, Summary, r32ui};
 use rg_kernel::composite::Reduction;
 use rg_plan::{AccRead, FoldOrder, PlannedUnit};
@@ -11,6 +13,8 @@ pub enum CompositeOp {
     Max,
     Mean,
     Count,
+    Median,
+    Percentile(f32),
     BestByKey { key_expr: Program, maximize: bool },
 }
 
@@ -21,6 +25,10 @@ impl CompositeOp {
             Self::Min => CompositeKind::Min,
             Self::Max => CompositeKind::Max,
             Self::Mean => CompositeKind::Mean,
+            Self::Median => CompositeKind::Median,
+            Self::Percentile(q) => CompositeKind::Percentile {
+                q_bits: q.to_bits(),
+            },
             Self::Count => CompositeKind::Count,
             Self::BestByKey { maximize, .. } => CompositeKind::BestByKey {
                 maximize: *maximize,
@@ -43,6 +51,28 @@ impl CompositeOp {
 pub enum AnalyticsScope {
     TopFootprint,
     Composite,
+}
+
+/// Keep existing whole tiles when their combined liveness fits the new
+/// composite. Otherwise admission replaces oversized warm entries with the
+/// rings used in the budget proof.
+pub(super) fn reuse_whole_blocks(plan: &mut Plan, blocks: &BlockStore, budget: usize) {
+    let mut promoted = Vec::new();
+    for (key, planned) in &mut plan.blocks {
+        if matches!(planned.storage, rg_plan::BlockStorage::RowRing { .. })
+            && blocks.get(key).is_some_and(|b| {
+                b.state.row_window().is_none() && b.state.can_reach(planned.needed_rows)
+            })
+        {
+            promoted.push((*key, planned.storage));
+            planned.storage = rg_plan::BlockStorage::Whole;
+        }
+    }
+    if !promoted.is_empty() && plan.simulate_min(budget).is_err() {
+        for (key, storage) in promoted {
+            plan.blocks.get_mut(&key).unwrap().storage = storage;
+        }
+    }
 }
 
 struct LiveAcc {
@@ -99,7 +129,8 @@ impl AccPool {
         self.active = Some((
             id,
             LiveAcc {
-                state: Reduction::new(kind, spec.rect.area() as usize).expect("planned monoid"),
+                state: Reduction::with_scenes(kind, spec.rect.area() as usize, spec.contributors)
+                    .expect("validated composite"),
                 folded: 0,
                 next: 0,
                 pending: BTreeMap::new(),
@@ -487,8 +518,12 @@ impl Engine {
                 DerivedOutput::Viewport(vec![0; out_size])
             };
             let bytes = data.bytes_mut();
-            for (i, bytes) in bytes.chunks_exact_mut(4).enumerate() {
-                bytes.copy_from_slice(&acc.state.word(i).to_le_bytes());
+            acc.state.write_words(bytes);
+            if self.readout_cache.enabled
+                && let Some(counts) = acc.state.order_counts()
+            {
+                self.readout_cache
+                    .insert(&mut self.arena, tile, rect, bytes, counts);
             }
             if let Analytics::Native(hist) = &mut run.analytics {
                 let t = tile.unwrap_or_else(|| patch_tile(id, rect));
@@ -547,6 +582,12 @@ impl Engine {
             q.largest_admitted_output = 0;
         }
         for key in deps {
+            if let Err(e) = self.release_ring_rows(key) {
+                if emit {
+                    self.arena.release(out_size);
+                }
+                return Some(self.fail_query(e.into()));
+            }
             if let Some(cb) = self.blocks.get_mut(&key) {
                 self.tick += 1;
                 cb.last_touch = self.tick;
@@ -615,6 +656,7 @@ impl Engine {
         mut y: f64,
         op: CompositeOp,
     ) -> Option<PointInspection> {
+        let mut viewport_pixel = None;
         if let Some(camera) = self.composite_viewport {
             let [left, bottom, right, top] = camera.bounds;
             if x < left || x >= right {
@@ -634,8 +676,43 @@ impl Engine {
             {
                 return None;
             }
+            viewport_pixel = Some((col as u32, row as u32));
             x = left + (col + 0.5) * dx;
             y = top - (row + 0.5) * dy;
+        }
+        if self.readout_cache.bytes != 0 {
+            for inputs in &self.last_rendered_levels {
+                let rg_plan::SeriesSlot::Covered(locs) = rg_plan::SeriesSlot::locate(
+                    self.sources.indices(),
+                    inputs,
+                    x,
+                    y,
+                    SeriesLevel::Render,
+                ) else {
+                    continue;
+                };
+                let primary = locs[0]?;
+                let (level, (col, row)) = viewport_pixel
+                    .map_or((Some(primary.ifd), (primary.px, primary.py)), |pixel| {
+                        (None, pixel)
+                    });
+                if let Some((word, contributors)) = self.readout_cache.get(level, col, row) {
+                    let value = r32ui::decode(word);
+                    return Some(PointInspection {
+                        valid: value.is_some(),
+                        value: value.map_or(f64::NAN, f64::from),
+                        src_x: primary.px,
+                        src_y: primary.py,
+                        ifd: primary.ifd,
+                        contributors,
+                        scene: u32::MAX,
+                        raw: f64::NAN,
+                        rgb: None,
+                        rgba: None,
+                    });
+                }
+                break;
+            }
         }
         let mut values = self.inspect_series_3857(x, y, SeriesLevel::Render);
         if self.composite_mask_only {
@@ -700,7 +777,7 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let mut state = Reduction::new(op.kind(), 1)?;
+        let mut state = Reduction::with_scenes(op.kind(), 1, u16::try_from(values.len()).ok()?)?;
         let mut contributors = 0;
         let mut covering = None;
         for (i, s) in values.iter().enumerate() {

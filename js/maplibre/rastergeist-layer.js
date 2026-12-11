@@ -359,7 +359,7 @@ export class RastergeistLayer {
     // The relay FIFO includes Rust's page-table commits. Keep it in order when only
     // the formula or stretch changes over the same physical inputs.
     const old = this._source;
-    const reuseBands = this._renderer?.gpuLayer && old &&
+    const reuseBands = (this._renderer?.gpuLayer || (old?.scenes && spec !== this._composite)) && old &&
       JSON.stringify(old.scenes ?? old.urls) === JSON.stringify(next.scenes ?? next.urls);
     this._composite = spec;
     this._source = next;
@@ -675,7 +675,7 @@ export class RastergeistLayer {
     const out = { maxTextureSize: caps.maxTextureSize, gpuBudgetBytes: caps.gpuBudgetBytes, tier: caps.tier,
       df64Verified: caps.df64Verified ?? false };
     // A successful probe supplies the limits for the page pool.
-    if (this._pagedActive()) Object.assign(out, { pagedNative: true, gpuExpr: this._gpuExpr && caps.gpuExpr, rawFixedBytes:this._renderer?.rawPass?.ring.size, maxArrayTextureLayers: caps.maxArrayTextureLayers ?? 0 });
+    if (this._pagedActive()) Object.assign(out, { pagedNative: true, stackLimit:caps.stackLimit ?? 0, gpuExpr: this._gpuExpr && caps.gpuExpr, rawFixedBytes:this._renderer?.rawPass?.ring.size, maxArrayTextureLayers: caps.maxArrayTextureLayers ?? 0 });
     return out;
   }
 
@@ -846,7 +846,14 @@ export class RastergeistLayer {
       this._queue[this._queueHead++] = undefined;
       this._queuedBytes -= item.cost;
       this._pendingAck += item.wire;
-      renderer.apply(item.op);
+      if (item.op.op === "stackAnalytics") {
+        const {query, request, address} = item.op;
+        const [tile, first, rows, width] = request;
+        this._guard.prepareReadback();
+        const words = renderer.readAnalytics(address, first, width, rows);
+        this._post({type:"stackAnalytics",epoch:this._epoch,query,tile,first,words}, [words.buffer]);
+        this._guard.prepareUploads();
+      } else renderer.apply(item.op);
       if (item.op.op === "strip") this._t.strips++;
       if (item.op.op === "strip") strips++;
       bytes += item.cost;
@@ -904,7 +911,7 @@ export class RastergeistLayer {
 
   _lookup(x, y) {
     const r = this._renderer;
-    if (!r || this._lost) return null;
+    if (!r || this._lost || this._composite !== "first-valid") return null;
     if (!r.pagedView && !r.viewportComposite) return r.lookup(x, y);
     if (r.gpuLayer) return r.lookup(x, y);
     // The evaluated scalar path reads the texture through the read framebuffer.

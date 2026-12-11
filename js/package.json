@@ -64,6 +64,7 @@
     "host/expr.d.ts",
     "host/gl_native.js",
     "host/gl/programs.js",
+    "host/gl/stack.js",
     "host/gl/expr_glsl.js",
     "host/gl/raw_pass.js",
     "host/gl/shader_cache.js",

@@ -231,6 +231,7 @@ impl TileReduction {
 /// Resident tiles awaiting host words, in request order, and the strip in progress.
 #[derive(Default)]
 struct Shadows {
+    stack: Option<(rg_core::CompositeKind, u16)>,
     queue: VecDeque<NativeTileSpec>,
     row: u32,
     partial: Option<TileAnalytics>,
@@ -295,6 +296,16 @@ impl NativeHistogram {
         }
     }
 
+    pub(super) fn queue_stack(
+        &mut self,
+        tiles: &[NativeTileSpec],
+        kind: rg_core::CompositeKind,
+        scenes: u16,
+    ) {
+        self.shadows.stack = Some((kind, scenes));
+        self.queue_shadows(tiles, |_| true);
+    }
+
     /// Queue the resident tiles whose reduction the host will supply from its
     /// texture mirror (tiles with an empty or cached mask need none).
     pub(super) fn queue_shadows(
@@ -316,7 +327,7 @@ impl NativeHistogram {
         let y = self.shadows.row;
         let rows = (band - y % band)
             .min(t.valid_rect.height() - y)
-            .min((16384 / w.max(1)).max(1));
+            .min((16384 / w.max(1) / self.shadows.stack.map_or(1, |(_, n)| u32::from(n))).max(1));
         Some([t.tile_id, y, rows, w])
     }
 
@@ -332,9 +343,40 @@ impl NativeHistogram {
         let Some([tile, first, rows, width]) = self.shadow_request(band) else {
             return false;
         };
-        if id != tile || y != first || words.len() != rows as usize * width as usize {
+        let pixels = rows as usize * width as usize;
+        if id != tile
+            || y != first
+            || words.len() != pixels * self.shadows.stack.map_or(1, |(_, n)| usize::from(n))
+        {
             return false;
         }
+        // Fold source-page words with the same kernel used by the CPU sink. Chunking
+        // keeps temporary reduction state below 16 KiB even for a full-width input row.
+        let mut reduced = Vec::new();
+        let words = if let Some((kind, scenes)) = self.shadows.stack {
+            for offset in (0..pixels).step_by(128) {
+                let count = (pixels - offset).min(128);
+                let mut state =
+                    rg_kernel::composite::Reduction::with_scenes(kind, count, scenes).unwrap();
+                for (t, plane) in words.chunks_exact(pixels).enumerate() {
+                    for (i, &word) in plane[offset..offset + count].iter().enumerate() {
+                        if let Some(v) = rg_core::r32ui::decode(word) {
+                            state.fold(i, rg_core::SceneIndex(t as u16), v, 0.);
+                        }
+                    }
+                }
+                let mut out = [0; 4 * 128];
+                state.write_words(&mut out[..count * 4]);
+                reduced.extend(
+                    out[..count * 4]
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes(w.try_into().unwrap())),
+                );
+            }
+            reduced.as_slice()
+        } else {
+            words
+        };
         let t = self.shadows.queue[0];
         let partial = self.shadows.partial.get_or_insert_with(|| TileAnalytics {
             histogram: bins.map(|(lo, hi, n)| Histogram::new(lo, hi, n)),

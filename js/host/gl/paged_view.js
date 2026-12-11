@@ -4,6 +4,7 @@
 //
 // "Rust decides, host executes": the manifest names the pool geometry, every slot, every
 // window and the scene mesh. Nothing here sizes, searches or releases on its own account.
+import { stackRanks } from "./stack.js";
 import { CAP, WORLD } from "../../geo/mercator.js";
 import { BG, MAX_LEVELS } from "./programs.js";
 import { V4_CLEAR_LAYER, V4_DROP_PAGES, V4_FREE_POOL, V4_POOL, readV4 } from "./manifest_codec.js";
@@ -80,6 +81,7 @@ export class PagedView {
     this.pool = null;
     this.gpuLayer = null;
     this.pagedView = false;
+    this.stack = null;
   }
 
   // Install a Manifest v4 in one step: the commands in wire order, then the scene. A failure
@@ -166,7 +168,13 @@ export class PagedView {
       }
       this.pagedScenes = ordered;
       this.paged = ordered[0] ?? null;
-      this.mosaicClaims = plan.mosaic;
+      if (this.stack?.op !== plan.stack?.op || this.stack?.q !== plan.stack?.q) this.invalidatePan("layer");
+      this.stack = plan.stack ? {
+        ...plan.stack,
+        ranks: stackRanks(plan.stack.op, plan.stack.q),
+        windows: Int32Array.from(ordered.flatMap(scene => Array.from(scene.uniforms.window.subarray(0, 4)))),
+      } : null;
+      this.mosaicClaims = plan.mosaic && !this.stack;
       this.installedSceneKeys = this.sceneKeys;
     } catch (error) {
       this.clear();
@@ -236,6 +244,17 @@ export class PagedView {
     return scene;
   }
 
+  // Analytics go back through the engine. A stack request returns the scene words in
+  // manifest order, which is also the order of Rust's reduction slots.
+  readAnalytics([group, ifd, x, y], first, width, rows) {
+    if (!this.stack) return this.pool.readRect(group, ifd, x, y + first, width, rows);
+    const n = width * rows, words = new Uint32Array(n * this.pagedScenes.length);
+    for (const [t, scene] of this.pagedScenes.entries()) {
+      words.set(this.pool.readRect(scene.group, scene.levels[0].ifd, x, y + first, width, rows), t * n);
+    }
+    return words;
+  }
+
   enableRaw() {
     if (!this.rawPass) {
       this.rawPass = new RawPass(this.gl, this.rawSources);
@@ -284,6 +303,12 @@ export class PagedView {
     } else pool.bind();
     if (pass.sceneVersion !== this.pagedVersion) {
       pass.sceneVersion = this.pagedVersion;
+      if (this.stack) {
+        gl.uniform1i(pass.u_stack_size, this.pagedScenes.length);
+        gl.uniform1i(pass.u_stack_op, this.stack.op);
+        gl.uniform4iv(pass.u_stack_rank, this.stack.ranks);
+        gl.uniform4iv(pass.u_stack_window, this.stack.windows);
+      }
       gl.uniform3i(pass.u_pool_geometry, g.pageLog2, g.atlasLog2, g.sideLog2);
 
       gl.uniform1i(pass.u_slots, pool.slotCount);
@@ -342,7 +367,7 @@ export class PagedView {
   drawScenesInView(pass, dataPass, mx, my, cull, now) {
     if (!this.drawsPaged) return false;
     let flashing = false;
-    for (const scene of this.pagedScenes) {
+    for (const scene of (this.stack ? [this.paged] : this.pagedScenes)) {
       flashing = this._drawSceneCopies(scene, pass, dataPass, mx, my, cull, now) || flashing;
     }
     return flashing;
@@ -407,7 +432,7 @@ export class PagedView {
   // overview). An arrived nodata texel is an opaque hit with `valid: false`. The texel is
   // evaluated from native mirrors or read back from the legacy scalar pool.
   _pagedLookup(x, y) {
-    if (!this.drawsPaged || (this.isRgba && !this.gpuLayer) || !(Math.abs(y) < CAP)) return null;
+    if (!this.drawsPaged || this.stack || (this.isRgba && !this.gpuLayer) || !(Math.abs(y) < CAP)) return null;
     let top = null;
     for (const scene of this.pagedScenes) {
       const hit = this._sceneLookup(scene, x, y);

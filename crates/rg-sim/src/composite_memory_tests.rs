@@ -418,3 +418,465 @@ fn warped_cells_cross_sparse_tiles_and_clipped_source_rows() {
     .unwrap();
     assert_eq!(pixels, 37 * 31);
 }
+
+const MEDIAN_SCENES: u32 = 50;
+const MEDIAN_BUDGET: usize = 32 << 20;
+const MEDIAN_BAND_ROWS: u32 = 16;
+
+/// Use distinct physical object IDs and HTTP responses, with one backing byte
+/// buffer in the test server. Every scene really decodes every planned block.
+fn median_export(width: u32, height: u32, tile: u32, viewport: bool) -> usize {
+    use super::early_stop_tests::{cog_file, pixel};
+    use rg_core::r32ui;
+    let file = std::sync::Arc::new(cog_file(
+        width,
+        height,
+        tile,
+        rg_format::TiffCompression::Deflate,
+        rg_format::TiffPredictor::HorizontalInt,
+    ));
+    let cog = parse_cog(&file).unwrap();
+    let mut engine = Engine::new(Config {
+        arena_bytes: MEDIAN_BUDGET,
+        streaming_band_rows: MEDIAN_BAND_ROWS,
+        max_inflight_fetches: MEDIAN_SCENES as usize,
+        ..Default::default()
+    });
+    let mut net = SimNet::new(0x9138, 13 << 10, 96 << 10);
+    let scenes = (0..MEDIAN_SCENES)
+        .map(|t| {
+            let source = SourceId(t);
+            engine.set_transport(source, 1, rg_exec::Transport::Multiplexed);
+            net.add_shared_source(source, file.clone(), "v1");
+            engine.register_source_index(source, cog.clone());
+            MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            }
+        })
+        .collect();
+    let scale = if viewport { 2 } else { 1 };
+    let camera = Camera3857 {
+        width: scale * width,
+        height: scale * height,
+        bounds: [0., 0., width.into(), height.into()],
+    };
+    engine.submit_composite(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        CompositeOp::Median,
+        viewport,
+        false,
+        None,
+    );
+    let mut pixels = 0;
+    let mut last = None;
+    let stats = net
+        .drive(&mut engine, |engine, action| {
+            let check = |bytes: &[u8], x: u32, y: u32, w: u32| {
+                for i in [0, bytes.len() / 8, bytes.len() / 4 - 1] {
+                    let sx = (x + i as u32 % w) / scale;
+                    let sy = (y + i as u32 / w) / scale;
+                    let expected = r32ui::encode(f32::from(pixel(sx, sy)));
+                    assert_eq!(
+                        u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()),
+                        expected,
+                        "source pixel {sx},{sy}"
+                    );
+                }
+            };
+            match action {
+                Action::PlannedGeometry(_) => {}
+                Action::NativeStrip {
+                    token,
+                    tx,
+                    ty,
+                    tile_w,
+                    row_start,
+                    data,
+                    ..
+                } => {
+                    check(&data, tx * tile, ty * tile + row_start, tile_w);
+                    last = Some((tx * tile, ty * tile + row_start));
+                    pixels += data.len() / 4;
+                    engine.release(token);
+                }
+                Action::Emit {
+                    token, rect, data, ..
+                } => {
+                    check(&data, rect.x0, rect.y0, rect.width());
+                    last = Some((rect.x0, rect.y0));
+                    pixels += data.len() / 4;
+                    engine.release(token);
+                }
+                other => panic!("{other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut locations = vec![last.unwrap()];
+    if camera.width == 1024 && camera.height == 1024 {
+        locations.extend([(0, 0), (511, 500), (1023, 1023)]);
+    }
+    for (col, row) in locations {
+        let x = (f64::from(col) + 0.5) / f64::from(scale);
+        let y = f64::from(height) - (f64::from(row) + 0.5) / f64::from(scale);
+        let hit = engine
+            .inspect_point_3857(x, y)
+            .expect("warm composite band");
+        assert!(hit.valid);
+        assert_eq!(hit.contributors, MEDIAN_SCENES as u16);
+        assert_eq!(hit.value, f64::from(pixel(col / scale, row / scale)));
+    }
+    let sim = stats.min_sim.unwrap();
+    let blocks = MEDIAN_SCENES * width.div_ceil(tile) * height.div_ceil(tile);
+    assert_eq!(
+        pixels as u64,
+        u64::from(camera.width) * u64::from(camera.height)
+    );
+    assert_eq!(
+        sim.loop_order,
+        rg_plan::LoopOrder::SpaceMajor {
+            band_rows: MEDIAN_BAND_ROWS
+        }
+    );
+    assert_eq!(
+        (sim.unique_blocks, sim.predicted_refetches),
+        (blocks as usize, 0)
+    );
+    assert_eq!(stats.blocks_fetched, blocks);
+    if width == tile && height == tile {
+        assert_eq!(stats.http_block_fetches, blocks);
+    }
+    assert_eq!(stats.issued_block_bytes, sim.total_compressed_bytes);
+    let peak = engine.arena_peak();
+    assert!(peak <= MEDIAN_BUDGET);
+    eprintln!(
+        "median {}x{} tile={tile} band={MEDIAN_BAND_ROWS} peak={peak} blocks={blocks} decoded={} acc={} http_gets={}",
+        camera.width,
+        camera.height,
+        sim.peak_decoded_bytes,
+        sim.peak_accumulator_bytes,
+        stats.http_block_fetches
+    );
+    peak
+}
+
+#[test]
+fn fifty_scene_median_512_tiles_on_1024_viewport() {
+    median_export(512, 512, 512, true);
+}
+
+#[test]
+fn fifty_scene_median_flat_across_native_export_sizes() {
+    let base = median_export(1024, 1024, 1024, false);
+    for (w, h) in [(2048, 2048), (2048, 8192)] {
+        let peak = median_export(w, h, 1024, false);
+        assert!(
+            base.abs_diff(peak) <= base / 20,
+            "base {base}, {w}x{h} peak {peak}"
+        );
+    }
+}
+
+#[test]
+fn median_rejects_unstreamable_stack_before_fetch() {
+    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+    use rg_core::{CompositeKind, Rect};
+    use rg_plan::{CompositeGrid, NativeTileSpec, Plan, PlanError};
+    use std::collections::BTreeMap;
+    let side = 1024;
+    let mut ifd = IfdMetaBuilder::new(side, side)
+        .tile_size(side, side)
+        .offsets_and_counts(vec![4096], vec![1 << 18])
+        .build();
+    ifd.compression = rg_format::TiffCompression::Jpeg;
+    ifd.sample_type = rg_core::SampleType::Uint8;
+    let cog = CogIndexBuilder::from_ifd(ifd).epsg(3857).build();
+    let sources: BTreeMap<_, _> = (0..MEDIAN_SCENES)
+        .map(|t| (SourceId(t), cog.clone()))
+        .collect();
+    let scenes: Vec<_> = sources
+        .keys()
+        .map(|&s| vec![InputBinding::auto(s, 0)])
+        .collect();
+    let grid = CompositeGrid::Native {
+        tiles: vec![NativeTileSpec {
+            tile_id: 0,
+            tx: 0,
+            ty: 0,
+            primary_ifd: 0,
+            valid_rect: Rect::new(0, 0, side, side),
+        }],
+    };
+    let result = Plan::build_composite(
+        &sources,
+        &scenes,
+        grid,
+        CompositeKind::Median,
+        MEDIAN_BUDGET,
+        MEDIAN_BAND_ROWS,
+    );
+    let min = MEDIAN_SCENES as usize * side as usize * side as usize
+        + side as usize * (CompositeKind::Median.state_bytes(MEDIAN_SCENES as u16) + 4);
+    assert!(
+        matches!(result, Err(PlanError::BudgetInfeasible { needed, budget }) if needed == min && budget == MEDIAN_BUDGET),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn warm_whole_tiles_do_not_block_a_tighter_ring_plan() {
+    use super::early_stop_tests::cog_file;
+    let side = 512;
+    let file = std::sync::Arc::new(cog_file(
+        side,
+        side,
+        side,
+        rg_format::TiffCompression::Deflate,
+        rg_format::TiffPredictor::HorizontalInt,
+    ));
+    let cog = parse_cog(&file).unwrap();
+    let mut engine = Engine::new(Config::default());
+    let mut net = SimNet::new(41, 13 << 10, 32 << 10);
+    let scenes: Vec<_> = (0..8)
+        .map(|t| {
+            let source = SourceId(t);
+            net.add_shared_source(source, file.clone(), "1");
+            engine.register_source_index(source, cog.clone());
+            MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            }
+        })
+        .collect();
+    let camera = Camera3857 {
+        width: side,
+        height: side,
+        bounds: [0., 0., side.into(), side.into()],
+    };
+    let program = Program::compile(&Expr::band(0)).unwrap();
+    for (budget, op) in [(16 << 20, CompositeOp::Min), (2 << 20, CompositeOp::Median)] {
+        engine.set_budget(budget, 8);
+        engine.submit_composite(
+            scenes.clone(),
+            camera,
+            program.clone(),
+            op,
+            false,
+            false,
+            None,
+        );
+        let mut words = 0;
+        let stats = net
+            .drive(&mut engine, |engine, action| {
+                if let Action::NativeStrip { data, token, .. } = action {
+                    words += data.len() / 4;
+                    engine.release(token);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(words, (side * side) as usize);
+        assert!(stats.peak_arena_bytes <= budget);
+        assert_eq!(stats.min_sim.unwrap().predicted_refetches, 0);
+    }
+}
+
+#[test]
+fn fifty_scene_multiblock_zstd_without_content_size_fits_in_32_mib() {
+    use rg_core::r32ui;
+    let side = 1024u32;
+    let base = super::early_stop_tests::cog_file(
+        side,
+        side,
+        side,
+        rg_format::TiffCompression::Deflate,
+        rg_format::TiffPredictor::None,
+    );
+    let mut index = parse_cog(&base).unwrap();
+    let ifd = &mut std::sync::Arc::make_mut(&mut index.ifds)[0];
+    // Standard non-single-segment Zstd frame with NO Frame_Content_Size
+    // (descriptor = 0x00) and a 1 KiB Window_Descriptor (0x00), split across
+    // 2048 RLE blocks (only the last has last_block = 1).
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    for i in 0..2048u32 {
+        let header = (1024u32 << 3) | 2 | u32::from(i == 2047);
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.push(1);
+    }
+    assert_eq!(
+        rg_format::zstd_frame_window(&frame[..18], (side * side * 2) as usize, frame.len() as u32),
+        Some(1024)
+    );
+    ifd.compression = rg_format::TiffCompression::Zstd;
+    ifd.tile_offsets[0] = 32;
+    ifd.tile_byte_counts[0] = frame.len() as u32;
+    let mut file = vec![0u8; 32];
+    file.extend(frame);
+    let file = std::sync::Arc::new(file);
+
+    let mut engine = Engine::new(Config {
+        arena_bytes: MEDIAN_BUDGET,
+        streaming_band_rows: MEDIAN_BAND_ROWS,
+        max_inflight_fetches: MEDIAN_SCENES as usize,
+        ..Default::default()
+    });
+    let mut net = SimNet::new(0x757d, 4 << 10, 16 << 10);
+    let scenes = (0..MEDIAN_SCENES)
+        .map(|t| {
+            let source = SourceId(t);
+            engine.set_transport(source, 1, rg_exec::Transport::Multiplexed);
+            net.add_shared_source(source, file.clone(), "v1");
+            engine.register_source_index(source, index.clone());
+            MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            }
+        })
+        .collect();
+    let camera = Camera3857 {
+        width: side,
+        height: side,
+        bounds: [0., 0., side.into(), side.into()],
+    };
+    engine.submit_composite(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        CompositeOp::Median,
+        false,
+        false,
+        None,
+    );
+    let expected = r32ui::encode(257.0);
+    let mut pixels = 0usize;
+    let stats = net
+        .drive(&mut engine, |engine, action| {
+            match action {
+                Action::PlannedGeometry(_) => {}
+                Action::NativeStrip { data, token, .. } => {
+                    for i in [0, data.len() / 8, data.len() / 4 - 1] {
+                        assert_eq!(
+                            u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap()),
+                            expected
+                        );
+                    }
+                    pixels += data.len() / 4;
+                    engine.release(token);
+                }
+                other => panic!("{other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    let sim = stats.min_sim.unwrap();
+    assert_eq!(pixels, (side * side) as usize);
+    assert_eq!(sim.predicted_refetches, 0);
+    assert_eq!(stats.blocks_fetched, MEDIAN_SCENES);
+    assert!(engine.arena_peak() <= MEDIAN_BUDGET);
+}
+
+#[test]
+fn fifty_scene_calibrated_median_offsets_fit_in_32_mib() {
+    use super::early_stop_tests::{cog_file, pixel};
+    use rg_core::r32ui;
+    let side = 1024u32;
+    let file = std::sync::Arc::new(cog_file(
+        side,
+        side,
+        side,
+        rg_format::TiffCompression::Deflate,
+        rg_format::TiffPredictor::HorizontalInt,
+    ));
+    let cog = parse_cog(&file).unwrap();
+    let mut engine = Engine::new(Config {
+        arena_bytes: MEDIAN_BUDGET,
+        streaming_band_rows: MEDIAN_BAND_ROWS,
+        max_inflight_fetches: MEDIAN_SCENES as usize,
+        ..Default::default()
+    });
+    let mut net = SimNet::new(0xca1b, 13 << 10, 96 << 10);
+    let scenes: Vec<_> = (0..MEDIAN_SCENES)
+        .map(|t| {
+            let source = SourceId(t);
+            engine.set_transport(source, 1, rg_exec::Transport::Multiplexed);
+            net.add_shared_source(source, file.clone(), "v1");
+            engine.register_source_index(source, cog.clone());
+            MosaicScene {
+                inputs: vec![InputBinding::auto(source, 0)],
+                bounds: None,
+            }
+        })
+        .collect();
+    // Permute distinct even offsets 0, 2, ..., 98 across the 50 scenes so
+    // exact even-n median is base + ((48 + 50) / 2) = base + 49.0.
+    let calibrated: Vec<_> = (0..MEDIAN_SCENES)
+        .map(|t| {
+            let offset = (((t * 17) % MEDIAN_SCENES) * 2) as f32;
+            Program::compile(&Expr::add(Expr::band(0), Expr::constant(offset))).unwrap()
+        })
+        .collect();
+    let camera = Camera3857 {
+        width: side,
+        height: side,
+        bounds: [0., 0., side.into(), side.into()],
+    };
+    engine.submit_composite_calibrated(
+        scenes,
+        camera,
+        Program::compile(&Expr::band(0)).unwrap(),
+        CompositeOp::Median,
+        false,
+        false,
+        None,
+        calibrated,
+        Vec::new(),
+    );
+    let mut pixels = 0usize;
+    let stats = net
+        .drive(&mut engine, |engine, action| {
+            match action {
+                Action::PlannedGeometry(_) => {}
+                Action::NativeStrip {
+                    token,
+                    tx,
+                    ty,
+                    tile_w,
+                    row_start,
+                    data,
+                    ..
+                } => {
+                    for i in [0, data.len() / 8, data.len() / 4 - 1] {
+                        let x = tx * side + i as u32 % tile_w;
+                        let y = ty * side + row_start + i as u32 / tile_w;
+                        let expected = r32ui::encode(f32::from(pixel(x, y)) + 49.0);
+                        assert_eq!(
+                            u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap()),
+                            expected,
+                            "calibrated median pixel ({x}, {y})"
+                        );
+                    }
+                    pixels += data.len() / 4;
+                    engine.release(token);
+                }
+                other => panic!("{other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+    let sim = stats.min_sim.unwrap();
+    assert_eq!(pixels, (side * side) as usize);
+    assert_eq!(sim.predicted_refetches, 0);
+    assert_eq!(stats.blocks_fetched, MEDIAN_SCENES);
+    assert!(engine.arena_peak() <= MEDIAN_BUDGET);
+    for (col, row) in [(0, 0), (511, 500), (1023, 1023)] {
+        let hit = engine
+            .inspect_point_3857(f64::from(col) + 0.5, f64::from(side) - (f64::from(row) + 0.5))
+            .expect("warm composite band");
+        assert!(hit.valid);
+        assert_eq!(hit.contributors, MEDIAN_SCENES as u16);
+        assert_eq!(hit.value, f64::from(pixel(col, row)) + 49.0);
+    }
+}
