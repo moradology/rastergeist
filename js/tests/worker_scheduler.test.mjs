@@ -389,7 +389,10 @@ test("streaming paints are grouped by default while servicing the upload gate", 
   assert.ok(done);
   assert.equal(h.count("paceWatchdog"), 0);
   assert.equal(h.count("renderError"), 0);
-  assert.ok(draws.mock.callCount() > 0 && draws.mock.callCount() < done.proof.strips);
+  const drawsAtDone = draws.mock.callCount();
+  assert.ok(drawsAtDone >= 2 && drawsAtDone < done.proof.strips, `expected progressive grouped paints, got ${drawsAtDone}/${done.proof.strips}`);
+  h.frame(8);
+  assert.ok(draws.mock.callCount() >= drawsAtDone);
 });
 
 test("single viewport batches streaming paints, skips pan cache, and reports painted bounds", async (t) => {
@@ -404,7 +407,10 @@ test("single viewport batches streaming paints, skips pan cache, and reports pai
   assert.equal(done.proof.panCacheBytes, 0);
   assert.equal(h.count("paceWatchdog"), 0);
   assert.equal(h.count("renderError"), 0);
-  assert.ok(draws.mock.callCount() > 0 && draws.mock.callCount() < done.proof.strips);
+  const drawsAtDone = draws.mock.callCount();
+  assert.ok(drawsAtDone >= 2 && drawsAtDone < done.proof.strips, `expected progressive grouped paints, got ${drawsAtDone}/${done.proof.strips}`);
+  h.frame(8);
+  assert.ok(draws.mock.callCount() >= drawsAtDone);
   for (const shift of [1, 2]) {
     const next = bounds.map((v, i) => i % 2 ? v : v + shift);
     await h.send({ type: "camera", bounds: next });
