@@ -2323,7 +2323,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     decodePool?.cap > 0 &&
     arenaBytes >= decodePool.budget * 4
   ) {
-    void decodePool.prime(2);
+    void decodePool.prime(2, 5000);
   }
   sources.forEach((url, i) => configureTransport(url, srcIds[i]));
 

@@ -254,3 +254,56 @@ test("priming respects capacity, sequential admission, rejection, timeout and re
     pool.shrink();
   }
 });
+
+test("prime grows a 1-lane pool to 2, serializes against charge, and fences late ready after reset", async (t) => {
+  const ports = [],
+    admitted = [];
+  const pool = new DecodePool({
+    cap: 4,
+    epoch: 1,
+    spawn() {
+      const port = { postMessage() {} };
+      ports.push(port);
+      return port;
+    },
+    activate(w) {
+      admitted.push(w);
+      return true;
+    },
+    lost() {},
+  });
+  t.after(() => pool.shrink());
+
+  // Start lane 0 lazily, then verify prime(2) brings the pool up to 2 lanes
+  // while charge() cannot race to spawn a 3rd lane during priming.
+  await pool.start();
+  assert.equal(ports.length, 1);
+  ports[0].onmessage({ data: { type: "ready", epoch: 1 } });
+  await turn();
+  assert.deepEqual(admitted, [0]);
+
+  const p = pool.prime(2, 5000);
+  await turn();
+  assert.equal(ports.length, 2);
+  // Heavy CPU charge while lane 1 is still booting must NOT spawn lane 2.
+  pool.charge(200, () => true);
+  await turn();
+  assert.equal(ports.length, 2);
+  ports[1].onmessage({ data: { type: "ready", epoch: 1 } });
+  await p;
+  assert.deepEqual(admitted, [0, 1]);
+  assert.equal(ports.length, 2);
+
+  // Reset fencing: if reset() fires while prime() is waiting on lane 0, a late
+  // ready message must NOT spawn lane 1.
+  pool.shrink();
+  ports.length = 0;
+  admitted.length = 0;
+  const p2 = pool.prime(2, 5000);
+  await turn();
+  assert.equal(ports.length, 1);
+  pool.reset(2);
+  ports[0].onmessage({ data: { type: "ready", epoch: 1 } });
+  await p2;
+  assert.equal(ports.length, 1, "late ready after reset must not spawn another worker");
+});

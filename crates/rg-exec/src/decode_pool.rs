@@ -365,20 +365,8 @@ impl Engine {
             }
         }
         let headroom = self.query.as_ref().map_or(0, |q| q.largest_admitted_output);
-        if headroom > limit {
+        if !self.reclaim_warm_for(limit, headroom) {
             return false;
-        }
-        if self.arena.used().saturating_add(headroom) > limit {
-            let needed = self
-                .arena
-                .budget()
-                .saturating_sub(limit)
-                .saturating_add(headroom);
-            if !self.evict_for(needed, usize::MAX, &BTreeSet::new())
-                || self.arena.used().saturating_add(headroom) > limit
-            {
-                return false;
-            }
         }
         self.arena.set_budget(limit);
         self.next_fetch_id = self.next_fetch_id.max(u64::from(self.epoch) << 32);

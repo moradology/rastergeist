@@ -51,10 +51,12 @@ export class DecodePool {
     this.loadMs = 0;
     this.firstSample = 0;
     this.priming = null;
+    this.generation = 0;
   }
 
   charge(ms, backlog) {
-    if (!(ms > 0) || this.lanes.size >= this.cap) return;
+    if (!(ms > 0) || this.lanes.size >= this.cap || this.priming) return;
+    if ([...this.lanes.values()].some((l) => !l.ready)) return;
     const t = this.now();
     if (t < this.nextSpawn) return;
     this.samples.push([t, ms]);
@@ -76,10 +78,12 @@ export class DecodePool {
 
   // Activation requires consecutive lane IDs. Start the next lane only
   // after its predecessor is admitted. Never block startup on a slow worker.
-  prime(count, timeoutMs = 0) {
+  prime(count, timeoutMs = 5000) {
     const target = Math.min(count, this.cap);
-    if (!target || this.lanes.size) return Promise.resolve();
+    if (!target || this.lanes.size >= target) return Promise.resolve();
     if (this.priming) return this.priming;
+    this.clearLoad();
+    const gen = this.generation;
     const run = (async () => {
       let timer;
       const timeout =
@@ -90,12 +94,15 @@ export class DecodePool {
             })
           : null;
       try {
-        for (let i = 0; i < target; i++) {
-          const ready = new Promise((resolve) => {
-            void this.start(resolve);
-          });
+        while (this.generation === gen && this.lanes.size < target) {
+          const pending = [...this.lanes.values()].find((l) => !l.ready);
+          const ready = pending
+            ? pending.readyPromise
+            : new Promise((resolve) => {
+                void this.start(resolve);
+              });
           const ok = timeout ? await Promise.race([ready, timeout]) : await ready;
-          if (!ok) break;
+          if (!ok || this.generation !== gen) break;
         }
       } finally {
         clearTimeout(timer);
@@ -113,7 +120,20 @@ export class DecodePool {
     }
     let worker = 0;
     while (this.lanes.has(worker)) worker++;
-    const lane = { worker, onReady, port: null, ready: false, held: 0, queue: Promise.resolve() };
+    let resolveReady;
+    const readyPromise = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+    const lane = {
+      worker,
+      onReady,
+      readyPromise,
+      resolveReady,
+      port: null,
+      ready: false,
+      held: 0,
+      queue: Promise.resolve(),
+    };
     this.lanes.set(worker, lane);
     try {
       const port = await this.spawn(this.url, worker);
@@ -170,6 +190,8 @@ export class DecodePool {
         lane.ready = true;
         const onReady = lane.onReady;
         lane.onReady = undefined;
+        lane.resolveReady?.(true);
+        lane.resolveReady = undefined;
         onReady?.(true);
         this.armIdle();
         return;
@@ -244,6 +266,7 @@ export class DecodePool {
   }
   reset(epoch) {
     this.epoch = epoch;
+    this.generation++;
     this.clearLoad();
     for (const id of this.routes.keys()) this.cancel(id);
     for (const l of this.lanes.values()) l.port?.postMessage({ type: "reset", epoch });
@@ -268,6 +291,8 @@ export class DecodePool {
     this.lanes.delete(lane.worker);
     const onReady = lane.onReady;
     lane.onReady = undefined;
+    lane.resolveReady?.(false);
+    lane.resolveReady = undefined;
     onReady?.(false);
     for (const [id, route] of this.routes) if (route.lane === lane) this.routes.delete(id);
     if (lane.port) {
@@ -281,6 +306,7 @@ export class DecodePool {
     }
   }
   shrink() {
+    this.generation++;
     clearTimeout(this.timer);
     for (const l of this.lanes.values()) this.drop(l);
   }

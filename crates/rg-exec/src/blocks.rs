@@ -921,6 +921,76 @@ impl Engine {
         }
         true
     }
+
+    /// Reclaim only disposable memory (idle pooled buffers, readout cache, and
+    /// `Residency::Warm` blocks with no remaining uses) until
+    /// `arena.used() + headroom <= limit`. Never mutates if the target is
+    /// unreachable, and never evicts `Residency::Live` blocks.
+    pub(crate) fn reclaim_warm_for(&mut self, limit: usize, headroom: usize) -> bool {
+        if headroom > limit {
+            return false;
+        }
+        let target = limit - headroom;
+        if self.arena.used() <= target {
+            return true;
+        }
+        let warm_bytes: usize = self
+            .blocks
+            .iter()
+            .filter(|(k, _)| self.residency(k) == Some(Residency::Warm))
+            .map(|(_, cb)| cb.state.allocated_bytes())
+            .sum();
+        let reclaimable = self
+            .pool_bytes
+            .saturating_add(self.readout_cache.bytes)
+            .saturating_add(warm_bytes);
+        if self.arena.used().saturating_sub(target) > reclaimable {
+            return false;
+        }
+        while self.arena.used() > target {
+            if let Some(buf) = self.block_buf_pool.pop() {
+                let cap = buf.capacity();
+                self.pool_bytes = self.pool_bytes.saturating_sub(cap);
+                self.arena.release(cap);
+            } else if let Some(buf) = self.frag_buf_pool.pop() {
+                let cap = buf.capacity();
+                self.pool_bytes = self.pool_bytes.saturating_sub(cap);
+                self.arena.release(cap);
+            } else {
+                break;
+            }
+        }
+        if self.arena.used() > target {
+            let excess = self.arena.used() - target;
+            self.readout_cache.trim(
+                &mut self.arena,
+                self.readout_cache.bytes.saturating_sub(excess),
+            );
+        }
+        while self.arena.used() > target {
+            let Some(victim) = self
+                .blocks
+                .iter()
+                .filter(|(k, _)| self.residency(k) == Some(Residency::Warm))
+                .min_by_key(|(key, cb)| {
+                    (
+                        self.score_bucket(key, cb.state.allocated_bytes(), true),
+                        cb.last_touch,
+                        **key,
+                    )
+                })
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if self.drop_if(&victim, |_| true).is_some()
+                && let Some(q) = self.query.as_mut()
+            {
+                q.stats.blocks_evicted += 1;
+            }
+        }
+        self.arena.used() <= target
+    }
 }
 
 /// Whether the active run still wants the bytes of `key`: it is planned and not every

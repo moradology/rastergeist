@@ -1760,6 +1760,7 @@ impl Engine {
                 }
             }
         }
+        let mosaic = q.mosaic_slots.is_some();
         self.preempt_background_for(span.source);
         let drain_policy = self.initial_drain_policy(span.source);
         let id = FetchId(self.next_fetch_id);
@@ -1773,6 +1774,9 @@ impl Engine {
         )
         .with_generations(|key| blocks.get(key).map_or(0, |cb| cb.generation));
         let remote = match self.remote_action(id, &fetch) {
+            // Keep the fair scene slot and its exact GET when all workers
+            // are full. The local destination was already charged at admission.
+            Some(Err(_)) if mosaic => None,
             Some(Err(_)) => {
                 self.planned_ranges.insert(
                     index,
