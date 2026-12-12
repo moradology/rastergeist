@@ -267,6 +267,10 @@ export async function runBrowser(verify, helpers = [], bindings = {}) {
         }
       }, base),
     );
+    // Only the native streaming suite owns the demo controls. The framebuffer
+    // oracles above keep their original dimensions and independent timeouts.
+    if (verify !== verifyNative) return;
+    await page.setViewportSize({ width: 640, height: 720 });
     const pageErrors = [];
     page.on("pageerror", (e) => pageErrors.push(String(e)));
     page.on("console", (m) => { if (m.type() === "error") pageErrors.push(m.text()); });

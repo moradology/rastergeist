@@ -97,7 +97,9 @@ jobs:
       # page scripts for Playwright, so they are left out.
       - name: Run Node tests against the built bundle
         run: |
-          tests=$(grep -rlE --include='*.mjs' "from ['\"]node:test['\"]" js | sort)
+          # Keep the planning clock independent of CPU-bound SwiftShader workers.
+          node --test js/tests/mosaic_first_paint.test.mjs
+          tests=$(grep -rlE --include='*.mjs' "from ['\"]node:test['\"]" js | grep -vFx js/tests/mosaic_first_paint.test.mjs | sort)
           echo "node --test" $tests
           node --test $tests
 
