@@ -32,7 +32,7 @@ test("terminal transitions come only from poll records and session terminal even
   assert.match(source, /current\.to\(outcome\)/);
 });
 
-async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false } = {}) {
+async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay = false, autoAll = false, cacheControl = "" } = {}) {
   const requests = [], events = [];
   t.mock.method(performance, "getEntriesByName", () => [{ nextHopProtocol: "http/1.1" }]);
   t.mock.method(globalThis, "fetch", (url, options) => {
@@ -41,14 +41,14 @@ async function setup(t, { badStatus = 0, hold = false, oomOnTiles = false, relay
     }
     const [, start, last] = options.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
     const end = Math.min(Number(last) + 1, tiff.length);
-    const req = { start: Number(start), end, signal: options.signal, headers: Promise.withResolvers() };
+    const req = { cache: options.cache, start: Number(start), end, signal: options.signal, headers: Promise.withResolvers() };
     requests.push(req);
     options.signal.addEventListener("abort", () => req.headers.reject(options.signal.reason), { once: true });
     if (badStatus) {
       req.headers.resolve(new Response(tiff.subarray(req.start, end), { status: badStatus }));
     } else if (!hold && (req.start === 0 || req.auto || autoAll)) {
       req.headers.resolve(new Response(tiff.subarray(req.start, end), {
-        status: 206, headers: { "Content-Range": `bytes ${req.start}-${end - 1}/${tiff.length}` },
+        status: 206, headers: { "Cache-Control": cacheControl, "Content-Range": `bytes ${req.start}-${end - 1}/${tiff.length}` },
       }));
     }
     return req.headers.promise;
@@ -574,3 +574,25 @@ test("foreground retention honors source and noStore exclusions with prediction 
     assert.equal(stats.compressedBytes > 0, i === 3, url);
   }
 });
+
+for (const [cacheControl, expected] of [
+  ["no-cache, no-transform", "no-store"],
+  ["private, NO-STORE", "no-store"],
+  ["public, max-age=900", "default"],
+  ['no-cache="ETag"', "default"],
+]) {
+  test(`range cache policy for ${cacheControl} preserves engine retention`, async t => {
+    const h = await setup(t, {autoAll: true, cacheControl});
+    for (const viewportId of [1, 2]) {
+      const start = h.requests.length;
+      await h.view({sources: [`https://tiles.example/${viewportId}.tif`], viewportId});
+      const finished = () => h.events.find(e => e.type === "done" && e.viewportId === viewportId);
+      for (let j = 0; j < 1000 && !finished(); j++) await flush();
+      assert.ok(finished()?.proof.prefetch.compressedBytes > 0);
+      const requests = h.requests.slice(start);
+      assert.ok(requests.length > 1);
+      assert.equal(requests[0].cache, "default");
+      for (const req of requests.slice(1)) assert.equal(req.cache, expected);
+    }
+  });
+}

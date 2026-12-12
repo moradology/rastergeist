@@ -35,6 +35,7 @@ export { COLORMAPS, DEFAULT_HILLSHADE, DEFAULT_UPLOAD_BUDGET };
 // The custom layer
 // ---------------------------------------------------------------------------------------------
 
+const WARM_PLAN_WAIT_MS = 65;
 const EVENTS = ["ready", "view", "progress", "done", "styled", "error", "telemetry", "context"];
 
 // Layer lifecycle: state -> states it may move to (`onAdd` starts over from "detached").
@@ -117,6 +118,7 @@ export class RastergeistLayer {
     this._planDelay = o.planDelayMs ?? 90;
     this._planOnSettle = o.planDelayMs == null;
     this._planMaxWait = o.planMaxWaitMs ?? 350;
+    this._adaptiveWait = o.planMaxWaitMs == null && o.planDelayMs == null;
     this._maxCopies = o.maxWorldCopies ?? 4;
     this._maxPitchExtent = o.maxPitchExtent ?? 6;
     this._restoreOnContextLoss = o.restoreOnContextLoss ?? true;
@@ -366,6 +368,7 @@ export class RastergeistLayer {
     this._source = next;
     this._claimBudgetExceeded = false;
     this._sourceRev++;
+    this._t.lastDone = null;
     if (colormap) Object.assign(this._style, colormap);
     if (resample !== null) this._style.resample = resample;
     if (range) this._setRange(next.rgb || !range.auto ? { kind: "manual" } : { kind: "awaitingSketch", rev: this._sourceRev }, range);
@@ -612,6 +615,7 @@ export class RastergeistLayer {
       drawFrames: t.drawFrames,
       repaintsRequested: t.repaintsRequested,
       plans: t.plans,
+      lastDone: t.lastDone && { ...t.lastDone },
       ifd: r?.ifd ?? null,
       sketch: t.sketch,
       stateHygiene: {
@@ -949,7 +953,12 @@ export class RastergeistLayer {
     this._planTimer = 0;
     if (coversCamera(this._lastPlan, m, width, height)) return;
     if (settled) { this._plan(); return; }
-    const remaining = this._planMaxWait - (performance.now() - this._lastPlanAt);
+    // A warm camera can outrun the previous manifest even when every page
+    // is resident. Refresh it more often, without chasing an active fetch.
+    const last = this._t.lastDone;
+    const warm = this._adaptiveWait && !this._t.inFlight && this._queueHead === this._queue.length &&
+      last?.httpGets === 0 && last.elapsedMs <= WARM_PLAN_WAIT_MS;
+    const remaining = (warm ? WARM_PLAN_WAIT_MS : this._planMaxWait) - (performance.now() - this._lastPlanAt);
     const wait = Math.max(0, Math.min(this._planDelay, remaining));
     this._planTimer = setTimeout(() => this._plan(), wait);
   }

@@ -693,7 +693,12 @@ describe("4. Idleness guarantee (no rAF spin)", () => {
     assert.equal(raf.mock.callCount(), 0, "requestAnimationFrame is never used");
     assert.ok(h.gl.draws.length >= 120, "every MapLibre frame still draws the tiles");
     assert.equal(h.layer.getTelemetry().state, "streaming", "the scripted query never sent 'done'");
-    h.worker.emit({ type: "done", totalBytesIn: 1234, httpGets: 3, viewportId: 1 });
+    assert.equal(h.layer.getTelemetry().lastDone, null);
+    h.worker.emit({ type: "done", totalBytesIn: 1234, httpGets: 3, elapsedMs: 78, firstEmitMs: 45, viewportId: 1 });
+    const last = h.layer.getTelemetry().lastDone;
+    assert.deepEqual(last, { bytes: 1234, httpGets: 3, elapsedMs: 78, firstEmitMs: 45, ifd: null });
+    last.bytes = 0;
+    assert.equal(h.layer.getTelemetry().lastDone.bytes, 1234);
     assert.equal(h.layer.getTelemetry().state, "idle");
     assert.equal(h.map.repaints, repaints, "'done' alone does not repaint");
 
@@ -726,6 +731,30 @@ describe("4. Idleness guarantee (no rAF spin)", () => {
       assert.equal(count(), delay == null ? 2 : 1);
       t.mock.timers.tick(400);
       assert.equal(count(), 2);
+    }
+  });
+
+  test("only completed warm plans accelerate continuous drags with default timing", t => {
+    let now = 1000;
+    t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const tick = ms => { now += ms; t.mock.timers.tick(ms); };
+    for (const [httpGets, elapsedMs, layer, expected] of [
+      [0, 12, {}, 2], [1, 12, {}, 1], [0, 200, {}, 1], [0, 12, { planMaxWaitMs: 350 }, 1],
+    ]) {
+      const h = setup(t, { layer });
+      h.map.isMoving = () => true;
+      h.layer.render(h.gl, h.cam.matrix);
+      tick(1);
+      h.worker.emit({ type: "done", viewportId: 1, httpGets, elapsedMs, totalBytesIn: 0 });
+      for (let i = 1; i <= 10; i++) {
+        const { matrix } = maplibreMatrix({ ...VIEW, lng: VIEW.lng + i * 0.01,
+          width: h.gl.drawingBufferWidth, height: h.gl.drawingBufferHeight });
+        h.layer.render(h.gl, matrix);
+        tick(20);
+      }
+      assert.equal(h.worker.of("nativeTiles3857").length, expected, "no acceleration while in flight");
+      tick(500);
     }
   });
 

@@ -149,8 +149,9 @@ export interface RastergeistLayerOptions extends SourceSpec, Pick<RastergeistCli
   selfTest?: boolean;
   /** Re-read GL state after restoring it: `"sampled"` (default), `"always"`/`true`, or `false`. */
   verifyState?: "sampled" | "always" | boolean;
-  /** Debounce and max wait between camera changes and worker re-plans (ms; defaults 90 / 350). */
+  /** Moving camera debounce in ms (default 90). By default a settled MapLibre camera submits immediately. */
   planDelayMs?: number;
+  /** Maximum wait in ms during motion (default 350, or 65 after a fast zero-GET plan with both timings unset). */
   planMaxWaitMs?: number;
   /** Max world copies drawn on each side of the camera (default 4). */
   maxWorldCopies?: number;
@@ -256,6 +257,8 @@ export interface RastergeistTelemetry {
   drawFrames: number;
   repaintsRequested: number;
   plans: number;
+  /** Most recent completed worker plan for this source, excluding GPU presentation. */
+  lastDone: { elapsedMs: number; firstEmitMs: number | null; httpGets: number; bytes: number; ifd: number | null } | null;
   ifd: number | null;
   sketch: ViewportSketch | null;
   stateHygiene: StateHygieneStatus;

@@ -2049,6 +2049,22 @@ function failFetch(fetchId, reason) {
 
 // Revisions and distinct source URLs can share a browser connection pool.
 const originProto = new Map();
+
+// Chromium can serialize concurrent ranges through one HTTP cache entry.
+// Only bypass it after this exact URL returned a range that cannot be reused
+// without contacting the origin. Keep engine retention independent of fetch().
+const bypassRangeCache = new Set();
+function observeRangeCache(url, response) {
+  if (response.status !== 206) return;
+  const control = response.headers.get("Cache-Control") ?? "";
+  if (/(?:^|,)\s*(?:no-store|no-cache)\s*(?:,|$)/i.test(control)) {
+    bypassRangeCache.add(url);
+    if (bypassRangeCache.size > 256) bypassRangeCache.delete(bypassRangeCache.values().next().value);
+  } else {
+    bypassRangeCache.delete(url);
+  }
+}
+
 function originOf(url) {
   try { return new URL(url, self.location.href).origin; } catch { return ""; }
 }
@@ -2720,7 +2736,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     }
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
-      decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),noStore:cold || msg.noStore,measure,...fetchTimeouts});
+      const url = abi.sourceUrl(rec.source);
+      decodePool.dispatch(rec,{url,noStore:cold || msg.noStore || bypassRangeCache.has(url),measure,...fetchTimeouts});
     } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold || msg.noStore, measure, rec.class);
   }
 
@@ -2856,6 +2873,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     href.hash = "";
     const started = performance.now();
     const head = len === 0n;
+    if (!head && bypassRangeCache.has(url)) noStore = true;
     const pending = fetch(href, {
       method: head ? "HEAD" : "GET",
       ...(fetchClass === "speculative" ? { priority: "low" } : {}),
@@ -2880,6 +2898,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       throw Error("Range response rejected");
     }
 
+    if (!head) observeRangeCache(url, resp);
     current.pump?.(); // Headers can release sibling ranges while the first body streams.
     if (head || resp.status === 404) {
       await resp.body?.cancel();
