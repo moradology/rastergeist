@@ -87,8 +87,43 @@ impl Entry {
     }
 }
 
+/// Recent demand for foreground copies, including misses. Keep only keys,
+/// never compressed payloads. A sliding window ages out former hot spots.
+#[derive(Default)]
+pub(super) struct DemandHistory {
+    recent: VecDeque<BlockKey>,
+    counts: BTreeMap<BlockKey, usize>,
+}
+
+impl DemandHistory {
+    pub fn record(&mut self, key: BlockKey, residents: usize) {
+        // Sample roughly ten cache turnovers, with a hard metadata ceiling.
+        let window = residents.max(1).saturating_mul(10).min(4096);
+        while self.recent.len() >= window {
+            let old = self.recent.pop_front().unwrap();
+            let count = self.counts.get_mut(&old).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&old);
+            }
+        }
+        self.recent.push_back(key);
+        *self.counts.entry(key).or_default() += 1;
+    }
+
+    pub fn frequency(&self, key: &BlockKey) -> usize {
+        self.counts.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn forget(&mut self, source: SourceId) {
+        self.recent.retain(|k| k.source != source);
+        self.counts.retain(|k, _| k.source != source);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CompressedStore {
+    pub demand: DemandHistory,
     pub entries: BTreeMap<BlockKey, Entry>,
     /// Only active subscribers, in deterministic block order. Polling and
     /// cancellation must not scan every retained block on every frame.
@@ -135,6 +170,34 @@ impl CompressedStore {
             .filter(|(k, e)| e.producer.is_none() && !self.replays.contains_key(*k))
             .min_by_key(|(k, e)| (score(k, e), e.touched, **k))
             .map(|(k, _)| *k)
+    }
+
+    /// Keep LRU behavior for single-use blocks. Displace a reused one
+    /// only for stronger demand. Check total space before evicting anything
+    /// so a large rejected admission cannot flush smaller copies.
+    pub fn tee_victim(&self, incoming: BlockKey, needed: u64) -> Option<BlockKey> {
+        let threshold = self.demand.frequency(&incoming).max(2);
+        let mut available = 0;
+        let mut victim = None;
+        for (&key, entry) in &self.entries {
+            if entry.origin != CompressedOrigin::Tee
+                || entry.producer.is_some()
+                || self.replays.contains_key(&key)
+            {
+                continue;
+            }
+            let frequency = self.demand.frequency(&key);
+            if frequency < threshold {
+                available += u64::from(entry.block.len);
+                let rank = (frequency, entry.touched, key);
+                if victim.is_none_or(|best| rank < best) {
+                    victim = Some(rank);
+                }
+            }
+        }
+        victim
+            .filter(|_| available >= needed)
+            .map(|(_, _, key)| key)
     }
 
     pub fn expired(&self, now: f64) -> Vec<BlockKey> {

@@ -572,20 +572,14 @@ impl Engine {
             {
                 continue;
             }
+            let store = &mut self.prefetch.store;
+            store.demand.record(b.key, store.entries.len());
             while self.prefetch.store.reserved > budget - len {
-                let oldest = self
-                    .prefetch
-                    .store
-                    .entries
-                    .iter()
-                    .filter(|(k, e)| {
-                        e.origin == CompressedOrigin::Tee
-                            && e.producer.is_none()
-                            && !self.prefetch.store.replays.contains_key(*k)
-                    })
-                    .min_by_key(|(key, e)| (e.touched, **key))
-                    .map(|(&k, _)| k);
-                let Some(key) = oldest else { break };
+                let store = &self.prefetch.store;
+                let needed = store.reserved - (budget - len);
+                let Some(key) = store.tee_victim(b.key, needed) else {
+                    break;
+                };
                 self.remove_compressed(key);
             }
             if self.prefetch.store.reserved <= budget - len {
@@ -705,7 +699,12 @@ impl Engine {
             self.prefetch.governor.stats.promoted_bytes_saved += saved;
         }
         self.resolve_compressed(b.key, true);
-        let e = self.prefetch.store.entries.get_mut(&b.key).unwrap();
+        let store = &mut self.prefetch.store;
+        let residents = store.entries.len();
+        let e = store.entries.get_mut(&b.key).unwrap();
+        if e.origin == CompressedOrigin::Tee {
+            store.demand.record(b.key, residents);
+        }
         e.touched = self.tick;
         self.prefetch.store.replays.insert(b.key, (generation, 0));
         self.query.as_mut().unwrap().warmup = Warmup::Warm;
@@ -840,6 +839,7 @@ impl Engine {
     /// Drop foreground copies on a validator mismatch. If the active query
     /// was still decoding one, invalidate all of its partial output and retry.
     pub(super) fn invalidate_stale_tees(&mut self, source: SourceId) -> bool {
+        self.prefetch.store.demand.forget(source);
         let mut replaying = false;
         self.prefetch.store.entries.retain(|k, e| {
             if k.source != source || e.origin != CompressedOrigin::Tee {
@@ -854,6 +854,7 @@ impl Engine {
 
     pub(super) fn clear_source_prefetch(&mut self, source: SourceId) {
         self.install_tile_priority(None);
+        self.prefetch.store.demand.forget(source);
         let keys: Vec<_> = self
             .prefetch
             .store

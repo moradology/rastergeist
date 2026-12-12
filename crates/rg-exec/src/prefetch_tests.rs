@@ -805,3 +805,68 @@ fn demotion_tee_replays_local_and_worker_owned_bodies_without_a_second_get() {
         assert_eq!(gets, 1);
     }
 }
+
+#[test]
+fn tee_keeps_replayed_bytes_across_a_scan_and_adapts_to_new_demand() {
+    let mut e = tee_engine();
+    e.set_prefetch(PrefetchPolicy::default());
+    let mut gets = vec![];
+    for tile in [0, 0, 1, 0, 1, 1, 1, 1] {
+        let x = tile * 4;
+        let q = submit(&mut e, Rect::new(x, 0, x + 4, 4));
+        let pixels = drain(&mut e, q, |e, id, offset, len| {
+            gets.push(tile);
+            assert_eq!(offset, block(tile, 16).offset);
+            assert_eq!(len, 16);
+            e.response_begin(id, &response(offset, 16, "v1")).unwrap();
+            e.ingest_bytes(id, &[tile as u8; 16]).unwrap();
+            e.fetch_end(id, Ok(()));
+        });
+        assert_eq!(pixels, vec![tile as f32; 16]);
+        assert_eq!(e.prefetch.store.reserved, 16);
+    }
+    assert_eq!(gets, [0, 1, 1, 1, 1]);
+    assert!(e.prefetch.store.entries.contains_key(&block(1, 16).key));
+}
+
+#[test]
+fn tee_history_expires_and_forgets_source_revisions() {
+    let mut e = tee_engine();
+    let key = block(0, 16).key;
+    let other = BlockKey {
+        source: SourceId(8),
+        ..key
+    };
+    let history = &mut e.prefetch.store.demand;
+    history.record(key, 1);
+    for _ in 0..10 {
+        history.record(other, 1);
+    }
+    assert_eq!(history.frequency(&key), 0);
+    history.record(key, 1);
+    assert_eq!(history.frequency(&key), 1);
+    e.invalidate_stale_tees(SOURCE);
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 0);
+    assert_eq!(e.prefetch.store.demand.frequency(&other), 9);
+}
+
+#[test]
+fn tee_admission_checks_total_evictable_bytes_before_selecting_a_victim() {
+    let mut store = compressed::CompressedStore::default();
+    let mut e = tee_engine();
+    let id = e.alloc_fetch_id();
+    let a = block(0, 16);
+    let b = block(1, 16);
+    let incoming = block(2, 24);
+    for entry in [a, b] {
+        store.reserve(entry, id, CompressedOrigin::Tee, 0., 0., 0);
+        store.entries.get_mut(&entry.key).unwrap().producer = None;
+        store.demand.record(entry.key, 2);
+    }
+    store.demand.record(a.key, 2);
+    store.demand.record(incoming.key, 2);
+    assert_eq!(store.tee_victim(incoming.key, 24), None);
+    assert_eq!(store.tee_victim(incoming.key, 16), Some(b.key));
+    store.replays.insert(b.key, (1, 0));
+    assert_eq!(store.tee_victim(incoming.key, 16), None);
+}
