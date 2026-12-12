@@ -12,12 +12,12 @@ export const SCALES = Object.freeze([1, 1, 0.7, 0.55]);
  * level step until the host reports it.
  */
 export function initialQuality() {
-  return { level: 0, fastFrames: 0, slowFrames: 0, intervals: [], vsync: 1000 / 60, frameMs: 16, changed: false };
+  return { level: 0, epoch: 0, fastFrames: 0, slowFrames: 0, intervals: [], vsync: 1000 / 60, frameMs: 16, changed: false };
 }
 
 function atLevel(state, level) {
   if (level === state.level) return state;
-  return { ...state, level, slowFrames: 0, fastFrames: 0, changed: true };
+  return { ...state, level, epoch: state.epoch + 1, slowFrames: 0, fastFrames: 0, changed: true };
 }
 
 // `cheap`: a pan-cache frame that shaded only edge strips. It can register a slow
@@ -60,8 +60,8 @@ export function reduceQuality(state, event) {
     case "drawn":
       return drawn(state, event);
     case "gpuSample":
-      // A timer result from another level says nothing about the current one.
-      if (event.level !== state.level || !(event.ms > 0)) return state;
+      // A timer result from another level or an earlier quality epoch says nothing about the current one.
+      if (event.level !== state.level || (event.epoch !== undefined && event.epoch !== state.epoch) || !(event.ms > 0)) return state;
       return observeFrame(state, Math.max(event.ms, event.cpu) + event.upload, event.cheap);
     case "idle":
       // Restore full quality in one step, so the drawing buffer is reallocated once.

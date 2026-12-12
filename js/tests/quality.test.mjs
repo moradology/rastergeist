@@ -97,3 +97,21 @@ test("cheap pan-cache frames never count toward an upgrade; a slow one still res
   s = times(90, { ...s, slowFrames: 0 }, 1);
   assert.equal(s.level, level - 1, "full fast frames still upgrade");
 });
+
+test("stale GPU samples from before an idle restore cannot re-degrade full quality", () => {
+  const start = initialQuality();
+  const dropped = times(2, start, 30);
+  assert.equal(dropped.level, 1);
+  assert.equal(dropped.epoch, 1);
+  const restored = reduceQuality(dropped, { type: "idle" });
+  assert.equal(restored.level, 0);
+  assert.equal(restored.epoch, 2);
+  // Two slow samples captured at level 0 / epoch 0 before the drop arrive after idle restore.
+  let s = reduceQuality(restored, { type: "gpuSample", level: 0, epoch: start.epoch, ms: 30, cpu: 0, upload: 0 });
+  s = reduceQuality(s, { type: "gpuSample", level: 0, epoch: start.epoch, ms: 30, cpu: 0, upload: 0 });
+  assert.equal(s, restored, "stale epoch samples must be ignored even when level matches again");
+  // Fresh samples from the restored epoch still govern normally.
+  s = reduceQuality(s, { type: "gpuSample", level: 0, epoch: restored.epoch, ms: 30, cpu: 0, upload: 0 });
+  s = reduceQuality(s, { type: "gpuSample", level: 0, epoch: restored.epoch, ms: 30, cpu: 0, upload: 0 });
+  assert.equal(s.level, 1);
+});

@@ -531,12 +531,13 @@ function quality() {
   return { maxTaps: TAP_LEVELS[governor.level], dprScale, effectiveDpr: dpr * dprScale, frameMs: governor.frameMs };
 }
 // Apply a quality event; a level step takes effect on the renderer and redraws.
-function govern(event) {
+function govern(event, { redraw = true } = {}) {
   const { level } = governor;
   governor = reduceQuality(governor, event);
   if (governor.level === level) return;
+  discardQueries();
   native.maxTaps = TAP_LEVELS[governor.level];
-  requestDraw();
+  if (redraw) requestDraw();
 }
 
 function discardQueries() {
@@ -547,10 +548,10 @@ function pollGpuTime() {
   if (!timerExt) return;
   if (gl.getParameter(timerExt.GPU_DISJOINT_EXT)) return discardQueries();
   while (queries.length && gl.getQueryParameter(queries[0].query, gl.QUERY_RESULT_AVAILABLE)) {
-    const { query, qualityLevel, upload, cpu, cheap } = queries.shift();
+    const { query, qualityLevel, qualityEpoch, upload, cpu, cheap } = queries.shift();
     const ms = gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6;
     gl.deleteQuery(query);
-    govern({ type: "gpuSample", level: qualityLevel, ms, upload, cpu, cheap });
+    govern({ type: "gpuSample", level: qualityLevel, epoch: qualityEpoch, ms, upload, cpu, cheap }, { redraw: false });
   }
 }
 function uploadBudgetSpent(paced) {
@@ -673,7 +674,7 @@ function drawFrame(epoch, requested) {
   } finally {
     if (query) {
       gl.endQuery(timerExt.TIME_ELAPSED_EXT);
-      queries.push({ query, qualityLevel: governor.level, upload: uploadWork, cpu: performance.now() - start,
+      queries.push({ query, qualityLevel: governor.level, qualityEpoch: governor.epoch, upload: uploadWork, cpu: performance.now() - start,
         cheap: frame?.kind === "pan" || frame?.kind === "floor" });
     }
   }
