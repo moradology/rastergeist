@@ -353,7 +353,7 @@ const totals = { httpGets: 0, stripUploads: 0, rows: 0 };
 
 let meshOverlay = true;
 let lastSlow = "off";
-let testHooks = false;
+let testHooks = false, settledFramesOnly = false;
 // ---- Paged native (Manifest v4) ---------------------------------------------------------
 // The `pagedNative` init option asks for single views on the GPU page pool. It takes effect
 // only where the capability probe verified the pool (`capabilities.pagedNative`); elsewhere
@@ -626,6 +626,9 @@ function requestDraw() {
 function drawFrame(epoch, requested) {
   const uploadWork = uploadMs;
   uploadMs = frameUploads = 0;
+  // The full-resolution mosaic oracle samples after commit. Keep frame
+  // opportunities for upload backpressure without queuing partial redraws.
+  if (settledFramesOnly && current.active && nativeMode) return;
   if (frameCleared) {
     display.unpaint();
     if (gl) {
@@ -1779,6 +1782,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "init") {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
+    settledFramesOnly = testHooks && msg.settledFramesOnly === true;
     setPagedOption(msg.pagedNative);
     gpuExprOption = msg.gpuExpr !== false;
     try {
