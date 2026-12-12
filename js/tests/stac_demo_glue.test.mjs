@@ -191,12 +191,12 @@ function stacFetch() {
   return { calls, fetchImpl };
 }
 
-const GLOBALS = ["document", "window", "ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame", "fetch", "__rgGlue"];
+const GLOBALS = ["document", "window", "location", "ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame", "fetch", "__rgGlue"];
 let saved = null;
 let page = null;
 
 /** Boot the real page script against fresh fakes. */
-async function mount() {
+async function mount(search = "") {
   saved = Object.fromEntries(GLOBALS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const dom = buildDom();
   const frames = [];
@@ -210,6 +210,7 @@ async function mount() {
       removeEventListener() {},
     },
     window: { addEventListener() {} },
+    location: { search },
     ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: (cb) => frames.push(cb),
     cancelAnimationFrame: (id) => { frames[id - 1] = null; },
@@ -540,5 +541,38 @@ describe("stac-mosaic.html glue (real page script)", () => {
     const texts = p.overlayTexts();
     assert.ok(texts.length > 5 && texts.length <= 81, `${texts.length} labels drawn`);
     assert.match(texts.at(-1), /more tile labels hidden/);
+  });
+
+  test("single viewport moves the painted canvas and refills exposed edges", async (t) => {
+    const p = await mount("?frames=single");
+    p.net.calls[0].respond(TAHOE_ITEMS);
+    await flush();
+    assert.equal(p.worker.of("init")[0].singleViewport, true);
+    const bounds = p.worker.renders()[0].bounds;
+    const painted = (bounds) => p.worker.emit({ type: "manifestLabels", bounds, labels: [] });
+    painted(bounds);
+    const canvas = p.$("mapCanvas");
+    const wrap = p.$("mapWrap");
+    const cameras = () => p.worker.of("camera");
+    const before = cameras().length;
+    t.mock.method(globalThis, "setTimeout", () => 0);
+    wrap.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 600, clientY: 300 });
+    const drag = (clientX) => {
+      wrap.dispatch("pointermove", { pointerId: 1, clientX, clientY: 300 });
+      p.frame();
+    };
+    drag(536);
+    assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)");
+    drag(472);
+    assert.equal(canvas.style.transform, "translate(-12.5%, 0%) scale(1, 1)");
+    assert.equal(cameras().length, before);
+    drag(344);
+    assert.equal(cameras().length, before + 1);
+    const refill = cameras().at(-1).bounds;
+    drag(280);
+    painted(refill);
+    assert.equal(canvas.style.transform, "translate(-6.25%, 0%) scale(1, 1)");
+    painted(cameras().at(-1).bounds);
+    assert.equal(canvas.style.transform, "");
   });
 });

@@ -76,6 +76,7 @@ let uBackXfLoc = null;
 let uHasFrontLoc = null;
 let uBackOnlyLoc = null;
 
+let singleViewport = false, presentedBounds = null;
 let curBounds = null;   // active camera [minX, minY, maxX, maxY]
 let ctx2d = null;
 
@@ -561,6 +562,7 @@ function uploadBudgetSpent(paced) {
   return capabilities.tested && frameUploads > 0 && uploadMs + stripMs >= budget;
 }
 function resetFrames() {
+  presentedBounds = null;
   clock.reset(); // also cancels a pending pan-cache settle
   repaintDue = false;
   governor = initialQuality();
@@ -630,6 +632,7 @@ function drawFrame(epoch, requested) {
   // opportunities for upload backpressure without queuing partial redraws.
   if (settledFramesOnly && current.active && nativeMode) return;
   if (frameCleared) {
+    presentedBounds = null;
     display.unpaint();
     if (gl) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -650,6 +653,14 @@ function drawFrame(epoch, requested) {
   // drawing buffer is preserved, so the last frame stays on screen; the
   // installer requests a frame when it completes.
   if (native.installing) return;
+  // Upload pacing still runs every frame in requestDraw's finally. Coalesce
+  // intermediate paints only. A new camera, first data and Done draw immediately.
+  if (current.active && current.viewed && current.paintedData &&
+      !repaintDue && presentedBounds?.every((v, i) => v === curBounds[i]) &&
+      performance.now() - clock.lastStart < 50) {
+    requestDraw();
+    return;
+  }
   pollGpuTime();
   sizeNative();
   if (governor.changed) {
@@ -670,6 +681,9 @@ function drawFrame(epoch, requested) {
     display.unpaint();
     frame = drawNative({ exact, repaint });
     display.presented({ painted, camera: curBounds });
+    if (current.viewed && frame.kind !== "lost" && current.hasSamples) {
+      current.paintedData = true;
+    }
   } finally {
     if (query) {
       gl.endQuery(timerExt.TIME_ELAPSED_EXT);
@@ -694,9 +708,16 @@ function drawFrame(epoch, requested) {
   });
   clock.lastStart = start;
   if (clock.takePan()) previewMs = lastDrawMs;
-  if (clock.takeLabels(start)) {
+  // A composited preview must follow the camera actually drawn, including
+  // intermediate frames during streaming. Do not wait for the label timer.
+  const moved = frame.kind !== "lost" &&
+    !presentedBounds?.every((v, i) => v === curBounds[i]);
+  if (frame.kind !== "lost") presentedBounds = curBounds;
+  if (clock.takeLabels(start) || (singleViewport && moved)) {
     display.labelsPainted = painted;
-    self.postMessage({ type: "manifestLabels", labels: painted ? frame.labels : [] });
+    const message = { type: "manifestLabels", labels: painted ? frame.labels : [] };
+    if (singleViewport && frame.kind !== "lost") message.bounds = curBounds;
+    self.postMessage(message);
   } else if (!flashing && meshOverlay) {
     clock.deferLabels(start, () => { if (generation === epoch) requestDraw(); });
   }
@@ -1782,6 +1803,7 @@ self.onmessage = async (ev) => {
   if (msg.type === "init") {
     canvas = msg.canvas;
     testHooks = !!msg.testHooks;
+    singleViewport = msg.singleViewport === true;
     settledFramesOnly = testHooks && msg.settledFramesOnly === true;
     setPagedOption(msg.pagedNative);
     gpuExprOption = msg.gpuExpr !== false;
@@ -2189,7 +2211,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     try {
       if (!native) {
         setRenderer(relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true, pagedNative: pagedActive(), privateUnpack: true }));
+          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: !singleViewport, pagedNative: pagedActive(), privateUnpack: true }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
         dropAllTiles("new renderer", { renderer: false });
       }
@@ -2399,6 +2421,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     requestDraw();
   }
   function finishNativeUpload(queryId) {
+    run.hasSamples = true;
     fragsEmitted++;
     const now = performance.now();
     firstEmitMs ??= now - t0;

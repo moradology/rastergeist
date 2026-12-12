@@ -125,7 +125,7 @@ const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.ti
  * work budget, rg_ingest_bytes) advance the clock, simulating expensive decoding;
  * `serve(start, end, signal)` may replace the default 206 response.
  */
-async function worker(t, { heavyMs = 0, serve } = {}) {
+async function worker(t, { heavyMs = 0, serve, singleViewport = false } = {}) {
   const g = gpu(), events = [], frames = new Map();
   let serial = 0;
   const scope = { location: base, postMessage: (e) => events.push(structuredClone(e)) };
@@ -190,7 +190,7 @@ async function worker(t, { heavyMs = 0, serve } = {}) {
     for (const fn of copy) fn(g.now);
   };
   const count = (type) => events.filter((e) => e.type === type).length;
-  await send({ type: "init", canvas, deviceProfile: { deviceMemory: 8 }, testHooks: true });
+  await send({ type: "init", canvas, singleViewport, deviceProfile: { deviceMemory: 8 }, testHooks: true });
   return { g, events, frames, send, frame, count };
 }
 
@@ -376,4 +376,39 @@ test("nativeStyle is always answered, and a patches fallback owns the mode", asy
   assert.deepEqual(acks(), [[1, false, undefined], [2, true, 1], [3, false, 2]]);
   assert.deepEqual(h.events.filter((e) => e.type === "mode"), [{ type: "mode", mode: "patches", viewportId: 2 }]);
   assert.equal(h.count("fallback"), 1);
+});
+
+test("streaming paints are grouped by default while servicing the upload gate", async (t) => {
+  const h = await worker(t);
+  h.g.uploadCost = 2;
+  const draws = t.mock.method(NativeRenderer.prototype, "draw");
+  await h.send({ ...query, slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000 });
+  let ticks = 0;
+  while (ticks++ < 500 && !h.count("done")) { await flush(); h.frame(8); }
+  const done = h.events.find(m => m.type === "done");
+  assert.ok(done);
+  assert.equal(h.count("paceWatchdog"), 0);
+  assert.equal(h.count("renderError"), 0);
+  assert.ok(draws.mock.callCount() > 0 && draws.mock.callCount() < done.proof.strips);
+});
+
+test("single viewport batches streaming paints, skips pan cache, and reports painted bounds", async (t) => {
+  const h = await worker(t, { singleViewport: true });
+  h.g.uploadCost = 2;
+  const draws = t.mock.method(NativeRenderer.prototype, "draw");
+  await h.send({ ...query, slowMo: "paced", coldReload: true, paceWatchdogMs: 60_000 });
+  let ticks = 0;
+  while (ticks++ < 500 && !h.count("done")) { await flush(); h.frame(8); }
+  const done = h.events.find(m => m.type === "done");
+  assert.ok(done);
+  assert.equal(done.proof.panCacheBytes, 0);
+  assert.equal(h.count("paceWatchdog"), 0);
+  assert.equal(h.count("renderError"), 0);
+  assert.ok(draws.mock.callCount() > 0 && draws.mock.callCount() < done.proof.strips);
+  for (const shift of [1, 2]) {
+    const next = bounds.map((v, i) => i % 2 ? v : v + shift);
+    await h.send({ type: "camera", bounds: next });
+    h.frame(8);
+    assert.deepEqual(h.events.findLast(m => m.type === "manifestLabels").bounds, next);
+  }
 });

@@ -653,6 +653,7 @@ export class RastergeistClient {
     if (opts.pagedNative !== undefined) this._pagedNative = opts.pagedNative;
     const init = { type: "init", canvas: offscreen, testHooks: this._testHooks };
     Object.assign(init,this._decodeBridge.options);
+    if (opts.singleViewport) init.singleViewport = true;
     init.pagedNative = this._pagedNative;
     if (opts.gpuExpr !== undefined) this._gpuExpr = opts.gpuExpr;
     if (!this._gpuExpr) init.gpuExpr = false;

@@ -414,6 +414,8 @@ export interface PagedNativeOptions {
 export interface InitOptions {
   /** Allow up to 512 MiB of GPU residency on desktop for large mosaics. */
   largeDesktopMosaic?: boolean;
+  /** Use the preserved native drawable for camera previews instead of the pan ring. */
+  singleViewport?: boolean;
   testHooks?: boolean;
   pagedNative?: boolean | PagedNativeOptions;
   /** Evaluate eligible expressions over native band textures. Defaults to true after a successful WebGL2 probe. */
@@ -606,7 +608,7 @@ export interface ErrorMessage { type: "error"; message: string; error?: unknown;
  */
 export interface RenderErrorMessage { type: "renderError"; message: string; generation: number; }
 export interface TileLabel { key: string; x: number; y: number; rows: number; h: number; [key: string]: unknown; }
-export interface ManifestLabelsMessage { type: "manifestLabels"; labels: TileLabel[]; }
+export interface ManifestLabelsMessage { type: "manifestLabels"; labels: TileLabel[]; bounds?: Bounds3857; }
 export interface StyledMessage {
   type: "nativeStyled";
   /** The worker's native query carries the style; `styled` never fires for a refused one. */
