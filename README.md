@@ -44,6 +44,12 @@ The map opens on a 10 m ArcticDEM crop from Svalbard. Select **Net 0.2 Mbps**, o
 
 Pan/zoom with `panCamera` / `zoomCameraAt`, push the instant camera via `setCamera(...)`, and debounce refetches with `scheduleRender(() => opts)`.
 
+## Revisiting an area
+
+Browser sessions keep up to 16 MiB of compressed block data in memory, shared with optional predictive prefetch. With the default `prefetch: "off"`, a return visit can still decode and draw a retained COG block without another HTTP request. Prediction controls whether the browser requests data ahead of the viewport. A cache hit can still require rendering.
+
+Only complete, successfully received blocks qualify. Eviction, a new session, a changed source revision or `coldReload` can require another read. Change `sourceRevision` when replacing content at the same URL. Paced playback, requester-pays URLs, `noStore`, source-level `prefetch: false`, Zarr and browser-native JPEG bypass foreground compressed retention. The decoded and GPU caches have separate lifetimes.
+
 ## MapLibre GL JS Custom Layer
 
 `rastergeist/maplibre` (`js/maplibre/rastergeist-layer.js`, types in `rastergeist-layer.d.ts`) is a MapLibre GL JS

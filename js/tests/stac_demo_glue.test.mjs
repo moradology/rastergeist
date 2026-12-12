@@ -299,6 +299,31 @@ describe("stac-mosaic.html glue (real page script)", () => {
     assert.equal(p.$("mTime").textContent, "12 / 80 ms");
   });
 
+  test("completed truncated discovery serves nested zooms until an explicit query or reset", async () => {
+    const p = await mount();
+    // A full page is truncated. A narrow zoom would normally request a different search rectangle.
+    const items = Array.from({ length: 100 }, (_, i) => item("T" + i, TAHOE_BOX, 1));
+    p.net.calls[0].respond(items);
+    await flush();
+    assert.equal(p.net.calls.length, 1);
+    const before = p.client.lastRenderOpts.bounds;
+    const stats = { httpBlockFetches: 1, bytesBlocks: 1234, blocksFetched: 2, unitsEmitted: 2 };
+    p.worker.emit({ type: "done", viewportId: p.client.renderId, stats, firstEmitMs: 12, elapsedMs: 80 });
+    p.$("zoomIn").dispatch("click");
+    p.frame();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await flush();
+    assert.notDeepEqual(p.client.lastRenderOpts.bounds, before);
+    assert.equal(p.net.calls.length, 1);
+    p.$("queryBtn").dispatch("click");
+    assert.equal(p.net.calls.length, 2);
+    p.net.calls[1].respond(items);
+    await flush();
+    p.$("resetBtn").dispatch("click");
+    assert.equal(p.net.calls.length, 3);
+    assert.deepEqual(p.net.calls[2].body.bbox, p.net.calls[0].body.bbox);
+  });
+
   test("sticky holds the cleaner scene below across two pans and Re-rank applies the sort locally", async () => {
     const p = await boot();
     const status = p.$("stackStatus"), button = p.$("rerankBtn"), list = p.$("sceneList");

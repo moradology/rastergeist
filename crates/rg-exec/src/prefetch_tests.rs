@@ -382,17 +382,8 @@ fn idle_forecast_orders_compressed_and_decoded_warm_by_touch_then_key() {
     }
 }
 
-#[test]
-fn zstd_planning_reads_header_from_the_existing_producer() {
-    let frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 129, 0, 0][..], &[91; 16]].concat();
-    let mut e = engine();
-    let b = block(0, frame.len() as u32);
-    index(&mut e, 4, 1, b.len, Compression::Zstd);
-    let id = issued(&mut e, &[b]);
-    e.response_begin(id, &response(b.offset, b.len as usize, "v1"))
-        .unwrap();
-    e.ingest_bytes(id, &frame[..3]).unwrap();
-    let q = e.submit_composite(
+fn submit_zstd_median(e: &mut Engine) -> QueryId {
+    e.submit_composite(
         vec![MosaicScene {
             inputs: vec![InputBinding::fixed(SOURCE, 0, 0)],
             bounds: None,
@@ -407,7 +398,46 @@ fn zstd_planning_reads_header_from_the_existing_producer() {
         true,
         false,
         None,
+    )
+}
+
+#[test]
+fn idle_foreground_copy_supplies_both_zstd_header_and_median_pixels() {
+    let frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 129, 0, 0][..], &[91; 16]].concat();
+    let mut e = Engine::new(Config {
+        demotion_tee: true,
+        retain_warm: false,
+        ..Config::default()
+    });
+    index(&mut e, 4, 1, frame.len() as u32, Compression::Zstd);
+    let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+    let first = drain(&mut e, q, |e, id, offset, len| {
+        assert_eq!(len as usize, frame.len());
+        e.response_begin(id, &response(offset, frame.len(), "v1"))
+            .unwrap();
+        e.ingest_bytes(id, &frame).unwrap();
+        e.fetch_end(id, Ok(()));
+    });
+    assert_eq!(first, vec![91.; 16]);
+    assert!(!e.blocks.contains_key(&block(0, frame.len() as u32).key));
+    let q = submit_zstd_median(&mut e);
+    assert_eq!(
+        drain(&mut e, q, |_, _, _, _| panic!("refetched Zstd bytes")),
+        first
     );
+}
+
+#[test]
+fn zstd_planning_reads_header_from_the_existing_producer() {
+    let frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 129, 0, 0][..], &[91; 16]].concat();
+    let mut e = engine();
+    let b = block(0, frame.len() as u32);
+    index(&mut e, 4, 1, b.len, Compression::Zstd);
+    let id = issued(&mut e, &[b]);
+    e.response_begin(id, &response(b.offset, b.len as usize, "v1"))
+        .unwrap();
+    e.ingest_bytes(id, &frame[..3]).unwrap();
+    let q = submit_zstd_median(&mut e);
     for _ in 0..40 {
         if !e.fetch_is_speculative(id) {
             break;
@@ -598,8 +628,11 @@ fn tee_replay_is_pinned_until_cancel_and_can_restart_from_offset_zero() {
 
     let _ = submit(&mut e, Rect::new(0, 0, 4, 4));
     for _ in 0..100 {
-        if e.prefetch.store.entries[&b.key]
-            .replay
+        if e.prefetch
+            .store
+            .replays
+            .get(&b.key)
+            .copied()
             .is_some_and(|(_, offset)| offset > 0)
         {
             break;
@@ -609,13 +642,17 @@ fn tee_replay_is_pinned_until_cancel_and_can_restart_from_offset_zero() {
             Action::Yield | Action::Idle
         ));
     }
-    let (_, offset) = e.prefetch.store.entries[&b.key]
-        .replay
+    let (_, offset) = e
+        .prefetch
+        .store
+        .replays
+        .get(&b.key)
+        .copied()
         .expect("partial replay");
     assert!((1..16).contains(&offset));
     assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), None);
     e.cancel_active();
-    assert!(e.prefetch.store.entries[&b.key].replay.is_none());
+    assert!(!e.prefetch.store.replays.contains_key(&b.key));
     assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), Some(b.key));
     e.set_forecast(Some(moving()));
     let q = submit(&mut e, Rect::new(0, 0, 4, 4));
@@ -654,6 +691,7 @@ fn tee_invalidates_completed_bytes_on_changed_foreground_validator() {
 #[test]
 fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
     let mut e = tee_engine();
+    e.set_prefetch(PrefetchPolicy::default());
     let (q, id) = demand_share(&mut e, 0);
     let a = block(0, 16);
     e.response_begin(id, &response(a.offset, 16, "v1")).unwrap();
@@ -675,7 +713,7 @@ fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
         }
     }
     let (id, off, len) = inflight.expect("overlapping foreground GET");
-    assert!(e.prefetch.store.entries[&a.key].replay.is_some());
+    assert!(e.prefetch.store.replays.contains_key(&a.key));
     assert_eq!(off, block(1, 16).offset);
     e.response_begin(id, &response(off, len as usize, "v2"))
         .unwrap();
@@ -690,6 +728,7 @@ fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
 fn demotion_tee_replays_local_and_worker_owned_bodies_without_a_second_get() {
     for workers in [0, 1] {
         let mut e = tee_engine();
+        e.set_prefetch(PrefetchPolicy::default());
         e.set_decode_pool(workers, 3 << 20, 64, 1, 2).unwrap();
         let b = block(0, 16);
         let mut gets = 0;
@@ -765,4 +804,249 @@ fn demotion_tee_replays_local_and_worker_owned_bodies_without_a_second_get() {
         }
         assert_eq!(gets, 1);
     }
+}
+
+#[test]
+fn tee_keeps_replayed_bytes_across_a_scan_and_adapts_to_new_demand() {
+    let mut e = tee_engine();
+    e.set_prefetch(PrefetchPolicy::default());
+    let mut gets = vec![];
+    for tile in [0, 0, 1, 0, 1, 1, 1, 1] {
+        let x = tile * 4;
+        let q = submit(&mut e, Rect::new(x, 0, x + 4, 4));
+        let pixels = drain(&mut e, q, |e, id, offset, len| {
+            gets.push(tile);
+            assert_eq!(offset, block(tile, 16).offset);
+            assert_eq!(len, 16);
+            e.response_begin(id, &response(offset, 16, "v1")).unwrap();
+            e.ingest_bytes(id, &[tile as u8; 16]).unwrap();
+            e.fetch_end(id, Ok(()));
+        });
+        assert_eq!(pixels, vec![tile as f32; 16]);
+        assert_eq!(e.prefetch.store.reserved, 16);
+    }
+    assert_eq!(gets, [0, 1, 1, 1]);
+    assert!(e.prefetch.store.entries.contains_key(&block(1, 16).key));
+}
+
+#[test]
+fn tee_history_expires_and_forgets_source_revisions() {
+    let mut e = tee_engine();
+    let key = block(0, 16).key;
+    let other = BlockKey {
+        source: SourceId(8),
+        ..key
+    };
+    let history = &mut e.prefetch.store.demand;
+    history.miss(key, 1);
+    for i in 0..10 {
+        history.miss(
+            BlockKey {
+                block_idx: i,
+                ..other
+            },
+            1,
+        );
+    }
+    assert_eq!(history.frequency(&key), 0);
+    history.miss(key, 1);
+    assert_eq!(history.frequency(&key), 1);
+    e.invalidate_stale_tees(SOURCE);
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 0);
+    assert_eq!(
+        e.prefetch.store.demand.frequency(&BlockKey {
+            block_idx: 2,
+            ..other
+        }),
+        1
+    );
+}
+
+#[test]
+fn tee_admission_checks_total_evictable_bytes_before_selecting_a_victim() {
+    let mut store = compressed::CompressedStore::default();
+    let mut e = tee_engine();
+    let id = e.alloc_fetch_id();
+    let a = block(0, 16);
+    let b = block(1, 16);
+    let incoming = block(2, 24);
+    for entry in [a, b] {
+        store.reserve(entry, id, CompressedOrigin::Tee, 0., 0., 0);
+        store.entries.get_mut(&entry.key).unwrap().producer = None;
+        store.demand.miss(entry.key, 2);
+    }
+    store.demand.replay(a.key, 2);
+    store.demand.miss(incoming.key, 2);
+    assert_eq!(store.tee_victim(incoming.key, 24), None);
+    assert_eq!(store.tee_victim(incoming.key, 16), Some(b.key));
+    store.replays.insert(b.key, (1, 0));
+    assert_eq!(store.tee_victim(incoming.key, 16), None);
+}
+
+fn tee_trace(slots: u32, path: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut e = Engine::new(Config {
+        demotion_tee: true,
+        retain_warm: false,
+        compressed_bytes: slots as usize * 16,
+        ..Config::default()
+    });
+    index(&mut e, 4, 128, 16, Compression::None);
+    let mut gets = vec![];
+    for tile in path {
+        let x = tile * 4;
+        let q = submit(&mut e, Rect::new(x, 0, x + 4, 4));
+        let pixels = drain(&mut e, q, |e, id, offset, len| {
+            gets.push(tile);
+            assert_eq!(offset, block(tile, 16).offset);
+            assert_eq!(len, 16);
+            e.response_begin(id, &response(offset, 16, "v1")).unwrap();
+            e.ingest_bytes(id, &[tile as u8; 16]).unwrap();
+            e.fetch_end(id, Ok(()));
+        });
+        assert_eq!(pixels, vec![tile as f32; 16]);
+        assert!(e.prefetch.store.reserved <= u64::from(slots) * 16);
+    }
+    assert_eq!(e.prefetch_stats().issued_bytes, 0);
+    gets
+}
+
+#[test]
+fn tee_replaces_a_warm_loop_in_one_pass() {
+    for slots in [2, 4, 8] {
+        let path = (0..3).flat_map(|group| {
+            (group * slots..(group + 1) * slots)
+                .cycle()
+                .take(slots as usize * 4)
+        });
+        assert_eq!(tee_trace(slots, path), (0..3 * slots).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn tee_fits_a_returning_loop_after_a_scan_within_lru_cost() {
+    for slots in [2, 4, 8] {
+        let warm = (0..slots).cycle().take(slots as usize * 4);
+        let path = warm.clone().chain(slots..3 * slots).chain(warm);
+        // LRU fills once, reads two capacities of scan, then fills once more.
+        assert!(tee_trace(slots, path).len() <= 4 * slots as usize);
+    }
+}
+
+#[test]
+fn tee_cycle_one_over_capacity_only_refetches_one_tile_after_training() {
+    let path = (0..5).cycle().take(25);
+    assert_eq!(tee_trace(4, path), [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 4, 4, 4]);
+}
+
+#[test]
+fn decoded_hits_touch_a_tee_once_per_query_and_opt_out_forgets_it() {
+    let mut e = tee_engine();
+    e.cfg.retain_warm = true;
+    e.set_prefetch(PrefetchPolicy::default());
+    let key = block(0, 16).key;
+    let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+    drain(&mut e, q, |e, id, offset, _| {
+        e.response_begin(id, &response(offset, 16, "v1")).unwrap();
+        e.ingest_bytes(id, &[15; 16]).unwrap();
+        e.fetch_end(id, Ok(()));
+    });
+    assert!(e.blocks.contains_key(&key));
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 1);
+    let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+    let pixels = drain(&mut e, q, |_, _, _, _| panic!("unexpected fetch"));
+    assert_eq!(pixels, vec![15.; 16]);
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 2);
+    e.prefetch.store.touch_tee(key, q, e.tick);
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 2);
+    e.set_prefetch(PrefetchPolicy {
+        source_opt_out: [SOURCE].into(),
+        ..Default::default()
+    });
+    assert_eq!(e.prefetch.store.demand.frequency(&key), 0);
+    assert_eq!(e.prefetch_stats().issued_bytes, 0);
+}
+
+#[test]
+fn tee_history_caps_once_when_residents_shrink_during_a_hit_streak() {
+    let mut history = compressed::DemandHistory::default();
+    let key = block(0, 16).key;
+    history.miss(key, 4);
+    for _ in 0..5 {
+        history.replay(key, 4);
+    }
+    assert_eq!(history.frequency(&key), 6);
+    // The threshold drops from eight to four while crossing neither exactly.
+    history.replay(key, 2);
+    assert_eq!(history.frequency(&key), 1);
+    history.replay(key, 8);
+    assert_eq!(history.frequency(&key), 1);
+    history.miss(block(1, 16).key, 8);
+    history.replay(key, 8);
+    assert_eq!(history.frequency(&key), 2);
+    history.replay(key, 1);
+    assert_eq!(history.frequency(&key), 1);
+    history.forget(SOURCE);
+    history.replay(key, 2);
+    assert_eq!(history.frequency(&key), 1);
+}
+
+#[test]
+fn tee_tracks_drifting_clusters_and_overlapping_scans() {
+    let clusters = (0..12).flat_map(|i| {
+        let base = i * 3;
+        (0..3).flat_map(move |j| {
+            let noise = 40 + i * 6 + j * 2;
+            [base, base + 1, base + 2, base + 3, noise, noise + 1]
+        })
+    });
+    let bookmarks = (0..75).flat_map(|i| {
+        let left = if i % 3 == 0 { 16 + i / 3 } else { 2 * (i % 4) };
+        [left, left + 1]
+    });
+    for path in [clusters.collect::<Vec<_>>(), bookmarks.collect()] {
+        let mut lru = Vec::new();
+        let mut misses = 0;
+        for &key in &path {
+            if let Some(i) = lru.iter().position(|&k| k == key) {
+                lru.remove(i);
+            } else {
+                misses += 1;
+                if lru.len() == 8 {
+                    lru.remove(0);
+                }
+            }
+            lru.push(key);
+        }
+        let gets = tee_trace(8, path).len();
+        assert!(gets <= misses + 8, "{gets} GETs versus {misses} LRU misses");
+    }
+}
+
+#[test]
+fn tee_reversing_scan_keeps_the_recent_end_of_each_pass() {
+    for slots in [4, 8, 16] {
+        let len = 3 * slots;
+        let sweep = (0..len).chain((0..len).rev());
+        let gets = tee_trace(slots, sweep.clone().chain(sweep));
+        assert!(gets.len() <= (4 * len - 3 * slots) as usize);
+    }
+}
+
+#[test]
+fn overlapping_replay_is_one_visit_until_other_blocks_intervene() {
+    let mut history = compressed::DemandHistory::default();
+    let key = |n| block(n, 16).key;
+    for n in 0..4 {
+        history.miss(key(n), 4);
+    }
+    // Pan across overlapping strips [2, 3] and [3, 4].
+    history.replay(key(2), 4);
+    history.replay(key(3), 4);
+    history.replay(key(3), 4);
+    assert_eq!(history.frequency(&key(3)), 1);
+    for n in 4..7 {
+        history.miss(key(n), 4);
+    }
+    history.replay(key(3), 4);
+    assert_eq!(history.frequency(&key(3)), 2);
 }

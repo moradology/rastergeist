@@ -136,7 +136,7 @@ pub struct Config {
     pub key_first: bool,
     /// Separate ceiling for retained and in-flight compressed block data.
     pub compressed_bytes: usize,
-    /// Retain foreground block bytes during active forecasts for local re-decode.
+    /// Retain complete foreground blocks for local re-decode independently of prediction.
     pub demotion_tee: bool,
     /// Hard memory ceiling for decoded block storage + active fragments (bytes).
     pub arena_bytes: usize,

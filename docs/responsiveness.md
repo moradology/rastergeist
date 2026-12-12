@@ -351,3 +351,85 @@ cargo build --release --target wasm32-unknown-unknown -p rg-wasm
 node js/tests/bench_mosaic_first_paint.mjs            # add --reference old.wasm to compare
 RG_TYPESCRIPT=<path to a typescript package> node --test js/tests/stac_catalog.test.mjs   # exact tsc parity
 ```
+
+## Measuring MapLibre raster coverage
+
+Build with `./scripts/build-pages.sh`. With Playwright and Chromium installed,
+run `node js/tests/nlcd_bench.mjs` from the repository root. Set `RG_DIST` to
+compare an older built bundle with the same camera path. This opt-in benchmark
+reads the public NLCD 2024 COG over the network.
+
+The test uses the MapLibre camera harness and the real worker and WebGL2 layer.
+It reads alpha from a transparent 1024 × 640 canvas each frame. Pixel readback
+synchronizes the GPU and adds overhead. These timings exclude the basemap and
+page startup. Nonzero alpha includes coarse overview coverage. The chosen
+inland views should have data everywhere.
+
+Each JSON line describes a camera step. For jumps, `frames` records changes
+as [elapsed milliseconds, percent covered] rounded to 0.1 percentage points.
+`ms` ends after worker completion and upload drain. Compare `sha256` between
+builds on the same GPU to check final pixels. For 1.2 second drags, `min` and
+`mean` measure coverage during motion, and `settle` measures the wait after
+motion stops. `requests` counts browser requests including superseded work.
+`repeats` counts identical Range headers across the run. Use `ranges` to
+check partial overlaps too.
+
+### NLCD results on macOS with Chromium and Metal
+
+Six runs per build compared 10a6a0b with the HTTP cache change. Three runs
+per build also recorded hashes for nine stationary views. All matched across
+builds. Live network latency varies, so these medians are reference measurements.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Cold coverage rounded to 100% | 1,394 ms | 842 ms |
+| Cold completion, 13 GETs and 2,253,795 bytes | 2,290 ms | 1,185 ms |
+| Three-degree pan completion, 3 GETs | 437 ms | 248 ms |
+| Zoom from 6.31 to 8.8 completion, 6 GETs | 842 ms | 466 ms |
+
+In a separate camera timing comparison the cached nine-degree sweep submitted
+4 plans at 350 ms, 11 at 120 ms and 19 at 65 ms. Minimum coverage rose from
+78.5% to 95.3% to 97.8% or better in two trials per setting. All three used
+zero GETs. The 65 ms path trades more worker planning for better coverage.
+It applies only after a fast zero-GET plan with no pending uploads, using
+default timing. A long jump or fast drag into uncached territory can still
+show gaps until new data arrives.
+
+## Testing cache pressure and STAC revisits
+
+Run `cargo test -p rg-sim --lib demand_pressure -- --nocapture` for the
+deterministic comparison. Each trace has its own byte ceiling, holds the
+decoded arena fixed and disables prediction. The simulator supplies real
+Deflate blocks, checks every repeated tile against the first decoded bytes,
+and reports physical GETs including any coalescing. These network cost
+measurements exclude browser rendering time.
+
+Compared with the demand cache at a4001c3, the admission policy reduced
+requests from 2,056 to 1,867 across 33 traces. Transfer fell from 17,636,450
+to 16,077,880 bytes (8.8%). The first 27 traces guided development. On six
+further traces, requests fell from 350 to 335 and bytes from 3,281,200 to
+3,166,358. Three routes across the full suite transferred more data.
+Stops added one GET, pages added three, and valley transferred one extra
+block in the same 35 GETs.
+
+The policy keeps at most 4,096 demand observations. Under pressure, an
+overlapping viewport can refresh a recent block without counting it as
+another independent use. Quick refetches and reversals temporarily favor
+recent use. The history costs memory and lookup time, and admission still
+checks that enough victims can be removed before discarding any.
+
+For a live test, start `node js/demo/server.mjs` and run
+`node js/tests/stac_revisit_bench.mjs` with Playwright Chromium installed.
+Pass the server origin as the first argument for a different port. The
+benchmark counts STAC POSTs and raster range requests across a cold Tahoe
+view, one zoom into finer imagery and three visits back to loaded views.
+New detail can need new blocks. The demo reuses a successfully discovered
+parent viewport for nested zooms while its catalog entry remains valid.
+Query and Reset explicitly refresh discovery. They can reuse unchanged
+imagery. This does not guarantee complete discovery of every scene under
+a narrower search after a truncated result.
+
+The STAC demo uses a 64 MiB decoded arena ceiling for its default eight-scene
+stack. The competition used identical budgets across entries. All retention
+is bounded, and eviction, source changes or a page reload can require more
+network reads.

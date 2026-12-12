@@ -158,7 +158,7 @@ const creditWaiters = new Map();
 const readerPriority = new ReaderPriority();
 let prefetchPolicy = { enabled: false, throttledCeiling: false };
 let runAllowsPrefetch = false, prefetchEnabled = false;
-let prefetchSources = null;
+let prefetchSources = null, hadSourceOptOut = false;
 let forecastTimer = null, lastSampleMs = -Infinity;
 
 function stopForecast() {
@@ -169,28 +169,29 @@ function stopForecast() {
 function applyPrefetchPolicy() {
   let enabled = prefetchPolicy.enabled && runAllowsPrefetch;
   let sourceOptOut = [];
-  if (enabled && prefetchSources) {
-    const {ids, inputs, urls} = prefetchSources;
-    // Save the opt-outs for policy changes while this render is current.
-    // With the default policy, the foreground path never parses billing URLs.
+  if (prefetchSources) {
+    const {ids, inputs, urls, noStore} = prefetchSources;
+    // These source exclusions also apply to foreground compressed copies,
+    // including when predictive fetching is off.
     if (!prefetchSources.optOut) {
-      const blocked = new Set(ids.filter((_, i) => inputs?.[i]?.prefetch === false || requesterPays(urls[i])));
+      const blocked = new Set(ids.filter((_, i) => noStore || inputs?.[i]?.prefetch === false || requesterPays(urls[i])));
       prefetchSources.optOut = [...blocked];
       // Several band bindings may share one physical source.
       prefetchSources.allBlocked = ids.every(id => blocked.has(id));
     }
     sourceOptOut = prefetchSources.optOut;
-    enabled = !prefetchSources.allBlocked;
+    enabled = enabled && !prefetchSources.allBlocked;
   }
   if (!enabled) {
     stopForecast();
-    if (!prefetchEnabled) return false;
+    if (!prefetchEnabled && !hadSourceOptOut && !sourceOptOut.length) return false;
   } else {
     // A submit can follow a long idle period without a new camera message.
     // Expire old reservations before admission can count them as hits.
     abi?.setClockMs(performance.now());
   }
   abi?.setPrefetch({ ...prefetchPolicy, sourceOptOut, enabled });
+  hadSourceOptOut = sourceOptOut.length > 0;
   prefetchEnabled = enabled;
   refreshReaders();
   return true;
@@ -2048,6 +2049,22 @@ function failFetch(fetchId, reason) {
 
 // Revisions and distinct source URLs can share a browser connection pool.
 const originProto = new Map();
+
+// Chromium can serialize concurrent ranges through one HTTP cache entry.
+// Only bypass it after this exact URL returned a range that cannot be reused
+// without contacting the origin. Keep engine retention independent of fetch().
+const bypassRangeCache = new Set();
+function observeRangeCache(url, response) {
+  if (response.status !== 206) return;
+  const control = response.headers.get("Cache-Control") ?? "";
+  if (/(?:^|,)\s*(?:no-store|no-cache)\s*(?:,|$)/i.test(control)) {
+    bypassRangeCache.add(url);
+    if (bypassRangeCache.size > 256) bypassRangeCache.delete(bypassRangeCache.values().next().value);
+  } else {
+    bypassRangeCache.delete(url);
+  }
+}
+
 function originOf(url) {
   try { return new URL(url, self.location.href).origin; } catch { return ""; }
 }
@@ -2164,7 +2181,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   abi.setDrainingEnabled(slowMo === "off");
   const srcIds = sources.map((url, i) => resolveSource(url, inputs?.[i].revision ?? msg.sourceRevision));
   runAllowsPrefetch = slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
-  prefetchSources = { ids: srcIds, inputs, urls: sources };
+  prefetchSources = { ids: srcIds, inputs, urls: sources, noStore: msg.noStore };
   applyPrefetchPolicy();
   const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
   if (nativeMode) {
@@ -2719,7 +2736,8 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     }
     const measure = slowMo === "off" && !(throttleMbps > 0);
     if (rec.code === POLL.decodeFetch) {
-      decodePool.dispatch(rec,{url:abi.sourceUrl(rec.source),noStore:cold || msg.noStore,measure,...fetchTimeouts});
+      const url = abi.sourceUrl(rec.source);
+      decodePool.dispatch(rec,{url,noStore:cold || msg.noStore || bypassRangeCache.has(url),measure,...fetchTimeouts});
     } else void startFetch(rec.fetchId, rec.source, rec.offset, rec.len, cold || msg.noStore, measure, rec.class);
   }
 
@@ -2855,6 +2873,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
     href.hash = "";
     const started = performance.now();
     const head = len === 0n;
+    if (!head && bypassRangeCache.has(url)) noStore = true;
     const pending = fetch(href, {
       method: head ? "HEAD" : "GET",
       ...(fetchClass === "speculative" ? { priority: "low" } : {}),
@@ -2879,6 +2898,7 @@ async function startFetch(fetchId, sourceId, offset, len, noStore, measureNetwor
       throw Error("Range response rejected");
     }
 
+    if (!head) observeRangeCache(url, resp);
     current.pump?.(); // Headers can release sibling ranges while the first body streams.
     if (head || resp.status === 404) {
       await resp.body?.cancel();

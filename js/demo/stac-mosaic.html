@@ -660,7 +660,9 @@
         width: w,
         height: h,
         mesh: $("showMesh").checked,
-        arenaBytes: 32 << 20,
+        // Two zoom levels of the default eight-scene NDVI stack can evict
+        // each other at 32 MiB. This is a demo-only decoded arena ceiling.
+        arenaBytes: 64 << 20,
         ...style,
       };
     }
@@ -749,6 +751,27 @@
       }
     }
 
+    // Keep the discovered scene set stable when zooming inside a completed
+    // view. A truncated STAC page need not answer a fresh, narrower search,
+    // so this is a demo navigation choice, never a catalog coverage claim.
+    const loadedViews = [];
+    function rememberView(bounds) {
+      if (!bounds || !catalog.isCovered(bounds, controller.stacQuery())) return;
+      loadedViews.unshift([...bounds]);
+      if (loadedViews.length > 32) loadedViews.pop();
+    }
+    function needsDiscovery() {
+      if (!$("autoFetchOnPan").checked) return false;
+      const [west, south, east, north] = getBounds();
+      return !loadedViews.some(b =>
+        b[0] <= west && b[1] <= south && b[2] >= east && b[3] >= north &&
+        catalog.isCovered(b, controller.stacQuery()));
+    }
+    function queryStac() {
+      loadedViews.length = 0;
+      return controller.refresh({ forceStac: true });
+    }
+
     const controller = new StacViewportController({
       catalog,
       getBounds,
@@ -756,7 +779,7 @@
       getRankKey: currentFormula,
       sticky: () => $("stickyStack").checked,
       render: (mosaic, info) => submitMosaic(mosaic, info),
-      autoFetch: () => $("autoFetchOnPan").checked,
+      autoFetch: needsDiscovery,
       queryButton: $("queryBtn"),
       setStatus,
       onDiscovery,
@@ -788,14 +811,15 @@
       cameraFrame.request();
     }
 
-    function jumpToPreset(key) {
+    function jumpToPreset(key, force = false) {
       const p = PRESETS[key] ?? PRESETS.tahoe;
       [cam.cx, cam.cy] = lonLatTo3857(p.lon, p.lat);
       cam.res = p.res;
       labels = [];
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
       pushCamera(); // instant reprojection of anything resident, before STAC answers
-      void controller.refresh();
+      if (force) void queryStac();
+      else void controller.refresh();
     }
 
     let seriesGeneration = 0;
@@ -913,8 +937,8 @@
     $("zoomOut").onclick = () => { cam.res = Math.min(2500.0, cam.res * 1.6); onViewChanged(80); };
 
     $("jumpPreset").onchange = (e) => jumpToPreset(e.target.value);
-    $("resetBtn").onclick = () => jumpToPreset($("jumpPreset").value);
-    $("queryBtn").onclick = () => void controller.refresh({ forceStac: true });
+    $("resetBtn").onclick = () => jumpToPreset($("jumpPreset").value, true);
+    $("queryBtn").onclick = () => void queryStac();
 
     $("rerankBtn").onclick = () => void controller.rerank();
     $("stickyStack").onchange = () => void controller.refresh();
@@ -1026,6 +1050,7 @@
       lastProgress = null;
       clearAlert("render");
       showTiles(m.proof);
+      rememberView(client.lastRenderOpts?.bounds);
       const s = m.stats;
       const isWarm = s.httpBlockFetches === 0 && s.bytesBlocks === 0;
       const scenes = currentMosaic?.scenes.length ?? 0;

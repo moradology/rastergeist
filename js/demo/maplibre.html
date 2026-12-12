@@ -253,13 +253,14 @@
         <div class="top"><span class="pill busy" id="state">starting</span><span class="ver" id="ver"></span></div>
         <div class="cursor" id="cursor"><div class="val" id="roValue">Hover the map</div><div class="sub" id="roSub">value under the cursor</div></div>
         <div class="grid">
-          <div class="cell"><div class="k">Fetched</div><div class="v" id="hBytes">0 B</div></div>
-          <div class="cell"><div class="k">HTTP requests</div><div class="v" id="hReq">0</div></div>
+          <div class="cell"><div class="k">Total fetched</div><div class="v" id="hBytes">0 B</div></div>
+          <div class="cell"><div class="k">Total requests</div><div class="v" id="hReq">0</div></div>
           <div class="cell"><div class="k">Tiles drawn</div><div class="v" id="hDraws">0</div></div>
           <div class="cell optional"><div class="k">Upload queue</div><div class="v" id="hQueue">0</div></div>
           <div class="cell optional"><div class="k">Uploaded</div><div class="v" id="hUp">0 B</div></div>
           <div class="cell optional"><div class="k">GPU cache</div><div class="v" id="hGpu">—</div></div>
         </div>
+        <div class="foot" id="hDone" title="Last completed plan, excluding GPU presentation">Waiting for first view</div>
         <div class="foot" id="hGl">GL —</div>
         <div class="foot" id="hCam">—</div>
       </div>
@@ -706,6 +707,10 @@
       state.className = `pill ${STATE_CLASS[t.state] ?? ""}`;
       $("hBytes").textContent = fmtBytes(t.bytesFetched);
       $("hReq").textContent = t.httpRequests;
+      const last = t.lastDone;
+      $("hDone").textContent = last
+        ? `Last plan · ${last.httpGets} GETs · ${fmtBytes(last.bytes)} · ${Math.round(last.elapsedMs)} ms`
+        : "Waiting for first view";
       $("hDraws").textContent = t.worldCopies.length > 1 ? `${t.drawCalls} · ${t.worldCopies.length} worlds` : `${t.drawCalls}`;
       $("hDraws").title = `${t.mappedPages} active / ${t.residentPages} resident pages · world copies [${t.worldCopies.join(", ")}]`;
       $("hQueue").textContent = t.queuedUploads ? `${t.queuedUploads} · ${fmtBytes(t.queuedBytes)}` : "0";

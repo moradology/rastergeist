@@ -221,14 +221,8 @@ impl Engine {
         self.histogram_cache.release_leases();
         // Subscriptions are owned by this query, the compressed producer is
         // independent. A replacement may replay the same bytes from offset zero.
-        let mut unsubscribe = Vec::new();
-        for (&key, entry) in &mut self.prefetch.store.entries {
-            if let Some((generation, _)) = entry.replay.take() {
-                unsubscribe.push((key, generation, entry.producer));
-            }
-        }
-        for (key, generation, producer) in unsubscribe {
-            if let Some(id) = producer {
+        for (key, (generation, _)) in std::mem::take(&mut self.prefetch.store.replays) {
+            if let Some(id) = self.prefetch.store.entries[&key].producer {
                 self.fetches.unpromote(id, key, generation);
             }
             if self

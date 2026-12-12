@@ -97,7 +97,7 @@ function wire(port, ledger, side) {
   };
 }
 
-async function render(file, size, k, { crash = false, native = false, tee = false } = {}) {
+async function render(file, size, k, { crash = false, native = false, revisit = false, predict = false } = {}) {
   const wasm = (await WebAssembly.instantiate(compiled, {})).exports;
   const abi = new Abi(wasm, wasm.rg_engine_new(48 << 20, 16));
   const stage = wasm.rg_alloc(65536),
@@ -169,7 +169,7 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
             abi.remoteResponse(m);
             break;
           case "tee":
-            assert.ok(tee && m.byteLen > 0 && m.byteLen <= slabBytes);
+            assert.ok(m.byteLen > 0 && m.byteLen <= slabBytes);
             new Uint8Array(wasm.memory.buffer, stage, m.byteLen).set(new Uint8Array(m.slab, 0, m.byteLen));
             assert.ok(abi.remoteTee(m, stage, m.byteLen));
             teeBytes += m.byteLen;
@@ -216,7 +216,7 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
     }
     const source = abi.resolveSource("https://fixture.test/a.tif");
     const opts = { ifd: 0, window: [0, 0, size, size], vmin: 0, vmax: size === 16 ? 255 : 65535, ramp: 0 };
-    if (tee) {
+    if (predict) {
       abi.setPrefetch({enabled: true});
       abi.cameraSample({t: 1, width: 64, height: 64, bounds: [0,0,64,64],
         motion: "program", intent: { bounds: [128,0,192,64], etaMs: 1000 }});
@@ -226,6 +226,9 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
     const submit = () => {
       if (file === deflate) {
         const second = abi.resolveSource("https://second.test/b.tif");
+        // With one credit, copying compressed bytes naturally drains each input.
+        // Exercise the refused-input path independently with retention opted out.
+        if (!revisit && !crash) abi.setPrefetch({enabled: false, sourceOptOut: [source, second]});
         abi.submit("ir", {
           ...opts,
           sources: [source, second],
@@ -290,7 +293,7 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
         default:
           assert.fail("unexpected poll " + r.code + " " + r.message);
       }
-      if (tee && done && !pool.routes.size && !firstOutput) {
+      if (revisit && done && !pool.routes.size && !firstOutput) {
         firstOutput = output.slice();
         output.fill(0);
         firstGets = getCount;
@@ -320,7 +323,7 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
     }
     if (k && !crash) {
       assert.ok(terminals.length);
-      if (file === deflate && !tee)
+      if (file === deflate && !revisit)
         assert.ok(
           terminals.some((m) => m.overruns > 0),
           "retry a refused input without losing bytes"
@@ -330,7 +333,7 @@ async function render(file, size, k, { crash = false, native = false, tee = fals
     }
     if (crash) assert.equal(crashes, 1);
     assert.equal(pool.routes.size, 0);
-    if (tee) {
+    if (revisit) {
       assert.deepEqual(output, firstOutput);
       assert.equal(getCount - firstGets, 0);
       assert.ok(firstGets > 0);
@@ -350,6 +353,7 @@ test("real COG DEFLATE strips survive single-credit stalls and a worker loss", a
   const local = await render(deflate, 1024, 0);
   const two = await render(deflate, 1024, 2);
   assert.equal(two.assignments, 2);
+  assert.equal(two.teeBytes, 0);
   assert.deepEqual(two.output, local.output);
   assert.deepEqual((await render(deflate, 1024, 2, { crash: true })).output, local.output);
 });
@@ -676,8 +680,10 @@ for (const inverted of [false, true]) test(inverted ?
 test("remote compressed tee replays after complete planner eviction on a single shared slab per lane", async (t) => {
   trackAllocations(t);
   const baseline = await render(deflate, 1024, 0);
-  const active = await render(deflate, 1024, 2, {tee: true});
-  assert.deepEqual(active.output, baseline.output);
-  assert.ok(active.teeBytes > 0);
-  t.diagnostic(`Replayed ${active.teeBytes} compressed bytes after eviction with 0 additional GETs`);
+  for (const predict of [false, true]) {
+    const active = await render(deflate, 1024, predict ? 1 : 2, {revisit: true, predict});
+    assert.deepEqual(active.output, baseline.output);
+    assert.ok(active.teeBytes > 0);
+    t.diagnostic(`Prediction ${predict}: replayed ${active.teeBytes} compressed bytes after eviction with 0 additional GETs`);
+  }
 });
