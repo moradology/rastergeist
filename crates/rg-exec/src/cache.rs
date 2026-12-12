@@ -131,8 +131,12 @@ impl<V: Clone, P: PartialEq> TileCache<V, P> {
             weight: 0,
         };
         let weight = (self.limits.layer_weight)(&layer);
-        if matches!(self.limits.budget, Budget::Total(max) if weight >= max) {
-            return id;
+        if let Budget::Total(max) = self.limits.budget {
+            // Trimming can evict every tile, but no leased layer. Decline
+            // this new signature if even the bare leases cannot coexist.
+            if weight >= max || !self.fits_with_leases(weight, max) {
+                return id;
+            }
         }
         while self.layers.layers.len() >= self.limits.max_layers {
             let Some(oldest) = self
@@ -150,6 +154,18 @@ impl<V: Clone, P: PartialEq> TileCache<V, P> {
         self.bytes += weight;
         self.layers.layers.insert(id, layer);
         id
+    }
+
+    /// Under a total budget, leased signatures survive even if every tile is evicted.
+    pub fn fits_with_leases(&self, weight: usize, max: usize) -> bool {
+        weight <= max
+            && (self.bytes <= max - weight
+                || self
+                    .leased
+                    .iter()
+                    .map(|id| (self.limits.layer_weight)(&self.layers.layers[id]))
+                    .sum::<usize>()
+                    <= max - weight)
     }
 
     /// Keep a registered layer until `release_leases`, then evict down to budget.
