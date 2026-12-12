@@ -382,17 +382,8 @@ fn idle_forecast_orders_compressed_and_decoded_warm_by_touch_then_key() {
     }
 }
 
-#[test]
-fn zstd_planning_reads_header_from_the_existing_producer() {
-    let frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 129, 0, 0][..], &[91; 16]].concat();
-    let mut e = engine();
-    let b = block(0, frame.len() as u32);
-    index(&mut e, 4, 1, b.len, Compression::Zstd);
-    let id = issued(&mut e, &[b]);
-    e.response_begin(id, &response(b.offset, b.len as usize, "v1"))
-        .unwrap();
-    e.ingest_bytes(id, &frame[..3]).unwrap();
-    let q = e.submit_composite(
+fn submit_zstd_median(e: &mut Engine) -> QueryId {
+    e.submit_composite(
         vec![MosaicScene {
             inputs: vec![InputBinding::fixed(SOURCE, 0, 0)],
             bounds: None,
@@ -407,7 +398,46 @@ fn zstd_planning_reads_header_from_the_existing_producer() {
         true,
         false,
         None,
+    )
+}
+
+#[test]
+fn idle_foreground_copy_supplies_both_zstd_header_and_median_pixels() {
+    let frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 129, 0, 0][..], &[91; 16]].concat();
+    let mut e = Engine::new(Config {
+        demotion_tee: true,
+        retain_warm: false,
+        ..Config::default()
+    });
+    index(&mut e, 4, 1, frame.len() as u32, Compression::Zstd);
+    let q = submit(&mut e, Rect::new(0, 0, 4, 4));
+    let first = drain(&mut e, q, |e, id, offset, len| {
+        assert_eq!(len as usize, frame.len());
+        e.response_begin(id, &response(offset, frame.len(), "v1"))
+            .unwrap();
+        e.ingest_bytes(id, &frame).unwrap();
+        e.fetch_end(id, Ok(()));
+    });
+    assert_eq!(first, vec![91.; 16]);
+    assert!(!e.blocks.contains_key(&block(0, frame.len() as u32).key));
+    let q = submit_zstd_median(&mut e);
+    assert_eq!(
+        drain(&mut e, q, |_, _, _, _| panic!("refetched Zstd bytes")),
+        first
     );
+}
+
+#[test]
+fn zstd_planning_reads_header_from_the_existing_producer() {
+    let frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 129, 0, 0][..], &[91; 16]].concat();
+    let mut e = engine();
+    let b = block(0, frame.len() as u32);
+    index(&mut e, 4, 1, b.len, Compression::Zstd);
+    let id = issued(&mut e, &[b]);
+    e.response_begin(id, &response(b.offset, b.len as usize, "v1"))
+        .unwrap();
+    e.ingest_bytes(id, &frame[..3]).unwrap();
+    let q = submit_zstd_median(&mut e);
     for _ in 0..40 {
         if !e.fetch_is_speculative(id) {
             break;
@@ -598,8 +628,11 @@ fn tee_replay_is_pinned_until_cancel_and_can_restart_from_offset_zero() {
 
     let _ = submit(&mut e, Rect::new(0, 0, 4, 4));
     for _ in 0..100 {
-        if e.prefetch.store.entries[&b.key]
-            .replay
+        if e.prefetch
+            .store
+            .replays
+            .get(&b.key)
+            .copied()
             .is_some_and(|(_, offset)| offset > 0)
         {
             break;
@@ -609,13 +642,17 @@ fn tee_replay_is_pinned_until_cancel_and_can_restart_from_offset_zero() {
             Action::Yield | Action::Idle
         ));
     }
-    let (_, offset) = e.prefetch.store.entries[&b.key]
-        .replay
+    let (_, offset) = e
+        .prefetch
+        .store
+        .replays
+        .get(&b.key)
+        .copied()
         .expect("partial replay");
     assert!((1..16).contains(&offset));
     assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), None);
     e.cancel_active();
-    assert!(e.prefetch.store.entries[&b.key].replay.is_none());
+    assert!(!e.prefetch.store.replays.contains_key(&b.key));
     assert_eq!(e.prefetch.store.eviction_candidate(|_, _| 0), Some(b.key));
     e.set_forecast(Some(moving()));
     let q = submit(&mut e, Rect::new(0, 0, 4, 4));
@@ -654,6 +691,7 @@ fn tee_invalidates_completed_bytes_on_changed_foreground_validator() {
 #[test]
 fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
     let mut e = tee_engine();
+    e.set_prefetch(PrefetchPolicy::default());
     let (q, id) = demand_share(&mut e, 0);
     let a = block(0, 16);
     e.response_begin(id, &response(a.offset, 16, "v1")).unwrap();
@@ -675,7 +713,7 @@ fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
         }
     }
     let (id, off, len) = inflight.expect("overlapping foreground GET");
-    assert!(e.prefetch.store.entries[&a.key].replay.is_some());
+    assert!(e.prefetch.store.replays.contains_key(&a.key));
     assert_eq!(off, block(1, 16).offset);
     e.response_begin(id, &response(off, len as usize, "v2"))
         .unwrap();
@@ -690,6 +728,7 @@ fn tee_invalidation_restarts_a_replay_overlapping_a_changed_foreground_get() {
 fn demotion_tee_replays_local_and_worker_owned_bodies_without_a_second_get() {
     for workers in [0, 1] {
         let mut e = tee_engine();
+        e.set_prefetch(PrefetchPolicy::default());
         e.set_decode_pool(workers, 3 << 20, 64, 1, 2).unwrap();
         let b = block(0, 16);
         let mut gets = 0;

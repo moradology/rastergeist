@@ -82,15 +82,14 @@ impl Engine {
         for (index, probe) in headers.queue.iter().enumerate() {
             let key = probe.key;
             let len = probe.compressed_len.min(18) as usize;
-            let store = &self.prefetch.store;
-            let entry = store.entries.get(&key).filter(|e| {
-                self.prefetch_allowed(key.source)
-                    && e.can_subscribe(self.prefetch.forecast.is_some())
-                    && e.validator_epoch == store.epoch(key.source)
-                    && e.block.offset == probe.offset
-                    && e.block.len == probe.compressed_len
-                    && e.block.object == rg_core::ObjectId::ROOT
-            });
+            let entry = self
+                .prefetch
+                .replay_entry(&key, self.draining_enabled, self.link.is_adaptive())
+                .filter(|e| {
+                    e.block.offset == probe.offset
+                        && e.block.len == probe.compressed_len
+                        && e.block.object == rg_core::ObjectId::ROOT
+                });
             if let Some(e) = entry {
                 if e.bytes.len() >= len {
                     let window = rg_format::zstd_frame_window(

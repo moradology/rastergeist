@@ -158,7 +158,7 @@ const creditWaiters = new Map();
 const readerPriority = new ReaderPriority();
 let prefetchPolicy = { enabled: false, throttledCeiling: false };
 let runAllowsPrefetch = false, prefetchEnabled = false;
-let prefetchSources = null;
+let prefetchSources = null, hadSourceOptOut = false;
 let forecastTimer = null, lastSampleMs = -Infinity;
 
 function stopForecast() {
@@ -169,28 +169,29 @@ function stopForecast() {
 function applyPrefetchPolicy() {
   let enabled = prefetchPolicy.enabled && runAllowsPrefetch;
   let sourceOptOut = [];
-  if (enabled && prefetchSources) {
-    const {ids, inputs, urls} = prefetchSources;
-    // Save the opt-outs for policy changes while this render is current.
-    // With the default policy, the foreground path never parses billing URLs.
+  if (prefetchSources) {
+    const {ids, inputs, urls, noStore} = prefetchSources;
+    // These source exclusions also apply to foreground compressed copies,
+    // including when predictive fetching is off.
     if (!prefetchSources.optOut) {
-      const blocked = new Set(ids.filter((_, i) => inputs?.[i]?.prefetch === false || requesterPays(urls[i])));
+      const blocked = new Set(ids.filter((_, i) => noStore || inputs?.[i]?.prefetch === false || requesterPays(urls[i])));
       prefetchSources.optOut = [...blocked];
       // Several band bindings may share one physical source.
       prefetchSources.allBlocked = ids.every(id => blocked.has(id));
     }
     sourceOptOut = prefetchSources.optOut;
-    enabled = !prefetchSources.allBlocked;
+    enabled = enabled && !prefetchSources.allBlocked;
   }
   if (!enabled) {
     stopForecast();
-    if (!prefetchEnabled) return false;
+    if (!prefetchEnabled && !hadSourceOptOut && !sourceOptOut.length) return false;
   } else {
     // A submit can follow a long idle period without a new camera message.
     // Expire old reservations before admission can count them as hits.
     abi?.setClockMs(performance.now());
   }
   abi?.setPrefetch({ ...prefetchPolicy, sourceOptOut, enabled });
+  hadSourceOptOut = sourceOptOut.length > 0;
   prefetchEnabled = enabled;
   refreshReaders();
   return true;
@@ -2164,7 +2165,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
   abi.setDrainingEnabled(slowMo === "off");
   const srcIds = sources.map((url, i) => resolveSource(url, inputs?.[i].revision ?? msg.sourceRevision));
   runAllowsPrefetch = slowMo === "off" && !msg.suspendPrefetch && !cold && !msg.noStore && !(throttleMbps > 0);
-  prefetchSources = { ids: srcIds, inputs, urls: sources };
+  prefetchSources = { ids: srcIds, inputs, urls: sources, noStore: msg.noStore };
   applyPrefetchPolicy();
   const bindings = srcIds.flatMap((id, i) => [id, inputs?.[i].band ?? 0]);
   if (nativeMode) {

@@ -79,6 +79,22 @@ impl PredictionCursor {
 }
 
 impl Prefetch {
+    // Foreground reuse spends no network budget. Only speculative subscriptions
+    // (which may promote an active GET) require prediction and an adaptive link.
+    pub(super) fn replay_entry(
+        &self,
+        key: &BlockKey,
+        draining: bool,
+        adaptive: bool,
+    ) -> Option<&compressed::Entry> {
+        let entry = self.store.entries.get(key)?;
+        (draining
+            && !self.policy.source_opt_out.contains(&key.source)
+            && entry.validator_epoch == self.store.epoch(key.source)
+            && entry.can_subscribe(self.policy.enabled && adaptive))
+        .then_some(entry)
+    }
+
     pub(super) fn clear_ranges(&mut self) {
         self.ranges.clear();
     }
@@ -533,8 +549,8 @@ impl Engine {
     /// keep their reservations so tee pressure never resolves a prediction.
     pub(super) fn reserve_foreground_tees(&mut self, id: FetchId, fetch: &Fetch) {
         if !self.cfg.demotion_tee
-            || self.prefetch.forecast.is_none()
-            || !self.prefetch_allowed(fetch.source)
+            || !self.draining_enabled
+            || self.prefetch.policy.source_opt_out.contains(&fetch.source)
             || self.zarr.contains(fetch.source)
         {
             return;
@@ -562,10 +578,10 @@ impl Engine {
                     .store
                     .entries
                     .iter()
-                    .filter(|(_, e)| {
+                    .filter(|(k, e)| {
                         e.origin == CompressedOrigin::Tee
                             && e.producer.is_none()
-                            && e.replay.is_none()
+                            && !self.prefetch.store.replays.contains_key(*k)
                     })
                     .min_by_key(|(key, e)| (e.touched, **key))
                     .map(|(&k, _)| k);
@@ -604,6 +620,7 @@ impl Engine {
 
     pub(super) fn remove_compressed(&mut self, key: BlockKey) {
         self.resolve_compressed(key, false);
+        self.prefetch.store.replays.remove(&key);
         if let Some(e) = self.prefetch.store.entries.remove(&key) {
             self.prefetch.store.reserved -= u64::from(e.block.len);
         }
@@ -666,23 +683,16 @@ impl Engine {
     }
 
     pub(super) fn subscribe_compressed(&mut self, b: CoalescedBlock, generation: u32) -> bool {
-        if !self.prefetch_allowed(b.key.source)
-            || self.query.as_ref().is_none_or(|q| q.retry_target.is_none())
-        {
+        if self.query.as_ref().is_none_or(|q| q.retry_target.is_none()) {
             return false;
         }
-        let store = &self.prefetch.store;
-        let Some(e) = store.entries.get(&b.key) else {
+        let Some(e) =
+            self.prefetch
+                .replay_entry(&b.key, self.draining_enabled, self.link.is_adaptive())
+        else {
             return false;
         };
-        if !e.can_subscribe(self.prefetch.forecast.is_some()) {
-            return false;
-        }
-        if e.block.offset != b.offset
-            || e.block.len != b.len
-            || e.block.object != b.object
-            || e.validator_epoch != store.epoch(b.key.source)
-        {
+        if e.block.offset != b.offset || e.block.len != b.len || e.block.object != b.object {
             return false;
         }
         if e.bytes.len() != b.len as usize {
@@ -690,13 +700,14 @@ impl Engine {
             if !self.fetches.promote(id, b.key, generation) {
                 return false;
             }
+            let saved = e.bytes.len() as u64;
             self.prefetch.governor.stats.promoted_blocks += 1;
-            self.prefetch.governor.stats.promoted_bytes_saved += e.bytes.len() as u64;
+            self.prefetch.governor.stats.promoted_bytes_saved += saved;
         }
         self.resolve_compressed(b.key, true);
         let e = self.prefetch.store.entries.get_mut(&b.key).unwrap();
         e.touched = self.tick;
-        e.replay = Some((generation, 0));
+        self.prefetch.store.replays.insert(b.key, (generation, 0));
         self.query.as_mut().unwrap().warmup = Warmup::Warm;
         true
     }
@@ -747,9 +758,13 @@ impl Engine {
         if budget == 0 {
             return Ok(false);
         }
-        let Some((key, generation, start, end, last)) =
-            self.prefetch.store.entries.iter().find_map(|(&k, e)| {
-                let (generation, start) = e.replay?;
+        let Some((key, generation, start, end, last)) = self
+            .prefetch
+            .store
+            .replays
+            .iter()
+            .find_map(|(&k, &(generation, start))| {
+                let e = &self.prefetch.store.entries[&k];
                 let available = e.bytes.len().saturating_sub(start);
                 if available == 0 {
                     return None;
@@ -803,8 +818,10 @@ impl Engine {
         let streaming = self.blocks.get(&key).is_some_and(|b| {
             b.generation == generation && matches!(b.state, BlockState::Decoding { .. })
         });
-        if let Some(e) = self.prefetch.store.entries.get_mut(&key) {
-            e.replay = (!last && streaming).then_some((generation, end));
+        if last || !streaming {
+            self.prefetch.store.replays.remove(&key);
+        } else if let Some(cursor) = self.prefetch.store.replays.get_mut(&key) {
+            *cursor = (generation, end);
         }
         Ok(true)
     }
@@ -828,7 +845,7 @@ impl Engine {
             if k.source != source || e.origin != CompressedOrigin::Tee {
                 return true;
             }
-            replaying |= e.replay.is_some();
+            replaying |= self.prefetch.store.replays.remove(k).is_some();
             self.prefetch.store.reserved -= u64::from(e.block.len);
             false
         });

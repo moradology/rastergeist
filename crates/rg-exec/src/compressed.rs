@@ -70,7 +70,6 @@ pub(super) struct Entry {
     pub p_use: f64,
     pub resolved: bool,
     pub producer: Option<FetchId>,
-    pub replay: Option<(u32, usize)>,
     pub touched: u64,
     pub issued_ms: f64,
 }
@@ -78,15 +77,22 @@ pub(super) struct Entry {
 impl Entry {
     /// A speculative range supports promotion while its producer runs. A tee
     /// is private to its foreground decoder until the entire GET passed EOF.
-    pub fn can_subscribe(&self, moving: bool) -> bool {
-        self.origin == CompressedOrigin::Speculative
-            || moving && self.producer.is_none() && self.bytes.len() == self.block.len as usize
+    pub fn can_subscribe(&self, allow_prediction: bool) -> bool {
+        match self.origin {
+            CompressedOrigin::Speculative => allow_prediction,
+            CompressedOrigin::Tee => {
+                self.producer.is_none() && self.bytes.len() == self.block.len as usize
+            }
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct CompressedStore {
     pub entries: BTreeMap<BlockKey, Entry>,
+    /// Only active subscribers, in deterministic block order. Polling and
+    /// cancellation must not scan every retained block on every frame.
+    pub replays: BTreeMap<BlockKey, (u32, usize)>, // decoder generation, byte cursor
     pub reserved: u64,
     pub epochs: BTreeMap<SourceId, u64>,
 }
@@ -115,7 +121,6 @@ impl CompressedStore {
                 p_use,
                 resolved: origin == CompressedOrigin::Tee,
                 producer: Some(producer),
-                replay: None,
                 touched: tick,
                 issued_ms: now,
             },
@@ -127,7 +132,7 @@ impl CompressedStore {
     pub fn eviction_candidate(&self, score: impl Fn(&BlockKey, &Entry) -> i8) -> Option<BlockKey> {
         self.entries
             .iter()
-            .filter(|(_, e)| e.producer.is_none() && e.replay.is_none())
+            .filter(|(k, e)| e.producer.is_none() && !self.replays.contains_key(*k))
             .min_by_key(|(k, e)| (score(k, e), e.touched, **k))
             .map(|(k, _)| *k)
     }

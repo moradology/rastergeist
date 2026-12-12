@@ -123,7 +123,8 @@ try {
         }
       }
       if (rec.code !== POLL.decodeFetch) throw Error("no remote JPEG");
-      if (rec.blob.at(-1) !== Number(native)) throw Error("unexpected JPEG path in descriptor");
+      // Native JPEG selects bit 0. The software decoder retains the input via bit 1.
+      if (rec.blob.at(-1) !== (native ? 1 : 2)) throw Error("unexpected JPEG path or retention flag");
       const { worker: id, epoch, fetchId } = rec;
       return await new Promise((resolve, reject) => {
         const slabs = [new ArrayBuffer(192)];
@@ -134,6 +135,9 @@ try {
               for (const table of rec.tables) port.postMessage({ type: "tables", epoch, ...table }, [table.bytes]);
               const desc = rec.blob.buffer;
               port.postMessage({ type: "fetch", epoch, fetchId, desc, url }, [desc]);
+            } else if (m.type === "tee") {
+              if (native || !m.byteLen) throw Error("unexpected compressed copy");
+              port.postMessage({ type: "credit", epoch, slabs: [m.slab] }, [m.slab]);
             } else if (m.type === "strip") {
               pixels.set(new Uint8Array(m.slab, 0, m.byteLen), m.rowStart * W * 3);
               if (!m.jumbo) port.postMessage({ type: "credit", epoch, slabs: [m.slab] }, [m.slab]);

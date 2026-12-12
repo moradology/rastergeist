@@ -1248,6 +1248,7 @@ impl Engine {
         // host is undone) before the new one reads the ledger.
         self.detach_query();
         let retry_target = (self.prefetch.policy.enabled
+            || (self.cfg.demotion_tee && self.cfg.compressed_bytes > 0 && self.draining_enabled)
             || inputs.iter().any(|input| {
                 self.sources.packed(input.source) || self.zarr.contains(input.source)
             }))
@@ -1548,16 +1549,10 @@ impl Engine {
                 for key in all_deps.iter().filter(|key| !usable(key)) {
                     if block_count >= max_blocks_this_wave
                         && !(q.retry_target.is_some()
-                            && self.prefetch.policy.enabled
-                            && self.draining_enabled
-                            && self.link.is_adaptive()
-                            && !self.prefetch.policy.source_opt_out.contains(&key.source)
                             && self
                                 .prefetch
-                                .store
-                                .entries
-                                .get(key)
-                                .is_some_and(|e| e.can_subscribe(self.prefetch.forecast.is_some())))
+                                .replay_entry(key, self.draining_enabled, self.link.is_adaptive())
+                                .is_some())
                         && plan.blocks[key].storage == rg_plan::BlockStorage::Whole
                     {
                         break 'admit;

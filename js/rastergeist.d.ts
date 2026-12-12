@@ -204,6 +204,7 @@ export interface NormalizedStyle {
 }
 
 export interface SourceInput {
+  /** Exclude this source from prediction and compressed block retention. */
   prefetch?: false;
   /** Override the matching formula operand. Value = (raw + addOffset) * scale.
    * Each RGB mosaic scene may supply its own coefficients. */
@@ -317,6 +318,7 @@ export interface RenderOptions extends StyleOptions {
   slowMo?: SlowMo;
   forceReplay?: boolean;
   coldReload?: boolean;
+  /** Bypass the HTTP cache and compressed block retention for this request. */
   noStore?: boolean;
   gpuBytes?: number;
   /** Ratio of requested framebuffer pixels to logical viewport pixels. */
@@ -372,7 +374,7 @@ export interface ScheduleRenderOptions {
 }
 
 export interface RastergeistClientOptions {
-  /** Predictive compressed-block prefetch. Defaults to off. */
+  /** Predictive requests default to off. Completed foreground blocks remain cacheable. */
   prefetch?: "auto" | "off";
   /** Default: `new URL("./host/worker.js", import.meta.url)`. */
   workerUrl?: string | URL;
@@ -418,7 +420,7 @@ export interface InitOptions {
   gpuExpr?: boolean;
 }
 
-/** Cumulative compressed-tier telemetry for the current engine. */
+/** Cumulative compressed-tier telemetry. compressedBytes includes demand reads. Hit and miss counters measure predictions only. */
 export interface PrefetchStats {
   /** Hit-rate governor state. The client and connection policy also govern issuance. */
   state: "Probation" | "Active" | "Throttled" | "Disabled";

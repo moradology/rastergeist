@@ -217,7 +217,7 @@ test(`real worker handles an in-flight compressed GET through ${outcome}`, { tim
   assert.ok(done, JSON.stringify(events.filter(e=>e.type==="error")));
   assert.ok(requests.length > 0 && requests.every(r => r.priority !== "low"));
   assert.equal(done.proof.prefetch.issuedBytes, 0);
-  assert.equal(done.proof.prefetch.compressedBytes, 0);
+  assert.ok(done.proof.prefetch.compressedBytes > 0, "retain demanded bytes before any motion");
   assert.equal(done.proof.prefetch.compressedBudget, 16 << 20);
   assert.equal(done.proof.prefetch.forecast.idle, true);
   const target = [1046, 1938, 1060, 1952];

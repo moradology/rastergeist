@@ -197,7 +197,9 @@ fn trial_with_budget(
         c
     };
     let mut e = Engine::new(Config {
-        demotion_tee: matches!(mode, Mode::Off | Mode::Excluded | Mode::Paced),
+        // Compare prediction alone against the historical uncached baseline.
+        // Excluded and paced trials exercise the explicit retention vetoes.
+        demotion_tee: matches!(mode, Mode::Excluded | Mode::Paced),
         // A second zoom-in competes with the coarser query for a fixed decoded arena.
         arena_bytes: if t4 { t4_arena } else { 8 << 20 },
         streaming_band_rows: TILE,
@@ -1450,14 +1452,13 @@ fn demotion_replays_after_arena_pressure_without_speculative_accounting() {
     assert_eq!(baseline.1[2], u64::from(first_len));
     assert_eq!(baseline.2, active.2);
     assert_eq!(run(true, true, true, first_len as usize - 1), baseline);
-    assert_eq!(
-        run(true, true, false, budget),
-        run(false, true, false, budget)
-    );
-    assert_eq!(
-        run(true, false, true, budget),
-        run(false, false, true, budget)
-    );
+    for (enabled, moving) in [(false, false), (true, false), (false, true)] {
+        let revisit = run(true, enabled, moving, budget);
+        assert_eq!(revisit.0, [1, 1, 0]);
+        assert_eq!(revisit.1[2], 0);
+        assert_eq!(revisit.2, baseline.2);
+    }
+    assert_eq!(run(true, false, false, 0).0, [1, 1, 1]);
 }
 
 #[test]

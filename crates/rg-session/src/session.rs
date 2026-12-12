@@ -173,7 +173,7 @@ pub fn ramp_lut(kind: u32) -> Option<[u8; 1024]> {
 impl Session {
     pub fn new(config: SessionConfig) -> Self {
         let cfg = Config {
-            // Foreground retention is gated by active motion and the host prefetch policy.
+            // Keep demand reads available after decoded eviction, even with prediction off.
             demotion_tee: true,
             gpu_expr: config.gpu_expr,
             arena_bytes: config.arena_bytes,

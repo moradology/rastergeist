@@ -557,3 +557,20 @@ test("rejected calibration cannot drill or replay the previous source", async t 
   await flush();
   assert.ok(!h.events.some(e => e.viewportId === 1));
 });
+
+test("foreground retention honors source and noStore exclusions with prediction off", async t => {
+  const h = await setup(t, {autoAll: true});
+  for (const [i, opts] of [
+    {noStore: true}, {prefetch: false}, {billing: true}, {},
+  ].entries()) {
+    const url = "https://tiles.s3.amazonaws.com/" + i + ".tif" + (opts.billing ? "?userProject=x" : "");
+    const viewportId = i + 1;
+    await h.view({sources: [url], inputs: [{url, prefetch: opts.prefetch}], noStore: opts.noStore, viewportId});
+    const finished = () => h.events.find(e => e.type === "done" && e.viewportId === viewportId);
+    for (let j = 0; j < 1000 && !finished(); j++) await flush();
+    const stats = finished()?.proof.prefetch;
+    assert.ok(stats, JSON.stringify(h.events.filter(e => e.type === "error")));
+    assert.equal(stats.issuedBytes, 0);
+    assert.equal(stats.compressedBytes > 0, i === 3, url);
+  }
+});

@@ -5,8 +5,7 @@ import { JpegFallback, openJpegResources } from "./jpeg_native.js";
 const CHUNK = 65536;
 const text = new TextEncoder();
 
-// Read only the transport instructions selected by the planner. Off-mode
-// descriptors have no flagged records and produce no tee messages.
+// Only copy foreground bytes for blocks the planner reserved in its cache.
 function teeBlocks(view) {
   const blocks = [];
   const count = view.getUint16(6, true);
