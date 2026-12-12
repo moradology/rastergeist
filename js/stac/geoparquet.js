@@ -54,6 +54,41 @@ function statsMatch(stats = {}, bbox, time, cap, columns, partitionBBox) {
   return true;
 }
 
+// STAC properties are flattened into Parquet columns. Project sort keys even
+// when they are absent from the query, then order the deduplicated result once.
+function ordering(sortby = []) {
+  const columns = new Set();
+  const keys = sortby.map(({ field, direction }) => {
+    if (!field || !["asc", "desc"].includes(direction)) throw new RangeError("Invalid STAC sort key");
+    const path = field.split(".");
+    const property = path[0] === "properties";
+    if (property) path.shift();
+    if (!path.length || path.some(part => !part)) throw new RangeError("Invalid STAC sort field");
+    const top = !property && ["type", "id", "collection", "geometry", "bbox", "assets"].includes(path[0]);
+    columns.add(path[0]);
+    const time = !top && path.length === 1 && ["datetime", "start_datetime", "end_datetime"].includes(path[0]);
+    const read = item => {
+      let value = top ? item : item.properties;
+      for (const part of path) value = value != null && Object.hasOwn(value, part) ? value[part] : undefined;
+      return time && value != null ? millis(value) : value;
+    };
+    return { read, sign: direction === "asc" ? 1 : -1 };
+  });
+  const compare = (a, b) => {
+    for (const { read, sign } of keys) {
+      const x = read(a), y = read(b);
+      // Missing values sort last in both directions. Preserve file order on ties.
+      if (x == null && y == null) continue;
+      if (x == null) return 1;
+      if (y == null) return -1;
+      if (x < y) return -sign;
+      if (x > y) return sign;
+    }
+    return 0;
+  };
+  return { columns, compare: keys.length ? compare : null };
+}
+
 function queryPredicate(query) {
   const ops = {
     eq: (a, b) => a === b, neq: (a, b) => a !== b,
@@ -234,6 +269,7 @@ export class GeoParquetBackend {
     const cap = req.query?.["eo:cloud_cover"]?.lte;
     const local = stacRowMatcher(req.bbox, req.datetime, finite(cap) ? cap : undefined);
     const predicate = queryPredicate(req.query);
+    const sort = ordering(req.sortby);
     const items = new Map(), headers = [];
     const install = opts.installHeaderPack ?? this.install;
     try {
@@ -243,7 +279,7 @@ export class GeoParquetBackend {
         if (!natural(part.size) || part.size < 12) throw new RangeError("Invalid Parquet partition size");
         const reader = this.reader ??= await hyparquetReader();
         const footer = await this.footer(file, reader);
-        const columns = footer.columns.filter(name => baseColumns.has(name) || name.startsWith("proj:") ||
+        const columns = footer.columns.filter(name => baseColumns.has(name) || sort.columns.has(name) || name.startsWith("proj:") ||
           Object.hasOwn(req.query ?? {}, name) || (name === "rg:headers" && install));
         const matches = stats => statsMatch(stats, req.bbox, time, cap, footer.columns, part.bbox);
         const indexColumns = [...(req.bbox ? ["bbox.xmin", "bbox.ymin", "bbox.xmax", "bbox.ymax"] : []),
@@ -281,6 +317,7 @@ export class GeoParquetBackend {
       }
     }
     const features = Array.from(items.values());
+    if (sort.compare) features.sort(sort.compare);
     return { type: "FeatureCollection", features, complete: true, numberMatched: features.length, numberReturned: features.length };
   }
 }

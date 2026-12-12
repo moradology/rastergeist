@@ -312,3 +312,13 @@ test("sortby projects additional properties and sorts across groups after dedupl
   assert.deepEqual(result.features.map(f => f.id), ["a", "b", "z", "absent"]);
   assert.ok(api.calls.every(c => c.projected.includes("rank")));
 });
+
+test("datetime sort compares instants across offsets and leaves unsorted searches in file order", async () => {
+  const api = reader([item("later", { datetime: "2025-02-01T01:00:00Z" }),
+    item("earlier", { datetime: "2025-02-01T02:00:00+03:00" })]);
+  const backend = new GeoParquetBackend({ ...partition(), reader: api });
+  for (const direction of ["asc", "desc", undefined]) {
+    const result = await backend.search(direction ? { sortby: [{ field: "properties.datetime", direction }] } : {});
+    assert.deepEqual(result.features.map(f => f.id), direction === "asc" ? ["earlier", "later"] : ["later", "earlier"]);
+  }
+});
