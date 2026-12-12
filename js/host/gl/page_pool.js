@@ -541,8 +541,7 @@ export class PagePool {
       // The segment's rows are `w` texels apart in the strip. Its first texel is the
       // start of the view passed below: 3D uploads reject UNPACK_SKIP_ROWS beyond the
       // image height, so no skip state is used at all.
-      const unpackOpts = copy ? { alignment } : { alignment, rowLength: w, unpackBuffer: null };
-      withUnpackState(gl, unpackOpts, () => {
+      const writeSegments = () => {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tex);
         try {
@@ -574,7 +573,21 @@ export class PagePool {
         } finally {
           gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
         }
-      });
+      };
+      if (this.privateUnpack && !copy) {
+        // The local worker establishes byte alignment, zero row length and no
+        // unpack buffer at context creation. Typed strips are tightly packed,
+        // so only the source stride changes. Avoid three GL queries per strip.
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w);
+        try {
+          writeSegments();
+        } finally {
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        }
+      } else {
+        const unpackOpts = copy ? { alignment } : { alignment, rowLength: w, unpackBuffer: null };
+        withUnpackState(gl, unpackOpts, writeSegments);
+      }
     } else {
       for (const [page, slot] of segments) {
         if (pending) pending.push([page, slot]);

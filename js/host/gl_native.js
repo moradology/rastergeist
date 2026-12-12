@@ -76,6 +76,9 @@ export class NativeRenderer {
     if (caps.reason) throw Error(caps.reason);
     this.texture = createTexture;
     this.overlay = this.origins = this.pagedData = this.pagedRgbaData = null;
+    // Only the local worker owns its unpack state. A shared host (e.g. MapLibre)
+    // may change it behind the renderer's back, even between two strips.
+    this.privateUnpack = options.privateUnpack === true;
     this.pagedEnabled = options.pagedNative !== false;
     if (this.pagedEnabled && caps.pagedNative === false) {
       throw Error("pagedNative is unavailable: " + (caps.pagedReason ?? "the WebGL2 page pool probe failed"));

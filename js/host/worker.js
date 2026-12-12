@@ -2189,7 +2189,7 @@ function runQuery(msg, { camera = null, filterUpgrade = false } = {}) {
     try {
       if (!native) {
         setRenderer(relay ? new RelayForwarder(relay)
-          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true, pagedNative: pagedActive() }));
+          : new NativeRenderer(gl, createTex, capabilities, ledger, { panCache: true, pagedNative: pagedActive(), privateUnpack: true }));
         // A new renderer holds no tiles, whatever the engine's ledger still remembers.
         dropAllTiles("new renderer", { renderer: false });
       }

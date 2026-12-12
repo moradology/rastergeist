@@ -144,6 +144,21 @@ describe("direct executor", () => {
     assert.deepEqual(Object.values(gl.s.pixel).slice(1, 4), [0, 0, 0], "the strip segmentation left the unpack state at its defaults");
   });
 
+  test("worker-owned strip uploads read no GL state and restore row length after errors", () => {
+    const gl = new MockWebGL2(), f = fixture();
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const r = direct(gl, { privateUnpack: true });
+    r.manifest(f.manifest());
+    const prior = { ...gl.s.pixel };
+    gl.getParameter = () => { throw Error("synchronous GL query during strip upload"); };
+    stream(r, f, 0, 5);
+    assertLockstep(r, f);
+    assert.deepEqual(gl.s.pixel, prior);
+    gl.texSubImage3D = () => { throw Error("injected upload failure"); };
+    assert.throws(() => stream(r, f, 1, 5), /injected upload failure/);
+    assert.deepEqual(gl.s.pixel, prior);
+  });
+
   test("the page table reaches the GPU once per frame: only the rows that changed, never per strip", () => {
     const r = direct(), gl = r.gl, f = fixture();
     r.manifest(f.manifest());
