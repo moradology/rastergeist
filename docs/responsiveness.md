@@ -351,3 +351,53 @@ cargo build --release --target wasm32-unknown-unknown -p rg-wasm
 node js/tests/bench_mosaic_first_paint.mjs            # add --reference old.wasm to compare
 RG_TYPESCRIPT=<path to a typescript package> node --test js/tests/stac_catalog.test.mjs   # exact tsc parity
 ```
+
+## Browser performance oracle
+
+Use `scripts/bench-mosaic.sh` to compare the working tree with `2eb09e3`,
+the last main revision before PR #74. The script builds each revision's
+WASM with its own build script and serves its matching JavaScript on loopback.
+It caches the archived baseline under `target/mosaic-oracle/`. Remove that
+directory to rebuild it after changing toolchains. The commit must be present
+in local Git history.
+
+Use Node 24, Playwright with Chromium, and the normal WASM build prerequisites.
+The benchmark reads public Earth Search and Sentinel-2 data over the network.
+
+```sh
+npm install --no-save --package-lock=false playwright
+npx playwright install chromium
+scripts/bench-mosaic.sh --scenario wide64 --runs 1  # 64-scene stress test
+scripts/bench-mosaic.sh --scenario tahoe --runs 1   # standard demo
+scripts/bench-mosaic.sh --runs 3 --max-ratio 1   # enforce parity per step
+```
+
+Each pair runs the Tahoe NDVI demo twice in fresh browser contexts at
+1440 × 900, alternating build order between pairs. Both scenarios run by
+default. Each disables additional STAC searches after initial discovery.
+
+- `wide64` runs first. Start three zoom-out clicks above Tahoe (983.04 Web
+  Mercator metres per pixel), drag 80 pixels left and drag back. Keep
+  footprint filtering on. Each step must submit 64 scenes and 128 distinct
+  red and near-infrared assets. A smaller live catalog fails the check.
+  The return must reproduce the original stack and analytics. Budget roughly
+  75 MiB of block reads per cold load plus metadata, with up to four minutes
+  per step. The report separates all three timings.
+- `tahoe` uses the default eight-scene limit, zooms in 1.6×, returns,
+  revisits the zoom and drags 240 pixels left.
+
+The comparison rejects mismatched source
+URLs, bounds, dimensions, valid counts or histograms. These analytics checks
+complement the pixel oracles and do not verify framebuffer contents.
+
+JSON lines report wall time from navigation or gesture to the worker's
+`done` message (`ms`), worker elapsed time, first strip emission, full draws
+since the previous completion, strips, GPU bytes, worker GETs and block bytes.
+`scenes` counts scenes submitted to the worker. When available,
+`lastFrameScenes` reports how many the renderer drew in its last frame.
+Neither first emission nor completion measures screen presentation.
+The summary divides candidate median wall time by oracle median for each step.
+By default the script reports timings only. With `--max-ratio` it exits
+nonzero if any step exceeds the specified ratio. Use repeated runs on the
+same GPU and inspect the raw samples for network outliers. Compare ratios
+on the same machine rather than assuming a fixed two-second zoom.
