@@ -94,33 +94,54 @@ impl Entry {
 pub(super) struct DemandHistory {
     consecutive_replays: usize,
     capped: bool,
-    recency_left: usize,
+    recency: Option<(SourceId, usize)>,
     recent: VecDeque<BlockKey>,
     counts: BTreeMap<BlockKey, usize>,
 }
 
 impl DemandHistory {
+    fn advance(&mut self) {
+        if let Some((source, left)) = self.recency {
+            self.recency = (left > 1).then_some((source, left - 1));
+        }
+    }
+
+    fn prefer_recent(&self, source: SourceId) -> bool {
+        self.recency.is_some_and(|(s, _)| s == source)
+    }
+
     pub fn miss(&mut self, key: BlockKey, residents: usize) {
-        let retracing =
-            residents > 1 && self.consecutive_replays >= residents && self.frequency(&key) == 1;
+        self.advance();
+        let seen = self.frequency(&key);
+        let recent = seen > 0 && self.recent.iter().rev().take(residents).any(|&k| k == key);
+        // A reversal hits a cacheful of distinct blocks before returning
+        // to an evicted block. Overlapping strips can hit the same block
+        // repeatedly without actually traversing the cache.
+        let retracing = residents > 1
+            && self.consecutive_replays >= residents
+            && seen == 1
+            && self
+                .recent
+                .iter()
+                .rev()
+                .take(residents)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == residents;
         self.consecutive_replays = 0;
         self.capped = false;
-        self.recency_left = self.recency_left.saturating_sub(1);
-        // A refetch within one cacheful suggests frequency protection
-        // displaced a useful neighbor. A refetch after a cacheful of
-        // hits can also indicate a scan reversing direction. Prefer LRU
-        // until the window of biased counts has had time to turn over.
-        if self.counts.contains_key(&key)
-            && (retracing || self.recent.iter().rev().take(residents).any(|&k| k == key))
-        {
+        if recent || retracing {
             self.cap_frequencies();
-            self.recency_left = Self::window(residents);
+            // A rapid refetch indicates that frequency displaced a
+            // useful neighbor. Favor recency for this source until the
+            // history window turns over or another source needs it.
+            self.recency = Some((key.source, Self::window(residents)));
         }
         self.record(key, residents);
     }
 
     pub fn replay(&mut self, key: BlockKey, residents: usize) {
-        self.recency_left = self.recency_left.saturating_sub(1);
+        self.advance();
         // Two cachefuls of uninterrupted hits indicate that demand fits.
         // Drop the frequency bias until pressure resumes, so a new working
         // set can replace a formerly hot loop in a single pass.
@@ -180,7 +201,9 @@ impl DemandHistory {
     }
 
     pub fn forget(&mut self, source: SourceId) {
-        self.recency_left = 0;
+        if self.prefer_recent(source) {
+            self.recency = None;
+        }
         self.consecutive_replays = 0;
         self.capped = false;
         self.recent.retain(|k| k.source != source);
@@ -277,7 +300,7 @@ impl CompressedStore {
             {
                 continue;
             }
-            let frequency = if self.demand.recency_left > 0 {
+            let frequency = if self.demand.prefer_recent(incoming.source) {
                 0
             } else {
                 self.demand.frequency(&key)
@@ -424,5 +447,34 @@ mod tests {
         gov.resolve(128 << 10, 0.9, true, 10_050.0, 0.2);
         assert_eq!(gov.stats.state, GovernorState::Active);
         assert!((gov.stats.hit_rate - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fallback_expires_and_protection_resumes() {
+        let mut demand = DemandHistory::default();
+        let source = SourceId(1);
+        let key = |block_idx| BlockKey {
+            source,
+            ifd: 0,
+            block_idx,
+        };
+        demand.miss(key(0), 2);
+        demand.replay(key(0), 2);
+        demand.miss(key(1), 2);
+        demand.miss(key(0), 2);
+        assert!(demand.prefer_recent(source));
+        assert!(!demand.prefer_recent(SourceId(2)));
+        demand.forget(SourceId(2));
+        for i in 2..21 {
+            demand.miss(key(i), 2);
+            assert!(demand.prefer_recent(source));
+        }
+        demand.replay(key(20), 2);
+        assert!(!demand.prefer_recent(source));
+        assert_eq!(demand.frequency(&key(20)), 2);
+        demand.miss(key(20), 2);
+        assert!(demand.prefer_recent(source));
+        demand.forget(source);
+        assert!(!demand.prefer_recent(source));
     }
 }
