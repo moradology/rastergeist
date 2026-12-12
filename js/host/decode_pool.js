@@ -50,6 +50,7 @@ export class DecodePool {
     this.nextSpawn = 0;
     this.loadMs = 0;
     this.firstSample = 0;
+    this.priming = null;
   }
 
   charge(ms, backlog) {
@@ -72,11 +73,47 @@ export class DecodePool {
   clearLoad() {
     this.samples.length = this.firstSample = this.loadMs = 0;
   }
-  async start() {
-    if (this.lanes.size >= this.cap) return;
+
+  // Activation requires consecutive lane IDs. Start the next lane only
+  // after its predecessor is admitted. Never block startup on a slow worker.
+  prime(count, timeoutMs = 0) {
+    const target = Math.min(count, this.cap);
+    if (!target || this.lanes.size) return Promise.resolve();
+    if (this.priming) return this.priming;
+    const run = (async () => {
+      let timer;
+      const timeout =
+        timeoutMs > 0
+          ? new Promise((resolve) => {
+              timer = setTimeout(() => resolve(false), timeoutMs);
+              timer.unref?.();
+            })
+          : null;
+      try {
+        for (let i = 0; i < target; i++) {
+          const ready = new Promise((resolve) => {
+            void this.start(resolve);
+          });
+          const ok = timeout ? await Promise.race([ready, timeout]) : await ready;
+          if (!ok) break;
+        }
+      } finally {
+        clearTimeout(timer);
+        if (this.priming === run) this.priming = null;
+      }
+    })();
+    this.priming = run;
+    return run;
+  }
+
+  async start(onReady) {
+    if (this.lanes.size >= this.cap) {
+      onReady?.(false);
+      return;
+    }
     let worker = 0;
     while (this.lanes.has(worker)) worker++;
-    const lane = { worker, port: null, ready: false, held: 0, queue: Promise.resolve() };
+    const lane = { worker, onReady, port: null, ready: false, held: 0, queue: Promise.resolve() };
     this.lanes.set(worker, lane);
     try {
       const port = await this.spawn(this.url, worker);
@@ -131,6 +168,9 @@ export class DecodePool {
           return;
         }
         lane.ready = true;
+        const onReady = lane.onReady;
+        lane.onReady = undefined;
+        onReady?.(true);
         this.armIdle();
         return;
       }
@@ -226,6 +266,9 @@ export class DecodePool {
   drop(lane) {
     if (this.lanes.get(lane.worker) !== lane) return;
     this.lanes.delete(lane.worker);
+    const onReady = lane.onReady;
+    lane.onReady = undefined;
+    onReady?.(false);
     for (const [id, route] of this.routes) if (route.lane === lane) this.routes.delete(id);
     if (lane.port) {
       const p = lane.port;

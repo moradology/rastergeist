@@ -227,3 +227,30 @@ test("jumbo strips bypass credit return and preserve slab conservation", async (
   assert.equal(credits[0].slabs[0].byteLength, 32);
   assert.equal(pool.lanes.get(0).held, 0);
 });
+
+test("priming respects capacity, sequential admission, rejection, timeout and re-entrancy", async () => {
+  for (const mode of ["ready", "reject", "silent", "disabled"]) {
+    const admitted = [];
+    let spawned = 0;
+    const pool = new DecodePool({
+      cap: mode === "disabled" ? 0 : 2,
+      activate(i) {
+        admitted.push(i);
+        return mode !== "reject";
+      },
+      lost() {},
+      spawn() {
+        assert.equal(admitted.length, spawned++);
+        return {
+          postMessage(msg) {
+            if (msg.type === "hello" && mode !== "silent") this.onmessage({ data: { type: "ready" } });
+          },
+        };
+      },
+    });
+    await Promise.all([pool.prime(3, 10), pool.prime(3, 10)]);
+    assert.equal(spawned, { ready: 2, reject: 1, silent: 1, disabled: 0 }[mode]);
+    assert.deepEqual(admitted, mode === "ready" ? [0, 1] : mode === "reject" ? [0] : []);
+    pool.shrink();
+  }
+});

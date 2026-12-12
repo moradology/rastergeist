@@ -125,8 +125,8 @@ const query = { type: "nativeTiles3857", sources: ["https://test.invalid/seam.ti
  * work budget, rg_ingest_bytes) advance the clock, simulating expensive decoding;
  * `serve(start, end, signal)` may replace the default 206 response.
  */
-async function worker(t, { heavyMs = 0, serve, singleViewport = false } = {}) {
-  const g = gpu(), events = [], frames = new Map();
+async function worker(t, { heavyMs = 0, serve, singleViewport = false, deviceProfile = { deviceMemory: 8 }, gpuOptions } = {}) {
+  const g = gpu(gpuOptions), events = [], frames = new Map();
   let serial = 0;
   const scope = { location: base, postMessage: (e) => events.push(structuredClone(e)) };
   const canvas = new EventTarget();
@@ -190,7 +190,7 @@ async function worker(t, { heavyMs = 0, serve, singleViewport = false } = {}) {
     for (const fn of copy) fn(g.now);
   };
   const count = (type) => events.filter((e) => e.type === type).length;
-  await send({ type: "init", canvas, singleViewport, deviceProfile: { deviceMemory: 8 }, testHooks: true });
+  await send({ type: "init", canvas, singleViewport, deviceProfile, testHooks: true });
   return { g, events, frames, send, frame, count };
 }
 
@@ -417,4 +417,41 @@ test("single viewport batches streaming paints, skips pan cache, and reports pai
     h.frame(8);
     assert.deepEqual(h.events.findLast(m => m.type === "manifestLabels").bounds, next);
   }
+});
+
+test("multi-scene desktop mosaics prime decode workers while 1-4 scene views skip startup", async (t) => {
+  const h = await worker(t, {
+    deviceProfile: { deviceMemory: 8, hardwareConcurrency: 8 },
+    gpuOptions: { size: 16384 },
+  });
+  const makeScenes = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      url: `https://test.invalid/seam-${i}.tif`,
+      bounds3857: bounds,
+    }));
+  const baseMosaic = {
+    type: "nativeMosaic3857",
+    irBytes: compileFormula("b0", { b0: 0 }),
+    bounds,
+    width: 192,
+    height: 192,
+    arenaBytes: 16 << 20,
+    bandRows: 4,
+    vmin: 0,
+    vmax: 255,
+    rampKind: 0,
+    resample: 1,
+    mesh: false,
+  };
+
+  // Small 4-scene mosaic must NOT spawn decode workers.
+  await h.send({ ...baseMosaic, viewportId: 1, scenes: makeScenes(4) });
+  for (let i = 0; i < 200 && h.count("done") < 1; i++) { await flush(); h.frame(); }
+  assert.equal(h.count("done"), 1);
+  assert.equal(h.count("requestDecodePort"), 0, "4-scene mosaic must not start decode workers");
+
+  // Multi-scene (>4) desktop mosaic primes decode workers early.
+  await h.send({ ...baseMosaic, viewportId: 2, scenes: makeScenes(6) });
+  await flush();
+  assert.ok(h.count("requestDecodePort") >= 1, "6-scene desktop mosaic must prime decode workers");
 });
