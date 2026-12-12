@@ -304,7 +304,9 @@ export async function runBrowser(verify, helpers = [], bindings = {}) {
         }
       };
     });
-    await page.goto(base + "/map#scene=tilted&mode=native");
+    // Keep the tilted DEM and its real viewport sketch. A fixed inset avoids
+    // repainting the entire DEM on each strip in the software renderer.
+    await page.goto(base + "/map#scene=tilted&mode=native&mesh=0&camera=1484080,14710670,12");
     const auto = page.getByRole("button", { name: "Auto P2–P98" });
     try {
       await page.waitForFunction(() => !document.getElementById("autoStretch").disabled);
