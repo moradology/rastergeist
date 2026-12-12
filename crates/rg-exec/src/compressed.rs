@@ -102,13 +102,18 @@ impl DemandHistory {
     pub fn miss(&mut self, key: BlockKey, residents: usize) {
         self.consecutive_replays = 0;
         self.capped = false;
-        // A miss within one cacheful of the previous demand suggests
-        // stale protection. Retain two passes so recurring demand is
-        // distinguishable from a single scan.
+        // An immediate refetch suggests a change in locality. Restrict
+        // this signal to a fraction of the cache so longer cycles keep
+        // their protection against scans.
         if self.counts.contains_key(&key)
-            && self.recent.iter().rev().take(residents).any(|&k| k == key)
+            && self
+                .recent
+                .iter()
+                .rev()
+                .take((residents / 4).max(1))
+                .any(|&k| k == key)
         {
-            self.trim(residents.saturating_mul(2));
+            self.cap_frequencies();
         }
         self.record(key, residents);
     }
@@ -126,19 +131,23 @@ impl DemandHistory {
         let threshold = residents.saturating_mul(2);
         if self.consecutive_replays >= threshold {
             self.capped = true;
-            // Retain only the latest observation of each key. A returning
-            // block gets credit without pinning an entire former viewport.
-            self.recent.retain(|key| {
-                let count = self.counts.get_mut(key).unwrap();
-                if *count == 1 {
-                    return true;
-                }
-                *count -= 1;
-                false
-            });
+            self.cap_frequencies();
         } else {
             self.record(key, residents);
         }
+    }
+
+    fn cap_frequencies(&mut self) {
+        // Retain only the latest observation of each key. A returning
+        // block gets credit without pinning an entire former viewport.
+        self.recent.retain(|key| {
+            let count = self.counts.get_mut(key).unwrap();
+            if *count == 1 {
+                return true;
+            }
+            *count -= 1;
+            false
+        });
     }
 
     fn record(&mut self, key: BlockKey, residents: usize) {
