@@ -1633,3 +1633,5 @@ fn predicted_histogram_survives_pressure_and_idle_keeps_lru() {
     assert_eq!(idle.0, 1);
     assert_eq!(active.0, 0);
 }
+
+mod demand;
