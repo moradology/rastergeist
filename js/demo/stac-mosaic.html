@@ -364,6 +364,12 @@
     const gridOverlay = $("gridOverlay");
     const gctx = gridOverlay.getContext("2d");
 
+    // Match the wide64 benchmark before the first STAC request, including on reset.
+    if (new URLSearchParams(globalThis.location?.search).get("preset") === "wide64") {
+      PRESETS.tahoe.res *= 1.6 ** 3;
+      $("maxScenes").value = "64";
+      $("jumpPreset").selectedOptions[0].textContent = "Lake Tahoe · wide view";
+    }
     const initPreset = PRESETS.tahoe;
     const [initX, initY] = lonLatTo3857(initPreset.lon, initPreset.lat);
     const cam = { cx: initX, cy: initY, res: initPreset.res };
